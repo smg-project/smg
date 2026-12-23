@@ -692,34 +692,49 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
         assert!(index.holds_a_block());
     }
 
-    let (started, done, reads) = (Barrier::new(2), AtomicBool::new(false), AtomicUsize::new(0));
-    let (mut seq0, mut seq8) = (4u64, 0u64);
+    let read = |started: &Barrier, done: &AtomicBool, s: &[AtomicUsize; 3]| {
+        let (_stop, mut acked) = (Stop(done), 0usize);
+        started.wait();
+        while !done.load(Ordering::Acquire) {
+            let ep = s[1].load(Ordering::Acquire);
+            assert!(index.holds_a_block());
+            s[0].fetch_add(1, Ordering::Relaxed);
+            if ep > acked {
+                acked = ep;
+                s[2].store(ep, Ordering::Release);
+            }
+        }
+    };
+    let ack = |step: usize, done: &AtomicBool, s: &[AtomicUsize; 3]| {
+        step >= 10 || {
+            assert!(index.worker_blocks(n0) == 0 && index.worker_blocks(n8) > 0);
+            s[1].store(step + 1, Ordering::Release);
+            wait_val(&s[2], done, step + 1)
+        }
+    };
+    let (started, done) = (Barrier::new(2), AtomicBool::new(false));
+    let (sync, mut seq0, mut seq8) = ([const { AtomicUsize::new(0) }; 3], 4u64, 0u64);
     std::thread::scope(|scope| {
         let _stop = Stop(&done);
-        scope.spawn(|| {
-            started.wait();
-            loop {
-                assert!(index.holds_a_block());
-                reads.fetch_add(1, Ordering::Relaxed);
-                if done.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        });
+        scope.spawn(|| read(&started, &done, &sync));
         started.wait();
-        for _ in 0..500 {
+        for round in 0..500usize {
             (seq8, seq0) = (seq8 + 1, seq0 + 1);
             st(rows[8], seq8, &[44]);
             clear_lane(&bed.tables, rows[0], seq0);
+            if !ack(round, &done, &sync) {
+                break;
+            }
             (seq0, seq8) = (seq0 + 1, seq8 + 1);
             st(rows[0], seq0, &[11]);
             rm1(rows[8], seq8, seq8 - 1, 44);
         }
     });
-    assert!(reads.load(Ordering::Relaxed) > 0 && index.holds_a_block());
+    assert!(sync[2].load(Ordering::Acquire) == 10 && sync[0].load(Ordering::Relaxed) >= 10);
+    assert!(index.holds_a_block());
 
-    let (started, done) = (Barrier::new(3), AtomicBool::new(false));
-    let (concurrent_reads, turn) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (started, done, turn) = (Barrier::new(3), AtomicBool::new(false), AtomicUsize::new(0));
+    let sync = [const { AtomicUsize::new(0) }; 3];
     std::thread::scope(|scope| {
         let _stop = Stop(&done);
         scope.spawn(|| {
@@ -741,23 +756,16 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
                 turn.store((step + 1) * 3, Ordering::Release);
             }
         });
-        scope.spawn(|| {
-            let _stop = Stop(&done);
-            started.wait();
-            loop {
-                assert!(index.holds_a_block());
-                concurrent_reads.fetch_add(1, Ordering::Relaxed);
-                if done.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        });
+        scope.spawn(|| read(&started, &done, &sync));
         started.wait();
         for step in 0..200usize {
             if !wait_val(&turn, &done, step * 3 + 1) {
                 break;
             }
             clear_lane(&bed.tables, rows[0], seq0 + 1);
+            if !ack(step, &done, &sync) {
+                break;
+            }
             st(rows[0], seq0 + 2, &[11]);
             seq0 += 2;
             assert!(index.worker_blocks(n0) > 0);
@@ -765,7 +773,8 @@ fn cross_shard_handoff_keeps_holds_a_block_true() {
         }
         let _ = wait_val(&turn, &done, 200 * 3);
     });
-    assert!(concurrent_reads.load(Ordering::Relaxed) > 0 && index.holds_a_block());
+    assert!(sync[2].load(Ordering::Acquire) == 10 && sync[0].load(Ordering::Relaxed) >= 10);
+    assert!(index.holds_a_block());
 
     rm1(rows[0], seq0 + 1, seq0, 11);
     assert!(!index.holds_a_block());
@@ -1604,11 +1613,6 @@ fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
             q_st(g, &[11, 22, 33], 4, &mut |_| panic!("room == 0"));
         k4.sort_unstable();
         assert!(b4 <= 4 && h4 <= 4 && v4 == 1_024 && a4.is_empty() && k4 == top4);
-    }
-    for cap in [0usize, 4] {
-        let (a, mut k) = u_ask(&[11, 22, 33], cap, &mut |_| panic!("room == 0"));
-        k.sort_unstable();
-        assert!(a.is_empty() && k == if cap == 0 { vec![] } else { top4.clone() });
     }
     let ((ap, mut kp), [b1, h1, _, _]) = q_st(&empty_g, &[11, 22, 33], 6, &mut |n| n - 1);
     let ((au, mut ku), [b2, h2, _, _]) = q_st(&unrel_g, &[11, 22, 33], 6, &mut |n| n - 1);

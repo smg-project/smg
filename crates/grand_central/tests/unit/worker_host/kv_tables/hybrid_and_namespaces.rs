@@ -1436,9 +1436,43 @@ fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
 #[cfg(feature = "controller")]
 #[test]
 fn group_aware_tie_break_drops_read_guard_before_below() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::mpsc,
+        time::Duration,
+    };
+
     use kv_index::{ChainBlockMap, ChainIndex, GroupViews, ShardedChainIndex, StoredBlock};
 
     use crate::engine::overlap;
+
+    fn run_with_scoped_remove(
+        groups: &GroupViews,
+        timeout: Duration,
+        lookup: impl FnOnce(&mut dyn FnMut(u32) -> u32),
+    ) {
+        let _ = groups.get_or_create(9);
+        std::thread::scope(|scope| {
+            let (go_tx, go_rx) = mpsc::sync_channel::<()>(0);
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            scope.spawn(move || {
+                if go_rx.recv().is_ok() {
+                    groups.remove(9);
+                    let _ = done_tx.send(());
+                }
+            });
+            let mut go_tx = Some(go_tx);
+            lookup(&mut |_| {
+                if let Some(tx) = go_tx.take() {
+                    tx.send(()).expect("signal writer");
+                    done_rx
+                        .recv_timeout(timeout)
+                        .expect("groups read guard must be dropped before below");
+                }
+                1
+            });
+        });
+    }
 
     let blks = [11u64, 22].map(|h| StoredBlock {
         seq_hash: SequenceHash(h),
@@ -1460,45 +1494,46 @@ fn group_aware_tie_break_drops_read_guard_before_below() {
             .expect("sharded");
     }
 
-    let _ = groups.get_or_create(9);
+    let timeout = Duration::from_secs(5);
     let (mut asked, mut kept) = (Vec::new(), Vec::new());
-    overlap::deepest_within_groups(
-        &plain,
-        &groups,
-        &[11, 22],
-        4,
-        &[0b11],
-        1,
-        &mut |n| {
-            asked.push(n);
-            groups.remove(9);
-            1
-        },
-        &mut kept,
-    );
+    run_with_scoped_remove(&groups, timeout, |below| {
+        overlap::deepest_within_groups(
+            &plain,
+            &groups,
+            &[11, 22],
+            4,
+            &[0b11],
+            1,
+            &mut |n| {
+                asked.push(n);
+                below(n)
+            },
+            &mut kept,
+        );
+    });
     assert_eq!(
         (asked, kept, groups.is_empty()),
         (vec![2], vec![(1, 2)], true)
     );
 
-    let _ = groups.get_or_create(9);
     let (mut s_asked, mut s_kept) = (Vec::new(), Vec::new());
-    overlap::deepest_sharded_within_groups(
-        &sharded,
-        2,
-        &groups,
-        |_| (0, false),
-        &[11, 22],
-        4,
-        &[1, 0, 1, 0],
-        1,
-        &mut |n| {
-            s_asked.push(n);
-            groups.remove(9);
-            1
-        },
-        &mut s_kept,
-    );
+    run_with_scoped_remove(&groups, timeout, |below| {
+        overlap::deepest_sharded_within_groups(
+            &sharded,
+            2,
+            &groups,
+            |_| (0, false),
+            &[11, 22],
+            4,
+            &[1, 0, 1, 0],
+            1,
+            &mut |n| {
+                s_asked.push(n);
+                below(n)
+            },
+            &mut s_kept,
+        );
+    });
     assert_eq!(
         (s_asked, s_kept, groups.is_empty()),
         (vec![2], vec![(128, 2)], true)
@@ -1506,22 +1541,22 @@ fn group_aware_tie_break_drops_read_guard_before_below() {
 
     #[cfg(feature = "test-util")]
     {
-        let _ = groups.get_or_create(9);
         let (mut o_asked, mut o_kept) = (Vec::new(), Vec::new());
-        overlap::deepest_of_within_groups(
-            [(0, 2), (1, 2)],
-            &groups,
-            &[11, 22],
-            4,
-            &[0b11],
-            1,
-            &mut |n| {
-                o_asked.push(n);
-                groups.remove(9);
-                1
-            },
-            &mut o_kept,
-        );
+        run_with_scoped_remove(&groups, timeout, |below| {
+            overlap::deepest_of_within_groups(
+                [(0, 2), (1, 2)],
+                &groups,
+                &[11, 22],
+                4,
+                &[0b11],
+                1,
+                &mut |n| {
+                    o_asked.push(n);
+                    below(n)
+                },
+                &mut o_kept,
+            );
+        });
         let stats = overlap::take_lookup_stats();
         assert_eq!(
             (o_asked, o_kept, groups.is_empty()),
@@ -1537,4 +1572,146 @@ fn group_aware_tie_break_drops_read_guard_before_below() {
             (2, 1, 4, 0)
         );
     }
+
+    let blocked = catch_unwind(AssertUnwindSafe(|| {
+        run_with_scoped_remove(&groups, Duration::from_millis(20), |below| {
+            let _held = groups.read();
+            let _ = below(2);
+        });
+    }));
+    assert!(blocked.is_err() && groups.is_empty());
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
+    use kv_index::{ChainBlockMap, ChainIndex, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    let blks = [11u64, 22, 33].map(|h| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    });
+    let (full, unsharded) = (
+        ShardedChainIndex::new(8, 128),
+        ChainIndex::with_max_workers(1_024),
+    );
+    let (empty_g, unrel_g, all) = (GroupViews::new(), GroupViews::new(), [u64::MAX; 16]);
+    let _ = unrel_g.get_or_create(999);
+    let mut s_maps = Vec::with_capacity(1_024);
+    for s in 0..8usize {
+        for l in 0..128usize {
+            let id = full
+                .intern_worker_in(s, &format!("s-{s}-{l}"))
+                .expect("sharded");
+            let mut sm = ChainBlockMap::new();
+            full.apply_stored(id, &blks[..2], None, &mut sm)
+                .expect("store");
+            s_maps.push((id, sm));
+            let uid = unsharded
+                .intern_worker(&format!("u-{s}-{l}"))
+                .expect("plain");
+            let mut um = ChainBlockMap::new();
+            unsharded
+                .apply_stored(uid, &blks[..2], None, &mut um)
+                .expect("store");
+        }
+    }
+
+    let all_ties: Vec<(u32, u32)> = (0..1_024u32).map(|w| (w, 2)).collect();
+    for g in [&empty_g, &unrel_g] {
+        let mut kept = Vec::new();
+        overlap::deepest_sharded_within_groups(
+            &full,
+            2,
+            g,
+            |_| (0, false),
+            &[11, 22],
+            4,
+            &all,
+            1_024,
+            &mut |_| panic!("all ties fit"),
+            &mut kept,
+        );
+        let s = overlap::take_lookup_stats();
+        assert_eq!(
+            (kept, s.word_probes, s.peak_buffer),
+            (all_ties.clone(), 16, 1_024)
+        );
+    }
+    let mut u_kept = Vec::new();
+    overlap::deepest_within_groups(
+        &unsharded,
+        &unrel_g,
+        &[11, 22],
+        4,
+        &all,
+        1_024,
+        &mut |_| panic!("all ties fit"),
+        &mut u_kept,
+    );
+    assert_eq!(
+        (u_kept, overlap::take_lookup_stats().word_probes),
+        (all_ties, 16)
+    );
+
+    for s in [0usize, 2, 4, 6] {
+        let (id, m) = &mut s_maps[s * 128];
+        full.apply_stored(*id, &blks[2..], Some(SequenceHash(22)), m)
+            .expect("ext");
+    }
+    let top4 = vec![(0, 3), (256, 3), (512, 3), (768, 3)];
+    let rest: Vec<(u32, u32)> = (0..1_024u32)
+        .filter(|w| !matches!(w, 0 | 256 | 512 | 768))
+        .map(|w| (w, 2))
+        .collect();
+    for g in [&empty_g, &unrel_g] {
+        let mut kept = Vec::new();
+        overlap::deepest_sharded_within_groups(
+            &full,
+            2,
+            g,
+            |_| (0, false),
+            &[11, 22, 33],
+            4,
+            &all,
+            1_024,
+            &mut |_| panic!("all ties fit"),
+            &mut kept,
+        );
+        let probes = overlap::take_lookup_stats().word_probes;
+        let tail = kept.split_off(4);
+        kept.sort_unstable();
+        assert_eq!((kept, tail, probes), (top4.clone(), rest.clone(), 16));
+    }
+
+    let wide = ShardedChainIndex::new(2, 16);
+    for s in [0usize, 1] {
+        for l in 0..2usize {
+            let id = wide
+                .intern_worker_in(s, &format!("w-{s}-{l}"))
+                .expect("wide");
+            wide.apply_stored(id, &blks[..2], None, &mut ChainBlockMap::new())
+                .expect("wide store");
+        }
+    }
+    let (mut wm, mut wk) = (vec![0u64; 34], Vec::new());
+    (wm[0], wm[17]) = (0b11, 0b11);
+    overlap::deepest_sharded_within_groups(
+        &wide,
+        17,
+        &empty_g,
+        |_| (0, false),
+        &[11, 22],
+        4,
+        &wm,
+        4,
+        &mut |_| panic!("all ties fit"),
+        &mut wk,
+    );
+    assert_eq!(
+        (wk, overlap::take_lookup_stats().word_probes),
+        (vec![(0, 2), (1, 2), (1088, 2), (1089, 2)], 18)
+    );
 }

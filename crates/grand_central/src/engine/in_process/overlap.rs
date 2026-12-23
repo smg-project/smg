@@ -190,6 +190,7 @@ pub(crate) struct LookupStats {
     pub(crate) peak_heap: usize,
     pub(crate) candidate_visits: usize,
     pub(crate) heap_steps: usize,
+    pub(crate) word_probes: usize,
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -200,6 +201,7 @@ impl LookupStats {
         peak_heap: 0,
         candidate_visits: 0,
         heap_steps: 0,
+        word_probes: 0,
     };
 }
 
@@ -259,17 +261,16 @@ struct Top {
 }
 
 impl Top {
-    fn all(&mut self) -> &mut [u64] {
+    fn words(&mut self) -> &mut [u64] {
         if self.heap.is_empty() {
-            return &mut self.stack;
+            return &mut self.stack[..self.used];
         }
-        &mut self.heap
+        &mut self.heap[..self.used]
     }
 
-    fn clear_ties(&mut self) {
-        let used = self.used;
-        self.all()[..used].fill(0);
-        (self.used, self.count) = (0, 0);
+    fn clear_ties(&mut self, cut: u32, len: usize) {
+        self.words().fill(0);
+        (self.used, self.count, self.cut, self.len) = (0, 0, cut, len);
     }
 
     fn set_tie(&mut self, worker: u32) {
@@ -280,10 +281,9 @@ impl Top {
             }
             self.heap.resize(self.heap.len().max(wi + 1), 0);
         }
-        let w = &mut self.all()[wi];
-        let prev = mem::replace(w, *w | bit);
-        self.count += usize::from(prev & bit == 0);
         self.used = self.used.max(wi + 1);
+        let w = &mut self.words()[wi];
+        self.count += usize::from(mem::replace(w, *w | bit) & bit == 0);
     }
 
     fn push(&mut self, above: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
@@ -316,13 +316,11 @@ impl Top {
             s.peak_heap = s.peak_heap.max(self.len);
         });
         if self.len == cap {
-            self.cut = above[0].1;
-            self.clear_ties();
+            self.clear_ties(above[0].1, self.len);
             while self.len > 0 && above[0].1 == self.cut {
                 self.set_tie(above[0].0);
-                self.len -= 1;
-                let (mut i, len) = (0, self.len);
-                above[0] = above[len];
+                let (mut i, len) = (0, self.len - 1);
+                (self.len, above[0]) = (len, above[len]);
                 while 2 * i + 1 < len {
                     #[cfg(all(test, feature = "controller"))]
                     note_stats(|s| s.heap_steps += 1);
@@ -340,14 +338,25 @@ impl Top {
 
     fn finish(&mut self, cap: usize, below: &mut dyn FnMut(u32) -> u32, out: &mut Vec<(u32, u32)>) {
         out.truncate(self.len);
-        let (count, depth, room, used) = (self.count, self.cut, cap - self.len, self.used);
-        let words = &mut self.all()[..used];
-        for step in 0..room.min(count) {
-            let (left, mut r) = ((count - step) as u32, 0);
-            if count > room {
-                r = below(left).min(left - 1);
+        let (count, depth, room, words) = (self.count, self.cut, cap - self.len, self.words());
+        if count <= room {
+            for (wi, mut w) in words.iter().copied().enumerate() {
+                #[cfg(all(test, feature = "controller"))]
+                note_stats(|s| s.word_probes += 1);
+                while w != 0 {
+                    out.push(((wi * 64) as u32 + w.trailing_zeros(), depth));
+                    w &= w - 1;
+                }
             }
+            #[cfg(all(test, feature = "controller"))]
+            note_stats(|s| s.peak_buffer = s.peak_buffer.max(out.len()));
+            return;
+        }
+        for left in (count - room + 1..=count).rev() {
+            let mut r = below(left as u32).min(left as u32 - 1);
             for (wi, word) in words.iter_mut().enumerate() {
+                #[cfg(all(test, feature = "controller"))]
+                note_stats(|s| s.word_probes += 1);
                 let ones = word.count_ones();
                 if r < ones {
                     let bit = (0..r).fold(*word, |w, _| w & (w - 1)).trailing_zeros();
@@ -406,8 +415,7 @@ pub(crate) fn deepest_sharded_within_groups(
         }
         use_groups |= attempt == 15 || !groups.is_empty();
         kept.clear();
-        top.clear_ties();
-        (top.cut, top.len) = (0, 0);
+        top.clear_ties(0, 0);
         let mut mask = within_mask;
         while mask != 0 {
             let s = mask.trailing_zeros() as usize;
