@@ -927,7 +927,12 @@ mod tests {
         };
         let s = FRAMES_PER_CHUNK * HOP_LENGTH - N_FFT / 2;
         let e = (FRAMES_PER_CHUNK - 1) * HOP_LENGTH + N_FFT / 2;
-        let tails = [s - 1, s, s + 1, e - 1, e, e + 1].map(|len| (64_000, 128, len));
+        let tail_sr = ((e + 2) * 10).max(64_000);
+        assert!(
+            e + 1 < (TAIL_MIN_SECONDS * tail_sr as f64).round() as usize,
+            "chunk boundary tails must stay under tail_min so n < size preemphasis-before-padding runs"
+        );
+        let tails = [s - 1, s, s + 1, e - 1, e, e + 1].map(|len| (tail_sr, 128, len));
         for &(sr, n_mels, len) in [(16_000, 80, 16_800), (16_000, 131, 16_800)]
             .iter()
             .chain(&tails)
@@ -949,6 +954,291 @@ mod tests {
             assert!(build(sr, n_mels)
                 .preprocess_decoded_clips(&[&clip])
                 .is_err());
+        }
+    }
+
+    // NaN iff reference is NaN (sign/payload unspecified across fadd operand orders);
+    // every non-NaN feature matches bit-for-bit.
+    fn assert_same_bits_or_nan(name: &str, actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len(), "{name}: length");
+        for (idx, (a, e)) in actual.iter().zip(expected).enumerate() {
+            if e.is_nan() {
+                assert!(a.is_nan(), "{name}: expected NaN at {idx}, got {a}");
+            } else {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "{name}: mismatch at {idx}: {a} ({:#x}) vs {e} ({:#x})",
+                    a.to_bits(),
+                    e.to_bits()
+                );
+            }
+        }
+    }
+
+    fn run_raw_chunks(
+        fe: &LogMelFrontend,
+        sc: &mut LogMelScratch,
+        samples: &[f32],
+        start_frame: usize,
+        frames: usize,
+        seed_sum: f64,
+    ) -> Vec<f32> {
+        let n_mels = fe.n_mels;
+        sc.sums.fill(seed_sum);
+        let mut raw = vec![0.0_f32; frames * n_mels];
+        let mut done = 0;
+        while done < frames {
+            let count = FRAMES_PER_CHUNK.min(frames - done);
+            fill_chunk_frames(
+                samples,
+                samples.len(),
+                &fe.window,
+                start_frame + done,
+                &mut sc.signal,
+                &mut sc.frames[..count * N_FFT],
+            );
+            fe.fft
+                .process_with_scratch(&mut sc.frames[..count * N_FFT], &mut sc.fft_scratch);
+            power_and_mel_chunk(
+                &sc.frames[..count * N_FFT],
+                &mut sc.power,
+                &fe.filters,
+                &fe.bands,
+                &mut raw[done * n_mels..(done + count) * n_mels],
+                &mut sc.sums,
+            );
+            done += count;
+        }
+        raw
+    }
+
+    #[test]
+    fn parakeet_fused_chunk_boundaries_tails_and_guard_match_reference() {
+        let processor = ParakeetAudioProcessor::default();
+        let fe = LogMelFrontend::build(&processor.params);
+        let n_mels = processor.params.n_mels;
+        let mut sc = LogMelScratch::new(fe.fft.get_inplace_scratch_len(), n_mels);
+
+        let mut empty_out = [1.25_f32; 4];
+        fe.log_mel_into(&[], 0, &mut sc, &mut empty_out);
+        assert_eq!(empty_out, [1.25_f32; 4]);
+
+        // Single-frame clip (160 samples at 1600 Hz => tail_min=160, valid=1).
+        let one_frame_proc = ParakeetAudioProcessor::new(ParakeetAudioParams {
+            sample_rate: 1_600,
+            n_mels: 32,
+        });
+        let one_frame = DecodedAudio {
+            samples: (0..HOP_LENGTH)
+                .map(|i| (i as f32 * 0.17).sin() * 0.4)
+                .collect(),
+            sample_rate: 1_600,
+        };
+        let actual_one = rows_of(&one_frame_proc, &[&one_frame]);
+        let expected_one = frame_by_frame_reference(&one_frame_proc, &one_frame);
+        assert_same_bits("1_frame", &actual_one, &expected_one);
+
+        // Pin unnormalized raw features and unpadded sums across 1-frame, chunk boundaries
+        // (15, 16, 17), and multi-chunk tails (31, 32, 33).
+        for frames in [1_usize, 15, 16, 17, 31, 32, 33] {
+            let len = frames * HOP_LENGTH;
+            let samples: Vec<f32> = (0..len)
+                .map(|i| (i as f32 * 0.019).sin() * 0.45 + (i as f32 * 0.071).cos() * 0.25)
+                .collect();
+            if frames > 1 {
+                let decoded = DecodedAudio {
+                    samples: samples.clone(),
+                    sample_rate: 16_000,
+                };
+                let actual = rows_of(&processor, &[&decoded]);
+                let expected = frame_by_frame_reference(&processor, &decoded);
+                assert_same_bits(&format!("frames={frames}"), &actual, &expected);
+            }
+
+            let raw = run_raw_chunks(&fe, &mut sc, &samples, 0, frames, -0.0);
+            let expected_raw = frame_by_frame_log_mel(&samples, &fe.filters, n_mels);
+            assert_same_bits(
+                &format!("raw frames={frames}"),
+                &raw,
+                &expected_raw[..raw.len()],
+            );
+            for mel in 0..n_mels {
+                let mut ref_sum = -0.0_f64;
+                for t in 0..frames {
+                    ref_sum += f64::from(expected_raw[t * n_mels + mel]);
+                }
+                assert_eq!(
+                    sc.sums[mel].to_bits(),
+                    ref_sum.to_bits(),
+                    "sum mismatch frames={frames} mel={mel}"
+                );
+            }
+        }
+
+        // Release guard: an oversized out_chunk on a tail chunk must refuse without touching
+        // output or sums rather than adding padding lanes into sums.
+        let tail_frames = 3_usize;
+        let tail_samples = vec![0.2_f32; tail_frames * HOP_LENGTH];
+        fill_chunk_frames(
+            &tail_samples,
+            tail_samples.len(),
+            &fe.window,
+            0,
+            &mut sc.signal,
+            &mut sc.frames[..tail_frames * N_FFT],
+        );
+        fe.fft
+            .process_with_scratch(&mut sc.frames[..tail_frames * N_FFT], &mut sc.fft_scratch);
+        sc.sums.fill(-0.0);
+        let mut oversized = vec![0.25_f32; (tail_frames + 2) * n_mels];
+        power_and_mel_chunk(
+            &sc.frames[..tail_frames * N_FFT],
+            &mut sc.power,
+            &fe.filters,
+            &fe.bands,
+            &mut oversized,
+            &mut sc.sums,
+        );
+        assert!(
+            oversized.iter().all(|&v| v == 0.25_f32),
+            "oversized out_chunk must not be written"
+        );
+        assert!(
+            sc.sums.iter().all(|&v| v.to_bits() == (-0.0_f64).to_bits()),
+            "oversized out_chunk must not mutate sums"
+        );
+
+        // Seed sums at high magnitude (-1e10) so f64 rounding distinguishes
+        // strict sequential frame-order accumulation from any pairwise reassociation.
+        let order_frames = FRAMES_PER_CHUNK;
+        let order_samples: Vec<f32> = (0..order_frames * HOP_LENGTH)
+            .map(|i| {
+                let frame = i / HOP_LENGTH;
+                let amp = if frame.is_multiple_of(2) {
+                    0.85
+                } else {
+                    0.000_05
+                };
+                (i as f32 * 0.053).sin() * amp
+            })
+            .collect();
+        let seed_sum = -1.0e10_f64;
+        let _ = run_raw_chunks(&fe, &mut sc, &order_samples, 0, order_frames, seed_sum);
+        let expected_order_raw = frame_by_frame_log_mel(&order_samples, &fe.filters, n_mels);
+        for mel in 0..n_mels {
+            let mut ref_sum = seed_sum;
+            for t in 0..order_frames {
+                ref_sum += f64::from(expected_order_raw[t * n_mels + mel]);
+            }
+            assert_eq!(
+                sc.sums[mel].to_bits(),
+                ref_sum.to_bits(),
+                "seeded f64 sum order mismatch mel={mel}"
+            );
+        }
+    }
+
+    #[test]
+    fn parakeet_non_finite_sample_matches_reference_at_every_chunk_position() {
+        let processor = ParakeetAudioProcessor::default();
+        let fe = LogMelFrontend::build(&processor.params);
+        let n_mels = processor.params.n_mels;
+        let mut sc = LogMelScratch::new(fe.fft.get_inplace_scratch_len(), n_mels);
+
+        let cases: &[(&str, usize, usize)] = &[
+            ("first_frame_33", 33 * HOP_LENGTH, 0),
+            ("chunk0_upper_half_16", 16 * HOP_LENGTH, 13 * HOP_LENGTH),
+            ("chunk0_last_16", 16 * HOP_LENGTH, 15 * HOP_LENGTH),
+            ("chunk1_first_33", 33 * HOP_LENGTH, 16 * HOP_LENGTH),
+            ("tail_last_33", 33 * HOP_LENGTH, 32 * HOP_LENGTH),
+            ("short_first_7", 7 * HOP_LENGTH, 0),
+            ("short_last_7", 7 * HOP_LENGTH, 6 * HOP_LENGTH),
+        ];
+        for &(label, len, bad_idx) in cases {
+            for &(kind, bad) in &[
+                ("nan", f32::NAN),
+                ("pos_inf", f32::INFINITY),
+                ("neg_inf", f32::NEG_INFINITY),
+                ("nyquist_overflow", 1e17_f32),
+                ("overflow", 1e30_f32),
+            ] {
+                let mut samples: Vec<f32> =
+                    (0..len).map(|i| (i as f32 * 0.023).sin() * 0.3).collect();
+                if kind == "overflow" || kind == "nyquist_overflow" {
+                    let end = (bad_idx + HOP_LENGTH).min(len);
+                    for (j, slot) in samples[bad_idx..end].iter_mut().enumerate() {
+                        *slot = if j.is_multiple_of(2) { bad } else { -bad };
+                    }
+                } else {
+                    samples[bad_idx] = bad;
+                }
+                let decoded = DecodedAudio {
+                    samples: samples.clone(),
+                    sample_rate: 16_000,
+                };
+                let actual = rows_of(&processor, &[&decoded]);
+                let expected = frame_by_frame_reference(&processor, &decoded);
+                assert_same_bits_or_nan(&format!("{label}/{kind}"), &actual, &expected);
+
+                let frames = len / HOP_LENGTH;
+                let bad_chunk_start =
+                    ((bad_idx / HOP_LENGTH) / FRAMES_PER_CHUNK) * FRAMES_PER_CHUNK;
+                let chunk_count = FRAMES_PER_CHUNK.min(frames - bad_chunk_start);
+                let raw =
+                    run_raw_chunks(&fe, &mut sc, &samples, bad_chunk_start, chunk_count, -0.0);
+                let expected_raw = frame_by_frame_log_mel(&samples, &fe.filters, n_mels);
+                let ref_chunk = &expected_raw
+                    [bad_chunk_start * n_mels..(bad_chunk_start + chunk_count) * n_mels];
+                assert_same_bits_or_nan(&format!("{label}/{kind} raw"), &raw, ref_chunk);
+            }
+        }
+
+        // Dual non-finite clip (early 1e30 overflow -NaN + last-frame +NaN): NaN iff reference
+        // is NaN, while NaN sign/payload are not preserved across fadd operand orders.
+        let mut dual: Vec<f32> = (0..33 * HOP_LENGTH)
+            .map(|i| (i as f32 * 0.019).sin() * 0.3)
+            .collect();
+        for (j, slot) in dual[..HOP_LENGTH].iter_mut().enumerate() {
+            *slot = if j.is_multiple_of(2) {
+                1e30_f32
+            } else {
+                -1e30_f32
+            };
+        }
+        *dual.last_mut().unwrap() = f32::NAN;
+        let dual_dec = DecodedAudio {
+            samples: dual,
+            sample_rate: 16_000,
+        };
+        let dual_actual = rows_of(&processor, &[&dual_dec]);
+        let dual_expected = frame_by_frame_reference(&processor, &dual_dec);
+        assert!(dual_actual.iter().all(|v| v.is_nan()));
+        assert_same_bits_or_nan("dual_non_finite", &dual_actual, &dual_expected);
+
+        // Shorter finite clip after non-finite clips pins post-NaN LOG_MEL_SCRATCH reuse.
+        let finite_short = DecodedAudio {
+            samples: (0..7 * HOP_LENGTH)
+                .map(|i| (i as f32 * 0.017).cos() * 0.35)
+                .collect(),
+            sample_rate: 16_000,
+        };
+        let actual_short = rows_of(&processor, &[&finite_short]);
+        let expected_short = frame_by_frame_reference(&processor, &finite_short);
+        assert_same_bits("post_nan_short_finite", &actual_short, &expected_short);
+
+        for &(pos_name, pos) in &[("start", 0_usize), ("tail", 44_099)] {
+            let mut samples: Vec<f32> = (0..44_100)
+                .map(|i| (i as f32 * 0.01).sin() * 0.25)
+                .collect();
+            samples[pos] = f32::INFINITY;
+            let decoded = DecodedAudio {
+                samples,
+                sample_rate: 44_100,
+            };
+            let actual = rows_of(&processor, &[&decoded]);
+            let expected = frame_by_frame_reference(&processor, &decoded);
+            assert_same_bits_or_nan(&format!("resample_{pos_name}"), &actual, &expected);
         }
     }
 
