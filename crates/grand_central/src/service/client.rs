@@ -390,6 +390,10 @@ fn require_mtls(welcome: &Welcome, subject: &str) -> Result<(), Error> {
     clippy::exhaustive_enums,
     reason = "a caller answers each case, and a new case must stop its build"
 )]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned once per ask; boxing Decision would break the public enum"
+)]
 pub enum Answer {
     Decision(Decision, Option<EncodePlaced>),
     Busy(Busy),

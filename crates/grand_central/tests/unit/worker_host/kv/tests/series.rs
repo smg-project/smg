@@ -357,7 +357,8 @@ fn a_parentless_store_is_counted_for_the_worker() {
         assert_eq!(stores, Some(1.0));
         let blocks = series.read("smg_kv_event_parentless_blocks_total", &[]);
         assert_eq!(blocks, Some(1.0));
-        assert_eq!(first_block_holders(&f, 1), [(f.row, 1)]);
+        assert_eq!(f.tables.indexed_blocks(f.row, 0), 0);
+        assert!(first_block_holders(&f, 1).is_empty());
     });
 }
 
@@ -367,7 +368,7 @@ fn first_block_holders(f: &Fixture, hash: i64) -> Vec<(WorkerId, u32)> {
 }
 
 #[test]
-fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
+fn a_parentless_store_behind_held_blocks_is_counted_and_left_out() {
     let series = Series::new();
     metrics::with_local_recorder(&series.recorder, || {
         let f = Fixture::single(Some(BLOCK_SIZE));
@@ -389,10 +390,9 @@ fn a_parentless_store_behind_held_blocks_is_counted_and_starts_a_chain() {
         );
         assert_eq!(count("smg_kv_event_parentless_stores_total"), Some(1.0));
         assert_eq!(count("smg_kv_event_parentless_blocks_total"), Some(1.0));
-        assert_eq!(f.tables.indexed_blocks(f.row, 0), 2);
-        for hash in [1, 2] {
-            assert_eq!(first_block_holders(&f, hash), [(f.row, 1)], "block {hash}");
-        }
+        assert_eq!(f.tables.indexed_blocks(f.row, 0), 1);
+        assert_eq!(first_block_holders(&f, 1), [(f.row, 1)]);
+        assert!(first_block_holders(&f, 2).is_empty());
     });
 }
 
@@ -434,9 +434,18 @@ fn blocks_declined_at_a_size_cap_are_counted_for_the_worker() {
         let over = batch([Data::Stored(forked(2_000_000, None))]);
         assert_eq!(sink.admit(f.row, 0, facts(2), &over), BatchOutcome::Applied);
         assert_eq!((count(stores), count(blocks)), (Some(1.0), Some(1.0)));
-        let orphan = batch([Data::Stored(forked(2_000_001, Some(99)))]);
+        let child_over = batch([Data::Stored(KvBlocksStored {
+            parent_block_hash: Some(1),
+            ..wide_store(2_000_001, 32)
+        })]);
         assert_eq!(
-            sink.admit(f.row, 0, facts(3), &orphan),
+            sink.admit(f.row, 0, facts(3), &child_over),
+            BatchOutcome::Applied
+        );
+        assert_eq!((count(stores), count(blocks)), (Some(2.0), Some(2.0)));
+        let orphan = batch([Data::Stored(forked(2_000_002, Some(99)))]);
+        assert_eq!(
+            sink.admit(f.row, 0, facts(4), &orphan),
             BatchOutcome::Applied
         );
         assert_eq!((count(stores), count(blocks)), (Some(2.0), Some(2.0)));
