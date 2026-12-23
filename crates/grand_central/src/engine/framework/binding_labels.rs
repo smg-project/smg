@@ -14,8 +14,12 @@ impl Engine {
         let entry = self.bindings.get_mut(at);
         debug_assert!(entry.is_some(), "binding {at} is not built");
         let Some(entry) = entry else { return };
+        #[cfg(feature = "in-process")]
+        let prev = entry.labels;
         entry.labels = mask;
         if mask == 0 {
+            #[cfg(feature = "in-process")]
+            self.move_staffed_mask(at, prev, 0);
             return;
         }
         self.seat_flags |= LABELS;
@@ -23,6 +27,7 @@ impl Engine {
         {
             // A pair draw can reach any row, so a labelled binding takes none.
             entry.pair_drawn = DrawnPair::No;
+            self.move_staffed_mask(at, prev, mask);
             let drawn = |kind| self.bindings.iter().any(|entry| entry.pair_drawn == kind);
             self.pairs_drawn_in = [drawn(DrawnPair::Two), drawn(DrawnPair::ItsPass)];
             self.pairs_drawn = self.pairs_drawn_in.contains(&true);

@@ -352,6 +352,10 @@ impl<'d> Loaded<'_, 'd> {
             }
             let r = m.records(spec, &self.clock);
             let cut = r.staff_positions(labels);
+            debug_assert!(
+                engine.staffs_mask(labels),
+                "PoolRecords keeps winners only for masks staffs_mask accepts"
+            );
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {

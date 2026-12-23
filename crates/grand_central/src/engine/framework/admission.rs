@@ -3,7 +3,7 @@
 use std::{
     any::Any,
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{hash_map::Entry as MapEntry, BTreeMap, BTreeSet},
     fmt, hint,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
@@ -4842,6 +4842,7 @@ impl Engine {
             }
         }
         self.admitted = Some(Arc::new(admitted));
+        self.rebuild_staffed_masks();
         self.count_sends();
     }
 
@@ -4865,6 +4866,7 @@ impl Engine {
     pub(crate) fn share_admitted(&mut self, whole: &Self) {
         if self.admitted.is_some() {
             self.admitted.clone_from(&whole.admitted);
+            self.rebuild_staffed_masks();
         }
     }
 
@@ -4932,17 +4934,63 @@ impl Engine {
         Some((admission, every, !any || catches, labels))
     }
 
+    fn rebuild_staffed_masks(&mut self) {
+        self.staffed_masks.clear();
+        let Some(admitted) = self.admitted.as_ref().filter(|on| on.has_load_limits()) else {
+            return;
+        };
+        for (at, entry) in self.bindings.iter().enumerate() {
+            if u32::try_from(at).is_ok_and(|at| admitted.of_binding(at).is_some()) {
+                *self.staffed_masks.entry(entry.labels).or_insert(0) += 1;
+            }
+        }
+    }
+
+    pub(super) fn move_staffed_mask(&mut self, at: usize, prev: u64, mask: u64) {
+        if prev == mask {
+            return;
+        }
+        let Some(admitted) = self.admitted.as_ref().filter(|on| on.has_load_limits()) else {
+            return;
+        };
+        if !u32::try_from(at).is_ok_and(|at| admitted.of_binding(at).is_some()) {
+            return;
+        }
+        if let MapEntry::Occupied(mut count) = self.staffed_masks.entry(prev) {
+            if *count.get() <= 1 {
+                count.remove();
+            } else {
+                *count.get_mut() -= 1;
+            }
+        }
+        *self.staffed_masks.entry(mask).or_insert(0) += 1;
+    }
+
     /// Whether staffing may run on `mask` (`0` for the whole list): true only when at least one
     /// binding with a load-limited admission carries `mask`.
     pub(crate) fn staffs_mask(&self, mask: u64) -> bool {
-        let Some(admitted) = self.admitted.as_ref().filter(|on| on.has_load_limits()) else {
-            return false;
-        };
-        self.bindings.iter().enumerate().any(|(at, entry)| {
-            entry.labels == mask
-                && u32::try_from(at).is_ok_and(|at| admitted.of_binding(at).is_some())
-        })
+        #[cfg(test)]
+        STAFFS_MASK_STEPS.with(|steps| steps.set(steps.get() + 1));
+        self.staffed_masks.contains_key(&mask)
     }
+
+    pub(crate) fn staffs_any(&self) -> bool {
+        !self.staffed_masks.is_empty()
+    }
+
+    pub(crate) fn staffs_any_label(&self) -> bool {
+        self.staffed_masks.len() > usize::from(self.staffed_masks.contains_key(&0))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STAFFS_MASK_STEPS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_staffs_mask_steps() -> usize {
+    STAFFS_MASK_STEPS.with(|steps| steps.replace(0))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

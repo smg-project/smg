@@ -679,7 +679,7 @@ fn cuts_of(
                 .collect();
             let staff_places = dedup
                 .as_deref_mut()
-                .filter(|_| engine.staffs_mask(mask))
+                .filter(|_| places.len() > 1 && engine.staffs_mask(mask))
                 .and_then(|seen| winning_positions(fixed, Some(&places), seen));
             #[cfg(feature = "in-process")]
             let bits = {
@@ -815,8 +815,7 @@ impl PoolRecords {
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
         let engine = spec.engine();
         let masks = engine.label_masks();
-        let needs_staff =
-            places.by_id().is_none() && engine.admitted().is_some_and(|on| on.has_load_limits());
+        let needs_staff = places.by_id().is_none() && engine.staffs_any();
         let mut seen = needs_staff.then(FxHashSet::default);
         let staff_whole = seen
             .as_mut()
@@ -825,7 +824,8 @@ impl PoolRecords {
         let carrying = if masks.is_empty() {
             Box::default()
         } else {
-            cuts_of(&fixed, masks, engine, seen.as_mut())
+            let dedup = seen.as_mut().filter(|_| engine.staffs_any_label());
+            cuts_of(&fixed, masks, engine, dedup)
         };
         let number = clock.next_pool();
         let states: Option<Box<[Arc<WorkerRuntime>]>> = workers

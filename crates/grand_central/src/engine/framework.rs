@@ -5685,6 +5685,8 @@ pub struct Engine {
     unasked: Box<[bool]>,
     #[cfg(feature = "in-process")]
     held_masks: Vec<u64>,
+    #[cfg(feature = "in-process")]
+    staffed_masks: FxHashMap<u64, u32>,
     set_turns: Box<[bool]>,
     #[cfg(feature = "in-process")]
     turns_a_set: bool,
@@ -7169,6 +7171,8 @@ impl Engine {
             unasked,
             #[cfg(feature = "in-process")]
             held_masks: Vec::new(),
+            #[cfg(feature = "in-process")]
+            staffed_masks: FxHashMap::default(),
             set_turns,
             #[cfg(feature = "in-process")]
             turns_a_set: false,

@@ -202,3 +202,124 @@ fn staff_positions_precomputes_winning_positions_per_cut_and_reuses_unique_cuts(
     assert_eq!(inside.staff_positions(gold), Some(&[1, 2, 3][..]));
     assert_eq!(inside.carrying(gold), [0, 1, 2, 3]);
 }
+
+fn many_mask_spec(admit_mask_one: bool, admit_default: bool) -> AppliedSpec {
+    use std::fmt::Write as _;
+
+    let labels: Vec<String> = (0..10).map(|bit| format!("k{bit}")).collect();
+    let mut bindings = String::new();
+    for mask in 1u64..1024 {
+        let chosen: Vec<&str> = labels
+            .iter()
+            .enumerate()
+            .filter(|&(bit, _)| mask & (1 << bit) != 0)
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let labels_json = serde_json::to_string(&chosen).expect("labels serialize");
+        let adm = if admit_mask_one && mask == 1 {
+            r#","admission":"batch""#
+        } else {
+            ""
+        };
+        let _ = write!(
+            bindings,
+            r#"{{"match":{{"model":"m-{mask}"}},"labels":{labels_json},"profile":"turns"{adm}}},"#
+        );
+    }
+    let default_adm = if admit_default {
+        r#","admission":"batch""#
+    } else {
+        ""
+    };
+    let _ = write!(
+        bindings,
+        r#"{{"match":{{"model":"*"}},"profile":"turns"{default_adm}}}"#
+    );
+    let view_labels = serde_json::to_string(&labels).expect("view labels serialize");
+    let text = format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{{"labels":{view_labels}}},
+        "admissions":{{"batch":{{"load_limits":{{"single":[{{"limit":2,"metrics":[{{"name":"sent.requests"}}]}}]}}}}}},
+        "profiles":{{"turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
+        "bindings":[{bindings}]}}"#
+    );
+    let doc: PolicySpec = serde_json::from_str(&text).expect("a well-formed document");
+    let catalog = StageRegistry::builtin().holding_labels();
+    AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates")
+}
+
+#[test]
+fn staff_positions_precomputes_mask_eligibility_without_quadratic_binding_scans() {
+    use crate::engine::framework::admission::take_staffs_mask_steps;
+
+    let clock = DecisionClock::new();
+    let all_labels: Vec<(String, &'static str)> = (0..10).map(|b| (format!("k{b}"), "1")).collect();
+    let all_pairs: Vec<(&str, &str)> = all_labels.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let unlabelled = [carrying(1, &[]), carrying(1, &[])];
+    let fully_labelled = [carrying(2, &all_pairs), carrying(2, &all_pairs)];
+
+    // 1. 1,023 distinct unadmitted masks + 1 load-limited default (mask 0): O(1) lookup, zero
+    // per-mask work in cuts_of whether label cuts are empty or full.
+    let default_only = many_mask_spec(false, true);
+    assert_eq!(default_only.engine().label_masks().len(), 1023);
+    assert!(default_only.engine().staffs_mask(0));
+    assert!(!default_only.engine().staffs_mask(1));
+    assert!(!default_only.engine().staffs_mask(1023));
+
+    for workers in [&unlabelled, &fully_labelled] {
+        let _ = take_staffs_mask_steps();
+        let _ = take_winning_position_runs();
+        let pool = PoolRecords::new(workers, &default_only, &clock);
+        assert_eq!(
+            take_staffs_mask_steps(),
+            1,
+            "default-only load limit must check only mask 0 in O(1)"
+        );
+        assert_eq!(take_winning_position_runs(), 1);
+        assert_eq!(pool.staff_positions(0), Some(&[1][..]));
+    }
+
+    // 2. 1,022 unadmitted masks + 1 load-limited label mask (0b1) + 1 load-limited default:
+    // empty and single-row cuts skip staffs_mask; full cuts check each mask in O(1) and hash only
+    // mask 0 and 0b1.
+    let both = many_mask_spec(true, true);
+    let one_labelled = [carrying(1, &[]), carrying(1, &[]), carrying(3, &all_pairs)];
+    for workers in [&unlabelled[..], &one_labelled[..]] {
+        let _ = take_staffs_mask_steps();
+        let _ = take_winning_position_runs();
+        let pool = PoolRecords::new(workers, &both, &clock);
+        assert_eq!(
+            take_staffs_mask_steps(),
+            1,
+            "empty and single-row label cuts must skip staffs_mask"
+        );
+        assert_eq!(take_winning_position_runs(), 1);
+        assert!(pool.staff_positions(0).is_some());
+    }
+
+    let _ = take_staffs_mask_steps();
+    let _ = take_winning_position_runs();
+    let full_cuts = PoolRecords::new(&fully_labelled, &both, &clock);
+    assert_eq!(
+        take_staffs_mask_steps(),
+        1024,
+        "full cuts must perform one O(1) lookup per mask, not scan all bindings"
+    );
+    assert_eq!(take_winning_position_runs(), 2);
+    assert_eq!(full_cuts.staff_positions(0), Some(&[1][..]));
+    assert_eq!(full_cuts.staff_positions(0b1), Some(&[1][..]));
+    assert_eq!(full_cuts.staff_positions(0b10), Some(&[0, 1][..]));
+
+    // 3. Load-limited label mask (0b1) + unadmitted default: mask 0 must not remain staffed after
+    // hold_to_labels moves the admitted binding off mask 0.
+    let label_only = many_mask_spec(true, false);
+    assert!(!label_only.engine().staffs_mask(0));
+    assert!(label_only.engine().staffs_mask(0b1));
+    let _ = take_staffs_mask_steps();
+    let _ = take_winning_position_runs();
+    let only_labelled = PoolRecords::new(&fully_labelled, &label_only, &clock);
+    assert_eq!(take_staffs_mask_steps(), 1024);
+    assert_eq!(take_winning_position_runs(), 1);
+    assert_eq!(only_labelled.staff_positions(0), None);
+    assert_eq!(only_labelled.staff_positions(0b1), Some(&[1][..]));
+}
