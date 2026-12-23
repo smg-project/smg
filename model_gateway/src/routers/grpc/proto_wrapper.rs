@@ -752,19 +752,21 @@ struct FrameCounts {
 
 #[derive(Clone, Copy, Default)]
 struct ChoiceTokens {
-    chunk_tokens: u32,
+    chunk_tokens: Option<u32>,
     chunk_reported: u32,
     completed: Option<u32>,
+    error_complete: bool,
     cached: u32,
 }
 
 impl ChoiceTokens {
     #[inline(always)]
     fn output(self, is_delta: bool) -> u32 {
-        match (is_delta, self.completed) {
-            (true, c) => self.chunk_tokens.max(c.unwrap_or(0)),
-            (false, Some(n)) => n,
-            (false, None) => self.chunk_tokens.max(self.chunk_reported),
+        match (is_delta, self.chunk_tokens, self.completed) {
+            (true, Some(n), _) if !self.error_complete => n,
+            (true, chunks, c) => chunks.unwrap_or(0).max(c.unwrap_or(0)),
+            (false, _, Some(n)) => n,
+            (false, chunks, None) => chunks.unwrap_or(0).max(self.chunk_reported),
         }
     }
 }
@@ -823,15 +825,18 @@ impl CountedEnd {
         };
         if let Some(reported) = f.chunk_reported {
             c.cached = f.cached;
-            c.chunk_tokens = c.chunk_tokens.saturating_add(f.tokens);
+            c.chunk_tokens = Some(c.chunk_tokens.unwrap_or(0).saturating_add(f.tokens));
             c.chunk_reported = c.chunk_reported.max(reported);
         } else {
             if update_cached {
                 c.cached = 0;
             }
             if !err || f.tokens != 0 {
+                c.error_complete |= err;
                 c.completed = Some(if err {
-                    f.tokens.max(c.chunk_tokens).max(c.chunk_reported)
+                    f.tokens
+                        .max(c.chunk_tokens.unwrap_or(0))
+                        .max(c.chunk_reported)
                 } else {
                     c.completed.unwrap_or(0).saturating_add(f.tokens)
                 });

@@ -1635,7 +1635,7 @@ async fn an_empty_delta_chunk_before_an_error_complete_charges_the_completes_tok
     drop((stream, guard));
     assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
 
-    for complete_tokens in [1, 3] {
+    for complete_tokens in [1, 3, 99] {
         let (heard, guard, end) = heard_request();
         read_through(
             end,
