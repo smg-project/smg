@@ -1126,6 +1126,161 @@ fn deepseek_v32_direct_spans_seeded_multiturn_tools_parity() {
 }
 
 #[test]
+fn resolve_drop_thinking_small_map_matches_value_get_across_shapes_and_threshold() {
+    use crate::encoders::{deepseek_v32::tests::padded_obj, SMALL_OBJECT_MAX};
+
+    fn ref_drop_thinking(messages: &[Value], request_tools: Option<&[Value]>) -> bool {
+        request_tools.is_none_or(<[_]>::is_empty)
+            && !messages.iter().any(|m| {
+                m.get("role").and_then(|r| r.as_str()) == Some("system")
+                    && m.get("tools")
+                        .and_then(|t| t.as_array())
+                        .is_some_and(|arr| !arr.is_empty())
+            })
+    }
+
+    let tool = json!({"type": "function", "function": {"name": "f"}});
+
+    // Exact lookup counts pin both `"role"` and `"tools"` on `small_map::get` at the threshold.
+    let msg6 = padded_obj(
+        &[("role", json!("system")), ("tools", json!([tool]))],
+        SMALL_OBJECT_MAX,
+    );
+    crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
+    crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
+    let got6 = resolve_drop_thinking(std::slice::from_ref(&msg6), None);
+    assert_eq!(got6, ref_drop_thinking(std::slice::from_ref(&msg6), None));
+    assert!(!got6);
+    assert_eq!(
+        (
+            crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
+            crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
+        ),
+        (2, 0)
+    );
+
+    let msg7 = padded_obj(
+        &[("role", json!("system")), ("tools", json!([tool]))],
+        SMALL_OBJECT_MAX + 1,
+    );
+    crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
+    crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
+    let got7 = resolve_drop_thinking(std::slice::from_ref(&msg7), None);
+    assert_eq!(got7, ref_drop_thinking(std::slice::from_ref(&msg7), None));
+    assert!(!got7);
+    assert_eq!(
+        (
+            crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
+            crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
+        ),
+        (0, 2)
+    );
+
+    let sys6_empty = padded_obj(
+        &[("role", json!("system")), ("tools", json!([]))],
+        SMALL_OBJECT_MAX,
+    );
+    let user6_tools = padded_obj(
+        &[("role", json!("user")), ("tools", json!([tool]))],
+        SMALL_OBJECT_MAX,
+    );
+    let wide_sys_tools = padded_obj(&[("role", json!("system")), ("tools", json!([tool]))], 10);
+    let wide_sys_empty = padded_obj(&[("role", json!("system")), ("tools", json!([]))], 10);
+    let wide_sys_null = padded_obj(&[("role", json!("system")), ("tools", json!(null))], 10);
+    let wide_user_tools = padded_obj(&[("role", json!("user")), ("tools", json!([tool]))], 10);
+    let null_role = padded_obj(
+        &[("role", json!(null)), ("tools", json!([tool]))],
+        SMALL_OBJECT_MAX,
+    );
+
+    struct Case<'a> {
+        label: &'a str,
+        msgs: Vec<Value>,
+        req_tools: Option<&'a [Value]>,
+    }
+
+    let cases = [
+        Case {
+            label: "sys_tools_index_0",
+            msgs: vec![msg6.clone()],
+            req_tools: None,
+        },
+        Case {
+            label: "sys_tools_mid_with_non_objects",
+            msgs: vec![
+                json!(null),
+                json!([1, 2]),
+                json!("raw"),
+                json!(42),
+                wide_sys_tools.clone(),
+            ],
+            req_tools: None,
+        },
+        Case {
+            label: "sys_empty_then_user_tools_wide",
+            msgs: vec![wide_sys_empty.clone(), wide_user_tools.clone()],
+            req_tools: None,
+        },
+        Case {
+            label: "user_tools_then_sys_empty_wide",
+            msgs: vec![wide_user_tools.clone(), wide_sys_empty.clone()],
+            req_tools: None,
+        },
+        Case {
+            label: "sys_empty_then_user_tools_small",
+            msgs: vec![sys6_empty.clone(), user6_tools.clone()],
+            req_tools: None,
+        },
+        Case {
+            label: "user_tools_then_sys_empty_small",
+            msgs: vec![user6_tools, sys6_empty],
+            req_tools: None,
+        },
+        Case {
+            label: "sys_empty_tools",
+            msgs: vec![wide_sys_empty],
+            req_tools: None,
+        },
+        Case {
+            label: "sys_null_tools",
+            msgs: vec![wide_sys_null],
+            req_tools: None,
+        },
+        Case {
+            label: "user_with_tools",
+            msgs: vec![wide_user_tools],
+            req_tools: None,
+        },
+        Case {
+            label: "null_role_with_tools",
+            msgs: vec![null_role],
+            req_tools: None,
+        },
+        Case {
+            label: "non_objects_only",
+            msgs: vec![json!(null), json!([]), json!("x")],
+            req_tools: None,
+        },
+        Case {
+            label: "request_tools_override",
+            msgs: vec![json!({"role": "user", "content": "hi"})],
+            req_tools: Some(std::slice::from_ref(&tool)),
+        },
+        Case {
+            label: "empty_request_tools",
+            msgs: vec![json!({"role": "user", "content": "hi"})],
+            req_tools: Some(&[]),
+        },
+    ];
+
+    for case in &cases {
+        let want = ref_drop_thinking(&case.msgs, case.req_tools);
+        let got = resolve_drop_thinking(&case.msgs, case.req_tools);
+        assert_eq!(got, want, "{}", case.label);
+    }
+}
+
+#[test]
 fn deepseek_v32_tools_keep_earlier_developer_turn_and_isolate_schema_controls() {
     let v32 = v32_like(&ADDED);
     let lookalike_tool = json!({

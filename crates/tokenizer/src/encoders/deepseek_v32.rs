@@ -2618,6 +2618,369 @@ pub(crate) mod tests {
         );
     }
 
+    pub(crate) fn padded_obj(entries: &[(&str, Value)], total_keys: usize) -> Value {
+        let mut map = serde_json::Map::new();
+        let pad = total_keys.saturating_sub(entries.len());
+        for i in 0..pad {
+            map.insert(format!("pad_{i}"), json!(i));
+        }
+        for (k, v) in entries {
+            map.insert((*k).to_owned(), v.clone());
+        }
+        assert_eq!(map.len(), total_keys);
+        Value::Object(map)
+    }
+
+    fn count_lookups<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+        crate::small_map::LINEAR_LOOKUPS.with(|n| n.set(0));
+        crate::small_map::HASHED_LOOKUPS.with(|n| n.set(0));
+        let out = f();
+        (
+            out,
+            crate::small_map::LINEAR_LOOKUPS.with(std::cell::Cell::get),
+            crate::small_map::HASHED_LOOKUPS.with(std::cell::Cell::get),
+        )
+    }
+
+    #[test]
+    fn deepseek_v32_field_lookups_match_value_get_at_threshold_and_non_objects() {
+        let cap = crate::encoders::SMALL_OBJECT_MAX;
+        let tool = json!({
+            "type": "function",
+            "function": {"name": "lookup", "description": "d", "parameters": {"type": "object"}}
+        });
+
+        let sys6 = padded_obj(&[("role", json!("system")), ("content", json!("S6"))], cap);
+        let sys7 = padded_obj(
+            &[("role", json!("system")), ("content", json!("S7"))],
+            cap + 1,
+        );
+
+        // Pin exact lookup counts per site at cap (linear) and cap + 1 (hashed).
+        for (n, want_lin, want_hash) in [(cap, 1, 0), (cap + 1, 0, 1)] {
+            let tc_args = padded_obj(
+                &[("name", json!("f")), ("arguments", json!("{\"k\":1}"))],
+                n,
+            );
+            let (res, lin, hash) = count_lookups(|| encode_arguments_to_dsml(&tc_args));
+            assert!(res.unwrap().contains("name=\"k\" string=\"false\">1<"));
+            assert_eq!((lin, hash), (want_lin, want_hash), "encode_arguments n={n}");
+
+            let asst = padded_obj(
+                &[
+                    ("role", json!("assistant")),
+                    ("content", json!("")),
+                    (
+                        "tool_calls",
+                        json!([padded_obj(&[("id", json!("c1")), ("name", json!("f"))], n)]),
+                    ),
+                ],
+                n,
+            );
+            let tr = padded_obj(
+                &[
+                    ("role", json!("tool")),
+                    ("tool_call_id", json!("c1")),
+                    ("content", json!("r")),
+                ],
+                n,
+            );
+            let pair = [asst.clone(), tr.clone()];
+            let (cnt, lin, hash) = count_lookups(|| tool_run_call_count(1, &pair));
+            assert_eq!(cnt.unwrap(), 1);
+            assert_eq!(
+                (lin, hash),
+                (want_lin * 2, want_hash * 2),
+                "tool_run_call_count n={n}"
+            );
+
+            let (_, lin, hash) = count_lookups(|| ordered_tool_run(1, 2, &pair));
+            assert_eq!(
+                (lin, hash),
+                (want_lin * 6, want_hash * 6),
+                "ordered_tool_run n={n}"
+            );
+
+            let turn = Turn {
+                index: 0,
+                msg: &asst,
+                role: "assistant",
+                content: "",
+                tools: None,
+                response_format: None,
+                tool_calls: Some(vec![padded_obj(
+                    &[("name", json!("f")), ("arguments", json!("{\"a\":2}"))],
+                    n,
+                )]),
+                reasoning_content: "",
+            };
+            let mut sink = SpanPrompt::with_capacity(64, 4);
+            let (res, lin, hash) = count_lookups(|| render_assistant(&mut sink, &turn, false));
+            res.unwrap();
+            assert!(sink.text().contains("invoke name=\"f\""));
+            assert!(sink.text().contains("name=\"a\" string=\"false\">2<"));
+            assert_eq!(
+                (lin, hash),
+                (want_lin * 2, want_hash * 2),
+                "render_assistant n={n}"
+            );
+        }
+
+        // Pin `first_is_system` in `render_into`: adding 2-key `request_tools` on `[sys7]` adds
+        // exactly +1 hashed lookup for `messages.first().and_then(|m| field(m, "role"))`.
+        let (_, _, hash_no_tools) = count_lookups(|| {
+            render_spans(
+                std::slice::from_ref(&sys7),
+                None,
+                ThinkingMode::Chat,
+                &EncodeParams::default(),
+                0,
+            )
+            .unwrap()
+        });
+        let (_, _, hash_with_tools) = count_lookups(|| {
+            render_spans(
+                std::slice::from_ref(&sys7),
+                Some(std::slice::from_ref(&tool)),
+                ThinkingMode::Chat,
+                &EncodeParams::default(),
+                0,
+            )
+            .unwrap()
+        });
+        assert_eq!(hash_with_tools - hash_no_tools, 1);
+
+        let (_, lin_no_tools, _) = count_lookups(|| {
+            render_spans(
+                std::slice::from_ref(&sys6),
+                None,
+                ThinkingMode::Chat,
+                &EncodeParams::default(),
+                0,
+            )
+            .unwrap()
+        });
+        let (_, lin_with_tools, hash_sys6) = count_lookups(|| {
+            render_spans(
+                std::slice::from_ref(&sys6),
+                Some(std::slice::from_ref(&tool)),
+                ThinkingMode::Chat,
+                &EncodeParams::default(),
+                0,
+            )
+            .unwrap()
+        });
+        assert_eq!(hash_sys6, 0);
+        assert!(lin_with_tools > lin_no_tools);
+
+        // Wide leading system message with request tools must not emit a duplicate system turn.
+        let wide_convo = [
+            sys7,
+            user("go"),
+            padded_obj(
+                &[
+                    ("role", json!("assistant")),
+                    ("content", json!("")),
+                    (
+                        "tool_calls",
+                        json!([padded_obj(
+                            &[
+                                ("id", json!("k1")),
+                                ("type", json!("function")),
+                                (
+                                    "function",
+                                    padded_obj(
+                                        &[
+                                            ("name", json!("lookup")),
+                                            ("arguments", json!("{\"q\":1}")),
+                                        ],
+                                        cap + 1,
+                                    ),
+                                ),
+                            ],
+                            cap + 1,
+                        )]),
+                    ),
+                ],
+                cap + 1,
+            ),
+            padded_obj(
+                &[
+                    ("role", json!("tool")),
+                    ("tool_call_id", json!("k1")),
+                    ("content", json!("ok")),
+                ],
+                cap + 1,
+            ),
+        ];
+        let rendered = render_spans(
+            &wide_convo,
+            Some(std::slice::from_ref(&tool)),
+            ThinkingMode::Chat,
+            &EncodeParams::default(),
+            0,
+        )
+        .expect("wide conversation renders")
+        .0
+        .into_text();
+        assert!(rendered.starts_with("<｜begin▁of▁sentence｜>S7\n\n## Tools"));
+        assert!(rendered.contains("invoke name=\"lookup\""));
+        assert!(rendered.contains("name=\"q\" string=\"false\">1<"));
+        assert!(rendered.contains("<result>ok</result>"));
+
+        // Non-objects return None and null-valued keys return Some(&Value::Null), matching Value::get.
+        for odd in [
+            json!(null),
+            json!([1, 2]),
+            json!("text"),
+            json!({"role": null, "tool_calls": null}),
+        ] {
+            assert_eq!(field(&odd, "role"), odd.get("role"), "{odd:?}");
+            assert_eq!(field(&odd, "tool_calls"), odd.get("tool_calls"), "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn deepseek_v32_tool_call_id_and_arguments_cover_nested_wide_and_missing() {
+        let cap = crate::encoders::SMALL_OBJECT_MAX;
+        fn ref_tool_call_id(tc: &Value) -> &str {
+            tc.get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| tc.get("function")?.get("id")?.as_str())
+                .unwrap_or("")
+        }
+
+        for (n, want_lin, want_hash) in [(cap, 1, 0), (cap + 1, 0, 1)] {
+            let both_non_empty = padded_obj(
+                &[
+                    ("id", json!("top")),
+                    ("function", padded_obj(&[("id", json!("nested"))], n)),
+                ],
+                n,
+            );
+            let (id, lin, hash) = count_lookups(|| tool_call_id(&both_non_empty));
+            assert_eq!(id, ref_tool_call_id(&both_non_empty), "both n={n}");
+            assert_eq!(id, "top", "top-level id wins over function.id at n={n}");
+            assert_eq!((lin, hash), (want_lin, want_hash), "top id road n={n}");
+
+            let nested_only = padded_obj(
+                &[
+                    ("id", json!("")),
+                    ("function", padded_obj(&[("id", json!("nest"))], n)),
+                ],
+                n,
+            );
+            let (id, lin, hash) = count_lookups(|| tool_call_id(&nested_only));
+            assert_eq!(id, ref_tool_call_id(&nested_only), "nested n={n}");
+            assert_eq!(id, "nest");
+            assert_eq!(
+                (lin, hash),
+                (want_lin * 3, want_hash * 3),
+                "nested fallback road n={n}"
+            );
+        }
+
+        let top_empty_nested = json!({"id": "top", "function": {"id": ""}});
+        let null_top_nested = padded_obj(
+            &[
+                ("id", json!(null)),
+                ("function", padded_obj(&[("id", json!("nest6"))], cap)),
+            ],
+            cap,
+        );
+        let non_obj_fn = json!({"id": "", "function": "not_an_object"});
+        for tc in [
+            top_empty_nested,
+            null_top_nested,
+            non_obj_fn,
+            json!(null),
+            json!([]),
+        ] {
+            assert_eq!(tool_call_id(&tc), ref_tool_call_id(&tc), "{tc:?}");
+        }
+
+        let msgs = [
+            user("reorder"),
+            padded_obj(
+                &[
+                    ("role", json!("assistant")),
+                    ("content", json!("")),
+                    (
+                        "tool_calls",
+                        json!([
+                            padded_obj(
+                                &[
+                                    ("id", json!("")),
+                                    (
+                                        "function",
+                                        padded_obj(
+                                            &[
+                                                ("id", json!("n1")),
+                                                ("name", json!("f1")),
+                                                ("arguments", json!("{\"a\":1}")),
+                                            ],
+                                            cap + 1,
+                                        ),
+                                    ),
+                                ],
+                                cap + 1,
+                            ),
+                            padded_obj(
+                                &[
+                                    ("id", json!("n2")),
+                                    ("function", padded_obj(&[("name", json!("f2"))], cap + 1),),
+                                ],
+                                cap + 1,
+                            ),
+                        ]),
+                    ),
+                ],
+                cap + 1,
+            ),
+            tool_result(Some("n2"), "res2"),
+            tool_result(Some("n1"), "res1"),
+        ];
+        let out = encode_messages(&msgs, ThinkingMode::Chat, &EncodeParams::default())
+            .expect("wide tool call reorder renders");
+        assert!(out.contains("<result>res1</result>\n<result>res2</result>"));
+        assert!(out.contains("invoke name=\"f1\""));
+        assert!(out.contains("name=\"a\" string=\"false\">1<"));
+        assert!(out.contains("<｜DSML｜invoke name=\"f2\">\n\n</｜DSML｜invoke>"));
+
+        for n in [cap, cap + 1] {
+            let missing_args = padded_obj(&[("name", json!("f"))], n);
+            let null_args = padded_obj(&[("name", json!("f")), ("arguments", json!(null))], n);
+            let str_args = padded_obj(
+                &[("name", json!("f")), ("arguments", json!("{\"k\":\"v\"}"))],
+                n,
+            );
+            let obj_args = padded_obj(&[("name", json!("f")), ("arguments", json!({"k": 2}))], n);
+            assert_eq!(
+                encode_arguments_to_dsml(&missing_args).unwrap(),
+                "",
+                "missing n={n}"
+            );
+            assert_eq!(
+                encode_arguments_to_dsml(&null_args).unwrap(),
+                "",
+                "null n={n}"
+            );
+            assert!(
+                encode_arguments_to_dsml(&str_args)
+                    .unwrap()
+                    .contains("name=\"k\" string=\"true\">v<"),
+                "str n={n}"
+            );
+            assert!(
+                encode_arguments_to_dsml(&obj_args)
+                    .unwrap()
+                    .contains("name=\"k\" string=\"false\">2<"),
+                "obj n={n}"
+            );
+        }
+    }
+
     #[test]
     fn thinking_drop_reorders_joined_runs_and_preserves_error_indices() {
         let split_by_developer = [
