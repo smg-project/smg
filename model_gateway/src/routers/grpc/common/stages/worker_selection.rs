@@ -16416,6 +16416,7 @@ mod tests {
             field_layouts: EncoderFieldLayouts::default(),
             keep_on_cpu_keys: vec![],
             encoder_input_key: None,
+            video_timestamps: None,
         }])
         .unwrap()
     }

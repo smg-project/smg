@@ -56,6 +56,7 @@ use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
 use crate::{
+    config::policy_document::extend_refusal_headers,
     middleware::{
         scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, sse_keepalive,
         ReportedRefusal,
@@ -1785,9 +1786,7 @@ fn admission_error(
     let status = block.map_or(StatusCode::TOO_MANY_REQUESTS, RefusalBlock::status);
     let mut response = error::create_error(status, code, message);
     if let Some(block) = block {
-        response
-            .headers_mut()
-            .extend(block.headers().iter().cloned());
+        extend_refusal_headers(response.headers_mut(), block);
     }
     spec_refusal(response, retry_after)
 }
