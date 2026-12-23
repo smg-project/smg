@@ -2612,17 +2612,16 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Write refreshed model cards if `worker` is still the current handle; `false` when it is not
     /// or the cards are unchanged.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
+        // Compared behind the gate: an atomic batch can take back the cards that this call matches.
+        let _drain = DrainPromotionsGuard::new(self);
+        let _write = self.atomic_gate.enter_write();
         if worker.models() == models {
-            let _drain = DrainPromotionsGuard::new(self);
-            let _write = self.atomic_gate.enter_write();
             let publication = self.global_routing_update.lock();
             if publication.cards_changed && !publication.atomic_batch {
                 self.publish_global(publication);
             }
             return false;
         }
-        let _drain = DrainPromotionsGuard::new(self);
-        let _write = self.atomic_gate.enter_write();
         let empty = {
             let mut edge = self.hold_overload_edge();
             if !self.is_current_handle(worker) {

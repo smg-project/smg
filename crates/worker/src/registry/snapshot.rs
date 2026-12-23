@@ -28,8 +28,8 @@ type RanksByUrl = FxHashMap<Box<str>, Box<[Arc<dyn Worker>]>>;
 /// whether they are providerless workers whose card names that provider. A router that takes
 /// `None` takes such workers too.
 type ProviderGroup = ((WorkerType, Wire), Option<ProviderType>, bool);
-/// Provider groups in order of first appearance. A request judges each group once and reads none
-/// of its workers.
+/// Provider groups in order of first appearance. A request judges each group by its key alone and
+/// reads no worker of a group it refuses.
 type ProviderGroups = Vec<(ProviderGroup, Vec<Arc<dyn Worker>>)>;
 
 const PAIRED_UNPINNED: u8 = 1;
@@ -830,10 +830,11 @@ impl RoutingSnapshot {
         self.several_models
     }
 
-    /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)` from the fleet
-    /// provider index, or `None` on a per-model snapshot built without [`Self::of_fleet`]. When
-    /// the filtered fleet spans multiple providers, keeps workers `takes` accepts by effective
-    /// provider (plus providerless workers when `takes(None)` holds).
+    /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
+    /// per-model snapshot built without [`Self::of_fleet`]. The router filter applies only when
+    /// the filtered workers' default providers differ or a worker with a default has a card for
+    /// another provider (a providerless worker's cards never count); it then keeps workers `takes`
+    /// accepts by effective provider, plus providerless workers when `takes(None)` holds.
     pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
         &'a self,
         model_id: &str,

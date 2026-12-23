@@ -2455,6 +2455,57 @@ fn an_unchanged_refresh_leaves_an_atomic_batch_to_publish_at_its_end() {
 }
 
 #[test]
+fn a_refresh_that_waited_for_an_atomic_batch_writes_cards_that_the_batch_took_back() {
+    use std::{thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = ready_worker("http://batch-takes-back:8000", "old-model");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let old = vec![ModelCard::new("old-model")];
+    let new = vec![ModelCard::new("old-model"), ModelCard::new("new-model")];
+
+    let (started, at_start) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::scope(|scope| {
+        let other = registry.batch_membership_atomic(2, || {
+            assert!(registry.refresh_models(&worker, new.clone()));
+            let other = scope.spawn(|| {
+                started.send(()).expect("the batch's thread listens");
+                let wrote = registry.refresh_models(&worker, new.clone());
+                let _ = done_tx.send(());
+                wrote
+            });
+            at_start
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the other thread starts");
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "a refresh on another thread must wait for the atomic batch"
+            );
+            assert!(registry.refresh_models(&worker, old.clone()));
+            other
+        });
+        assert!(
+            other.join().expect("the other refresh finishes"),
+            "a refresh that waited for the batch must write its cards: the batch took them back"
+        );
+    });
+    let serving_new = registry
+        .global_generation()
+        .eligible_for_model(
+            "new-model",
+            (None, None, None),
+            None::<fn(Option<&ProviderType>) -> bool>,
+        )
+        .expect("fleet snapshot carries provider index")
+        .count();
+    assert_eq!(
+        serving_new, 1,
+        "the fleet index serves the cards of the refresh that waited"
+    );
+}
+
+#[test]
 fn atomic_batch_publishes_replacements_and_model_moves_once_at_end() {
     let registry = WorkerRegistry::<Counted>::new();
     let old_a = ready_worker("http://a:8000", "m");
