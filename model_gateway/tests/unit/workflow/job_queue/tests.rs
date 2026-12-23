@@ -4043,7 +4043,10 @@ async fn delete_removes_completed_data_parallel_post_ranks_hidden_by_failed_star
         .await
         .expect("DELETE succeeds");
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Wait on real time from here: the removal's cache purge waits for a permit that every test of
+    // this process shares, and on the paused clock that wait lets the clock leap past any bound.
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(30), async {
         while queue.job_in_flight(url) || QueueTest::kept_for(&queue, url) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -4325,7 +4328,9 @@ async fn delete_during_partial_dp_rank_registration_removes_both_ranks() {
     // Let the registration step write rank 1 and finish.
     allow_rank1_tx.send(()).unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Real time from here too: the cleanup removal's cache purge waits for a process-wide permit.
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(30), async {
         while queue.job_in_flight(url) || QueueTest::kept_for(&queue, url) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

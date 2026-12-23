@@ -2,7 +2,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     time::Duration,
@@ -3075,4 +3075,143 @@ async fn workflow_context_attempt_stays_isolated_across_parallel_steps() {
     assert_eq!(state.status, WorkflowStatus::Completed);
     assert_eq!(*seen_fast.lock().unwrap(), vec![1, 1]);
     assert_eq!(*seen_slow.lock().unwrap(), vec![1, 2, 2, 3]);
+}
+
+/// Its armed `load` releases the held step, then sleeps before it returns the state it read. A
+/// paused clock moves only once every task waits, so the caller gets a `Running` read of a run
+/// that has completed, with the clock past the sleep.
+#[derive(Clone)]
+struct CompletesAfterTheRead {
+    inner: InMemoryStore<TestWorkflowData>,
+    armed: Arc<AtomicBool>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl StateStore<TestWorkflowData> for CompletesAfterTheRead {
+    async fn save(&self, state: WorkflowState<TestWorkflowData>) -> WorkflowResult<()> {
+        self.inner.save(state).await
+    }
+
+    async fn load(
+        &self,
+        instance_id: WorkflowInstanceId,
+    ) -> WorkflowResult<WorkflowState<TestWorkflowData>> {
+        let read = self.inner.load(instance_id).await;
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.release.notify_one();
+            sleep(Duration::from_millis(100)).await;
+        }
+        read
+    }
+
+    async fn update<F>(&self, instance_id: WorkflowInstanceId, f: F) -> WorkflowResult<()>
+    where
+        F: FnOnce(&mut WorkflowState<TestWorkflowData>) + Send,
+    {
+        self.inner.update(instance_id, f).await
+    }
+
+    async fn delete(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<()> {
+        self.inner.delete(instance_id).await
+    }
+
+    async fn list_active(&self) -> WorkflowResult<Vec<WorkflowState<TestWorkflowData>>> {
+        self.inner.list_active().await
+    }
+
+    async fn list_all(&self) -> WorkflowResult<Vec<WorkflowState<TestWorkflowData>>> {
+        self.inner.list_all().await
+    }
+
+    async fn is_cancelled(&self, instance_id: WorkflowInstanceId) -> WorkflowResult<bool> {
+        self.inner.is_cancelled(instance_id).await
+    }
+
+    async fn cleanup_old_workflows(&self, ttl: Duration) -> usize {
+        self.inner.cleanup_old_workflows(ttl).await
+    }
+
+    async fn get_context(
+        &self,
+        instance_id: WorkflowInstanceId,
+    ) -> WorkflowResult<WorkflowContext<TestWorkflowData>> {
+        self.inner.get_context(instance_id).await
+    }
+
+    async fn cleanup_if_terminal(&self, instance_id: WorkflowInstanceId) -> bool {
+        self.inner.cleanup_if_terminal(instance_id).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hooked_wait_that_times_out_leaves_a_completion_it_did_not_read() {
+    let running = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let armed = Arc::new(AtomicBool::new(false));
+    let engine: WorkflowEngine<TestWorkflowData, CompletesAfterTheRead> =
+        WorkflowEngine::with_store(CompletesAfterTheRead {
+            inner: InMemoryStore::new(),
+            armed: Arc::clone(&armed),
+            release: Arc::clone(&release),
+        });
+    let workflow = WorkflowDefinition::new("completes_after_the_read", "Completes After The Read")
+        .add_step(StepDefinition::new(
+            "held",
+            "Held",
+            Arc::new(HeldSucceedingStep {
+                running: Arc::clone(&running),
+                release,
+            }),
+        ));
+    let workflow_id = workflow.id.clone();
+    engine.register_workflow(workflow).unwrap();
+    let instance_id = engine
+        .start_workflow(workflow_id, TestWorkflowData::default())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), running.notified())
+        .await
+        .expect("the held step runs");
+
+    armed.store(true, Ordering::SeqCst);
+    let hook_calls = AtomicU32::new(0);
+    let timed_out = engine
+        .wait_for_terminal_state_with(instance_id, "short", Duration::from_millis(50), |_| {
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        timed_out.contains("timeout"),
+        "expected a timeout, got {timed_out}"
+    );
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        0,
+        "the timed-out wait read no completion to hand to on_completed"
+    );
+    let left = engine
+        .get_status(instance_id)
+        .await
+        .expect("a timed-out wait must leave the state of a run that completed after its read");
+    assert_eq!(left.status, WorkflowStatus::Completed);
+
+    let state = engine
+        .wait_for_terminal_state_with(instance_id, "next", Duration::from_secs(5), |read| {
+            assert_eq!(read.status, WorkflowStatus::Completed);
+            hook_calls.fetch_add(1, Ordering::SeqCst);
+        })
+        .await
+        .expect("the next waiter reads the completion");
+    assert_eq!(state.status, WorkflowStatus::Completed);
+    assert_eq!(
+        hook_calls.load(Ordering::SeqCst),
+        1,
+        "the next waiter runs on_completed once before it removes the state"
+    );
+    assert!(matches!(
+        engine.get_status(instance_id).await,
+        Err(WorkflowError::NotFound(_))
+    ));
 }

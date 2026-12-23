@@ -642,8 +642,8 @@ impl JobHost for AppContext {
                         queue.mark_registration_completed(id);
                     }
                 };
-                // A POST's wait ends at the job's own deadline: the engine's timeout reclaims a
-                // state that has just ended, and the cancel below needs it.
+                // A POST's wait ends at the job's own deadline, told apart from an error of the
+                // engine's wait: only the deadline cancels the run below.
                 let waited = if create_only {
                     tokio::time::timeout(
                         timeout_duration,

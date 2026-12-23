@@ -4841,6 +4841,18 @@ async fn displaced_superseded_removal_is_pruned_when_newer_registration_succeeds
     .expect("B finishes and releases live_regs");
 
     drop(claim_y);
+    assert_eq!(
+        queue.status_claims.slots.get(key).map(|s| s.id),
+        Some(claim_x.claim_id),
+        "dropping Y must restore X as the slot owner while pruning only superseded R"
+    );
+    let restored = queue
+        .get_status(key)
+        .expect("dropping Y must restore X's pending Update status");
+    assert_eq!(
+        (restored.job_type.as_str(), restored.status.as_str()),
+        ("Update", "pending")
+    );
     drop(claim_x);
     assert!(
         queue.get_status(key).is_none(),
