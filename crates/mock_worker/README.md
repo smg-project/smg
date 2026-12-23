@@ -1456,31 +1456,40 @@ refuses `0`. For a model whose first generated token is hidden (for example a
 reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
 `--chat-template-kwargs '{"enable_thinking":false}'`.
 
-With `--decode-batches <B1,B2,...>` (at least two distinct positive batch sizes)
-and `--decode-tokens <N>` (default `64`, minimum `4`), `calibrate` also measures
-the decode step time against batch size and writes `decode_table_vs_batch_ms`
-(omitting `decode_fit_vs_utilisation_ms` when the table is written; without
-`--decode-batches`, the decode sweep does not run and output is unchanged). For
-each batch size `b`, it runs up to `--repeats` waves of `b` concurrent streaming
-requests with unique 16-word prompts (no prefix hit) and `max_tokens` set to
-`--decode-tokens`, adding up to `repeats * sum(decode_batches)` requests in
-total. Each repeat takes the median inter-token interval strictly inside the
-overlap window where all `b` streams are decoding together (`[max(first_token),
-min(last_token)]`, requiring at least one complete interval per stream), scaling
-chunk gaps by `usage.completion_tokens / visible_chunks` so multi-token chunks
-report per-token time (falling back to one token per chunk with a stderr note
-when `usage` is absent), and takes the median across repeats. Because only
-differences between token timestamps on the same stream are used, constant
-client or network delay cancels out. Any batch size above the endpoint's running
-limit either fails the overlap check or fails a wave with an HTTP, timeout, or
-stream error; in either case that batch size is left out with a stderr note (a
-failed wave drains its in-flight requests and skips remaining repeats of that
-batch size, while keeping the prefill sweep and continuing to the next batch
-size) rather than aborting the run or writing a point measured at lower
-concurrency. If fewer than two batch sizes survive (or fewer than two distinct
-prefill lengths were measured), `decode_table_vs_batch_ms` is omitted with a
-stderr note and the default decode polynomial is kept so the file still loads
-with `--timing fit:`.
+With `--decode-batches <B1,B2,...>` (at least two distinct integers in
+`1..=4096`, requiring at least two distinct `--lengths`) and `--decode-tokens
+<N>` (default `64`, minimum `4`), `calibrate` also measures the decode step time
+against batch size and writes `decode_table_vs_batch_ms` (omitting
+`decode_fit_vs_utilisation_ms` when the table is written; without
+`--decode-batches`, the decode sweep does not run and output is unchanged).
+Point `--endpoint` directly at one idle engine: behind a router over `N`
+workers, the `b` streams split across engines so each decodes roughly `b / N`
+streams while the row is still labeled `b`, and a buffering proxy that delivers
+a stream in a few large bursts yields a coarse estimate (a single burst yields
+none). For each batch size `b`, `calibrate` runs up to `--repeats` waves of `b`
+concurrent streaming requests with unique 16-word prompts (no prefix hit) and
+`max_tokens` set to `--decode-tokens`, adding up to `repeats *
+sum(decode_batches)` requests in total. Each body wake-up drains everything
+ready into one timed burst `(time, visible_events)`. Within each repeat, the
+overlap window is `[max(first_burst), min(last_burst)]`; each stream requires at
+least two bursts inside that window (and known `completion_tokens >= 2`) and
+computes its window mean `(last_inside - first_inside) / (later_inside_events *
+completion_tokens / total_visible_events)` (falling back to one token per
+visible event with a stderr note when `usage` is absent). The repeat takes the
+median across streams, and the batch takes the median across repeats — that
+median across repeats is what absorbs a single slow pass (fewer than 3 repeats
+gives no such protection). Because only burst-time differences on the same
+stream are used, constant client or network delay cancels out. Any batch size
+above the endpoint's running limit either fails the overlap check or fails a
+wave with an HTTP, timeout, or stream error; in either case that batch size is
+left out with a stderr note stating the cause (a failed wave drains its
+in-flight requests and skips remaining repeats of that batch size, while keeping
+the prefill sweep and continuing to the next batch size) rather than writing a
+point measured at lower concurrency. If fewer than two batch sizes survive (or
+fewer than two distinct uncached prefill lengths were measured), `calibrate`
+still writes the file with the prefill table and the default decode polynomial
+so it loads with `--timing fit:`, then exits non-zero with a message naming the
+cause and stating that the file holds no `decode_table_vs_batch_ms`.
 
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
