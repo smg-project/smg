@@ -4,7 +4,9 @@ use std::{collections::VecDeque, mem, sync::Arc, time::Instant};
 
 use rustc_hash::FxHashMap;
 
-use super::{turn::FileWaiters, FirstSaid, Key};
+use super::{note_w, FileWaiters, FirstSaid, Key};
+#[cfg(feature = "controller")]
+use crate::engine::framework::admission::booked::KeptOffer;
 use crate::{
     store::{
         leases::{LeaseState, Sides},
@@ -18,7 +20,7 @@ pub(super) struct Kept {
     pub(super) keyed: bool,
     pub(super) canary: bool,
     pub(super) named: bool,
-    pub(super) waiting: bool,
+    pub(super) waiting: u8,
     /// `0` says none.
     pub(super) prefill_row: u64,
     pub(super) held_tokens: u32,
@@ -38,22 +40,44 @@ pub(super) struct Remembered(Option<Box<Tables>>);
 struct Tables {
     leases: FxHashMap<Key, Box<Kept>>,
     waiters: Option<Arc<FileWaiters>>,
+    seqs: FxHashMap<Key, u64>,
     /// A place whose lease left since names none in `leases`, or one a later end kept under the
     /// same key: its instant tells the two apart.
     order: VecDeque<(Instant, Key)>,
+    #[cfg(feature = "controller")]
+    offers: FxHashMap<Key, KeptOffer>,
 }
 
-fn unwait(waiters: Option<&FileWaiters>, kept: Option<Box<Kept>>) {
-    if let Some(kept) = kept {
-        FileWaiters::note(waiters, &kept.sides.record, kept.waiting, false);
+impl Tables {
+    fn remove(&mut self, key: &Key) -> Option<Box<Kept>> {
+        let kept = self.leases.remove(key)?;
+        self.seqs.remove(key);
+        let w = self.waiters.as_deref();
+        note_w(w, &kept.sides.record, kept.waiting, false);
+        #[cfg(feature = "controller")]
+        if !self.offers.is_empty() {
+            self.offers.remove(key);
+        }
+        Some(kept)
+    }
+
+    fn put(&mut self, key: Key, kept: Kept, w: Option<&Arc<FileWaiters>>, seq: u64) {
+        if let Some(w) = w.filter(|_| kept.waiting != 0) {
+            self.waiters.get_or_insert_with(|| Arc::clone(w));
+            note_w(Some(w), &kept.sides.record, kept.waiting, true);
+        }
+        self.seqs.remove(&key);
+        self.seqs.extend((seq > 0).then_some((key, seq)));
+        if let Some(k) = self.leases.insert(key, Box::new(kept)) {
+            note_w(self.waiters.as_deref(), &k.sides.record, k.waiting, false);
+        }
     }
 }
 
 impl Drop for Tables {
     fn drop(&mut self) {
-        let waiters = self.waiters.as_deref();
-        for kept in self.leases.values() {
-            FileWaiters::note(waiters, &kept.sides.record, kept.waiting, false);
+        for k in self.leases.values() {
+            note_w(self.waiters.as_deref(), &k.sides.record, k.waiting, false);
         }
     }
 }
@@ -71,12 +95,15 @@ impl Remembered {
         keyed: bool,
         said: FirstSaid,
         ended: Instant,
+        (waiters, seq): (Option<&Arc<FileWaiters>>, u64),
     ) -> bool {
         self.let_aged_go(ended, AGED_AN_END);
         let places = self.0.as_deref().map_or(0, |tables| tables.order.len());
         if places >= REMEMBERED {
             self.let_first_go();
         }
+        let dec = sides.decode.is_some_and(|s| s.state.is_issued());
+        let waiting = u8::from(waiters.is_some() && sides.record.state.is_issued() && dec) * 2;
         let tables = self.0.get_or_insert_with(Box::default);
         let first = tables.order.is_empty();
         tables.order.push_back((ended, key));
@@ -86,13 +113,16 @@ impl Remembered {
             keyed,
             canary,
             named,
-            waiting: false,
+            waiting,
             prefill_row,
             held_tokens,
             ended,
         };
-        let old = tables.leases.insert(key, Box::new(kept));
-        unwait(tables.waiters.as_deref(), old);
+        #[cfg(feature = "controller")]
+        if !tables.offers.is_empty() {
+            tables.offers.remove(&key);
+        }
+        tables.put(key, kept, waiters, if waiting == 2 { seq } else { 0 });
         first
     }
 
@@ -100,7 +130,7 @@ impl Remembered {
         let tables = self.0.as_mut()?;
         let aged = aged(tables.leases.get(key)?.ended, now);
         if aged {
-            unwait(tables.waiters.as_deref(), tables.leases.remove(key));
+            tables.remove(key);
             return None;
         }
         tables.leases.get(key).map(|kept| &**kept)
@@ -114,7 +144,7 @@ impl Remembered {
         keyed: bool,
         said: FirstSaid,
         held: Instant,
-        waiters: Option<Arc<FileWaiters>>,
+        waiters: Option<&Arc<FileWaiters>>,
     ) {
         let (canary, prefill_row, held_tokens, named) = said;
         let kept = Kept {
@@ -122,33 +152,58 @@ impl Remembered {
             keyed,
             canary,
             named,
-            waiting: waiters.is_some(),
+            waiting: u8::from(waiters.is_some()),
             prefill_row,
             held_tokens,
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
-        FileWaiters::note(waiters.as_deref(), &kept.sides.record, false, true);
-        tables.waiters = waiters.or_else(|| tables.waiters.take());
-        let old = tables.leases.insert(key, Box::new(kept));
-        unwait(tables.waiters.as_deref(), old);
+        tables.put(key, kept, waiters, 0);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn contains(&self, key: &Key) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|tables| tables.leases.contains_key(key))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn keep_offer(&mut self, key: Key, offer: KeptOffer) {
+        if let Some(tables) = &mut self.0 {
+            if tables.leases.contains_key(&key) {
+                tables.offers.insert(key, offer);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn take_offer(&mut self, key: &Key) -> Option<KeptOffer> {
+        let tables = self.0.as_mut()?;
+        if tables.offers.is_empty() {
+            return None;
+        }
+        tables.offers.remove(key)
     }
 
     /// Checks no side's state: the caller never takes a kept lease whose side still reads
     /// dispatched while no lease stands on file, but forgets it and files nothing
     /// (`Leases::filed_again`).
-    pub(super) fn take(&mut self, key: &Key) -> Option<Kept> {
+    pub(super) fn take(&mut self, key: &Key) -> Option<(Kept, u64)> {
         let tables = self.0.as_mut()?;
         let kept = tables.leases.remove(key)?;
+        let seq = tables.seqs.remove(key).unwrap_or(0);
+        #[cfg(feature = "controller")]
+        tables.offers.remove(key);
         if tables.order.is_empty() && tables.leases.is_empty() {
             self.clear();
         }
-        Some(*kept)
+        Some((*kept, seq))
     }
 
     pub(super) fn forget(&mut self, key: &Key) {
         if let Some(tables) = &mut self.0 {
-            unwait(tables.waiters.as_deref(), tables.leases.remove(key));
+            tables.remove(key);
         }
     }
 
@@ -160,12 +215,12 @@ impl Remembered {
             return;
         };
         match &mut kept.sides.decode {
-            Some(decode) if side == Side::Decode => {
-                decode.state = ended;
-                let was = !ended.is_issued() && mem::take(&mut kept.waiting);
-                FileWaiters::note(tables.waiters.as_deref(), &kept.sides.record, was, false);
-            }
+            Some(decode) if side == Side::Decode => decode.state = ended,
             _ => kept.sides.record.state = ended,
+        }
+        if !ended.is_issued() && (side == Side::Decode || kept.waiting == 2) {
+            let (w, was) = (tables.waiters.as_deref(), mem::take(&mut kept.waiting));
+            note_w(w, &kept.sides.record, was, false);
         }
     }
 
@@ -195,12 +250,20 @@ impl Remembered {
     pub(super) fn forget_gateways(&mut self, gone: &[GatewayId]) {
         if let Some(tables) = &mut self.0 {
             let leases = &mut tables.leases;
-            let waiters = tables.waiters.as_deref();
+            let keep = |gw: &GatewayId| gone.binary_search(gw).is_err();
+            let w = tables.waiters.as_deref();
             leases.retain(|(gateway, _), kept| {
-                let keep = gone.binary_search(gateway).is_err();
-                FileWaiters::note(waiters, &kept.sides.record, !keep && kept.waiting, false);
-                keep
+                let ok = keep(gateway);
+                note_w(w, &kept.sides.record, u8::from(!ok) * kept.waiting, false);
+                ok
             });
+            tables.seqs.retain(|(g, _), _| keep(g));
+            #[cfg(feature = "controller")]
+            if !tables.offers.is_empty() {
+                tables
+                    .offers
+                    .retain(|(gateway, _), _| gone.binary_search(gateway).is_err());
+            }
         }
     }
 
@@ -213,9 +276,12 @@ impl Remembered {
             return;
         };
         if let Some((ended, key)) = tables.order.pop_front() {
-            let leases = &mut tables.leases;
-            if leases.get(&key).is_some_and(|kept| kept.ended == ended) {
-                unwait(tables.waiters.as_deref(), leases.remove(&key));
+            if tables
+                .leases
+                .get(&key)
+                .is_some_and(|kept| kept.ended == ended)
+            {
+                tables.remove(&key);
             }
         }
         if tables.order.is_empty() && tables.leases.is_empty() {

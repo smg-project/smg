@@ -140,6 +140,7 @@ mod pair;
 mod records;
 mod reports;
 mod ring;
+mod selection_metrics;
 mod sessions;
 mod trees;
 #[path = "deciders/watches.rs"]
@@ -536,7 +537,6 @@ fn deciding(bed: &Bed) -> Deciding {
         working: None,
         name: None,
         index: 0,
-        submitted_gen: bed.store.deciding(|world| world.spec().generation()),
         retry_after: Default::default(),
         marked: None,
         shared: Arc::default(),

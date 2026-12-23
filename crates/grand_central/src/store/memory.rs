@@ -1,9 +1,10 @@
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     mem,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -18,6 +19,7 @@ use crate::engine::view::fingerprint;
 #[cfg(feature = "controller")]
 use crate::engine::{
     explain::shadow::{ShadowCount, ShadowsRead},
+    framework::admission::Admitted,
     sticky_sessions::SessionVerdict,
     CacheIndexes,
 };
@@ -54,7 +56,6 @@ use blocks::{Blocks, Minted};
 #[cfg(feature = "controller")]
 pub(crate) use on_file::SideOnFile;
 use remembered::Remembered;
-use turn::FileWaiters;
 pub use turn::{AtWork, Hand, LookOutcome};
 
 /// The store's counts one scrape reports.
@@ -1549,6 +1550,7 @@ struct Leases {
     remembered: Remembered,
     #[cfg(feature = "controller")]
     in_flight: FxHashMap<GatewayId, u32>,
+    seqs: FxHashMap<Key, u64>,
     pub(super) waiters: Option<Arc<FileWaiters>>,
 }
 
@@ -1908,16 +1910,48 @@ fn keyed_decode(counts: bool, decode: &DecodeSide) -> Session {
     }
 }
 
+type WaitKey = (GatewayId, u64);
+
+#[derive(Default)]
+struct Waiter([u32; 2], Option<Arc<Abandon>>);
+
+#[cfg_attr(not(feature = "controller"), expect(dead_code, reason = "controller"))]
+struct Abandon([AtomicU64; 2], AtomicUsize, AtomicUsize);
+
+type WaitInner = (FxHashMap<WaitKey, Waiter>, Option<WaitKey>, Vec<WaitKey>);
+
+/// Per-file waiting-lease index (`0` count, `1` pending abandons, `2` map/draining/order).
+#[derive(Default)]
+#[cfg_attr(not(feature = "controller"), expect(dead_code, reason = "controller"))]
+struct FileWaiters(AtomicUsize, AtomicUsize, Mutex<WaitInner>);
+
+fn note_w(w: Option<&FileWaiters>, r: &LeaseRecord, kind: u8, add: bool) {
+    use std::sync::atomic::Ordering::Release;
+    if let Some(w) = w.filter(|_| kind != 0) {
+        let (key, slot) = ((r.gateway, r.request), usize::from(kind - 1));
+        let counts = &mut w.2.lock().0;
+        if add {
+            counts.entry(key).or_default().0[slot] += 1;
+            w.0.fetch_add(1, Release);
+        } else if let Some(e) = counts.get_mut(&key) {
+            e.0[slot] -= 1;
+            w.0.fetch_sub(1, Release);
+            if e.0 == [0, 0] && e.1.is_none() {
+                counts.remove(&key);
+            }
+        }
+    }
+}
+
+thread_local!(static STAMP: Cell<(u64, u64)> = const { Cell::new((u64::MAX, 0)) });
+
 fn is_waiting(record: &LeaseRecord, decode: Option<&DecodeSide>) -> bool {
     record.state.is_issued() || decode.is_some_and(|side| side.state.is_issued())
 }
 
-fn wait_is(w: Option<&FileWaiters>, record: &LeaseRecord, decode: Option<&DecodeSide>, was: bool) {
-    FileWaiters::note(w, record, was, is_waiting(record, decode));
-}
-
-fn wait_d(w: Option<&FileWaiters>, held: &Held, decode: &FiledDecode, was: bool) {
-    wait_is(w, &held.record, Some(&decode.side), was);
+fn note_pair(w: Option<&FileWaiters>, h: &Held, d: &FiledDecode, was: bool) {
+    let is = is_waiting(&h.record, Some(&d.side));
+    note_w(w, &h.record, u8::from(was != is), is);
 }
 
 impl Leases {
@@ -1932,6 +1966,7 @@ impl Leases {
             remembered: Remembered::default(),
             #[cfg(feature = "controller")]
             in_flight: FxHashMap::with_capacity_and_hasher(GATEWAYS_LAID, Default::default()),
+            seqs: FxHashMap::default(),
             waiters: None,
         }
     }
@@ -2008,8 +2043,6 @@ impl Leases {
         self.queue_laid(key, &record, side.as_ref().map(|side| &side.side));
         let decoding = side.as_ref().is_some_and(|side| side.side.state.is_live());
         let flies = record.state.is_live() || decoding;
-        let dec = side.as_ref().map(|side| &side.side);
-        wait_is(self.waiters.as_deref(), &record, dec, false);
         let decode = side.map_or(0, |side| self.decodes.put(key, side));
         let held = Held {
             record,
@@ -2025,6 +2058,7 @@ impl Leases {
         let issued = record.state.is_issued() || decode.is_some_and(|side| side.state.is_issued());
         if issued {
             self.queue(record.dispatch_deadline, key);
+            note_w(self.waiters.as_deref(), record, 1, true);
         }
     }
 
@@ -2079,7 +2113,7 @@ impl Leases {
         decode.side = before;
         held.record.dispatch_deadline = deadline;
         let flies = held.record.state.is_live() || decode.side.state.is_live();
-        wait_d(self.waiters.as_deref(), held, decode, was_w);
+        note_pair(self.waiters.as_deref(), held, decode, was_w);
         if let Some(booked) = decode.booked.take() {
             free(booked.as_ref(), side_key);
         }
@@ -2120,7 +2154,8 @@ impl Leases {
         #[cfg(feature = "controller")]
         self.decodes.keep(kept.0, key, kept.1);
         self.queue_laid(key, &record, Some(&decode));
-        FileWaiters::note(self.waiters.as_deref(), &record, false, true);
+        let s = STAMP.with(Cell::get).1;
+        self.seqs.extend((s > 0).then_some((key, s)));
         Ok((decode.lease(&record.lease), DecodeIssue(count)))
     }
 
@@ -2171,7 +2206,8 @@ impl Leases {
         let decoding = decode.as_ref().is_some_and(|side| side.state.is_live());
         let waiting = is_waiting(&held.record, decode.as_ref());
         self.flown(key.0, held.record.state.is_live() || decoding, false);
-        FileWaiters::note(self.waiters.as_deref(), &held.record, waiting, false);
+        note_w(self.waiters.as_deref(), &held.record, waiting.into(), false);
+        self.seqs.remove(key);
         shape(held, decode)
     }
 
@@ -2229,7 +2265,7 @@ impl Leases {
                 let was = held.record.state.is_live() || decode.side.state.is_live();
                 let was_w = is_waiting(&held.record, Some(&decode.side));
                 Self::dispatched_side(counts, held, decode, dispatch, at);
-                wait_d(self.waiters.as_deref(), held, decode, was_w);
+                note_pair(self.waiters.as_deref(), held, decode, was_w);
                 flight = (
                     was,
                     held.record.state.is_live() || decode.side.state.is_live(),
@@ -2242,7 +2278,7 @@ impl Leases {
             return Some(found);
         }
         held.record.state = LeaseState::Dispatched { at };
-        FileWaiters::note(self.waiters.as_deref(), &held.record, true, false);
+        note_w(self.waiters.as_deref(), &held.record, 1, false);
         let Some((target, _)) = held.record.target_at(dispatch.target_index) else {
             #[cfg(feature = "controller")]
             held.record.untaken_at(dispatch.target_index);
@@ -2269,6 +2305,7 @@ impl Leases {
         key: &Key,
         dispatch: Dispatch,
         at: Instant,
+        store: Option<(&MemoryStore, &mut turn::OneLoad)>,
     ) -> Option<Sides> {
         let found = self.remembered.get(key, at)?.sides;
         if self.records.contains_key(key) {
@@ -2288,7 +2325,9 @@ impl Leases {
             return None;
         }
         found.target_of(side, dispatch.target_index)?;
-        let kept = self.remembered.take(key)?;
+        #[cfg(feature = "controller")]
+        let offer = self.remembered.take_offer(key);
+        let (kept, seq) = self.remembered.take(key)?;
         let mut record = found.record;
         record.dispatch_deadline = at + DISPATCH_TTL;
         #[cfg(feature = "controller")]
@@ -2303,9 +2342,21 @@ impl Leases {
         let booked = counts.of(record.target);
         let said = kept.said();
         self.file_as(*key, record, booked, pair, kept.keyed, said);
-        let waiters = self.waiters.as_deref();
-        FileWaiters::note(waiters, &kept.sides.record, kept.waiting, false);
+        self.seqs.extend((seq > 0).then_some((*key, seq)));
+        note_w(self.waiters.as_deref(), &found.record, kept.waiting, false);
         self.dispatched(counts, key, dispatch, at)?;
+        #[cfg(feature = "controller")]
+        if let (Some(offer), Some((store, one))) = (offer, store) {
+            let ended = found.decode.and_then(|decode| match side {
+                Side::Decode => Some(Side::Prefill),
+                _ => (!(decode.state.is_issued() && !decode.untold)).then_some(Side::Decode),
+            });
+            store.offer_admitted(one.world(store), &found.record, |on| {
+                on.restore_offer(found.record.lease.id.0, offer, ended);
+            });
+        }
+        #[cfg(not(feature = "controller"))]
+        let _ = store;
         Some(left_whole(found))
     }
 
@@ -2354,7 +2405,7 @@ impl Leases {
             decode.booked = counts.of(decode.side.target);
             book_decode(decode, held.keyed);
         }
-        FileWaiters::note(self.waiters.as_deref(), &held.record, was_w, true);
+        note_w(self.waiters.as_deref(), &held.record, (!was_w).into(), true);
         self.remembered.forget(key);
         self.dispatched(counts, key, dispatch, at)?;
         Some(stood)
@@ -2498,7 +2549,7 @@ impl Leases {
             free(booked.as_ref(), side_key);
         }
         let flies = held.record.state.is_live() || decode.side.state.is_live();
-        wait_d(self.waiters.as_deref(), held, decode, was_w);
+        note_pair(self.waiters.as_deref(), held, decode, was_w);
         if !flies {
             // The pass's mark, read before the side's slot leaves: what the
             // file remembers of the lease takes this end.
@@ -2576,6 +2627,7 @@ impl Leases {
             .map_or(UNSAID, |d| {
                 (d.canary, d.prefill_row, d.held_tokens, d.named)
             });
+        let seq = self.seqs.get(key).copied().unwrap_or(0);
         let found = self.abandon(key)?;
         let abandoned = |state: LeaseState| state == LeaseState::Released(ReleaseReason::Abandoned);
         if abandoned(found.record.state) || found.decode.is_some_and(|side| abandoned(side.state)) {
@@ -2587,7 +2639,8 @@ impl Leases {
             };
             decode.due_ended = true;
         }
-        if self.remembered.keep(*key, found, keyed, said, now) {
+        let w = (self.waiters.as_ref(), seq);
+        if self.remembered.keep(*key, found, keyed, said, now, w) {
             self.next_due.ask();
         }
         Some(found)
@@ -2642,8 +2695,8 @@ impl Leases {
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn end_asked_again(&mut self, ask: turn::Ask) -> Result<Option<Sides>, ()> {
-        let (gateway, request, gen) = ask;
+    pub(super) fn end_asked_again(&mut self, ask: turn::Ask) -> (Option<Sides>, bool) {
+        let (gateway, request, (g, s)) = ask;
         let waits = |key: &Key| {
             key.0 == gateway
                 && self
@@ -2651,12 +2704,10 @@ impl Leases {
                     .get(key)
                     .is_some_and(|held| held.record.request == request && self.waits(key, held))
         };
-        let newer = |(_, k): &(_, Key)| waits(k) && self.records[k].record.lease.generation > gen;
-        if self.due.iter().any(newer) {
-            return Err(());
-        }
-        let key = self.due.iter().map(|&(_, k)| k).find(waits);
-        Ok(key.and_then(|k| self.abandon(&k)))
+        let newer = |k| self.records[k].record.lease.generation > g || self.seqs.get(k) > Some(&s);
+        let hit = self.due.iter().any(|(_, k)| waits(k) && newer(k));
+        let key = self.due.iter().find(|(_, k)| waits(k) && !newer(k));
+        (key.copied().and_then(|(_, k)| self.abandon(&k)), hit)
     }
 }
 
@@ -2876,7 +2927,8 @@ impl MemoryStore {
         leases.queue_laid(key, &record, told.as_ref());
         let decoding = told.as_ref().is_some_and(|side| side.state.is_live());
         leases.flown(key.0, false, record.state.is_live() || decoding);
-        wait_is(leases.waiters.as_deref(), &record, told.as_ref(), false);
+        let s = STAMP.with(Cell::get).1;
+        leases.seqs.extend((s > 0).then_some((key, s)));
         // Written and notified under one hold of the turn, so the lease is notified issued before
         // anyone can end it.
         issued(&record.lease);
@@ -2889,25 +2941,60 @@ impl MemoryStore {
             let Some(found) = leases.end_due(now, &mut steps) else {
                 break;
             };
+            #[cfg(feature = "controller")]
+            self.remember_offer(&mut leases, one.world(self), &found);
             self.tell_abandoned(at, one.world(self), &found);
         }
         Ok(record.lease)
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn set_submit_stamp(stamp: (u64, u64)) -> (u64, u64) {
+        STAMP.with(|c| c.replace(stamp))
+    }
+
+    #[cfg(feature = "controller")]
     #[cold]
-    pub(crate) fn asked_again(&self, ask: turn::Ask) -> turn::AskOutcome {
+    pub(crate) fn asked_again(&self, gateway: GatewayId, request: u64) -> bool {
         let at = self.acting();
         let mut leases = self.files[at].take();
         if !self.applied(at, &mut leases) {
-            return Err(Some(false));
+            self.count_again(false);
+            return false;
         }
+        let (gen, s) = STAMP.with(Cell::get);
+        let ask = (gateway, request, (gen, if s == 0 { u64::MAX } else { s }));
         let out = self.end_retry(at, &mut leases, ask);
         drop(leases);
-        if out == Self::ABANDON_NEWER {
-            return Err(Some(false));
+        self.scan(at, ask, out)
+    }
+
+    #[cfg(feature = "controller")]
+    #[cold]
+    fn offer_admitted(&self, world: &StoreSnapshot, rec: &LeaseRecord, f: impl FnOnce(&Admitted)) {
+        if !rec.picked.booked() || self.notifier.get().is_none() {
+            return;
         }
-        self.scan(at, ask, out != 0)
+        let fresh = (!world.front().still_in_force()).then(|| self.world.load());
+        let world = fresh.as_deref().map_or(world, Arc::as_ref);
+        if world.front().still_in_force() && world.spec().generation() == rec.lease.generation {
+            if let Some(on) = world.spec().engine().admitted().filter(|a| a.puts_out()) {
+                f(on);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    fn remember_offer(&self, leases: &mut Leases, world: &StoreSnapshot, found: &Sides) {
+        let id = found.record.lease.id;
+        let key = (found.record.gateway, id);
+        if !leases.records.contains_key(&key) && leases.remembered.contains(&key) {
+            self.offer_admitted(world, &found.record, |on| {
+                if let Some(offer) = on.kept_offer(id.0) {
+                    leases.remembered.keep_offer(key, offer);
+                }
+            });
+        }
     }
 
     pub(super) fn tell_abandoned(&self, at: usize, world: &StoreSnapshot, found: &Sides) {
@@ -2916,10 +3003,15 @@ impl MemoryStore {
             let (record, decode) = (left(found.record), None);
             return self.tell(at, world, &Sides { record, decode }, abandoned(None));
         }
-        for side in [Side::Prefill, Side::Decode] {
-            if waits(found, side) {
-                self.tell(at, world, found, abandoned(Some(side)));
-            }
+        // Advance prefill before telling decode so decode sees prefill ended
+        // and drops the pair's preemption offer instead of leaving it behind.
+        let mut told = *found;
+        if waits(&told, Side::Prefill) {
+            self.tell(at, world, &told, abandoned(Some(Side::Prefill)));
+            told.record = left(told.record);
+        }
+        if waits(&told, Side::Decode) {
+            self.tell(at, world, &told, abandoned(Some(Side::Decode)));
         }
     }
 }
@@ -3034,6 +3126,8 @@ impl MemoryStore {
             }
             let (mut steps, mut one) = (usize::MAX, turn::OneLoad::default());
             while let Some(found) = leases.end_due(now, &mut steps) {
+                #[cfg(feature = "controller")]
+                self.remember_offer(&mut leases, one.world(self), &found);
                 self.tell_abandoned(at, one.world(self), &found);
                 ended.push(left_whole(found));
             }
@@ -3153,12 +3247,12 @@ impl MemoryStore {
                     _ => found.record.state,
                 };
                 if named == LeaseState::Released(ReleaseReason::Abandoned) {
-                    leases.filed_again(counts, &key, dispatch, at);
+                    leases.filed_again(counts, &key, dispatch, at, None);
                 }
                 placed(found)
             }
             None => leases
-                .filed_again(counts, &key, dispatch, at)
+                .filed_again(counts, &key, dispatch, at, None)
                 .is_some_and(placed),
         }
     }
@@ -3306,14 +3400,15 @@ impl MemoryStore {
                 .remembered
                 .settle(&key, Side::Prefill, page.record.state);
         }
+        let leases = &mut *leases;
+        let (rem, w) = (&mut leases.remembered, leases.waiters.as_ref());
         if sent_own || sent_decode {
             let dec = sent_own && !sent_decode && found.decode.is_some_and(|s| s.state.is_issued());
-            let w = leases.waiters.clone().filter(|_| dec);
-            leases.remembered.hold(key, found, keyed, said, now, w);
+            rem.hold(key, found, keyed, said, now, w.filter(|_| dec));
             let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
             return Listed::Sent(owed);
         }
-        if known.is_none() && leases.remembered.keep(key, found, true, UNSAID, now) {
+        if known.is_none() && rem.keep(key, found, true, UNSAID, now, (w, 0)) {
             leases.next_due.ask();
         }
         Listed::Laid

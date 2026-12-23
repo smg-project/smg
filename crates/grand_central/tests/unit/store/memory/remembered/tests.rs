@@ -51,7 +51,14 @@ fn single(key: Key, now: Instant) -> Sides {
 
 fn keep(table: &mut Remembered, id: u64, ended: Instant) -> bool {
     let key = key(1, id);
-    table.keep(key, single(key, ended), false, (false, 0, 0, false), ended)
+    table.keep(
+        key,
+        single(key, ended),
+        false,
+        (false, 0, 0, false),
+        ended,
+        (None, 0),
+    )
 }
 
 fn remembers(table: &mut Remembered, id: u64, now: Instant) -> bool {
@@ -128,8 +135,15 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
         keep(&mut table, id, t0);
     }
     let other = key(2, 9);
-    table.keep(other, single(other, t0), true, (true, 7, 16, true), t0);
-    let taken = table.take(&key(1, 1)).expect("remembered");
+    table.keep(
+        other,
+        single(other, t0),
+        true,
+        (true, 7, 16, true),
+        t0,
+        (None, 0),
+    );
+    let (taken, _) = table.take(&key(1, 1)).expect("remembered");
     assert_eq!((taken.sides, taken.keyed), (single(key(1, 1), t0), false));
     assert_eq!(
         (
@@ -145,7 +159,7 @@ fn a_lease_leaves_by_a_take_a_word_its_gateway_or_its_files_emptying() {
     assert!(!remembers(&mut table, 2, t0));
     table.forget_gateways(&[GatewayId(1)]);
     assert!(!remembers(&mut table, 3, t0) && !remembers(&mut table, 4, t0));
-    let kept = table.take(&other).expect("another gateway's stands");
+    let (kept, _) = table.take(&other).expect("another gateway's stands");
     assert_eq!(
         (
             kept.keyed,
@@ -196,7 +210,7 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     }
     assert_eq!(table.held(), (REMEMBERED + 1, REMEMBERED));
     assert!(remembers(&mut table, 1, later) && remembers(&mut table, 2, later));
-    let kept = table.take(&held).expect("the held lease");
+    let (kept, _) = table.take(&held).expect("the held lease");
     assert_eq!(
         (
             kept.keyed,
@@ -224,4 +238,64 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     assert_eq!(alone.held(), (1, 0));
     assert!(alone.take(&held).is_some());
     assert_eq!((alone.held(), alone.room()), ((0, 0), (0, 0)));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn sparse_offers_allocate_nothing_unused_and_evict_with_their_leases() {
+    use crate::{
+        engine::framework::admission::booked::tests::kept_offer_stub, store::memory::UNSAID,
+    };
+
+    let (mut table, t0) = (Remembered::default(), Instant::now());
+    for id in 1..=REMEMBERED as u64 {
+        keep(&mut table, id, t0);
+    }
+    let offers_cap = |table: &Remembered| table.0.as_deref().map_or(0, |t| t.offers.capacity());
+    let offers_len = |table: &Remembered| table.0.as_deref().map_or(0, |t| t.offers.len());
+    assert_eq!(offers_cap(&table), 0, "unused offers map allocates nothing");
+
+    table.keep_offer(key(9, 9), kept_offer_stub());
+    assert_eq!(offers_len(&table), 0, "missing lease stores no offer");
+
+    table.keep_offer(key(1, 1), kept_offer_stub());
+    assert_eq!(offers_len(&table), 1);
+    keep(&mut table, REMEMBERED as u64 + 1, t0);
+    assert_eq!(offers_len(&table), 0, "capacity eviction drops offer");
+
+    table.keep_offer(key(1, 2), kept_offer_stub());
+    assert!(!remembers(&mut table, 2, t0 + REMEMBERED_FOR));
+    assert_eq!(offers_len(&table), 0, "aged lookup drops offer");
+
+    table.keep_offer(key(1, 3), kept_offer_stub());
+    table.forget(&key(1, 3));
+    assert_eq!(offers_len(&table), 0, "forget drops offer");
+
+    table.keep_offer(key(1, 4), kept_offer_stub());
+    assert!(table.take(&key(1, 4)).is_some());
+    assert_eq!(offers_len(&table), 0, "take drops offer");
+
+    table.keep_offer(key(1, 5), kept_offer_stub());
+    keep(&mut table, 5, t0 + Duration::from_secs(1));
+    assert_eq!(
+        offers_len(&table),
+        0,
+        "re-keeping same key clears stale offer"
+    );
+
+    table.keep_offer(key(1, 6), kept_offer_stub());
+    let held = key(1, 6);
+    let later = t0 + Duration::from_secs(1);
+    table.hold(held, single(held, later), false, UNSAID, later, None);
+    assert_eq!(offers_len(&table), 1, "hold preserves existing offer");
+    assert!(table.take_offer(&held).is_some());
+    assert_eq!(offers_len(&table), 0);
+
+    let other = key(2, 1);
+    table.keep(other, single(other, later), false, UNSAID, later, (None, 0));
+    table.keep_offer(key(1, 7), kept_offer_stub());
+    table.keep_offer(other, kept_offer_stub());
+    table.forget_gateways(&[GatewayId(1)]);
+    assert_eq!(offers_len(&table), 1, "only removed gateway's offers leave");
+    assert!(table.take_offer(&other).is_some());
 }

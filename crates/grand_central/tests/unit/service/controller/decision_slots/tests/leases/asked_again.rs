@@ -266,4 +266,98 @@ async fn a_delayed_retry_carries_submitted_gen_and_skips_unrelated_busy_foreign_
     assert_eq!(replaced.generation, 3);
     assert_eq!(bed.store.get(GATEWAY, LeaseId(gen2_match.id)), None);
     assert_eq!(asked_again(&bed), [2, 1]);
+
+    let (reached, held) = std_mpsc::sync_channel(1);
+    let (go, word) = std_mpsc::sync_channel(1);
+    bed.script
+        .steps
+        .lock()
+        .push_back(Step::Hold { reached, go: word });
+    assert_eq!(bed.submit(again(frame(5, 1))), None);
+    held.recv_timeout(PATIENCE)
+        .expect("own decider paused at gen 3 with earlier submit seq");
+
+    let same_gen_ans = bed.ask(frame_for(other, 5, 1)).await;
+    let same_gen = lease_of(&same_gen_ans);
+    assert_eq!(same_gen.generation, 3);
+
+    settled(|| bed.store.working() == 1).await;
+    go.send(()).expect("resume delayed same-gen retry");
+    let delayed_same = bed.answer().await;
+    assert_eq!(
+        busy_retry_after(&delayed_same),
+        (Reason::Unspecified, ABANDON_RETRY_AFTER_MICROS)
+    );
+    assert!(bed.store.get(GATEWAY, LeaseId(same_gen.id)).is_some());
+    assert!(bed.store.dispatched(
+        GATEWAY,
+        LeaseId(same_gen.id),
+        Dispatch::default(),
+        bed.deciders.now(),
+    ));
+    assert_eq!(asked_again(&bed), [3, 1]);
+}
+
+fn frame_with_id(model: &str, id: &[u8]) -> proto::DecideRequest {
+    let mut req = frame_for(model, 1, 1);
+    req.request_id = id.to_vec();
+    req
+}
+
+#[tokio::test]
+async fn an_unmarked_ticket_retry_after_overflow_waits_for_original_lease_cleanup() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let mut bed = bed(Some(hearing(&told, 1)), true, (2, 16), []);
+    let other = foreign_model(&mut bed).await;
+
+    let mut queued = Vec::new();
+    for idx in 0_u32..256 {
+        let id = idx.to_le_bytes();
+        queued.push(lease_of(&bed.ask(frame_with_id(other, &id)).await).id);
+    }
+    let overflow_id = 999_u32.to_le_bytes();
+    let overflow_first = lease_of(&bed.ask(frame_with_id(other, &overflow_id)).await).id;
+
+    let (reached, held) = std_mpsc::sync_channel(1);
+    let (go, word) = std_mpsc::sync_channel(1);
+    bed.script
+        .steps
+        .lock()
+        .push_back(Step::Hold { reached, go: word });
+    assert_eq!(bed.submit(frame_for(other, 249, 1)), None);
+    held.recv_timeout(PATIENCE)
+        .expect("foreign decider holds work");
+
+    for idx in 0_u32..256 {
+        let id = idx.to_le_bytes();
+        let ans = bed.ask(again(frame_with_id(MODEL, &id))).await;
+        assert_eq!(
+            busy_retry_after(&ans),
+            (Reason::Unspecified, ABANDON_RETRY_AFTER_MICROS)
+        );
+    }
+    let overflow_marked = bed.ask(again(frame_with_id(MODEL, &overflow_id))).await;
+    assert_eq!(
+        busy_retry_after(&overflow_marked),
+        (Reason::Unspecified, ABANDON_RETRY_AFTER_MICROS)
+    );
+
+    let unmarked_while_busy = bed.ask(frame_with_id(MODEL, &overflow_id)).await;
+    assert_eq!(
+        busy_retry_after(&unmarked_while_busy),
+        (Reason::Unspecified, ABANDON_RETRY_AFTER_MICROS)
+    );
+
+    go.send(()).expect("release foreign decider");
+    let _ = bed.answer().await;
+    settled(|| !bed.store.abandon_pending(GATEWAY, &overflow_id)).await;
+    assert_eq!(bed.store.get(GATEWAY, LeaseId(overflow_first)), None);
+    for id in queued {
+        assert_eq!(bed.store.get(GATEWAY, LeaseId(id)), None);
+    }
+
+    let replacement = lease_of(&bed.ask(frame_with_id(MODEL, &overflow_id)).await).id;
+    assert_ne!(replacement, overflow_first);
+    assert!(bed.store.get(GATEWAY, LeaseId(replacement)).is_some());
+    assert_eq!(asked_again(&bed), [0, 257]);
 }

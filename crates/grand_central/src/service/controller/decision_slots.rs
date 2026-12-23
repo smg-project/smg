@@ -41,6 +41,7 @@ use crate::{
         explain::{DecisionRecord, SampleCount, Samples},
         framework::{release, Engine},
         in_process::{self, Asker},
+        selection::{CacheAwareBranch, SelectionClass, SelectionOutcome},
         view::{fingerprint, Phase},
     },
     service::{
@@ -61,6 +62,15 @@ pub(crate) struct Part {
     pub(crate) hashes_cut: AtomicU64,
     answer_times: [AnswerTimes; 2],
     match_ratios: MatchRatios,
+    selection_branches: [AtomicU64; CacheAwareBranch::ALL.len()],
+    selection_outcomes: [AtomicU64; SelectionOutcome::ALL.len()],
+}
+
+impl Part {
+    fn record_selection(&self, class: SelectionClass) {
+        self.selection_branches[class.branch as usize].fetch_add(1, Ordering::Relaxed);
+        self.selection_outcomes[class.outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Inclusive upper bounds. The last bucket holds times beyond them all.
@@ -413,6 +423,14 @@ impl DecideStats {
         }
         (totals.buckets, totals.sum)
     }
+
+    pub(crate) fn selection_branches(&self) -> [u64; CacheAwareBranch::ALL.len()] {
+        array::from_fn(|at| self.whole(|part| &part.selection_branches[at]))
+    }
+
+    pub(crate) fn selection_outcomes(&self) -> [u64; SelectionOutcome::ALL.len()] {
+        array::from_fn(|at| self.whole(|part| &part.selection_outcomes[at]))
+    }
 }
 
 pub(crate) const QUEUE_DEPTH: usize = 128;
@@ -513,8 +531,10 @@ pub(crate) enum Refused {
     Gone,
 }
 
+type Queued = (Job, (u64, u64));
+
 pub(crate) struct DecisionSlots {
-    queues: Box<[SyncSender<(Job, u64)>]>,
+    queues: Box<[SyncSender<Queued>]>,
     told: Arc<watch::Sender<bool>>,
     reads: Reads,
     shared: Arc<Shared>,
@@ -556,7 +576,6 @@ impl DecisionSlots {
                     faulted: false,
                     caught: false,
                     index,
-                    submitted_gen: 0,
                     retry_after: Default::default(),
                     marked: None,
                     shared: Arc::clone(&shared),
@@ -630,8 +649,7 @@ impl DecisionSlots {
             self.queues.get(file)
         });
         let queue = home.unwrap_or_else(|| &self.queues[self.of(job.request.model())]);
-        let submitted_gen = self.reads.store.deciding(|w| w.spec().generation());
-        match queue.try_send((job, submitted_gen)) {
+        match queue.try_send((job, self.reads.store.submit_stamp())) {
             Ok(()) => None,
             Err(TrySendError::Full((job, _))) => Some((Refused::Full, job)),
             Err(TrySendError::Disconnected((job, _))) => Some((Refused::Gone, job)),
@@ -662,7 +680,6 @@ struct Deciding {
     faulted: bool,
     caught: bool,
     index: usize,
-    submitted_gen: u64,
     retry_after: std::cell::Cell<u32>,
     marked: Option<u64>,
     shared: Arc<Shared>,
@@ -671,9 +688,9 @@ struct Deciding {
 }
 
 impl Deciding {
-    fn run(mut self, jobs: &Receiver<(Job, u64)>) {
+    fn run(mut self, jobs: &Receiver<Queued>) {
         loop {
-            let (job, submitted_gen) = match jobs.try_recv() {
+            let (job, submitted) = match jobs.try_recv() {
                 Ok(job) => job,
                 Err(TryRecvError::Disconnected) => break,
                 Err(TryRecvError::Empty) => {
@@ -694,8 +711,9 @@ impl Deciding {
                 received,
                 answers,
             } = job;
-            self.submitted_gen = submitted_gen;
+            let prev = MemoryStore::set_submit_stamp(submitted);
             let answer = self.answer(request, gateway, received);
+            MemoryStore::set_submit_stamp(prev);
             if let Err(refused) = answers.try_send(answer) {
                 self.reads.counts.record_unsent(&refused);
                 self.unsent(gateway, refused.into_inner());
@@ -707,7 +725,7 @@ impl Deciding {
         self.rest();
     }
 
-    fn wait(&mut self, jobs: &Receiver<(Job, u64)>) -> Option<(Job, u64)> {
+    fn wait(&mut self, jobs: &Receiver<Queued>) -> Option<Queued> {
         // A store's files are laid where it is built, so this count never changes under a decider.
         if self.reads.store.decision_slots() == 1 {
             self.rest();
@@ -825,10 +843,12 @@ impl Deciding {
         let retry_after = self.retry_after.take();
         let faulted = decided.is_err() || caught;
         let mut overlap = Overlap::NONE;
+        let mut selection = None;
         let answer = match decided {
             Ok(Ok((term, decision, lease))) => {
                 if let Decision::Pick(pick) = &decision {
                     overlap = pick.overlap();
+                    selection = pick.selection();
                 }
                 if lease.is_some_and(|leased| past_mark(leased.lease.id) && leased.minted()) {
                     self.marked = Some(term);
@@ -880,6 +900,9 @@ impl Deciding {
         part.answer_times[outcome].record(took);
         if overlap.of != 0 && overlap.source != OverlapSource::Map {
             part.match_ratios.record(overlap.blocks, overlap.of);
+        }
+        if let Some(class) = selection {
+            part.record_selection(class);
         }
         answer
     }
@@ -935,12 +958,9 @@ impl Deciding {
 
     #[cold]
     fn asked_again(&self, request: &Checked, gateway: GatewayId) -> Result<(), Reason> {
-        let Reads { store, counts, .. } = &self.reads;
-        let got = store.asked_again((gateway, fingerprint(request.id()), self.submitted_gen));
-        if let Some(ended) = got.unwrap_or_else(|ended| ended) {
-            counts.again[usize::from(ended)].fetch_add(1, Ordering::Relaxed);
-        }
-        got.map(|_| ()).map_err(|_| Reason::Unspecified)
+        let store = &self.reads.store;
+        let ended = store.asked_again(gateway, fingerprint(request.id()));
+        ended.then_some(()).ok_or(Reason::Unspecified)
     }
 
     #[cold]
