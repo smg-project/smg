@@ -19,6 +19,10 @@ use engine_servicer::{
     KvEventRelay, LoadSample, LoadSource, RelayConfig, ServicerConfig, VllmInProcessHandle,
     VllmInProcessServicer,
 };
+use engine_zmq_client::{
+    mock_engine::{connect_to_frontend, default_ready_response},
+    EngineId,
+};
 use futures::StreamExt;
 use serde_json::json;
 use smg_grpc_client::{
@@ -303,6 +307,7 @@ async fn kv_event_relay_from_sources_and_late_set_load_source_reaches_open_subsc
         load_records_before_first_batch: true,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
     let mut polled_before = relay.subscribe(req()).expect("subscribe polled_before");
     let mut polled_after = relay.subscribe(req()).expect("subscribe polled_after");
@@ -422,6 +427,7 @@ async fn load_sample_constructors_and_placeholder_default_preserve_queue_age() {
         load_records_before_first_batch: true,
         loads_only: false,
         content_hashes_only: false,
+        publisher_incarnation: 0,
     };
 
     let unbound_a = format!("ipc://{}", dir.path().join("placeholder-a.ipc").display());
@@ -617,13 +623,14 @@ fn with_live_channel_capacity_rejects_zero() {
     let _ = KvEventRelay::with_live_channel_capacity(cfg, 0);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duplex() {
     let dir = tempfile::tempdir().expect("tempdir");
+    let handshake = format!("ipc://{}", dir.path().join("handshake").display());
     let mut servicer_cfg = ServicerConfig::new(
         "127.0.0.1:0",
         format!("ipc://{}", dir.path().join("engine").display()),
-        format!("ipc://{}", dir.path().join("handshake").display()),
+        handshake.clone(),
     );
     servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
     servicer_cfg.engine_startup_ceiling = None;
@@ -648,8 +655,8 @@ async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duple
 
     let unbound = format!("ipc://{}", dir.path().join("smoke-kv.ipc").display());
     let mut relay_cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);
-    relay_cfg.load_tick = Duration::from_millis(100);
-    relay_cfg.heartbeat_interval = Duration::from_secs(1);
+    relay_cfg.load_tick = Duration::from_millis(20);
+    relay_cfg.heartbeat_interval = Duration::from_millis(100);
     relay_cfg.heartbeat_backoff = Duration::from_secs(5);
     let relay = KvEventRelay::new(relay_cfg);
     assert!(handle
@@ -669,6 +676,23 @@ async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duple
             .await
     });
 
+    let _engine = timed(
+        "mock engine handshake",
+        connect_to_frontend(
+            &handshake,
+            EngineId::from_engine_index(0),
+            default_ready_response(),
+        ),
+    )
+    .await
+    .expect("handshake");
+    timed("engine ready", async {
+        while !handle.engine_ready() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
     let client = timed("connect in-process vllm", connect_vllm(incoming_tx.clone())).await;
     let info = timed("get model info", client.get_model_info())
         .await
@@ -678,16 +702,39 @@ async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duple
     let health = timed("health check", client.health_check())
         .await
         .expect("health check");
-    assert!(!health.healthy);
+    assert!(health.healthy);
 
     handle.set_ready(false);
     let warming = timed("warming check", client.health_check())
         .await
         .expect("warming check");
     assert_eq!(warming.message, "Warming up");
-    handle.set_serving(false);
+    handle.set_ready(true);
 
+    let mut kv_stream = timed(
+        "subscribe kv events over duplex",
+        client.subscribe_kv_events_with_load_records(0),
+    )
+    .await
+    .expect("subscribe kv events");
+    let heartbeat = timed("kv heartbeat over duplex", kv_stream.message())
+        .await
+        .expect("ok batch")
+        .expect("heartbeat batch");
+    assert_eq!(heartbeat.dp_rank, Some(0));
+    let load = heartbeat.load.expect("heartbeat load record");
+    assert!(load.load_only);
+    assert_eq!(load.sample, 1);
+
+    handle.set_serving(false);
+    let draining = timed("draining check", client.health_check())
+        .await
+        .expect("draining check");
+    assert_eq!(draining.message, "Draining");
+
+    drop(kv_stream);
     drop(client);
+    drop(_engine);
     drop(incoming_tx);
     let _ = shutdown_tx.send(Duration::ZERO);
     timed("servicer stop", server)

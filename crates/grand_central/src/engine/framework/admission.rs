@@ -2872,7 +2872,7 @@ impl Admission {
 
 #[derive(Debug)]
 struct Limited {
-    name: Box<str>,
+    name: Arc<str>,
     limits: Box<[Limit]>,
     enforces: bool,
     trues: bool,
@@ -3063,6 +3063,12 @@ impl Admitted {
         Some((&limited.limits, limited.enforces, &limited.name))
     }
 
+    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&Arc<str>> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some(&limited.name)
+    }
+
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
         self.limited_of(at).map_or(&[], |(limits, ..)| limits)
     }
@@ -3232,6 +3238,13 @@ impl Admitted {
             .and_then(|admission| self.admissions.get(admission))
             .is_some_and(Admission::sizes_prompts);
         load || self.trues_at(at)
+    }
+
+    pub(crate) fn sizes_prefill_sends_at(&self, at: u32) -> bool {
+        let ok = |r: &LoadLimitRule| r.pool == 0 && (r.terms.sizes_sends() || r.left.is_some());
+        let list = &self.admissions;
+        self.of_binding(at)
+            .is_some_and(|i| list.get(i).is_some_and(|a| a.rules.iter().any(ok)))
     }
 
     #[cfg(feature = "follower")]

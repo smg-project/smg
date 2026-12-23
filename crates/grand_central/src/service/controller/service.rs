@@ -140,7 +140,7 @@ pub(crate) struct Shared {
     pub(crate) restores: RestoreCounts,
     replica_flags: Vec<u8>,
     pub(crate) controller_id: String,
-    lead: Leadership,
+    pub(super) lead: Leadership,
     store: Arc<MemoryStore>,
     pub(crate) gateways: Arc<Gateways>,
     pub(crate) generations: Arc<Generations>,
@@ -358,7 +358,8 @@ impl Shared {
         if let Some(trees) = self.objects.sent_trees() {
             elector.before_stamp(move || trees.reset());
         }
-        let election = election::start(elector, Arc::clone(&self.store), standing)?;
+        let (store, log) = (Arc::clone(&self.store), Some(Arc::clone(&self.log)));
+        let election = election::start(elector, store, log, standing)?;
         let door = election.door();
         self.floors.open(door.clone());
         // Set once, when the election runs: a second start changes nothing.
@@ -1065,9 +1066,6 @@ fn unanswered(unanswered: Unanswered) -> Status {
         Unanswered::Manager(EnforceRefused::NotHeld(not_held)) => {
             Status::not_found(not_held.to_string())
         }
-        Unanswered::Unread { generation, why } => Status::internal(format!(
-            "generation {generation} was not read from its file: {why}"
-        )),
     }
 }
 
@@ -1316,7 +1314,7 @@ impl GrandCentral for Service {
         }
         self.admit(Call::GetPolicySpec, &request)?;
         let wanted = request.get_ref().generation;
-        let mut document = generations.read(wanted).await.map_err(unanswered)?;
+        let mut document = generations.read(wanted).map_err(unanswered)?;
         document.acks = self.shared.spec_acks();
         Ok(Response::new(document))
     }

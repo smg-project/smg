@@ -25,10 +25,18 @@ use super::{
 use crate::{
     engine_link::ConnectInputs,
     kv_events::{KvEventRelay, LoadFromState},
-    servicer, ServicerError,
+    servicer, ServicerError, SharedError,
 };
 
-type RuntimeSlot = Arc<Mutex<Option<Handle>>>;
+#[derive(Default)]
+enum RuntimeState {
+    #[default]
+    Idle,
+    Serving(Handle),
+    Stopped,
+}
+
+type RuntimeSlot = Arc<Mutex<RuntimeState>>;
 type CancelFut = Pin<Box<dyn Future<Output = ()> + Send>>;
 type IoRes<T> = Poll<io::Result<T>>;
 
@@ -103,7 +111,7 @@ impl Drop for TeardownGuard {
             task.abort();
         }
         drop(self.cancel_tx.take());
-        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = RuntimeState::Stopped;
         if let Some(state) = self.state.take() {
             state.shared.set_serving(false);
             if let Err(error) = state.shared.registry.cancel_all() {
@@ -117,36 +125,58 @@ impl Drop for TeardownGuard {
 
 /// Cloneable weak handle to a `VllmInProcessServicer`'s state; calls become no-ops after shutdown.
 #[derive(Clone)]
-pub struct VllmInProcessHandle(Weak<State>, RuntimeSlot);
+pub struct VllmInProcessHandle {
+    state: Weak<State>,
+    runtime: RuntimeSlot,
+    last_error: SharedError,
+}
 
 impl VllmInProcessHandle {
+    fn live_state(&self, guard: &RuntimeState) -> Option<Arc<State>> {
+        (!matches!(guard, RuntimeState::Stopped)).then(|| self.state.upgrade())?
+    }
+
     /// Return whether the engine ZMQ handshake has completed.
     pub fn engine_ready(&self) -> bool {
-        self.0.upgrade().is_some_and(|s| s.shared.engine_ready())
+        self.state
+            .upgrade()
+            .is_some_and(|s| s.shared.engine_ready())
     }
 
     /// Return the engine connection error if handshake or configuration failed, or `None` otherwise.
     pub fn last_error(&self) -> Option<String> {
-        self.0.upgrade().and_then(|s| s.shared.engine.error())
+        self.state
+            .upgrade()
+            .and_then(|s| s.shared.engine.error())
+            .or_else(|| {
+                self.last_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            })
     }
 
     /// Toggle serving status and request admission, draining when `false`.
     pub fn set_serving(&self, serving: bool) {
-        if let Some(s) = self.0.upgrade() {
+        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = self.live_state(&guard) {
             s.shared.set_serving(serving);
         }
     }
 
-    /// Hold readiness for warm-up-only admission (`false`) or admit all requests (`true`).
+    /// Hold readiness (`false`) so admission stays open to warm-up requests only, or clear warming
+    /// (`true`); `set_serving(false)` closes admission and `set_ready(true)` does not reopen it.
     pub fn set_ready(&self, ready: bool) {
-        if let Some(s) = self.0.upgrade() {
+        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(s) = self.live_state(&guard) {
             s.shared.set_ready(ready);
         }
     }
 
     /// Return the currently installed KV-event relay, or `None` if pending, disabled, or stopped.
     pub fn kv_relay(&self) -> Option<Arc<KvEventRelay>> {
-        self.0.upgrade().and_then(|s| s.shared.kv_relay())
+        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        self.live_state(&guard).and_then(|s| s.shared.kv_relay())
     }
 
     /// Install a KV-event relay, deferring `start_at_boot` until serving starts and entering the
@@ -155,15 +185,12 @@ impl VllmInProcessHandle {
         &self,
         relay: Arc<KvEventRelay>,
     ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
-        let Some(s) = self.0.upgrade() else {
+        let guard = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(s) = self.live_state(&guard) else {
             return Ok(None);
         };
-        let (rt, prev) = {
-            let guard = self.1.lock().unwrap_or_else(PoisonError::into_inner);
-            let _entered = guard.as_ref().map(Handle::enter);
-            (guard.clone(), s.shared.store_kv_relay(Arc::clone(&relay))?)
-        };
-        if let Some(rt) = rt {
+        let prev = s.shared.store_kv_relay(Arc::clone(&relay))?;
+        if let RuntimeState::Serving(rt) = &*guard {
             let _entered = rt.enter();
             relay.start_at_boot();
         }
@@ -177,6 +204,8 @@ pub struct VllmInProcessServicer {
     runtime: RuntimeSlot,
     routes: Routes,
     inputs: ConnectInputs,
+    #[cfg(test)]
+    connect_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl VllmInProcessServicer {
@@ -211,14 +240,26 @@ impl VllmInProcessServicer {
                 parallel_config,
                 startup_timeout: cfg.engine_startup_timeout,
                 startup_ceiling: cfg.engine_startup_ceiling,
-                last_error: Default::default(),
+                last_error: SharedError::default(),
             },
+            #[cfg(test)]
+            connect_hook: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_connect_hook_for_test(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self.connect_hook = Some(Box::new(hook));
+        self
     }
 
     /// Return a cloneable weak handle for inspecting or toggling servicer state.
     pub fn handle(&self) -> VllmInProcessHandle {
-        VllmInProcessHandle(Arc::downgrade(&self.state), Arc::clone(&self.runtime))
+        VllmInProcessHandle {
+            state: Arc::downgrade(&self.state),
+            runtime: Arc::clone(&self.runtime),
+            last_error: Arc::clone(&self.inputs.last_error),
+        }
     }
 
     /// Consume the servicer and return its gRPC routes alone, without starting engine connect,
@@ -250,30 +291,42 @@ impl VllmInProcessServicer {
     {
         let mut ipc = Vec::new();
         ipc.extend(servicer::own_handshake_endpoint(&self.inputs.handshake_address).await);
-        if let Some(base) = self.inputs.ipc_base_url.strip_prefix("ipc://") {
+        if let Some(base) = self
+            .inputs
+            .ipc_base_url
+            .strip_prefix("ipc://")
+            .filter(|base| !base.is_empty())
+        {
             for suffix in ["-in.sock", "-out.sock"] {
-                ipc.extend(
-                    servicer::own_handshake_endpoint(&format!("ipc://{base}{suffix}")).await,
-                );
+                ipc.push(format!("{base}{suffix}"));
             }
         }
         let weak = Arc::downgrade(&self.state);
         let signal = self.state.shared.engine.load_signal.clone();
         let (cancel_tx, cancel_rx) = watch::channel(());
         let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
-        let boot_relay = {
+        {
             let mut rt = self.runtime.lock().unwrap_or_else(PoisonError::into_inner);
-            *rt = Some(Handle::current());
-            self.state.shared.kv_relay()
-        };
-        if let Some(relay) = boot_relay {
-            relay.start_at_boot();
+            *rt = RuntimeState::Serving(Handle::current());
+            if let Some(relay) = self.state.shared.kv_relay() {
+                relay.start_at_boot();
+            }
         }
+        let connect_state = Arc::clone(&self.state);
+        let inputs = self.inputs;
+        #[cfg(test)]
+        let connect_hook = self.connect_hook;
         #[expect(
             clippy::disallowed_methods,
             reason = "aborted and awaited on shutdown or aborted by TeardownGuard on drop"
         )]
-        let connect_task = tokio::spawn(connect_engine(Arc::clone(&self.state), self.inputs));
+        let connect_task = tokio::spawn(async move {
+            connect_engine(connect_state, inputs).await;
+            #[cfg(test)]
+            if let Some(hook) = connect_hook {
+                hook();
+            }
+        });
         #[expect(
             clippy::disallowed_methods,
             reason = "aborted and awaited on shutdown or aborted by TeardownGuard on drop"
@@ -307,37 +360,51 @@ impl VllmInProcessServicer {
             .serve_with_incoming_shutdown(incoming, shutdown.clone().map(|_| ()));
         let result = servicer::serve_with_grace(graceful, shutdown).await;
         let deadline = Instant::now() + servicer::HANDSHAKE_RELEASE_BOUND;
-        if let Some(task) = guard.connect_task.take() {
+        let rem = || deadline.saturating_duration_since(Instant::now());
+        let tasks = [guard.connect_task.take(), guard.stats_task.take()];
+        for task in tasks.iter().flatten() {
             task.abort();
-            let _ = task.await;
-        }
-        if let Some(task) = guard.stats_task.take() {
-            task.abort();
-            let _ = task.await;
         }
         drop(guard);
-        let rem = || deadline.saturating_duration_since(Instant::now());
-        let conn_timed_out = timeout(rem(), async { while conn_rx.recv().await.is_some() {} })
+        let mut timed_out = false;
+        let mut task_panic = None;
+        for task in tasks.into_iter().flatten() {
+            match timeout(rem(), task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if err.is_panic() => {
+                    task_panic.get_or_insert_with(|| err.into_panic());
+                }
+                Ok(Err(_)) => {}
+                Err(_) => timed_out = true,
+            }
+        }
+        if timeout(rem(), async { while conn_rx.recv().await.is_some() {} })
             .await
-            .is_err();
-        let state_timed_out = timeout(rem(), async {
+            .is_err()
+        {
+            timed_out = true;
+        }
+        if timeout(rem(), async {
             while let (v, true) = (signal.version(), weak.strong_count() > 0) {
                 signal.changed(v).await;
             }
         })
         .await
-        .is_err();
-        if state_timed_out {
+        .is_err()
+        {
             tracing::warn!("in-process servicer state outlived shutdown");
+            timed_out = true;
         }
-        let mut ipc_timed_out = false;
         for path in &ipc {
             if !servicer::await_handshake_release(path, rem()).await {
-                ipc_timed_out = true;
+                timed_out = true;
             }
         }
+        if let Some(payload) = task_panic {
+            std::panic::resume_unwind(payload);
+        }
         result.map_err(ServicerError::Startup)?;
-        if conn_timed_out || state_timed_out || ipc_timed_out {
+        if timed_out {
             return Err(ServicerError::StopTimeout);
         }
         Ok(())
