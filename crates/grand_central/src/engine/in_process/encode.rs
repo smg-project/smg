@@ -666,6 +666,9 @@ impl EncodeLists<'_> {
                 said_apart(&own.scratch);
             }
         });
+        if let Some(v) = verdicts.as_ref().filter(|_| !cx.overload_lifted) {
+            v.note_lifted(into, Some(placed), 7);
+        }
         if let Some(tried) = tried {
             single::TRIED.set(tried);
         }

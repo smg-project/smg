@@ -5240,3 +5240,196 @@ fn an_unreported_joining_worker_does_not_end_all_vetoed_until_it_reports() {
     assert_eq!(room.load_limits.workers_counted(0, 0), 3);
     assert_eq!(room.load_limits.pools[0].free_at(0), 2);
 }
+
+#[test]
+fn partial_rule_count_on_joining_worker_does_not_end_all_vetoed() {
+    use crate::load::signals::SignalColumn;
+
+    let report_with = |worker: &Arc<dyn Worker>, queued: i32, with_signal: bool, at: Instant| {
+        let mut report = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        if with_signal {
+            report.loads[0].values = vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value: 0.0,
+                age_ms: None,
+            }];
+        }
+        (worker.url().to_owned(), report)
+    };
+
+    for queue_pool in [false, true] {
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let mut room = room_holding(
+            enforce,
+            |admitted| {
+                let held = SignalColumn::new("held", "tokens", 0, None);
+                admitted.name_signals(std::slice::from_ref(&held));
+                let first = if queue_pool {
+                    queued_and_sent(4.0)
+                } else {
+                    load_limit(&[(QUEUED, 1.0)], 4.0, None)
+                };
+                let mut second = load_limit(&[], 4.0, None);
+                second.index = 1;
+                second.signals = [(held, 1.0)].into_iter().collect();
+                vec![first, second]
+            },
+            2,
+        );
+        let start = Instant::now();
+        assert!(room.workers[0].set_overloaded(true));
+        assert!(room.workers[1].set_overloaded(true));
+        let initial = LoadSnapshot::from_loads_for_test(vec![
+            report_with(&room.workers[0], 1, true, start),
+            report_with(&room.workers[1], 4, true, start),
+        ]);
+        room.staffed(&initial, start);
+        assert!(room.load_limits.pools[0].all_vetoed());
+        assert!(!room.overloaded(0));
+        assert!(room.overloaded(1));
+
+        let joining = ready_worker("http://worker-2:8000", MODEL);
+        let joining_id = worker_id(&*joining);
+        room.workers = Arc::from([
+            Arc::clone(&room.workers[0]),
+            Arc::clone(&room.workers[1]),
+            Arc::clone(&joining),
+        ]);
+        room.ids.push(joining_id);
+        let t1 = start + Duration::from_millis(10);
+        let idle_join = LoadSnapshot::from_loads_for_test(vec![
+            report_with(&room.workers[0], 1, true, t1),
+            report_with(&room.workers[1], 4, true, t1),
+            report_with(&room.workers[2], 0, false, t1),
+        ]);
+        room.staffed(&idle_join, t1);
+        assert!(
+            room.load_limits.pools[0].all_vetoed(),
+            "partially counted joining worker must not end all_vetoed (queue_pool={queue_pool})"
+        );
+        assert!(
+            !room.overloaded(0),
+            "vetoed worker 0 under its limit must stay routable (queue_pool={queue_pool})"
+        );
+        assert!(room.overloaded(1));
+        assert!(
+            room.overloaded(2),
+            "partially counted worker 2 missing signal must still read overloaded"
+        );
+
+        let t2 = t1 + Duration::from_millis(10);
+        let full_join = LoadSnapshot::from_loads_for_test(vec![
+            report_with(&room.workers[0], 1, true, t2),
+            report_with(&room.workers[1], 4, true, t2),
+            report_with(&room.workers[2], 0, true, t2),
+        ]);
+        room.admitted.reported(&full_join, &room.clock, t2);
+        assert!(
+            !room.load_limits.pools[0].all_vetoed(),
+            "pool must leave all_vetoed once every rule counts the joining worker"
+        );
+        assert!(room.overloaded(0));
+        assert!(!room.overloaded(2));
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_reports_with_mixed_veto_preserves_veto_on_uncounted_worker() {
+    use axum::{routing::get, Json, Router};
+    use smg_worker::load::monitor::{LoadConsumer, OverloadWriter};
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    struct ControllerVeto(Arc<WorkerRegistry>);
+    impl OverloadWriter for ControllerVeto {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((1, 1))
+        }
+        fn write(&self, worker: &Arc<dyn Worker>, overloaded: bool, _: (u64, u64)) -> bool {
+            self.0.set_worker_overloaded(worker, overloaded)
+        }
+    }
+    impl LoadConsumer for ControllerVeto {
+        fn needs_loads(&self) -> bool {
+            true
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+
+    let mut servers = JoinSet::new();
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let addr = format!("http://{}", listener.local_addr().expect("address"));
+        let empty = get(|| async { Json(WorkerLoadResponse::default()) });
+        let routes = Router::new().route("/v1/loads", empty);
+        servers.spawn(async move { axum::serve(listener, routes).await });
+        workers.push(ready_worker(&addr, MODEL));
+    }
+    assert!(workers[1].set_overloaded(true));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for worker in &workers {
+        registry.register(Arc::clone(worker)).expect("registered");
+    }
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(ControllerVeto(Arc::clone(&registry))),
+        3600,
+        false,
+        false,
+    ));
+
+    let mut room = room(vec![load_limit(&[(QUEUED, 1.0)], 4.0, None)], 0);
+    room.workers = workers.into();
+    room.ids = room.workers.iter().map(|w| worker_id(&**w)).collect();
+    let t0 = Instant::now();
+    let initial = LoadSnapshot::from_loads_with_sources_for_test(
+        room.workers
+            .iter()
+            .map(|w| {
+                let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+                report.sampled_at = Some(t0);
+                (w.url().to_owned(), report)
+            })
+            .collect(),
+        |url| room.workers.iter().find(|w| w.url() == url).cloned(),
+    );
+    room.staffed(&initial, t0);
+    assert!(!room.overloaded(0));
+    assert!(room.overloaded(1));
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if room
+            .workers
+            .iter()
+            .all(|w| snap.report_for(w).is_none() && snap.update_for(w).is_some())
+        {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+    assert!(room.workers[1].is_overloaded());
+    room.admitted
+        .reported(&withdrawn, &room.clock, t0 + Duration::from_millis(10));
+    assert_eq!(room.first(), (0.0, 0.0, 0));
+    assert!(
+        !room.overloaded(0),
+        "unvetoed worker A must remain routable after both samples are withdrawn"
+    );
+    assert!(
+        room.overloaded(1),
+        "vetoed worker B must keep its controller veto after both samples are withdrawn"
+    );
+    monitor.stop().await;
+}

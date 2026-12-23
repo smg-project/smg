@@ -744,17 +744,27 @@ pub(super) fn decide_lent(
         let engine = spec.engine();
         engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
-    let decision = if facts.tried.is_empty()
+    let mut lent = lent;
+    let pass = lent.as_mut().map(|l| Lent {
+        room: l.room,
+        kept: l.kept,
+    });
+    let mut decision = if facts.tried.is_empty()
         || !(records.has_ranks() || (turns_retries(&whole) && turned()))
     {
         by_facts::<false, _>(
-            own, members, records, &live, facts, cx, maker, late, now, whole, lent,
+            own, members, records, &live, facts, cx, maker, late, now, whole, pass,
         )
     } else {
         retried(
             own, members, records, &live, facts, cx, maker, late, now, whole,
         )
     };
+    if let Some(v) = verdicts.as_ref().filter(|_| !cx.overload_lifted) {
+        let kept = lent.and_then(|l| l.room.as_mut().filter(|_| *l.kept));
+        let out = kept.map_or(&mut decision, |(o, _)| &mut o.decision);
+        v.note_lifted(out, None, 1);
+    }
     if let Some(meeting) = meeting {
         MEETING.set(meeting);
     }

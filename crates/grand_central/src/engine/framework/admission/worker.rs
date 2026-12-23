@@ -26,6 +26,8 @@ use super::{
 };
 use crate::{
     engine::{
+        decision::{Decision, LiftedVeto},
+        framework::EncodePlaced,
         records::{DecisionClock, WorkerVerdict},
         view::{Role, WorkerId},
     },
@@ -39,6 +41,7 @@ pub(crate) struct Verdicts<'a> {
     level: usize,
     pools: u8,
     shut: bool,
+    lifted_pools: AtomicU8,
 }
 
 #[derive(Debug)]
@@ -58,6 +61,43 @@ impl WorkerVerdicts<'_> {
         match self {
             Self::Plain(v) => v,
             Self::Sized(v) => v,
+        }
+    }
+
+    pub(crate) fn note_lifted(
+        &self,
+        decision: &mut Decision,
+        placed: Option<&mut EncodePlaced>,
+        pools: u8,
+    ) {
+        let v = match self {
+            Self::Plain(v) => v,
+            Self::Sized(v) => &v.0,
+        };
+        let lifted = v.lifted_pools.load(Relaxed) & pools;
+        let (true, Decision::Pick(pick)) = (lifted != 0, decision) else {
+            return;
+        };
+        let vetoed = |pool: usize, id, rank| {
+            lifted & (1_u8 << pool) != 0
+                && member_among(&v.senders, v.limits, pool, (id, rank))
+                    .is_some_and(|m| m.load.over.load(Relaxed) & VETOED != 0)
+        };
+        let mut hit = pick.targets.first().is_some_and(|t| {
+            vetoed(0, t.id, t.dp_rank)
+                || t.pair
+                    .is_some_and(|p| vetoed(1, p.decode_id, p.decode_dp_rank))
+        });
+        if let Some(p) = placed.filter(|p| {
+            p.encoders()
+                .iter()
+                .any(|t| vetoed(LoadLimits::ENCODERS, t.id, t.dp_rank))
+        }) {
+            p.note_overload_lifted();
+            hit = true;
+        }
+        if hit && pick.trace.lifted == LiftedVeto::None {
+            pick.trace.lifted = LiftedVeto::Overload;
         }
     }
 }
@@ -92,6 +132,7 @@ impl Admitted {
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
             shut: false,
+            lifted_pools: AtomicU8::new(0),
         }
     }
 
@@ -169,12 +210,19 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+        let raw = member.load.over.load(SeqCst);
+        let mut word = raw & !NOT_READY;
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
-        if self.limits.pools[pool].all_vetoed() {
+        if raw & VETOED != 0
+            && self.limits.pools[pool].all_vetoed()
+            && self.limits.counts_as_unvetoed(pool, raw & !VETOED)
+        {
             word &= !VETOED;
+            if has_room(word, self.level) {
+                self.lifted_pools.fetch_or(1 << pool, Relaxed);
+            }
         }
         Some(
             has_room(word, self.level)
@@ -396,59 +444,49 @@ impl LoadLimits {
     /// Apply the transition that actually won the exchange, even if another writer followed.
     /// Returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
-        let ur_delta = i32::from(self.counts_as_unvetoed(pool, is))
+        let ur = i32::from(self.counts_as_unvetoed(pool, is))
             - i32::from(self.counts_as_unvetoed(pool, was));
         let enforced = self.enforced_queue_pools() & (1 << pool) != 0;
         let rules_moved = (was ^ is) & self.queue_rules != 0;
-        let levels = self.hold.entries.levels();
-        let room = &self.pools[pool];
-        let slots = [&room.free, &room.vetoed_free];
-        let mut deltas = [[0_i32; BandEntries::LEVELS]; 2];
+        let (levels, room) = (self.hold.entries.levels(), &self.pools[pool]);
+        let (sized, slots) = (self.sized_pool(pool), [&room.free, &room.vetoed_free]);
+        let mut deltas = [[0_i32; 2]; BandEntries::LEVELS];
         if enforced && rules_moved {
             let (w, n) = (was & self.queue_rules, is & self.queue_rules);
-            for level in 0..levels {
-                [deltas[0][level], deltas[1][level]] = free_deltas(w, n, level);
+            for (level, d) in deltas.iter_mut().enumerate().take(levels) {
+                *d = free_deltas(w, n, level);
             }
         }
-        let sized = self.sized_pool(pool);
         let apply = |k: usize| {
-            let mut gained = false;
-            for (&delta, slot) in deltas[k].iter().zip(slots[k]).take(levels) {
-                if delta != 0 {
-                    let prev = slot.fetch_add(delta, SeqCst);
-                    if delta > 0
-                        && (sized || i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)))
-                    {
-                        gained = true;
-                    }
+            let mut g = false;
+            for (d, slot) in deltas.iter().zip(slots[k]).take(levels) {
+                if d[k] != 0 {
+                    let prev = slot.fetch_add(d[k], SeqCst);
+                    g |= d[k] > 0
+                        && (sized || i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)));
                 }
             }
-            gained
+            g
         };
         let mut gained = false;
-        if ur_delta != 0 {
-            let (first, second) = if ur_delta < 0 { (1, 0) } else { (0, 1) };
-            let first_gained = enforced && apply(first);
-            let flipped = if ur_delta < 0 {
-                room.unvetoed_ready.fetch_sub(1, SeqCst) == 1
-            } else {
-                room.unvetoed_ready.fetch_add(1, SeqCst) == 0
-            };
+        if ur != 0 {
+            let (first, second) = if ur < 0 { (1, 0) } else { (0, 1) };
+            let fg = enforced && apply(first);
+            let flipped =
+                room.unvetoed_ready.fetch_add(ur.cast_unsigned(), SeqCst) == u32::from(ur < 0);
             if enforced {
                 if flipped {
-                    for level in 0..levels {
-                        let after = slots[first][level].load(SeqCst);
-                        let before = slots[second][level].load(SeqCst);
-                        gained |= after > before.max(0) || (sized && after > 0);
+                    for l in 0..levels {
+                        let a = slots[first][l].load(SeqCst);
+                        gained |= a > slots[second][l].load(SeqCst).max(0) || (sized && a > 0);
                     }
-                } else if first == 0 {
-                    gained |= first_gained;
+                } else {
+                    gained |= first == 0 && fg;
                 }
                 let _ = apply(second);
             }
         } else if enforced && rules_moved {
-            let g0 = apply(0);
-            let g1 = apply(1);
+            let (g0, g1) = (apply(0), apply(1));
             gained |= if room.all_vetoed() { g1 } else { g0 };
         }
         self.moved_counted(pool, was, is);
@@ -466,12 +504,8 @@ impl LoadLimits {
     }
 
     fn add_free(&self, pool: usize, level: usize, by: i32, vetoed: bool) {
-        let slots = if vetoed {
-            &self.pools[pool].vetoed_free
-        } else {
-            &self.pools[pool].free
-        };
-        slots[level].fetch_add(by, SeqCst);
+        let r = &self.pools[pool];
+        [&r.free, &r.vetoed_free][usize::from(vetoed)][level].fetch_add(by, SeqCst);
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -482,18 +516,12 @@ impl LoadLimits {
                 count.fetch_add(1, SeqCst);
             }
         };
-        for (at, ((rule, counted), vetoed_counted)) in
-            self.limits().zip(&self.vetoed_counted).enumerate()
-        {
+        for (at, ((rule, counted), v_c)) in self.limits().zip(&self.vetoed_counted).enumerate() {
             if rule.pool == pool {
-                let u_bit = NOT_READY | VETOED | uncounted_bit(at);
-                turned(was & u_bit == 0, is & u_bit == 0, counted);
-                let v_bit = NOT_READY | uncounted_bit(at);
-                turned(
-                    was & VETOED != 0 && was & v_bit == 0,
-                    is & VETOED != 0 && is & v_bit == 0,
-                    vetoed_counted,
-                );
+                let v = NOT_READY | uncounted_bit(at);
+                turned(was & (v | VETOED) == 0, is & (v | VETOED) == 0, counted);
+                let vc = |w| w & VETOED != 0 && w & v == 0;
+                turned(vc(was), vc(is), v_c);
             }
         }
     }
@@ -517,7 +545,7 @@ fn free_deltas(was: u64, is: u64, level: usize) -> [i32; 2] {
 struct PendingFree<'a> {
     load_limits: &'a LoadLimits,
     pool: usize,
-    deltas: [[i32; BandEntries::LEVELS]; 2],
+    deltas: [[i32; 2]; BandEntries::LEVELS],
     any: bool,
 }
 
@@ -527,7 +555,7 @@ impl<'a> PendingFree<'a> {
         Self {
             load_limits,
             pool,
-            deltas: [[0; BandEntries::LEVELS]; 2],
+            deltas: [[0; 2]; BandEntries::LEVELS],
             any: false,
         }
     }
@@ -540,13 +568,11 @@ impl<'a> PendingFree<'a> {
             return;
         }
         let (m, n) = (mid & queue_rules, next & queue_rules);
-        for level in 0..self.load_limits.hold.entries.levels() {
-            for (v, delta) in free_deltas(m, n, level).into_iter().enumerate() {
-                if delta != 0 {
-                    self.deltas[v][level] += delta;
-                    self.any = true;
-                }
-            }
+        let levels = self.load_limits.hold.entries.levels();
+        for (level, d) in self.deltas.iter_mut().enumerate().take(levels) {
+            let [d0, d1] = free_deltas(m, n, level);
+            (d[0], d[1]) = (d[0] + d0, d[1] + d1);
+            self.any |= (d0 | d1) != 0;
         }
     }
 
@@ -560,21 +586,17 @@ impl<'a> PendingFree<'a> {
         if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0
             && (was ^ is) & queue_rules != 0
         {
+            let levels = self.load_limits.hold.entries.levels();
             let (w, n) = (was & queue_rules, is & queue_rules);
-            for level in 0..self.load_limits.hold.entries.levels() {
+            for (level, d) in self.deltas.iter_mut().enumerate().take(levels) {
                 for (v, delta) in free_deltas(w, n, level).into_iter().enumerate() {
-                    let deferred = &mut self.deltas[v][level];
-                    if delta < 0 {
-                        let cancel = (*deferred).min(-delta);
-                        *deferred -= cancel;
-                        let rem = delta + cancel;
-                        if rem != 0 {
-                            self.load_limits.add_free(self.pool, level, rem, v != 0);
-                            decreased = true;
-                        }
-                    } else if delta > 0 {
-                        *deferred += delta;
-                        self.any = true;
+                    let cancel = d[v].min(-delta).max(0);
+                    d[v] += delta.max(0) - cancel;
+                    self.any |= delta > 0;
+                    if delta + cancel < 0 {
+                        self.load_limits
+                            .add_free(self.pool, level, delta + cancel, v != 0);
+                        decreased = true;
                     }
                 }
             }
@@ -594,14 +616,12 @@ impl<'a> PendingFree<'a> {
         self.any = false;
         let mut restored = false;
         let levels = self.load_limits.hold.entries.levels();
-        for v in 0..2 {
-            for (level, delta) in self.deltas[v].iter_mut().enumerate().take(levels) {
-                let amount = std::mem::replace(delta, 0);
+        for (level, d) in self.deltas.iter_mut().enumerate().take(levels) {
+            for (v, slot) in d.iter_mut().enumerate() {
+                let amount = std::mem::replace(slot, 0);
                 if amount != 0 {
                     self.load_limits.add_free(self.pool, level, amount, v != 0);
-                    if amount > 0 {
-                        restored = true;
-                    }
+                    restored |= amount > 0;
                 }
             }
         }

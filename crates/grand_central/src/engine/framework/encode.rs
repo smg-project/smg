@@ -138,6 +138,11 @@ impl EncodePlaced {
         self.overload_lifted = false;
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn note_overload_lifted(&mut self) {
+        self.overload_lifted = true;
+    }
+
     /// The caller that reads a link's answer empties it first ([`Self::clear`]) and writes the
     /// encoders in the keys' order, as a decision in process does.
     #[cfg(feature = "follower")]

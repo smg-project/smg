@@ -756,3 +756,281 @@ async fn overload_veto_agrees_with_selection_for_partial_and_all_vetoed_pools() 
     }
     shed_task.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_partially_counted_joining_worker_keeps_all_vetoed_routing_under_limits() {
+    let held_value = || NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    };
+    let report = |running: i32, with_signal: bool| {
+        let mut r = one_rank_load_reqs_only(0, 0.0, 0.0);
+        r.loads[0].num_running_reqs = running;
+        r.sampled_at = Some(tokio::time::Instant::now().into_std());
+        if with_signal {
+            r.loads[0].values = vec![held_value()];
+        }
+        r
+    };
+    for shed in [false, true] {
+        let load_limits = single(&[
+            limit(4, &["load.running", "sent.requests"]),
+            limit(4, &["signal.held"]),
+        ]);
+        let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+        let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 60_000 }))
+            .expect("valid signal");
+        document.signals.insert("held".to_owned(), signal);
+        if shed {
+            document.bindings[0]
+                .overload
+                .get_or_insert_default()
+                .shed_when_all_vetoed = true;
+        }
+        let engine = hosted(&document);
+        let initial = pool(2);
+        assert!(initial[0].set_overloaded(true));
+        assert!(initial[1].set_overloaded(true));
+        let members = PublishedList::new(Arc::clone(&initial));
+        let mut loads = Reports::new();
+        loads.insert(url(0), report(0, true));
+        loads.insert(url(1), report(4, true));
+        let (feed, channel) = monitor(&loads);
+        engine.set_loads(channel);
+        let task = spawned(engine.run()).await;
+        let place = |list: &PublishedList| {
+            let req = request(-100, 0, None, WorkerLists::Single(list.lent()));
+            engine.place(&req).map(|p| Arc::clone(&p.worker))
+        };
+
+        let worker = place(&members).expect("all-vetoed pool places on worker 0 under limit");
+        assert!(Arc::ptr_eq(&worker, &initial[0]));
+
+        let joined: Arc<[Arc<dyn Worker>]> = Arc::from([
+            Arc::clone(&initial[0]),
+            Arc::clone(&initial[1]),
+            ready_worker(&url(2), MODEL),
+        ]);
+        let joined_members = PublishedList::new(Arc::clone(&joined));
+        loads.insert(url(2), report(0, false));
+        feed.publish(&loads);
+        settle().await;
+
+        for _ in 0..4 {
+            let worker = place(&joined_members)
+                .expect("partially counted join must keep routing to worker 0");
+            assert!(
+                Arc::ptr_eq(&worker, &joined[0]),
+                "must stay on worker 0 under limit rather than lifting onto full worker 1 (shed={shed})"
+            );
+        }
+
+        loads.insert(url(2), report(0, true));
+        feed.publish(&loads);
+        settle().await;
+        let worker = place(&joined_members).expect("fully counted joining worker takes traffic");
+        assert!(Arc::ptr_eq(&worker, &joined[2]));
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_report_only_samples_preserves_controller_veto_in_placement() {
+    use axum::{routing::get, Json, Router};
+    use smg_worker::{
+        load::{
+            monitor::{LoadConsumer, OverloadWriter},
+            state::LoadSnapshot,
+        },
+        test_support::{WorkerMonitor, WorkerRegistry},
+    };
+    use tokio::{net::TcpListener, task::JoinSet};
+
+    struct ControllerVeto(Arc<WorkerRegistry>);
+    impl OverloadWriter for ControllerVeto {
+        fn version(&self) -> Option<(u64, u64)> {
+            Some((1, 1))
+        }
+        fn write(&self, worker: &Arc<dyn Worker>, overloaded: bool, _: (u64, u64)) -> bool {
+            self.0.set_worker_overloaded(worker, overloaded)
+        }
+    }
+    impl LoadConsumer for ControllerVeto {
+        fn needs_loads(&self) -> bool {
+            true
+        }
+        fn reconcile_in_flight(&self, _: &dyn Worker) {}
+        fn overload_writer(&self) -> Option<&dyn OverloadWriter> {
+            Some(self)
+        }
+    }
+
+    let mut servers = JoinSet::new();
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+        let addr = format!("http://{}", listener.local_addr().expect("address"));
+        let empty = get(|| async { Json(WorkerLoadResponse::default()) });
+        let routes = Router::new().route("/v1/loads", empty);
+        servers.spawn(async move { axum::serve(listener, routes).await });
+        workers.push(ready_worker(&addr, MODEL));
+    }
+    assert!(workers[1].set_overloaded(true));
+    let list: Arc<[Arc<dyn Worker>]> = workers.into();
+    let members = PublishedList::new(Arc::clone(&list));
+
+    let mut document = stock("round_robin");
+    document.generation = 1;
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": single(&[limit(4, &["load.queued"])])
+    }))
+    .expect("report-only admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let engine = hosted(&document);
+    let t0 = Instant::now();
+    let initial = LoadSnapshot::from_loads_with_sources_for_test(
+        list.iter()
+            .map(|w| {
+                let mut r = one_rank_load_reqs_only(0, 0.0, 0.0);
+                r.sampled_at = Some(t0);
+                (w.url().to_owned(), r)
+            })
+            .collect(),
+        |addr| list.iter().find(|w| w.url() == addr).cloned(),
+    );
+    engine.reported(&initial, t0);
+    let place = || {
+        let req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        engine.place(&req).expect("unvetoed worker A is routable")
+    };
+    for _ in 0..4 {
+        let placed = place();
+        assert!(Arc::ptr_eq(&placed.worker, &list[0]));
+        drop(placed);
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    for worker in list.iter() {
+        registry.register(Arc::clone(worker)).expect("registered");
+    }
+    let mon = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(ControllerVeto(Arc::clone(&registry))),
+        3600,
+        false,
+        false,
+    ));
+    let mut feed = mon.subscribe();
+    mon.start_event_loop();
+    let withdrawn = loop {
+        let snap = feed.borrow_and_update().clone();
+        if list
+            .iter()
+            .all(|w| snap.report_for(w).is_none() && snap.update_for(w).is_some())
+        {
+            break snap;
+        }
+        feed.changed().await.expect("withdrawal published");
+    };
+    assert!(list[1].is_overloaded());
+    engine.reported(&withdrawn, t0 + Duration::from_millis(10));
+
+    for _ in 0..4 {
+        let placed = place();
+        assert!(
+            Arc::ptr_eq(&placed.worker, &list[0]),
+            "withdrawn report-only pool must keep routing exclusively to unvetoed worker A"
+        );
+        drop(placed);
+    }
+    mon.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_vetoed_worker_veto_lift_records_overload_fallback_telemetry() {
+    use std::cell::Cell;
+
+    use crate::engine::decision::LiftedVeto;
+
+    let engine = engine_of(single(&[limit(4, &["load.running", "sent.requests"])]));
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&stating_queued_and_running(&[(0, 0)]));
+    engine.set_loads(channel.clone());
+    let task = spawned(engine.run()).await;
+    let place = || {
+        let lifted = Cell::new(LiftedVeto::None);
+        let mut req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        req.lifted_veto_kept = Some(&lifted);
+        let worker = engine.place(&req).map(|p| Arc::clone(&p.worker));
+        (worker, req.lifted_veto())
+    };
+
+    let (worker, lifted) = place();
+    worker.expect("unvetoed single worker places");
+    assert_eq!(lifted, LiftedVeto::None);
+
+    assert!(list[0].set_overloaded(true));
+    engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(1));
+
+    let (worker, lifted) = place();
+    let worker = worker.expect("single controller-vetoed worker under ceiling places");
+    assert!(Arc::ptr_eq(&worker, &list[0]));
+    assert_eq!(
+        lifted,
+        LiftedVeto::Overload,
+        "accepted pick on controller-vetoed worker under ceiling must record overload fallback"
+    );
+
+    let ask = asks(1, &members, Some(Arc::clone(&channel.borrow())));
+    let decided = engine
+        .decide_at(&ask, || tokio::time::Instant::now().into_std())
+        .expect("decision");
+    let (outcome, _) = decided.whole().expect("whole decision");
+    assert_eq!(outcome.decision.trace().lifted, LiftedVeto::Overload);
+    task.abort();
+
+    let two_engine = engine_of(single(&[limit(4, &["load.running", "sent.requests"])]));
+    let two = pool(2);
+    let two_members = PublishedList::new(Arc::clone(&two));
+    let (_feed2, channel2) = monitor(&stating_queued_and_running(&[(0, 0), (0, 4)]));
+    two_engine.set_loads(channel2);
+    let task2 = spawned(two_engine.run()).await;
+    let place2 = || {
+        let lifted = Cell::new(LiftedVeto::None);
+        let mut req = request(-100, 0, None, WorkerLists::Single(two_members.lent()));
+        req.lifted_veto_kept = Some(&lifted);
+        let worker = two_engine.place(&req).map(|p| Arc::clone(&p.worker));
+        (worker, req.lifted_veto())
+    };
+    place2().0.expect("prime");
+    assert!(two[0].set_overloaded(true));
+    assert!(two[1].set_overloaded(true));
+    two_engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(1));
+    for _ in 0..4 {
+        let (worker, lifted) = place2();
+        let worker = worker.expect("all-vetoed two-worker pool places on worker 0");
+        assert!(
+            Arc::ptr_eq(&worker, &two[0]),
+            "must still respect load-limit verdicts and skip full worker 1"
+        );
+        assert_eq!(lifted, LiftedVeto::Overload);
+    }
+    assert!(two[0].set_overloaded(false));
+    two_engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(2));
+    let (worker, lifted) = place2();
+    let worker = worker.expect("recovered worker 0 places without fallback");
+    assert!(Arc::ptr_eq(&worker, &two[0]));
+    assert_eq!(lifted, LiftedVeto::None);
+
+    assert!(two[0].set_overloaded(true));
+    assert!(two[1].set_overloaded(false));
+    two_engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(3));
+    let (held_res, held_lifted) = place2();
+    assert!(matches!(held_res, Err(Unplaced::Held(_))));
+    assert_eq!(held_lifted, LiftedVeto::None);
+    task2.abort();
+}
