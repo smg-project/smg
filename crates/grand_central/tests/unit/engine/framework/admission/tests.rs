@@ -6881,6 +6881,7 @@ fn put_out_live_and_owed_entries_prevent_retirement_until_swept() {
                 id,
                 ..Target::default()
             },
+            None,
             Carried::default(),
         )
         .expect("preemptible entry listed");
@@ -7256,6 +7257,7 @@ fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
                 id: id_a,
                 ..Target::default()
             },
+            None,
             Carried::default(),
         )
         .expect("preemptible entry listed");
@@ -7287,7 +7289,7 @@ fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
     admitted.staffed_into(
         &lim_b,
         0,
-        (&list_b, &[id_b], None),
+        (&list_b, None, &[id_b], None),
         None,
         (&clock, now + Duration::from_secs(1)),
         &mut deferred,

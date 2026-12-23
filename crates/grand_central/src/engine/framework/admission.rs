@@ -435,7 +435,9 @@ impl LoadLimitRule {
         let at = self.loads.then(|| load.report_at.load(SeqCst));
         let read = |c: &Option<Arc<DispatchCredit>>| match c {
             None => Some((0.0, 0.0, false)),
-            Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
+            Some(c) => c
+                .takes_ends()
+                .then(|| c.flying_live(load.worker_key(), at))?,
         };
         let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
         if (!(s.2 || l.2 || u.2) && sent != (0, 0, 0)) || load.restating.load(SeqCst) != turn {
@@ -1152,7 +1154,9 @@ struct WorkerLoad {
     tx_epoch: AtomicU64,
     /// Set when a recheck or sized fit meets a restate under way; rechecked at its end.
     rejudge: AtomicBool,
-    worker: (WorkerId, u16, u16),
+    worker_id: WorkerId,
+    first_rank: u16,
+    ranks: u16,
     report_at: AtomicU64,
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
@@ -1335,8 +1339,13 @@ fn read_live_load(
 
 impl WorkerLoad {
     #[inline(always)]
+    fn worker_key(&self) -> (WorkerId, u16, u16) {
+        (self.worker_id, self.first_rank, self.ranks)
+    }
+
+    #[inline(always)]
     pub(super) fn matches_target(&self, (worker, rank): (WorkerId, u16)) -> bool {
-        let (id, first, ranks) = self.worker;
+        let (id, first, ranks) = self.worker_key();
         id == worker && rank >= first && rank - first < ranks
     }
 
@@ -2519,7 +2528,9 @@ impl Held {
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
                 rejudge: AtomicBool::new(false),
-                worker: (id, first, self.ranks),
+                worker_id: id,
+                first_rank: first,
+                ranks: self.ranks,
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
                 judging: ReentrantMutex::new(()),

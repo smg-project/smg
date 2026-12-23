@@ -612,8 +612,8 @@ fn a_clear_without_a_later_crossing_keeps_the_worker_open_below_the_ceiling() {
 }
 
 #[test]
-fn a_members_counters_with_their_lock_take_200_bytes() {
-    assert_eq!(size_of::<WorkerLoad>(), 200);
+fn a_members_counters_with_their_lock_take_192_bytes() {
+    assert_eq!(size_of::<WorkerLoad>(), 192);
 }
 
 #[test]

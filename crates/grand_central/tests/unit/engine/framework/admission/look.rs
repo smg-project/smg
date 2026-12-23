@@ -521,6 +521,7 @@ fn a_concurrent_first_report_filling_a_rule_stops_preemption() {
             &room.load_limits,
             (victim, FIRST, -50),
             &target,
+            None,
             Carried::default(),
         )
         .expect("listed");

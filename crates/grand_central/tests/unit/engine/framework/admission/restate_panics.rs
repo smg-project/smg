@@ -3560,10 +3560,17 @@ async fn suspended_automatic_rebind_retains_newest_matching_snapshot_and_clears_
         0,
         "replacing B with same-key C must drop B's retained snapshot"
     );
-    assert_eq!(
-        limits_a.pools[0].free[0].load(SeqCst),
+    let member_c = admitted
+        .member_of(&limits_a, 0, (id_b, 0))
+        .expect("replacement worker C member");
+    assert_ne!(
+        member_c.load.over.load(SeqCst) & UNREPORTED,
         0,
-        "B's retained idle report must not count a free slot on replacement worker C"
+        "B's retained idle report must leave replacement worker C unreported"
+    );
+    assert!(
+        admitted.kept.lock().workers[&(id_b, 0)].report.is_none(),
+        "B's retained idle report must not populate replacement worker C's report"
     );
     let mut uses_c = Vec::new();
     admitted.uses(|u| {
@@ -3797,10 +3804,17 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
     let (swept, sweep_faults) = admitted.swept(&clock, t0 + Duration::from_secs(4));
     drop(swept);
     assert_eq!(sweep_faults, 0);
-    assert_eq!(
-        limits_a.pools[0].free[0].load(SeqCst),
+    let member_b = admitted
+        .member_of(&limits_a, 0, (id_b, 1))
+        .expect("recovered worker B member");
+    assert_ne!(
+        member_b.load.over.load(SeqCst) & UNREPORTED,
         0,
         "recovery sweep must not resurrect withdrawn idle B after monitor stop"
+    );
+    assert!(
+        admitted.kept.lock().workers[&(id_b, 1)].report.is_none(),
+        "recovery sweep must leave withdrawn B without a report"
     );
     let mut uses = Vec::new();
     admitted.uses(|u| {
@@ -3837,10 +3851,14 @@ async fn suspended_automatic_rebind_merges_newer_withdrawal_before_monitor_stop(
             .1,
         0
     );
-    assert_eq!(
-        limits_a.pools[0].free[0].load(SeqCst),
+    assert_ne!(
+        member_b.load.over.load(SeqCst) & UNREPORTED,
         0,
         "replaying an older idle snapshot after withdrawal recovery must be ignored"
+    );
+    assert!(
+        admitted.kept.lock().workers[&(id_b, 1)].report.is_none(),
+        "replaying an older idle snapshot after withdrawal recovery must keep report absent"
     );
     assert_eq!(
         admitted.kept.lock().workers[&(id_b, 1)].publication,
@@ -4565,10 +4583,28 @@ async fn suspended_retry_merges_withdrawal_across_publication_gap_before_republi
         &mut deferred,
     );
     assert_eq!(republish_faults, 0);
-    assert_eq!(
-        limits_a.pools[0].free[0].load(SeqCst),
+    let member_b = admitted
+        .member_of(&limits_a, 0, (id_b, 1))
+        .expect("republished worker B member");
+    assert_ne!(
+        member_b.load.over.load(SeqCst) & UNREPORTED,
         0,
         "republishing B after a publication-gap withdrawal must not resurrect stale idle capacity"
+    );
+    assert!(
+        admitted.kept.lock().workers[&(id_b, 1)].report.is_none(),
+        "republishing B after a publication-gap withdrawal must keep report absent"
+    );
+    let mut uses_gap = Vec::new();
+    admitted.uses(|u| {
+        if u.admission == "a" {
+            uses_gap.push((u.used, u.workers));
+        }
+    });
+    assert_eq!(
+        uses_gap,
+        [(0.0, 0)],
+        "withdrawn B must remain uncounted across publication-gap republish"
     );
     assert_eq!(
         admitted.kept.lock().workers[&(id_b, 1)].publication,
@@ -4589,10 +4625,14 @@ async fn suspended_retry_merges_withdrawal_across_publication_gap_before_republi
             .1,
         0
     );
-    assert_eq!(
-        limits_a.pools[0].free[0].load(SeqCst),
+    assert_ne!(
+        member_b.load.over.load(SeqCst) & UNREPORTED,
         0,
         "older idle snapshot after gap withdrawal recovery must stay ignored"
+    );
+    assert!(
+        admitted.kept.lock().workers[&(id_b, 1)].report.is_none(),
+        "older idle snapshot after gap withdrawal recovery must keep report absent"
     );
     assert_eq!(
         admitted.kept.lock().workers[&(id_b, 1)].publication,
