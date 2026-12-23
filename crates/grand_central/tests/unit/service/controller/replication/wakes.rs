@@ -3,7 +3,9 @@ use std::task::{Wake, Waker};
 use axum::body::Bytes;
 use http_body_util::StreamBody;
 use tokio::sync::mpsc;
-use tonic::{codec::Codec as _, codegen::tokio_stream::wrappers::ReceiverStream};
+use tonic::{
+    codec::Codec as _, codegen::tokio_stream::wrappers::ReceiverStream, metadata::MetadataMap,
+};
 use tonic_prost::ProstCodec;
 
 use super::*;
@@ -39,6 +41,21 @@ impl Driven {
         copies: bool,
         follower: Option<&standby::Follower>,
     ) -> Self {
+        Self::dial_with(leader, source, place, copies, |headers| {
+            if let Some(follower) = follower {
+                follower.report_spending(place, headers);
+            }
+        })
+        .await
+    }
+
+    async fn dial_with(
+        leader: &Leader,
+        source: &Replication,
+        place: Position,
+        copies: bool,
+        configure: impl FnOnce(&mut MetadataMap),
+    ) -> Self {
         let (frames, sent) = mpsc::channel(1);
         let hello = proto::ReplicaFrame {
             frame: Some(Frame::Hello(proto::ReplicaHello {
@@ -64,9 +81,11 @@ impl Driven {
             None,
         );
         let mut request = Request::new(inbound);
-        if let Some(follower) = follower {
-            follower.report_spending(place, request.metadata_mut());
-        }
+        configure(request.metadata_mut());
+        let asked_deltas = request
+            .metadata()
+            .get(RATE_LIMIT_DELTAS)
+            .is_some_and(|value| value == "1");
         leader
             .feed
             .start(leader.role.subscribe(), Arc::clone(&leader.store));
@@ -82,6 +101,10 @@ impl Driven {
             .await
             .expect("the stream opens");
         assert_eq!(batches.metadata().contains_key(RATE_LIMIT_COPIES), copies);
+        assert_eq!(
+            batches.metadata().contains_key(RATE_LIMIT_DELTAS),
+            copies && asked_deltas
+        );
         Self {
             _frames: frames,
             batches: batches.into_inner(),
@@ -644,7 +667,7 @@ async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
             .expect("direct store apply");
     };
 
-    for copies in [false, true] {
+    for (copies, prior_caps) in [(false, false), (true, false), (true, true)] {
         for applied in [0_u64, 1] {
             let leader = Leader::leading();
             if applied == 1 {
@@ -656,10 +679,25 @@ async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
 
             let (old_store, old_follower) = rate_limits::standby();
             old_follower.expect_copies(copies);
+            old_follower.expect_deltas(copies && prior_caps);
             if applied == 1 {
                 apply_unheld(&old_store);
             }
-            let mut old_stream = Driven::open(&leader, &source, lost, copies).await;
+            let mut old_stream = Driven::dial_with(&leader, &source, lost, copies, |headers| {
+                if prior_caps {
+                    headers.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
+                    headers.insert(RATE_LIMIT_FALLBACKS, AsciiMetadataValue::from_static("1"));
+                }
+            })
+            .await;
+            assert_eq!(
+                old_stream.batches.feed.deltas.is_some(),
+                copies && prior_caps
+            );
+            assert_eq!(
+                old_stream.batches.feed.rate_limit_fallbacks,
+                copies && prior_caps
+            );
             let first = match old_stream.poll() {
                 Poll::Ready(Some(Ok(batch))) => batch,
                 other => panic!("expected resync_required, got {other:?}"),
@@ -674,7 +712,7 @@ async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
                 if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
                     assert!(
                         part.generation.is_none(),
-                        "pre-PR standby omitting header must get no documentless generation (copies={copies}, applied={applied}): {:?}",
+                        "pre-PR standby omitting header must get no documentless generation (copies={copies}, prior_caps={prior_caps}, applied={applied}): {:?}",
                         part.generation
                     );
                 }
@@ -686,11 +724,23 @@ async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
             assert_eq!(old_follower.restore(cut, told.as_ref(), spending), Ok(true));
 
             let (new_store, new_follower) = rate_limits::standby();
+            new_follower.expect_copies(copies);
+            new_follower.expect_deltas(copies && prior_caps);
             if applied == 1 {
                 apply_unheld(&new_store);
             }
-            let mut new_stream =
-                Driven::dial(&leader, &source, lost, copies, Some(&new_follower)).await;
+            let mut new_stream = Driven::dial_with(&leader, &source, lost, copies, |headers| {
+                if prior_caps {
+                    headers.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
+                }
+                new_follower.report_spending(lost, headers);
+            })
+            .await;
+            assert_eq!(
+                new_stream.batches.feed.deltas.is_some(),
+                copies && prior_caps
+            );
+            assert_eq!(new_stream.batches.feed.rate_limit_fallbacks, copies);
             let first = match new_stream.poll() {
                 Poll::Ready(Some(Ok(batch))) => batch,
                 other => panic!("expected resync_required, got {other:?}"),
@@ -705,7 +755,7 @@ async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
             assert_eq!(
                 part.generation.as_deref(),
                 Some(&worker_wire::generation_told(applied)),
-                "current standby sending header receives explicit generation (copies={copies}, applied={applied})"
+                "current standby sending header receives explicit generation (copies={copies}, prior_caps={prior_caps}, applied={applied})"
             );
         }
     }
