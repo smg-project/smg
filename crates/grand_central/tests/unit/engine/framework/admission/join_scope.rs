@@ -8759,6 +8759,7 @@ async fn decode_rejoin_with_idle_report_and_prefill_expiry_unwind_cannot_book_pd
         uncached: 0,
         output: 0,
     };
+    lim.waits(false);
     assert!(
         !lim.open(),
         "PD latch must close after prefill expiry unwind uncounts expired capacity"
@@ -8890,4 +8891,488 @@ fn unrelated_joins_do_not_scan_parked_workers() {
     );
     assert_kept_invariants(&admitted);
     drop((tok_a0, first_list, lists_b, sinces_a));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn rejoined_due_prefill_restate_unwind_uncounts_expired_before_pd_wake() {
+    for use_look_unwind in [true, false] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mask_p = Arc::new(AtomicU8::new(0));
+        let prefill = panicking_reads(
+            ready_worker("http://pd-rejoin-due-p:8000", MODEL),
+            Arc::clone(&mask_p),
+        );
+        let decode = ready_worker("http://pd-rejoin-due-d:8000", MODEL);
+        for w in [&prefill, &decode] {
+            assert!(registry.register(Arc::clone(w)).is_some());
+        }
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let clock = DecisionClock::new();
+        let t0 = Instant::now() + Duration::from_millis(100);
+        monitor.apply_pushed_load(&prefill, 0, &QueuedSample(1), t0);
+        monitor.apply_pushed_load(&decode, 0, &QueuedSample(10), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+
+        let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let mut admitted = Admitted::new(1);
+        admitted.name_signals(std::slice::from_ref(&held));
+        let prefill_rule = LoadLimitRule {
+            role: "prefill",
+            index: 0,
+            pool: 0,
+            signals: [(held, 1.0)].into_iter().collect(),
+            ..load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )
+        };
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            index: 1,
+            pool: 1,
+            ..load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )
+        };
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        admitted.admit(
+            "pd",
+            (i32::MIN, -1),
+            vec![prefill_rule, decode_rule],
+            enforce,
+            [0],
+        );
+        let lim = admitted.load_limits(0, MODEL).expect("pd");
+        let (id_p, id_d) = (worker_id(&*prefill), worker_id(&*decode));
+
+        let list_p1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+        let list_d1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+        admitted.staffed(&lim, 0, (&list_p1, &[id_p], None), Some(&s0), &clock, t0);
+        admitted.staffed(&lim, 1, (&list_d1, &[id_d], None), Some(&s0), &clock, t0);
+        admitted.reported(&s0, &clock, t0);
+        lim.waits(true);
+
+        let t_past = t0 + MAX_AGE + Duration::from_millis(10);
+        monitor.apply_pushed_load(&prefill, 0, &QueuedSample(10), t_past);
+        monitor.apply_pushed_load(&decode, 0, &QueuedSample(1), t_past);
+        monitor.flush_pushed_for_test();
+        let s_fresh = monitor.load_snapshot();
+
+        let list_p2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+        let list_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+        let mut drops = DeferredDrops::default();
+        if use_look_unwind {
+            let prefill_first = (id_p, 0) < (id_d, 0);
+            let failed = catch_unwind(AssertUnwindSafe(|| {
+                if prefill_first {
+                    look::at_the_look(|| panic_any("simulated rejoined prefill look panic"));
+                } else {
+                    look::at_the_look(|| {
+                        look::at_the_look(|| panic_any("simulated rejoined prefill look panic"));
+                    });
+                }
+                let pools = [
+                    Some((0, (&list_p2, None, &[id_p][..], None, 0))),
+                    Some((1, (&list_d2, None, &[id_d][..], None, 0))),
+                ];
+                admitted.staffed_into_pools(
+                    &lim,
+                    &pools,
+                    Some(&s_fresh),
+                    (&clock, t_past),
+                    &mut drops,
+                    (|_| true, |_| {}),
+                );
+            }));
+            look::at_the_look(|| {});
+            assert!(failed.is_err());
+            assert!(
+                drops.reopened,
+                "decode reopening still signals StaffWake during unwind"
+            );
+        } else {
+            mask_p.store(PANIC_ROUTING_STATE, SeqCst);
+            let pools = [
+                Some((0, (&list_p2, None, &[id_p][..], None, 0))),
+                Some((1, (&list_d2, None, &[id_d][..], None, 0))),
+            ];
+            let (woke, faults) = admitted.staffed_into_pools(
+                &lim,
+                &pools,
+                Some(&s_fresh),
+                (&clock, t_past),
+                &mut drops,
+                (|_| true, |_| {}),
+            );
+            assert_eq!(faults, 1);
+            assert!(woke);
+        }
+        drop(drops);
+
+        let part = Part {
+            tokens: 0,
+            uncached: 0,
+            output: 0,
+        };
+        lim.waits(false);
+        assert!(
+            !lim.open(),
+            "PD latch must close after due prefill restate failure (look_unwind={use_look_unwind})"
+        );
+        assert!(
+            !lim.book(part, FIRST | DECODES),
+            "PD booking must not consume expired prefill slot after fresh read + restate failure (look_unwind={use_look_unwind})"
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Prefill, (id_p, 0)),
+            Some(true)
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Decode, (id_d, 0)),
+            Some(false)
+        );
+        assert_kept_invariants(&admitted);
+
+        mask_p.store(0, SeqCst);
+        let t_next = t_past + Duration::from_millis(10);
+        monitor.apply_pushed_load(&decode, 0, &QueuedSample(0), t_next);
+        monitor.flush_pushed_for_test();
+        let s_next = monitor.load_snapshot();
+        assert_eq!(admitted.reported(&s_next, &clock, t_next), 0);
+        assert!(!lim.book(part, FIRST | DECODES));
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Prefill, (id_p, 0)),
+            Some(true)
+        );
+        assert_kept_invariants(&admitted);
+        drop((list_p1, list_d1, list_p2, list_d2));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn expiry_unwind_preserves_subsequent_signal_deadline_for_refresh() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker = ready_worker("http://surviving-dl-a:8000", MODEL);
+    let peer = ready_worker("http://surviving-dl-peer:8000", "peer-model");
+    for w in [&worker, &peer] {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let brief_col = SignalColumn::new("brief", "tokens", 0, Some(100));
+    let held_col = SignalColumn::new("held", "tokens", 1, Some(300));
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(&[brief_col.clone(), held_col.clone()]);
+    let held_rule = LoadLimitRule {
+        signals: [(held_col, 1.0)].into_iter().collect(),
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, Some(&tally))
+    };
+    let brief_rule = LoadLimitRule {
+        signals: [(brief_col, 1.0)].into_iter().collect(),
+        ..load_limit(&[], 10.0, None)
+    };
+    let peer_rule = load_limit(
+        &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+        5.0,
+        Some(&tally),
+    );
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    admitted.admit(
+        "adm-main",
+        (i32::MIN, -1),
+        vec![held_rule, brief_rule],
+        enforce,
+        [0],
+    );
+    admitted.admit("adm-peer", (i32::MIN, -1), vec![peer_rule], enforce, [1]);
+    let lim = admitted.load_limits(0, MODEL).expect("adm-main");
+    let lim_peer = admitted.load_limits(1, "peer-model").expect("adm-peer");
+    let (id_w, id_peer) = (worker_id(&*worker), worker_id(&*peer));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_millis(100);
+    monitor.apply_pushed_load(&worker, 0, &SignalSample(0, 0.0), t0);
+    monitor.apply_pushed_load(&peer, 0, &QueuedSample(10), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let list_w: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let list_p1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&peer)]);
+    admitted.staffed(&lim, 0, (&list_w, &[id_w], None), Some(&s0), &clock, t0);
+    admitted.staffed(
+        &lim_peer,
+        0,
+        (&list_p1, &[id_peer], None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
+    admitted.reported(&s0, &clock, t0);
+    lim_peer.waits(true);
+
+    let brief_end = admitted.kept.lock().workers[&(id_w, 0)].valid_through;
+    let t_150 = t0 + Duration::from_millis(150);
+    assert!(
+        clock.micros(t_150) > brief_end,
+        "brief 100ms signal must be expired at 150ms"
+    );
+
+    // Peer reopens at 150ms while waiting, triggering join-time restate_expired on `worker`,
+    // which unwinds on its look step after `brief` expired while 300ms `held` is still live.
+    monitor.apply_pushed_load(&peer, 0, &QueuedSample(0), t_150);
+    monitor.flush_pushed_for_test();
+    let s_150 = monitor.load_snapshot();
+    let list_p2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&peer)]);
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        look::at_the_look(|| {
+            look::at_the_look(|| panic_any("simulated brief expiry unwind at 150ms"));
+        });
+        admitted.staffed(
+            &lim_peer,
+            0,
+            (&list_p2, &[id_peer], None),
+            Some(&s_150),
+            &clock,
+            t_150,
+        );
+    }));
+    look::at_the_look(|| {});
+    assert!(failed.is_err());
+
+    let held_end = admitted.kept.lock().workers[&(id_w, 0)].valid_through;
+    assert_ne!(
+        held_end,
+        u64::MAX,
+        "expiry unwind at 150ms must preserve surviving 300ms held deadline instead of u64::MAX"
+    );
+    assert!(
+        held_end > clock.micros(t_150),
+        "surviving held deadline must remain in the future at 150ms"
+    );
+    assert_eq!(
+        admitted.valid_through.load(Relaxed),
+        held_end,
+        "published valid_through must index the surviving 300ms deadline"
+    );
+    assert_kept_invariants(&admitted);
+
+    // At 350ms (past the 300ms held deadline, before upkeep), refresh must fire and block booking.
+    let t_350 = t0 + Duration::from_millis(350);
+    assert!(clock.micros(t_350) > held_end);
+    let (_, faults) = admitted.refresh(&clock, t_350);
+    assert_eq!(faults, 0);
+    assert!(
+        !lim.open(),
+        "refresh at 350ms must expire surviving 300ms held rule and close latch"
+    );
+    assert!(
+        !lim.book(Part::default(), FIRST),
+        "request at 350ms must not book after surviving 300ms held deadline expires"
+    );
+    assert_kept_invariants(&admitted);
+    drop((list_w, list_p1, list_p2));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn direct_rejoin_rebind_panic_does_not_revive_dropped_unwind_retry() {
+    for via_unwind in [true, false] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mask_a2 = Arc::new(AtomicU8::new(0));
+        let a1 = ready_worker("http://dir-revive-a1:8000", MODEL);
+        let a2 = panicking_reads(
+            ready_worker("http://dir-revive-a2:8000", MODEL),
+            Arc::clone(&mask_a2),
+        );
+        let other = ready_worker("http://dir-revive-other:8000", MODEL);
+        for w in [&a1, &a2, &other] {
+            assert!(registry.register(Arc::clone(w)).is_some());
+        }
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        monitor.apply_pushed_load(&a1, 0, &QueuedSample(10), t0);
+        monitor.apply_pushed_load(&a2, 0, &QueuedSample(0), t0);
+        monitor.apply_pushed_load(&other, 0, &QueuedSample(10), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let mut admitted = Admitted::new(1);
+        let rule = load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            5.0,
+            Some(&tally),
+        );
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        admitted.admit("revive", (i32::MIN, -1), vec![rule], enforce, [0]);
+        let lim = admitted.load_limits(0, MODEL).expect("revive");
+        let (id_a, id_other) = (worker_id(&*a1), worker_id(&*other));
+
+        let list_a1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+        let list_other: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+        admitted.staffed(&lim, 0, (&list_a1, &[id_a], None), Some(&s0), &clock, t0);
+        admitted.staffed(
+            &lim,
+            0,
+            (&list_other, &[id_other], None),
+            Some(&s0),
+            &clock,
+            t0,
+        );
+        assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+        assert!(!lim.open(), "both A1 and other start full");
+
+        // Join idle A2 at the same key while its restatement fails, placing A2 in `kept.retry`.
+        let list_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2)]);
+        if via_unwind {
+            let unwound = catch_unwind(AssertUnwindSafe(|| {
+                look::at_the_look(|| panic_any("simulated A2 restate unwind"));
+                let mut drops = DeferredDrops::default();
+                admitted.staffed_into(
+                    &lim,
+                    0,
+                    (&list_a2, &[id_a], None),
+                    Some(&s0),
+                    (&clock, t0),
+                    &mut drops,
+                );
+                drop(drops);
+            }));
+            look::at_the_look(|| {});
+            assert!(unwound.is_err());
+        } else {
+            mask_a2.store(PANIC_ROUTING_STATE, SeqCst);
+            let mut drops = DeferredDrops::default();
+            let (_, faults) = admitted.staffed_into(
+                &lim,
+                0,
+                (&list_a2, &[id_a], None),
+                Some(&s0),
+                (&clock, t0),
+                &mut drops,
+            );
+            drop(drops);
+            assert_eq!(faults, 1);
+        }
+        assert!(admitted.kept.lock().retry.contains(&(id_a, 0)));
+        assert!(!lim.open());
+
+        // Drop A2's list and recover A2, then directly rejoin A1 in a fresh list while Held::of panics.
+        drop(list_a2);
+        mask_a2.store(0, SeqCst);
+        let t1 = t0 + Duration::from_secs(1);
+        let list_a1_rejoin: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _hook = on_held_of(|w| {
+                if w.url() == "http://dir-revive-a1:8000" {
+                    panic_any("simulated Held::of panic on direct rejoin of A1");
+                }
+            });
+            admitted.staffed(&lim, 0, (&list_a1_rejoin, &[id_a], None), None, &clock, t1);
+        }));
+        assert!(unwound.is_err(), "Held::of hook must unwind direct rebind");
+        assert!(admitted.kept.lock().dirty.contains_key(&(id_a, 0)));
+        assert!(
+            !admitted.kept.lock().retry.contains(&(id_a, 0)),
+            "dropped outgoing A2 retry must be removed before fallible direct rebind (via_unwind={via_unwind})"
+        );
+        assert_kept_invariants(&admitted);
+
+        // Next unrelated incremental publication must NOT force A2's idle verdict.
+        let t2 = t1 + Duration::from_millis(50);
+        monitor.apply_pushed_load(&other, 0, &QueuedSample(10), t2);
+        monitor.flush_pushed_for_test();
+        assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t2), 0);
+        assert!(
+            !lim.book(Part::default(), FIRST),
+            "unrelated publication must not revive dropped A2 after direct rebind panic (via_unwind={via_unwind})"
+        );
+        assert!(!lim.open());
+
+        // Once Held::of succeeds, rejoining A1 restores full A1 cleanly.
+        admitted.staffed(&lim, 0, (&list_a1_rejoin, &[id_a], None), None, &clock, t2);
+        assert!(admitted.kept.lock().workers[&(id_a, 0)].holds(&a1));
+        assert!(!lim.open());
+
+        // A still-live outgoing registration must NOT be invalidated if a replacement Held::of panics.
+        let list_a2_live: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2)]);
+        admitted.staffed(
+            &lim,
+            0,
+            (&list_a2_live, &[id_a], None),
+            Some(&s0),
+            &clock,
+            t2,
+        );
+        assert!(lim.open(), "live idle A2 opens the latch");
+        let list_a1_live_rebind: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+        let live_unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _hook = on_held_of(|w| {
+                if w.url() == "http://dir-revive-a1:8000" {
+                    panic_any("simulated Held::of panic over live A2");
+                }
+            });
+            admitted.staffed(
+                &lim,
+                0,
+                (&list_a1_live_rebind, &[id_a], None),
+                None,
+                &clock,
+                t2,
+            );
+        }));
+        assert!(live_unwound.is_err());
+        assert!(admitted.kept.lock().workers[&(id_a, 0)].holds(&a2));
+        assert!(!admitted.kept.lock().workers[&(id_a, 0)].retired());
+        assert!(lim.open(), "still-live A2 must remain open on rebind panic");
+        assert_kept_invariants(&admitted);
+        drop((
+            list_a1,
+            list_other,
+            list_a1_rejoin,
+            list_a2_live,
+            list_a1_live_rebind,
+        ));
+    }
 }
