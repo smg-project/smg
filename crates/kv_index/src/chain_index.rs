@@ -503,6 +503,8 @@ impl ChainIndex {
             }
             *slot = val;
         }
+        // Comparing the full 64-bit word checks the high-half 0->1 counter too, catching a stripe
+        // that filled and emptied between reads so no cross-stripe tear can report false empty.
         snapshot
             .iter()
             .zip(&*self.root_nonempty)
@@ -748,7 +750,8 @@ impl ChainIndex {
                             (u64::from(generation) << 32) + u64::from(child),
                             Ordering::Relaxed,
                         );
-                        stripe.fetch_add(ROOT_NONEMPTY_SEQ + mask, Ordering::SeqCst);
+                        let prev = stripe.fetch_add(ROOT_NONEMPTY_SEQ + mask, Ordering::SeqCst);
+                        debug_assert_eq!(prev & mask, 0, "root stripe bit already set");
                         run.end_update();
                         return Ok(None);
                     }

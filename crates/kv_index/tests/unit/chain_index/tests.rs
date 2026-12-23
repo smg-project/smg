@@ -4481,7 +4481,7 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
-        scope.spawn(|| {
+        let writer = scope.spawn(|| {
             start.wait();
             for _ in 0..rounds {
                 index
@@ -4498,10 +4498,11 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
         start.wait();
         loop {
             assert!(!index.is_empty(), "is_empty() tore across stripes");
-            if done.load(Ordering::Acquire) {
+            if done.load(Ordering::Acquire) || writer.is_finished() {
                 break;
             }
         }
+        writer.join().expect("writer");
     });
 
     index.apply_removed(w, &[b_last[0].seq_hash], &mut map);

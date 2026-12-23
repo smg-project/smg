@@ -316,7 +316,7 @@ Capacity notes:
   `blocks_live` sums per-shard distinct blocks, so cross-shard shared prefixes count once per shard.
 - **‡ Adversarial 4-block rows:** those two rows were measured under the prior 64-root layout
   (`12,582,912` root-child cap). With 512 dedicated root shards (`512 × 196,608 = 100,663,296`
-  aggregate root-table capacity, bounded below by the `67,108,863` usable run-slab slots), the
+  aggregate root-table capacity, bounded earlier by the `67,108,863` usable run-slab slots), the
   root-child cap no longer binds first; those rows need re-measuring against `20 GiB` RSS and
   the slab limit (at `214.0` / `87.6 B`, `20 GiB` RSS holds up to `100M` distinct blocks / `245M`
   memberships, `1,169` / `4,677 TiB` HBM).
