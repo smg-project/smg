@@ -413,7 +413,9 @@ impl LeastLoad {
             let rd = s.read_overlap((rel, Some(m)), sc, Some((inf, k, m)), ec);
             let (mut matched, mut d_run, e) = (rd.matched, 0, rd.ended);
             if e > 0 && ec.is_some() {
-                let cap = (k + u64::from(rd.sent.requests)).saturating_sub(u64::from(inf));
+                let cap = (k + u64::from(rd.sent.requests))
+                    .saturating_sub(u64::from(rd.matched_reqs))
+                    .saturating_sub(u64::from(inf));
                 let dq = u32::from(c.role == Role::Decode && r.waiting_uncached_tokens == 0)
                     * u64::from(e).min(cap).min(u64::from(r.queued)) as u32;
                 d_run = u64::from(e.saturating_sub(r.queued)).min(cap - u64::from(dq)) as u32;

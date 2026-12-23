@@ -867,3 +867,196 @@ fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
         }
     }
 }
+
+#[tokio::test]
+async fn decide_pin_and_decide_reconcile_placeholder_overlap_when_facts_overlap_is_unset() {
+    use serde_json::json;
+    use smg_worker::{
+        common_proto::EngineLoad,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType},
+    };
+
+    use crate::{
+        engine::{
+            decision::Target,
+            records::{worker_id, DecisionClock, Live, PoolRecords},
+        },
+        stages::lifecycle::Lifecycle,
+        tracking::lease::Lease,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mk = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(&w)).expect("register");
+        w
+    };
+    let w0 = mk("grpc://keys-pin-a.invalid:50051");
+    let w1 = mk("grpc://keys-pin-b.invalid:50051");
+    w1.increment_load();
+    w1.increment_load();
+    let workers = [Arc::clone(&w0), Arc::clone(&w1)];
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": {
+            "routing_key": { "sources": [{ "header": "x-session-id" }] }
+        },
+        "sessions": { "sticky": {} },
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 5_000.0
+                        }
+                    }
+                ],
+                "score": ["least-requests"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "sessions": "sticky" }]
+    }))
+    .expect("spec");
+    let spec = AppliedSpec::validate(&doc).expect("valid");
+    let clock = DecisionClock::new();
+    let pool_rec = PoolRecords::new(&workers, &spec, &clock);
+
+    let t_send = Instant::now() + Duration::from_secs(5);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_ph + Duration::from_millis(5);
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let ph_4k = EngineLoad {
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+
+    monitor.apply_pushed_load(&w0, 0, &idle, t_send);
+    monitor.apply_pushed_load(&w1, 0, &idle, t_send);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+
+    let live1 = Live::at(spec.engine(), &clock, t_send, Some(&snap1), None);
+    let mut seed_facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        session_key: Identity::plain("keys-pin-session"),
+        ..RequestFacts::default()
+    };
+    let seeded = records::decide(
+        spec.engine(),
+        &pool_rec,
+        &workers,
+        &live1,
+        &mut seed_facts,
+        &Constraints::default(),
+    );
+    let seeded_pick = seeded.pick().expect("initial pin pick");
+    assert_eq!(
+        seeded_pick.session_verdict,
+        SessionVerdict::Claimed(worker_id(w0.as_ref()))
+    );
+    let target0 = *seeded_pick.targets.first().expect("initial pin target");
+    assert_eq!(target0.position, 0);
+    let lease = Lease {
+        issued_micros: clock.micros(t_send),
+        tokens: 4_000,
+        session: seed_facts.session(),
+        session_verdict: seeded_pick.session_verdict,
+        ..Lease::default()
+    };
+    let dispatch_target = Target {
+        position: 0,
+        id: worker_id(w0.as_ref()),
+        dp_rank: 0,
+        pair: None,
+    };
+    spec.engine()
+        .on_dispatched(&lease, &dispatch_target, Side::Single, 0);
+    w0.increment_load();
+    w1.decrement_load();
+    w1.decrement_load();
+
+    monitor.apply_pushed_load(&w0, 0, &ph_4k, t_ph);
+    monitor.apply_pushed_load(&w1, 0, &idle, t_ph);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    let live2 = Live::at(spec.engine(), &clock, now, Some(&snap2), None);
+
+    let mut pin_facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        session_key: Identity::plain("keys-pin-session"),
+        ..RequestFacts::default()
+    };
+    assert!(pin_facts.overlap.is_none());
+    let pinned = super::decide_pin(
+        spec.engine(),
+        &pool_rec,
+        &workers,
+        &live2,
+        &mut pin_facts,
+        &Constraints::default(),
+    )
+    .expect("decide_pin must reconcile 4000 placeholder + 4000 send <= 5000 cap");
+    let pick = pinned.pick().expect("pinned pick");
+    assert_eq!(pick.session_verdict, SessionVerdict::Pinned);
+    assert_eq!(
+        pick.targets.first().map(|t| t.position),
+        Some(0),
+        "decide_pin must keep pinned worker 0"
+    );
+
+    let mut keyed_facts = RequestFacts {
+        model: MODEL,
+        phase: Phase::Single,
+        session_key: Identity::plain("keys-pin-session"),
+        ..RequestFacts::default()
+    };
+    assert!(keyed_facts.overlap.is_none());
+    let keyed = super::decide(
+        spec.engine(),
+        &pool_rec,
+        &workers,
+        &live2,
+        &mut keyed_facts,
+        &Constraints::default(),
+        None,
+    )
+    .expect("keys::decide must reconcile 4000 placeholder + 4000 send <= 5000 cap");
+    let kpick = keyed.pick().expect("keyed pick");
+    assert_eq!(kpick.session_verdict, SessionVerdict::Pinned);
+    assert_eq!(
+        kpick.targets.first().map(|t| t.position),
+        Some(0),
+        "keys::decide must keep pinned worker 0"
+    );
+}

@@ -120,6 +120,7 @@ pub(crate) struct OverlapRead {
     pub sent: SentCredit,
     pub est: u64,
     pub matched: u64,
+    pub matched_reqs: u32,
     pub rem: u64,
     pub ended: u32,
 }
@@ -626,15 +627,18 @@ impl RankCredit {
     pub(crate) fn read_overlap(
         &self,
         (rel, mean): (u64, Option<u32>),
-        (caps, buckets): (&mut Vec<OverlapCap>, &mut Vec<u64>),
+        (caps, buckets): (&mut Vec<OverlapCap>, &mut Vec<(u64, u64)>),
         unacct: Option<(u32, u64, u32)>,
         ec: Option<(u64, u64)>,
     ) -> OverlapRead {
-        let mut lanes = None;
-        let win = caps.last().is_some_and(|c| c.cutoff > rel);
-        if win && (self.reaches(rel) || self.sent_now().requests > 0) {
+        let from = caps.partition_point(|c| c.cutoff <= rel);
+        let win = from < caps.len();
+        let (mut lanes, mut empty) = (None, false);
+        if win && !self.reaches(rel) && self.held_word().0 == 0 {
+            empty = true;
+        } else if win {
             buckets.clear();
-            buckets.resize(caps.len(), 0);
+            buckets.resize(caps.len() - from, (0, 0));
             let mut l = self.lock_lanes();
             if self.release_from.load(Ordering::Acquire) <= rel {
                 self.released_through().fetch_max(rel, Ordering::SeqCst);
@@ -644,6 +648,8 @@ impl RankCredit {
         } else if self.reaches(rel) {
             self.release_through(rel);
         }
+        #[cfg(test)]
+        tests::pause_after_overlap_fast_check();
         let mut out = OverlapRead::default();
         if let Some((p, d)) = ec {
             let td = self.told_delay();
@@ -652,35 +658,50 @@ impl RankCredit {
             let ok = ok && dn >> DONE_BITS == p && td.load(Ordering::Acquire) >= d;
             out.ended = u32::from(ok) * (dn & DONE_MASK) as u32;
         }
-        let h = self.held_word();
-        (out.sent, out.est) = (self.sent_behind(&h), self.estimated_behind(&h));
-        out.rem = unacct.map_or(0, |(inf, k, m)| {
-            u64::from(inf).saturating_sub(k + u64::from(out.sent.requests)) * u64::from(m)
-        });
-        for c in caps.iter_mut().filter(|c| c.ph) {
-            let t = out.rem.min(c.cap);
-            (c.cap, out.rem) = (c.cap - t, out.rem - t);
+        if !empty {
+            let h = self.held_word();
+            (out.sent, out.est) = (self.sent_behind(&h), self.estimated_behind(&h));
         }
-        caps.retain(|c| c.cutoff > rel && c.cap > 0);
-        if let Some(lanes) = lanes.filter(|_| !caps.is_empty() && out.sent.requests > 0) {
-            let hi = caps[caps.len() - 1].cutoff;
-            let mut add = |at, w| buckets[caps.partition_point(|c| c.cutoff < at)] += w;
+        let mut m_req = 0u64;
+        if let Some(lanes) = lanes.filter(|_| out.sent.requests > 0) {
+            let active = &caps[from..];
+            let hi = active[active.len() - 1].cutoff;
+            let mut add = |at, w, n| {
+                let b = &mut buckets[active.partition_point(|c| c.cutoff < at)];
+                (b.0, b.1) = (b.0 + w, b.1 + n);
+            };
             if self.folded.load(Ordering::Relaxed) != 0 {
                 let g = *self.folds.lock();
                 for f in [g.first, g.second] {
                     if f.stands() && f.newest_micros <= hi {
                         let m_u = |m| u64::from(f.unsized_sends) * u64::from(m);
-                        add(f.newest_micros, f.tokens + mean.map_or(f.estimates, m_u));
+                        let w = f.tokens + mean.map_or(f.estimates, m_u);
+                        add(f.newest_micros, w, u64::from(f.sends));
                     }
                 }
             }
             for &(at, sz) in lanes.iter().flat_map(|l| &l.0).filter(|&&(at, _)| at <= hi) {
                 let u = mean.filter(|_| sz.is_unsized());
-                add(at, u64::from(u.unwrap_or_else(|| sz.read())));
+                add(at, u64::from(u.unwrap_or_else(|| sz.read())), 1);
             }
+            let mut sr = 0u64;
+            for (&(_, br), c) in buckets.iter().zip(active) {
+                (sr, m_req) = (sr + br, (sr + br).min(m_req + u64::from(c.reqs)));
+            }
+        }
+        out.matched_reqs = m_req as u32;
+        out.rem = unacct.map_or(0, |(inf, k, m)| {
+            let d = (k + u64::from(out.sent.requests)).saturating_sub(m_req);
+            u64::from(inf).saturating_sub(d) * u64::from(m)
+        });
+        for c in caps.iter_mut().filter(|c| c.ph) {
+            let t = out.rem.min(c.cap);
+            (c.cap, out.rem) = (c.cap - t, out.rem - t);
+        }
+        if win && out.sent.requests > 0 {
             let mut s = 0u64;
-            for (&b, c) in buckets.iter().zip(caps.iter()) {
-                (s, out.matched) = (s + b, (s + b).min(out.matched + c.cap));
+            for (&(bt, _), c) in buckets.iter().zip(&caps[from..]) {
+                (s, out.matched) = (s + bt, (s + bt).min(out.matched + c.cap));
             }
         }
         out

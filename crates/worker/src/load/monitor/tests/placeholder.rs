@@ -81,24 +81,24 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
         .overlap_ranks_for(worker.as_ref())
         .expect("overlap ranks for mixed report");
     assert_eq!(ranks.len(), 2);
-    assert_eq!(ranks[0].dp_rank, 0);
-    assert!(!ranks[0].is_placeholder);
-    assert_eq!(ranks[0].sampled_at, expected_rep);
-    assert_eq!(ranks[0].observe_at, expected_rep);
-    assert_eq!(ranks[0].waiting_tokens, 4_000);
-    assert_eq!(ranks[0].waiting_reqs, 1);
-    assert_eq!(ranks[1].dp_rank, 1);
-    assert!(ranks[1].is_placeholder);
+    assert_eq!(ranks[0].dp_rank, 1);
+    assert!(ranks[0].is_placeholder);
     assert_eq!(
-        ranks[1].sampled_at,
+        ranks[0].sampled_at,
         t_aged_recv - Duration::from_millis(2_000) - PUSHED_ONE_WAY_MARGIN
     );
     assert_eq!(
-        ranks[1].observe_at,
+        ranks[0].observe_at,
         t_aged_recv - Duration::from_millis(2_000)
     );
-    assert_eq!(ranks[1].waiting_tokens, 1_000);
-    assert_eq!(ranks[1].waiting_reqs, 0);
+    assert_eq!(ranks[0].waiting_tokens, 1_000);
+    assert_eq!(ranks[0].waiting_reqs, 0);
+    assert_eq!(ranks[1].dp_rank, 0);
+    assert!(!ranks[1].is_placeholder);
+    assert_eq!(ranks[1].sampled_at, expected_rep);
+    assert_eq!(ranks[1].observe_at, expected_rep);
+    assert_eq!(ranks[1].waiting_tokens, 4_000);
+    assert_eq!(ranks[1].waiting_reqs, 1);
 
     let fresh_placeholder = common::EngineLoad {
         waiting_uncached_tokens: Some(2_500),
@@ -532,19 +532,19 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .overlap_ranks_for(grpc_poll_mix.as_ref())
         .expect("overlap ranks in mixed Poll publication");
     assert_eq!(ranks.len(), 2);
-    assert!(!ranks[0].is_placeholder);
-    assert_eq!(ranks[0].sampled_at, poll_at);
-    assert_eq!(ranks[0].observe_at, poll_at);
-    assert!(ranks[1].is_placeholder);
+    assert!(ranks[0].is_placeholder);
     assert_eq!(
-        ranks[1].sampled_at,
+        ranks[0].sampled_at,
         t_ph - Duration::from_millis(50) - PUSHED_ONE_WAY_MARGIN
     );
     assert_eq!(
-        ranks[1].observe_at,
+        ranks[0].observe_at,
         t_ph - Duration::from_millis(50),
         "retained pushed gRPC placeholder must keep un-margined observe_at inside a Poll report"
     );
+    assert!(!ranks[1].is_placeholder);
+    assert_eq!(ranks[1].sampled_at, poll_at);
+    assert_eq!(ranks[1].observe_at, poll_at);
 
     let grpc_events_mix = worker_with_mode(
         "grpc://polled-ph-events.invalid:50051",
@@ -602,14 +602,14 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .overlap_ranks_for(grpc_events_mix.as_ref())
         .expect("overlap ranks in mixed Events publication");
     assert_eq!(ranks.len(), 2);
-    assert_eq!(ranks[0].sampled_at, t_next - PUSHED_ONE_WAY_MARGIN);
-    assert_eq!(ranks[0].observe_at, t_next - PUSHED_ONE_WAY_MARGIN);
-    assert!(ranks[1].is_placeholder);
-    assert_eq!(ranks[1].sampled_at, poll_ph_at);
+    assert!(ranks[0].is_placeholder);
+    assert_eq!(ranks[0].sampled_at, poll_ph_at);
     assert_eq!(
-        ranks[1].observe_at, poll_ph_at,
+        ranks[0].observe_at, poll_ph_at,
         "polled placeholder must not gain a spurious +20ms margin inside an Events report"
     );
+    assert_eq!(ranks[1].sampled_at, t_next - PUSHED_ONE_WAY_MARGIN);
+    assert_eq!(ranks[1].observe_at, t_next - PUSHED_ONE_WAY_MARGIN);
 
     let zmq = worker_with_mode("tcp://zmq-ph.invalid:31000", "llama-3", ConnectionMode::Zmq);
     registry.register(Arc::clone(&zmq)).expect("register");
@@ -1446,6 +1446,15 @@ async fn overlap_pages_presort_preserve_immutability_reuse_slots_and_bound_obser
     let ranks1 = snap1.overlap_pages()[i1 / OVERLAP_PAGE][i1 % OVERLAP_PAGE]
         .as_deref()
         .expect("overlap page populated");
+    assert!(
+        std::ptr::eq(
+            snap1
+                .overlap_ranks_for(worker.as_ref())
+                .expect("sample overlap"),
+            ranks1
+        ),
+        "Reading::overlap and OverlapPages must share one pre-sorted Arc slice"
+    );
     assert_eq!(ranks1.len(), 2);
     assert!(
         ranks1[0].is_placeholder,

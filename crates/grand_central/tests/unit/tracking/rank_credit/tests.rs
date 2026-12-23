@@ -11,6 +11,8 @@ thread_local! {
     static BETWEEN_OLDEST: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_INSERT_UNLOCK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static BEFORE_LOCK_LANES: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    #[cfg(feature = "in-process")]
+    static AFTER_OVERLAP_FAST_CHECK: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 pub(super) fn pause_between_oldest_updates() {
@@ -29,6 +31,18 @@ pub(super) fn pause_before_lock_lanes() {
     if let Some(hook) = BEFORE_LOCK_LANES.with(Cell::take) {
         hook();
     }
+}
+
+#[cfg(feature = "in-process")]
+pub(super) fn pause_after_overlap_fast_check() {
+    if let Some(hook) = AFTER_OVERLAP_FAST_CHECK.with(Cell::take) {
+        hook();
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn on_next_overlap_fast_check_pause(hook: impl FnOnce() + 'static) {
+    AFTER_OVERLAP_FAST_CHECK.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
 #[cfg(feature = "controller")]

@@ -374,15 +374,17 @@ use crate::engine::view::{Candidate, OverlapView};
 pub(crate) struct OverlapCap {
     pub cutoff: u64,
     pub cap: u64,
+    pub reqs: u32,
     pub ph: bool,
 }
+type OverlapScratch = (Vec<OverlapCap>, Vec<(u64, u64)>);
 thread_local! {
-    static OVERLAP_SCRATCH: Cell<(Vec<OverlapCap>, Vec<u64>)> = const { Cell::new((Vec::new(), Vec::new())) };
+    static OVERLAP_SCRATCH: Cell<OverlapScratch> = const { Cell::new((Vec::new(), Vec::new())) };
 }
 pub(crate) fn with_overlap_caps<R>(
     (view, row, mean): (&OverlapView<'_>, &Candidate, Option<u32>),
     (delay, ttl): (u64, u64),
-    f: impl FnOnce((u64, u64, u64), (&mut Vec<OverlapCap>, &mut Vec<u64>)) -> R,
+    f: impl FnOnce((u64, u64, u64), (&mut Vec<OverlapCap>, &mut Vec<(u64, u64)>)) -> R,
 ) -> Option<R> {
     let i = (row.overlap_slot?.get() - 1) as usize;
     let ranks = view.pages.get(i / OVERLAP_PAGE)?[i % OVERLAP_PAGE].as_deref()?;
@@ -399,7 +401,13 @@ pub(crate) fn with_overlap_caps<R>(
             let d = at.saturating_duration_since(view.origin).as_micros();
             let cutoff = released_through(u64::try_from(d).unwrap_or(u64::MAX), delay, ttl);
             max_c = max_c.max(cutoff);
-            caps.push(OverlapCap { cutoff, cap, ph });
+            let reqs = r.waiting_reqs;
+            caps.push(OverlapCap {
+                cutoff,
+                cap,
+                reqs,
+                ph,
+            });
         }
     }
     debug_assert!(caps.windows(2).all(|w| w[0].cutoff <= w[1].cutoff));

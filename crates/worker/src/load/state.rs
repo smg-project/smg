@@ -289,7 +289,7 @@ pub(super) struct Reading {
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
-    overlap: Option<Box<[OverlapRank]>>,
+    overlap: Option<Arc<[OverlapRank]>>,
     overlap_slot: Option<NonZeroU32>,
     complete_at: Option<Instant>,
     complete_ranks: u32,
@@ -353,7 +353,8 @@ impl Reading {
         };
         let placeholder_waiting = has_ph && has_wait;
         let overlap = placeholder_waiting.then(|| {
-            load.current_ranks()
+            let mut v = load
+                .current_ranks()
                 .map(|row| {
                     let s_at = row.sampled_at.unwrap_or(sampled_at);
                     let observe_at = if row.is_placeholder {
@@ -373,8 +374,9 @@ impl Reading {
                         is_placeholder: row.is_placeholder,
                     }
                 })
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
+                .collect::<Vec<_>>();
+            v.sort_unstable_by_key(|r| [r.sampled_at, r.observe_at][usize::from(r.is_placeholder)]);
+            Arc::from(v)
         });
         Self {
             load,
@@ -943,9 +945,7 @@ impl OverlapPages {
                 NonZeroU32::new(self.used)
             });
         if let Some(slot) = slot {
-            let mut v = ranks.to_vec();
-            v.sort_unstable_by_key(|r| [r.sampled_at, r.observe_at][usize::from(r.is_placeholder)]);
-            self.set(slot, Some(Arc::from(v)));
+            self.set(slot, Some(Arc::clone(ranks)));
             s.overlap_slot = Some(slot);
         }
     }

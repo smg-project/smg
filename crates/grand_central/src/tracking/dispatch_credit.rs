@@ -623,8 +623,8 @@ impl DispatchCreditPass<'_> {
                     if hi > rel {
                         let rd = s.read_overlap((rel, None), sc, None, None);
                         let wt = t.waiting_uncached_tokens.min(t.sent_tokens);
-                        let ded = rd.matched.min(u64::from(w)) as f64 * wt;
-                        out = Some(cost(rd.sent.requests, rd.sent.tokens + rd.est) - ded);
+                        let deduct = rd.matched.min(u64::from(w)) as f64 * wt;
+                        out = Some(cost(rd.sent.requests, rd.sent.tokens + rd.est) - deduct);
                     }
                 });
             }
