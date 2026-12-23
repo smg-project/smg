@@ -23,8 +23,6 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
-#[cfg(feature = "controller")]
-use crate::engine::overlap;
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
 
 #[cfg(test)]
@@ -54,11 +52,9 @@ fn from_sharded(id: u32) -> u32 {
 
 pub(super) fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
     let n = |s: usize| (live[s * 2].count_ones() + live[s * 2 + 1].count_ones()) as usize;
-    (0..INDEX_SHARDS).find(|&s| n(s) < SHARD_BAND).or_else(|| {
-        (0..INDEX_SHARDS)
-            .filter(|&s| n(s) < SHARD_WORKERS)
-            .min_by_key(|&s| n(s))
-    })
+    let band = (0..INDEX_SHARDS).find(|&s| n(s) < SHARD_BAND);
+    let best = (0..INDEX_SHARDS).min_by_key(|&s| n(s));
+    band.or(best).filter(|&s| n(s) < SHARD_WORKERS)
 }
 
 #[repr(align(64))]
@@ -150,16 +146,6 @@ impl DenseSharded {
         let raw = self.gens[shard].0.load(Ordering::Acquire);
         (raw >> ACTIVE_BITS, raw & ACTIVE_MASK != 0)
     }
-
-    #[cfg(feature = "controller")]
-    fn ids_reused(&self) -> u64 {
-        (0..INDEX_SHARDS).fold(0, |n, s| n + self.index.shard(s).ids_reused())
-    }
-
-    #[cfg(any(feature = "controller", test))]
-    pub(super) fn is_empty(&self) -> bool {
-        self.index.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -167,6 +153,10 @@ impl DenseSharded {
     #[cfg(feature = "controller")]
     pub(super) fn new_for_test() -> Self {
         Index::new().chain
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.index.is_empty()
     }
 
     fn current_size(&self) -> usize {
@@ -413,7 +403,7 @@ impl Index {
             chain: DenseSharded {
                 index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
                 live: Mutex::new([0u64; INDEX_WORKERS / 64]),
-                gens: array::from_fn(|_| ShardGen(AtomicU64::new(0))),
+                gens: [const { ShardGen(AtomicU64::new(0)) }; INDEX_SHARDS],
             },
             groups: GroupViews::new(),
         }
@@ -436,7 +426,7 @@ pub(super) struct LentIndex {
 #[cfg(feature = "controller")]
 impl LentIndex {
     pub(super) fn is_empty(&self) -> bool {
-        self.index.chain.is_empty()
+        self.index.chain.index.is_empty()
     }
 
     pub(super) fn number_of(&self, row: WorkerId) -> Option<u32> {
@@ -446,39 +436,15 @@ impl LentIndex {
     }
 
     pub(super) fn ids_reused(&self) -> u64 {
-        self.index.chain.ids_reused()
+        (0..INDEX_SHARDS).fold(0, |n, s| n + self.index.chain.index.shard(s).ids_reused())
     }
 
     pub(super) fn blocks(&self, id: u32) -> usize {
         self.index.chain.worker_block_count(id)
     }
 
-    #[cfg(test)]
-    fn groups(&self) -> &GroupViews {
-        &self.index.groups
-    }
-
-    pub(super) fn deepest_into(
-        &self,
-        block_hashes: &[u64],
-        block_size: u32,
-        within: &[u64],
-        cap: usize,
-        below: &mut dyn FnMut(u32) -> u32,
-        kept: &mut Vec<(u32, u32)>,
-    ) {
-        overlap::deepest_sharded_within_groups(
-            &self.index.chain.index,
-            WORDS_PER_SHARD,
-            &self.index.groups,
-            |s| self.index.chain.shard_gen(s),
-            block_hashes,
-            block_size,
-            within,
-            cap,
-            below,
-            kept,
-        );
+    pub(super) fn chain(&self) -> (&DenseSharded, &GroupViews) {
+        (&self.index.chain, &self.index.groups)
     }
 }
 

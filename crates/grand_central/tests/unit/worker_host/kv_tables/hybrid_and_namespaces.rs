@@ -253,7 +253,7 @@ impl Rig {
         let total = index.map_or(0, |index| index.groups.retained_blocks());
         #[cfg(feature = "controller")]
         if let Some(lent) = self.tables.lend(MODEL) {
-            assert_eq!(lent.groups().retained_blocks(), total);
+            assert_eq!(lent.chain().1.retained_blocks(), total);
         }
         total
     }
@@ -268,7 +268,10 @@ impl Rig {
         let cap = view.cap(&prefixes, raw, BLOCK_SIZE);
         #[cfg(feature = "controller")]
         {
+            use crate::{engine::overlap, worker_host::kv_tables::WORDS_PER_SHARD};
+
             let lent = self.tables.lend(MODEL).expect("model index should be lent");
+            let (chain, groups) = lent.chain();
             let worker = lent
                 .number_of(row)
                 .expect("worker should have an index number");
@@ -276,7 +279,18 @@ impl Rig {
             let mut within = vec![0u64; word + 1];
             within[word] = 1u64 << (worker % 64);
             let mut kept = Vec::new();
-            lent.deepest_into(hashes, BLOCK_SIZE as u32, &within, 8, &mut |_| 0, &mut kept);
+            overlap::deepest_sharded_within_groups(
+                &chain.index,
+                WORDS_PER_SHARD,
+                groups,
+                |s| chain.shard_gen(s),
+                hashes,
+                BLOCK_SIZE as u32,
+                &within,
+                8,
+                &mut |_| 0,
+                &mut kept,
+            );
             let routed = kept
                 .iter()
                 .find_map(|&(id, depth)| (id == worker).then_some(depth))
@@ -1309,4 +1323,103 @@ fn deepest_sharded_heap_avoids_rescan_on_ascending_depths() {
     }
     want_cap.sort_unstable();
     assert_eq!(kept, want_cap);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
+    use kv_index::{ChainBlockMap, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    };
+    let index = ShardedChainIndex::new(2, 128);
+    let (w0, w1) = (
+        index.intern_worker_in(0, "w0").expect("w0"),
+        index.intern_worker_in(1, "w1").expect("w1"),
+    );
+    let (mut m0, mut m1) = (ChainBlockMap::new(), ChainBlockMap::new());
+    let put = |w, h, parent: Option<u64>, m: &mut ChainBlockMap| {
+        index
+            .apply_stored(w, &[blk(h)], parent.map(SequenceHash), m)
+            .expect("store");
+    };
+    let (groups, both) = (GroupViews::new(), [1u64, 0, 1u64, 0]);
+    put(w0, 11, None, &mut m0);
+    put(w1, 11, None, &mut m1);
+
+    let ask = |gen_fn: &mut dyn FnMut(usize) -> (u64, bool), pick: &mut dyn FnMut(u32) -> u32| {
+        let (mut asked, mut kept) = (Vec::new(), Vec::new());
+        overlap::deepest_sharded_within_groups(
+            &index,
+            2,
+            &groups,
+            gen_fn,
+            &[11, 22],
+            4,
+            &both,
+            1,
+            &mut |n| {
+                asked.push(n);
+                pick(n)
+            },
+            &mut kept,
+        );
+        (asked, kept)
+    };
+
+    // Equal generations while writers remain active across both shards must still retry.
+    let mut calls = 0usize;
+    let (_, kept) = ask(
+        &mut |s| {
+            calls += 1;
+            if calls == 4 {
+                put(w0, 22, Some(11), &mut m0);
+            }
+            if calls <= 4 {
+                (0, true)
+            } else {
+                (u64::from(s == 0), false)
+            }
+        },
+        &mut |_| 0,
+    );
+    assert_eq!((kept, calls), (vec![(0, 2)], 8));
+
+    // Post-pass busy with an equal generation must retry until the writer finishes.
+    index.apply_removed(w0, &[SequenceHash(22)], &mut m0);
+    let mut pc = 0usize;
+    let (_, kept) = ask(
+        &mut |s| {
+            pc += 1;
+            if pc == 4 && s == 1 {
+                put(w1, 22, Some(11), &mut m1);
+            }
+            match pc {
+                1..=2 => (0, false),
+                3..=4 => (0, s == 1),
+                _ => (u64::from(s == 1), false),
+            }
+        },
+        &mut |_| 0,
+    );
+    assert_eq!((kept, pc), (vec![(128, 2)], 8));
+
+    // Persistent active writer exhausts at the 16-pass bound and draws RNG at most once.
+    put(w0, 22, Some(11), &mut m0);
+    let (mut ec, mut seq) = (0usize, [0u32, 1].into_iter());
+    let (asked, kept) = ask(
+        &mut |_| {
+            ec += 1;
+            (0, true)
+        },
+        &mut |n| {
+            assert_eq!(n, 2);
+            seq.next().expect("draw")
+        },
+    );
+    assert_eq!((ec, asked.len(), kept), (2 + 2 * 15, 1, vec![(0, 2)]));
 }

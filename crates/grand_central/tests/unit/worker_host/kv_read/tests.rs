@@ -1303,65 +1303,6 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
     }
 }
 
-#[test]
-fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
-    let (groups, both) = (GroupViews::new(), [1u64, 0, 1u64, 0]);
-    let (index, w0, w1, mut m0, mut m1) = two_shard_index();
-    put(&index, w0, &[11], None, &mut m0);
-    put(&index, w1, &[11], None, &mut m1);
-
-    // Equal generations while writers remain active across both shards must still retry.
-    let mut calls = 0usize;
-    let kept = sharded_deepest(&index, &groups, &[11, 22], &both, 1, |s| {
-        calls += 1;
-        if calls == 4 {
-            put(&index, w0, &[22], Some(11), &mut m0);
-        }
-        if calls <= 4 {
-            (0, true)
-        } else {
-            (u64::from(s == 0), false)
-        }
-    });
-    assert_eq!((kept, calls), (vec![(0, 2)], 8));
-
-    // Post-pass busy with an equal generation must retry until the writer finishes.
-    index.apply_removed(w0, &[SequenceHash(22)], &mut m0);
-    let mut pc = 0usize;
-    let kept = sharded_deepest(&index, &groups, &[11, 22], &both, 1, |s| {
-        pc += 1;
-        if pc == 4 && s == 1 {
-            put(&index, w1, &[22], Some(11), &mut m1);
-        }
-        match pc {
-            1..=2 => (0, false),
-            3..=4 => (0, s == 1),
-            _ => (u64::from(s == 1), false),
-        }
-    });
-    assert_eq!((kept, pc), (vec![(128, 2)], 8));
-
-    // Persistent active writer exhausts at the 16-pass bound and draws RNG at most once.
-    put(&index, w0, &[22], Some(11), &mut m0);
-    let (mut ec, mut seq) = (0usize, [0u32, 1].into_iter());
-    let (asked, kept) = sharded_asked(
-        &index,
-        &groups,
-        &[11, 22],
-        &both,
-        1,
-        |_| {
-            ec += 1;
-            (0, true)
-        },
-        |n| {
-            assert_eq!(n, 2);
-            seq.next().expect("draw")
-        },
-    );
-    assert_eq!((ec, asked.len(), kept), (2 + 2 * 15, 1, vec![(0, 2)]));
-}
-
 fn tied_three_index() -> ShardedChainIndex {
     let index = ShardedChainIndex::new(2, 128);
     for (s, name) in [(0, "w0"), (0, "w1"), (1, "w128")] {
@@ -1638,6 +1579,22 @@ fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
         u_ask(&[11, 22], 64, &mut |n| draw_below(&mut d, n)),
         (asked64, seeded_ref(99, 64))
     );
+    // Gateway group-aware cap-1 tie break runs in a single pass with peak 1 and no extra scans.
+    let _ = (
+        overlap::take_sharded_peak_candidates(),
+        overlap::take_sharded_heap_steps(),
+    );
+    assert_eq!(
+        u_ask(&[11, 22], 1, &mut |_| 513),
+        (vec![1024], vec![(513, 2)])
+    );
+    assert_eq!(
+        (
+            overlap::take_sharded_peak_candidates(),
+            overlap::take_sharded_heap_steps(),
+        ),
+        (1, 1_024)
+    );
 
     for s in [0usize, 2, 4, 6] {
         let ((id, m), (uid, um)) = (&mut maps[s * 128], &mut u_maps[s * 128]);
@@ -1672,24 +1629,34 @@ fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
     for s in [0, 1] {
         let _ = fill_shard(&wide, s, 2, &[blk(11), blk(22)]);
     }
-    let (mut wm, mut wk, mut wa) = (vec![0u64; 34], Vec::new(), Vec::new());
-    (wm[0], wm[17]) = (0b11, 0b11);
-    overlap::deepest_sharded_within_groups(
-        &wide,
-        17,
-        &empty_g,
-        |_| (0, false),
-        &[11, 22],
-        4,
-        &wm,
-        2,
-        &mut |n| {
-            wa.push(n);
-            n - 1
-        },
-        &mut wk,
-    );
-    assert_eq!((wa, wk), (vec![4, 3], vec![(1089, 2), (1088, 2)]));
+    for (w0, cap, wa_want, wk_want) in [
+        (
+            0b11u64,
+            2usize,
+            vec![4u32, 3],
+            vec![(1089u32, 2u32), (1088, 2)],
+        ),
+        (0, 1, vec![2], vec![(1089, 2)]),
+    ] {
+        let (mut wm, mut wk, mut wa) = (vec![0u64; 34], Vec::new(), Vec::new());
+        (wm[0], wm[17]) = (w0, 0b11);
+        overlap::deepest_sharded_within_groups(
+            &wide,
+            17,
+            &empty_g,
+            |_| (0, false),
+            &[11, 22],
+            4,
+            &wm,
+            cap,
+            &mut |n| {
+                wa.push(n);
+                n - 1
+            },
+            &mut wk,
+        );
+        assert_eq!((wa, wk), (wa_want, wk_want));
+    }
 
     // 2. Mixed exact shards (0 and 2) with a clean-tie shard (1) at cap 3.
     let mixed = ShardedChainIndex::new(3, 128);
@@ -1920,19 +1887,21 @@ fn sharded_zero_crossing_credit_debit_never_reports_empty() {
     use std::sync::Barrier;
 
     let (index, w0, w1, mut m0, mut m1) = two_shard_index();
-    let (rounds, reads, phase, done) = (
-        1_000usize,
-        AtomicUsize::new(0),
-        AtomicUsize::new(0),
-        AtomicBool::new(false),
-    );
-    let start = Barrier::new(3);
+    // [0]=reads, [1]=handoff_reads, [2]=phase, [3]=reader_ready, [4]=reader_ack, [5]=w1_done
+    let (rounds, done, start) = (1_000usize, AtomicBool::new(false), Barrier::new(3));
+    let sync = [const { AtomicUsize::new(0) }; 6];
     let clear_after = |w_wait: u32, w_drop: u32, r: usize, m: &mut ChainBlockMap| {
         while !done.load(Ordering::Acquire) && index.worker_block_count(w_wait) == 0 {
             std::hint::spin_loop();
         }
         if done.load(Ordering::Acquire) {
             return;
+        }
+        if r < 4 {
+            let seen = sync[1].load(Ordering::Acquire);
+            while !done.load(Ordering::Acquire) && sync[1].load(Ordering::Acquire) < seen + 2 {
+                std::hint::spin_loop();
+            }
         }
         if r % 4 < 2 {
             index.apply_cleared(w_drop, m);
@@ -1944,13 +1913,12 @@ fn sharded_zero_crossing_credit_debit_never_reports_empty() {
     assert!(index.worker_block_count(w0) > 0);
     std::thread::scope(|scope| {
         let _stop = Stop(&done);
-        let (idx, reads_r, phase_r, done_r, start_r, m1_ref) =
-            (&index, &reads, &phase, &done, &start, &mut m1);
+        let (idx, sync_r, done_r, start_r, m1_ref) = (&index, &sync, &done, &start, &mut m1);
         scope.spawn(move || {
             let _stop = Stop(done_r);
             start_r.wait();
             for r in 0..rounds {
-                if !wait_val(phase_r, done_r, r * 2 + 1) {
+                if !wait_val(&sync_r[2], done_r, r * 3 + 2) {
                     return;
                 }
                 if r.is_multiple_of(2) {
@@ -1959,36 +1927,70 @@ fn sharded_zero_crossing_credit_debit_never_reports_empty() {
                 } else {
                     clear_after(w0, w1, r, m1_ref);
                 }
-                phase_r.store(r * 2 + 2, Ordering::Release);
+                sync_r[5].store(r + 1, Ordering::Release);
             }
         });
         scope.spawn(move || {
             let _stop = Stop(done_r);
             start_r.wait();
-            loop {
-                assert!(!idx.is_empty(), "transient false empty");
-                reads_r.fetch_add(1, Ordering::Relaxed);
-                if done_r.load(Ordering::Acquire) {
-                    break;
+            for r in 0..rounds {
+                if !wait_val(&sync_r[2], done_r, r * 3 + 1) {
+                    return;
                 }
+                assert!(!idx.is_empty(), "transient false empty");
+                sync_r[0].fetch_add(1, Ordering::Relaxed);
+                sync_r[3].store(r + 1, Ordering::Release);
+                while !done_r.load(Ordering::Acquire)
+                    && sync_r[2].load(Ordering::Acquire) < r * 3 + 3
+                {
+                    let in_handoff = sync_r[2].load(Ordering::Acquire) == r * 3 + 2;
+                    assert!(!idx.is_empty(), "transient false empty");
+                    sync_r[0].fetch_add(1, Ordering::Relaxed);
+                    if in_handoff {
+                        sync_r[1].fetch_add(1, Ordering::Release);
+                    }
+                }
+                if done_r.load(Ordering::Acquire) {
+                    return;
+                }
+                let (even, c0, c1) = (
+                    r.is_multiple_of(2),
+                    idx.worker_block_count(w0),
+                    idx.worker_block_count(w1),
+                );
+                assert!(!idx.is_empty() && (c0 > 0, c1 > 0) == (!even, even));
+                sync_r[0].fetch_add(1, Ordering::Relaxed);
+                sync_r[4].store(r + 1, Ordering::Release);
             }
         });
         start.wait();
         for r in 0..rounds {
-            phase.store(r * 2 + 1, Ordering::Release);
+            sync[2].store(r * 3 + 1, Ordering::Release);
+            if !wait_val(&sync[3], &done, r + 1) {
+                break;
+            }
+            sync[2].store(r * 3 + 2, Ordering::Release);
             if r.is_multiple_of(2) {
                 clear_after(w1, w0, r, &mut m0);
             } else {
                 put(&index, w0, &[22 + r as u64], None, &mut m0);
                 assert!(index.worker_block_count(w0) > 0);
             }
-            if !wait_val(&phase, &done, r * 2 + 2) {
+            if !wait_val(&sync[5], &done, r + 1) {
+                break;
+            }
+            sync[2].store(r * 3 + 3, Ordering::Release);
+            if !wait_val(&sync[4], &done, r + 1) {
                 break;
             }
         }
         done.store(true, Ordering::Release);
     });
-    assert!(reads.load(Ordering::Relaxed) > 0 && !index.is_empty());
+    let (r0, r1) = (
+        sync[0].load(Ordering::Relaxed),
+        sync[1].load(Ordering::Relaxed),
+    );
+    assert!(r0 >= rounds * 2 && r1 >= 4 && !index.is_empty());
     index.apply_cleared(w0, &mut m0);
     index.apply_cleared(w1, &mut m1);
     assert!(index.is_empty());

@@ -4,7 +4,7 @@ use kv_index::TokenTree;
 use smg_worker::registry::Generation;
 
 use super::{kv_tables::LentIndex, KvTables, Objects, SentTrees};
-use crate::engine::{CacheIndex, CacheIndexes, Phase};
+use crate::engine::{overlap, CacheIndex, CacheIndexes, Phase};
 
 pub(crate) struct EventIndexes<G> {
     tables: Arc<KvTables>,
@@ -91,8 +91,19 @@ impl<G: Generation> CacheIndex for EventIndex<G> {
         below: &mut dyn FnMut(u32) -> u32,
         kept: &mut Vec<(u32, u32)>,
     ) {
-        self.lent
-            .deepest_into(block_hashes, block_size, within, cap, below, kept);
+        let (chain, groups) = self.lent.chain();
+        overlap::deepest_sharded_within_groups(
+            &chain.index,
+            super::kv_tables::WORDS_PER_SHARD,
+            groups,
+            |s| chain.shard_gen(s),
+            block_hashes,
+            block_size,
+            within,
+            cap,
+            below,
+            kept,
+        );
     }
 }
 
