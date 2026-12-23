@@ -1,0 +1,24 @@
+# Same per-tenant limit in count-only mode: no-tenant probes pass past the
+# fallback budget instead of returning 429.
+apiVersion: smg.policy/v1
+plans:
+  pd-pair: { pairing: strict, decode: with-prefill }
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    rate_limits:
+      - shared: false
+        requests_per_minute: 2
+        mode: count-only
+        tenants:
+          "header:vip":
+            requests_per_minute: 5
+tenants:
+  "header:vip": {}
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: default, decode: default }
+    admission: rpm

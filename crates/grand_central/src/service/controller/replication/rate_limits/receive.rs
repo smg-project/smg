@@ -313,7 +313,8 @@ impl Incoming {
         match copy.by() {
             By::Tenant
                 if keys <= PAGE_ROWS
-                    && copy.spent.len() == keys * width
+                    && (copy.spent.len() == keys * width
+                        || (copy.last_page && copy.spent.len() == (keys + 2) * width))
                     && (keys != 0 || (copy.page == 0 && copy.last_page)) => {}
             By::Admission
                 if keys == 0

@@ -1020,7 +1020,7 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     const NAME_FILES: [&str; 2] = ["engine/decision.rs", "names.rs"];
-    const OTHER_WORDS: [(&str, &str); 17] = [
+    const OTHER_WORDS: [(&str, &str); 18] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -1076,6 +1076,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/service/controller/replication/mod.rs:",
             ": the constant RATE_LIMIT_DELTAS spells \"x-smg-rate-limit-deltas\"",
+        ),
+        (
+            "src/service/controller/replication/mod.rs:",
+            ": the constant RATE_LIMIT_FALLBACKS spells \"x-smg-rate-limit-fallbacks\"",
         ),
         (
             "src/service/controller/replication/mod.rs:",

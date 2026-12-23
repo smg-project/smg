@@ -145,10 +145,13 @@ impl Limit {
                     && row_refilled_to(&self.budget, old, elapsed, new, rounding)
             }
             RateLimitBy::Tenant => {
-                keys.len().checked_mul(width) == Some(old.len())
+                let tail =
+                    keys.len().checked_add(2).and_then(|n| n.checked_mul(width)) == Some(old.len());
+                (keys.len().checked_mul(width) == Some(old.len()) || tail)
                     && keys
                         .iter()
                         .copied()
+                        .chain([0, 0].into_iter().take(usize::from(tail) * 2))
                         .zip(old.chunks_exact(width).zip(new.chunks_exact(width)))
                         .all(|(key, (old, new))| {
                             row_refilled_to(self.budget_of(key), old, elapsed, new, rounding)
@@ -198,6 +201,23 @@ pub(crate) fn sample_delta(limit: &Limit, now: u64, mode: Track) -> Option<Sampl
     }
 }
 
+fn pack_fallbacks<const N: usize>(
+    limit: &Limit,
+    fallbacks: [Counter<N>; 2],
+    at: u64,
+    spent: &mut Vec<f64>,
+) {
+    let start = spent.len();
+    for mut fallback in fallbacks {
+        fallback.refill(&limit.budget, at);
+        let values = fallback.spent.into_iter().zip(limit.budget.states());
+        spent.extend(values.filter_map(|(value, set)| set.then_some(value)));
+    }
+    if spent[start..].iter().all(|&value| value == 0.0) {
+        spent.truncate(start);
+    }
+}
+
 fn sample_from<const N: usize>(
     counters: &Counters<N>,
     limit: &Limit,
@@ -217,36 +237,41 @@ fn sample_from<const N: usize>(
     if let Track::Since(base_seq, refund_mask) = mode {
         match tenants.drain_dirty(refund_mask) {
             Drained::Unchanged => return Some(Sampled::Unchanged),
-            Drained::Rows(rows, refund_mask) => {
+            Drained::Rows(rows, refund_mask, fallbacks) => {
                 let at = rows
                     .iter()
                     .filter_map(|r| r.1)
+                    .chain(fallbacks)
                     .fold(now, |a, c| a.max(c.refilled_at & TIME));
                 let width = limit.amount_mask().count_ones() as usize;
                 let mut keys = Vec::with_capacity(rows.len());
-                spent.reserve(rows.len() * width);
+                spent.reserve((rows.len() + 2) * width);
                 for (key, c) in rows {
                     if !c.is_some_and(|c| limit.pack(limit.budget_of(key), c, at, &mut spent)) {
                         spent.resize(spent.len() + width, 0.0);
                     }
                     keys.push(key);
                 }
+                pack_fallbacks(limit, fallbacks, at, &mut spent);
                 return Some(Sampled::Delta(base_seq, (keys, spent, refund_mask, at)));
             }
             Drained::Fallback => {}
         }
     }
-    let (rows, blocked) = tenants.rows(!matches!(mode, Track::Off))?;
+    let (rows, blocked, fallbacks) = tenants.rows(!matches!(mode, Track::Off))?;
     let at = rows
         .iter()
-        .fold(now, |at, (_, counter)| at.max(counter.refilled_at & TIME));
+        .map(|(_, counter)| *counter)
+        .chain(fallbacks)
+        .fold(now, |at, counter| at.max(counter.refilled_at & TIME));
     let mut keys = Vec::with_capacity(rows.len());
-    spent.reserve(rows.len() * limit.amount_mask().count_ones() as usize);
+    spent.reserve((rows.len() + 2) * limit.amount_mask().count_ones() as usize);
     for (key, counter) in rows {
         if limit.pack(limit.budget_of(key), counter, at, &mut spent) {
             keys.push(key);
         }
     }
+    pack_fallbacks(limit, fallbacks, at, &mut spent);
     Some(Sampled::Whole((keys, spent, blocked, at)))
 }
 
@@ -278,7 +303,10 @@ impl Rows<'_> {
                             limit.unpack(limit.budget_of(key), values, self.age, self.now),
                         )
                     });
-                if !tenants.fill(rows, self.refund_mask) {
+                let mut tail = self.spent[self.keys.len() * self.width..].chunks_exact(self.width);
+                let unpack = |v| limit.unpack(&limit.budget, v, self.age, self.now);
+                let fb = std::array::from_fn(|_| tail.next().map_or_else(Counter::default, unpack));
+                if !tenants.fill(rows, fb, self.refund_mask) {
                     return None;
                 }
             }
@@ -314,7 +342,11 @@ impl Replacement {
         }
         match limit.by() {
             RateLimitBy::Tenant => {
-                if keys.len() > TENANTS || keys.contains(&0) || spent.len() != keys.len() * width {
+                if keys.len() > TENANTS
+                    || keys.contains(&0)
+                    || (spent.len() != keys.len() * width
+                        && spent.len() != (keys.len() + 2) * width)
+                {
                     return None;
                 }
             }

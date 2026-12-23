@@ -748,3 +748,100 @@ fn zero_row_delta_propagates_refund_mask_without_clearing_tenants() {
     assert_eq!(after_keys, [7]);
     assert_eq!(after_mask, 1 << 3);
 }
+
+#[test]
+fn fallback_buckets_sample_refill_and_install_under_the_parent_default_budget() {
+    let make = || {
+        Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+            .naming([(7, [Some(600), None, None, None, None, None])], 1.0)
+            .enforcing(true)
+    };
+    let leader = make();
+    for _ in 0..10 {
+        assert_eq!(leader.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
+    }
+    let (keys, spent, blocked, _) = sample(&leader, SECOND).expect("fallback alone");
+    assert!(keys.is_empty());
+    assert_eq!(blocked, 0);
+    assert_eq!(spent, [9.0, 0.0]);
+    assert!(leader.refilled_to(&[], &[10.0, 0.0], SECOND, &[9.0, 0.0]));
+    assert!(!leader.refilled_to(&[], &[10.0, 0.0], SECOND, &[0.0, 0.0]));
+    assert!(sample(&leader, 10 * SECOND)
+        .expect("refilled fallback drops tail")
+        .1
+        .is_empty());
+
+    let standby = make();
+    assert!(
+        Replacement::prepare(&standby, &[], &[60.0, 60.0], 0, 0, 0, false)
+            .expect("both fallbacks full")
+            .install(&standby, 0)
+    );
+    assert_eq!(standby.charge(NOBODY, 0, 0, |_| ()), Answer::WouldRefuse);
+    assert_eq!(standby.charge(8, 0, 0, |_| ()), Answer::Passed);
+    assert!(Replacement::prepare(&standby, &[], &[1.0], 0, 0, 0, false).is_none());
+    assert!(Replacement::prepare(&standby, &[], &[], 0, 0, 0, false)
+        .expect("empty copy clears fallbacks")
+        .install(&standby, 0));
+    assert_eq!(standby.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
+}
+
+#[test]
+fn fallback_buckets_replicate_via_deltas_and_preserve_tracked_tenants() {
+    let make = || Limit::new(RateLimitBy::Tenant, Some(60), Some(600), 1.0).enforcing(true);
+    let leader = make();
+    assert_eq!(leader.charge(7, 100, 0, |_| ()), Answer::Passed);
+    let Sampled::Whole((keys, spent, mask, _)) =
+        sample_delta(&leader, 0, Track::Restart).expect("baseline")
+    else {
+        panic!("expected whole baseline");
+    };
+    let standby = make();
+    assert!(
+        Replacement::prepare(&standby, &keys, &spent, mask, 0, 0, false)
+            .expect("baseline")
+            .install(&standby, 0)
+    );
+    assert_eq!(
+        sample_delta(&leader, SECOND, Track::Since(1, mask)),
+        Some(Sampled::Unchanged)
+    );
+
+    assert_eq!(leader.charge(NOBODY, 200, SECOND, |_| ()), Answer::NoTenant);
+    let Sampled::Delta(base, (d_keys, d_spent, d_mask, _)) =
+        sample_delta(&leader, SECOND, Track::Since(1, mask)).expect("fallback delta")
+    else {
+        panic!("no-tenant fallback charge must emit a delta");
+    };
+    assert_eq!(base, 1);
+    assert!(d_keys.is_empty());
+    assert_eq!(d_spent, [1.0, 200.0, 0.0, 0.0]);
+    assert!(
+        Replacement::prepare(&standby, &d_keys, &d_spent, d_mask, 0, SECOND, true)
+            .expect("fallback delta")
+            .install(&standby, SECOND)
+    );
+    assert_eq!(standby.held(), 1);
+    assert_eq!(sample(&standby, SECOND), sample(&leader, SECOND));
+    assert_eq!(
+        sample_delta(&leader, 2 * SECOND, Track::Since(2, d_mask)),
+        Some(Sampled::Unchanged)
+    );
+
+    leader.true_up(NOBODY, -200.0, 2 * SECOND, false);
+    let Sampled::Delta(base2, (r_keys, r_spent, r_mask, _)) =
+        sample_delta(&leader, 2 * SECOND, Track::Since(2, d_mask)).expect("refund delta")
+    else {
+        panic!("fallback true-up must emit a delta");
+    };
+    assert_eq!(base2, 2);
+    assert!(r_keys.is_empty());
+    assert!(r_spent.is_empty());
+    assert!(
+        Replacement::prepare(&standby, &r_keys, &r_spent, r_mask, 0, 2 * SECOND, true)
+            .expect("fallback refund delta")
+            .install(&standby, 2 * SECOND)
+    );
+    assert_eq!(standby.held(), 1);
+    assert_eq!(sample(&standby, 2 * SECOND), sample(&leader, 2 * SECOND));
+}

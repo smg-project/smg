@@ -13,6 +13,7 @@ use crate::{
 pub(super) fn answers(
     want: &Answers,
     got: &[Answer],
+    path: &str,
     cell: &Cell,
     seen: &Seen,
     findings: &mut Vec<String>,
@@ -209,6 +210,12 @@ pub(super) fn answers(
                     workers
                 ));
             }
+        }
+    }
+    if let Some(stream) = &want.stream {
+        match stream {
+            Some(rule) => super::stream::check(of, *rule, got, path, findings),
+            None => findings.push(format!("`{of}`: `answers.stream` is null")),
         }
     }
     if let Some(order) = &want.ended_before {
