@@ -384,6 +384,7 @@ pub struct Elector {
     named: Option<Named>,
     held_take: Option<(Take, bool, Instant)>,
     started: bool,
+    before_stamp: Option<Box<dyn Fn() + Send>>,
     at_take: Option<Box<dyn Fn() + Send>>,
     unsynced: Option<Box<dyn Fn(Instant) -> Option<bool> + Send>>,
     tell: Option<Teller>,
@@ -481,6 +482,7 @@ impl Elector {
             named: None,
             held_take: None,
             started: false,
+            before_stamp: None,
             at_take: None,
             unsynced: None,
             tell: None,
@@ -518,6 +520,12 @@ impl Elector {
 
     pub fn fence(&self) -> Arc<Fence> {
         Arc::clone(&self.fence)
+    }
+
+    /// Runs on the tick's thread at each started take before the fence opens, never at a renewal.
+    #[cfg(feature = "controller")]
+    pub(crate) fn before_stamp(&mut self, step: impl Fn() + Send + 'static) {
+        self.before_stamp = Some(Box::new(step));
     }
 
     /// Runs on the tick's thread at each started take, never at a renewal; `step` must check the
@@ -742,14 +750,14 @@ impl Elector {
         now: Instant,
         taken: impl FnOnce(u64, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
-        self.tick_with_readiness(now, true, taken)
+        self.tick_with_readiness(now, true, |term, _, synced| taken(term, synced))
     }
 
     pub(crate) fn tick_with_readiness(
         &mut self,
         now: Instant,
         ready: bool,
-        taken: impl FnOnce(u64, bool) -> bool,
+        taken: impl FnOnce(u64, &Take, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.clock_wait = None;
         self.step_at(now);
@@ -1227,7 +1235,7 @@ impl Elector {
         now: Instant,
         seen: Instant,
         ready: bool,
-        taken: impl FnOnce(u64, bool) -> bool,
+        taken: impl FnOnce(u64, &Take, bool) -> bool,
     ) -> Result<TickOutcome, ElectError> {
         self.waits_out_of_sync = false;
         let landed = self.observed.as_ref().is_some_and(|seen| seen.pending);
@@ -1412,9 +1420,12 @@ impl Elector {
                 let take = record.take();
                 self.held = Some(record);
                 let synced = self.took_over != Some(false) && !self.carried_unsynced;
-                self.started = taken(term, synced);
+                self.started = taken(term, &take, synced);
                 if self.started {
                     self.carried_unsynced = false;
+                    if let Some(step) = &self.before_stamp {
+                        step();
+                    }
                     self.stamp(term, take, now);
                     if let Some(step) = &self.at_take {
                         step();

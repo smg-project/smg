@@ -5,6 +5,8 @@ use std::{cell::Cell, sync::Arc};
 use http::{HeaderName, HeaderValue, StatusCode};
 
 use super::{loaded::Loaded, request::PlaceRequest};
+#[cfg(feature = "controller")]
+use crate::engine::decision::{Decision, ShedReason};
 use crate::{
     document::spec::{
         Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, PolicySpec, ProfileSpec,
@@ -37,6 +39,14 @@ impl RefusalBlock {
             status,
             headers: headers.collect(),
         }))
+    }
+
+    #[cfg(feature = "follower")]
+    pub(crate) fn from_parts(
+        status: StatusCode,
+        headers: Box<[(HeaderName, HeaderValue)]>,
+    ) -> Self {
+        Self(Arc::new(Stated { status, headers }))
     }
 
     #[must_use]
@@ -214,6 +224,20 @@ impl Refusals {
         };
         found.map_or_else(|| self.limit.clone(), |(_, block)| block.clone())
     }
+
+    #[cfg(feature = "controller")]
+    #[cold]
+    pub(crate) fn note_asked_overload(&self, decision: &Decision) {
+        let Decision::Shed(s) = decision else { return };
+        let ok = s.reason == ShedReason::Saturated
+            && super::place::picked(decision).is_err_and(|u| u.refusal().is_none());
+        let block = ok.then(|| self.by_profile.get(usize::from(s.trace.profile)));
+        if let Some(Some(b)) =
+            block.filter(|b| !b.is_some_and(|b| Arc::ptr_eq(&b.0, &default_overload().0)))
+        {
+            ASKED_REFUSAL.set(Some(b.clone()));
+        }
+    }
 }
 
 #[inline(always)]
@@ -311,4 +335,27 @@ pub(super) fn told_overload(kept: Option<&Cell<Option<RefusalBlock>>>) {
     if let (Some(kept), Some(block)) = (kept, SHED_BLOCK.take()) {
         kept.set(Some(block));
     }
+}
+
+thread_local! {
+    static ASKED_REFUSAL: Cell<Option<RefusalBlock>> = const { Cell::new(None) };
+}
+
+#[cold]
+pub(super) fn note_asked_limit(own: Loaded<'_, '_>, at: u32, amount: Option<LimitAmount>) {
+    let r = own.document.spec.refusals();
+    let block = r.written.then(|| r.of_limit(Some(at), amount));
+    ASKED_REFUSAL.set(block.filter(|b| !Arc::ptr_eq(&b.0, &r.limit.0)));
+}
+
+#[cold]
+pub(super) fn note_asked_scheduler(own: Loaded<'_, '_>, admission: &str) {
+    let r = own.document.spec.refusals();
+    let block = r.written.then(|| r.of_named(admission));
+    ASKED_REFUSAL.set(block.filter(|b| !Arc::ptr_eq(&b.0, &r.scheduler.0)));
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn take_asked_refusal() -> Option<RefusalBlock> {
+    ASKED_REFUSAL.take()
 }

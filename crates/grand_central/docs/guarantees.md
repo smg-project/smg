@@ -346,9 +346,15 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A shared lease keeps a ring of watched events for replication.
   Load reports are not replicated.
 
-- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies`.
-  The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
-  Older peers can still follow without copies.
+- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies` and changed-only deltas with the request header `x-smg-rate-limit-deltas` set to `1`.
+  The leader confirms with `x-smg-rate-limit-copies` and `x-smg-rate-limit-deltas` set to `1`.
+  Older peers still follow with whole-table copies (`base_seq` zero) or without copies.
+
+- A leader sets the response header `x-smg-take-verified` to `1` when it resumes a standby from a nonzero place.
+
+- Live per-tenant deltas set `RateLimitCopy.base_seq` to the standby's installed sequence for that limit.
+  Omitted keyed tenants keep spending, zero amounts remove one, and mismatches or gaps send a whole-table copy (`base_seq` zero).
+  Deltas repeat both fallback rows in full whenever nonzero; omitting them resets both budgets to zero.
 
 - On reconnect, the optional request header `x-smg-rate-limit-through-bin` gives the generation followed by one position per limit in policy order.
   Each field is a big-endian 64-bit integer.
@@ -396,12 +402,15 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Regaining sync restores eligibility for the shorter wait.
 
 - A standby loses sync immediately when its leader requests a restore, an event is rejected, a message cannot be decoded or read, or the lease names another take.
-  So does a new stream whose first batch shows the standby behind the head.
+
+- A new stream also loses sync if its first batch shows the standby behind the head, or arrives without `x-smg-take-verified` from another take than the standby recorded.
 
 - A stream that only ends or times out keeps the last frame until the sync bound lapses.
 
 - After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
-  A new stream after a plain break resumes from the standby's place.
+
+- A new stream after a plain break resumes from the standby's place only when `ReplicaHello` fields 8 and 9 match the take that wrote that place.
+  Otherwise the leader sends a snapshot, so older standbys restore in full on every nonzero reconnect.
 
 - The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
   Reads and readiness check its age now.
@@ -1326,8 +1335,11 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   Overflow or longer names collapse to `other`, shared with a profile named `other`.
   Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
 
+- Up to 1,024 distinct plugin names per process (at most 256 bytes each) are kept for the life of the process.
+  Reloading an already-kept plugin name reuses its entry; loading a new distinct plugin name beyond either limit is refused.
+
 - A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
-  The name of a header that a key source reads is kept for the life of the process.
+  Routing-key header names stay owned by their key sources and are released when no spec or caller holds them.
 
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
   Neither may call `forget`, `joined` or `apply`.

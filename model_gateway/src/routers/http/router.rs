@@ -130,6 +130,7 @@ use crate::{
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantEstimate, TenantReservation},
             usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
+            ResolvedModel,
         },
         inference_pool::{
             pool_route_unsupported, pool_unavailable, scope_of_extensions, scope_of_meta,
@@ -610,7 +611,29 @@ impl Router {
         )
     }
 
-    /// Route a typed request to a worker serving `model_id`, retried as the
+    pub(crate) fn route_typed_request_of<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
+        self.route_resolved_request(
+            headers,
+            tenant_meta,
+            caller,
+            typed_req,
+            route,
+            ResolvedModel::new(&self.worker_registry, model_id),
+        )
+    }
+
+    /// Route a typed request to a worker serving `model`, retried as the
     /// model's retry config allows. With `tenant_meta` (the routes that take a
     /// tenant reservation) and the tenant rate limiter on, the request
     /// reserves its estimate once, before any dispatch, and the one answer the
@@ -629,14 +652,14 @@ impl Router {
     /// route charges: a route that takes no reservation still holds one.
     /// It is stated to Grand Central under a spec that reads a
     /// caller ([`Self::select_worker_for_attempt`]).
-    pub(crate) fn route_typed_request_of<'a, T>(
+    fn route_resolved_request<'a, T>(
         &'a self,
         headers: Option<&'a HeaderMap>,
         tenant_meta: Option<&'a TenantRequestMeta>,
         caller: Option<&'a TenantRequestMeta>,
         typed_req: T,
         route: &'static str,
-        model_id: &'a str,
+        model: ResolvedModel<'a>,
     ) -> impl Future<Output = Response> + Send + 'a
     where
         T: TenantCharge + serde::Serialize + Send + 'a,
@@ -645,11 +668,10 @@ impl Router {
         let is_stream = typed_req.is_stream();
         let samples = typed_req.samples_per_prompt();
         let routing = self.routing_derivatives(headers, &typed_req);
-        // Resolve once, here, so every registry, policy and metrics lookup
-        // below is keyed by the canonical model ID. Only `get_by_model`
-        // understands aliases; retry configs, hash rings and policies do not,
-        // and an alias would silently fall back to router defaults.
-        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let ResolvedModel {
+            requested: model_id,
+            canonical: canonical_model,
+        } = model;
         let estimate = tenant_rate_limit::estimate(
             self.rate_limit_manager.as_deref(),
             tenant_meta,
@@ -3690,12 +3712,32 @@ impl RouterTrait for Router {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(validation) = model.prepare_chat(&mut body) {
+            // A valid buffered request must reach carried_handback, even if its pool emptied.
+            let served = model.id();
+            let scope = scope_of_meta(Some(tenant_meta));
+            let response = if self.has_selection_candidates(served, scope) {
+                validation
+            } else {
+                self.report_refusal(
+                    "Router::route_typed_request",
+                    served,
+                    placement_response(served, scope, PlacementFailure::NoCandidates),
+                )
+            };
+            self.begin_route("/v1/chat/completions", served, body.stream)
+                .answered_typed(&response, Instant::now());
+            return response;
+        }
+        self.route_resolved_request(
             headers,
             Some(tenant_meta),
-            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
+            Some(tenant_meta),
+            body,
             "/v1/chat/completions",
-            model_id,
+            model,
         )
         .await
     }
