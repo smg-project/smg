@@ -7,6 +7,9 @@ use std::{
 
 use super::*;
 
+#[path = "internal_invariants.rs"]
+mod internal_invariants;
+
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
     let body = &body;
     thread::scope(|scope| {

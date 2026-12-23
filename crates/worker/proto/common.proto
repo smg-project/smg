@@ -51,28 +51,19 @@ message KvEventBatch {
   // batch the publisher sent (see KvSnapshotChunk).
   KvSnapshotChunk snapshot = 7;
   // The engine's load as the servicer knows it when it sends this batch (see
-  // EngineLoad); absent from servicers that predate the field, when the load
-  // source is unavailable, or when a relay rate-limits event-batch stamps.
-  // An omitted field means no new sample, not zero load.
+  // EngineLoad); absent from servicers that predate the field.
   EngineLoad load = 8;
 }
 
-// The servicer's load record, carried on KvEventBatch streams so a subscriber
-// learns the engine's queue, running set, KV usage and rate without waiting for
-// a GetLoads poll: the same numbers GetLoads answers with, for the batch's
-// dp_rank. Relays may stamp every event batch (as the Python relays do) or
-// rate-limit event-batch stamps per rank: the Rust relay omits `load` when a
-// rank's last record is < 10 ms old, or unchanged and < 20 ms old, and schedules
-// a trailing `load_only` refresh within 20 ms whenever a stamp is suppressed.
-// An omitted `load` field means no new sample rather than zero load. A batch
-// with `load_only` set carries no events and repeats the last sequence sent on
-// its stream; the servicer sends one on a trailing refresh, when the record
-// changed without a KV event (an admission served from cache, a completion),
-// coalesced per stream, and as a heartbeat while the engine is idle; the
-// subscriber reads the load and admits nothing. A trailing refresh may carry
-// only the routing core between telemetry intervals, and can arrive between
-// another rank's snapshot chunks or replayed batches, so a `load_only` batch
-// does not mean the stream has caught up.
+// The servicer's load record, attached to every KvEventBatch it streams so a
+// subscriber learns the engine's queue, running set, KV usage and rate at
+// every scheduler step instead of at its GetLoads poll: the same numbers
+// GetLoads answers with, for the batch's dp_rank. A batch with `load_only`
+// set carries no events and repeats the last sequence sent on its stream;
+// the servicer sends one when the record changed without a KV event (an
+// admission served from cache, a completion), coalesced per stream, and as
+// a heartbeat while the engine is idle; the subscriber reads the load and
+// admits nothing.
 message EngineLoad {
   uint32 running_requests = 1;
   uint32 waiting_requests = 2;
@@ -98,11 +89,8 @@ message EngineLoad {
   // with what its engine reports and left unset otherwise (absent is
   // distinct from zero): what the gateway's smg_engine_* gauges and GET
   // /loads show under pushes exactly as under a GetLoads poll. Sent on the
-  // heartbeat cadence (tick-driven `load_only` change/heartbeat batches, each
-  // rank's first record, and periodic refreshes during continuous event
-  // streams), not on every step; trailing `load_only` refreshes may carry only
-  // the routing core between telemetry intervals, and omitted telemetry retains
-  // its previous value.
+  // heartbeat cadence (load_only batches, each rank's first record, and
+  // periodic refreshes during continuous event streams), not on every step.
   optional double cache_hit_rate = 10;
   optional int32 num_used_tokens = 11;
   optional int32 max_total_num_tokens = 12;

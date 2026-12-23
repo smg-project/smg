@@ -395,7 +395,7 @@ fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
     );
 
     let loaded = pick_engine.loaded();
-    let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], |_| None);
+    let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], None);
     let gold_facts = RequestFacts {
         model: MODEL,
         phase: Phase::Single,
@@ -1308,8 +1308,8 @@ fn pick_direct_bounds_turns_draws_and_defers_custom_pickers_without_scanning_poo
     let profile_of = |tier: Option<&str>| {
         let carried = tier.map(|v| [("x-tier", v)]);
         let headers = match &carried {
-            Some(pair) => shown(&loaded.document.spec, pair, |_| None),
-            None => shown(&loaded.document.spec, &(), |_| None),
+            Some(pair) => shown(&loaded.document.spec, pair, None),
+            None => shown(&loaded.document.spec, &(), None),
         };
         let facts = RequestFacts {
             model: MODEL,
@@ -1651,7 +1651,7 @@ fn bounded_round_robin_miss_does_not_replay_concurrent_turn() {
     let engine = hosted(engine_of(&doc));
     let loaded = engine.loaded();
 
-    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], |_| None);
+    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], None);
     let facts = RequestFacts {
         model: MODEL,
         phase: Phase::Single,
@@ -1744,7 +1744,7 @@ fn pick_direct_round_robin_without_draws_turn_advances_on_refusal_and_contention
     let engine = hosted(engine_of(&doc));
     let loaded = engine.loaded();
 
-    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], |_| None);
+    let hdr = shown(&loaded.document.spec, &[("x-tier", "turns")], None);
     let facts = RequestFacts {
         model: MODEL,
         phase: Phase::Single,
