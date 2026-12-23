@@ -739,3 +739,100 @@ async fn status_not_ready_for_custom_worker_does_not_wake_sized_waiters_or_deadl
     drop(placed_a0);
     drop(placed_b);
 }
+
+#[tokio::test]
+async fn custom_worker_unbound_max_running_recovery_wakes_fifo_waiter_after_late_load_panic() {
+    use std::{
+        panic::panic_any,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::engine::framework::admission::on_worker_load;
+
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": "load.max_running",
+                "metrics": [{ "name": "candidate.in_flight" }],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let reg = Arc::new(Registry::new());
+    let w0 = without_runtime_state(ready_worker(&url(0), MODEL));
+    let w0_url = w0.url().to_owned();
+    let id = reg.register(w0).expect("free url");
+    engine.set_registry(handed(&reg));
+    let mut follow = started(engine).expect("follows registry");
+
+    let list = PublishedList::new(reg.get_all().into());
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    drop(
+        engine
+            .place(&req)
+            .expect("initial ready worker staffs admission"),
+    );
+
+    assert!(reg.transition_status(&id, WorkerStatus::NotReady).is_some());
+    drain(engine, &mut follow);
+
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected Held while runtime-less worker is NotReady, got {other:?}"),
+    };
+    let mut wait = pin!(engine.turn(ticket));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(wait.as_mut().poll(&mut cx), Poll::Pending);
+
+    assert!(reg.transition_status(&id, WorkerStatus::Ready).is_some());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let url_cb = w0_url.clone();
+    let hook = on_worker_load(move |worker| {
+        if worker.url() == url_cb {
+            let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                panic_any("second worker.load() panics during restate recheck");
+            }
+        }
+    });
+    drain(engine, &mut follow);
+    drop(hook);
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "restate reads load() once and panics on the post-CAS judged_with recheck"
+    );
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "unbound load.max_running readiness recovery must wake FIFO waiter despite late load panic"
+    );
+
+    let mut use_turn = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    use_turn.priority = -100;
+    use_turn.ticket = Some(ticket);
+    let placed = engine
+        .place(&use_turn)
+        .expect("granted turn places on recovered worker");
+    assert_eq!(placed.worker.url(), w0_url);
+    drop(placed);
+}

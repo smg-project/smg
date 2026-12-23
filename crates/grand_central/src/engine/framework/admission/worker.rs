@@ -415,6 +415,14 @@ impl LoadLimits {
         self.moved_counted(pool, was, is);
     }
 
+    pub(super) fn opened_queue_room(&self, pool: usize, was: u64, next: u64) -> bool {
+        next & (NOT_READY | RETIRED) == 0
+            && self.enforced_queue_pools() & (1 << pool) != 0
+            && (0..self.hold.entries.levels()).any(|level| {
+                !has_room(was & self.queue_rules, level) && has_room(next & self.queue_rules, level)
+            })
+    }
+
     pub(super) fn moved_over(&self, was: u64, is: u64) {
         if !self.takes_ends {
             return;
@@ -1205,15 +1213,10 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let queue = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
-                    let opened = queue
-                        && (0..self.load_limits.hold.entries.levels()).any(|level| {
-                            !has_room(was & self.load_limits.queue_rules, level)
-                                && has_room(next & self.load_limits.queue_rules, level)
-                        });
                     let cleared_over = next & (NOT_READY | RETIRED) == 0
                         && was & !next & !(UNCOUNTED | UNREPORTED) != 0;
-                    let mut cleared = cleared_over || opened;
+                    let mut cleared =
+                        cleared_over || self.load_limits.opened_queue_room(self.pool, was, next);
                     if was != next {
                         self.load_limits.moved(self.pool, was, next);
                     }

@@ -1350,3 +1350,75 @@ fn rejudged_step_seq_check_prevents_stale_room_overwrite() {
     );
     *held.lock().expect("held guard") = None;
 }
+
+#[test]
+fn restated_status_late_load_panic_reopens_unbound_window_but_blocks_finite_limit() {
+    use smg_worker::test_support::without_runtime_state;
+
+    let run = |url: &str, mut rule: LoadLimitRule| {
+        rule.reopen = 100;
+        let worker = without_runtime_state(ready_worker(url, MODEL));
+        let workers: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let id = worker_id(&*worker);
+        let mut admitted = Admitted::new(1);
+        admitted.admit("batch", (i32::MIN, -1), vec![rule], enforced_hold(), [0]);
+        let load_limits = admitted.load_limits(0, MODEL).expect("admission active");
+        let clock = DecisionClock::new();
+        let start = Instant::now();
+        admitted.staffed(
+            &load_limits,
+            0,
+            (&workers, &[id], None),
+            None,
+            &clock,
+            start,
+        );
+        let since = admitted
+            .member_of(&load_limits, 0, (id, 0))
+            .expect("member");
+
+        worker.set_status(WorkerStatus::NotReady);
+        let (closed_reopened, closed_faults) =
+            admitted.restated_status(Some(url), clock.micros(start + Duration::from_millis(10)));
+        assert_eq!((closed_reopened, closed_faults), (false, 0));
+        assert!(!load_limits.open());
+        load_limits.waits(true);
+
+        worker.set_status(WorkerStatus::Ready);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == 1 {
+                panic_any("second worker.load() panics during restate recheck");
+            }
+        });
+        let (reopened, faults) =
+            admitted.restated_status(Some(url), clock.micros(start + Duration::from_millis(20)));
+        drop(hook);
+        assert_eq!(calls.load(SeqCst), 2);
+        assert_eq!(faults, 0);
+        assert!(since.load.load_panicked.load(SeqCst));
+        let booked = load_limits.book(Part::default(), FIRST);
+        if booked {
+            load_limits.unbook(FIRST);
+        }
+        load_limits.waits(false);
+        (reopened, load_limits.open(), booked)
+    };
+
+    let mut unbound = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    unbound.capacity = Some(OwnLimit::RunningWindow);
+    unbound.rest = 100;
+    assert_eq!(
+        run("http://late-panic-unbound:8000", unbound),
+        (true, true, true),
+        "unbound load.max_running recovery must report reopened and allow FIFO booking after late load panic"
+    );
+
+    let finite = load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None);
+    assert_eq!(
+        run("http://late-panic-finite:8000", finite),
+        (false, false, false),
+        "finite candidate.in_flight recovery must stay closed after late load panic"
+    );
+}

@@ -2225,7 +2225,8 @@ impl Held {
                 cleared = late_cleared
                     || (cleared
                         && now & (NOT_READY | RETIRED) == 0
-                        && was & !now & !(UNCOUNTED | UNREPORTED) != 0);
+                        && (load_limits.opened_queue_room(pool, was, now)
+                            || was & !now & !(UNCOUNTED | UNREPORTED) != 0));
                 reads_full = load_limits
                     .readings(load)
                     .zip(&member.parts)
