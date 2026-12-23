@@ -4199,3 +4199,112 @@ fn forwarded_suffix_removal_frees_slab_slot_before_earlier_run_split() {
     assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
     assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
 }
+
+#[test]
+fn seqlock_wrap_preserves_generation_and_reincarnate_steps_by_one() {
+    let run = Run::blank();
+    let writer = RunWriter::blank();
+    let window = Window {
+        block: 11,
+        base: 2,
+        engine: 12,
+        len: 4,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+
+    for generation in [0u32, 1, 7, u32::MAX] {
+        let base = u64::from(generation) << 32;
+        run.version.store(base | 0xffff_fffe, Ordering::Relaxed);
+        assert_eq!(run.generation(), generation);
+
+        run.begin_update();
+        assert_eq!(run.version.load(Ordering::Relaxed), base | 0xffff_ffff);
+        assert_eq!(run.generation(), generation);
+
+        run.end_update();
+        assert_eq!(run.version.load(Ordering::Relaxed), base);
+        assert_eq!(run.generation(), generation);
+        assert_eq!(run.snapshot().1, base);
+
+        run.begin_update();
+        assert_eq!(run.version.load(Ordering::Relaxed), base | 1);
+        run.end_update();
+        assert_eq!(run.version.load(Ordering::Relaxed), base | 2);
+        assert_eq!(run.generation(), generation);
+    }
+
+    for generation in [0u32, 1, 7, u32::MAX] {
+        run.version.store(
+            (u64::from(generation) << 32) | 0xffff_fffe,
+            Ordering::Relaxed,
+        );
+        run.reincarnate(&writer, 3, 9, window);
+        let next_gen = generation.wrapping_add(1);
+        let expected = u64::from(next_gen) << 32;
+        assert_eq!(run.generation(), next_gen);
+        assert_eq!(run.version.load(Ordering::Relaxed), expected);
+        assert_eq!(run.snapshot().1, expected);
+    }
+
+    run.version.store((5u64 << 32) | 4, Ordering::Relaxed);
+    run.reincarnate(&writer, 5, 10, window);
+    assert_eq!(run.generation(), 6);
+    assert_eq!(run.version.load(Ordering::Relaxed), (6u64 << 32) | 6);
+}
+
+#[test]
+fn seqlock_wrap_keeps_chain_index_lookup_removal_and_clear_intact() {
+    let index = ChainIndex::with_max_workers(8);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let (mut map_a, mut map_b) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain: Vec<ContentHash> = (0..7).map(|p| content(73, p)).collect();
+    let blocks = blocks_of(&chain);
+
+    index
+        .apply_stored(a, &blocks[..6], None, &mut map_a)
+        .expect("store a");
+    index
+        .apply_stored(b, &blocks[..6], None, &mut map_b)
+        .expect("store b");
+    index.apply_removed(a, &[blocks[2].seq_hash], &mut map_a);
+
+    let (resolved, suffix_gen) = index
+        .resolve(map_b.get(blocks[3].seq_hash).expect("mapped"))
+        .expect("suffix run");
+    let suffix_run = index.slab.run(resolved.run);
+    assert_eq!(resolved.offset, 0);
+    suffix_run.version.store(
+        (u64::from(suffix_gen) << 32) | 0xffff_fffe,
+        Ordering::Relaxed,
+    );
+
+    index.apply_removed(a, &[blocks[5].seq_hash], &mut map_a);
+    assert_eq!(suffix_run.generation(), suffix_gen);
+    assert_eq!(
+        suffix_run.version.load(Ordering::Relaxed),
+        u64::from(suffix_gen) << 32
+    );
+
+    assert_eq!(scores(&index, &chain[..6]), vec![(a, 2), (b, 6)]);
+
+    index
+        .apply_stored(b, &blocks[6..], Some(blocks[5].seq_hash), &mut map_b)
+        .expect("extend through wrapped suffix");
+    assert_eq!(scores(&index, &chain), vec![(a, 2), (b, 7)]);
+
+    index.apply_removed(a, &[blocks[3].seq_hash, blocks[4].seq_hash], &mut map_a);
+    assert_eq!(index.worker_block_count(a), 2);
+
+    index.apply_cleared(b, &mut map_b);
+    assert_eq!(index.worker_block_count(b), 0);
+    assert_eq!(scores(&index, &chain), vec![(a, 2)]);
+
+    index.apply_cleared(a, &mut map_a);
+    assert_eq!(index.worker_block_count(a), 0);
+    assert_eq!(index.current_size(), 0);
+    assert_eq!(index.stats().runs_live, 0);
+    assert!(index.debug_blocks().is_empty());
+}

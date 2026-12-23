@@ -155,16 +155,18 @@ impl Run {
     }
 
     pub(super) fn begin_update(&self) {
+        let next = step_seqlock(self.version.load(Ordering::Relaxed));
         // SeqCst against the inserters' `inflight` increment: either they see the odd version and
         // back off, or the writer sees their count and waits (see `wait_inflight`).
-        self.version.fetch_add(1, Ordering::SeqCst);
+        self.version.store(next, Ordering::SeqCst);
         // A release fence ahead of every store of the step, so a reader that sees one of them fails
-        // its version check; the increment alone orders nothing for that reader.
+        // its version check; the store alone orders nothing for that reader.
         fence(Ordering::Release);
     }
 
     pub(super) fn end_update(&self) {
-        self.version.fetch_add(1, Ordering::Release);
+        let next = step_seqlock(self.version.load(Ordering::Relaxed));
+        self.version.store(next, Ordering::Release);
     }
 
     pub(super) fn reincarnate(
@@ -174,7 +176,12 @@ impl Run {
         parent: u32,
         window: Window,
     ) {
-        self.version.fetch_add((1 << 32) | 1, Ordering::Acquire);
+        let cur = self.version.load(Ordering::Acquire);
+        let next = pack_version(
+            ((cur >> 32) as u32).wrapping_add(1),
+            (cur as u32).wrapping_add(1),
+        );
+        self.version.store(next, Ordering::Release);
         fence(Ordering::Release);
         self.start.store(start as u32, Ordering::Relaxed);
         writer.parent.store(parent, Ordering::Relaxed);
@@ -187,6 +194,16 @@ impl Run {
         writer.forwards.store(window.forwards, Ordering::Relaxed);
         self.end_update();
     }
+}
+
+#[inline]
+fn pack_version(generation: u32, seqlock: u32) -> u64 {
+    (u64::from(generation) << 32) + u64::from(seqlock)
+}
+
+#[inline]
+fn step_seqlock(version: u64) -> u64 {
+    pack_version((version >> 32) as u32, (version as u32).wrapping_add(1))
 }
 
 /// Co-allocated reader and writer arrays behind one 64-byte-aligned allocation in [`RunChunk`].
