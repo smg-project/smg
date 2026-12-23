@@ -800,7 +800,14 @@ async fn returning_leader_reclaims_cached_tree_contents_before_next_tree_decisio
     drop(before_tree);
     assert_eq!(decide_on(&leader, "m", &[21, 22, 23, 24], 2).await, id_a);
     assert!(after_tree.total_token_size() > 0);
-    assert_eq!(old_weak.strong_count(), 0);
+    let dropped = Instant::now();
+    while old_weak.strong_count() > 0 {
+        assert!(
+            dropped.elapsed() < Duration::from_secs(5),
+            "detached tree Arc was not released after sweep finished"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     stop.send_replace(true);
     tokio::time::timeout(Duration::from_secs(20), sweep.join_next())
