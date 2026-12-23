@@ -62,6 +62,7 @@ thread_local! {
     static STAGED_RETIRED_PROBES: Cell<usize> = const { Cell::new(0) };
     static POOL_LIST_PROBES: Cell<usize> = const { Cell::new(0) };
     static STAGED_REVAL_PROBES: Cell<usize> = const { Cell::new(0) };
+    static UNWIND_KNOWN_PROBES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(in crate::engine::framework::admission) fn count_provenance_probe() {
@@ -142,6 +143,16 @@ fn staged_reval_probes(f: impl FnOnce()) -> usize {
     STAGED_REVAL_PROBES.with(|count| count.set(0));
     f();
     STAGED_REVAL_PROBES.with(Cell::get)
+}
+
+pub(in crate::engine::framework::admission) fn count_unwind_known_probe() {
+    UNWIND_KNOWN_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+fn unwind_known_probes(f: impl FnOnce()) -> usize {
+    UNWIND_KNOWN_PROBES.with(|count| count.set(0));
+    f();
+    UNWIND_KNOWN_PROBES.with(Cell::get)
 }
 
 struct HeldOfHookGuard;
@@ -6971,7 +6982,7 @@ fn unwind_cleanup_prunes_dropped_witness_and_newly_invalidated_admission_pools()
         admitted.admit(
             name,
             (i32::MIN, -1),
-            vec![load_limit(&[(CostTerm::InFlight, 1.0)], 5.0, None)],
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
             COUNT_ONLY,
             [idx],
         );
@@ -6979,6 +6990,8 @@ fn unwind_cleanup_prunes_dropped_witness_and_newly_invalidated_admission_pools()
     let lim_a = admitted.load_limits(0, "wit-a").expect("wit-a");
     let lim_bx = admitted.load_limits(1, "wit-bx").expect("wit-bx");
     let lim_by = admitted.load_limits(2, "wit-by").expect("wit-by");
+    assert_eq!(lim_bx.enforced_queue_pools(), 0);
+    assert_eq!(lim_by.enforced_queue_pools(), 0);
 
     let x_url = "http://wit-x:8000";
     let y_url = "http://wit-y:8000";
@@ -7565,4 +7578,750 @@ fn cascading_witness_drops_across_distinct_keys_bound_revalidation_scans() {
     }
     assert_kept_invariants(&admitted);
     drop((old_lists, drop_new, l_rep, l_fresh, l_fresh2));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn named_witness_retained_across_retry_expansion_retires_dropped_registration_on_b_read() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let d_url = "http://ret-wit-d:8000";
+    let s_url = "http://ret-wit-s:8000";
+    let d1 = ready_worker(d_url, "ret-a");
+    d1.set_status(WorkerStatus::NotReady);
+    let d2 = ready_worker(d_url, "ret-a");
+    let e_c = ready_worker("http://ret-wit-e:8000", "ret-c");
+    let r_mask = Arc::new(AtomicU8::new(0));
+    let r = panicking_reads(
+        ready_worker("http://ret-wit-r:8000", "ret-a"),
+        Arc::clone(&r_mask),
+    );
+    let s1 = ready_worker(s_url, "ret-b");
+    let s2 = ready_worker(s_url, "ret-b");
+    let fresh_unready = ready_worker("http://ret-wit-fresh:8000", "ret-a");
+    fresh_unready.set_status(WorkerStatus::NotReady);
+    for w in [&d2, &e_c, &r, &s1] {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    for w in [&d2, &e_c, &r, &s1] {
+        monitor.apply_pushed_load(w, 0, &QueuedSample(1), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(3);
+    for (idx, name) in [(0, "ret-a"), (1, "ret-b"), (2, "ret-c")] {
+        admitted.admit(
+            name,
+            (i32::MIN, -1),
+            vec![load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )],
+            enforce,
+            [idx],
+        );
+    }
+    let lim_a = admitted.load_limits(0, "ret-a").expect("ret-a");
+    let lim_b = admitted.load_limits(1, "ret-b").expect("ret-b");
+    let lim_c = admitted.load_limits(2, "ret-c").expect("ret-c");
+
+    let (id_d, id_e, id_r, id_s, id_fresh) = (
+        worker_id(&*d1),
+        worker_id(&*e_c),
+        worker_id(&*r),
+        worker_id(&*s1),
+        worker_id(&*fresh_unready),
+    );
+    let l_a_d1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d1)]);
+    let l_a_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d2)]);
+    let l_a_r: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&r)]);
+    let l_c_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d2), Arc::clone(&e_c)]);
+    let l_b_r: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&r)]);
+    let l_b_s1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&s1)]);
+    let l_b_s2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&s2)]);
+
+    admitted.staffed(&lim_a, 0, (&l_a_d1, &[id_d], None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim_a, 0, (&l_a_d2, &[id_d], None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim_a, 0, (&l_a_r, &[id_r], None), Some(&s0), &clock, t0);
+    admitted.staffed(
+        &lim_c,
+        0,
+        (&l_c_d2, &[id_d, id_e], None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
+    admitted.staffed(&lim_b, 0, (&l_b_r, &[id_r], None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim_b, 0, (&l_b_s1, &[id_s], None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim_b, 0, (&l_b_s2, &[id_s], None), Some(&s0), &clock, t0);
+    assert!(lim_a.open());
+
+    let t1 = t0 + Duration::from_millis(50);
+    monitor.apply_pushed_load(&r, 0, &QueuedSample(10), t1);
+    monitor.flush_pushed_for_test();
+    r_mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t1), 1);
+    r_mask.store(0, SeqCst);
+
+    drop((l_a_d2, l_b_s2));
+
+    let drop_c = Rc::new(RefCell::new(Some(l_c_d2)));
+    let drop_c_hook = Rc::clone(&drop_c);
+    let l_fresh: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh_unready)]);
+    let t2 = t1 + Duration::from_millis(50);
+    {
+        let _hook = on_held_of(move |w| {
+            if w.url() == s_url {
+                drop(drop_c_hook.borrow_mut().take());
+            }
+        });
+        admitted.staffed(&lim_a, 0, (&l_fresh, &[id_fresh], None), None, &clock, t2);
+    }
+
+    assert!(
+        drop_c.borrow().is_none(),
+        "B's survivor read must drop C's D2 witness list"
+    );
+    assert!(
+        !lim_a.open(),
+        "A latch must close when C drops D2 during B's retry-expanded survivor read"
+    );
+    assert!(
+        !lim_a.book(Part::default(), FIRST),
+        "A must not keep departed D2's free slot after C drops its witness list"
+    );
+    {
+        let kept = admitted.kept.lock();
+        assert!(
+            kept.workers[&(id_d, 0)].holds(&d1),
+            "D must restore A's surviving unready D1 registration"
+        );
+        assert!(
+            !kept.workers.contains_key(&(id_e, 0)),
+            "other worker E on C's dropped witness list must be retired"
+        );
+    }
+    assert!(admitted.member_of(&lim_c, 0, (id_d, 0)).is_none());
+    assert_kept_invariants(&admitted);
+    drop((l_a_d1, l_a_r, l_b_r, l_b_s1, l_fresh));
+}
+
+#[test]
+fn capped_recovery_prunes_newly_affected_admission_before_relatching() {
+    const KEYS: usize = 64;
+    for b_other_pool in [false, true] {
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let mut admitted = Admitted::new(2);
+        admitted.admit(
+            "cap-a",
+            (i32::MIN, -1),
+            vec![load_limit(
+                &[(CostTerm::SentRequests, 1.0), (CostTerm::InFlight, 1.0)],
+                5.0,
+                Some(&tally),
+            )],
+            enforce,
+            [0],
+        );
+        let mut b_rules = vec![LoadLimitRule {
+            role: "prefill",
+            index: 0,
+            pool: 0,
+            ..load_limit(
+                &[(CostTerm::SentRequests, 1.0), (CostTerm::InFlight, 1.0)],
+                5.0,
+                Some(&tally),
+            )
+        }];
+        if b_other_pool {
+            b_rules.push(LoadLimitRule {
+                role: "decode",
+                index: 1,
+                pool: 1,
+                ..load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, Some(&tally))
+            });
+        }
+        admitted.admit("cap-b", (i32::MIN, -1), b_rules, enforce, [1]);
+        let lim_a = admitted.load_limits(0, "cap-a").expect("cap-a");
+        let lim_b = admitted.load_limits(1, "cap-b").expect("cap-b");
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+
+        let mut entries: Vec<_> = (0..KEYS)
+            .map(|i| {
+                let url = format!("http://cap-k-{i}:8000");
+                let w_old = ready_worker(&url, "cap-a");
+                let w_new = ready_worker(&url, "cap-a");
+                (worker_id(&*w_old), url, w_old, w_new)
+            })
+            .collect();
+        entries.sort_by_key(|(id, ..)| *id);
+
+        let x_url = "http://cap-x:8000";
+        let x_unready = ready_worker(x_url, "cap-b");
+        x_unready.set_status(WorkerStatus::NotReady);
+        let x_rep = ready_worker(x_url, "cap-a");
+        let idle_d = ready_worker("http://cap-idle-d:8000", "cap-b");
+        let p_b = ready_worker("http://cap-pb:8000", "cap-b");
+        let (id_x, id_d, id_pb) = (
+            worker_id(&*x_unready),
+            worker_id(&*idle_d),
+            worker_id(&*p_b),
+        );
+
+        let l_bx: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&x_unready)]);
+        let l_bd: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&idle_d)]);
+        let l_bpb: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p_b)]);
+        admitted.staffed(&lim_b, 0, (&l_bx, &[id_x], None), None, &clock, t0);
+        if b_other_pool {
+            admitted.staffed(&lim_b, 0, (&l_bpb, &[id_pb], None), None, &clock, t0);
+            admitted.staffed(&lim_b, 1, (&l_bd, &[id_d], None), None, &clock, t0);
+        } else {
+            admitted.staffed(&lim_b, 0, (&l_bd, &[id_d], None), None, &clock, t0);
+        }
+
+        let mut old_lists = Vec::with_capacity(KEYS);
+        let mut new_lists = Vec::with_capacity(KEYS);
+        for (idx, (id, _, w_old, w_new)) in entries.iter().enumerate() {
+            let l_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(w_old)]);
+            admitted.staffed(&lim_a, 0, (&l_old, &[*id], None), None, &clock, t0);
+            old_lists.push(l_old);
+
+            let (l_new, ids): (Arc<[Arc<dyn Worker>]>, Vec<WorkerId>) = if idx == 2 {
+                (
+                    Arc::from([Arc::clone(w_new), Arc::clone(&x_rep)]),
+                    vec![*id, id_x],
+                )
+            } else {
+                (Arc::from([Arc::clone(w_new)]), vec![*id])
+            };
+            admitted.staffed(&lim_a, 0, (&l_new, &ids, None), None, &clock, t0);
+            new_lists.push(Some(l_new));
+        }
+        assert!(lim_b.open());
+
+        let z = ready_worker("http://cap-z:8000", "cap-a");
+        let id_z = worker_id(&*z);
+        let mut rep_workers: Vec<Arc<dyn Worker>> = entries
+            .iter()
+            .map(|(_, url, ..)| ready_worker(url, "cap-a"))
+            .collect();
+        rep_workers.push(Arc::clone(&z));
+        let mut rep_ids: Vec<WorkerId> = entries.iter().map(|(id, ..)| *id).collect();
+        rep_ids.push(id_z);
+        let l_rep: Arc<[Arc<dyn Worker>]> = Arc::from(rep_workers);
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _hook = on_join_runtime_state(|w| {
+                if w.url() == "http://cap-z:8000" {
+                    panic_any("seed 64 dirty keys");
+                }
+            });
+            admitted.staffed(&lim_a, 0, (&l_rep, &rep_ids, None), None, &clock, t0);
+        }));
+        assert!(unwound.is_err());
+
+        drop(l_bd);
+
+        let last_new_ptr = Arc::as_ptr(&entries[KEYS - 1].3).cast::<()>() as usize;
+        let old_ptrs: Vec<usize> = entries
+            .iter()
+            .map(|(_, _, w_old, _)| Arc::as_ptr(w_old).cast::<()>() as usize)
+            .collect();
+        let drop_new = Rc::new(RefCell::new(new_lists));
+        let drop_new_hook = Rc::clone(&drop_new);
+        let fresh = ready_worker("http://cap-fresh:8000", "cap-a");
+        let id_fresh = worker_id(&*fresh);
+        let l_fresh: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh)]);
+
+        let t1 = t0 + Duration::from_secs(1);
+        {
+            let _hook = on_held_of(move |w| {
+                let p = std::ptr::from_ref(w).cast::<()>() as usize;
+                if p == last_new_ptr {
+                    drop(drop_new_hook.borrow_mut()[0].take());
+                } else if let Some(idx) = old_ptrs.iter().position(|&q| q == p) {
+                    if idx + 1 < KEYS {
+                        drop(drop_new_hook.borrow_mut()[idx + 1].take());
+                    }
+                }
+            });
+            admitted.staffed(&lim_a, 0, (&l_fresh, &[id_fresh], None), None, &clock, t1);
+        }
+
+        assert!(
+            !lim_b.open(),
+            "capped recovery must prune newly affected B and close its latch (b_other_pool={b_other_pool})"
+        );
+        let road = if b_other_pool { FIRST | DECODES } else { FIRST };
+        assert!(
+            !lim_b.book(Part::default(), road),
+            "departed D must not stay bookable for B after capped recovery (b_other_pool={b_other_pool})"
+        );
+        {
+            let kept = admitted.kept.lock();
+            assert!(
+                !kept.workers.contains_key(&(id_d, 0)),
+                "B's dropped D must be retired on capped recovery (b_other_pool={b_other_pool})"
+            );
+            assert!(kept.workers[&(id_x, 0)].all_retired());
+            assert!(kept.dirty.contains_key(&(id_x, 0)));
+            assert!(kept.dirty.contains_key(&(entries[2].0, 0)));
+        }
+        assert_kept_invariants(&admitted);
+
+        let fresh2 = ready_worker("http://cap-fresh-2:8000", "cap-a");
+        let id_fresh2 = worker_id(&*fresh2);
+        let l_fresh2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh2)]);
+        admitted.staffed(
+            &lim_a,
+            0,
+            (&l_fresh2, &[id_fresh2], None),
+            None,
+            &clock,
+            t1 + Duration::from_secs(1),
+        );
+        assert!(admitted.kept.lock().workers[&(id_x, 0)].holds(&x_unready));
+        assert!(!lim_b.open());
+        assert_kept_invariants(&admitted);
+        drop((old_lists, drop_new, l_rep, l_bx, l_bpb, l_fresh, l_fresh2));
+    }
+}
+
+#[test]
+fn report_only_survivor_chain_drains_touched_pools_before_revalidation() {
+    const CHAIN: usize = 64;
+    let mut admitted = Admitted::new(CHAIN + 1);
+    for idx in 0..=CHAIN {
+        admitted.admit(
+            &format!("ro-chain-{idx}"),
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [idx],
+        );
+    }
+    let lims: Vec<_> = (0..=CHAIN)
+        .map(|idx| {
+            let lim = admitted
+                .load_limits(idx, &format!("ro-chain-model-{idx}"))
+                .expect("ro-chain");
+            assert_eq!(lim.enforced_queue_pools(), 0);
+            lim
+        })
+        .collect();
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let mut kept_workers = Vec::with_capacity(CHAIN);
+    let mut kept_lists = Vec::with_capacity(CHAIN);
+    let mut dropped_lists = Vec::with_capacity(CHAIN);
+    let mut key_ids = Vec::with_capacity(CHAIN);
+    for idx in 1..=CHAIN {
+        let url = format!("http://ro-chain-k-{idx}:8000");
+        let k_keep = ready_worker(&url, &format!("ro-chain-model-{idx}"));
+        let k_drop = ready_worker(&url, &format!("ro-chain-model-{}", idx - 1));
+        let id = worker_id(&*k_keep);
+        assert_eq!(id, worker_id(&*k_drop));
+        let l_keep: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&k_keep)]);
+        let l_drop: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&k_drop)]);
+        admitted.staffed(&lims[idx], 0, (&l_keep, &[id], None), None, &clock, now);
+        admitted.staffed(&lims[idx - 1], 0, (&l_drop, &[id], None), None, &clock, now);
+        kept_workers.push(k_keep);
+        kept_lists.push(l_keep);
+        dropped_lists.push(l_drop);
+        key_ids.push(id);
+    }
+    drop(dropped_lists);
+
+    let fresh = ready_worker("http://ro-chain-fresh:8000", "ro-chain-model-0");
+    let id_fresh = worker_id(&*fresh);
+    let l_fresh: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh)]);
+    let mut list_probes = 0;
+    let reval_probes = staged_reval_probes(|| {
+        list_probes = pool_list_probes(|| {
+            admitted.staffed(
+                &lims[0],
+                0,
+                (&l_fresh, &[id_fresh], None),
+                None,
+                &clock,
+                now + Duration::from_secs(1),
+            );
+        });
+    });
+
+    assert!(
+        (CHAIN..=4 * CHAIN).contains(&reval_probes),
+        "report-only survivor chain of {CHAIN} links must drain touched pools before revalidation ({CHAIN}..={}), got {reval_probes} probes",
+        4 * CHAIN
+    );
+    assert!(
+        (CHAIN..=12 * CHAIN).contains(&list_probes),
+        "report-only survivor chain of {CHAIN} links must bound pool-list probes ({CHAIN}..={}), got {list_probes} probes",
+        12 * CHAIN
+    );
+    for (offset, (&id, k_keep)) in key_ids.iter().zip(&kept_workers).enumerate() {
+        let idx = offset + 1;
+        assert!(admitted.kept.lock().workers[&(id, 0)].holds(k_keep));
+        assert!(admitted.member_of(&lims[idx], 0, (id, 0)).is_some());
+        assert!(admitted.member_of(&lims[idx - 1], 0, (id, 0)).is_none());
+    }
+    assert_kept_invariants(&admitted);
+    drop((kept_lists, l_fresh));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn retry_chain_with_shared_dropped_worker_batches_provenance_cleanup_linearly() {
+    const CHAIN: usize = 64;
+    for d_pending in [false, true] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut chain_raw: Vec<(WorkerId, Arc<dyn Worker>, Arc<AtomicU8>)> = (0..CHAIN)
+            .map(|i| {
+                let mask = Arc::new(AtomicU8::new(0));
+                let w = panicking_reads(
+                    ready_worker(&format!("http://rwave-k-{i}:8000"), MODEL),
+                    Arc::clone(&mask),
+                );
+                assert!(registry.register(Arc::clone(&w)).is_some());
+                (worker_id(&*w), w, mask)
+            })
+            .collect();
+        chain_raw.sort_by_key(|(id, ..)| *id);
+
+        let d_mask = Arc::new(AtomicU8::new(0));
+        let shared_d: Arc<dyn Worker> = if d_pending {
+            panicking_reads(
+                ready_worker("http://rwave-d:8000", MODEL),
+                Arc::clone(&d_mask),
+            )
+        } else {
+            ready_worker("http://rwave-d:8000", MODEL)
+        };
+        let id_d = worker_id(&*shared_d);
+        let fresh_tail = ready_worker("http://rwave-fresh:8000", MODEL);
+        assert!(registry.register(Arc::clone(&shared_d)).is_some());
+        assert!(registry.register(Arc::clone(&fresh_tail)).is_some());
+
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+        let clock = DecisionClock::new();
+        let t0 = Instant::now();
+        for (_, w, _) in &chain_raw {
+            monitor.apply_pushed_load(w, 0, &QueuedSample(1), t0);
+        }
+        monitor.apply_pushed_load(&shared_d, 0, &QueuedSample(1), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "rwave-chain",
+            (i32::MIN, -1),
+            vec![load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                5.0,
+                Some(&tally),
+            )],
+            Hold {
+                enforce: true,
+                ..COUNT_ONLY
+            },
+            [0],
+        );
+        let chain_lims: Vec<_> = (0..=CHAIN)
+            .map(|i| {
+                admitted
+                    .load_limits(0, &format!("rwave-{i}"))
+                    .expect("rwave lim")
+            })
+            .collect();
+
+        let mut live_lists: Vec<Arc<[Arc<dyn Worker>]>> = Vec::new();
+        for (idx, (id, w, _)) in chain_raw.iter().enumerate() {
+            for lim in [&chain_lims[idx], &chain_lims[idx + 1]] {
+                let l: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(w)]);
+                admitted.staffed(lim, 0, (&l, &[*id], None), Some(&s0), &clock, t0);
+                live_lists.push(l);
+            }
+        }
+        let mut d_lists = Vec::with_capacity(CHAIN + 1);
+        for lim in &chain_lims {
+            let l: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&shared_d)]);
+            admitted.staffed(lim, 0, (&l, &[id_d], None), Some(&s0), &clock, t0);
+            d_lists.push(Some(l));
+        }
+
+        let t1 = t0 + Duration::from_millis(50);
+        for (_, w, mask) in &chain_raw {
+            monitor.apply_pushed_load(w, 0, &QueuedSample(10), t1);
+            mask.store(PANIC_ROUTING_STATE, SeqCst);
+        }
+        if d_pending {
+            monitor.apply_pushed_load(&shared_d, 0, &QueuedSample(10), t1);
+            d_mask.store(PANIC_ROUTING_STATE, SeqCst);
+        }
+        monitor.flush_pushed_for_test();
+        let expected_faults = (CHAIN + usize::from(d_pending)) as u64;
+        assert_eq!(
+            admitted.reported(&monitor.load_snapshot(), &clock, t1),
+            expected_faults
+        );
+        for (_, _, mask) in &chain_raw {
+            mask.store(0, SeqCst);
+        }
+        d_mask.store(0, SeqCst);
+
+        for slot in d_lists.iter_mut().skip(1) {
+            *slot = None;
+        }
+
+        let t2 = t1 + Duration::from_millis(50);
+        let list_tail: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&fresh_tail)]);
+        let mut cleanup_probes = 0;
+        let prov_probes = provenance_probes(|| {
+            cleanup_probes = retry_cleanup_probes(|| {
+                admitted.staffed(
+                    &chain_lims[CHAIN],
+                    0,
+                    (&list_tail, &[worker_id(&*fresh_tail)], None),
+                    None,
+                    &clock,
+                    t2,
+                );
+            });
+        });
+
+        assert!(
+            (2 * CHAIN..=8 * CHAIN).contains(&prov_probes),
+            "retry chain of {CHAIN} waves must batch shared-D provenance linearly ({}..={}), got {prov_probes} probes (d_pending={d_pending})",
+            2 * CHAIN,
+            8 * CHAIN
+        );
+        if d_pending {
+            assert!(
+                (1..=2 * CHAIN).contains(&cleanup_probes),
+                "pending shared D must not rescan Held::of quadratically across {CHAIN} retry waves (1..={}), got {cleanup_probes} probes",
+                2 * CHAIN
+            );
+        }
+        assert!(admitted.member_of(&chain_lims[0], 0, (id_d, 0)).is_some());
+        assert_eq!(
+            admitted
+                .verdicts(&chain_lims[0], Some(-100))
+                .overloaded(Role::Single, (id_d, 0)),
+            Some(d_pending),
+            "shared D verdict on model 0 must reflect retry status (d_pending={d_pending})"
+        );
+        for (idx, lim) in chain_lims.iter().enumerate().skip(1) {
+            assert!(
+                admitted.member_of(lim, 0, (id_d, 0)).is_none(),
+                "shared D must leave dropped retry-chain model {idx} (d_pending={d_pending})"
+            );
+        }
+        for (idx, (id, ..)) in chain_raw.iter().enumerate() {
+            assert_eq!(
+                admitted
+                    .verdicts(&chain_lims[idx], Some(-100))
+                    .overloaded(Role::Single, (*id, 0)),
+                Some(true),
+                "retry chain key {idx} must be retried (d_pending={d_pending})"
+            );
+        }
+        assert_kept_invariants(&admitted);
+        drop((live_lists, d_lists, list_tail));
+    }
+}
+
+#[test]
+fn recursive_unwind_cleanup_coalesces_shared_worker_and_queues_admissions_linearly() {
+    const CHAIN: usize = 64;
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(CHAIN);
+    for idx in 0..CHAIN {
+        let decode_rule = LoadLimitRule {
+            role: "decode",
+            index: usize::from(idx == 0),
+            pool: 1,
+            ..load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, Some(&tally))
+        };
+        let rules = if idx == 0 {
+            let prefill_rule = LoadLimitRule {
+                role: "prefill",
+                index: 0,
+                pool: 0,
+                ..load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, Some(&tally))
+            };
+            vec![prefill_rule, decode_rule]
+        } else {
+            vec![decode_rule]
+        };
+        admitted.admit(
+            &format!("uw-chain-{idx}"),
+            (i32::MIN, -1),
+            rules,
+            enforce,
+            [idx],
+        );
+    }
+    let lims: Vec<_> = (0..CHAIN)
+        .map(|idx| {
+            admitted
+                .load_limits(idx, &format!("uw-model-{idx}"))
+                .expect("uw-chain")
+        })
+        .collect();
+
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let p0 = ready_worker("http://uw-p0:8000", "uw-model-0");
+    let id_p0 = worker_id(&*p0);
+    let list_p0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    admitted.staffed(&lims[0], 0, (&list_p0, &[id_p0], None), None, &clock, now);
+
+    let shared_d = ready_worker("http://uw-shared-d:8000", "uw-model-63");
+    let id_d = worker_id(&*shared_d);
+    let list_d_live: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&shared_d)]);
+    admitted.staffed(
+        &lims[CHAIN - 1],
+        1,
+        (&list_d_live, &[id_d], None),
+        None,
+        &clock,
+        now,
+    );
+
+    let mut kept_lists = Vec::with_capacity(CHAIN - 1);
+    let mut dropped_lists = Vec::with_capacity(CHAIN - 1);
+    for idx in 1..CHAIN {
+        let url = format!("http://uw-rebind-{idx}:8000");
+        let k_keep = ready_worker(&url, &format!("uw-model-{idx}"));
+        let k_drop = ready_worker(&url, &format!("uw-model-{}", idx - 1));
+        let id = worker_id(&*k_keep);
+        assert_eq!(id, worker_id(&*k_drop));
+        let l_keep: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&k_keep)]);
+        let l_drop: Arc<[Arc<dyn Worker>]> =
+            Arc::from([Arc::clone(&k_drop), Arc::clone(&shared_d)]);
+        admitted.staffed(&lims[idx], 1, (&l_keep, &[id], None), None, &clock, now);
+        admitted.staffed(
+            &lims[idx - 1],
+            1,
+            (&l_drop, &[id, id_d], None),
+            None,
+            &clock,
+            now,
+        );
+        kept_lists.push(l_keep);
+        dropped_lists.push(l_drop);
+    }
+    drop(dropped_lists);
+
+    let p0_new = ready_worker("http://uw-p0-new:8000", "uw-model-0");
+    let id_p0_new = worker_id(&*p0_new);
+    let list_p0_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0_new)]);
+    let mut known_probes = 0;
+    let mut list_probes = 0;
+    let mut unwound = Ok(());
+    let prov_probes = provenance_probes(|| {
+        known_probes = unwind_known_probes(|| {
+            list_probes = pool_list_probes(|| {
+                unwound = catch_unwind(AssertUnwindSafe(|| {
+                    let _hook = on_held_of(|w| {
+                        if w.url() == "http://uw-rebind-1:8000" {
+                            panic_any("panic restoring K1");
+                        }
+                    });
+                    admitted.staffed(
+                        &lims[0],
+                        0,
+                        (&list_p0_new, &[id_p0_new], None),
+                        None,
+                        &clock,
+                        now + Duration::from_secs(1),
+                    );
+                }));
+            });
+        });
+    });
+
+    assert!(unwound.is_err(), "restoring K1 must unwind");
+    assert!(
+        (2 * CHAIN..=8 * CHAIN).contains(&prov_probes),
+        "recursive unwind across {CHAIN}-model chain must coalesce shared-D provenance ({}..={}), got {prov_probes} probes",
+        2 * CHAIN,
+        8 * CHAIN
+    );
+    assert!(
+        (CHAIN..=4 * CHAIN).contains(&known_probes),
+        "recursive unwind across {CHAIN}-model chain must queue newly invalidated admissions linearly ({CHAIN}..={}), got {known_probes} probes",
+        4 * CHAIN
+    );
+    assert!(
+        (2 * CHAIN..=12 * CHAIN).contains(&list_probes),
+        "recursive unwind across {CHAIN}-model chain must bound pool-list probes ({}..={}), got {list_probes} probes",
+        2 * CHAIN,
+        12 * CHAIN
+    );
+    {
+        let kept = admitted.kept.lock();
+        let d_held = &kept.workers[&(id_d, 0)];
+        assert_eq!(
+            d_held.of.len(),
+            1,
+            "shared D must only retain model {} membership after unwind",
+            CHAIN - 1
+        );
+        assert_eq!(
+            d_held.of[0].load_limits.number(),
+            lims[CHAIN - 1].number(),
+            "shared D surviving membership must belong to model {}",
+            CHAIN - 1
+        );
+        assert!(
+            kept.dirty.contains_key(&(id_d, 0)),
+            "shared D must be marked dirty for the next sync_senders pass"
+        );
+    }
+    for (idx, lim) in lims.iter().enumerate().take(CHAIN - 1) {
+        assert!(
+            !lim.open(),
+            "model {idx} latch must close immediately on unwind"
+        );
+        let road = if idx == 0 { FIRST | DECODES } else { DECODES };
+        assert!(
+            !lim.book(Part::default(), road),
+            "departed D must not stay bookable on model {idx} after unwind"
+        );
+    }
+    assert!(lims[CHAIN - 1].open());
+    assert_kept_invariants(&admitted);
+    drop((kept_lists, list_d_live, list_p0, list_p0_new));
 }

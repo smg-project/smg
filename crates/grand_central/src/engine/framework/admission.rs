@@ -3252,19 +3252,21 @@ enum Pairs {
 }
 
 impl Pairs {
-    fn insert(&mut self, pair: (usize, usize)) {
+    fn insert(&mut self, pair: (usize, usize)) -> bool {
         match self {
-            Self::None => *self = Self::One(pair),
-            Self::One(one) if *one == pair => {}
+            Self::None => {
+                *self = Self::One(pair);
+                true
+            }
+            Self::One(one) if *one == pair => false,
             Self::One(one) => {
                 let mut set = FxHashSet::default();
                 set.insert(*one);
                 set.insert(pair);
                 *self = Self::Many(set);
+                true
             }
-            Self::Many(set) => {
-                set.insert(pair);
-            }
+            Self::Many(set) => set.insert(pair),
         }
     }
 
@@ -3297,12 +3299,15 @@ impl Pairs {
     }
 }
 
+type Witness = (Weak<[Arc<dyn Worker>]>, (usize, usize));
+
 struct PruneBatch {
     pools: Vec<(usize, usize)>,
     pool_set: Pairs,
     dead_ids: FxHashSet<u64>,
     dead_keys: FxHashSet<Key>,
-    deferred: FxHashMap<Key, Weak<[Arc<dyn Worker>]>>,
+    deferred: FxHashMap<Key, Witness>,
+    dead_retry_pools: FxHashMap<usize, FxHashSet<(usize, Key)>>,
 }
 
 impl PruneBatch {
@@ -3313,6 +3318,7 @@ impl PruneBatch {
             dead_ids: FxHashSet::default(),
             dead_keys: FxHashSet::default(),
             deferred: FxHashMap::default(),
+            dead_retry_pools: FxHashMap::default(),
         }
     }
 
@@ -3326,6 +3332,7 @@ impl PruneBatch {
         self.dead_ids.clear();
         self.dead_keys.clear();
         self.deferred.clear();
+        self.dead_retry_pools.clear();
     }
 }
 
@@ -3351,6 +3358,8 @@ struct PruneScope<'a> {
     staged_dirty: bool,
     reval_passes: u8,
     reads_capped: bool,
+    /// Keys left retired once `reads_capped`; `staffed_into` marks them dirty again after
+    /// clearing `kept.dirty`, so the next join or sweep rebinds them.
     retained_dirty: Vec<Key>,
 }
 
@@ -3427,6 +3436,11 @@ impl Drop for PruneScope<'_> {
             }
         }
         self.staged_order.clear();
+        for (w, wpool) in self.batch.deferred.values() {
+            if w.strong_count() == 0 {
+                self.dead_pools.insert(*wpool);
+            }
+        }
         let open = !self.batch.is_empty() || !self.dead_pools.is_empty() || self.staged_live != 0;
         if open {
             // Success paths finalize the batch and commit staged survivors first; anything left
@@ -3435,9 +3449,8 @@ impl Drop for PruneScope<'_> {
         }
         if open || thread::panicking() {
             self.dead_pools.for_each(|p| {
-                if !self.batch.pool_set.contains(p) {
+                if self.batch.pool_set.insert(p) {
                     self.batch.pools.push(p);
-                    self.batch.pool_set.insert(p);
                 }
             });
             self.dead_pools.clear();
@@ -3500,17 +3513,21 @@ fn flush_departed_on_unwind(
     def: &mut Vec<Arc<dyn Worker>>,
     unlisted_said: &mut Pairs,
 ) {
+    fn enqueue_known(ki: usize, seen: &mut FxHashSet<usize>, queue: &mut Vec<usize>) {
+        #[cfg(test)]
+        tests::join_scope::count_unwind_known_probe();
+        if seen.insert(ki) {
+            queue.push(ki);
+        }
+    }
+
     let mut seen_known = FxHashSet::default();
     let mut known_queue = Vec::new();
     for &ki in &kept.pending_latches {
-        if seen_known.insert(ki) {
-            known_queue.push(ki);
-        }
+        enqueue_known(ki, &mut seen_known, &mut known_queue);
     }
     for &(ki, _) in &batch.pools {
-        if seen_known.insert(ki) {
-            known_queue.push(ki);
-        }
+        enqueue_known(ki, &mut seen_known, &mut known_queue);
     }
     let mut scan_from = 0usize;
     let mut round_keys: FxHashSet<Key> = batch.dead_keys.clone();
@@ -3541,10 +3558,72 @@ fn flush_departed_on_unwind(
             }
         }
         scan_from = batch.pools.len();
-        if round_keys.is_empty() {
+        for k in round_keys.drain() {
+            if batch
+                .deferred
+                .get(&k)
+                .is_some_and(|(w, _)| w.strong_count() != 0)
+            {
+                continue;
+            }
+            let Some((obj, retired)) = kept.workers.get(&k).map(|h| (h.object(), h.retired()))
+            else {
+                batch.deferred.remove(&k);
+                continue;
+            };
+            let es = kept.key_lists.get(&k).unwrap_or(&provenance::EMPTY);
+            let (mut live_in_pruned, mut witness) = (Pairs::None, None);
+            for (_, &(eki, ep, lid, ref l, ref w)) in es.iter_rev_from(es.len()) {
+                if !batch.dead_ids.contains(&lid) && l.strong_count() != 0 {
+                    if !retired && w.as_ptr().cast::<()>() == obj {
+                        witness = Some((Weak::clone(l), (eki, ep)));
+                        break;
+                    }
+                    if batch.pool_set.contains((eki, ep)) {
+                        live_in_pruned.insert((eki, ep));
+                    }
+                }
+            }
+            if let Some(wit) = witness {
+                batch.deferred.insert(k, wit);
+                continue;
+            }
+            batch.deferred.remove(&k);
+            apply_leaving_entry(kept, k, &batch.pool_set, &live_in_pruned, def);
+            if let Some(entry) = kept.workers.get_mut(&k) {
+                mark_dirty(&mut kept.dirty, k, entry.ranks);
+                kept.retry.remove(k, Some(entry));
+                let ds = (&mut kept.expiries, &mut kept.live_deadlines);
+                entry.invalidate_outgoing(k, &kept.known_by_number, &mut kept.pending_latches, ds);
+                for m in &entry.of {
+                    if let Some(&ki) = kept.known_by_number.get(&m.load_limits.number()) {
+                        enqueue_known(ki, &mut seen_known, &mut known_queue);
+                    }
+                }
+            }
+        }
+        if !known_queue.is_empty() {
+            continue;
+        }
+        if batch.deferred.is_empty() {
             break;
         }
-        for k in round_keys.drain() {
+        for (k, (wit, wpool)) in std::mem::take(&mut batch.deferred) {
+            if wit.strong_count() == 0 {
+                if batch.pool_set.insert(wpool) {
+                    batch.pools.push(wpool);
+                    enqueue_known(wpool.0, &mut seen_known, &mut known_queue);
+                } else {
+                    for (id, list, ks) in kept.known[wpool.0].lists[wpool.1].iter() {
+                        if list.strong_count() == 0 && batch.dead_ids.insert(*id) {
+                            for &dk in ks {
+                                batch.dead_keys.insert(dk);
+                                round_keys.insert(dk);
+                            }
+                        }
+                    }
+                }
+            }
             let Some((obj, retired)) = kept.workers.get(&k).map(|h| (h.object(), h.retired()))
             else {
                 continue;
@@ -3571,15 +3650,15 @@ fn flush_departed_on_unwind(
                         &mut kept.pending_latches,
                         ds,
                     );
+                    for m in &entry.of {
+                        if let Some(&ki) = kept.known_by_number.get(&m.load_limits.number()) {
+                            enqueue_known(ki, &mut seen_known, &mut known_queue);
+                        }
+                    }
                 }
             }
         }
-        for &ki in &kept.pending_latches {
-            if seen_known.insert(ki) {
-                known_queue.push(ki);
-            }
-        }
-        if known_queue.is_empty() {
+        if known_queue.is_empty() && scan_from == batch.pools.len() && round_keys.is_empty() {
             break;
         }
     }
@@ -3633,18 +3712,23 @@ fn prune_batch(
     scope: &mut PruneScope<'_>,
     new_pools: Option<&[(usize, usize)]>,
     follow_up: &mut Vec<Key>,
+    may_flush: bool,
 ) -> bool {
     let finalize = new_pools.is_none();
-    let first_round = !finalize && scope.batch.is_empty();
+    let eager_leaving = finalize || may_flush;
     let mut keys = if let Some(pools) = new_pools {
         for &p in pools {
-            if !scope.batch.pool_set.contains(p) {
+            if scope.batch.pool_set.insert(p) {
                 scope.batch.pools.push(p);
-                scope.batch.pool_set.insert(p);
             }
         }
         FxHashSet::default()
     } else {
+        for (w, wpool) in scope.batch.deferred.values() {
+            if w.strong_count() == 0 && !scope.batch.pool_set.contains(*wpool) {
+                scope.dead_pools.insert(*wpool);
+            }
+        }
         scope.batch.deferred.keys().copied().collect()
     };
     let (mut unnamed_leaving, mut named_leaving, mut stale_empty) =
@@ -3668,28 +3752,50 @@ fn prune_batch(
         };
         scan_all = true;
         for &(ki, pool) in scan_pools {
+            let mut dead_retry = FxHashSet::default();
             for (id, list, ks) in scope.kept.known[ki].lists[pool].iter() {
                 if list.strong_count() == 0 && scope.batch.dead_ids.insert(*id) {
                     for &k in ks {
                         scope.batch.dead_keys.insert(k);
                         keys.insert(k);
+                        if !finalize && scope.kept.retry.contains(&k) {
+                            dead_retry.insert(k);
+                        }
+                    }
+                }
+            }
+            if !dead_retry.is_empty() {
+                for (id, list, ks) in scope.kept.known[ki].lists[pool].iter() {
+                    if !scope.batch.dead_ids.contains(id) && list.strong_count() != 0 {
+                        for k in ks {
+                            dead_retry.remove(k);
+                        }
+                        if dead_retry.is_empty() {
+                            break;
+                        }
+                    }
+                }
+                if !dead_retry.is_empty() {
+                    let entry = scope.batch.dead_retry_pools.entry(ki).or_default();
+                    for k in dead_retry {
+                        entry.insert((pool, k));
                     }
                 }
             }
         }
         for &k in &keys {
-            if !finalize
-                && !first_round
-                && scope
-                    .batch
-                    .deferred
-                    .get(&k)
-                    .is_some_and(|w| w.strong_count() != 0)
-            {
-                continue;
+            if !finalize {
+                if let Some((w, wpool)) = scope.batch.deferred.get(&k) {
+                    if w.strong_count() != 0 {
+                        continue;
+                    }
+                    if !scope.batch.pool_set.contains(*wpool) {
+                        scope.dead_pools.insert(*wpool);
+                    }
+                }
             }
             let Some(entry) = scope.kept.workers.get(&k) else {
-                if !first_round {
+                if scope.batch.deferred.contains_key(&k) {
                     drop_deferred.push(k);
                 }
                 continue;
@@ -3711,8 +3817,8 @@ fn prune_batch(
                         && witness.is_none()
                         && w.as_ptr().cast::<()>() == obj
                     {
-                        witness = Some(l);
-                        if !finalize && !first_round {
+                        witness = Some((l, (eki, ep)));
+                        if !eager_leaving {
                             break;
                         }
                     }
@@ -3729,8 +3835,8 @@ fn prune_batch(
                     continue 'classify;
                 }
             }
-            if let Some(l) = witness {
-                if finalize || first_round {
+            if let Some((l, wpool)) = witness {
+                if eager_leaving {
                     let by = &scope.kept.known_by_number;
                     let any_leaves = entry.of.iter().any(|m| {
                         by.get(&m.load_limits.number()).is_some_and(|&ki| {
@@ -3742,10 +3848,10 @@ fn prune_batch(
                         named_leaving.push((k, live_in_pruned));
                     }
                 }
-                named_witnesses.push((k, Weak::clone(l)));
+                named_witnesses.push((k, (Weak::clone(l), wpool)));
                 continue;
             }
-            if !first_round {
+            if scope.batch.deferred.contains_key(&k) {
                 drop_deferred.push(k);
             }
             let by = &scope.kept.known_by_number;
@@ -3815,14 +3921,6 @@ fn prune_batch(
             scope.drop_staged(k);
         }
     }
-    if first_round && !named_leaving.is_empty() {
-        apply_leaving(
-            scope.kept,
-            &scope.batch.pool_set,
-            std::mem::take(&mut named_leaving),
-            scope.def,
-        );
-    }
     for k in to_invalidate {
         scope.drop_staged(k);
         if let Some(entry) = scope.kept.workers.get_mut(&k) {
@@ -3851,6 +3949,7 @@ fn prune_batch(
                 scope.dead_pools.insert(cand.pool);
             }
             scope.retained_dirty.push(k);
+            follow_up.push(k);
             continue;
         }
         re_staged |= scope.staged.contains_key(&k);
@@ -3872,8 +3971,8 @@ fn prune_batch(
             restaff(&scope.kept.known[a], a, pool, scope.unlisted_said);
         }
     });
-    let can_flush = !did_read && scope.dead_pools.is_empty();
-    let flush = can_flush && (finalize || (first_round && scope.staged_live == 0));
+    let can_flush = !did_read && scope.dead_pools.is_empty() && follow_up.is_empty();
+    let flush = can_flush && eager_leaving;
     if flush {
         for &(ki, pool) in &scope.batch.pools {
             scope.kept.known[ki].lists[pool].retain(|(id, ..)| !scope.batch.dead_ids.contains(id));
@@ -3896,8 +3995,8 @@ fn prune_batch(
     for k in drop_deferred {
         scope.batch.deferred.remove(&k);
     }
-    for (k, w) in named_witnesses {
-        scope.batch.deferred.insert(k, w);
+    for (k, wit) in named_witnesses {
+        scope.batch.deferred.insert(k, wit);
     }
     false
 }
@@ -3918,6 +4017,7 @@ fn expand_and_prune_affected(
     let mut seen_retry = FxHashSet::default();
     let mut retry_worklist = Vec::new();
     let mut touched_pools = Pairs::None;
+    let mut touched_worklist = Vec::new();
     let retry_non_empty = !kept.retry.is_empty();
 
     let push_known = |ki: usize,
@@ -3992,7 +4092,9 @@ fn expand_and_prune_affected(
                 for m in &h.of {
                     let num = m.load_limits.number();
                     if let Some(&ki) = scope.kept.known_by_number.get(&num) {
-                        touched_pools.insert((ki, m.pool));
+                        if touched_pools.insert((ki, m.pool)) && (ki, m.pool) != (known_idx, pool) {
+                            touched_worklist.push((ki, m.pool));
+                        }
                         push_known(
                             ki,
                             &scope.kept.known,
@@ -4034,9 +4136,7 @@ fn expand_and_prune_affected(
         pools.clear();
         let mut pool_dedup = Pairs::None;
         let mut enqueue = |p: (usize, usize), pools: &mut Vec<(usize, usize)>| {
-            if !pool_dedup.contains(p) && has_new_dead(&scope.kept.known, &scope.batch.dead_ids, p)
-            {
-                pool_dedup.insert(p);
+            if pool_dedup.insert(p) && has_new_dead(&scope.kept.known, &scope.batch.dead_ids, p) {
                 pools.push(p);
             }
         };
@@ -4051,9 +4151,17 @@ fn expand_and_prune_affected(
                 enqueue((ki, o), &mut pools);
             }
         }
+        while let Some(p) = touched_worklist.pop() {
+            enqueue(p, &mut pools);
+        }
         if !pools.is_empty() {
             follow_up.clear();
-            prune_batch(&mut scope, Some(&pools), &mut follow_up);
+            let may_flush = scope.batch.is_empty()
+                && expanded == restate_keys.len()
+                && (scope.kept.retry.is_empty() || retry_worklist.is_empty())
+                && scope.staged_live == 0
+                && !scope.staged_dirty;
+            prune_batch(&mut scope, Some(&pools), &mut follow_up, may_flush);
             for k in follow_up.drain(..) {
                 let seen = seen_keys.get_or_insert_with(|| restate_keys.iter().copied().collect());
                 if seen.insert(k) {
@@ -4073,7 +4181,39 @@ fn expand_and_prune_affected(
                 let Some(keys) = scope.kept.retry.for_limits(num) else {
                     continue;
                 };
+                let ki = scope.kept.known_by_number.get(&num).copied();
+                let dead_for_ki = ki.and_then(|i| scope.batch.dead_retry_pools.get(&i));
+                let mut live_in_pool: [Option<FxHashSet<Key>>; POOLS] = Default::default();
                 for &k in keys {
+                    if let (Some(i), Some(dead)) = (ki, dead_for_ki) {
+                        if (0..POOLS).any(|p| dead.contains(&(p, k))) {
+                            let still_live = (0..POOLS).any(|o| {
+                                if dead.contains(&(o, k)) {
+                                    return false;
+                                }
+                                let lists = &scope.kept.known[i].lists[o];
+                                if lists.is_empty() {
+                                    return false;
+                                }
+                                live_in_pool[o]
+                                    .get_or_insert_with(|| {
+                                        let mut set = FxHashSet::default();
+                                        for (id, l, ks) in lists.iter() {
+                                            if !scope.batch.dead_ids.contains(id)
+                                                && l.strong_count() != 0
+                                            {
+                                                set.extend(ks.iter().copied());
+                                            }
+                                        }
+                                        set
+                                    })
+                                    .contains(&k)
+                            });
+                            if !still_live {
+                                continue;
+                            }
+                        }
+                    }
                     #[cfg(test)]
                     tests::join_scope::count_pending_retry_probe();
                     let seen =
@@ -4131,14 +4271,14 @@ fn expand_and_prune_affected(
 
         if !scope.batch.is_empty() {
             follow_up.clear();
-            let flushed = prune_batch(&mut scope, None, &mut follow_up);
+            let flushed = prune_batch(&mut scope, None, &mut follow_up, false);
             for k in follow_up.drain(..) {
                 let seen = seen_keys.get_or_insert_with(|| restate_keys.iter().copied().collect());
                 if seen.insert(k) {
                     restate_keys.push(k);
                 }
             }
-            if !flushed {
+            if !flushed || expanded < restate_keys.len() || !scope.dead_pools.is_empty() {
                 continue;
             }
         }
