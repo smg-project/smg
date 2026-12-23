@@ -537,7 +537,7 @@ fn charge_telling(
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
     hold::would_refuse_begins(asker);
     let no_room = limits::judge(list, enforces, tenant, body_tokens, now_micros, told)?;
-    Some(limited_at(own, facts, no_room, late, at))
+    Some(limited_at(own, facts, no_room, late, asker, at))
 }
 
 #[inline(never)]
@@ -632,7 +632,7 @@ fn charge_at(
             Some(no_room) => no_room,
         },
     };
-    Err(limited_at(own, facts, no_room, late, at))
+    Err(limited_at(own, facts, no_room, late, asker, at))
 }
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
@@ -712,7 +712,7 @@ pub(super) fn charge_looking<'d>(
     let now_micros = own.clock.micros(now);
     if enforces {
         if let Some(no_room) = limits::look_ahead(list, tenant, body_tokens, now_micros) {
-            return Err(limited_at(own, facts, no_room, late, at));
+            return Err(limited_at(own, facts, no_room, late, None, at));
         }
     }
     Ok(Looked::Owed(Owed {
@@ -746,7 +746,7 @@ pub(super) fn charge_owed(
             let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
             Ok(word.holding(held.cached()))
         }
-        Err(no_room) => Err(limited_at(own, facts, no_room, late, owed.at)),
+        Err(no_room) => Err(limited_at(own, facts, no_room, late, None, owed.at)),
     }
 }
 
@@ -775,10 +775,13 @@ fn limited_at(
     facts: &RequestFacts<'_>,
     no_room: NoRoom,
     late: Option<&Made<'_, '_>>,
+    asker: Option<&Asker>,
     at: u32,
 ) -> Decision {
     if let Some(made) = late {
         made.refused_for(own, at, no_room.amount);
+    } else if asker.is_some() {
+        super::refusal::note_asked_limit(own, at, no_room.amount);
     }
     limited(no_room, facts.seed, own.document.spec.generation())
 }
