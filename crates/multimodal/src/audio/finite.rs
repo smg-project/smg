@@ -21,6 +21,12 @@ fn all_finite_f32_scalar(samples: &[f32]) -> bool {
     samples.iter().all(|sample| sample.is_finite())
 }
 
+#[cfg(target_arch = "x86_64")]
+const EXP_MASK: u32 = 0x7f80_0000;
+/// Bounds each lane's block sum so audio-range samples never overflow into the exact fallback.
+#[cfg(target_arch = "x86_64")]
+const EARLY_EXIT_BLOCK: usize = 4_096;
+
 #[cfg(all(test, target_arch = "x86_64"))]
 thread_local! {
     static AVX2_SCANNED_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -28,7 +34,6 @@ thread_local! {
 
 #[cfg(all(target_arch = "x86_64", any(test, target_feature = "avx2")))]
 fn all_finite_f32_exact_block_compiled(block: &[f32]) -> bool {
-    const EXP_MASK: u32 = 0x7f80_0000;
     let mut max_exp = [0_u32; 8];
     let (vecs, rem) = block.as_chunks::<8>();
     for vec in vecs {
@@ -47,7 +52,6 @@ fn all_finite_f32_compiled_avx2(samples: &[f32]) -> bool {
     }
     #[cfg(test)]
     AVX2_SCANNED_SAMPLES.with(|count| count.set(count.get() + samples.len()));
-    const EARLY_EXIT_BLOCK: usize = 4_096;
 
     // Switch to exact bitwise scanning after any finite-block sum overflow so worst-case
     // near-f32::MAX inputs pay the sum pass at most once per slice.
@@ -121,8 +125,7 @@ fn all_finite_f32_exact_block_avx2(block: &[f32]) -> bool {
         _mm256_setzero_si256, _mm256_testz_si256,
     };
 
-    const EXP_MASK_BITS: i32 = 0x7f80_0000_u32 as i32;
-    let exp_mask = _mm256_set1_epi32(EXP_MASK_BITS);
+    let exp_mask = _mm256_set1_epi32(EXP_MASK as i32);
     let mut acc0 = _mm256_setzero_si256();
     let mut acc1 = _mm256_setzero_si256();
     let mut acc2 = _mm256_setzero_si256();
@@ -163,10 +166,7 @@ fn all_finite_f32_avx2(samples: &[f32]) -> bool {
     #[cfg(test)]
     AVX2_SCANNED_SAMPLES.with(|count| count.set(count.get() + samples.len()));
 
-    const EXP_MASK_BITS: i32 = 0x7f80_0000_u32 as i32;
-    const EARLY_EXIT_BLOCK: usize = 4_096;
-
-    let exp_mask = _mm256_set1_epi32(EXP_MASK_BITS);
+    let exp_mask = _mm256_set1_epi32(EXP_MASK as i32);
     let mut exact_mode = false;
     for block in samples.chunks(EARLY_EXIT_BLOCK) {
         if exact_mode {
