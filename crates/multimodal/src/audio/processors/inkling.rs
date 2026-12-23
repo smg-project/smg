@@ -663,7 +663,19 @@ fn mag_and_dmel_chunk(
 ) {
     let fft_bins = n_fft / 2 + 1;
     let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
-    let chunk_finite = fill_mag_cols_sub(frames, mag_cols, 0, n_fft, fft_bins);
+    let mut chunk_finite = true;
+    let mut sub = 0;
+    while sub < count {
+        let step = FFT_BATCH_FRAMES.min(count - sub);
+        chunk_finite &= fill_mag_cols_sub(
+            &frames[sub * n_fft..(sub + step) * n_fft],
+            mag_cols,
+            sub,
+            n_fft,
+            fft_bins,
+        );
+        sub += step;
+    }
     dmel_from_mag_cols(
         mag_cols,
         count,
@@ -710,18 +722,26 @@ mod tests {
     #[test]
     fn rejects_empty_or_invalid_rate_audio() {
         let processor = InklingAudioProcessor::new();
-        assert!(processor
-            .preprocess_decoded(&DecodedAudio {
-                samples: Vec::new(),
-                sample_rate: 16_000,
-            })
-            .is_err());
-        assert!(processor
-            .preprocess_decoded(&DecodedAudio {
-                samples: vec![0.0],
-                sample_rate: 0,
-            })
-            .is_err());
+        assert!(matches!(
+            processor.preprocess_decoded_clips(&[]),
+            Err(TransformError::EmptyBatch)
+        ));
+        let empty = DecodedAudio {
+            samples: Vec::new(),
+            sample_rate: 16_000,
+        };
+        assert!(matches!(
+            processor.preprocess_decoded_clips(&[&empty]),
+            Err(TransformError::ShapeError(msg)) if msg == "decoded audio contains no samples"
+        ));
+        let zero_rate = DecodedAudio {
+            samples: vec![0.0],
+            sample_rate: 0,
+        };
+        assert!(matches!(
+            processor.preprocess_decoded_clips(&[&zero_rate]),
+            Err(TransformError::ShapeError(msg)) if msg == "decoded audio sample rate must be positive"
+        ));
     }
 
     #[test]
@@ -798,13 +818,15 @@ mod tests {
     fn rejects_invalid_rms_floor() {
         let mut processor = InklingAudioProcessor::new();
         processor.params.audio_rms_norm_floor = -0.01;
-        let error = processor
-            .preprocess_decoded(&DecodedAudio {
-                samples: vec![0.1; 800],
-                sample_rate: 16_000,
-            })
-            .unwrap_err();
-        assert!(error.to_string().contains("audio_rms_norm_floor"));
+        let clip = DecodedAudio {
+            samples: vec![0.1; 800],
+            sample_rate: 16_000,
+        };
+        assert!(matches!(
+            processor.preprocess_decoded_clips(&[&clip]),
+            Err(TransformError::ShapeError(msg))
+                if msg == "audio_rms_norm_floor must be finite and non-negative, got -0.01"
+        ));
     }
 
     fn frame_by_frame_reference(
@@ -1142,7 +1164,7 @@ mod tests {
         let n_fft = frontend.n_fft;
         let fft_bins = frontend.fft_bins;
         let n_mels = params.n_mels;
-        for &count in &[1usize, 7, 8, 9, 15, 16] {
+        for &count in &[1usize, 7, 8, 9, 15, 16, 31, FRAMES_PER_CHUNK] {
             let mut frames = vec![Complex32::new(0.0, 0.0); count * n_fft];
             for k in 0..count {
                 for b in 0..fft_bins {
@@ -1388,7 +1410,6 @@ mod tests {
         let n_mels = processor.params.n_mels;
         let quant = DmelQuant::from_params(&processor.params);
 
-        // 1-frame clip across active quantization, inactive (single-bin) form, and direct chunk call.
         let one_frame_clip = DecodedAudio {
             samples: (0..100).map(|i| (i as f32 * 0.13).sin() * 0.35).collect(),
             sample_rate: 16_000,
@@ -1408,7 +1429,6 @@ mod tests {
             .iter()
             .all(|&v| v.to_bits() == 0.0_f32.to_bits()));
 
-        // Chunk boundaries (15, 16, 17, 31, 32, 33) and multi-chunk tails (63, 64, 65).
         for frames in [1_usize, 15, 16, 17, 31, 32, 33, 63, 64, 65] {
             let len = (frames - 1) * frontend.hop_length + 1;
             let clip = DecodedAudio {
@@ -1420,14 +1440,71 @@ mod tests {
             let want = frame_by_frame_reference(&processor, &clip).unwrap();
             assert_eq!(want.nrows(), frames, "frame count for frames={frames}");
             let got = processor.preprocess_decoded(&clip).unwrap();
-            assert!(got.iter().all(|v| v.is_finite()));
+            assert!(
+                got.iter().all(|v| v.is_finite()),
+                "frames={frames}: non-finite output"
+            );
             assert_same_bits(&format!("frames={frames}"), &got, &want);
         }
 
-        // Release guard: oversized out_chunk on a tail chunk refuses without mutating out_chunk.
         let tail_frames = 3_usize;
         let mut mag_cols = vec![ChunkFrames([1.0; FRAMES_PER_CHUNK]); frontend.fft_bins];
-        let mut oversized = vec![0.25_f32; (tail_frames + 2) * n_mels];
+        for (tag, bad_count, bad_len) in [
+            ("oversized", tail_frames, (tail_frames + 2) * n_mels),
+            ("undersized", tail_frames, (tail_frames - 1) * n_mels),
+            (
+                "over_chunk",
+                FRAMES_PER_CHUNK + 1,
+                (FRAMES_PER_CHUNK + 1) * n_mels,
+            ),
+        ] {
+            let mut bad_out = vec![0.25_f32; bad_len];
+            dmel_from_mag_cols(
+                &mut mag_cols,
+                bad_count,
+                true,
+                &frontend.filters,
+                &frontend.bands,
+                frontend.fft_bins,
+                quant,
+                &mut bad_out,
+            );
+            assert!(
+                bad_out.iter().all(|&v| v.to_bits() == 0.25_f32.to_bits()),
+                "{tag} out_chunk must not be written"
+            );
+        }
+
+        let mut short_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins - 1];
+        let one_fft = vec![Complex32::new(0.0, 0.0); frontend.n_fft];
+        if cfg!(debug_assertions) {
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fill_mag_cols_sub(
+                        &one_fft,
+                        &mut short_cols,
+                        0,
+                        frontend.n_fft,
+                        frontend.fft_bins,
+                    );
+                }))
+                .is_err(),
+                "short mag_cols must trigger fill_mag_cols_sub debug_assert"
+            );
+        } else {
+            assert!(
+                !fill_mag_cols_sub(
+                    &one_fft,
+                    &mut short_cols,
+                    0,
+                    frontend.n_fft,
+                    frontend.fft_bins,
+                ),
+                "short mag_cols must refuse with false in release"
+            );
+        }
+
+        let mut valid_tail_out = vec![0.0_f32; tail_frames * n_mels];
         dmel_from_mag_cols(
             &mut mag_cols,
             tail_frames,
@@ -1436,80 +1513,72 @@ mod tests {
             &frontend.bands,
             frontend.fft_bins,
             quant,
-            &mut oversized,
+            &mut valid_tail_out,
         );
         assert!(
-            oversized.iter().all(|&v| v.to_bits() == 0.25_f32.to_bits()),
-            "oversized out_chunk must not be written"
+            mag_cols[0].0[tail_frames..]
+                .iter()
+                .all(|&v| v.to_bits() == 0.0_f32.to_bits()),
+            "dmel_from_mag_cols must zero padding lanes on tail chunk"
         );
 
-        // Short quiet clip after a long loud clip (and reverse) through reused DmelScratch.
+        // Full 64-frame (2*32) loud clip fills all 32 DmelScratch::mag_cols lanes before
+        // shorter clips in the same batch reuse DmelScratch.
         let long_loud = DecodedAudio {
-            samples: (0..65 * frontend.hop_length)
+            samples: (0..64 * frontend.hop_length)
                 .map(|i| (i as f32 * 0.037).sin() * 0.95)
                 .collect(),
             sample_rate: 16_000,
         };
-        let short_quiet = DecodedAudio {
-            samples: (0..7 * frontend.hop_length)
-                .map(|i| (i as f32 * 0.019).cos() * 0.005)
-                .collect(),
-            sample_rate: 16_000,
-        };
         let alone_long = processor.preprocess_decoded(&long_loud).unwrap();
-        let alone_short = processor.preprocess_decoded(&short_quiet).unwrap();
-        for (tag, clips, first_want, second_want) in [
-            (
-                "long_then_short",
-                [&long_loud, &short_quiet],
-                &alone_long,
-                &alone_short,
-            ),
-            (
-                "short_then_long",
-                [&short_quiet, &long_loud],
-                &alone_short,
-                &alone_long,
-            ),
-        ] {
-            let batch = processor.preprocess_decoded_clips(&clips).unwrap();
-            let all = batch.encoder_input.as_f32();
-            let n0 = first_want.nrows();
-            let g0 = all
-                .slice(ndarray::s![..n0, ..])
-                .into_dimensionality::<ndarray::Ix2>()
-                .unwrap()
-                .to_owned();
-            let g1 = all
-                .slice(ndarray::s![n0.., ..])
-                .into_dimensionality::<ndarray::Ix2>()
-                .unwrap()
-                .to_owned();
-            assert_same_bits(&format!("{tag}_0"), &g0, first_want);
-            assert_same_bits(&format!("{tag}_1"), &g1, second_want);
+        assert_eq!(alone_long.nrows(), 64);
+        for short_frames in [1_usize, 15, 17, 31] {
+            let short_quiet = DecodedAudio {
+                samples: (0..short_frames * frontend.hop_length)
+                    .map(|i| (i as f32 * 0.019).cos() * 0.005)
+                    .collect(),
+                sample_rate: 16_000,
+            };
+            let alone_short = processor.preprocess_decoded(&short_quiet).unwrap();
+            assert_eq!(alone_short.nrows(), short_frames);
+            for (tag, clips, first_want, second_want) in [
+                (
+                    "long_then_short",
+                    [&long_loud, &short_quiet],
+                    &alone_long,
+                    &alone_short,
+                ),
+                (
+                    "short_then_long",
+                    [&short_quiet, &long_loud],
+                    &alone_short,
+                    &alone_long,
+                ),
+            ] {
+                let batch = processor.preprocess_decoded_clips(&clips).unwrap();
+                let all = batch.encoder_input.as_f32();
+                let n0 = first_want.nrows();
+                let g0 = all
+                    .slice(ndarray::s![..n0, ..])
+                    .into_dimensionality::<ndarray::Ix2>()
+                    .unwrap()
+                    .to_owned();
+                let g1 = all
+                    .slice(ndarray::s![n0.., ..])
+                    .into_dimensionality::<ndarray::Ix2>()
+                    .unwrap()
+                    .to_owned();
+                assert_same_bits(&format!("{tag}_{short_frames}_0"), &g0, first_want);
+                assert_same_bits(&format!("{tag}_{short_frames}_1"), &g1, second_want);
+            }
         }
 
-        // Pin exact error values rather than bare is_err().
-        assert!(matches!(
-            processor.preprocess_decoded(&DecodedAudio {
-                samples: Vec::new(),
-                sample_rate: 16_000,
-            }),
-            Err(TransformError::ShapeError(msg)) if msg == "decoded audio contains no samples"
-        ));
-        assert!(matches!(
-            processor.preprocess_decoded(&DecodedAudio {
-                samples: vec![0.1; 16],
-                sample_rate: 0,
-            }),
-            Err(TransformError::ShapeError(msg)) if msg == "decoded audio sample rate must be positive"
-        ));
         let bad_mels = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
             n_mels: 0,
             ..Default::default()
         });
         assert!(matches!(
-            bad_mels.preprocess_decoded(&one_frame_clip),
+            bad_mels.preprocess_decoded_clips(&[&one_frame_clip]),
             Err(TransformError::ShapeError(msg)) if msg == "n_mels and num_dmel_bins must be positive"
         ));
         let bad_fft = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
@@ -1517,16 +1586,9 @@ mod tests {
             ..Default::default()
         });
         assert!(matches!(
-            bad_fft.preprocess_decoded(&one_frame_clip),
-            Err(TransformError::ShapeError(msg)) if msg.contains("must be greater than or equal to window_size")
-        ));
-        let bad_floor = InklingAudioProcessor::with_params(InklingAudioEncoderParams {
-            audio_rms_norm_floor: -0.1,
-            ..Default::default()
-        });
-        assert!(matches!(
-            bad_floor.preprocess_decoded(&one_frame_clip),
-            Err(TransformError::ShapeError(msg)) if msg.starts_with("audio_rms_norm_floor must be finite and non-negative")
+            bad_fft.preprocess_decoded_clips(&[&one_frame_clip]),
+            Err(TransformError::ShapeError(msg))
+                if msg == "n_fft (16) must be greater than or equal to window_size (1600)"
         ));
     }
 
@@ -1538,8 +1600,6 @@ mod tests {
         let n_mels = processor.params.n_mels;
         let quant = DmelQuant::from_params(&processor.params);
 
-        // Non-finite magnitudes in all four quarters of a 32-frame chunk, chunk-1 start,
-        // last chunk's short tail, and a clip shorter than one chunk.
         let cases: &[(&str, usize, usize)] = &[
             ("q1_frame0_35", 35, 0),
             ("q2_frame10_32", 32, 10),
@@ -1552,20 +1612,19 @@ mod tests {
             ("short_frame6_7", 7, 6),
         ];
         for &(label, frames, bad_frame) in cases {
-            let len = (frames - 1) * hop + 1;
-            let bad_sample = (bad_frame * hop).min(len - 1);
+            let len = frames * hop;
+            let bad_sample = bad_frame * hop;
             for &(kind, bad) in &[
                 ("nan", f32::NAN),
                 ("pos_inf", f32::INFINITY),
                 ("neg_inf", f32::NEG_INFINITY),
-                ("nyquist_overflow", 1e20_f32),
+                ("nyquist_overflow", 1e18_f32),
                 ("overflow", 1e30_f32),
             ] {
                 let mut samples: Vec<f32> =
                     (0..len).map(|i| (i as f32 * 0.023).sin() * 0.3).collect();
                 if kind == "overflow" || kind == "nyquist_overflow" {
-                    let end = (bad_sample + hop).min(len);
-                    for (j, slot) in samples[bad_sample..end].iter_mut().enumerate() {
+                    for (j, slot) in samples[bad_sample..bad_sample + hop].iter_mut().enumerate() {
                         *slot = if j.is_multiple_of(2) { bad } else { -bad };
                     }
                 } else {
@@ -1579,44 +1638,41 @@ mod tests {
                 let got = processor.preprocess_decoded(&clip).unwrap();
                 assert!(
                     got.iter().all(|v| v.is_finite()),
-                    "{label}/{kind}: no NaN output"
+                    "{label}/{kind}: non-finite output"
                 );
                 assert_same_bits(&format!("{label}/{kind}"), &got, &want);
             }
         }
 
-        // Direct chunk check with +inf solely at the Nyquist bin in every quarter (0, 10, 18, 29)
-        // and in a 3-frame tail chunk so restricting finiteness to any prefix fails.
         for &(count, bad_lane) in &[(32_usize, 0_usize), (32, 10), (32, 18), (32, 29), (3, 2)] {
-            let mut frames = vec![Complex32::new(0.0, 0.0); count * frontend.n_fft];
-            for k in 0..count {
-                frames[k * frontend.n_fft + 2] = Complex32::new(10.0, 0.0);
+            for bad_bin in [frontend.fft_bins - 5, frontend.fft_bins - 1] {
+                let mut frames = vec![Complex32::new(0.0, 0.0); count * frontend.n_fft];
+                for k in 0..count {
+                    frames[k * frontend.n_fft + 2] = Complex32::new(10.0, 0.0);
+                }
+                frames[bad_lane * frontend.n_fft + bad_bin] = Complex32::new(f32::INFINITY, 0.0);
+                let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins];
+                let mut got = vec![-1.0_f32; count * n_mels];
+                mag_and_dmel_chunk(
+                    &frames,
+                    &mut mag_cols,
+                    &frontend.filters,
+                    &frontend.bands,
+                    frontend.n_fft,
+                    quant,
+                    &mut got,
+                );
+                assert_eq!(
+                    got[bad_lane * n_mels].to_bits(),
+                    0.0_f32.to_bits(),
+                    "count={count} bad_lane={bad_lane} bad_bin={bad_bin}: 0*inf must clamp mel 0 to bin 0"
+                );
+                let clean_lane = usize::from(bad_lane == 0);
+                assert!(
+                    got[clean_lane * n_mels] > 0.0,
+                    "count={count} clean_lane={clean_lane} bad_bin={bad_bin}: finite lane must stay non-zero"
+                );
             }
-            frames[bad_lane * frontend.n_fft + frontend.fft_bins - 1] =
-                Complex32::new(f32::INFINITY, 0.0);
-            let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins];
-            let mut got = vec![-1.0_f32; count * n_mels];
-            mag_and_dmel_chunk(
-                &frames,
-                &mut mag_cols,
-                &frontend.filters,
-                &frontend.bands,
-                frontend.n_fft,
-                quant,
-                &mut got,
-            );
-            // Low mel band (mel=0) has 0.0 weight at Nyquist: 0.0 * inf = NaN -> floor bin 0.0.
-            assert_eq!(
-                got[bad_lane * n_mels].to_bits(),
-                0.0_f32.to_bits(),
-                "count={count} bad_lane={bad_lane}: 0*inf must clamp mel 0 to bin 0"
-            );
-            // Clean lane in same chunk must keep its non-zero bin despite full-row fallback.
-            let clean_lane = usize::from(bad_lane == 0);
-            assert!(
-                got[clean_lane * n_mels] > 0.0,
-                "count={count} clean_lane={clean_lane}: finite lane must stay non-zero"
-            );
         }
     }
 
@@ -1663,7 +1719,7 @@ mod tests {
         };
         let quant = DmelQuant::from_params(&params);
         let floor_mag = (1e-10_f32).sqrt();
-        for &count in &[1usize, 5, 16] {
+        for &count in &[1usize, 5, 16, FRAMES_PER_CHUNK] {
             let mut frames = vec![Complex32::new(0.0, 0.0); count * n_fft];
             for k in 0..count {
                 frames[k * n_fft] = Complex32::new(10.0, 0.0);
