@@ -387,7 +387,6 @@ async fn text_only_epd_registers_encoders_on_queue_full_and_skips_on_rate_limit(
         "load_limits": load_limits,
         "rate_limits": [{ "by": "admission", "requests_per_minute": 3, "mode": "enforce" }],
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 1, "timeout_ms": 1000 }],
         },
@@ -396,7 +395,6 @@ async fn text_only_epd_registers_encoders_on_queue_full_and_skips_on_rate_limit(
     let batch_b: Admission = serde_json::from_value(json!({
         "load_limits": load_limits,
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -651,7 +649,6 @@ async fn three_list_epd_replacement_runs_single_wake_pass_for_best_fit_and_first
                 "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{
                     "priority": -1,
@@ -822,7 +819,6 @@ async fn first_fit_epd_with_overlapping_empty_decode_keeps_held_pair_waiting() {
             "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{
                 "priority": -1,
@@ -933,7 +929,6 @@ fn sized_epd_rate_limit_refusal_skips_worker_registration() {
         },
         "rate_limits": [{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }],
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -1043,7 +1038,6 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
         serde_json::from_value::<Admission>(json!({
             "load_limits": load_limits,
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
@@ -1293,6 +1287,7 @@ async fn panic_in_later_pool_rebind_still_flushes_earlier_pool_wake() {
         () = tokio::task::yield_now() => {}
     }
 
+    tokio::time::advance(Duration::from_millis(1)).await;
     let p2 = PublishedList::new(Arc::from([Arc::clone(&p1_w)]));
     let d2 = PublishedList::new(Arc::from([make_worker(d_url, WorkerType::Decode)]));
     let e2 = PublishedList::new(Arc::from([Arc::clone(&e_w)]));
@@ -1387,6 +1382,7 @@ async fn panic_in_restate_still_flushes_other_worker_reopen_wake() {
         () = tokio::task::yield_now() => {}
     }
 
+    tokio::time::advance(Duration::from_millis(1)).await;
     let p_list2 = PublishedList::new(Arc::from([Arc::clone(&p0), Arc::clone(&p1_w)]));
     let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
     let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
@@ -1486,6 +1482,7 @@ async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep
             () = tokio::task::yield_now() => {}
         }
 
+        tokio::time::advance(Duration::from_millis(1)).await;
         let p_list2 = PublishedList::new(Arc::from([Arc::clone(&prefills[other])]));
         let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
         let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
@@ -1544,7 +1541,6 @@ fn text_only_and_masked_epd_without_encoder_limit_do_not_initialize_encoder_list
             "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -1558,7 +1554,6 @@ fn text_only_and_masked_epd_without_encoder_limit_do_not_initialize_encoder_list
         },
         "rate_limits": [{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }],
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -1871,7 +1866,6 @@ fn rebind_restate_panic_does_not_zero_shared_valid_through_for_healthy_model() {
                 "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
@@ -2072,7 +2066,6 @@ fn keyless_controller_rate_limit_refusal_skips_encoder_registration() {
         },
         "rate_limits": [{ "by": "admission", "tokens_per_minute": 100, "mode": "enforce" }],
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -2202,7 +2195,6 @@ fn keyless_controller_rate_limit_refusal_skips_encoder_registration() {
         },
         "rate_limits": [{ "by": "admission", "requests_per_minute": 1, "mode": "enforce" }],
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },
@@ -3196,7 +3188,6 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
                     "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
                 },
@@ -3268,6 +3259,7 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
             () = tokio::task::yield_now() => {}
         }
 
+        tokio::time::advance(Duration::from_millis(1)).await;
         let idle = snap(0);
         let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
         let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
@@ -3345,7 +3337,6 @@ async fn two_failed_joins_keep_newer_publication_over_later_timestamp() {
                     "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
                 },
@@ -3494,7 +3485,6 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
                 "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
             },
@@ -3556,6 +3546,7 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
     let turn_a = engine.turn(ticket_a);
     tokio::pin!(turn_a);
 
+    tokio::time::advance(Duration::from_millis(1)).await;
     let idle = snap(0);
     let idle_weak = Arc::downgrade(&idle);
     let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));

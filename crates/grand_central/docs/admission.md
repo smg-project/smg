@@ -648,7 +648,7 @@ So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
 
-**A missing field or an expired signal closes the limits that need it.**
+**A missing report field or fresh signal closes the limits that need it.**
 A failed poll leaves the last sample and its original time intact.
 A load record counts at any age, and a signal's value through its own `max_age_ms`.
 A limit on sends alone needs neither.
@@ -658,7 +658,8 @@ A worker with no load record, joining or withdrawn, treats absent report metrics
 At join or startup, the monitor publishes any queued report of the `Ready` worker with its original sample time.
 If the worker has no report or withdrawal, the monitor starts it with an idle record for admission alone.
 A `load.` limit counts it as idle until the engine answers.
-The starting record acknowledges no sends.
+A limit that reads a signal waits for the first report that states it.
+The starting record states no signals and acknowledges no sends.
 
 Only the latest successful poll can withdraw a pinned rank by omitting it.
 A failed fetch for another model leaves that answer in force, even if the failure reaches the monitor first.

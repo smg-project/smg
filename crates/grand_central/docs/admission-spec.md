@@ -47,7 +47,7 @@ With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.
 A failed HTTP poll keeps the last sample.
-A withdrawn sample adds no queue capacity, and no limit that reads a report vetoes the worker until it reports again.
+A withdrawn worker treats absent report metrics as zero: no report-only limit vetoes it until it reports again, while a limit with sends vetoes and holds it on its local sends wherever a ceiling is known.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
 One that no binding names is checked for its shape and does nothing: no series, no judging and no cost.

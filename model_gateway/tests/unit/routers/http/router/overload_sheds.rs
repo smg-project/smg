@@ -1451,7 +1451,6 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
                     "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [
                         { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
@@ -1644,7 +1643,6 @@ fn a_preempted_transcription_stream_suppresses_relay_duration() {
                     "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 1 },
                     "queues": [
                         { "priority": 0, "size": 4, "timeout_ms": 2000, "preemptible": "before_first_byte" },
