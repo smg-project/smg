@@ -1,4 +1,4 @@
-use std::{any::type_name, collections::hash_map::Entry, ptr};
+use std::{any::type_name, collections::hash_map::Entry, fmt, ptr};
 
 use rustc_hash::FxHashMap;
 
@@ -68,29 +68,142 @@ pub trait Lifecycle: Send + Sync {
         None
     }
 
-    /// Visits each inner stage this stage forwards current-build lifecycle events to and the
-    /// events passed through. The default visits the lasting part with [`EventSet::ALL`]: a host
-    /// wrapping a plugin's scorer or picker must visit that stage here with its forwarded events,
-    /// or the engine misses fallback sizing and narrower forwarding on reload.
+    /// Visits each inner stage receiving current-build events and the events passed through. The
+    /// default visits the lasting part with [`EventSet::ALL`]: wrappers around a plugin stage must
+    /// visit it here (using [`Forwarding::slot`] for distinct sibling roles) for sizing and reload.
     ///
     /// ```compile_fail,E0597
-    /// use smg_grand_central::{stages::Lifecycle, tracking::EventSet};
+    /// use smg_grand_central::{stages::{Forwarding, Lifecycle}, tracking::EventSet};
     /// struct R<'a>(&'a dyn Lifecycle); impl Lifecycle for R<'_> {}
-    /// struct H; impl Lifecycle for H { fn forwards_to<'a>(&'a self, v: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) { let r = R(self); v(&r, EventSet::ALL); } }
+    /// struct H; impl Lifecycle for H { fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) { let r = R(self); to.stage(&r, EventSet::ALL); } }
     /// ```
-    fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+    fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
         if let Some(part) = self.lasting_part() {
-            visit(part, EventSet::ALL);
+            to.stage(part, EventSet::ALL);
         }
     }
 
     #[doc(hidden)]
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
-        if let Some((idx, fresh)) = walk.enter(self, mask, None) {
-            self.forwards_to(&mut |part, events| {
-                walk.step(idx, 0, fresh.intersection(events), part);
-            });
+        if let Some((idx, fresh)) = walk.enter(self, mask, None, false) {
+            let mut to = Forwarding::new(walk, idx, fresh);
+            self.forwards_to(&mut to);
         }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EdgeRole {
+    Shared,
+    Slot(usize),
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    Primary,
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    Fallback,
+}
+
+#[cfg(not(feature = "in-process"))]
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeRole;
+
+impl EdgeRole {
+    pub(crate) const SHARED: Self = {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Shared
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    };
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) const PRIMARY: Self = {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Primary
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    };
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) const FALLBACK: Self = {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Fallback
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    };
+
+    pub(crate) const fn slot(_slot: usize) -> Self {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Slot(_slot)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    }
+}
+
+/// Collector passed to [`Lifecycle::forwards_to`] for reporting forwarded inner stages.
+pub struct Forwarding<'a> {
+    walk: &'a mut PluginWalk,
+    parent: usize,
+    fresh: EventSet,
+}
+
+impl fmt::Debug for Forwarding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Forwarding").finish_non_exhaustive()
+    }
+}
+
+impl<'a> Forwarding<'a> {
+    fn new(walk: &'a mut PluginWalk, parent: usize, fresh: EventSet) -> Self {
+        Self {
+            walk,
+            parent,
+            fresh,
+        }
+    }
+
+    /// Visits an inner stage under the shared sibling role (for a single child or equivalent
+    /// order-insensitive siblings).
+    pub fn stage(&mut self, part: &'a dyn Lifecycle, events: EventSet) {
+        self.walk.step(
+            self.parent,
+            EdgeRole::SHARED,
+            self.fresh.intersection(events),
+            part,
+        );
+    }
+
+    /// Visits an inner stage in a stable functional slot independent of traversal order: distinct
+    /// slot ids separate roles such as scoring vs auxiliary on reload, while equal slot ids stay
+    /// order-insensitive.
+    pub fn slot(&mut self, slot: usize, part: &'a dyn Lifecycle, events: EventSet) {
+        self.walk.step(
+            self.parent,
+            EdgeRole::slot(slot),
+            self.fresh.intersection(events),
+            part,
+        );
+    }
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) fn edge(&mut self, role: EdgeRole, part: &'a dyn Lifecycle, events: EventSet) {
+        self.walk
+            .step(self.parent, role, self.fresh.intersection(events), part);
     }
 }
 
@@ -101,16 +214,16 @@ type NodeKey = (usize, &'static str);
 struct NodeLabel(bool, &'static str, Option<usize>, u8, bool, bool, u8);
 
 #[cfg(feature = "in-process")]
-type GraphNode = (NodeLabel, Vec<(usize, u8, EventSet)>);
+type GraphNode = (NodeLabel, Vec<(usize, EdgeRole, EventSet)>);
 
 #[cfg(feature = "in-process")]
-type NodeSig = (usize, usize, Vec<(u8, u8, usize)>);
+type NodeSig = (usize, usize, Vec<(EdgeRole, u8, usize)>);
 
 #[cfg(feature = "in-process")]
 #[derive(Default)]
 struct Graph {
     nodes: Vec<GraphNode>,
-    pending: Option<(usize, u8, EventSet)>,
+    pending: Option<(usize, EdgeRole, EventSet)>,
 }
 
 #[cfg(feature = "in-process")]
@@ -132,13 +245,14 @@ impl PluginWalk {
         stage: &T,
         mask: EventSet,
         plugin_id: Option<usize>,
+        keeps_loads: bool,
     ) -> Option<(usize, EventSet)> {
         #[cfg(feature = "in-process")]
         let all = self.graph.is_some();
         #[cfg(not(feature = "in-process"))]
         let all = false;
         #[cfg(not(feature = "in-process"))]
-        let _ = plugin_id;
+        let _ = (plugin_id, keeps_loads);
         if mask.is_empty() && !all {
             return None;
         }
@@ -153,7 +267,7 @@ impl PluginWalk {
                         key.1,
                         plugin_id,
                         stage.hears().bits(),
-                        stage.keeps_loads(),
+                        keeps_loads,
                         stage.needs_lifecycle(),
                         mask.bits(),
                     );
@@ -192,7 +306,13 @@ impl PluginWalk {
         (!fresh.is_empty() || (first && all)).then_some((idx, fresh))
     }
 
-    pub(crate) fn step(&mut self, parent: usize, role: u8, mask: EventSet, part: &dyn Lifecycle) {
+    pub(crate) fn step(
+        &mut self,
+        parent: usize,
+        role: EdgeRole,
+        mask: EventSet,
+        part: &dyn Lifecycle,
+    ) {
         #[cfg(feature = "in-process")]
         if let Some(g) = &mut self.graph {
             g.pending = Some((parent, role, mask));
@@ -212,8 +332,9 @@ impl PluginWalk {
         stage: &T,
         mask: EventSet,
         id: usize,
+        keeps_loads: bool,
     ) -> Option<(usize, EventSet)> {
-        self.enter(stage, mask, Some(id))
+        self.enter(stage, mask, Some(id), keeps_loads)
     }
 
     #[cfg(any(feature = "wasm", feature = "controller"))]
@@ -225,7 +346,7 @@ impl PluginWalk {
         observes: EventSet,
         sized: EventSet,
     ) {
-        if let Some((_, fresh)) = self.enter(stage, mask, Some(id)) {
+        if let Some((_, fresh)) = self.enter(stage, mask, Some(id), false) {
             #[cfg(feature = "in-process")]
             if self.graph.is_some() {
                 return;
@@ -345,8 +466,8 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
         (**self).lasting_part()
     }
 
-    fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-        (**self).forwards_to(visit);
+    fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+        (**self).forwards_to(to);
     }
 
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {

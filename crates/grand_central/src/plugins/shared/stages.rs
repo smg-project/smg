@@ -14,7 +14,7 @@ use crate::{
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
     },
     stages::{
-        lifecycle::{Lifecycle, PluginWalk},
+        lifecycle::{EdgeRole, Forwarding, Lifecycle, PluginWalk},
         pickers::Best,
         registry::{PluginHold, StageKind},
     },
@@ -590,16 +590,20 @@ macro_rules! forward_lifecycle {
                 (!self.forwards.observes.is_empty()).then_some(part)
             }
 
-            fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-                visit(&self.forwards, EventSet::ALL);
-                self.fallback.iter().for_each(|f| visit(f, EventSet::ALL));
+            fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+                to.edge(EdgeRole::PRIMARY, &self.forwards, EventSet::ALL);
+                if let Some(fallback) = &self.fallback {
+                    to.edge(EdgeRole::FALLBACK, fallback, EventSet::ALL);
+                }
             }
 
             fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
-                if let Some((idx, fresh)) = walk.adapter(self, mask, self.bound.plugin_id()) {
-                    walk.step(idx, 0, fresh, &self.forwards);
+                if let Some((idx, fresh)) =
+                    walk.adapter(self, mask, self.bound.plugin_id(), self.keeps)
+                {
+                    walk.step(idx, EdgeRole::PRIMARY, fresh, &self.forwards);
                     if let Some(fallback) = &self.fallback {
-                        walk.step(idx, 1, fresh, fallback);
+                        walk.step(idx, EdgeRole::FALLBACK, fresh, fallback);
                     }
                 }
             }

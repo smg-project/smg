@@ -12,7 +12,10 @@ use crate::{
         view::{Candidate, Health, LoadRow, Phase, PoolFacts, RequestFacts, WorkerId},
     },
     plugins::shared::config::Failure,
-    stages::{lifecycle::Lifecycle, registry::StageRegistry},
+    stages::{
+        lifecycle::{Forwarding, Lifecycle},
+        registry::StageRegistry,
+    },
     tracking::lease::{
         EventKind, EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal,
         TransportClass,
@@ -2854,11 +2857,11 @@ fn wrapped_quiet_stage_with_fallback_sizes_prefill_sends() {
             self.inner.lasting_part()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             if self.direct {
-                visit(&self.inner, EventSet::ALL);
+                to.stage(&self.inner, EventSet::ALL);
             } else {
-                self.inner.forwards_to(visit);
+                self.inner.forwards_to(to);
             }
         }
     }
@@ -2902,11 +2905,11 @@ fn wrapped_quiet_stage_with_fallback_sizes_prefill_sends() {
             self.inner.lasting_part()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             if self.direct {
-                visit(&self.inner, EventSet::ALL);
+                to.stage(&self.inner, EventSet::ALL);
             } else {
-                self.inner.forwards_to(visit);
+                self.inner.forwards_to(to);
             }
         }
     }
@@ -3136,8 +3139,8 @@ fn reload_rebuilds_profile_when_wrapper_stops_filtering_forwarded_events() {
             self.0.lasting_part()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
             );
@@ -3184,8 +3187,8 @@ fn reload_rebuilds_profile_when_wrapper_stops_filtering_forwarded_events() {
             self.0.lasting_part()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
             );
@@ -3378,8 +3381,8 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
             EventSet::LEASE
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(self, EventSet::ALL);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(self, EventSet::ALL);
         }
     }
 
@@ -3408,9 +3411,9 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
             EventSet::LEASE
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             if let Some(target) = self.0.get() {
-                visit(target.as_ref(), EventSet::ALL);
+                to.stage(target.as_ref(), EventSet::ALL);
             }
         }
     }
@@ -3522,8 +3525,8 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
             self.0.hears()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(self.0.as_ref(), EventSet::ALL);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(self.0.as_ref(), EventSet::ALL);
         }
     }
 
@@ -3653,8 +3656,8 @@ fn reload_rebuilds_profile_when_membership_or_signal_fallback_changes() {
             EventSet::NONE
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.inner, EventSet::of([self.event]));
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.inner, EventSet::of([self.event]));
         }
     }
 
@@ -3701,8 +3704,8 @@ fn reload_rebuilds_profile_when_membership_or_signal_fallback_changes() {
             EventSet::NONE
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.inner, EventSet::of([self.event]));
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.inner, EventSet::of([self.event]));
         }
     }
 
@@ -3903,7 +3906,7 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             EventSet::of([EventKind::Issued])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             let n = self.visits.fetch_add(1, Ordering::Relaxed) + 1;
             assert!(
                 n <= 64,
@@ -3911,7 +3914,7 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             );
             if let Some(children) = self.slot.get() {
                 for child in children {
-                    visit(child.as_ref(), EventSet::ALL);
+                    to.stage(child.as_ref(), EventSet::ALL);
                 }
             }
         }
@@ -3945,7 +3948,7 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             EventSet::of([EventKind::Issued])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             let n = self.visits.fetch_add(1, Ordering::Relaxed) + 1;
             assert!(
                 n <= 64,
@@ -3953,7 +3956,7 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             );
             if let Some(children) = self.slot.get() {
                 for child in children {
-                    visit(child.as_ref(), EventSet::ALL);
+                    to.stage(child.as_ref(), EventSet::ALL);
                 }
             }
         }
@@ -4113,9 +4116,9 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             EventSet::of([EventKind::Issued, EventKind::Dispatched])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.0, EventSet::of([EventKind::Dispatched]));
-            visit(&self.0, EventSet::of([EventKind::Issued]));
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::of([EventKind::Dispatched]));
+            to.stage(&self.0, EventSet::of([EventKind::Issued]));
         }
     }
 
@@ -4463,8 +4466,8 @@ fn owned_relays_of_same_type_discover_all_targets() {
             self.0.on_decision_issued(lease, decision);
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.0, EventSet::ALL);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::ALL);
         }
     }
 
@@ -4484,9 +4487,9 @@ fn owned_relays_of_same_type_discover_all_targets() {
             EventSet::of([EventKind::Issued])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.first, EventSet::of([EventKind::Issued]));
-            visit(&self.second, EventSet::of([EventKind::Issued]));
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.first, EventSet::of([EventKind::Issued]));
+            to.stage(&self.second, EventSet::of([EventKind::Issued]));
         }
     }
 
@@ -4638,8 +4641,8 @@ fn reload_rebuilds_wrapped_quiet_stage_visited_with_empty_mask() {
             self.0.hears()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.0, EventSet::LEASE);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::LEASE);
         }
     }
 
@@ -4671,8 +4674,8 @@ fn reload_rebuilds_wrapped_quiet_stage_visited_with_empty_mask() {
             self.0.hears()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.0, EventSet::LEASE);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::LEASE);
         }
     }
 
@@ -4709,10 +4712,10 @@ fn reload_rebuilds_wrapped_quiet_stage_visited_with_empty_mask() {
             EventSet::NONE
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.inner, EventSet::LEASE);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.inner, EventSet::LEASE);
             if let Some(next) = self.next.get() {
-                visit(next.as_ref(), EventSet::LEASE);
+                to.stage(next.as_ref(), EventSet::LEASE);
             }
         }
     }
@@ -4741,8 +4744,8 @@ fn reload_rebuilds_wrapped_quiet_stage_visited_with_empty_mask() {
             self.0.hears()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(self.0.as_ref(), EventSet::LEASE);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(self.0.as_ref(), EventSet::LEASE);
         }
     }
 
@@ -5237,8 +5240,8 @@ fn reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resident_
             EventSet::of([EventKind::Dispatched])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.inner, self.forwarded);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.inner, self.forwarded);
         }
     }
 
@@ -5421,9 +5424,9 @@ fn reload_reuses_profile_across_split_mask_diamond_visit_orders() {
             self.hears
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.inner, self.first);
-            visit(&self.inner, self.second);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.inner, self.first);
+            to.stage(&self.inner, self.second);
         }
     }
 
@@ -5596,21 +5599,21 @@ fn reload_rebuilds_when_wrapper_switches_dispatched_from_lasting_part_to_full_ad
             EventSet::of([EventKind::Issued, EventKind::Dispatched])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             if self.full_dispatched {
-                visit(
+                to.stage(
                     &self.inner,
                     EventSet::of([EventKind::Issued, EventKind::Dispatched]),
                 );
             } else if self.lasting_first {
                 if let Some(part) = self.inner.lasting_part() {
-                    visit(part, EventSet::of([EventKind::Dispatched]));
+                    to.stage(part, EventSet::of([EventKind::Dispatched]));
                 }
-                visit(&self.inner, EventSet::of([EventKind::Issued]));
+                to.stage(&self.inner, EventSet::of([EventKind::Issued]));
             } else {
-                visit(&self.inner, EventSet::of([EventKind::Issued]));
+                to.stage(&self.inner, EventSet::of([EventKind::Issued]));
                 if let Some(part) = self.inner.lasting_part() {
-                    visit(part, EventSet::of([EventKind::Dispatched]));
+                    to.stage(part, EventSet::of([EventKind::Dispatched]));
                 }
             }
         }
@@ -5796,14 +5799,14 @@ fn reload_reuses_profile_across_reversed_sibling_adapter_enumeration_order() {
             EventSet::of([EventKind::Issued, EventKind::Dispatched])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             if self.reverse {
                 for (adapter, events) in self.siblings.iter().rev() {
-                    visit(adapter, *events);
+                    to.stage(adapter, *events);
                 }
             } else {
                 for (adapter, events) in &self.siblings {
-                    visit(adapter, *events);
+                    to.stage(adapter, *events);
                 }
             }
         }
@@ -5966,6 +5969,11 @@ fn reload_reuses_profile_across_reversed_sibling_adapter_enumeration_order() {
         .pick()
         .and_then(|p| p.targets.first().map(|t| t.id))
         .expect("a picked worker");
+    let other_worker = candidates
+        .iter()
+        .find(|c| c.id != first_worker)
+        .expect("the other candidate")
+        .id;
     let booked = Lease {
         id: LeaseId(7),
         tokens: 500,
@@ -5973,9 +5981,9 @@ fn reload_reuses_profile_across_reversed_sibling_adapter_enumeration_order() {
         ..Lease::default()
     };
     gen1.engine().on_decision_issued(&booked, &first_decision);
-    assert_ne!(
+    assert_eq!(
         pick_first(gen1.engine()),
-        Some(first_worker),
+        Some(other_worker),
         "gen 1 sibling Bucket booking must spill next prefill to the other worker"
     );
 
@@ -5986,9 +5994,9 @@ fn reload_reuses_profile_across_reversed_sibling_adapter_enumeration_order() {
         Arc::ptr_eq(&profile_of(&gen2), &profile_of(&gen1)),
         "reversing forwards_to enumeration order of equivalent quiet sibling adapters must keep profile"
     );
-    assert_ne!(
+    assert_eq!(
         pick_first(gen2.engine()),
-        Some(first_worker),
+        Some(other_worker),
         "reused profile must preserve sibling Bucket bookings across reversed sibling enumeration"
     );
 
@@ -6026,8 +6034,8 @@ fn reload_reuses_profile_across_reversed_sibling_adapter_enumeration_order() {
             EventSet::of([EventKind::Issued])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.0, EventSet::of([EventKind::Issued]));
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::of([EventKind::Issued]));
         }
     }
 
@@ -6085,5 +6093,561 @@ fn reload_reuses_profile_across_reversed_sibling_adapter_enumeration_order() {
     assert!(
         !Arc::ptr_eq(&profile_of(&c2), &profile_of(&c1)),
         "swapping primary and fallback plugin roles (A->B vs B->A) must rebuild profile"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_queries_plugin_fallback_keeps_loads_only_once() {
+    use crate::{
+        document::AppliedSpec,
+        engine::{framework::Scratch, view::Constraints},
+        stages::Best,
+        tracking::lease::LeaseId,
+    };
+
+    #[derive(Debug)]
+    struct BestReports(Reports);
+
+    impl Lifecycle for BestReports {
+        fn on_signal(&self, signal: &Signal<'_>) {
+            self.0.on_signal(signal);
+        }
+
+        fn keeps_loads(&self) -> bool {
+            self.0.keeps_loads()
+        }
+    }
+
+    impl Scorer for BestReports {
+        fn name(&self) -> &'static str {
+            "best-reports"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+    }
+
+    impl Picker for BestReports {
+        fn name(&self) -> &'static str {
+            "best-reports"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            Best.pick(facts, candidates, kept, scores, band, out);
+        }
+    }
+
+    let candidate_of = |pos: u32, id: u64| -> Candidate {
+        Candidate {
+            position: pos,
+            id: WorkerId(id),
+            health: Health {
+                healthy: true,
+                ..Health::default()
+            },
+            ..Candidate::default()
+        }
+    };
+    let candidates = [candidate_of(0, 100), candidate_of(1, 101)];
+    let pool_facts = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let facts = RequestFacts {
+        model: "m",
+        phase: Phase::Prefill,
+        now_micros: 1_000,
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let pick_first = |engine: &Engine| -> Option<WorkerId> {
+        let decision = engine.decide(
+            &facts,
+            &pool_facts,
+            &candidates,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        decision
+            .pick()
+            .and_then(|p| p.targets.first().map(|t| t.id))
+    };
+    let profile_of = |spec: &AppliedSpec| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+
+    for as_picker in [false, true] {
+        for first in [true, false] {
+            let plugin = Told::listing(EventSet::of([EventKind::Signal]));
+            let made: Arc<Mutex<Vec<Arc<Signals>>>> = Arc::new(Mutex::new(Vec::new()));
+            let mut catalog = StageRegistry::builtin();
+            if as_picker {
+                catalog
+                    .picker_with("told", {
+                        let plugin = Arc::clone(&plugin);
+                        let made = Arc::clone(&made);
+                        move |_| {
+                            let signals = Signals::keeping(first);
+                            made.lock().expect("log").push(Arc::clone(&signals));
+                            let fallback = BestReports(Reports {
+                                plugin: Arc::clone(&plugin),
+                                signals,
+                            });
+                            Ok(Box::new(PluginPicker::new(
+                                Arc::clone(&plugin),
+                                Some(Box::new(fallback)),
+                            )))
+                        }
+                    })
+                    .expect("a free name");
+            } else {
+                catalog
+                    .scorer_with("told", {
+                        let plugin = Arc::clone(&plugin);
+                        let made = Arc::clone(&made);
+                        move |_| {
+                            let signals = Signals::keeping(first);
+                            made.lock().expect("log").push(Arc::clone(&signals));
+                            let fallback = BestReports(Reports {
+                                plugin: Arc::clone(&plugin),
+                                signals,
+                            });
+                            Ok(Box::new(PluginScorer::new(
+                                Arc::clone(&plugin),
+                                Some(Box::new(fallback)),
+                            )))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            let doc_of = |generation: u64| -> PolicySpec {
+                let profile = if as_picker {
+                    r#"{"filter":["healthy"],"score":["bucket"],"pick":"told"}"#
+                } else {
+                    r#"{"filter":["healthy"],"score":["told","bucket"],"pick":"best"}"#
+                };
+                serde_json::from_str(&format!(
+                    r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                        "profiles":{{"p":{profile}}},
+                        "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+                ))
+                .expect("valid policy spec")
+            };
+
+            plugin.observer_taken.store(false, Ordering::Relaxed);
+            let gen1 =
+                AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1 validates");
+            let first_decision = gen1.engine().decide(
+                &facts,
+                &pool_facts,
+                &candidates,
+                &Constraints::default(),
+                &mut Scratch::new(),
+            );
+            let first_worker = first_decision
+                .pick()
+                .and_then(|p| p.targets.first().map(|t| t.id))
+                .expect("a picked worker");
+            let other_worker = candidates
+                .iter()
+                .find(|c| c.id != first_worker)
+                .expect("the other candidate")
+                .id;
+            let booked = Lease {
+                id: LeaseId(9),
+                tokens: 500,
+                issued_micros: 1_000,
+                ..Lease::default()
+            };
+            gen1.engine().on_decision_issued(&booked, &first_decision);
+            assert_eq!(pick_first(gen1.engine()), Some(other_worker));
+
+            let standing_signals = {
+                let log = made.lock().expect("log");
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].asked(), 1, "gen 1 fallback asked once");
+                Arc::clone(&log[0])
+            };
+            standing_signals.turn(!first);
+
+            plugin.observer_taken.store(false, Ordering::Relaxed);
+            let mut gen2 =
+                AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2 validates");
+            gen2.keep_from(&gen1);
+            assert!(
+                Arc::ptr_eq(&profile_of(&gen2), &profile_of(&gen1)),
+                "flipping standing fallback keeps_loads() must not rebuild profile ({}, first: {first})",
+                role(as_picker)
+            );
+            assert_eq!(
+                pick_first(gen2.engine()),
+                Some(other_worker),
+                "kept profile must preserve sibling Bucket bookings ({}, first: {first})",
+                role(as_picker)
+            );
+            let log = made.lock().expect("log");
+            assert_eq!(log.len(), 2);
+            assert_eq!(
+                log[0].asked(),
+                1,
+                "standing fallback keeps_loads() must not be re-read on reload ({}, first: {first})",
+                role(as_picker)
+            );
+            assert_eq!(
+                log[1].asked(),
+                1,
+                "incoming fallback keeps_loads() must be queried only once ({}, first: {first})",
+                role(as_picker)
+            );
+            let report = Signal::load(WorkerId(100), 0, LoadRow::default(), 0);
+            gen2.engine().tell_loads(|tell| tell(&report));
+            assert_eq!(
+                plugin.signals(),
+                0,
+                "cached keeps_loads() must govern load delivery after reload ({}, first: {first})",
+                role(as_picker)
+            );
+            assert_eq!(
+                log[0].told(),
+                (u32::from(first), 0),
+                "kept fallback must receive load report iff cached answer was true ({}, first: {first})",
+                role(as_picker)
+            );
+            assert_eq!(log[0].asked(), 1);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedKeepWrapper(PluginScorer<Told>);
+
+    impl Lifecycle for FixedKeepWrapper {
+        fn on_signal(&self, signal: &Signal<'_>) {
+            self.0.on_signal(signal);
+        }
+
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn hears(&self) -> EventSet {
+            self.0.hears()
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.0.lasting_part()
+        }
+
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::ALL);
+        }
+    }
+
+    impl Scorer for FixedKeepWrapper {
+        fn name(&self) -> &'static str {
+            "fixed-keep-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+    }
+
+    let plugin = Told::listing(EventSet::of([EventKind::Signal]));
+    let next_keeps = Arc::new(AtomicBool::new(true));
+    let made: Arc<Mutex<Vec<Arc<Signals>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer_with("fixed-keep-wrapper", {
+            let plugin = Arc::clone(&plugin);
+            let next_keeps = Arc::clone(&next_keeps);
+            let made = Arc::clone(&made);
+            move |_| {
+                let signals = Signals::keeping(next_keeps.load(Ordering::Relaxed));
+                made.lock().expect("log").push(Arc::clone(&signals));
+                let fallback = BestReports(Reports {
+                    plugin: Arc::clone(&plugin),
+                    signals,
+                });
+                Ok(Box::new(FixedKeepWrapper(PluginScorer::new(
+                    Arc::clone(&plugin),
+                    Some(Box::new(fallback)),
+                ))))
+            }
+        })
+        .expect("a free name");
+    let wrap_doc = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{"p":{{"filter":["healthy"],"score":["fixed-keep-wrapper"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+    plugin.observer_taken.store(false, Ordering::Relaxed);
+    let w1 = AppliedSpec::validate_in(&wrap_doc(1), &catalog, &[]).expect("w1 validates");
+    made.lock().expect("log")[0].turn(false);
+    plugin.observer_taken.store(false, Ordering::Relaxed);
+    let mut w2 = AppliedSpec::validate_in(&wrap_doc(2), &catalog, &[]).expect("w2 validates");
+    w2.keep_from(&w1);
+    assert!(
+        Arc::ptr_eq(&profile_of(&w2), &profile_of(&w1)),
+        "flipping standing wrapped fallback keeps_loads() must keep profile"
+    );
+    next_keeps.store(false, Ordering::Relaxed);
+    plugin.observer_taken.store(false, Ordering::Relaxed);
+    let mut w3 = AppliedSpec::validate_in(&wrap_doc(3), &catalog, &[]).expect("w3 validates");
+    w3.keep_from(&w2);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&w3), &profile_of(&w2)),
+        "changing incoming wrapped adapter cached keeps_loads() must rebuild profile"
+    );
+    let log = made.lock().expect("log");
+    assert!(
+        log.iter().all(|s| s.asked() == 1),
+        "each wrapped fallback keeps_loads() must be queried only once"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_rebuilds_when_distinct_slot_siblings_swap_forwarded_masks() {
+    use crate::{
+        document::AppliedSpec,
+        engine::{framework::Scratch, view::Constraints},
+        stages::ResidentWork,
+    };
+
+    #[derive(Debug)]
+    struct SlottedSiblingWrapper {
+        siblings: [(PluginScorer<Quiet>, EventSet); 2],
+        reverse: bool,
+    }
+
+    impl Lifecycle for SlottedSiblingWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            for (stage, mask) in &self.siblings {
+                if mask.contains(EventKind::Issued) {
+                    stage.on_decision_issued(lease, decision);
+                }
+            }
+        }
+
+        fn on_dispatched(
+            &self,
+            lease: &Lease,
+            target: &Target,
+            side: Side,
+            since_decision_micros: u32,
+        ) {
+            for (stage, mask) in &self.siblings {
+                if mask.contains(EventKind::Dispatched) {
+                    stage.on_dispatched(lease, target, side, since_decision_micros);
+                }
+            }
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Issued, EventKind::Dispatched])
+        }
+
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            let order: [usize; 2] = if self.reverse { [1, 0] } else { [0, 1] };
+            for slot in order {
+                to.slot(slot, &self.siblings[slot].0, self.siblings[slot].1);
+            }
+        }
+    }
+
+    impl Scorer for SlottedSiblingWrapper {
+        fn name(&self) -> &'static str {
+            "slotted-sibling-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.siblings[0].0.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.siblings[0].0.needs()
+        }
+    }
+
+    let issued = EventSet::of([EventKind::Issued]);
+    let dispatched = EventSet::of([EventKind::Dispatched]);
+    let quiet = Arc::new(Quiet::default());
+    let mode = Arc::new(AtomicU32::new(0));
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer_with("slotted-sibling-wrapper", {
+            let quiet = Arc::clone(&quiet);
+            let mode = Arc::clone(&mode);
+            move |_| {
+                let (masks, reverse) = match mode.load(Ordering::Relaxed) {
+                    0 => ([issued, dispatched], false),
+                    1 => ([issued, dispatched], true),
+                    _ => ([dispatched, issued], false),
+                };
+                let siblings = [
+                    (
+                        PluginScorer::new(
+                            Arc::clone(&quiet),
+                            Some(Box::new(ResidentWork::new(1_000))),
+                        ),
+                        masks[0],
+                    ),
+                    (
+                        PluginScorer::new(
+                            Arc::clone(&quiet),
+                            Some(Box::new(ResidentWork::new(1_000))),
+                        ),
+                        masks[1],
+                    ),
+                ];
+                Ok(Box::new(SlottedSiblingWrapper { siblings, reverse }))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{"p":{{"filter":["healthy"],"score":["slotted-sibling-wrapper"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+    let candidate_of = |pos: u32, id: u64, resident_tokens: u32| -> Candidate {
+        Candidate {
+            position: pos,
+            id: WorkerId(id),
+            health: Health {
+                healthy: true,
+                ..Health::default()
+            },
+            load_sampled_at_micros: 1_000,
+            load: Some(LoadRow {
+                running: 1,
+                resident_tokens,
+                resident_counted: true,
+                ..LoadRow::default()
+            }),
+            ..Candidate::default()
+        }
+    };
+    let candidates = [candidate_of(0, 100, 2_000), candidate_of(1, 101, 4_000)];
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let facts = RequestFacts {
+        model: "m",
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let pick_first = |engine: &Engine| -> Option<WorkerId> {
+        let decision = engine.decide(
+            &facts,
+            &pool_facts,
+            &candidates,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        decision
+            .pick()
+            .and_then(|p| p.targets.first().map(|t| t.id))
+    };
+    let profile_of = |spec: &AppliedSpec| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+    let dispatch = Lease {
+        issued_micros: 2_000,
+        tokens: 1_500,
+        ..Lease::default()
+    };
+    let target0 = Target {
+        id: WorkerId(100),
+        ..Target::default()
+    };
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1 validates");
+    assert_eq!(pick_first(gen1.engine()), Some(WorkerId(100)));
+    gen1.engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(
+        pick_first(gen1.engine()),
+        Some(WorkerId(100)),
+        "gen 1 sends Dispatched only to auxiliary sibling 1, leaving scoring sibling 0 uncredited"
+    );
+
+    mode.store(1, Ordering::Relaxed);
+    let mut gen1b = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 1b validates");
+    gen1b.keep_from(&gen1);
+    assert!(
+        Arc::ptr_eq(&profile_of(&gen1b), &profile_of(&gen1)),
+        "reversing traversal order of unchanged slotted siblings must keep profile"
+    );
+
+    mode.store(2, Ordering::Relaxed);
+    let mut gen2 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 2 validates");
+    gen2.keep_from(&gen1b);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&gen2), &profile_of(&gen1b)),
+        "swapping (Issued, Dispatched) to (Dispatched, Issued) across distinct-slot siblings must rebuild profile"
+    );
+    assert_eq!(pick_first(gen2.engine()), Some(WorkerId(100)));
+    gen2.engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(
+        pick_first(gen2.engine()),
+        Some(WorkerId(101)),
+        "rebuilt gen 2 scoring sibling must receive Dispatched credits on its ResidentWork fallback"
+    );
+
+    mode.store(0, Ordering::Relaxed);
+    let mut gen3 = AppliedSpec::validate_in(&doc_of(4), &catalog, &[]).expect("gen 3 validates");
+    gen3.keep_from(&gen2);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&gen3), &profile_of(&gen2)),
+        "swapping (Dispatched, Issued) back to (Issued, Dispatched) across distinct-slot siblings must rebuild profile"
     );
 }

@@ -12,7 +12,7 @@ use smg_grand_central::{
         shared::{BreakerSpec, OpenDecisions, Reveal},
         wasm::{Plugin, PluginSpec, Runtime},
     },
-    stages::Lifecycle,
+    stages::{Forwarding, Lifecycle},
     tracking::{EventKind, EventSet, Lease, Side},
 };
 
@@ -1363,8 +1363,8 @@ fn wasm_disjoint_wrapper_does_not_size_prefill_sends() {
             self.0.lasting_part()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
             );
@@ -1472,8 +1472,8 @@ fn wasm_wrapped_quiet_scorer_with_fallback_sizes_prefill_sends() {
             self.0.lasting_part()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.0, EventSet::ALL);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::ALL);
         }
     }
 
@@ -1595,8 +1595,8 @@ fn wasm_reload_rebuilds_profile_when_dispatched_wrapper_replaced_by_bare_scorer(
             self.0.lasting_part()
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
             );
@@ -1878,8 +1878,8 @@ fn wasm_reload_rebuilds_profile_when_membership_only_fallback_replaces_plugin() 
             EventSet::NONE
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.0, EventSet::of([EventKind::Membership]));
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.0, EventSet::of([EventKind::Membership]));
         }
     }
 
@@ -2197,8 +2197,8 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
             EventSet::of([EventKind::Dispatched])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
-            visit(&self.inner, self.forwarded);
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(&self.inner, self.forwarded);
         }
     }
 
@@ -2392,16 +2392,16 @@ fn wasm_reload_rebuilds_when_wrapper_switches_dispatched_from_lasting_part_to_fu
             EventSet::of([EventKind::Issued, EventKind::Dispatched])
         }
 
-        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
             if self.full_dispatched {
-                visit(
+                to.stage(
                     &self.inner,
                     EventSet::of([EventKind::Issued, EventKind::Dispatched]),
                 );
             } else {
-                visit(&self.inner, EventSet::of([EventKind::Issued]));
+                to.stage(&self.inner, EventSet::of([EventKind::Issued]));
                 if let Some(part) = self.inner.lasting_part() {
-                    visit(part, EventSet::of([EventKind::Dispatched]));
+                    to.stage(part, EventSet::of([EventKind::Dispatched]));
                 }
             }
         }
