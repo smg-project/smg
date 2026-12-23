@@ -52,8 +52,14 @@ impl FirstPass {
     }
 
     pub(crate) fn finish(&self, by: u64, taken: bool) {
-        let next = if taken { Self::USED } else { 0 };
-        let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        if self.0.load(SeqCst) == by {
+            let next = if taken { Self::USED } else { 0 };
+            let _ = self.0.compare_exchange(by, next, SeqCst, SeqCst);
+        }
+    }
+
+    pub(super) fn reserved_by(&self, number: u64) -> bool {
+        self.0.load(SeqCst) == number
     }
 }
 
@@ -93,7 +99,7 @@ impl LoadLimits {
     }
 
     pub(crate) fn took_first_turn(&self) {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, true);
         }
     }
@@ -227,7 +233,7 @@ impl LoadLimits {
 
     /// [`Self::unbook`] without setting the shared `owes` flag. Returns whether a turn was released.
     pub(crate) fn unbook_quiet(&self, pools: u8) -> bool {
-        if self.before_count() {
+        if self.hold.follows() {
             self.first.finish(self.number, false);
         }
         let on = pools & self.enforced_queue_pools() & (FIRST | DECODES);
@@ -840,6 +846,15 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
 #[derive(Debug)]
 pub(crate) struct KeptOffer(Weak<LoadLimits>, Part, u8, i32);
 
+#[cfg(feature = "controller")]
+impl Drop for KeptOffer {
+    fn drop(&mut self) {
+        if let Some(room) = self.0.upgrade() {
+            room.unremember_offer();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
@@ -1001,20 +1016,20 @@ impl Admitted {
         else {
             return None;
         };
+        room.remember_offer();
         Some(KeptOffer(Arc::downgrade(room), *part, *pools, *band))
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn restore_offer(&self, lease: u64, offer: KeptOffer, ended: Option<Side>) {
-        let KeptOffer(room, part, pools, band) = offer;
-        if let Some(room) = room.upgrade() {
+        if let Some(room) = offer.0.upgrade() {
             self.keep_out(
                 lease,
                 OfLease::Offered {
                     room,
-                    part,
-                    pools,
-                    band,
+                    part: offer.1,
+                    pools: offer.2,
+                    band: offer.3,
                     ended,
                 },
             );

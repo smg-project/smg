@@ -348,6 +348,7 @@ fn request_prompt_tokens_honors_band_reserved_share_and_unreported_and_share_und
     let doc: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
+        "tenants": { "*": { "max_priority": 1 } },
         "profiles": {
             "default": {
                 "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
@@ -369,7 +370,6 @@ fn request_prompt_tokens_honors_band_reserved_share_and_unreported_and_share_und
                     }]
                 },
                 "scheduler": {
-                    "mode": "count-only",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         { "priority": 0, "size": 4, "timeout_ms": 1000 },
@@ -381,13 +381,13 @@ fn request_prompt_tokens_honors_band_reserved_share_and_unreported_and_share_und
         "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }]
     }))
     .expect("valid spec");
-    let engine = hosted_with(&doc, &StageRegistry::builtin());
+    let engine = hosted_with(&doc, &StageRegistry::builtin().holding_requests());
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let tokens_600 = vec![1_u32; 600];
 
     let unreported = engine
-        .place(&sized_req(&members, &tokens_600, 0, 0))
+        .place(&sized_req(&members, &tokens_600, 0, 1))
         .expect("unreported worker passes report-reading rule");
     drop(unreported);
 
@@ -560,7 +560,6 @@ async fn enforced_first_fit_and_best_fit_queues_honor_request_metrics() {
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,
@@ -652,7 +651,6 @@ async fn enforced_first_fit_and_best_fit_queues_honor_request_metrics() {
                 }]
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{
                     "priority": -1,
@@ -761,7 +759,6 @@ async fn fractional_share_mixed_send_and_request_rule_admits_fitting_ticket_in_f
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,
@@ -862,7 +859,6 @@ async fn best_fit_selects_tightest_rule_from_roomiest_member_mark_with_different
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{
                         "priority": -1,
@@ -997,7 +993,6 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
                 }]
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [{
                     "priority": -1,

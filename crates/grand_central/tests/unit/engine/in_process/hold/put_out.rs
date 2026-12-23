@@ -1597,24 +1597,6 @@ fn a_listed_pair_answers_for_a_lack_on_its_decodes_pool() {
     drop(fitted);
 }
 
-#[test]
-fn under_count_only_the_word_lists_no_request() {
-    let load_limits =
-        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
-    let mut document = putting_out(holding(stock("round_robin"), 1, load_limits, 4));
-    let batch = document.admissions.get_mut("batch");
-    let scheduler = batch.expect("the admission").scheduler.as_mut();
-    let scheduler = scheduler.expect("a scheduler");
-    scheduler.mode = serde_json::from_value(json!("count-only")).expect("a mode");
-    let engine = hosted(&document);
-    let members = PublishedList::new(pool(2));
-    let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
-    let (placed, wait) = engine.preemptible(|| engine.place(&request));
-    placed.expect("every request is placed");
-    assert!(wait.is_none());
-    assert_eq!(counted_out(engine), None);
-}
-
 #[cfg(feature = "follower")]
 #[test]
 fn an_arrival_is_held_under_no_load_limit_whose_report_its_host_never_hears() {
