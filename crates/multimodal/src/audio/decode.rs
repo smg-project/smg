@@ -3304,6 +3304,11 @@ mod tests {
         }
     }
 
+    fn capacity_after_reserve(mut v: Vec<f32>, n: usize) -> usize {
+        v.reserve(n);
+        v.capacity()
+    }
+
     #[test]
     fn pcm16_stereo_chunk_reuses_output_vec_and_dispatches_expected_road() {
         let make_raw = |frames: usize, seed: i16| -> Vec<u8> {
@@ -3370,8 +3375,8 @@ mod tests {
         let append_expected = pcm16_stereo_scalar_ref(&append_raw);
         let prefix = [-0.75_f32, 0.25, 0.5];
         for (cap, label) in [
-            (prefix.len(), "append_grow_block"),
-            (prefix.len() + 32, "append_grow_rem"),
+            (prefix.len(), "append_grow_no_spare"),
+            (prefix.len() + 32, "append_grow_short_spare"),
             (prefix.len() + 64, "append_spare"),
         ] {
             let mut out = Vec::with_capacity(cap);
@@ -3390,7 +3395,11 @@ mod tests {
         let mut unres_out = Vec::new();
         decode_pcm16_stereo_chunk(&unres_raw, &mut unres_out);
         calls += 1;
-        assert_eq!(unres_out.capacity(), 1_000, "upfront reserve capacity");
+        assert_eq!(
+            unres_out.capacity(),
+            capacity_after_reserve(Vec::new(), 1_000),
+            "upfront reserve capacity"
+        );
         assert_f32_bits_eq(
             &unres_out,
             &pcm16_stereo_scalar_ref(&unres_raw),
