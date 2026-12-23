@@ -186,6 +186,12 @@ pub(crate) enum Handoff {
 }
 
 #[derive(Debug)]
+struct FirstState {
+    on: Option<Weak<WorkerLoad>>,
+    part: Option<Part>,
+}
+
+#[derive(Debug)]
 struct DecodeState {
     on: Option<Weak<WorkerLoad>>,
     tokens: Option<u32>,
@@ -198,14 +204,12 @@ pub(crate) struct Listed {
     mark: Mark,
     band: i32,
     part: Part,
-    parts: AtomicU64,
     pools: u8,
-    holding: AtomicU8,
     sent: AtomicU8,
     live_guards: AtomicU32,
     handoff: Mutex<Handoff>,
-    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
-    on: Option<Weak<WorkerLoad>>,
+    /// Active pool 0 membership and credit (`None` when not holding) under one lock.
+    first: Mutex<FirstState>,
     /// Active decode membership and token credit (`None` when not holding) under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
@@ -328,17 +332,26 @@ impl Listed {
         pool & self.pools
     }
 
-    fn packed(part: Part) -> u64 {
-        (u64::from(part.tokens) << 32) | u64::from(part.uncached)
+    #[cfg(test)]
+    fn first_part(&self) -> Part {
+        self.first.lock().part.unwrap_or_default()
     }
 
-    fn first_part(&self) -> Part {
-        let word = self.parts.load(Relaxed);
-        Part {
-            tokens: (word >> 32) as u32,
-            uncached: word as u32,
-            output: 0,
-        }
+    fn first_frees(&self, sized: bool) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+        let (part, on) = {
+            let first = self.first.lock();
+            let Some(part) = first.part else {
+                return ([0; 3], None);
+            };
+            (part, first.on.as_ref().and_then(Weak::upgrade))
+        };
+        let frees = if sized {
+            let whole = Left(part).whole();
+            [1, whole.tokens.into(), whole.uncached.into()]
+        } else {
+            [1, part.tokens.into(), 0]
+        };
+        (frees, on)
     }
 
     fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
@@ -353,7 +366,9 @@ impl Listed {
     }
 
     fn clear_holding(&self) {
-        self.holding.store(0, Relaxed);
+        if self.pools & FIRST != 0 {
+            self.first.lock().part = None;
+        }
         if self.pools & DECODES != 0 {
             self.decode.lock().tokens = None;
         }
@@ -516,17 +531,18 @@ impl List {
             mark,
             band,
             part,
-            parts: AtomicU64::new(Listed::packed(part)),
             pools,
-            holding: AtomicU8::new(pools & FIRST),
             sent: AtomicU8::new(pools & DECODES),
             live_guards: AtomicU32::new(0),
             handoff: Mutex::new(Handoff::Pending),
+            first: Mutex::new(FirstState {
+                on: first,
+                part: (pools & FIRST != 0).then_some(Part { output: 0, ..part }),
+            }),
             decode: Mutex::new(DecodeState {
                 on: decode,
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
-            on: first,
             class: u8::try_from(class).unwrap_or(0),
             shard: u8::try_from(at).unwrap_or(0),
             always: reach == QueuePreemptible::Always && carried.is_some(),
@@ -918,16 +934,47 @@ impl LoadLimits {
 
     /// A missing credit means that side sent nothing.
     pub(crate) fn sent_listed(&self, listed: &Listed, side: Side, held: Option<(u32, u32)>) {
+        self.sent_listed_with(listed, side, held, None);
+    }
+
+    fn sent_listed_with(
+        &self,
+        listed: &Listed,
+        side: Side,
+        held: Option<(u32, u32)>,
+        relink: Option<(&Admitted, &Arc<Self>, &Target)>,
+    ) {
         let pool = listed.pool_sent_by(side);
         if pool == 0 {
             return;
         }
         if pool == DECODES {
-            listed.decode.lock().tokens = held.map(|(tokens, _)| SendSize::stated(tokens).tokens());
+            let tokens = held.map(|(tokens, _)| SendSize::stated(tokens).tokens());
+            let mut decode = listed.decode.lock();
+            if tokens.is_some() {
+                if let Some((admitted, room, placed)) = relink {
+                    let keep = placed.pair.is_some_and(|pair| {
+                        decode
+                            .on
+                            .as_ref()
+                            .and_then(Weak::upgrade)
+                            .is_some_and(|load| {
+                                load.is_live_for((pair.decode_id, pair.decode_dp_rank))
+                            })
+                    });
+                    if !keep {
+                        drop(decode);
+                        let on = admitted.sent_member(room, pool, placed);
+                        decode = listed.decode.lock();
+                        decode.on = on;
+                    }
+                }
+            }
+            decode.tokens = tokens;
             return;
         }
         let Some((tokens, held)) = held else {
-            listed.holding.fetch_and(!pool, AcqRel);
+            listed.first.lock().part = None;
             return;
         };
         let uncached = if self.sized() {
@@ -935,32 +982,34 @@ impl LoadLimits {
         } else {
             0
         };
-        let part = Listed::packed(Part {
+        let part = Part {
             tokens,
             uncached,
             output: 0,
-        });
-        listed.parts.store(part, Relaxed);
+        };
+        let mut first = listed.first.lock();
+        if let Some((admitted, room, placed)) = relink {
+            let keep = first
+                .on
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|load| load.is_live_for((placed.id, placed.dp_rank)));
+            if !keep {
+                drop(first);
+                let on = admitted.sent_member(room, pool, placed);
+                first = listed.first.lock();
+                first.on = on;
+            }
+        }
+        first.part = Some(part);
         listed.sent.fetch_or(pool, AcqRel);
-        listed.holding.fetch_or(pool, AcqRel);
     }
 
     fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
         if pool != 0 {
             return listed.decode_frees();
         }
-        if listed.holding.load(Acquire) & FIRST == 0 {
-            return ([0; 3], None);
-        }
-        let on = listed.on.as_ref().and_then(Weak::upgrade);
-        let part = listed.first_part();
-        let frees = if self.sized() {
-            let whole = Left(part).whole();
-            [1, whole.tokens.into(), whole.uncached.into()]
-        } else {
-            [1, part.tokens.into(), 0]
-        };
-        (frees, on)
+        listed.first_frees(self.sized())
     }
 
     #[cfg(test)]
@@ -1109,6 +1158,17 @@ impl Admitted {
             booked.map(|key| (self.generation, key)),
         );
         list.list_as((part, pools, band), on, Mark::waking(waker), None, sent)
+    }
+
+    pub(crate) fn sent_listed(
+        &self,
+        room: &Arc<LoadLimits>,
+        listed: &Listed,
+        side: Side,
+        placed: &Target,
+        held: Option<(u32, u32)>,
+    ) {
+        room.sent_listed_with(listed, side, held, Some((self, room, placed)));
     }
 }
 

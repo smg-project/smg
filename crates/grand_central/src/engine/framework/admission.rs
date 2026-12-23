@@ -1287,6 +1287,15 @@ fn read_live_load(
 }
 
 impl WorkerLoad {
+    #[inline(always)]
+    pub(super) fn is_live_for(&self, (worker, rank): (WorkerId, u16)) -> bool {
+        let (id, first, ranks) = self.worker;
+        id == worker
+            && rank >= first
+            && rank - first < ranks
+            && self.over.load(SeqCst) & RETIRED == 0
+    }
+
     /// When moving live load, surround the transfer with [`defer_in_flight_observers`].
     #[inline(always)]
     pub(super) fn begin_in_flight_tx(&self) -> InFlightTx<'_> {
@@ -4388,6 +4397,24 @@ fn member_for_booking<'s>(
         .get(&picked)?
         .iter()
         .find(|member| member.stands_in(load_limits, pool) && !member.is_suspended())
+}
+
+#[inline(always)]
+fn member_for_send<'s>(
+    senders: &'s Senders,
+    load_limits: &Arc<LoadLimits>,
+    pool: usize,
+    picked: (WorkerId, u16),
+) -> Option<&'s Arc<Since>> {
+    let members = senders.get(&picked)?;
+    members
+        .iter()
+        .find(|member| member.stands_in(load_limits, pool) && !member.is_retired())
+        .or_else(|| {
+            members
+                .iter()
+                .find(|member| member.stands_in(load_limits, pool) && !member.is_suspended())
+        })
 }
 
 impl Kept {

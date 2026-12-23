@@ -22,7 +22,7 @@ use super::put_out::OfLease;
 use super::{
     crossed_for, fits, has_room,
     limits::{self, Charged},
-    member_for_booking, reaches,
+    member_for_booking, member_for_send, reaches,
     worker::one,
     Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
     BEFORE_COUNT, REVISION, UNLISTED, WAITS,
@@ -1112,6 +1112,25 @@ impl Admitted {
         let decode = picked.pair.filter(|_| pools & DECODE_POOL != 0);
         let second = decode.and_then(|pair| member(1, (pair.decode_id, pair.decode_dp_rank)));
         [first, second]
+    }
+
+    pub(super) fn sent_member(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pool: u8,
+        placed: &Target,
+    ) -> Option<Weak<WorkerLoad>> {
+        let (index, named) = match pool {
+            FIRST_POOL => (0, (placed.id, placed.dp_rank)),
+            DECODE_POOL => {
+                let pair = placed.pair?;
+                (1, (pair.decode_id, pair.decode_dp_rank))
+            }
+            _ => return None,
+        };
+        let senders = self.senders.load();
+        member_for_send(&senders, load_limits, index, named)
+            .map(|member| Arc::downgrade(&member.load))
     }
 
     pub(super) fn listed_members(

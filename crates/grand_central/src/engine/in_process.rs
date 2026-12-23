@@ -1049,7 +1049,7 @@ impl InProcess {
             let stood = document.stood_at(held.lease.generation);
             self.told_of(stood, sends, held, said);
             // The old engine took its charge with it. Don't consult the listing for that charge.
-            self.lease_said(held, said, None);
+            self.lease_said(held, said, sends.admitted().map(Arc::as_ref), None);
             self.wake_owed_in_word(document);
             return;
         }
@@ -1064,24 +1064,19 @@ impl InProcess {
 
     #[inline(never)]
     fn told_listed(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
+        let admitted = document.spec.engine().admitted().map(Arc::as_ref);
         if let Said::Dispatched(dispatch, _) = said {
-            if document
-                .spec
-                .engine()
-                .admitted()
-                .is_some_and(|admitted| admitted.reads_in_flight())
-            {
+            if admitted.is_some_and(|admitted| admitted.reads_in_flight()) {
                 self.listings.mark_sent(held.lease.id.0, dispatch.side);
             }
         }
         self.told_taken(document, held, said);
         if !document.settles {
-            self.lease_said(held, said, None);
+            self.lease_said(held, said, admitted, None);
             self.wake_owed_in_word(document);
             return;
         }
-        let admitted = document.spec.engine().admitted();
-        let untrued = self.lease_said(held, said, admitted.map(|admitted| &**admitted));
+        let untrued = self.lease_said(held, said, admitted, admitted);
         self.wake_owed_in_word(document);
         self.settling(document, held, said, untrued);
     }

@@ -248,7 +248,14 @@ impl Listings {
         Some((Arc::clone(&listing.room), Arc::clone(&listing.listed)))
     }
 
-    fn counted(&self, lease: u64, side: Side, tokens: impl FnOnce() -> (u32, u32)) {
+    fn counted(
+        &self,
+        lease: u64,
+        admitted: Option<&Admitted>,
+        target: &Target,
+        side: Side,
+        tokens: impl FnOnce() -> (u32, u32),
+    ) {
         if self.kept.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -256,9 +263,13 @@ impl Listings {
             return;
         };
         if let Some(listing) = shard.lock().get(&lease) {
-            listing
-                .room
-                .sent_listed(&listing.listed, side, Some(tokens()));
+            let held = Some(tokens());
+            match admitted {
+                Some(admitted) => {
+                    admitted.sent_listed(&listing.room, &listing.listed, side, target, held);
+                }
+                None => listing.room.sent_listed(&listing.listed, side, held),
+            }
         }
     }
 
@@ -412,7 +423,7 @@ impl Loaded<'_, '_> {
                         room.sent_listed(listed, ended, None);
                     }
                     let (side, held, _) = sent(*dispatch);
-                    room.sent_listed(listed, side, held);
+                    admitted.sent_listed(&room, listed, side, &placed, held);
                 };
                 let listed = admitted.list_named(
                     &room,
@@ -435,6 +446,10 @@ impl Loaded<'_, '_> {
                         let booked =
                             Some((self.document.spec.generation(), booked::Key::Lease(lease)));
                         listed.set_decode(Some(admitted), &room, &placed, booked, tokens);
+                    }
+                    (Side::Single | Side::Prefill, Some(held), _) => {
+                        let placed = went();
+                        admitted.sent_listed(&room, &listed, side, &placed, Some(held));
                     }
                     _ => room.sent_listed(&listed, side, counted),
                 }
@@ -763,6 +778,7 @@ impl InProcess {
         &self,
         held: &HeldDecision<'_>,
         said: Said,
+        admitted: Option<&Admitted>,
         settling: Option<&Admitted>,
     ) -> bool {
         let lease = held.lease.id.0;
@@ -778,9 +794,10 @@ impl InProcess {
                     .then(|| lease_events::held_at_send(held, side, dispatch.target_index).0);
                 self.count_decode(lease, held.lease.generation, held.target, tokens);
             } else {
-                self.listings.counted(lease, side, || {
-                    lease_events::held_at_send(held, side, dispatch.target_index)
-                });
+                self.listings
+                    .counted(lease, admitted, held.target, side, || {
+                        lease_events::held_at_send(held, side, dispatch.target_index)
+                    });
             }
             return false;
         }

@@ -4461,6 +4461,129 @@ fn ordinary_rebind_during_put_preserves_booking_across_revival_while_skipping_su
 }
 
 #[test]
+fn fallback_dispatch_relinks_preemption_listing_to_replacement_worker() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Weak,
+    };
+
+    let t0 = Instant::now();
+    let clock = Arc::new(DecisionClock::new());
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&sent));
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], look::putting_out(), [0]);
+    let admitted = Arc::new(admitted);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+
+    let url = "http://put-rebind-dispatch:8000";
+    let worker_a = ready_worker(url, MODEL);
+    let id = worker_id(&*worker_a);
+    let target = Target {
+        id,
+        ..Target::default()
+    };
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+    let token_a = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a)), &[id], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+
+    let weak_a = Arc::downgrade(&admitted.member_of(&lim, 0, (id, 0)).expect("member A"));
+    let slice_b: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let token_b = Arc::new(());
+    let rebound = Arc::new(AtomicBool::new(false));
+    let admitted_cb = Arc::clone(&admitted);
+    let lim_cb = Arc::clone(&lim);
+    let slice_b_cb = Arc::clone(&slice_b);
+    let token_b_weak = Arc::downgrade(&token_b);
+    let weak_a_cb = Weak::clone(&weak_a);
+    let rebound_cb = Arc::clone(&rebound);
+    let clock_cb = Arc::clone(&clock);
+    let _hook = super::booked::tests::at_the_put(move || {
+        let mut cb_deferred = super::DeferredDrops::default();
+        admitted_cb.staffed_into(
+            &lim_cb,
+            0,
+            (&slice_b_cb, Some(token_b_weak), &[id], None),
+            None,
+            (&clock_cb, t0 + Duration::from_millis(1)),
+            &mut cb_deferred,
+        );
+        let retired_a = weak_a_cb.upgrade().expect("senders snapshot keeps A alive");
+        assert!(retired_a.is_retired(), "stand_as must retire A");
+        drop(retired_a);
+        rebound_cb.store(true, SeqCst);
+    });
+    assert!(admitted.record(Key::Seed(1), &lim, Part::default(), FIRST, &target));
+    assert!(rebound.load(SeqCst));
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (Part::default(), FIRST, -50),
+            &target,
+            Some((0, Key::Seed(1))),
+            super::put_out::Carried::default(),
+        )
+        .expect("low-priority band must list");
+    assert!(
+        weak_a.upgrade().is_some(),
+        "unsent booking must retain retired A before dispatch"
+    );
+    assert_eq!(
+        lim.put_out(0, None),
+        None,
+        "unsent listing on retired A cannot preempt idle replacement worker B"
+    );
+
+    let dispatch_at = t0 + Duration::from_millis(2);
+    let part = Part::default();
+    assert!(
+        !admitted.sent_booked((0, Key::Seed(1)), FIRST, (id, 0), (part, None)),
+        "Booking::sent must reject retired A's zero memberships"
+    );
+    let lease = Lease {
+        issued_micros: clock.micros(dispatch_at),
+        ..Lease::default()
+    };
+    sent.dispatched(&lease, &target, Side::Single, 0, || true);
+    admitted.sent(id, 0, part);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "fallback dispatch must fill replacement worker B's only slot"
+    );
+    admitted.sent_listed(&lim, &listed, Side::Single, &target, Some((part.tokens, 0)));
+    assert_eq!(
+        lim.put_out(0, None),
+        Some(-50),
+        "preemption must evict the dispatched request filling B's slot while B remains registered"
+    );
+    assert!(listed.was_put_out());
+    let list = lim.put_out_list().expect("put-out list");
+    assert!(list.let_go(&listed));
+    assert!(list.ended(&listed));
+    sent.send_ended(0, (id, 0), &lease, Side::Single, 0);
+    assert_eq!(admitted.swept(&clock, t0 + Duration::from_secs(1)).1, 0);
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "ending the dispatch on B must reopen B"
+    );
+    drop((deferred, token_b, slice_b, token_a, slice_a));
+}
+
+#[test]
 fn ordinary_rebind_between_booking_and_list_placed_preserves_preemption_after_revival() {
     use std::sync::{
         atomic::{AtomicU8, Ordering::SeqCst},
