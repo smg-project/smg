@@ -105,7 +105,8 @@ pub(super) fn alone_by(
         // The charge comes ahead of the pick, and it is the caller's.
         AloneAsks::Charged => return Ahead::Charged,
         AloneAsks::SessionKey | AloneAsks::RingKey => {
-            if states_key(spec, at, asks == AloneAsks::RingKey) {
+            let ring = asks == AloneAsks::RingKey;
+            if states_key(spec, at, ring) || (ring && spec.engine().has_retired(profile.0)) {
                 return Ahead::Made;
             }
             let Some(position) = own.pick_assigned(members, eligible) else {
@@ -153,7 +154,8 @@ pub(super) fn alone_by_request(
             own.pick_direct(profile, members, eligible)
         }
         AloneAsks::SessionKey | AloneAsks::RingKey
-            if !made.states_key_at(spec, at, asks == AloneAsks::RingKey) =>
+            if !made.states_key_at(spec, at, asks == AloneAsks::RingKey)
+                && !(asks == AloneAsks::RingKey && spec.engine().has_retired(profile.0)) =>
         {
             own.pick_assigned(members, eligible)
         }

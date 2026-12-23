@@ -164,6 +164,9 @@ impl Engine {
         cx: &Constraints<'_>,
     ) -> Option<Decision> {
         debug_assert!(self.may_key(facts), "a pin is followed for a session key");
+        if self.has_retired(index) {
+            return None;
+        }
         let key = facts.session();
         let test = self.row_test_at(index, facts, cx)?;
         let pins = self.sessions.pins_renewed(key, facts.now_micros, rule);

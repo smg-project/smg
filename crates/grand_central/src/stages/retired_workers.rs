@@ -33,6 +33,11 @@ impl RetiredWorkers {
             .is_some_and(|&at| now.saturating_duration_since(at) < RETIRED_WORKER_TTL)
     }
 
+    pub(crate) fn has_live(&self, now: Instant) -> bool {
+        let live = |&at: &Instant| now.saturating_duration_since(at) < RETIRED_WORKER_TTL;
+        self.fenced.values().any(live)
+    }
+
     pub(crate) fn admit(&mut self, id: WorkerId) {
         self.fenced.remove(&id);
     }
@@ -59,3 +64,7 @@ impl RetiredWorkers {
         self.retired.insert(behind, (id, now));
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/stages/retired_workers/tests.rs"]
+mod tests;

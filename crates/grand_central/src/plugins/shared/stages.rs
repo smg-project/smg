@@ -10,7 +10,7 @@ use crate::{
     document::spec::Needs,
     engine::{
         decision::{Decision, Target, Targets},
-        framework::{DecisionScope, Filter, Picker, Scorer, TieBand},
+        framework::{DecisionScope, FenceFlag, Filter, Picker, Scorer, TieBand},
         view::{Candidate, Constraints, Phase, RequestFacts, WorkerId},
     },
     stages::{
@@ -377,6 +377,10 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
         self.fallback
             .as_ref()
             .is_some_and(|fallback| fallback.reads_session_pins())
+    }
+
+    fn fence(&self, rows: &[Candidate], kept: Option<&mut Vec<u32>>) -> Option<FenceFlag> {
+        self.fallback.as_deref()?.fence(rows, kept)
     }
 }
 

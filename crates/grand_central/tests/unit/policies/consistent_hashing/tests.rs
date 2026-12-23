@@ -1613,3 +1613,326 @@ fn ordered_pool_beside_shared_pools_walks_past_draw_bound_foreign_misses() {
     let expected: Vec<u32> = expected.into_iter().map(|(_, i)| i).collect();
     assert_eq!(kept, expected);
 }
+
+fn ch_engine(spec_json: &str) -> crate::engine::Engine {
+    use crate::document::spec::PolicySpec;
+    let spec: PolicySpec = serde_json::from_str(spec_json).expect("valid policy spec");
+    spec.validate().expect("spec validates")
+}
+
+fn preset_ch_engine() -> crate::engine::Engine {
+    use crate::document::spec::PolicySpec;
+    PolicySpec::preset("consistent_hashing")
+        .expect("preset exists")
+        .validate()
+        .expect("preset validates")
+}
+
+fn target_ids(decision: &crate::engine::Decision) -> Vec<WorkerId> {
+    match decision {
+        crate::engine::Decision::Pick(pick) => pick.targets.iter().map(|t| t.id).collect(),
+        other => panic!("expected Pick, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_retired_worker_in_a_stale_list_is_never_returned_as_primary_or_alternate() {
+    use crate::engine::{Constraints, Decision, Scratch, ShedReason};
+
+    let engine = preset_ch_engine();
+    let rows = vec![candidate(0, 0), candidate(1, 0)];
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = keyed(7);
+
+    let initial = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(initial.len(), 2);
+    let (gone, live) = (initial[0], initial[1]);
+
+    engine.on_membership(&Membership::Removed(gone));
+    let after = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(after, vec![live], "retired worker must not be an alternate");
+
+    // Retiring every worker in the stale list must shed rather than return a retired worker.
+    engine.on_membership(&Membership::Removed(live));
+    match engine.decide(&req, &pool, &rows, &cx, &mut scratch) {
+        Decision::Shed(shed) => {
+            assert_eq!(shed.reason, ShedReason::NoEndpoints);
+            assert_eq!(shed.emptied_by, "consistent-hash");
+        }
+        other => panic!("expected NoEndpoints shed when all workers retired, got {other:?}"),
+    }
+
+    // Re-registering one worker makes it immediately eligible again while the other stays fenced.
+    engine.on_membership(&Membership::Added(gone));
+    let readded = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(readded, vec![gone]);
+
+    // Re-registering the second restores both workers with zero regression.
+    engine.on_membership(&Membership::Added(live));
+    let restored = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(restored, initial);
+}
+
+#[test]
+fn overload_and_all_overloaded_fallback_exclude_retired_workers() {
+    use crate::engine::{Constraints, Decision, LiftedVeto, Scratch};
+
+    // Profile without session_key_keeps_overloaded_owner so overload lift runs through vetoed::emptied.
+    let no_keep = ch_engine(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}}}"#,
+    );
+    for (label, engine) in [("plain-ch", no_keep), ("preset-ch", preset_ch_engine())] {
+        let mut rows = vec![candidate(0, 0), candidate(1, 0)];
+        let pool = PoolFacts {
+            pool_size: rows.len() as u32,
+            generation: 1,
+            ..PoolFacts::default()
+        };
+        let cx = Constraints::default();
+        let mut scratch = Scratch::new();
+        let req = keyed(11);
+
+        let initial = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+        let (gone, live) = (initial[0], initial[1]);
+        engine.on_membership(&Membership::Removed(gone));
+
+        // Live worker is overloaded while retired worker is idle: must drop retired and lift overload.
+        for row in &mut rows {
+            row.health.overloaded = row.id == live;
+        }
+        let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+        let Decision::Pick(pick) = &decision else {
+            panic!("{label}: expected overload-lifted Pick, got {decision:?}");
+        };
+        assert_eq!(
+            target_ids(&decision),
+            vec![live],
+            "{label}: retired idle worker must not block overload lift or be returned"
+        );
+        assert_eq!(
+            pick.trace.lifted,
+            LiftedVeto::Overload,
+            "{label}: overload lift must be recorded"
+        );
+
+        // Both workers overloaded (all-overloaded fallback): must still exclude retired worker.
+        for row in &mut rows {
+            row.health.overloaded = true;
+        }
+        let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+        let Decision::Pick(pick) = &decision else {
+            panic!("{label}: expected all-overloaded Pick, got {decision:?}");
+        };
+        assert_eq!(
+            target_ids(&decision),
+            vec![live],
+            "{label}: all-overloaded fallback must exclude retired worker"
+        );
+        assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+    }
+}
+
+#[test]
+fn bounded_load_spillover_skips_retired_peers_and_keeps_live_bound() {
+    use crate::engine::{Constraints, Scratch};
+
+    let engine = ch_engine(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy","not-overloaded","not-tried"],"score":[{"consistent-hash":{"bounded_load":{"factor":1.25,"abs_margin":10}}}],"pick":"best"}}}"#,
+    );
+    let mut rows = vec![candidate(0, 0), candidate(1, 0), candidate(2, 0)];
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = keyed(19);
+
+    let initial = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(initial.len(), 3);
+    let (owner, retired, peer) = (initial[0], initial[1], initial[2]);
+    engine.on_membership(&Membership::Removed(retired));
+
+    // Owner over bound: spillover must skip the retired peer across seeds.
+    for row in &mut rows {
+        row.in_flight = if row.id == owner { 100 } else { 0 };
+    }
+    for seed in 1..=32u64 {
+        let req = RequestFacts { seed, ..keyed(19) };
+        let ids = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+        assert_eq!(ids.len(), 2, "seed {seed}: {ids:?}");
+        assert!(!ids.contains(&retired), "seed {seed}: retired peer picked");
+        assert!(ids.contains(&owner) && ids.contains(&peer));
+    }
+
+    // Retired idle worker must not lower the live mean and falsely push owner past bound.
+    // Live [22, 10] -> mean 16.5, bound max(20.625, 26.5) = 26.5 (22 <= 26.5, owner kept).
+    // Stale [22, 0, 10] -> mean 11.0, bound max(13.75, 21.0) = 21.0 (22 > 21.0, owner passed over).
+    for row in &mut rows {
+        row.in_flight = if row.id == owner {
+            22
+        } else if row.id == peer {
+            10
+        } else {
+            0
+        };
+    }
+    let ids = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(ids, vec![owner, peer]);
+}
+
+#[test]
+fn lent_ring_keyed_shortcut_and_fallback_exclude_retired_workers() {
+    use crate::engine::{Constraints, PoolRows, Scratch};
+
+    struct SliceRows<'a>(&'a [Candidate]);
+    impl PoolRows for SliceRows<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&self, place: u32) -> Option<Candidate> {
+            self.0.get(place as usize).copied()
+        }
+        fn place_of(&self, id: WorkerId) -> Option<u32> {
+            self.0.iter().position(|c| c.id == id).map(|i| i as u32)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+    }
+
+    let engine = preset_ch_engine();
+    let rows = addressed(2);
+    let ring = reaches(&[0, 1]);
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(7),
+        ring: Some(&ring),
+        ring_positions: &[0],
+        ..RequestFacts::default()
+    };
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    // Unfenced: lent-ring keyed shortcut succeeds with both live workers.
+    let fast = engine
+        .decide_keyed(&facts, &SliceRows(&rows), &cx)
+        .expect("unfenced keyed shortcut must succeed");
+    assert_eq!(target_ids(&fast), vec![rows[0].id, rows[1].id]);
+
+    // Retire worker 0: keyed shortcut defers and full pass returns only worker 1.
+    engine.on_membership(&Membership::Removed(rows[0].id));
+    assert!(
+        engine
+            .decide_keyed(&facts, &SliceRows(&rows), &cx)
+            .is_none(),
+        "fenced keyed shortcut must defer to full pass"
+    );
+    let fallback = engine.decide(&facts, &pool, &rows, &cx, &mut scratch);
+    assert_eq!(target_ids(&fallback), vec![rows[1].id]);
+
+    // Re-admit worker 0: keyed shortcut resumes with both workers.
+    engine.on_membership(&Membership::Added(rows[0].id));
+    let restored = engine
+        .decide_keyed(&facts, &SliceRows(&rows), &cx)
+        .expect("re-admitted keyed shortcut must succeed");
+    assert_eq!(target_ids(&restored), vec![rows[0].id, rows[1].id]);
+}
+
+#[test]
+fn keyed_session_pin_shortcut_skips_retired_pinned_owner() {
+    use crate::engine::{Constraints, PoolRows, Scratch};
+
+    struct SliceRows<'a>(&'a [Candidate]);
+    impl PoolRows for SliceRows<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&self, place: u32) -> Option<Candidate> {
+            self.0.get(place as usize).copied()
+        }
+        fn place_of(&self, id: WorkerId) -> Option<u32> {
+            self.0.iter().position(|c| c.id == id).map(|i| i as u32)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+    }
+
+    let engine = ch_engine(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"],"routing_key":{"sources":[{"header":"x-session-id"}]}},"profiles":{"p":{"filter":["healthy","not-overloaded"],"score":["consistent-hash"],"pick":"best"}},"sessions":{"sticky":{"ttl_s":60}},"bindings":[{"match":{"model":"*"},"profile":"p","sessions":"sticky"}]}"#,
+    );
+    let rows = vec![candidate(0, 0), candidate(1, 0)];
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        now_micros: 1_000,
+        ..keyed(23)
+    };
+
+    let pinned = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch))[0];
+    let live = rows.iter().find(|r| r.id != pinned).expect("live peer").id;
+    let fast = engine
+        .decide_keyed(&req, &SliceRows(&rows), &cx)
+        .expect("unfenced pin shortcut succeeds");
+    assert_eq!(target_ids(&fast), vec![pinned]);
+
+    engine.on_membership(&Membership::Removed(pinned));
+    assert!(
+        engine.decide_keyed(&req, &SliceRows(&rows), &cx).is_none(),
+        "fenced pin shortcut must not return retired worker"
+    );
+    let after = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(after, vec![live]);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_kept_profile_still_fences_a_retired_worker_across_reload() {
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{Constraints, Scratch},
+    };
+
+    let mut doc1 = PolicySpec::preset("consistent_hashing").expect("preset exists");
+    doc1.generation = 1;
+    let spec1 = AppliedSpec::validate(&doc1).expect("gen 1 validates");
+    let rows = vec![candidate(0, 0), candidate(1, 0)];
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = keyed(31);
+
+    let initial = target_ids(&spec1.engine().decide(&req, &pool, &rows, &cx, &mut scratch));
+    let (gone, live) = (initial[0], initial[1]);
+    spec1.engine().on_membership(&Membership::Removed(gone));
+
+    let mut doc2 = PolicySpec::preset("consistent_hashing").expect("preset exists");
+    doc2.generation = 2;
+    let mut spec2 = AppliedSpec::validate(&doc2).expect("gen 2 validates");
+    spec2.keep_from(&spec1);
+
+    let after = target_ids(&spec2.engine().decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(after, vec![live]);
+}

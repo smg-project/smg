@@ -1,10 +1,14 @@
-use std::{ops::Deref, slice::Iter};
+use std::{borrow::Borrow, ops::Deref, slice::Iter, sync::atomic};
 
-use super::{Engine, Filter, Profile};
+use atomic::Ordering::Acquire;
+
+use super::{Arc, Candidate, Engine, Filter, Profile, RowTests};
+
+pub type FenceFlag = Arc<atomic::AtomicBool>;
 
 /// Per-profile stage metadata: `(hard_count, filter_count, interleaved_indices, non_unit_shares)`.
 #[derive(Debug)]
-pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>);
+pub(super) struct StagePlan(u32, u32, Option<Box<[u32]>>, Option<Box<[f32]>>, bool);
 
 impl StagePlan {
     pub(super) fn of(profile: &Profile) -> Self {
@@ -36,14 +40,22 @@ impl StagePlan {
             let n = if t > 0.0 { 1.0 / t } else { 1.0 };
             s.iter().map(|w| w.weight * n).collect()
         });
-        Self(hard as u32, len as u32, split, shares)
+        let f = s.iter().any(|w| w.scorer.fence(&[], None).is_some());
+        Self(hard as u32, len as u32, split, shares, f)
+    }
+
+    pub(super) fn engine_fence<P: Borrow<Profile>>(ps: &[P]) -> Option<FenceFlag> {
+        let m = || Arc::new(true.into());
+        let one = |a: FenceFlag, b| if Arc::ptr_eq(&a, &b) { a } else { m() };
+        let fs = ps.iter().flat_map(|p| &p.borrow().scorers);
+        fs.filter_map(|w| w.scorer.fence(&[], None)).reduce(one)
     }
 
     #[cfg(feature = "in-process")]
     pub(super) fn same_as(&self, o: &Self) -> bool {
         let a = self.3.as_deref().unwrap_or(&[]);
         let b = o.3.as_deref().unwrap_or(&[]);
-        (self.0, self.1, &self.2, self.3.is_some()) == (o.0, o.1, &o.2, o.3.is_some())
+        (self.0, self.1, &self.2, self.3.is_some(), self.4) == (o.0, o.1, &o.2, o.3.is_some(), o.4)
             && a.len() == b.len()
             && a.iter().zip(b).all(|(&x, &y)| x.to_bits() == y.to_bits())
     }
@@ -77,6 +89,12 @@ impl<'a> Planned<'a> {
     /// True when no scorer exists or a sole scorer has unit share (`combine` handles empty first).
     pub(super) const fn sole_unit(self) -> bool {
         self.1 .3.is_none()
+    }
+    pub(super) fn prune(self, rows: &[Candidate], kept: &mut Vec<u32>) -> Option<&'static str> {
+        run_fences(self.1 .4.then_some(self.0)?, rows, Some(kept))
+    }
+    pub(super) fn has_retired(self) -> bool {
+        self.1 .4 && run_fences(self.0, &[], None).is_some()
     }
     #[inline(always)]
     pub(super) fn filter_parts(self) -> FilterParts<'a> {
@@ -121,6 +139,16 @@ fn plan_at(plans: &[StagePlan], at: usize) -> &StagePlan {
     &plans[at]
 }
 
+#[cold]
+#[inline(never)]
+fn run_fences(p: &Profile, r: &[Candidate], mut k: Option<&mut Vec<u32>>) -> Option<&'static str> {
+    p.scorers.iter().find_map(|w| {
+        let f = w.scorer.fence(r, k.as_deref_mut())?;
+        let hit = k.as_deref().map_or_else(|| f.load(Acquire), Vec::is_empty);
+        hit.then(|| w.scorer.name())
+    })
+}
+
 impl Engine {
     pub(super) fn planned(&self, i: u16) -> Option<Planned<'_>> {
         let at = usize::from(i);
@@ -134,5 +162,14 @@ impl Engine {
             .get(at)
             .unwrap_or_else(|| plan_at(&self.plans, at));
         Planned::new(&self.profiles[at], plan)
+    }
+    #[inline(always)]
+    pub(crate) fn has_retired(&self, i: u16) -> bool {
+        self.fence.as_deref().is_some_and(|f| f.load(Acquire))
+            && run_fences(&self.profiles[usize::from(i)], &[], None).is_some()
+    }
+    #[inline(always)]
+    pub(super) fn fold_at(&self, at: usize) -> Option<RowTests> {
+        self.row_tests[at].filter(|_| !self.has_retired(at as u16))
     }
 }
