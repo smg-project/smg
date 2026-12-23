@@ -223,6 +223,10 @@ impl Drop for Told {
             return;
         };
         let mut end = self.reported.unwrap_or(End { at, outcome: None });
+        if self.tokens_in != 0 || self.tokens_out != 0 {
+            end.outcome
+                .get_or_insert_with(|| Outcome::reported(0, TransportClass::Cancelled));
+        }
         if let Some(outcome) = &mut end.outcome {
             outcome.tokens_in = outcome.tokens_in.saturating_add(self.tokens_in);
             outcome.tokens_out = outcome.tokens_out.saturating_add(self.tokens_out);
@@ -825,7 +829,7 @@ impl RequestEnd {
 
 struct SharedState {
     end: RequestEnd,
-    ttft: RequestEnd,
+    facts: RequestEnd,
     open: usize,
 }
 
@@ -837,7 +841,7 @@ impl SharedEnd {
     /// `end` for the readers of one request's answers.
     pub fn among(end: RequestEnd) -> Arc<Self> {
         Arc::new(Self(Mutex::new(SharedState {
-            ttft: end.clone(),
+            facts: end.clone(),
             end,
             open: 0,
         })))
@@ -853,19 +857,19 @@ impl SharedEnd {
     /// One reader's part of the request's tokens, stated ahead of its own end
     /// ([`RequestEnd::add_tokens`]): added through the handle the readers still share.
     pub fn add_tokens(&self, tokens_in: u32, tokens_out: u32) {
-        self.0.lock().end.add_tokens(tokens_in, tokens_out);
+        self.0.lock().facts.add_tokens(tokens_in, tokens_out);
     }
 
     /// One reader's part of the request's cached tokens, stated ahead of its own end
     /// ([`RequestEnd::add_cached_tokens`]).
     pub fn add_cached_tokens(&self, tokens_cached: u32) {
-        self.0.lock().end.add_cached_tokens(tokens_cached);
+        self.0.lock().facts.add_cached_tokens(tokens_cached);
     }
 
     /// One reader's time to the request's first token, stated ahead of its own end
     /// ([`RequestEnd::state_ttft`]); the least time the readers state stands.
     pub fn state_ttft(&self, dispatched_at: Instant, read_at: Instant) {
-        self.0.lock().ttft.state_ttft(dispatched_at, read_at);
+        self.0.lock().facts.state_ttft(dispatched_at, read_at);
     }
 
     /// The request's own handle for the first failure and for the last good end, the empty one for
@@ -874,7 +878,7 @@ impl SharedEnd {
         let mut state = self.0.lock();
         state.open = state.open.saturating_sub(1);
         if state.open == 0 {
-            state.ttft = RequestEnd::default();
+            state.facts = RequestEnd::default();
         }
         if failed || state.open == 0 {
             std::mem::take(&mut state.end)

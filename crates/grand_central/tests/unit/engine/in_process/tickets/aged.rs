@@ -626,8 +626,14 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
         "closed waiting ticket must inspect as Continue after close"
     );
 
-    let (passed, taken) =
-        tickets.admit_with_aged(&again(-100, low), spec.pool(), &spec, closed_at, None);
+    let (passed, taken) = tickets.admit_with_aged(
+        &again(-100, low),
+        spec.pool(),
+        &spec,
+        closed_at,
+        false,
+        None,
+    );
     assert_eq!(
         passed,
         Admitted::Passed {
@@ -640,8 +646,14 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
         "admit_with_aged must keep aged headroom after close"
     );
 
-    let (passed, taken) =
-        tickets.admit_with_aged(&again(-10, normal), spec.pool(), &spec, closed_at, None);
+    let (passed, taken) = tickets.admit_with_aged(
+        &again(-10, normal),
+        spec.pool(),
+        &spec,
+        closed_at,
+        false,
+        None,
+    );
     assert_eq!(
         passed,
         Admitted::Passed {
@@ -654,8 +666,14 @@ fn a_starved_turn_keeps_reserved_headroom_across_close() {
         "ordinary turn must not report aged after close"
     );
 
-    let (admitted, taken) =
-        tickets.admit_with_aged(&again(-100, ungranted), spec.pool(), &spec, closed_at, None);
+    let (admitted, taken) = tickets.admit_with_aged(
+        &again(-100, ungranted),
+        spec.pool(),
+        &spec,
+        closed_at,
+        false,
+        None,
+    );
     assert!(matches!(admitted, Admitted::Closed { .. }));
     assert!(taken.is_none());
     assert!(tickets.give_up(ungranted, &spec, closed_at));
@@ -694,7 +712,7 @@ fn a_closed_starved_turn_has_no_reserved_headroom_on_a_later_document() {
         TicketState::Continue
     ));
     let (passed, taken) =
-        tickets.admit_with_aged(&again(-100, low), after.pool(), &after, at_age, None);
+        tickets.admit_with_aged(&again(-100, low), after.pool(), &after, at_age, false, None);
     assert_eq!(passed, Admitted::Passed { booked: None });
     let (aged, paid_id, _) = taken.expect("granted turn preserves paid record");
     assert_eq!(aged, None);
