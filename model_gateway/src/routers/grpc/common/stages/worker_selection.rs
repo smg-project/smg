@@ -2501,6 +2501,7 @@ impl WorkerSelectionStage {
     pub(crate) fn check_chat_roles(
         &self,
         model_id: &str,
+        request_id: Option<&str>,
         needs_encode: impl FnOnce() -> bool,
     ) -> Result<(), Response> {
         let roles: &[(&str, RoutingPool)] = match self.mode {
@@ -2517,12 +2518,23 @@ impl WorkerSelectionStage {
             .filter_map(|&(role, pool)| snapshot.pool(pool).is_empty().then_some(role))
             .collect();
         if missing.is_empty() {
-            Ok(())
-        } else if missing.len() == roles.len() {
-            Err(error::model_not_found(model_id))
-        } else {
-            Err(Self::role_missing(model_id, &missing))
+            return Ok(());
         }
+        let refusal = if missing.len() == roles.len() {
+            error::model_not_found(model_id)
+        } else {
+            Self::role_missing(model_id, &missing)
+        };
+        Err(placement::report_role_refusal(
+            &self.worker_registry,
+            RefusalSite {
+                pools: roles,
+                ..self.refusal_site("WorkerSelectionStage::check_chat_roles")
+            },
+            request_id,
+            model_id,
+            refusal,
+        ))
     }
 
     fn role_missing(model_id: &str, missing: &[&'static str]) -> Response {

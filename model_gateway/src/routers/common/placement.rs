@@ -2445,6 +2445,39 @@ pub(crate) fn report_refusal(
     }
 }
 
+enum RefusalCounts {
+    LiveState,
+    RoleLengths,
+    Candidates(usize),
+}
+
+/// A missing role is known from membership alone. Keep the usual throttle and marker
+/// without reading the health of every worker on the other side.
+pub(crate) fn report_role_refusal(
+    registry: &WorkerRegistry,
+    site: RefusalSite<'_>,
+    request_id: Option<&str>,
+    model_id: &str,
+    refusal: Response,
+) -> Response {
+    match Refusal::of(&refusal) {
+        Some(kind) if refusal.extensions().get::<ReportedRefusal>().is_none() => {
+            kind.under(|throttle| {
+                report_refusal_with_counts(
+                    throttle,
+                    registry,
+                    site,
+                    request_id,
+                    model_id,
+                    RefusalCounts::RoleLengths,
+                    refusal,
+                )
+            })
+        }
+        _ => refusal,
+    }
+}
+
 pub(crate) fn report_candidate_overload_shed(
     registry: &WorkerRegistry,
     site: RefusalSite<'_>,
@@ -2463,7 +2496,7 @@ pub(crate) fn report_candidate_overload_shed(
                     site,
                     None,
                     model_id,
-                    Some(candidates),
+                    RefusalCounts::Candidates(candidates),
                     refusal,
                 )
             })
@@ -2481,7 +2514,13 @@ pub(crate) fn report_refusal_under(
     refusal: Response,
 ) -> Response {
     report_refusal_with_counts(
-        throttle, registry, site, request_id, model_id, None, refusal,
+        throttle,
+        registry,
+        site,
+        request_id,
+        model_id,
+        RefusalCounts::LiveState,
+        refusal,
     )
 }
 
@@ -2491,7 +2530,7 @@ fn report_refusal_with_counts(
     site: RefusalSite<'_>,
     request_id: Option<&str>,
     model_id: &str,
-    candidate_count: Option<usize>,
+    counts: RefusalCounts,
     mut refusal: Response,
 ) -> Response {
     let Some(kind) = Refusal::of(&refusal) else {
@@ -2526,15 +2565,17 @@ fn report_refusal_with_counts(
         let reason = refusal_reason(&refusal);
         // The model is the caller's text: as a string field it is written quoted, so a line break
         // in it never starts a line of its own.
-        if matches!(kind, Refusal::OverloadShed) {
-            let pool = match candidate_count {
-                Some(candidates) => {
+        if matches!(kind, Refusal::OverloadShed) || matches!(counts, RefusalCounts::RoleLengths) {
+            let pool = match counts {
+                RefusalCounts::Candidates(candidates) => {
                     let role = site.pools.first().map_or("regular", |(role, _)| *role);
                     ShedPoolState {
                         roles: vec![(role, candidates)],
                     }
                 }
-                None => ShedPoolState::of(&snapshot, site.pools),
+                RefusalCounts::LiveState | RefusalCounts::RoleLengths => {
+                    ShedPoolState::of(&snapshot, site.pools)
+                }
             };
             warn!(
                 function = site.function,

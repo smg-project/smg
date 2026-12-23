@@ -592,6 +592,18 @@ impl PDRouter {
         }
     }
 
+    fn refusal_site(function: &'static str, canonical: bool) -> RefusalSite<'static> {
+        RefusalSite {
+            function,
+            mode: "PrefillDecode",
+            pools: &[
+                ("prefill", RoutingPool::HttpPrefill),
+                ("decode", RoutingPool::HttpDecode),
+            ],
+            canonical,
+        }
+    }
+
     fn report_refusal(
         &self,
         function: &'static str,
@@ -600,15 +612,7 @@ impl PDRouter {
     ) -> Response {
         placement::report_refusal(
             &self.worker_registry,
-            RefusalSite {
-                function,
-                mode: "PrefillDecode",
-                pools: &[
-                    ("prefill", RoutingPool::HttpPrefill),
-                    ("decode", RoutingPool::HttpDecode),
-                ],
-                canonical: false,
-            },
+            Self::refusal_site(function, false),
             None,
             model_id,
             refusal,
@@ -724,7 +728,13 @@ impl PDRouter {
         let label = self.worker_registry.metric_model_label(model_id);
         Self::record_request(label, metrics_labels::ENDPOINT_CHAT, stream);
         Self::record_error(label, metrics_labels::ENDPOINT_CHAT, &response);
-        self.report_refusal("PDRouter::route_chat", model_id, response)
+        placement::report_role_refusal(
+            &self.worker_registry,
+            Self::refusal_site("PDRouter::route_chat", true),
+            None,
+            model_id,
+            response,
+        )
     }
 
     fn unsupported_pool(caller: &TenantRequestMeta) -> Option<Response> {

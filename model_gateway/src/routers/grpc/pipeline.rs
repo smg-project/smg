@@ -401,26 +401,35 @@ impl RequestPipeline {
 
     pub(super) fn check_chat_validation_scope(
         &self,
-        tenant: Option<&TenantRequestMeta>,
+        tenant: &TenantRequestMeta,
         model: &str,
         request: &ChatCompletionRequest,
+        components: &SharedComponents,
     ) -> Result<(), Response> {
-        if scope_of_meta(tenant).is_some() {
-            return self.check_inference_pool_scope(tenant, model);
+        use llm_tokenizer::traits::MediaHandling;
+
+        if scope_of_meta(Some(tenant)).is_some() {
+            return self.check_inference_pool_scope(Some(tenant), model);
         }
-        let selection = &self.stages.worker_selection;
-        selection
-            .check_chat_roles(model, || {
-                !super::multimodal::media_plan_chat(&request.messages, &request.other).is_empty()
-            })
-            .map_err(|response| {
-                selection.report_refusal(
-                    "RequestPipeline::check_chat_validation_scope",
-                    helpers::middleware_request_id(tenant),
-                    model,
-                    response,
-                )
-            })
+        self.stages.worker_selection.check_chat_roles(
+            model,
+            helpers::middleware_request_id(Some(tenant)),
+            || {
+                // Prepared input lists media before rendering. Otherwise only a renderer
+                // that preprocesses media can produce encode work.
+                let processes_media = self.prepared_input
+                    || components
+                        .tokenizer_registry
+                        .get(model)
+                        .is_some_and(|tokenizer| {
+                            tokenizer.renderer_capabilities().media_handling
+                                == MediaHandling::Preprocess
+                        });
+                processes_media
+                    && !super::multimodal::media_plan_chat(&request.messages, &request.other)
+                        .is_empty()
+            },
+        )
     }
 
     fn stage_refusal(response: &Response) -> bool {
@@ -468,16 +477,17 @@ impl RequestPipeline {
             "CachePartition",
             cache_partition::refuse_unforwarded(&ctx.input.request_type)
         )?;
-        // Chat content validation sees the resolved profile here, after route validation.
-        // Do not let a model outside the requested pool supply the client's error.
+        // Only an unreported content refusal can expose an out-of-pool profile here.
+        // Keep tokenizer and template errors, including their original reporting.
         let prepared = stages.preparation.execute(ctx).await.or_else(|response| {
-            if let (http::StatusCode::BAD_REQUEST, RequestType::Chat(request)) =
-                (response.status(), &ctx.input.request_type)
+            if matches!(ctx.input.request_type, RequestType::Chat(_))
+                && response.status() == http::StatusCode::BAD_REQUEST
+                && response.extensions().get::<ReportedRefusal>().is_none()
+                && error::extract_error_code_from_response(&response) == "unsupported_content_part"
             {
-                self.check_chat_validation_scope(
+                self.check_inference_pool_scope(
                     ctx.input.tenant_request_meta.as_ref(),
                     &ctx.input.model_id,
-                    request,
                 )?;
             }
             Err(response)

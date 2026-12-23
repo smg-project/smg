@@ -1004,6 +1004,81 @@ async fn a_k31_card_keeps_medium_when_the_registered_k2_and_k3_names_disagree() 
 }
 
 #[tokio::test]
+async fn a_k2_directory_cannot_disable_a_k3_cards_sampling_checks() {
+    const FAST: &str = "mixed-directory/fast";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(
+        &ctx,
+        &seen,
+        ModelCard::new("kimi-k2-lab/Kimi-K3").with_alias(FAST),
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let response = chat_under_alias(&router, FAST, json!({"top_p":0.8})).await;
+    assert_refused_before_dispatch(response, &seen, "top_p_not_allowed").await;
+}
+
+#[tokio::test]
+async fn direct_preparation_errors_precede_a_missing_decode_worker() {
+    const MODEL: &str = "prepare-before-placement/direct";
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let seen = Seen::default();
+    serve_role(&ctx, &seen, ModelCard::new(MODEL), WorkerType::Prefill).await;
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let response = chat_under_alias(&router, MODEL, json!({"stop_token_ids":[987654]})).await;
+    assert_refused_before_dispatch(response, &seen, "stop_token_ids_invalid_id").await;
+}
+
+#[tokio::test]
+async fn epd_needs_an_encoder_only_for_media_the_renderer_or_prepared_input_encodes() {
+    use llm_tokenizer::traits::{MediaHandling, RendererCapabilities, Tokenizer};
+    const MODEL: &str = "media-role/glm-5.3";
+    const CARD: &str = "media-role/fast";
+    for (handling, prepared, encode) in [
+        (MediaHandling::TemplateText, false, false),
+        (MediaHandling::TextOnly, false, false),
+        (MediaHandling::Preprocess, false, true),
+        (MediaHandling::TemplateText, true, true),
+    ] {
+        let config = grpc_config(epd_routing_mode())
+            .startup_worker_runtime_type(prepared.then_some(RuntimeType::Sglang))
+            .build_unchecked();
+        let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+        assert_eq!(ctx.router_config.is_sglang_epd(), prepared);
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+            llm_tokenizer::MockTokenizer::new().with_renderer_capabilities(RendererCapabilities {
+                media_handling: handling,
+                ..Default::default()
+            }),
+        );
+        ctx.tokenizer_registry
+            .load(MODEL, MODEL, "mock", || async move { Ok(tokenizer) })
+            .await
+            .expect("tokenizer");
+        for (url, role) in [
+            ("grpc://127.0.0.1:9301", WorkerType::Prefill),
+            ("grpc://127.0.0.1:9302", WorkerType::Decode),
+        ] {
+            register_worker(&ctx, url, role, ModelCard::new(MODEL).with_alias(CARD));
+        }
+        let router = GrpcRouter::new(&ctx, Mode::EncodePrefillDecode).expect("router");
+        let chat = validated::<ChatCompletionRequest>(json!({"model":CARD,"thinking":{"type":"disabled"},
+            "messages":[{"role":"user","content":[{"type":"image_url", "image_url":{"url":"https://example.com/image.png"}}]}]})).await;
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let response = router.route_chat(None, &tenant, Arc::new(chat), CARD).await;
+        if encode {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(placement::refusal_reason(&response)
+                .expect("missing role")
+                .contains("encode"));
+        } else {
+            assert_chat_error(response, "thinking_disabled_not_supported").await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_chat_validation_error_cannot_hide_a_missing_grpc_role() {
     use crate::middleware::ReportedRefusal;
 

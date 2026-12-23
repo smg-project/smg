@@ -293,7 +293,7 @@ impl GrpcRouter {
             Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
             Err(err) => self
                 .pipeline
-                .check_chat_validation_scope(Some(tenant_meta), served, &body)
+                .check_chat_validation_scope(tenant_meta, served, &body, &self.shared_components)
                 .and_then(|()| Err(openai_protocol::validated::validation_error_response(&err))),
         };
         if let Err(refusal) = result {
