@@ -50,6 +50,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         load_sink: None,
         wake: None,
         avail: &parking_lot::Mutex::new(()),
+        incarnation: AtomicU64::new(0),
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -92,6 +93,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         load_sink: None,
         wake: None,
         avail: &parking_lot::Mutex::new(()),
+        incarnation: AtomicU64::new(0),
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let _ = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -135,7 +137,7 @@ async fn purged_roster_and_signalled_shutdown_suppress_contact_and_run_sink_clea
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let Subscribed::Stream(stream) = subscribe_with_deadline(
             client.as_ref(),
-            0,
+            (0, 0),
             SubscriptionKind::Events,
             None,
             None,

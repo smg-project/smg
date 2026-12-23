@@ -802,6 +802,9 @@ It builds the protocol and the clients, and no part of the controller.
   Each frame then goes by the profile that decides its request.
   A key ring's frame states its key's place, and a prefix ring's frame states its heads' places at that profile's depth.
 
+- A `single` binding's canary may read a hash ring by a place of its own.
+  Its frame carries those places in `DecideRequest.canary_ring_positions`, and an older gateway that omits them falls back to the canary stage's own ring.
+
 - A realtime session's set-up is asked as a `single` request of its model, with the same wait.
   Its lease is dispatched at the set-up and ends with the session, with no outcome.
   A shed or a queue is the set-up's answer.

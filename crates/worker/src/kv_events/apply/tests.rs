@@ -1513,6 +1513,7 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
             unknown_before: 0,
         }),
         load: None,
+        publisher_incarnation: 0,
     };
     let live_batch = KvEventBatch {
         sequence_number: 2,
@@ -1521,6 +1522,7 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
         dp_rank: Some(0),
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
     };
 
     metrics::with_local_recorder(&recorder, || {
