@@ -201,13 +201,8 @@ impl Memberships {
     }
 }
 
-fn add_copies(
-    extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
-    hash: SequenceHash,
-    group: u32,
-    more: u8,
-) {
-    let extra = extra_copies.entry((hash, group as u8)).or_insert(0);
+fn add_copies(map: &mut KeyedMap<(SequenceHash, u8), u8>, hash: SequenceHash, g: u32, more: u8) {
+    let extra = map.entry((hash, g as u8)).or_insert(0);
     *extra = extra.saturating_add(more).min(COPIES_CAP - 1);
 }
 

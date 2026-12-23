@@ -1066,3 +1066,741 @@ fn removing_one_group_keeps_other_groups_unnamed_store_deferred_at_pending_cap()
     assert_eq!(view.dropped_blocks(), dropped_after_rename + 1);
     assert_eq!(view.retained_blocks(), 5);
 }
+
+#[test]
+fn single_removal_preserves_surviving_deferred_copy_at_pending_cap() {
+    let both: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    let prefixes2 = request_prefix_hashes(&compute_request_content_hashes(&both, 4));
+    let third_chain: Vec<u32> = TOKENS.iter().chain(THIRD.iter()).copied().collect();
+    let prefixes3 = request_prefix_hashes(&compute_request_content_hashes(&third_chain, 4));
+
+    let indexer = KvIndex::chain();
+    let w = indexer.intern_worker("http://w:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(1, None, &TOKENS),
+            group_store(1, Some("mamba"), None, &[1]),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    fill_pending_to_cap(1, "mamba", None, 1_000_000, w, &indexer, &mut wb);
+    let view = wb.groups.clone().expect("group view");
+    let dropped0 = view.dropped_blocks();
+
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[2]),
+            group_store(1, Some("mamba"), None, &[2]),
+            removal_in(1, 2),
+            main_store_event(2, Some(1), &SECOND),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped0 + 1);
+    assert_eq!(view.cap(&prefixes2, 2, 4), Cap { depth: 2, by: None });
+
+    apply_events(&[removal_in(1, 2)], w, &indexer, &mut wb);
+    assert_eq!(
+        view.cap(&prefixes2, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+
+    let dropped1 = view.dropped_blocks();
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[3]),
+            group_store(1, Some("mamba"), None, &[3]),
+            removal_in(1, 3),
+            removal_in(1, 3),
+            main_store_event(3, Some(1), &THIRD),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped1 + 2);
+    assert_eq!(
+        view.cap(&prefixes3, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+
+    let mut dup_remove = removed_event(4);
+    dup_remove.block_hashes = vec![4, 4];
+    dup_remove.group_idx = Some(1);
+    let dropped2 = view.dropped_blocks();
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[4]),
+            group_store(1, Some("mamba"), None, &[4]),
+            remove_event(dup_remove),
+            main_store_event(4, Some(1), &SECOND),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped2 + 2);
+    assert_eq!(
+        view.cap(&prefixes2, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+
+    let mut over_cap = Vec::with_capacity(usize::from(COPIES_CAP) + 4);
+    over_cap.push(main_store_event(50, None, &TOKENS));
+    for _ in 0..(usize::from(COPIES_CAP) + 2) {
+        over_cap.push(group_store(1, Some("mamba"), None, &[50]));
+    }
+    over_cap.push(removal_in(1, 50));
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(&over_cap, w2, &indexer, &mut wb2);
+    let view2 = wb2.groups.clone().expect("group view");
+    for _ in 0..(COPIES_CAP - 2) {
+        apply_events(&[removal_in(1, 50)], w2, &indexer, &mut wb2);
+        assert_eq!(view2.retained_blocks(), 1);
+    }
+    apply_events(&[removal_in(1, 50)], w2, &indexer, &mut wb2);
+    assert_eq!(view2.retained_blocks(), 0);
+}
+
+#[test]
+fn later_full_attention_declaration_does_not_reclassify_earlier_group_removal() {
+    let cleared = || KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    };
+    let foreign_cleared = || KvCacheEvent {
+        event_id: 2,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared {
+            ownership: Some("kvcr".to_string()),
+        })),
+    };
+    let full_g1 = |hash: i64, parent: Option<i64>, tokens: &[u32]| {
+        let mut s = stored_event(hash, tokens);
+        s.parent_block_hash = parent;
+        s.group_idx = Some(1);
+        s.kv_cache_spec_kind = Some("full_attention".to_string());
+        store_event(s)
+    };
+    let kindless_g1 = |hash: i64, tokens: &[u32]| {
+        let mut s = stored_event(hash, tokens);
+        s.group_idx = Some(1);
+        store_event(s)
+    };
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(1, None, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    apply_events(
+        &[removal_in(1, 1), full_g1(2, Some(1), &SECOND)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert!(wb.blocks.contains_key(SequenceHash::from(1i64)));
+    assert!(wb.blocks.contains_key(SequenceHash::from(2i64)));
+    assert_eq!(wb.counters.parentless_stores, 0);
+    assert_eq!(wb.counters.group_removals, 1);
+    assert_eq!(wb.groups.as_ref().unwrap().retained_blocks(), 0);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(10, None, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[10]),
+        ],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    apply_events(
+        &[
+            kindless_g1(11, &SECOND),
+            removal_in(1, 10),
+            full_g1(12, Some(10), &THIRD),
+        ],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(wb2.blocks.len(), 3);
+    assert_eq!(wb2.counters.parentless_stores, 0);
+    assert_eq!(wb2.counters.group_removals, 1);
+
+    let w3 = indexer.intern_worker("http://w3:8000").unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(20, None, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[20]),
+        ],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    let mut foreign_kindless = stored_event(21, &SECOND);
+    foreign_kindless.group_idx = Some(1);
+    foreign_kindless.ownership = Some("kvcr".to_string());
+    apply_events(
+        &[store_event(foreign_kindless), full_g1(22, None, &THIRD)],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert_eq!(wb3.blocks.len(), 2);
+    assert_eq!(wb3.counters.foreign_owner, 1);
+
+    let w4 = indexer.intern_worker("http://w4:8000").unwrap();
+    let mut wb4 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(30, None, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[30]),
+        ],
+        w4,
+        &indexer,
+        &mut wb4,
+    );
+    apply_events(
+        &[
+            group_store(1, Some("sliding_window"), Some(64), &[30]),
+            cleared(),
+            kindless_g1(31, &SECOND),
+            foreign_cleared(),
+            full_g1(32, None, &THIRD),
+        ],
+        w4,
+        &indexer,
+        &mut wb4,
+    );
+    assert_eq!(wb4.blocks.len(), 2);
+    assert_eq!(wb4.counters.group_stores, 2);
+    assert_eq!(wb4.counters.foreign_owner, 1);
+
+    let w5 = indexer.intern_worker("http://w5:8000").unwrap();
+    let mut wb5 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(40, None, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[40]),
+        ],
+        w5,
+        &indexer,
+        &mut wb5,
+    );
+    apply_events(
+        &[
+            kindless_g1(41, &SECOND),
+            cleared(),
+            full_g1(42, None, &THIRD),
+        ],
+        w5,
+        &indexer,
+        &mut wb5,
+    );
+    assert_eq!(wb5.blocks.len(), 1);
+    assert_eq!(wb5.counters.group_stores, 2);
+}
+
+#[test]
+fn late_created_view_flushes_queued_claim_on_lingering_block_and_tracks_unseen() {
+    let prefixes_third = request_prefix_hashes(&compute_request_content_hashes(&THIRD, 4));
+    let cleared = || KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    };
+
+    let run = |combined: bool| {
+        let indexer = KvIndex::chain();
+        let w = indexer.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(&[main_store_event(1, None, &TOKENS)], w, &indexer, &mut wb);
+        apply_events(
+            &[
+                main_store_event(2, None, &SECOND),
+                group_store(1, Some("mamba"), None, &[2]),
+                removal_in(0, 2),
+            ],
+            w,
+            &indexer,
+            &mut wb,
+        );
+        let handoff = [group_store(2, Some("mamba"), None, &[2]), removal_in(1, 2)];
+        if combined {
+            apply_events(&handoff, w, &indexer, &mut wb);
+        } else {
+            for ev in &handoff {
+                apply_events(std::slice::from_ref(ev), w, &indexer, &mut wb);
+            }
+        }
+        apply_events(
+            &[
+                cleared(),
+                main_store_event(3, None, &THIRD),
+                group_store(1, Some("mamba"), None, &[3]),
+            ],
+            w,
+            &indexer,
+            &mut wb,
+        );
+        let view = wb.groups.clone().expect("group view");
+        view.cap(&prefixes_third, 1, 4)
+    };
+
+    let combined = run(true);
+    assert_eq!(combined, run(false));
+    assert_eq!(
+        combined,
+        Cap {
+            depth: 0,
+            by: Some(2)
+        }
+    );
+
+    let indexer = KvIndex::chain();
+    let w = indexer.intern_worker("http://w:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(&[main_store_event(1, None, &TOKENS)], w, &indexer, &mut wb);
+    apply_events(
+        &[group_store(1, Some("mamba"), None, &[999_999])],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    fill_pending_to_cap(1, "mamba", None, 1_000_000, w, &indexer, &mut wb);
+    let view = wb.groups.clone().expect("group view");
+
+    apply_events(
+        &[
+            main_store_event(2, Some(1), &SECOND),
+            main_store_event(3, None, &THIRD),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.unnamed_blocks(), 1);
+    let dropped0 = view.dropped_blocks();
+
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[2]),
+            removal_in(0, 2),
+            main_store_event(2, None, &SECOND),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped0);
+    assert_eq!(view.retained_blocks(), 1);
+
+    apply_events(&[removal_in(0, 1)], w, &indexer, &mut wb);
+    let dropped1 = view.dropped_blocks();
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[1]),
+            group_store(2, Some("mamba"), None, &[1]),
+            removal_in(2, 1),
+            main_store_event(1, None, &TOKENS),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped1 + 1);
+    assert_eq!(view.retained_blocks(), 2);
+
+    let mut dup_main_remove = removed_event(3);
+    dup_main_remove.block_hashes = vec![3, 3];
+    dup_main_remove.group_idx = Some(0);
+    apply_events(&[remove_event(dup_main_remove)], w, &indexer, &mut wb);
+    let dropped2 = view.dropped_blocks();
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[3]),
+            group_store(2, Some("mamba"), None, &[3]),
+            removal_in(2, 3),
+            main_store_event(3, None, &THIRD),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped2 + 1);
+    assert_eq!(view.retained_blocks(), 3);
+
+    apply_events(
+        &[
+            main_store_event(4, None, &TOKENS),
+            group_store(1, Some("mamba"), None, &[4]),
+            removal_in(0, 4),
+            cleared(),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    fill_pending_to_cap(1, "mamba", None, 2_000_000, w, &indexer, &mut wb);
+    let dropped3 = view.dropped_blocks();
+    apply_events(
+        &[
+            group_store(1, Some("mamba"), None, &[4]),
+            group_store(2, Some("mamba"), None, &[4]),
+            removal_in(2, 4),
+            main_store_event(4, None, &TOKENS),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(view.dropped_blocks(), dropped3 + 1);
+    assert_eq!(view.retained_blocks(), 1);
+}
+
+#[test]
+fn segment_width_scan_uses_ordered_classifications_per_clear_segment() {
+    let wide32: Vec<u32> = (0..32).collect();
+    let cleared = || KvCacheEvent {
+        event_id: 1,
+        data: Some(kv_cache_event::Data::Cleared(KvCacheCleared::default())),
+    };
+    let main_w = |group: u32, hash: i64, width: i32, tokens: &[u32]| {
+        let mut s = stored_width(hash, width, tokens, None);
+        s.group_idx = Some(group);
+        s.kv_cache_spec_kind = Some("full_attention".to_string());
+        store_event(s)
+    };
+    let state_w = |group: u32, hash: i64, width: i32| {
+        let mut ev = group_store(group, Some("mamba"), None, &[hash]);
+        if let Some(kv_cache_event::Data::Stored(s)) = &mut ev.data {
+            s.blocks[0].block_size = width;
+        }
+        ev
+    };
+    let kindless_w = |group: u32, hash: i64, width: i32, tokens: &[u32]| {
+        let mut s = stored_width(hash, width, tokens, None);
+        s.group_idx = Some(group);
+        store_event(s)
+    };
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb1 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_w(0, 1, 4, &TOKENS),
+            state_w(1, 1, 4),
+            state_w(2, 10, 32),
+            kindless_w(2, 11, 32, &wide32),
+            cleared(),
+            main_w(2, 2, 4, &SECOND),
+        ],
+        w1,
+        &indexer,
+        &mut wb1,
+    );
+    let view1 = wb1.groups.clone().expect("group view");
+    assert_eq!(wb1.counters.sub_block_stores, 0);
+    assert!(view1.knows(1));
+    assert!(view1.knows(2));
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_w(0, 1, 4, &TOKENS),
+            main_w(2, 2, 4, &SECOND),
+            state_w(1, 1, 4),
+            state_w(2, 10, 32),
+            kindless_w(2, 11, 32, &wide32),
+        ],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(wb2.counters.sub_block_stores, 0);
+    assert!(wb2.groups.as_ref().unwrap().knows(1));
+
+    let w3 = indexer.intern_worker("http://w3:8000").unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    apply_events(
+        &[main_w(0, 1, 4, &TOKENS), state_w(2, 1, 4)],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    apply_events(
+        &[
+            state_w(1, 1, 4),
+            main_w(2, 2, 4, &SECOND),
+            kindless_w(2, 11, 32, &wide32),
+        ],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert_eq!(wb3.counters.sub_block_stores, 1);
+    assert!(!wb3.groups.as_ref().unwrap().knows(1));
+    assert_eq!(wb3.block_of_record(), Some(32));
+
+    let w4 = indexer.intern_worker("http://w4:8000").unwrap();
+    let mut wb4 = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_w(0, 1, 4, &TOKENS),
+            state_w(1, 1, 4),
+            state_w(2, 10, 32),
+            kindless_w(2, 11, 32, &wide32),
+            main_w(2, 2, 4, &SECOND),
+        ],
+        w4,
+        &indexer,
+        &mut wb4,
+    );
+    assert_eq!(wb4.counters.sub_block_stores, 0);
+    assert!(wb4.groups.as_ref().unwrap().knows(1));
+    assert_eq!(wb4.block_of_record(), Some(4));
+}
+
+#[test]
+fn unnamed_duplicate_stores_honor_copies_cap_and_match_split_batches() {
+    let both: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    let prefixes2 = request_prefix_hashes(&compute_request_content_hashes(&both, 4));
+    let cap = usize::from(COPIES_CAP);
+
+    let run = |setup: &[KvCacheEvent], batch: &[KvCacheEvent], combined: bool| {
+        let indexer = KvIndex::chain();
+        let w = indexer.intern_worker("http://w:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(setup, w, &indexer, &mut wb);
+        if combined {
+            apply_events(batch, w, &indexer, &mut wb);
+        } else {
+            for ev in batch {
+                apply_events(std::slice::from_ref(ev), w, &indexer, &mut wb);
+            }
+        }
+        let view = wb.groups.clone().expect("group view");
+        let state = (
+            view.pending_blocks(),
+            view.retained_blocks(),
+            view.cap(&prefixes2, 2, 4),
+        );
+        (indexer, w, wb, view, state)
+    };
+
+    let base = [
+        main_store_event(1, None, &TOKENS),
+        group_store(1, Some("mamba"), None, &[1]),
+    ];
+
+    let mut batch16 = Vec::with_capacity(2 * cap + cap + 1);
+    for _ in 0..(2 * cap) {
+        batch16.push(group_store(1, Some("mamba"), None, &[2]));
+    }
+    for _ in 0..cap {
+        batch16.push(removal_in(1, 2));
+    }
+    batch16.push(main_store_event(2, Some(1), &SECOND));
+    let (_, _, _, _, combined16) = run(&base, &batch16, true);
+    let (_, _, _, _, split16) = run(&base, &batch16, false);
+    assert_eq!(combined16, split16);
+    assert_eq!(
+        combined16,
+        (
+            0,
+            1,
+            Cap {
+                depth: 1,
+                by: Some(1)
+            }
+        )
+    );
+
+    let mut batch10 = Vec::with_capacity(cap + 4);
+    for _ in 0..(cap + 2) {
+        batch10.push(group_store(1, Some("mamba"), None, &[2]));
+    }
+    batch10.push(removal_in(1, 2));
+    batch10.push(main_store_event(2, Some(1), &SECOND));
+    let (ix_c, w_c, mut wb_c, view_c, combined10) = run(&base, &batch10, true);
+    let (ix_s, w_s, mut wb_s, view_s, split10) = run(&base, &batch10, false);
+    assert_eq!(combined10, split10);
+    assert_eq!(combined10, (0, 2, Cap { depth: 2, by: None }));
+    for _ in 0..(cap - 2) {
+        apply_events(&[removal_in(1, 2)], w_c, &ix_c, &mut wb_c);
+        apply_events(&[removal_in(1, 2)], w_s, &ix_s, &mut wb_s);
+        assert_eq!(view_c.cap(&prefixes2, 2, 4), Cap { depth: 2, by: None });
+        assert_eq!(view_s.cap(&prefixes2, 2, 4), Cap { depth: 2, by: None });
+    }
+    apply_events(&[removal_in(1, 2)], w_c, &ix_c, &mut wb_c);
+    apply_events(&[removal_in(1, 2)], w_s, &ix_s, &mut wb_s);
+    assert_eq!(
+        view_c.cap(&prefixes2, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+    assert_eq!(view_c.cap(&prefixes2, 2, 4), view_s.cap(&prefixes2, 2, 4));
+
+    let mut pre_pending = base.to_vec();
+    for _ in 0..cap {
+        pre_pending.push(group_store(1, Some("mamba"), None, &[2]));
+    }
+    let mut batch2 = Vec::with_capacity(cap + 3);
+    batch2.push(group_store(1, Some("mamba"), None, &[2]));
+    batch2.push(group_store(1, Some("mamba"), None, &[2]));
+    for _ in 0..cap {
+        batch2.push(removal_in(1, 2));
+    }
+    batch2.push(main_store_event(2, Some(1), &SECOND));
+    let (_, _, _, _, combined_pre) = run(&pre_pending, &batch2, true);
+    let (_, _, _, _, split_pre) = run(&pre_pending, &batch2, false);
+    assert_eq!(combined_pre, split_pre);
+    assert_eq!(
+        combined_pre,
+        (
+            0,
+            1,
+            Cap {
+                depth: 1,
+                by: Some(1)
+            }
+        )
+    );
+}
+
+#[test]
+fn unnamed_duplicate_stores_at_pending_cap_honor_copies_cap_bounds() {
+    let both: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    let prefixes2 = request_prefix_hashes(&compute_request_content_hashes(&both, 4));
+    let third_chain: Vec<u32> = TOKENS.iter().chain(THIRD.iter()).copied().collect();
+    let prefixes3 = request_prefix_hashes(&compute_request_content_hashes(&third_chain, 4));
+    let cap = usize::from(COPIES_CAP);
+
+    let indexer = KvIndex::chain();
+    let w = indexer.intern_worker("http://w:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_event(1, None, &TOKENS),
+            group_store(1, Some("mamba"), None, &[1]),
+        ],
+        w,
+        &indexer,
+        &mut wb,
+    );
+    fill_pending_to_cap(1, "mamba", None, 1_000_000, w, &indexer, &mut wb);
+    let view = wb.groups.clone().expect("group view");
+
+    let dropped0 = view.dropped_blocks();
+    let mut batch16 = Vec::with_capacity(3 * cap + 1);
+    for _ in 0..(2 * cap) {
+        batch16.push(group_store(1, Some("mamba"), None, &[2]));
+    }
+    for _ in 0..cap {
+        batch16.push(removal_in(1, 2));
+    }
+    batch16.push(main_store_event(2, Some(1), &SECOND));
+    apply_events(&batch16, w, &indexer, &mut wb);
+    assert_eq!(view.dropped_blocks(), dropped0 + (2 * cap) as u64);
+    assert_eq!(
+        view.cap(&prefixes2, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+
+    let dropped1 = view.dropped_blocks();
+    let mut batch10 = Vec::with_capacity(cap + 4);
+    for _ in 0..(cap + 2) {
+        batch10.push(group_store(1, Some("mamba"), None, &[3]));
+    }
+    batch10.push(removal_in(1, 3));
+    batch10.push(main_store_event(3, Some(1), &THIRD));
+    apply_events(&batch10, w, &indexer, &mut wb);
+    assert_eq!(view.dropped_blocks(), dropped1 + 3);
+    assert_eq!(view.cap(&prefixes3, 2, 4), Cap { depth: 2, by: None });
+    for _ in 0..(cap - 2) {
+        apply_events(&[removal_in(1, 3)], w, &indexer, &mut wb);
+        assert_eq!(view.cap(&prefixes3, 2, 4), Cap { depth: 2, by: None });
+    }
+    apply_events(&[removal_in(1, 3)], w, &indexer, &mut wb);
+    assert_eq!(
+        view.cap(&prefixes3, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+
+    let dropped2 = view.dropped_blocks();
+    let mut dup_remove = removed_event(4);
+    dup_remove.block_hashes = vec![4; cap];
+    dup_remove.group_idx = Some(1);
+    let mut batch_dup = Vec::with_capacity(2 * cap + 2);
+    for _ in 0..(2 * cap) {
+        batch_dup.push(group_store(1, Some("mamba"), None, &[4]));
+    }
+    batch_dup.push(remove_event(dup_remove));
+    batch_dup.push(main_store_event(4, Some(1), &SECOND));
+    apply_events(&batch_dup, w, &indexer, &mut wb);
+    assert_eq!(view.dropped_blocks(), dropped2 + (2 * cap) as u64);
+    assert_eq!(
+        view.cap(&prefixes2, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+
+    let existing = 1_000_000i64;
+    let fill_existing: Vec<_> = (0..(cap - 1))
+        .map(|_| group_store(1, Some("mamba"), None, &[existing]))
+        .collect();
+    apply_events(&fill_existing, w, &indexer, &mut wb);
+    let dropped3 = view.dropped_blocks();
+    let mut batch_existing = Vec::with_capacity(cap + 3);
+    batch_existing.push(group_store(1, Some("mamba"), None, &[existing]));
+    batch_existing.push(group_store(1, Some("mamba"), None, &[existing]));
+    for _ in 0..cap {
+        batch_existing.push(removal_in(1, existing));
+    }
+    batch_existing.push(main_store_event(existing, Some(1), &SECOND));
+    apply_events(&batch_existing, w, &indexer, &mut wb);
+    assert_eq!(view.dropped_blocks(), dropped3);
+    assert_eq!(
+        view.cap(&prefixes2, 2, 4),
+        Cap {
+            depth: 1,
+            by: Some(1)
+        }
+    );
+}
