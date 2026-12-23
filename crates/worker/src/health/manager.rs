@@ -2915,7 +2915,7 @@ impl WorkerManager {
         let mut workers = worker_registry.get_all();
         workers.sort_by(|a, b| a.url().cmp(b.url()));
 
-        let now = std::time::Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let (mut loads, mut rank_count) = (Vec::new(), 0);
         for worker in workers {
             if model_id.is_some_and(|model| !worker.supports_model(model)) {
