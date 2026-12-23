@@ -3052,13 +3052,6 @@ fn sync_unwind_expiry(
     (synced, applied)
 }
 
-#[cold]
-fn latch_all(known: &[Known]) {
-    for k in known {
-        k.load_limits.latched();
-    }
-}
-
 fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
     while let Some(&(at, key)) = expiries.first() {
         let current = workers.get(&key).map(|h| h.valid_through);
@@ -4443,7 +4436,7 @@ impl Admitted {
                     Ok(res) => res,
                     Err(panic) => {
                         sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
-                        latch_all(known);
+                        self.latch_unwound(known, reopened || step_reopened);
                         resume_unwind(panic);
                     }
                 };
@@ -4463,12 +4456,20 @@ impl Admitted {
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
             }
-            reopened |=
-                self.restate_expired(known, (workers, expiries, retry), now_micros, payloads);
+            self.restate_expired(
+                known,
+                (workers, expiries, retry),
+                now_micros,
+                (&mut reopened, payloads),
+            );
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
-            reopened |=
-                self.restate_expired(known, (workers, expiries, retry), now_micros, payloads);
+            self.restate_expired(
+                known,
+                (workers, expiries, retry),
+                now_micros,
+                (&mut reopened, payloads),
+            );
             next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
@@ -4522,7 +4523,8 @@ impl Admitted {
                             through = through.min(keep);
                             continue;
                         }
-                        latch_all(known);
+                        let rebound = deferred.as_ref().is_some_and(|(_, woke)| **woke);
+                        self.latch_unwound(known, rebound || reopened || step_reopened);
                         resume_unwind(panic);
                     }
                 };
@@ -4553,7 +4555,7 @@ impl Admitted {
         for key in cleared {
             retry.remove(&key);
         }
-        self.latched_with_deadline(known, through);
+        let later = self.latched_with_deadline(known, through);
         let woke = reopened | self.takes_owed();
         let ret = if let Some((_, deferred_reopened)) = deferred {
             *deferred_reopened |= woke;
@@ -4562,6 +4564,9 @@ impl Admitted {
             woke
         };
         self.say_edges(known, ret, first_panic, payloads);
+        if later {
+            self.valid_through.store(through, Release);
+        }
         ret
     }
 
@@ -4574,8 +4579,8 @@ impl Admitted {
             &mut RetryMap,
         ),
         now_micros: u64,
-        payloads: &mut DeferredPayloads,
-    ) -> bool {
+        (reopened, payloads): (&mut bool, &mut DeferredPayloads),
+    ) {
         struct ZeroExpiries<'a> {
             expiries: &'a mut BTreeSet<(u64, Key)>,
             keys: Vec<Key>,
@@ -4588,7 +4593,6 @@ impl Admitted {
             }
         }
 
-        let mut reopened = false;
         let mut zeros = ZeroExpiries {
             expiries,
             keys: Vec::new(),
@@ -4623,7 +4627,7 @@ impl Admitted {
                             u64::MAX,
                             &self.valid_through,
                         );
-                        latch_all(known);
+                        self.latch_unwound(known, *reopened || step_reopened);
                         resume_unwind(panic);
                     }
                 };
@@ -4632,14 +4636,14 @@ impl Admitted {
                 } else if until != u64::MAX {
                     zeros.expiries.insert((until, key));
                 }
-                reopened |= step_reopened;
+                *reopened |= step_reopened;
             }
         }
         drop(zeros);
-        reopened
     }
 
-    fn latched_with_deadline(&self, known: &[Known], next: u64) {
+    /// Lowers the deadline before latching. On `true` the caller raises it after logging the edges.
+    fn latched_with_deadline(&self, known: &[Known], next: u64) -> bool {
         let cur = self.valid_through.load(Relaxed);
         if next < cur {
             self.valid_through.store(next, Release);
@@ -4651,9 +4655,16 @@ impl Admitted {
             #[cfg(test)]
             tests::run_after_latch_step();
         }
-        if next > cur {
-            self.valid_through.store(next, Release);
+        next > cur
+    }
+
+    /// Latches, then owes the waiters the wake that a pass which unwinds cannot return.
+    #[cold]
+    fn latch_unwound(&self, known: &[Known], woke: bool) {
+        for known in known {
+            known.load_limits.latched();
         }
+        self.owes.0.fetch_or(woke, SeqCst);
     }
 
     /// Keep the restate lock through logging to preserve transition order.
@@ -4774,7 +4785,7 @@ impl Admitted {
                         Ok(res) => res,
                         Err(panic) => {
                             sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
-                            latch_all(known);
+                            self.latch_unwound(known, reopened_for_waiters || step_reopened);
                             resume_unwind(panic);
                         }
                     };
@@ -4793,9 +4804,12 @@ impl Admitted {
         } else {
             before
         };
-        self.latched_with_deadline(known, next);
+        let later = self.latched_with_deadline(known, next);
         let woke = reopened_for_waiters | self.takes_owed();
         self.say_edges(known, woke, None, defer.sink());
+        if later {
+            self.valid_through.store(next, Release);
+        }
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);

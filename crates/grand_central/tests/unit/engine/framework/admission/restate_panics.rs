@@ -7272,14 +7272,17 @@ async fn decode_only_publication_with_expired_prefill_does_not_expose_mid_pass_o
     let hook_admitted = Arc::clone(&admitted);
     let hook_limits = Arc::clone(&limits);
     let saw_mid_pass = Arc::new(AtomicBool::new(false));
+    let saw_candidate = Arc::new(AtomicBool::new(false));
     let saw_owed = Arc::new(AtomicBool::new(false));
     let booked_expired = Arc::new(AtomicBool::new(false));
     let mid_flag = Arc::clone(&saw_mid_pass);
+    let cand_flag = Arc::clone(&saw_candidate);
     let owed_flag = Arc::clone(&saw_owed);
     let booked_flag = Arc::clone(&booked_expired);
     super::after_restated(move || {
         look::at_the_look(move || {
             mid_flag.store(true, SeqCst);
+            cand_flag.store(hook_limits.candidate(Part::default()), SeqCst);
             let owed = hook_admitted.takes_owed();
             owed_flag.store(owed, SeqCst);
             if owed {
@@ -7298,6 +7301,10 @@ async fn decode_only_publication_with_expired_prefill_does_not_expose_mid_pass_o
         "restate_expired must run prefill after decode-only publication"
     );
     assert!(
+        saw_candidate.load(SeqCst),
+        "decode-only publication must reopen decode before restate_expired runs"
+    );
+    assert!(
         !saw_owed.load(SeqCst),
         "decode-only publication must not expose takes_owed() before restate_expired removes expired prefill"
     );
@@ -7305,6 +7312,7 @@ async fn decode_only_publication_with_expired_prefill_does_not_expose_mid_pass_o
         !booked_expired.load(SeqCst),
         "mid-pass wake must not book a FIFO pair against expired prefill capacity"
     );
+    limits.waits(false);
     assert!(
         !limits.open(),
         "expired prefill must keep pair latch closed"
@@ -7520,4 +7528,351 @@ fn non_join_edge_log_panic_still_latches_later_admission_and_preserves_owed_wake
         admitted.takes_owed(),
         "non-join edge log unwind must preserve the reopened wake in owes"
     );
+}
+
+fn unstated_window_rule() -> LoadLimitRule {
+    LoadLimitRule {
+        capacity: Some(OwnLimit::RunningWindow),
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    }
+}
+
+fn sends_rule() -> LoadLimitRule {
+    load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, None)
+}
+
+/// `adm_a` only counts under `rules_a`; `adm_b` enforces `rule_b`, so its waiters take a wake.
+fn counting_beside_enforcing(
+    admitted: &mut Admitted,
+    rules_a: Vec<LoadLimitRule>,
+    rule_b: LoadLimitRule,
+) -> [Arc<LoadLimits>; 2] {
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    admitted.admit("adm_a", (i32::MIN, -1), rules_a, COUNT_ONLY, [0]);
+    admitted.admit("adm_b", (i32::MIN, -1), vec![rule_b], enforce, [1]);
+    [0, 1].map(|at| admitted.load_limits(at, MODEL).expect("admitted"))
+}
+
+fn pushed_monitor(workers: [&Arc<dyn Worker>; 2]) -> Arc<WorkerMonitor> {
+    let registry = Arc::new(WorkerRegistry::new());
+    for worker in workers {
+        assert!(registry.register(Arc::clone(worker)).is_some());
+    }
+    let sink = Arc::new(IncrementalSink);
+    Arc::new(WorkerMonitor::with_sink(registry, sink, 60, false, false))
+}
+
+fn takes_incremental_pass(admitted: &Admitted, loads: &LoadSnapshot) -> bool {
+    let cursor = admitted.kept.lock().last_cursor;
+    loads.changed_since(cursor).is_some()
+}
+
+fn deferred_warn_unwind_leaves_reopened_wake_owed(sweep: bool) {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let worker = ready_worker(&url_of(0), MODEL);
+    worker.set_status(WorkerStatus::NotReady);
+    let mut admitted = Admitted::new(2);
+    let [limits_a, limits_b] =
+        counting_beside_enforcing(&mut admitted, vec![unstated_window_rule()], sends_rule());
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    admitted.staffed(&limits_a, 0, (&list, &ids, None), None, &clock, t0);
+    admitted.staffed(&limits_b, 0, (&list, &ids, None), None, &clock, t0);
+    assert!(!limits_b.open());
+    limits_b.waits(true);
+    assert!(!admitted.takes_owed());
+
+    worker.set_status(WorkerStatus::Ready);
+    let t10 = t0 + Duration::from_millis(10);
+    let unwound = with_panic_on_no_window(|| {
+        if sweep {
+            let _ = admitted.swept(&clock, t10);
+        } else {
+            let target = Target {
+                id: ids[0],
+                dp_rank: 0,
+                ..Target::default()
+            };
+            let _ = admitted.restated_of(&target, &clock, t10);
+        }
+    });
+    assert!(unwound, "adm_a's warn_of_no_window must unwind the pass");
+    limits_b.waits(false);
+    assert!(
+        limits_b.open(),
+        "adm_b's latch must be updated before the pass rethrows"
+    );
+    assert!(
+        admitted.takes_owed(),
+        "a non-join pass that unwinds must leave adm_b's reopened wake owed"
+    );
+}
+
+#[test]
+fn sweep_deferred_warn_unwind_leaves_reopened_wake_owed() {
+    deferred_warn_unwind_leaves_reopened_wake_owed(true);
+}
+
+#[test]
+fn targeted_deferred_warn_unwind_leaves_reopened_wake_owed() {
+    deferred_warn_unwind_leaves_reopened_wake_owed(false);
+}
+
+#[test]
+fn targeted_deferred_warn_unwind_leaves_earlier_workers_wake_owed() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let warned = ready_worker(&url_of(0), MODEL);
+    let waited = ready_worker(&url_of(1), MODEL);
+    warned.set_status(WorkerStatus::NotReady);
+    waited.set_status(WorkerStatus::NotReady);
+    let mut admitted = Admitted::new(2);
+    let [limits_a, limits_b] =
+        counting_beside_enforcing(&mut admitted, vec![unstated_window_rule()], sends_rule());
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&warned)]);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&waited)]);
+    let (ids_a, ids_b) = ([worker_id(&*warned)], [worker_id(&*waited)]);
+    admitted.staffed(&limits_a, 0, (&list_a, &ids_a, None), None, &clock, t0);
+    admitted.staffed(&limits_b, 0, (&list_b, &ids_b, None), None, &clock, t0);
+    assert!(!limits_b.open());
+    limits_b.waits(true);
+    assert!(!admitted.takes_owed());
+
+    warned.set_status(WorkerStatus::Ready);
+    waited.set_status(WorkerStatus::Ready);
+    let target = Target {
+        id: ids_b[0],
+        dp_rank: 0,
+        pair: Some(Pair {
+            decode_id: ids_a[0],
+            decode_dp_rank: 0,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    let unwound = with_panic_on_no_window(|| {
+        let _ = admitted.restated_of(&target, &clock, t0 + Duration::from_millis(10));
+    });
+    assert!(
+        unwound,
+        "the decode worker's warn_of_no_window must unwind behind the first worker's restate"
+    );
+    limits_b.waits(false);
+    assert!(limits_b.open());
+    assert!(
+        admitted.takes_owed(),
+        "the wake of the worker restated first must stay owed when the next restate unwinds"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn incremental_visit_deferred_warn_unwind_leaves_reopened_wake_owed() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let shared = ready_worker(&url_of(0), MODEL);
+    let other = ready_worker(&url_of(1), MODEL);
+    shared.set_status(WorkerStatus::NotReady);
+    let monitor = pushed_monitor([&shared, &other]);
+    let mut admitted = Admitted::new(2);
+    let [limits_a, limits_b] =
+        counting_beside_enforcing(&mut admitted, vec![unstated_window_rule()], sends_rule());
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&shared)]);
+    let ids = [worker_id(&*shared)];
+    admitted.staffed(&limits_a, 0, (&list, &ids, None), None, &clock, t0);
+    admitted.staffed(&limits_b, 0, (&list, &ids, None), None, &clock, t0);
+    monitor.apply_pushed_load(&other, 0, &QueuedSample(0), t0);
+    monitor.flush_pushed_for_test();
+    assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t0), 0);
+    assert!(!limits_b.open());
+    limits_b.waits(true);
+    assert!(!admitted.takes_owed());
+
+    let t10 = t0 + Duration::from_millis(10);
+    shared.set_status(WorkerStatus::Ready);
+    monitor.apply_pushed_load(&shared, 0, &QueuedSample(0), t10);
+    monitor.flush_pushed_for_test();
+    let s10 = monitor.load_snapshot();
+    assert!(takes_incremental_pass(&admitted, &s10));
+    let unwound = with_panic_on_no_window(|| {
+        let _ = admitted.reported(&s10, &clock, t10);
+    });
+    assert!(unwound, "adm_a's warn_of_no_window must unwind the visit");
+    limits_b.waits(false);
+    assert!(limits_b.open());
+    assert!(
+        admitted.takes_owed(),
+        "an incremental visit that unwinds must leave adm_b's reopened wake owed"
+    );
+}
+
+/// The expired worker's restate unwinds in `restate_expired`, behind the visit of a publication.
+/// `adm_b`'s room comes from the visited worker, or from the expired one that turns ready.
+fn expired_restate_unwind_leaves_wake_owed(room_on_expired: bool) {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let fast = SignalColumn::new("fast", "tokens", 0, Some(50));
+    let visited = ready_worker(&url_of(0), MODEL);
+    let expired = ready_worker(&url_of(1), MODEL);
+    expired.set_status(WorkerStatus::NotReady);
+    let monitor = pushed_monitor([&visited, &expired]);
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(std::slice::from_ref(&fast));
+    let (rule_b, in_b) = if room_on_expired {
+        (sends_rule(), &expired)
+    } else {
+        (queued_and_sent(5.0), &visited)
+    };
+    let [limits_a, limits_b] =
+        counting_beside_enforcing(&mut admitted, two_max_running_rules(fast), rule_b);
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&expired)]);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(in_b)]);
+    let (ids_a, ids_b) = ([worker_id(&*expired)], [worker_id(&**in_b)]);
+
+    let aged = WindowSignalSample {
+        window: 0,
+        values: vec![("fast", 0.0)],
+    };
+    monitor.apply_pushed_load(&visited, 0, &QueuedSample(10), t0);
+    monitor.apply_pushed_load(&expired, 0, &aged, t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+    admitted.staffed(&limits_a, 0, (&list_a, &ids_a, None), Some(&s0), &clock, t0);
+    admitted.staffed(&limits_b, 0, (&list_b, &ids_b, None), Some(&s0), &clock, t0);
+    assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+    assert!(!limits_b.open());
+    limits_b.waits(true);
+    assert!(!admitted.takes_owed());
+
+    let t60 = t0 + Duration::from_millis(60);
+    expired.set_status(WorkerStatus::Ready);
+    monitor.apply_pushed_load(&visited, 0, &QueuedSample(0), t60);
+    monitor.flush_pushed_for_test();
+    let s60 = monitor.load_snapshot();
+    assert!(takes_incremental_pass(&admitted, &s60));
+    let unwound = with_panic_on_no_window(|| {
+        let _ = admitted.reported(&s60, &clock, t60);
+    });
+    assert!(
+        unwound,
+        "the expired worker's warn_of_no_window must unwind restate_expired"
+    );
+    limits_b.waits(false);
+    assert!(limits_b.open());
+    assert!(
+        admitted.takes_owed(),
+        "room_on_expired={room_on_expired}: restate_expired that unwinds must leave the wake owed"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn expired_restate_deferred_warn_unwind_leaves_visited_workers_wake_owed() {
+    expired_restate_unwind_leaves_wake_owed(false);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn expired_restate_deferred_warn_unwind_leaves_reopened_wake_owed() {
+    expired_restate_unwind_leaves_wake_owed(true);
+}
+
+#[test]
+fn sweep_restate_unwind_leaves_rebind_wake_owed() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let mut admitted = Admitted::new(1);
+    admitted.admit("adm", (i32::MIN, -1), vec![sends_rule()], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("adm");
+    let standing = ready_worker(&url_of(0), MODEL);
+    let outgoing = ready_worker(&url_of(1), MODEL);
+    outgoing.set_status(WorkerStatus::NotReady);
+    let ids = [worker_id(&*outgoing)];
+    let kept_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&standing)]);
+    let dropped_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&outgoing)]);
+    admitted.staffed(&limits, 0, (&kept_list, &ids, None), None, &clock, t0);
+    admitted.staffed(&limits, 0, (&dropped_list, &ids, None), None, &clock, t0);
+    drop(dropped_list);
+    let key = (ids[0], 0);
+    assert!(admitted.kept.lock().workers[&key].holds(&outgoing));
+    assert!(!admitted.takes_owed());
+
+    look::at_the_look(|| panic!("restate read"));
+    let swept = catch_unwind(AssertUnwindSafe(|| {
+        admitted.swept(&clock, t0 + Duration::from_secs(1));
+    }));
+    assert!(swept.is_err(), "the rebound worker's restate must unwind");
+    assert!(
+        admitted.kept.lock().workers[&key].holds(&standing),
+        "the sweep must rebind the key to the standing list's worker"
+    );
+    assert!(
+        admitted.takes_owed(),
+        "the wake of the sweep's rebind must stay owed when the rebound worker's restate unwinds"
+    );
+}
+
+fn edge_log_unwind_leaves_deadline_due_for_next_refresh(targeted: bool) {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let held = SignalColumn::new("held", "tokens", 0, Some(50));
+    let worker = ready_worker(&url_of(0), MODEL);
+    worker.set_status(WorkerStatus::NotReady);
+    let mut admitted = Admitted::new(2);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let aged = LoadLimitRule {
+        signals: Box::from([(held, 1.0)]),
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, None)
+    };
+    let [limits_a, limits_b] = counting_beside_enforcing(&mut admitted, vec![aged], sends_rule());
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    let sample = queued_snapshot(&[(0, 0)], t0);
+    admitted.staffed(&limits_a, 0, (&list, &ids, None), Some(&sample), &clock, t0);
+    admitted.staffed(&limits_b, 0, (&list, &ids, None), Some(&sample), &clock, t0);
+    assert_eq!(
+        admitted.valid_through.load(Acquire),
+        clock.micros(t0) + 50_000
+    );
+    assert!(!limits_b.open());
+    limits_b.waits(true);
+    assert!(!admitted.takes_owed());
+
+    worker.set_status(WorkerStatus::Ready);
+    let t51 = t0 + Duration::from_millis(51);
+    let (unwound, fired) = with_tracing_panic_hook("counts a worker again", || {
+        if targeted {
+            let target = Target {
+                id: ids[0],
+                dp_rank: 0,
+                ..Target::default()
+            };
+            let _ = admitted.restated_of(&target, &clock, t51);
+        } else {
+            let _ = admitted.refresh(&clock, t51);
+        }
+    });
+    assert!(
+        unwound && fired,
+        "the 51 ms pass must unwind on adm_b's edge log"
+    );
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_millis(52)),
+        (true, 0),
+        "the 52 ms refresh must still be due and return the wake the unwound pass left owed"
+    );
+    assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+    limits_b.waits(false);
+    assert!(limits_b.open());
+}
+
+#[test]
+fn refresh_edge_log_unwind_leaves_deadline_due_and_next_refresh_returns_owed_wake() {
+    edge_log_unwind_leaves_deadline_due_for_next_refresh(false);
+}
+
+#[test]
+fn targeted_edge_log_unwind_leaves_deadline_due_and_next_refresh_returns_owed_wake() {
+    edge_log_unwind_leaves_deadline_due_for_next_refresh(true);
 }
