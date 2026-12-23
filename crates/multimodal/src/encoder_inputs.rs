@@ -1004,7 +1004,15 @@ fn write_f32(array: &ArrayViewD<'_, f32>, row: usize, dtype: EncoderDtype, out: 
 pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
-        EncoderDtype::Float32 => write_words(dst, src, f32::to_le_bytes),
+        EncoderDtype::Float32 => {
+            #[cfg(target_endian = "little")]
+            {
+                let usable = src.len().min(dst.len() / 4);
+                dst[..usable * 4].copy_from_slice(bytemuck::cast_slice(&src[..usable]));
+            }
+            #[cfg(not(target_endian = "little"))]
+            write_words(dst, src, f32::to_le_bytes);
+        }
         EncoderDtype::BFloat16 if src.len() < BF16_WORDS_OUT_OF_LINE => {
             write_bf16_words_scalar(dst, src);
         }
@@ -1045,6 +1053,7 @@ const F16_WORDS_DISPATCH_MIN: usize = 8;
 thread_local! {
     static BF16_AVX2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static BF16_AVX2_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_AVX2_BLOCKS64: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -1071,6 +1080,18 @@ pub(crate) fn bf16_avx2_stats() -> (usize, usize) {
     #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
     {
         (0, 0)
+    }
+}
+
+#[cfg(test)]
+fn bf16_avx2_blocks64() -> usize {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        BF16_AVX2_BLOCKS64.with(std::cell::Cell::get)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        0
     }
 }
 
@@ -1131,22 +1152,32 @@ fn write_bf16_words_avx2(dst: &mut [u8], src: &[f32]) {
     let src = &src[..usable];
     let dst = &mut dst[..usable * 2];
 
-    let (chunks32, rest32) = src.as_chunks::<32>();
-    let (out32, out_rest32) = dst.as_chunks_mut::<64>();
-    for (chunk, slot) in chunks32.iter().zip(out32.iter_mut()) {
-        let [lo, hi]: [[f32; 16]; 2] = bytemuck::must_cast(*chunk);
-        *slot = bytemuck::must_cast([pack_bf16_16(lo, bias, ones), pack_bf16_16(hi, bias, ones)]);
+    let (chunks64, rest64) = src.as_chunks::<64>();
+    let (out64, out_rest64) = dst.as_chunks_mut::<128>();
+    let n64 = chunks64.len().min(out64.len());
+    for i in 0..n64 {
+        let [a, b, c, d]: [[f32; 16]; 4] = bytemuck::must_cast(chunks64[i]);
+        out64[i] = bytemuck::must_cast([
+            pack_bf16_16(a, bias, ones),
+            pack_bf16_16(b, bias, ones),
+            pack_bf16_16(c, bias, ones),
+            pack_bf16_16(d, bias, ones),
+        ]);
     }
 
-    let (chunks16, tail) = rest32.as_chunks::<16>();
-    let (out16, out_tail) = out_rest32.as_chunks_mut::<32>();
-    for (chunk, slot) in chunks16.iter().zip(out16.iter_mut()) {
-        *slot = bytemuck::must_cast(pack_bf16_16(*chunk, bias, ones));
+    let (chunks16, tail) = rest64.as_chunks::<16>();
+    let (out16, out_tail) = out_rest64.as_chunks_mut::<32>();
+    let n16 = chunks16.len().min(out16.len());
+    for i in 0..n16 {
+        out16[i] = bytemuck::must_cast(pack_bf16_16(chunks16[i], bias, ones));
     }
 
     write_bf16_words_scalar(out_tail, tail);
     #[cfg(test)]
-    BF16_AVX2_VALUES.with(|c| c.set(c.get() + chunks32.len() * 32 + chunks16.len() * 16));
+    {
+        BF16_AVX2_BLOCKS64.with(|c| c.set(c.get() + n64));
+        BF16_AVX2_VALUES.with(|c| c.set(c.get() + n64 * 64 + n16 * 16));
+    }
 }
 
 macro_rules! bf16_dispatch {
@@ -1339,9 +1370,12 @@ fn write_f16_words_f16c(dst: &mut [u8], src: &[f32]) -> usize {
     written
 }
 
+#[inline]
 fn write_words<const N: usize>(dst: &mut [u8], src: &[f32], word: impl Fn(f32) -> [u8; N]) {
-    for (d, &v) in dst.as_chunks_mut::<N>().0.iter_mut().zip(src) {
-        *d = word(v);
+    let out = dst.as_chunks_mut::<N>().0;
+    let len = out.len().min(src.len());
+    for i in 0..len {
+        out[i] = word(src[i]);
     }
 }
 
