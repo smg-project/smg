@@ -3,7 +3,7 @@ use std::{
     collections::{BinaryHeap, HashMap},
     hash::{BuildHasherDefault, Hasher},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -241,6 +241,14 @@ impl Clone for NodeText {
 ///
 /// For LRU eviction, relative ordering is all that matters.
 static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+static MATCH_SAMPLE_SEED: AtomicU32 = AtomicU32::new(0);
+
+thread_local! {
+    static MATCH_SAMPLE_STATE: std::cell::Cell<u32> = std::cell::Cell::new(
+        MATCH_SAMPLE_SEED.fetch_add(0x9E37_79B9, Ordering::Relaxed),
+    );
+}
 
 /// Get the next epoch value for LRU timestamp ordering.
 /// Uses fetch_add for lock-free, monotonically increasing values.
@@ -913,9 +921,9 @@ impl Tree {
         let input_char_count = consumed_chars + remaining.chars().count();
 
         let (tenant, took_slow_path) = self.resolve_tenant_readonly(&curr);
-        self.finish_match(
+        Self::finish_match(
             &curr,
-            tenant,
+            &tenant,
             took_slow_path,
             matched_chars,
             input_char_count,
@@ -1047,11 +1055,10 @@ impl Tree {
             (None, Some(i)) => &path[i],
             (None, None) => &self.root,
         };
-        let (match_tenant, match_slow) = self.resolve_tenant_readonly(match_curr);
-        let matched_key = TenantKey::clone(&match_tenant);
-        let result = self.finish_match(
+        let (matched_key, match_slow) = self.resolve_tenant_readonly(match_curr);
+        let result = Self::finish_match(
             match_curr,
-            match_tenant,
+            &matched_key,
             match_slow,
             matched_chars,
             input_char_count,
@@ -1074,95 +1081,106 @@ impl Tree {
             &tenant_id,
         );
 
-        // Each attach is made under the parent's child entry after confirming it still names the
-        // node, so it serializes with `detach_if_empty` and never credits a detached node.
+        // Attach ancestors (stopping before the leaf on a full match so the leaf is stamped once).
+        let attach_len = if remaining.is_empty() {
+            path.len().saturating_sub(1)
+        } else {
+            path.len()
+        };
         let mut lost_edge = false;
-        for (i, node) in path.iter().enumerate() {
+        for (i, node) in path[..attach_len].iter().enumerate() {
             if node.tenant_last_access_time.contains_key(&tenant_id) {
                 continue;
             }
-            let parent = if i == 0 { &self.root } else { &path[i - 1] };
-            let edge = parent.children.get(&keys[i]);
-            if !edge
-                .as_ref()
-                .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
-            {
+            let parent = path[..i].last().unwrap_or(&self.root);
+            if !self.attach_under_edge(parent, keys[i], node, &tenant_id, false) {
                 lost_edge = true;
                 break;
             }
-            // Credit the live char count under the `text` read guard: a concurrent split truncates
-            // and clones the tenant map in one write section, so the match-time count could
-            // over-credit.
-            let text_guard = node.text.read();
-            self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT);
-            drop(text_guard);
-            drop(edge);
         }
 
-        if lost_edge {
-            self.insert_from(
-                text,
-                None,
-                tenant_id,
-                path_hash.map_or(Naming::None, Naming::Newest),
-            );
-        } else if remaining.is_empty() {
-            let epoch = get_epoch();
-            let leaf = match current {
-                Some(i) => &path[i],
-                None => &self.root,
-            };
-            leaf.tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), epoch);
-            self.record_hash(leaf, path_hash);
-        } else {
-            let resume = current.map(|i| {
-                let parent = if i == 0 { &self.root } else { &path[i - 1] };
-                (
-                    Arc::clone(parent),
-                    keys[i],
-                    Arc::clone(&path[i]),
-                    text.len() - remaining.len(),
-                )
-            });
-            self.insert_from(
-                text,
-                resume,
-                tenant_id,
-                path_hash.map_or(Naming::None, Naming::Newest),
-            );
+        if !lost_edge {
+            if remaining.is_empty() {
+                let Some((leaf, ancestors)) = path.split_last() else {
+                    if let Some(mut ts) = self.root.tenant_last_access_time.get_mut(&tenant_id) {
+                        *ts = get_epoch();
+                    }
+                    return result;
+                };
+                let stamped = if let Some(mut ts) = leaf.tenant_last_access_time.get_mut(&tenant_id)
+                {
+                    *ts = get_epoch();
+                    true
+                } else {
+                    let parent = ancestors.last().unwrap_or(&self.root);
+                    self.attach_under_edge(parent, keys[ancestors.len()], leaf, &tenant_id, true)
+                };
+                if stamped {
+                    if path_hash.is_some() {
+                        self.record_hash(leaf, path_hash);
+                    }
+                    return result;
+                }
+            } else {
+                let resume = path.split_last().map(|(node, ancestors)| {
+                    (
+                        Arc::clone(ancestors.last().unwrap_or(&self.root)),
+                        keys[ancestors.len()],
+                        Arc::clone(node),
+                        text.len() - remaining.len(),
+                    )
+                });
+                self.insert_from(
+                    text,
+                    resume,
+                    tenant_id,
+                    path_hash.map_or(Naming::None, Naming::Newest),
+                );
+                return result;
+            }
         }
+        self.insert_from(
+            text,
+            None,
+            tenant_id,
+            path_hash.map_or(Naming::None, Naming::Newest),
+        );
 
         result
     }
 
-    #[expect(
-        clippy::unused_self,
-        reason = "method logically belongs to the tree; the match's tail"
-    )]
     fn finish_match(
-        &self,
         match_node: &NodeRef,
-        tenant: TenantKey,
+        tenant: &TenantKey,
         took_slow_path: bool,
         matched_chars: usize,
         input_char_count: usize,
     ) -> PrefixMatchResult {
         if took_slow_path {
-            *match_node.last_tenant.write() = Some(TenantKey::clone(&tenant));
+            *match_node.last_tenant.write() = Some(TenantKey::clone(tenant));
         }
 
-        // Touch only 1 in 8 to keep tenant-map contention low, and skip the synthetic "empty"
-        // tenant so it never enters the tree.
-        let epoch = get_epoch();
-        if epoch & 0x7 == 0 && tenant.as_ref() != "empty" {
-            if let Some(mut entry) = match_node.tenant_last_access_time.get_mut(&tenant) {
-                *entry = epoch;
+        // Touch ~1 in 8 matches to keep tenant-map contention low. A per-thread LCG avoids lockstep
+        // with a caller's match period, spread seeds keep fresh threads from all skipping their
+        // first matches, and `get_mut` never resurrects a tenant evicted since the match.
+        if tenant.as_ref() != "empty" {
+            let sample = MATCH_SAMPLE_STATE.with(|state| {
+                let next = state
+                    .get()
+                    .wrapping_mul(747_796_405)
+                    .wrapping_add(2_891_336_453);
+                state.set(next);
+                next
+            });
+            if sample >> 29 == 0 {
+                if let Some(mut entry) = match_node.tenant_last_access_time.get_mut(tenant) {
+                    *entry = get_epoch();
+                }
             }
         }
 
         PrefixMatchResult {
-            tenant: tenant.into(),
+            tenant: Arc::clone(tenant),
             matched_char_count: matched_chars,
             input_char_count,
             matched_tenants: if matched_chars > 0 {
@@ -1595,14 +1613,80 @@ impl Tree {
         self.total_char_count.fetch_add(chars, Ordering::Relaxed);
     }
 
-    /// The count is written ahead of the ownership and taken back if another insert attached first,
-    /// so a removal always finds the count it debits.
+    /// Serializes with `detach_if_empty` via the parent edge and with splits via `text.read()`.
+    /// `false` when the edge no longer names `node` or `node` was reparented, so the caller
+    /// restarts from the root; `true` when `tenant_id` is on `node` (stamped if `stamp_leaf`).
+    fn attach_under_edge(
+        &self,
+        parent: &NodeRef,
+        key: char,
+        node: &NodeRef,
+        tenant_id: &TenantKey,
+        stamp_leaf: bool,
+    ) -> bool {
+        let edge = parent.children.get(&key);
+        if !edge
+            .as_ref()
+            .is_some_and(|edge| Arc::ptr_eq(edge.value(), node))
+        {
+            return false;
+        }
+        let text_guard = node.text.read();
+        if !node_parent_is(node, parent) {
+            return false;
+        }
+        if stamp_leaf {
+            if let Some(mut ts) = node.tenant_last_access_time.get_mut(tenant_id) {
+                *ts = get_epoch();
+                return true;
+            }
+        } else if node.tenant_last_access_time.contains_key(tenant_id) {
+            return true;
+        }
+        self.attach_counted_at(
+            node,
+            tenant_id,
+            text_guard.char_count() + NODE_WEIGHT,
+            stamp_leaf,
+        );
+        drop(text_guard);
+        drop(edge);
+        true
+    }
+
     fn attach_counted(&self, node: &NodeRef, tenant_id: &TenantKey, size: usize) {
         if node.tenant_last_access_time.contains_key(tenant_id) {
             return;
         }
+        self.attach_counted_at(node, tenant_id, size, false);
+    }
+
+    /// The count is written ahead of the ownership and taken back if another insert attached first,
+    /// so a removal always finds the count it debits.
+    fn attach_counted_at(
+        &self,
+        node: &NodeRef,
+        tenant_id: &TenantKey,
+        size: usize,
+        stamp_leaf: bool,
+    ) {
         self.add_tenant_chars(tenant_id, size);
-        if !node.attach_tenant_if_absent(tenant_id, 0) {
+        let attached = match node
+            .tenant_last_access_time
+            .entry(TenantKey::clone(tenant_id))
+        {
+            Entry::Vacant(entry) => {
+                entry.insert(if stamp_leaf { get_epoch() } else { 0 });
+                true
+            }
+            Entry::Occupied(mut entry) => {
+                if stamp_leaf {
+                    *entry.get_mut() = get_epoch();
+                }
+                false
+            }
+        };
+        if !attached {
             self.sub_tenant_chars(tenant_id, size);
             // A removal of the tenant that ran since the count was written took it off the root, so
             // the row leaves at zero; an eviction never takes the root and keeps a zero row.
