@@ -1559,3 +1559,343 @@ async fn sized_queue_unobservable_inline_wake_does_not_let_followers_overtake_fi
         p1,
     ));
 }
+
+fn assert_unobservable_inline_wake_defers_before_overtake(
+    queues: Value,
+    priority: i32,
+    label: &str,
+) {
+    let raw = pool(2);
+    let unobs = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[1]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&raw[0]), Arc::clone(&unobs)]);
+    let members = PublishedList::new(Arc::clone(&list));
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "candidate.in_flight", "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let tokens70 = [7_u32; 70];
+    let tokens50 = [7_u32; 50];
+    let tokens10 = [7_u32; 10];
+
+    let mut ext: Vec<_> = (0..10)
+        .map(|_| Placed::from(Arc::clone(&unobs)).guard(None))
+        .collect();
+    let p0a = place(&tokens70, None).expect("worker 0 at 80/100");
+    let p0b = place(&tokens10, None).expect("worker 0 at 100/100");
+    ext.truncate(8);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    let p1 = place(&tokens10, None).expect("unsent cost-20 pick fills worker 1 to 100/100");
+    assert_eq!(p1.worker.url(), unobs.url());
+
+    let Err(Unplaced::Held(t1)) = place(&tokens50, None) else {
+        panic!("{label}: t1 (cost 60) must queue while both workers are full");
+    };
+    let Err(Unplaced::Held(t2)) = place(&tokens10, None) else {
+        panic!("{label}: t2 (cost 20) must queue behind t1");
+    };
+    let Err(Unplaced::Held(t3)) = place(&tokens10, None) else {
+        panic!("{label}: t3 (cost 20) must queue behind t2");
+    };
+    let mut turn1 = pin!(engine.turn(t1));
+    let mut turn2 = pin!(engine.turn(t2));
+    let mut turn3 = pin!(engine.turn(t3));
+    let (woke1, waker1) = recording_waker();
+    let (woke2, waker2) = recording_waker();
+    let (woke3, waker3) = recording_waker();
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut cx3 = Context::from_waker(&waker3);
+    assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+    assert!(turn3.as_mut().poll(&mut cx3).is_pending());
+
+    ext.truncate(7);
+    engine.sweep(tokio::time::Instant::now().into_std());
+    let room = engine
+        .document
+        .load()
+        .room("batch", MODEL, FIRST)
+        .expect("sized pool room");
+    assert_eq!(room.measure(0).room, 10.0);
+    assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+    assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+    assert!(turn3.as_mut().poll(&mut cx3).is_pending());
+
+    let wake_orders = engine.ticket_wake();
+    let _ = take_wake(&wake_orders);
+    ext.clear();
+    drop(p0b);
+    assert!(
+        !woke1.0.load(Ordering::SeqCst)
+            && !woke2.0.load(Ordering::SeqCst)
+            && !woke3.0.load(Ordering::SeqCst),
+        "{label}: no follower may overtake fitting head before wake_tickets"
+    );
+    assert!(
+        take_wake(&wake_orders),
+        "{label}: inline wake must defer unobservable sized order to wake_tickets"
+    );
+    engine.wake_tickets(tokio::time::Instant::now().into_std());
+    assert!(
+        woke1.0.load(Ordering::SeqCst) && turn1.as_mut().poll(&mut cx1) == Poll::Ready(Turn::Now),
+        "{label}: cost-60 head must win after wake_tickets reconciles unobservable worker 1"
+    );
+    assert!(
+        woke2.0.load(Ordering::SeqCst) && turn2.as_mut().poll(&mut cx2) == Poll::Ready(Turn::Now),
+        "{label}: first cost-20 follower must take second open turn on worker 0"
+    );
+    assert!(
+        !woke3.0.load(Ordering::SeqCst) && turn3.as_mut().poll(&mut cx3).is_pending(),
+        "{label}: second cost-20 follower must stay queued"
+    );
+    drop((
+        place(&tokens50, Some(t1)).expect("t1 places on worker 1"),
+        place(&tokens10, Some(t2)).expect("t2 places on worker 0"),
+        p0a,
+        p1,
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn sized_queue_unobservable_inline_wake_best_fit_defers_before_overtake() {
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "best-fit",
+    }]);
+    assert_unobservable_inline_wake_defers_before_overtake(queues, -100, "best-fit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sized_queue_unobservable_inline_wake_mixed_first_fit_and_best_fit_defers_before_overtake()
+{
+    let queues = json!([
+        {
+            "priority": -10,
+            "size": 8,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+        },
+        {
+            "priority": -100,
+            "size": 8,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "best-fit",
+        }
+    ]);
+    assert_unobservable_inline_wake_defers_before_overtake(queues, -10, "mixed first-fit+best-fit");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sized_queue_best_fit_unobservable_sweep_only_host_wakes_head_promptly() {
+    let raw = pool(1);
+    let unobs = smg_worker::test_support::without_runtime_state(Arc::clone(&raw[0]));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&unobs)]);
+    let members = PublishedList::new(Arc::clone(&list));
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "candidate.in_flight", "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 8,
+        "timeout_ms": 100,
+        "starvation_threshold_ms": 99,
+        "order": "best-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&spec);
+    let place = |tokens: &[u32], ticket: Option<Ticket>| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(tokens),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    };
+
+    let tokens90 = [7_u32; 90];
+    let tokens70 = [7_u32; 70];
+    let tokens10 = [7_u32; 10];
+
+    for off_runtime in [false, true] {
+        let p0 = place(&tokens90, None).expect("fills unobservable worker to 100/100");
+        let Err(Unplaced::Held(t1)) = place(&tokens70, None) else {
+            panic!("t1 (cost 80) must queue behind full worker");
+        };
+        let Err(Unplaced::Held(t2)) = place(&tokens10, None) else {
+            panic!("t2 (cost 20) must queue behind t1");
+        };
+        let mut turn1 = pin!(engine.turn(t1));
+        let mut turn2 = pin!(engine.turn(t2));
+        let (_woke1, waker1) = recording_waker();
+        let (_woke2, waker2) = recording_waker();
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut cx2 = Context::from_waker(&waker2);
+        assert!(turn1.as_mut().poll(&mut cx1).is_pending());
+        assert!(turn2.as_mut().poll(&mut cx2).is_pending());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        if off_runtime {
+            thread::spawn(move || drop(p0))
+                .join()
+                .expect("off-runtime release thread");
+        } else {
+            drop(p0);
+        }
+        let got1 = tokio::time::timeout(Duration::from_millis(50), &mut turn1)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("off_runtime={off_runtime}: 100ms best-fit head timed out waiting for sweep")
+            });
+        assert_eq!(
+            got1,
+            Turn::Now,
+            "off_runtime={off_runtime}: best-fit head must wake promptly without InProcess::run"
+        );
+        let p1 = place(&tokens70, Some(t1)).expect("t1 places using 80/100");
+        let got2 = tokio::time::timeout(Duration::from_millis(50), &mut turn2)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("off_runtime={off_runtime}: best-fit follower timed out waiting for sweep")
+            });
+        assert_eq!(
+            got2,
+            Turn::Now,
+            "off_runtime={off_runtime}: cost-20 follower must wake promptly into remaining 20 room"
+        );
+        let p2 = place(&tokens10, Some(t2)).expect("t2 places using remaining 20/100");
+        drop((p1, p2));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sized_queue_turn_blocked_wake_tickets_drains_dirty_unobservable_leaves_off_path() {
+    use std::sync::atomic::AtomicUsize;
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": AdmissionLoadLimit::IN_FLIGHT, "multiplier": 10.0 }
+            ]
+        }]
+    });
+    let queues = json!([{
+        "priority": -1,
+        "size": 64,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    }]);
+    let spec = queued(holding(stock("round_robin"), 1, load_limits, 64), queues);
+    let workers = 64_usize;
+    let raw = pool(workers);
+    let list: Arc<[Arc<dyn Worker>]> = raw
+        .iter()
+        .map(|w| smg_worker::test_support::without_runtime_state(Arc::clone(w)))
+        .collect();
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens90 = [7_u32; 90];
+    let tokens40 = [7_u32; 40];
+
+    let engine = counting_hosted(&spec);
+    let mut base = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        base.push(
+            engine
+                .place(&PlaceRequest {
+                    prompt: Prompt {
+                        tokens: Some(&tokens90),
+                        ..Prompt::NONE
+                    },
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .map(Placement::kept)
+                .expect("base 100/100 fills worker"),
+        );
+    }
+    let mut held = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let Err(Unplaced::Held(t)) = engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens40),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        }) else {
+            panic!("cost-50 ticket must queue while all 64 workers are full");
+        };
+        held.push(t);
+    }
+    let last = held.pop().expect("64th queued ticket");
+    let mut turn_last = pin!(engine.turn(last));
+    let (woke_last, waker_last) = recording_waker();
+    let mut cx_last = Context::from_waker(&waker_last);
+    assert!(turn_last.as_mut().poll(&mut cx_last).is_pending());
+
+    let wake_orders = engine.ticket_wake();
+    let _ = take_wake(&wake_orders);
+    drop(base.drain(..workers - 1));
+    assert!(
+        take_wake(&wake_orders),
+        "turn-blocked 64th ticket must defer order to wake_tickets"
+    );
+    engine.wake_tickets(tokio::time::Instant::now().into_std());
+    assert!(
+        !woke_last.0.load(Ordering::SeqCst) && turn_last.as_mut().poll(&mut cx_last).is_pending(),
+        "64th ticket stays waiting while 63 turns remain unredeemed"
+    );
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = on_worker_load(move |_| {
+        reads_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    drop(base.pop().expect("64th pick"));
+    let inline_reads = reads.swap(0, Ordering::SeqCst);
+    assert!(
+        woke_last.0.load(Ordering::SeqCst)
+            && turn_last.as_mut().poll(&mut cx_last) == Poll::Ready(Turn::Now),
+        "64th release must wake 64th queued ticket"
+    );
+    assert!(
+        inline_reads <= 8,
+        "inline release after turn-blocked wake_tickets scanned {inline_reads} loads (expected <= 8)"
+    );
+    drop(_hook);
+    for t in held {
+        engine.give_up(t, ReleaseReason::ClientGone);
+    }
+}

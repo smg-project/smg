@@ -285,6 +285,10 @@ impl Sizing {
         }
         false
     }
+    pub(super) fn drain_dirty_all(&self, lim: &LoadLimits) {
+        let mut g = self.inner.lock();
+        self.drain_dirty(lim, &mut g);
+    }
     fn drain_dirty(&self, lim: &LoadLimits, g: &mut Guard<'_>) {
         self.dirty.drain(|s| g.pending.push(s));
         while let Some(s) = g.pending.pop() {

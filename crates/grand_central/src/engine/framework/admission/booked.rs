@@ -482,6 +482,14 @@ impl LoadLimits {
         };
         sizing.any_member(self, (pool, asked.0, asked.1, rejudge))
     }
+
+    pub(super) fn drain_dirty_sizing(&self) {
+        for pool in &self.pools {
+            if let Some(sizing) = pool.sizing.as_deref() {
+                sizing.drain_dirty_all(self);
+            }
+        }
+    }
 }
 
 impl Booked for Part {

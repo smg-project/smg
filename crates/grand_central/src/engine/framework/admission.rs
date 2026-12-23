@@ -3587,6 +3587,8 @@ impl Admitted {
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
             reopened = true;
         }
+        drop(kept);
+        load_limits.drain_dirty_sizing();
         reopened
     }
 

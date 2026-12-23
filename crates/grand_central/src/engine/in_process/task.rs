@@ -187,6 +187,7 @@ impl InProcess {
         let mut members = None;
         let mut told = SignalCells::default();
         let wake_orders = self.ticket_wake();
+        let _driver = self.tickets.enter_wake_driver();
         self.step(&upkeep, &mut members, &mut told, &mut taken, &mut feed);
         loop {
             tokio::select! {
