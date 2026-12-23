@@ -10230,6 +10230,7 @@ fn concurrent_insert_evict_by_size_and_purge_match_reachable_tokens() {
     let done = AtomicBool::new(false);
 
     thread::scope(|scope| {
+        let _done_guard = ReleaseFlag(&done);
         let mut writers = Vec::new();
         for worker in 0..4u32 {
             let tenants = &tenants;
