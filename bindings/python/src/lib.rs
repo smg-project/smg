@@ -778,9 +778,7 @@ struct Router {
     zmq_engine_count: Option<usize>,
     /// Seconds any one stage of a ZMQ engine's startup handshake may stay
     /// silent; it alone covers the engine's init between HELLO and READY.
-    zmq_startup_timeout_secs: u64,
-    // Derived from the URL lists; not a parameter.
-    connection_mode: ConnectionMode,
+    zmq_startup_timeout_secs: Option<u64>,
 }
 
 /// Read the keyword-only `discovery` mapping by the same rules as
@@ -798,14 +796,16 @@ fn parse_discovery(mapping: &Bound<'_, PyAny>) -> PyResult<Option<config::Discov
 }
 
 impl Router {
-    fn determine_connection_mode(worker_urls: &[String]) -> ConnectionMode {
-        worker_urls
-            .iter()
-            .find_map(|url| match ConnectionMode::from_url(url) {
-                mode @ (Some(ConnectionMode::Zmq) | Some(ConnectionMode::Grpc)) => mode,
-                _ => None,
-            })
-            .unwrap_or(ConnectionMode::Http)
+    fn effective_connection_mode(
+        mode: &config::RoutingMode,
+        epd_disaggregation: bool,
+        backend: Option<&BackendType>,
+    ) -> ConnectionMode {
+        if epd_disaggregation && matches!(backend, Some(BackendType::Sglang)) {
+            ConnectionMode::Grpc
+        } else {
+            mode.connection_mode()
+        }
     }
 
     /// The metrics bind host: `prometheus_host`, or the unspecified address
@@ -1287,10 +1287,12 @@ impl Router {
             self.discovery.clone()
         };
 
+        let connection_mode =
+            Self::effective_connection_mode(&mode, self.epd_disaggregation, self.backend.as_ref());
         // Over ZMQ, or for explicit SGLang EPD, an engine backend pins the startup workers'
-        // runtime; otherwise None keeps auto-detection. Mirrors `to_router_config` in
+        // runtime; otherwise None keeps auto-detection. Mirrors `routing_part` in
         // model_gateway/src/cli/configure.rs.
-        let startup_worker_runtime_type = if matches!(self.connection_mode, ConnectionMode::Zmq)
+        let startup_worker_runtime_type = if matches!(connection_mode, ConnectionMode::Zmq)
             || (self.epd_disaggregation && matches!(self.backend, Some(BackendType::Sglang)))
         {
             self.backend
@@ -1308,7 +1310,7 @@ impl Router {
             .policy(policy)
             .grand_central_answer_wait_ms(self.grand_central_answer_wait_ms)
             .cache_boundaries(self.cache_boundaries.clone())
-            .connection_mode(self.connection_mode)
+            .connection_mode(connection_mode)
             .startup_worker_runtime_type(startup_worker_runtime_type)
             .maybe_discovery(discovery)
             .igw(self.enable_igw)
@@ -1467,6 +1469,17 @@ impl Router {
         };
 
         let grand_central = self.parse_grand_central()?;
+        let supplied_worker_urls = if self.grand_central_address.is_some() {
+            self.worker_urls
+                .iter()
+                .chain(self.encode_urls.iter().flatten().map(|(url, _)| url))
+                .chain(self.prefill_urls.iter().flatten().map(|(url, _)| url))
+                .chain(self.decode_urls.iter().flatten())
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         routing
             .host(&self.host)
@@ -1481,7 +1494,8 @@ impl Router {
             .prefill_engine_count(self.prefill_engine_count)
             .decode_engine_count(self.decode_engine_count)
             .encode_engine_count(self.encode_engine_count)
-            .zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
+            .maybe_zmq_startup_timeout_secs(self.zmq_startup_timeout_secs)
+            .supplied_worker_urls(supplied_worker_urls)
             .max_payload_size(self.max_payload_size)
             .request_timeout_secs(self.request_timeout_secs)
             .grpc_request_timeout_secs(self.grpc_request_timeout_secs)
@@ -1907,7 +1921,7 @@ impl Router {
         worker_warmup_thin_ratio = 0.5,
         worker_wedge_secs = 3,
         zmq_engine_count = None,
-        zmq_startup_timeout_secs = 3600,
+        zmq_startup_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     /// Store launcher settings; configuration validation runs before the server starts.
@@ -2162,7 +2176,7 @@ impl Router {
         worker_warmup_thin_ratio: f32,
         worker_wedge_secs: u64,
         zmq_engine_count: Option<usize>,
-        zmq_startup_timeout_secs: u64,
+        zmq_startup_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         if service_discovery && discovery.is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2201,31 +2215,6 @@ impl Router {
             .map(parse_discovery)
             .transpose()?
             .flatten();
-
-        let mut all_urls = worker_urls.clone();
-
-        if let Some(ref encode_urls) = encode_urls {
-            for (url, _) in encode_urls {
-                all_urls.push(url.clone());
-            }
-        }
-
-        if let Some(ref prefill_urls) = prefill_urls {
-            for (url, _) in prefill_urls {
-                all_urls.push(url.clone());
-            }
-        }
-
-        if let Some(ref decode_urls) = decode_urls {
-            all_urls.extend(decode_urls.clone());
-        }
-
-        let connection_mode = if epd_disaggregation && matches!(backend, Some(BackendType::Sglang))
-        {
-            ConnectionMode::Grpc
-        } else {
-            Self::determine_connection_mode(&all_urls)
-        };
 
         Ok(Router {
             worker_urls,
@@ -2478,7 +2467,6 @@ impl Router {
             worker_wedge_secs,
             zmq_engine_count,
             zmq_startup_timeout_secs,
-            connection_mode,
         })
     }
 
@@ -3168,6 +3156,37 @@ mod tests {
         assert!(
             err.contains("Invalid mesh peer URL 'not-an-address'"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn effective_connection_mode_reads_active_routing_mode_urls() {
+        let http_pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+            decode_urls: vec!["http://decode:8001".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(
+            Router::effective_connection_mode(&http_pd, false, None),
+            ConnectionMode::Http
+        );
+
+        let zmq_epd = RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![("tcp://127.0.0.1:5555".to_string(), None)],
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            encode_policy: None,
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(
+            Router::effective_connection_mode(&zmq_epd, true, None),
+            ConnectionMode::Zmq
+        );
+        assert_eq!(
+            Router::effective_connection_mode(&zmq_epd, true, Some(&BackendType::Sglang)),
+            ConnectionMode::Grpc
         );
     }
 }

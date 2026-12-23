@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kv_index::{
-    ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, SequenceHash, ShardedChainIndex,
-    StoredBlock,
+    ApplyError, ChainBlockMap, ChainIndex, ContentHash, ReferenceIndexer, SequenceHash,
+    ShardedChainIndex, StoredBlock,
 };
 use rustc_hash::FxHashMap;
 
@@ -29,6 +29,7 @@ struct Harness {
     events: usize,
     stored_blocks: usize,
     holes: usize,
+    stale_parent_rejections: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,6 +68,7 @@ impl Harness {
             events: 0,
             stored_blocks: 0,
             holes: 0,
+            stale_parent_rejections: 0,
         };
         for _ in 0..workers {
             harness.add_worker();
@@ -272,9 +274,26 @@ impl Harness {
         worker: u32,
         blocks: &[StoredBlock],
         parent: Option<SequenceHash>,
+        allow_stale_parent: bool,
     ) -> bool {
         let map = self.maps.get_mut(&worker).expect("worker map");
+        let had_stale_parent = allow_stale_parent
+            && parent
+                .is_some_and(|p| map.contains_key(p) && !self.production.is_held(worker, map, p));
         let produced = self.production.apply_stored(worker, blocks, parent, map);
+        if allow_stale_parent
+            && parent.is_some()
+            && matches!(
+                produced,
+                Err(ApplyError::ParentBlockNotFound | ApplyError::WorkerNotTracked)
+            )
+        {
+            if had_stale_parent {
+                self.stale_parent_rejections += 1;
+            }
+            self.events += 1;
+            return false;
+        }
         let referenced = self.reference.apply_stored(worker, blocks, parent);
         assert_eq!(
             produced.is_ok(),
@@ -291,7 +310,7 @@ impl Harness {
 
     /// The engine names a parent whether or not the index holds it; where it does not, both
     /// indexers reject the store, and the gateway's fallback files the tail without a parent.
-    fn store_tail_under_named_parent(&mut self) {
+    fn store_tail_under_named_parent(&mut self, allow_stale_parent: bool) {
         let Some(index) = self.pick_held() else {
             return;
         };
@@ -307,22 +326,24 @@ impl Harness {
         let blocks = blocks_of(&contents);
         let cut = self.rng.range(1, blocks.len() - 1);
         let parent = Some(blocks[cut - 1].seq_hash);
-        if !self.store_blocks(worker, &blocks[cut..], parent) && self.rng.chance(3, 4) {
-            self.store_blocks(worker, &blocks[cut..], None);
+        if !self.store_blocks(worker, &blocks[cut..], parent, allow_stale_parent)
+            && self.rng.chance(3, 4)
+        {
+            self.store_blocks(worker, &blocks[cut..], None, allow_stale_parent);
         }
     }
 
-    fn restore_whole_chain(&mut self) {
+    fn restore_whole_chain(&mut self, allow_stale_parent: bool) {
         let Some(index) = self.pick_held() else {
             return;
         };
         let worker = self.held[index].worker;
         let contents = self.held[index].contents.clone();
         let blocks = blocks_of(&contents);
-        self.store_blocks(worker, &blocks, None);
+        self.store_blocks(worker, &blocks, None, allow_stale_parent);
     }
 
-    fn store_again(&mut self) {
+    fn store_again(&mut self, allow_stale_parent: bool) {
         let Some(index) = self.pick_held() else {
             return;
         };
@@ -332,7 +353,7 @@ impl Harness {
         let from = self.rng.below(blocks.len());
         let to = (from + self.rng.range(1, 4)).min(blocks.len());
         let parent = (from > 0).then(|| blocks[from - 1].seq_hash);
-        self.store_blocks(worker, &blocks[from..to], parent);
+        self.store_blocks(worker, &blocks[from..to], parent, allow_stale_parent);
     }
 
     fn store_twins(&mut self, salt: u64) -> Vec<SequenceHash> {
@@ -352,7 +373,7 @@ impl Harness {
             })
             .collect();
         let parent = (from > 0).then(|| blocks[from - 1].seq_hash);
-        if self.store_blocks(worker, &twins, parent) {
+        if self.store_blocks(worker, &twins, parent, true) {
             twins.iter().map(|b| b.seq_hash).collect()
         } else {
             Vec::new()
@@ -363,9 +384,9 @@ impl Harness {
         let roll = self.rng.below(1000);
         match roll {
             0..=599 => self.step(),
-            600..=729 => self.store_tail_under_named_parent(),
-            730..=809 => self.restore_whole_chain(),
-            810..=889 => self.store_again(),
+            600..=729 => self.store_tail_under_named_parent(twins),
+            730..=809 => self.restore_whole_chain(twins),
+            810..=889 => self.store_again(twins),
             890..=949 => {
                 if twins {
                     let salt = self.rng.next();
@@ -879,6 +900,19 @@ fn twins_replay_seed_22180_keeps_restored_prefix_on_stale_twin_removal() {
     assert!(
         harness.production.stats().engine_conflicts > 0,
         "twins regression seed 22180: the corpus produced no twin"
+    );
+}
+
+#[test]
+fn twins_replay_seed_106771_rejects_stale_twin_parent_consistently() {
+    let harness = run_twins_seed(106771, 500, "twins regression seed 106771");
+    assert!(
+        harness.production.stats().engine_conflicts > 0,
+        "twins regression seed 106771: the corpus produced no twin"
+    );
+    assert!(
+        harness.stale_parent_rejections > 0,
+        "twins regression seed 106771: expected stale-parent rejection"
     );
 }
 

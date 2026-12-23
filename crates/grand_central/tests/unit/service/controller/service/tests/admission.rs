@@ -230,12 +230,15 @@ async fn every_method_of_the_contract_answers_by_its_calls_scopes_and_its_caller
                     "no session stands on this stream: Hello is the first frame, a frame of no kind came first"
                         .to_owned(),
                 )
+            } else if layer == Layer::AsTold && stated && *method == "RollbackPolicySpec" {
+                (
+                    Code::Unimplemented,
+                    "RollbackPolicySpec is not supported; edit --spec-file to change the policy spec"
+                        .to_owned(),
+                )
             } else if layer == Layer::AsTold
                 && stated
-                && matches!(
-                    *method,
-                    "ApplyPolicySpec" | "GetPolicySpec" | "RollbackPolicySpec"
-                )
+                && matches!(*method, "ApplyPolicySpec" | "GetPolicySpec")
             {
                 (
                     Code::Unimplemented,

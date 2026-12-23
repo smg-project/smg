@@ -31,7 +31,9 @@ impl Sample {
     fn rows(&self, now: Instant, page: u32, bound: usize) -> RateLimitCopy {
         let width = self.header.amount_mask.count_ones() as usize;
         let from = page as usize * bound;
-        let end = (from + bound).min(self.spent.len() / width);
+        let end = (from + bound).min(self.keys.len());
+        let last_page = end == self.keys.len();
+        let spent_end = [end * width, self.spent.len()][usize::from(last_page)];
         let keys = if self.keys.is_empty() {
             Vec::new()
         } else {
@@ -40,9 +42,9 @@ impl Sample {
         RateLimitCopy {
             age_micros: age(now, self.at),
             page,
-            last_page: end * width == self.spent.len(),
+            last_page,
             tenant_fingerprints: keys,
-            spent: self.spent[from * width..end * width].to_vec(),
+            spent: self.spent[from * width..spent_end].to_vec(),
             ..self.header.clone()
         }
     }
