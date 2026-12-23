@@ -582,6 +582,8 @@ struct RecheckStep {
     ready: bool,
     deferred: bool,
     readiness_fault: Option<bool>,
+    /// True when a finite rule read full, or when deferred to a restate that owes any wake itself.
+    reads_full: bool,
 }
 
 impl RecheckStep {
@@ -591,9 +593,11 @@ impl RecheckStep {
         ready: false,
         deferred: false,
         readiness_fault: None,
+        reads_full: false,
     };
     const DEFERRED: Self = Self {
         deferred: true,
+        reads_full: true,
         ..Self::NONE
     };
 }
@@ -737,13 +741,12 @@ impl Since {
     /// thresholds before reading the tally. Sequential consistency forces one to see
     /// the other's write.
     ///
-    /// On a live `candidate.in_flight` member, newly published overload marks are
-    /// revalidated against current live load in [`Self::stabilize_with`]: `+free`
-    /// deltas from clearing CAS transitions are held until the follow-up
-    /// re-cross finishes so concurrent increments cannot observe transient free
-    /// capacity, newly set CAS marks are also revalidated, and the net bitmask
-    /// of cleared bits across iterations determines whether the latch opens and
-    /// owes a wake.
+    /// On a live `candidate.in_flight` member, [`Self::stabilize_with`] revalidates
+    /// overload marks against live load: clearing CAS `+free` deltas wait for
+    /// the follow-up re-cross so concurrent increments see no transient free
+    /// room, newly set CAS marks are revalidated, and enforced queue pools open
+    /// and wake when restored room flushes (or signal a sizing wake on a net
+    /// clear when not reading full); unenforced pools wake on any net clear.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
@@ -967,8 +970,9 @@ impl Since {
         newly_set
     }
 
-    /// A concurrent send may have seen the old mark and skipped its write; returns whether at least
-    /// one overload mark was net-cleared or restored capacity flushed.
+    /// A concurrent send may have seen the old mark and skipped its write; returns whether
+    /// restored capacity flushed, an unenforced pool net-cleared a mark, or a non-full sized pool
+    /// signaled a sizing wake on a net clear.
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
@@ -1005,8 +1009,8 @@ impl Since {
     }
 
     /// Reconciles overload (and, when `check_readiness`, `NOT_READY`) marks until clearing CAS
-    /// steps and newly set marks stabilize. With `Some(outer)`, returns only whether overload
-    /// marks were net-cleared (excluding deferred room); the caller must flush `outer` and call
+    /// steps and newly set marks stabilize. With `Some(outer)`, returns only whether a net clear
+    /// owes a wake by itself (excluding deferred room); the caller must flush `outer` and call
     /// `latched()`/`owe()` when the flush restores room.
     #[cold]
     #[inline(never)]
@@ -1029,12 +1033,12 @@ impl Since {
         let mut notify = notify_resized;
         let mut readiness_fault = None;
         let live = self.load.live_worker.is_some() || self.has_sends();
-        loop {
+        let reads_full = loop {
             let step = self.rejudged_step(notify, check_readiness, pending, &mut deferred);
             notify = false;
             check_readiness = false;
             if step.deferred {
-                break;
+                break step.reads_full;
             }
             if step.readiness_fault.is_some() {
                 readiness_fault = step.readiness_fault;
@@ -1045,11 +1049,13 @@ impl Since {
                 0
             };
             let mut recrossed = 0u64;
+            let mut recheck_panicked = false;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
                 recrossed = self.crossed_with_pending(Some(pending));
                 net_cleared &= !recrossed;
+                recheck_panicked = !step.reads_full && self.load.load_panicked.load(SeqCst);
             }
             if step.cleared & NOT_READY != 0 {
                 let checked = self.routable();
@@ -1066,23 +1072,26 @@ impl Since {
                     continue;
                 }
             }
-            if !live || (recrossed == 0 && step.added & OVER_MASK == 0) {
-                break;
+            if !live || (recrossed == 0 && step.added & OVER_MASK == 0 && !recheck_panicked) {
+                break step.reads_full;
             }
-        }
+        };
         if let Some(fault) = readiness_fault {
             pending.readiness_fault = fault;
         }
+        let enforced = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
         if !own {
-            return net_cleared != 0;
+            return net_cleared != 0
+                && (!enforced || (!reads_full && self.load_limits.resized(self.pool)));
         }
         let flushed = local.flush();
-        if flushed || net_cleared != 0 {
+        if flushed || (net_cleared != 0 && !enforced) {
             self.load_limits.latched();
             self.load_limits.owe();
             return true;
         }
-        false
+        // A net clear that reopened no level can still let a smaller sized ticket fit.
+        net_cleared != 0 && !reads_full && self.load_limits.resized(self.pool)
     }
 
     fn rejudged_step(
@@ -1205,11 +1214,10 @@ impl Since {
                 }
             }
             if next == was {
-                if self.load.load_panicked.load(SeqCst) {
-                    let now = self.load.over.load(SeqCst);
-                    if now != was {
-                        continue;
-                    }
+                if self.load.load_panicked.load(SeqCst)
+                    && (!panicked_before || self.load.over.load(SeqCst) != was)
+                {
+                    continue;
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
@@ -1222,6 +1230,7 @@ impl Since {
                     ready: was & NOT_READY == 0,
                     deferred: false,
                     readiness_fault,
+                    reads_full,
                 };
             }
             #[cfg(test)]
@@ -1245,6 +1254,7 @@ impl Since {
                         ready: next & NOT_READY == 0,
                         deferred: false,
                         readiness_fault,
+                        reads_full,
                     };
                 }
                 Err(_) => continue,
@@ -1253,8 +1263,8 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark we cleared.
-    /// With `Some(outer)`, returns only whether marks cleared (excluding deferred room); the
-    /// caller must flush `outer` and call `latched()`/`owe()` when the flush restores room.
+    /// With `Some(outer)`, returns only whether a clear owes a wake (excluding deferred room);
+    /// the caller must flush `outer` and call `latched()`/`owe()` when the flush restores room.
     pub(super) fn restated<'a>(
         &'a self,
         read: u64,

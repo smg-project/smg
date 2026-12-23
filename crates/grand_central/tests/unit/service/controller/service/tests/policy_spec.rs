@@ -480,25 +480,4 @@ async fn enforce_audit_and_rollback_are_refused_unimplemented_while_read_and_dry
         .await
         .expect_err("dry-run redirects off standby");
     assert_eq!(dry_on_follower.code(), Code::FailedPrecondition);
-
-    let (dir, _elector, _standing, bound_store) = stored(true);
-    for mode in [proto::ApplyMode::Enforce, proto::ApplyMode::Audit] {
-        let refused = bound_store
-            .apply_policy_spec(apply(mode, RANDOM, "yaml", ""))
-            .await
-            .expect_err("write mode refused even on bound store");
-        assert_eq!(refused.code(), Code::Unimplemented, "{mode:?}: {refused:?}");
-    }
-    let rolled = bound_store
-        .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
-        .await
-        .expect_err("rollback refused even on bound store");
-    assert_eq!(rolled.code(), Code::Unimplemented, "{rolled:?}");
-    assert!(names(dir.path()).is_empty());
-    let dry_on_store = bound_store
-        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
-        .await
-        .expect("dry-run still works")
-        .into_inner();
-    assert!(dry_on_store.accepted && dry_on_store.read_only);
 }

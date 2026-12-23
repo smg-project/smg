@@ -36,13 +36,13 @@ use crate::{
             tickets::{self, Again},
             InProcess, WorkerLists,
         },
-        view::{fingerprint, WorkerId},
+        view::{fingerprint, RequestFacts, WorkerId},
         Role,
     },
     service::{
         client::{reads_demands, reads_names, wire, DecisionUnavailable, Link},
         protocol::{
-            frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID},
+            frame_ranges::{MAX_NAMED_PROFILE, MAX_REQUEST_ID, MAX_RING_POSITIONS},
             TAKES_TICKETS,
         },
     },
@@ -484,6 +484,15 @@ fn frame<G: Generation>(
         Some(items) => wire::encode_request(&stated, items, number),
         None => wire::request(&stated, number),
     };
+    if decode_of.is_none()
+        && items.is_none()
+        && request.ring.is_some()
+        && spec.engine().canary_places_apart()
+    {
+        let named = names_profile.then_some(name);
+        asked.canary_ring_positions =
+            canary_places(engine, &document, request, &made, &stated.facts, named);
+    }
     if let (HeldRows::Number(number), Some(demands)) = (read_by, asked.demands.as_mut()) {
         demands.runtime = number;
     }
@@ -566,6 +575,50 @@ fn named_places<'m>(
         }
         _ => &[],
     }
+}
+
+#[cold]
+#[inline(never)]
+fn canary_places(
+    engine: &'static InProcess,
+    document: &InForce,
+    request: &PlaceRequest<'_>,
+    made: &Made<'_, '_>,
+    facts: &RequestFacts<'_>,
+    named: Option<&[u8]>,
+) -> Vec<u64> {
+    let spec = &document.spec;
+    let bindings = spec.engine();
+    let phase = facts.phase;
+    let estimates = bindings.matches_by_estimate() && bindings.estimates_binding(facts, phase);
+    if !estimates
+        && named.is_some_and(|name| {
+            !matches!(
+                engine.named_under(document, request, name),
+                Ok((None | Some((None, _)), _))
+            )
+        })
+    {
+        return Vec::new();
+    }
+    let taken = |at: u32| -> Option<u16> {
+        let canary = bindings.canary_at(at)?;
+        let profile = canary.ring_of_its_own()?;
+        canary.takes(facts).then_some(profile)
+    };
+    let profile = if let Some(at) = bindings.binding_position(facts.model, phase) {
+        taken(at)
+    } else if estimates {
+        bindings
+            .estimate_takers(facts, phase)
+            .find_map(|at| u32::try_from(at).ok().and_then(taken))
+    } else {
+        bindings.binding_position_of(facts, phase).and_then(taken)
+    };
+    let Some((_, places)) = profile.and_then(|profile| made.canary_ring(spec, profile)) else {
+        return Vec::new();
+    };
+    places[..places.len().min(MAX_RING_POSITIONS)].to_vec()
 }
 
 /// Every list must lack facts (the stated demand is used) or every list supply the same usable

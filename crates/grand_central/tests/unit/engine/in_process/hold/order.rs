@@ -695,3 +695,72 @@ async fn returning_first_fit_and_best_fit_turns_revalidate_size_while_aged_skips
         drop((aged_placed, extra, stays));
     }
 }
+
+#[tokio::test]
+async fn partial_clear_on_banded_first_fit_wakes_waiting_upper_band_ticket_immediately() {
+    let ids = [7_u32; 100];
+    let load_limits = json!({
+        "single": [
+            { "limit": 4, "metrics": [{ "name": "sent.requests" }], "reopen_at_percent": 100 },
+            { "limit": 100, "metrics": [{ "name": "sent.tokens" }], "reopen_at_percent": 100 },
+        ],
+    });
+    let queues = json!([
+        {
+            "priority": -11,
+            "size": 8,
+            "timeout_ms": 60_000,
+            "limit_percent": 50,
+            "order": "fifo",
+        },
+        {
+            "priority": -1,
+            "size": 8,
+            "timeout_ms": 60_000,
+            "limit_percent": 100,
+            "order": "first-fit",
+        },
+    ]);
+    let document = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(1));
+    let place = |tokens: usize, ticket: Option<Ticket>| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        engine.place(&PlaceRequest {
+            prompt,
+            ..request(-1, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+
+    let big = place(60, None).expect("60-token booking fits").kept();
+    let small_a = place(10, None).expect("10-token booking fits").kept();
+    let small_b = place(10, None)
+        .expect("second 10-token booking fits")
+        .kept();
+    let fill = place(20, None)
+        .expect("20-token booking fills worker")
+        .kept();
+
+    let Err(Unplaced::Held(ticket)) = place(40, None) else {
+        panic!("40-token upper-band ticket must wait while worker is full");
+    };
+    drop(fill);
+    assert!(
+        !engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "at 3 requests / 80 tokens, 40-token ticket still does not fit"
+    );
+
+    drop(big);
+    assert!(
+        engine.tickets.turned_for(ticket.id, MODEL, FIRST),
+        "clearing lower token mark at 2 requests / 20 tokens must wake 40-token upper-band ticket"
+    );
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let woken = place(40, Some(ticket))
+        .expect("woken 40-token ticket fits at 2 requests / 20 tokens")
+        .kept();
+    drop((woken, small_a, small_b));
+}
