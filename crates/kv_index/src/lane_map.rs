@@ -230,27 +230,29 @@ impl ChainBlockMap {
         }
     }
 
-    /// Drop one engine hash for `at`; returns `Some(canonical)` when it was its last name.
+    /// Drop one engine hash for `at`; returns `true` when it was the place's last name.
     pub(crate) fn release_name(
         &mut self,
         at: BlockRef,
         resolve_place: impl Fn(BlockRef) -> Option<(BlockRef, TwinKey)>,
         resolve_ref: impl Fn(BlockRef) -> Option<BlockRef>,
-    ) -> Option<BlockRef> {
+    ) -> bool {
         let Some(buckets) = self.twins.as_mut() else {
-            return resolve_ref(at);
+            return true;
         };
-        let (mut canonical, key) = resolve_place(at)?;
+        let Some((mut canonical, key)) = resolve_place(at) else {
+            return false;
+        };
         let Entry::Occupied(mut entry) = buckets.entry(key) else {
-            return Some(canonical);
+            return true;
         };
-        let result = loop {
+        let last = loop {
             let bucket = entry.get_mut();
             let taken = match bucket.edit(canonical, false) {
                 Some(empty) => Some(empty),
                 None if !bucket.refresh(&resolve_ref) => {
                     entry.remove();
-                    break Some(canonical);
+                    break true;
                 }
                 None => bucket.edit(canonical, false),
             };
@@ -258,20 +260,20 @@ impl ChainBlockMap {
                 if empty {
                     entry.remove();
                 }
-                break None;
+                break false;
             }
             let Some(after) = resolve_ref(canonical) else {
-                break None;
+                break false;
             };
             if after == canonical {
-                break Some(canonical);
+                break true;
             }
             canonical = after;
         };
         if buckets.is_empty() {
             self.twins = None;
         }
-        result
+        last
     }
 
     #[inline]
