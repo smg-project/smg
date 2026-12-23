@@ -2474,3 +2474,113 @@ fn mid_gate_timeout_fails_rendezvous() {
         "stalled waiter must observe failed rendezvous (None) instead of silently passing"
     );
 }
+
+/// Preemption must stay deferred after `free_gen` bumps and `staged` drains until `RESTATE_STAGED` clears.
+#[test]
+fn put_out_defers_across_staged_drain_until_restate_staged_clears() {
+    use super::super::{put_out::PutOut, RESTATE_RECHECK, RESTATE_STAGED};
+
+    let mut document =
+        PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
+    let admission: Admission = serde_json::from_value(serde_json::json!({
+        "load_limits": {
+            "prefill": [{
+                "limit": 2,
+                "reopen_at_percent": 100,
+                "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+            }],
+            "decode": [{
+                "limit": 1,
+                "reopen_at_percent": 100,
+                "metrics": [{ "name": "sent.requests" }],
+            }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": -10, "size": 4, "timeout_ms": 5000, "can_preempt": true },
+                { "priority": -100, "size": 4, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+            ],
+        },
+    }))
+    .expect("pd preemption admission");
+    document.admissions.insert("pd".to_owned(), admission);
+    document.bindings[0].admission = Some("pd".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("spec validates");
+    let admitted = Arc::clone(spec.engine().admitted().expect("admission on"));
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let ((p0_url, p0, p0_id), (d0_url, d0, _)) = ordered_pair("drain-prefill", "drain-decode");
+    let prefills = Arc::new(PublishedList::new(Arc::from([Arc::clone(&p0)])));
+    let decodes = Arc::new(PublishedList::new(Arc::from([Arc::clone(&d0)])));
+    let classes = PartnerClasses::number(1, [&[0][..]]);
+    let t0 = Instant::now();
+    let snap0 = snapshot_of(&[(&p0_url, 1), (&d0_url, 0)], t0);
+    engine.reported(&snap0, t0);
+
+    let pair = PairLists::of(prefills.lent(), decodes.lent(), &classes, &OpenPairs);
+    let mut victim_req = PlaceRequest::of(MODEL, WorkerLists::Pair(pair));
+    victim_req.priority = -100;
+    let (victim, victim_wait) = engine.preemptible(|| engine.place(&victim_req));
+    let _victim = victim.expect("victim places on (p0, d0)");
+    let _victim_wait = victim_wait.expect("victim listed for preemption");
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+
+    let t1 = t0 + Duration::from_secs(1);
+    let snap1 = snapshot_of(&[(&p0_url, 0)], t1);
+    let observed = Arc::new(Mutex::new(None));
+    let h_obs = Arc::clone(&observed);
+    let h_lim = Arc::clone(&limits);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id != p0_id || h_obs.lock().expect("obs lock").is_some() {
+            return;
+        }
+        // Emulate the publication window after free_gen bumps and staged drains, before free adds
+        // and RESTATE_STAGED clears.
+        h_lim.free_gen.fetch_add(1, SeqCst);
+        let drained = h_lim.pools[0].staged[0].swap(0, SeqCst);
+        let mid_out = h_lim.put_out_checked(-10, None);
+        let mid_hold = h_lim.seek_deferred_hold();
+        let recheck_set = h_lim.restate_flags.load(SeqCst) & RESTATE_RECHECK != 0;
+        h_lim.pools[0].staged[0].store(drained, SeqCst);
+        *h_obs.lock().expect("obs lock") = Some((drained, mid_out, mid_hold, recheck_set));
+    });
+
+    engine.reported(&snap1, t1);
+    drop(_hook);
+
+    let (drained, mid_out, mid_hold, recheck_set) = observed
+        .lock()
+        .expect("obs lock")
+        .expect("hook ran after p0 staged +1");
+    assert_eq!(drained, 1, "prefill +1 must be staged before publication");
+    assert_eq!(
+        mid_out,
+        PutOut::Deferred,
+        "put_out_checked must defer while RESTATE_STAGED is set even after staged drains"
+    );
+    assert!(
+        mid_hold,
+        "seek_deferred_hold must stay true while RESTATE_STAGED is set even after staged drains"
+    );
+    assert!(
+        recheck_set,
+        "seek_deferred_hold must set RESTATE_RECHECK while publication is in progress"
+    );
+    assert_eq!(
+        limits.restate_flags.load(SeqCst) & (RESTATE_STAGED | RESTATE_RECHECK),
+        0
+    );
+    assert!(!limits.seek_deferred_hold());
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+    assert_eq!(
+        limits.put_out_checked(-10, None),
+        PutOut::Evicted(-100),
+        "after publication completes, decode-only shortage must evict the victim"
+    );
+}
