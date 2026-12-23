@@ -202,6 +202,7 @@ macro_rules! impl_subscribe_kv_events {
                 start_sequence_number: 0,
                 load_records_before_first_batch: true,
                 loads_only: true,
+                content_hashes_only: false,
             })
             .await
         }
@@ -215,6 +216,7 @@ macro_rules! impl_subscribe_kv_events {
                 start_sequence_number,
                 load_records_before_first_batch,
                 loads_only: false,
+                content_hashes_only: false,
             })
             .await
         }

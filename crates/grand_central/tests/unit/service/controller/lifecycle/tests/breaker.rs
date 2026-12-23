@@ -515,6 +515,11 @@ fn a_worker_that_left_and_came_back_counts_from_nothing_with_a_retired_snapshot(
     };
 
     failed(a);
+    assert_eq!(
+        objects.retired_len(),
+        0,
+        "no snapshot is retired when publications are uncontended"
+    );
     let old_a_breaker = weak_breaker(a);
     let guard = objects.borrow_published();
     let row = objects.read_row(a).expect("the row");
@@ -581,6 +586,13 @@ fn a_worker_that_left_and_came_back_counts_from_nothing_with_a_retired_snapshot(
         "{OWN_CAP} were recorded while the prior snapshot remained borrowed"
     );
     drop(guard);
+    let row = objects.read_row(back_b).expect("the row");
+    assert!(objects.remove(&store, back_b, row.revision).is_some());
+    assert_eq!(
+        objects.retired_len(),
+        0,
+        "a later publication reclaims the unborrowed retired snapshot"
+    );
 }
 
 #[test]

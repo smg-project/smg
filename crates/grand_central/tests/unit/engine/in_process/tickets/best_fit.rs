@@ -19,8 +19,8 @@ fn packing_over(lowest: i32) -> Spec {
 fn packing_queues(ranges: &[(i32, i32)]) -> Spec {
     let entry = |&bands: &(i32, i32)| BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
         limit_percent: 100,
@@ -54,6 +54,7 @@ fn filed_at(tickets: &Tickets, spec: &Spec, tokens: u32, seed: u64, at: Instant)
     let part = Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     let asked = Asked {
         part,
@@ -195,6 +196,7 @@ fn a_later_fill_ends_at_the_queues_last_ticket() {
         part: Part {
             tokens: 16,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 40)
     };
@@ -223,6 +225,7 @@ fn a_fill_reads_its_queues_tickets_of_every_band() {
         part: Part {
             tokens: 16,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 40)
     };
@@ -355,6 +358,7 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
         part: Part {
             tokens: 8,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 9)
     };
@@ -377,6 +381,7 @@ fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -407,6 +412,7 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
         part: Part {
             tokens: 32,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND, 3)
     };
@@ -418,5 +424,43 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     );
     assert_eq!(stands(&tickets, second), Some(Wait::Now), "the next turn");
     assert_eq!(stands(&tickets, first), None, "it does not fit");
+    assert_eq!(spec.pool().booked.get(), 40);
+}
+
+#[test]
+fn the_order_chooses_again_behind_a_ticket_that_is_passed_no_more() {
+    let own = BandTerms {
+        bands: (BAND, BAND),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
+        queue_size: 64,
+        queue_order: QueueOrder::BestFit,
+        limit_percent: 100,
+    };
+    let pool = Pool {
+        by_tokens: Cell::new(true),
+        entries: BandEntries::of([own]),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let half = Duration::from_millis(500);
+    let first = filed_at(&tickets, &spec, 8, 1, now);
+    let second = filed_at(&tickets, &spec, 8, 2, now + half);
+    let third = filed_at(&tickets, &spec, 32, 3, now + half);
+
+    spec.pool().free.set(40);
+    tickets.reported(&spec, now + half);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "first by arrival");
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "best-fit chooses again behind the first ticket in the same turn"
+    );
+    assert_eq!(stands(&tickets, second), None, "passed by best-fit");
     assert_eq!(spec.pool().booked.get(), 40);
 }

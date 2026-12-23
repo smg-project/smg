@@ -4844,6 +4844,25 @@ fn detect_root_role_support(template: &str) -> bool {
     template.contains("\"root\"") || template.contains("'root'")
 }
 
+/// Linear-scan cap for pre-render message and content-part lookups; wider maps hash.
+const MESSAGE_PRESCAN_LINEAR_MAX: usize = 16;
+
+#[inline]
+fn small_map_get<'a>(
+    map: &'a serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a JsonValue> {
+    crate::small_map::get(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
+#[inline]
+fn small_map_get_mut<'a>(
+    map: &'a mut serde_json::Map<String, JsonValue>,
+    key: &str,
+) -> Option<&'a mut JsonValue> {
+    crate::small_map::get_mut(map, key, MESSAGE_PRESCAN_LINEAR_MAX)
+}
+
 /// The role of a chat message, found by walking its entries rather than by
 /// the map's lookup, which hashes the key: a message holds a handful of
 /// entries, the role first in the messages a router hands over, and the
@@ -4940,14 +4959,17 @@ fn consolidate_system_messages(messages: Vec<serde_json::Value>) -> Vec<serde_js
             others.push(message);
             continue;
         }
-        let text = match message.get("content") {
+        let text = match message
+            .as_object()
+            .and_then(|fields| small_map_get(fields, "content"))
+        {
             Some(serde_json::Value::String(text)) => text.clone(),
             Some(serde_json::Value::Array(parts)) => parts
                 .iter()
                 .filter_map(|part| match part {
                     serde_json::Value::String(text) => Some(text.as_str()),
                     serde_json::Value::Object(fields) => {
-                        fields.get("text").and_then(serde_json::Value::as_str)
+                        small_map_get(fields, "text").and_then(serde_json::Value::as_str)
                     }
                     _ => None,
                 })
@@ -5858,8 +5880,11 @@ pub(crate) fn string_content_as_text_parts(
 /// engine joins a result's text parts back into one string, so a string it
 /// stays and such a list becomes one).
 fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
-    let tool = message.get("role").and_then(serde_json::Value::as_str) == Some("tool");
-    match message.get("content") {
+    let Some(fields) = message.as_object() else {
+        return false;
+    };
+    let tool = small_map_get(fields, "role").and_then(serde_json::Value::as_str) == Some("tool");
+    match small_map_get(fields, "content") {
         Some(serde_json::Value::String(_)) => !tool,
         Some(serde_json::Value::Array(parts)) => tool && parts.iter().all(is_text_part),
         _ => false,
@@ -5868,8 +5893,11 @@ fn needs_text_part_wrap(message: &serde_json::Value) -> bool {
 
 /// Whether a content part is a text part with its text.
 fn is_text_part(part: &serde_json::Value) -> bool {
-    part.get("type").and_then(serde_json::Value::as_str) == Some("text")
-        && part.get("text").is_some_and(serde_json::Value::is_string)
+    let Some(fields) = part.as_object() else {
+        return false;
+    };
+    small_map_get(fields, "type").and_then(serde_json::Value::as_str) == Some("text")
+        && small_map_get(fields, "text").is_some_and(serde_json::Value::is_string)
 }
 
 /// [`string_content_as_text_parts`] on messages the caller owns: every
@@ -5881,14 +5909,19 @@ pub(crate) fn wrap_string_content_in_place(messages: &mut [serde_json::Value]) {
         if !needs_text_part_wrap(message) {
             continue;
         }
-        let Some(content) = message.get_mut("content") else {
+        let Some(content) = message
+            .as_object_mut()
+            .and_then(|fields| small_map_get_mut(fields, "content"))
+        else {
             continue;
         };
         *content = match content.take() {
             serde_json::Value::Array(parts) => serde_json::Value::String(
                 parts
                     .iter()
-                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .filter_map(|part| {
+                        small_map_get(part.as_object()?, "text").and_then(serde_json::Value::as_str)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
