@@ -541,9 +541,15 @@ fn endpoint_key(address: &str) -> String {
     address.to_ascii_lowercase()
 }
 
+struct Peer<'a> {
+    raw: &'a str,
+    key: String,
+    slow: bool,
+}
+
 /// Skips endpoints that failed a dial within [`FAILED_COOLDOWN`] while peers remain.
 struct Addresses<'a> {
-    list: Vec<(&'a str, String)>,
+    list: Vec<Peer<'a>>,
     next: usize,
     failed: Vec<(String, Instant)>,
 }
@@ -553,16 +559,29 @@ impl<'a> Addresses<'a> {
         Self {
             list: configured
                 .split(',')
-                .map(|a| (a, endpoint_key(a)))
+                .map(|raw| Peer {
+                    raw,
+                    key: endpoint_key(raw),
+                    slow: false,
+                })
                 .collect(),
             next: 0,
             failed: Vec::new(),
         }
     }
 
-    fn record_failure(&mut self, address: &str, now: Instant) {
+    fn set_slow(&mut self, key: &str, slow: bool) {
+        for peer in &mut self.list {
+            if peer.key == key {
+                peer.slow = slow;
+            }
+        }
+    }
+
+    fn record_failure(&mut self, address: &str, now: Instant, short_timeout: bool) {
         self.prune(now);
         let (key, until) = (endpoint_key(address), now + FAILED_COOLDOWN);
+        self.set_slow(&key, short_timeout);
         if let Some((_, existing)) = self.failed.iter_mut().find(|(addr, _)| addr == &key) {
             *existing = until;
             return;
@@ -578,10 +597,14 @@ impl<'a> Addresses<'a> {
     fn clear_failure(&mut self, address: &str) {
         let key = endpoint_key(address);
         self.failed.retain(|(addr, _)| addr != &key);
+        self.set_slow(&key, false);
     }
 
     fn clear_failures(&mut self) {
         self.failed.clear();
+        for peer in &mut self.list {
+            peer.slow = false;
+        }
     }
 
     fn is_failed(&self, address: &str, now: Instant) -> bool {
@@ -604,16 +627,16 @@ impl<'a> Addresses<'a> {
         self.prune(now);
         for offset in 0..count {
             let index = (self.next + offset) % count;
-            let (raw, key) = &self.list[index];
-            if !self.is_failed_key(key, now) {
+            let peer = &self.list[index];
+            if !self.is_failed_key(&peer.key, now) {
                 self.next = (index + 1) % count;
                 let has_alt = self
                     .list
                     .iter()
-                    .any(|(_, k)| k != key && !self.is_failed_key(k, now));
+                    .any(|other| other.key != peer.key && !self.is_failed_key(&other.key, now));
                 return Some((
-                    *raw,
-                    if has_alt {
+                    peer.raw,
+                    if has_alt && !peer.slow {
                         MULTI_DIAL_WAIT
                     } else {
                         ANSWER_WAIT
@@ -621,10 +644,20 @@ impl<'a> Addresses<'a> {
                 ));
             }
         }
-        let candidate = self.list[self.next].0;
+        let candidate = self.list[self.next].raw;
         self.next = (self.next + 1) % count;
         Some((candidate, ANSWER_WAIT))
     }
+}
+
+fn short_dial_timeout(error: &DialError) -> bool {
+    matches!(
+        error,
+        DialError::Client(Error::NoAnswer {
+            what: "the dial",
+            wait,
+        }) if *wait < ANSWER_WAIT
+    )
 }
 
 fn endpoint_failed(error: &DialError) -> bool {
@@ -743,7 +776,7 @@ async fn run<G: Generation>(
         let now = Instant::now();
         if dial_phase {
             if endpoint_failed(&error) {
-                addrs.record_failure(address, now);
+                addrs.record_failure(address, now, short_dial_timeout(&error));
             } else if of_client(&error).is_some() {
                 addrs.clear_failure(address);
             }
