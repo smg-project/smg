@@ -122,7 +122,8 @@ Otherwise each threshold becomes a load limit for every role in the plan, under 
 
 A ready worker can serve as soon as it joins, including an HTTP worker without a load endpoint.
 The limits use the worker's latest load record at any age.
-The worker regains capacity as soon as its load drops below the limits (`reopen_at_percent: 100`).
+A worker that reaches a limit regains capacity once its load falls to 90 percent of that limit (`reopen_at_percent: 90`).
+Write `reopen_at_percent: 100` in a supplied spec to reopen immediately below the limit.
 
 On local registration or update, the gateway drops worker threshold overrides and logs the worker's address.
 Set the limits in the policy instead.
@@ -361,7 +362,7 @@ It refuses to start on any of these, and names the field:
 | A `header:` tenant while the trusted tenant header is off (`--trust-tenant-header`) | No request has that form then. |
 | An [admission](glossary.md#holding-requests) in `enforce` together with the gateway's priority scheduler | Only one of the two may hold requests. |
 | A profile whose name begins with `audit/` | A controller keeps that prefix for the profiles of an [audit](guarantees.md#an-audit). |
-| Any spec, beside `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` or `--prefill-queue-timeout-secs` | Under a spec that cap is a load limit of the `prefill` role on `sent.in_flight`, and a pair waits in the spec's queue: see [With the gateway's own waits](hold-low-priority-requests.md#with-the-gateways-own-waits). |
+| Any spec, beside `--prefill-max-inflight-requests-per-worker`, `--prefill-queue-size` or `--prefill-queue-timeout-secs` | Under a spec that cap is a load limit of the `prefill` role on `candidate.in_flight`, and a pair waits in the spec's queue: see [With the gateway's own waits](hold-low-priority-requests.md#with-the-gateways-own-waits). |
 
 The table is not the whole list.
 For a field's own rules, see [the policy spec's page](policy-spec.md).
