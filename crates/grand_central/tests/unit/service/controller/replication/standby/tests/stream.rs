@@ -181,6 +181,7 @@ struct Scripted {
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
     copies: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
 }
 
 impl Scripted {
@@ -223,6 +224,10 @@ macro_rules! scripted {
                     let confirmed = AsciiMetadataValue::from_static("1");
                     response.metadata_mut().insert(RATE_LIMIT_COPIES, confirmed);
                 }
+                if self.verified.load(Relaxed) {
+                    let confirmed = AsciiMetadataValue::from_static("1");
+                    response.metadata_mut().insert(TAKE_VERIFIED, confirmed);
+                }
                 Ok(response)
             }
         }
@@ -252,6 +257,7 @@ pub(super) struct Bed {
     names: Arc<Mutex<Vec<String>>>,
     mute: Arc<AtomicBool>,
     copies: Arc<AtomicBool>,
+    verified: Arc<AtomicBool>,
     pub(super) addr: SocketAddr,
     _serving: JoinSet<Result<(), Transport>>,
 }
@@ -265,11 +271,13 @@ impl Bed {
         let names = Arc::new(Mutex::new(Vec::new()));
         let mute = Arc::new(AtomicBool::new(false));
         let copies = Arc::new(AtomicBool::new(false));
+        let verified = Arc::new(AtomicBool::new(false));
         let leader = Scripted {
             streams,
             names: Arc::clone(&names),
             mute: Arc::clone(&mute),
             copies: Arc::clone(&copies),
+            verified: Arc::clone(&verified),
         };
         let mut serving = JoinSet::new();
         serving.spawn(
@@ -282,6 +290,7 @@ impl Bed {
             names,
             mute,
             copies,
+            verified,
             addr,
             _serving: serving,
         }
@@ -289,6 +298,10 @@ impl Bed {
 
     pub(super) fn confirm_copies(&self) {
         self.copies.store(true, Relaxed);
+    }
+
+    pub(super) fn confirm_verified(&self) {
+        self.verified.store(true, Relaxed);
     }
 
     pub(super) async fn opened(&mut self) -> Opened {
@@ -411,7 +424,13 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
     assert!(place.seq > 0 && place.term == 1, "{place:?}");
-    standing.send_replace(bed.holds("leader-1", 7));
+    let holds = bed.holds("leader-1", 1);
+    let writer = take(&holds.holder, 11);
+    standby
+        .follower
+        .log
+        .note_take(1, None, true, writer.clone());
+    standing.send_take(holds, &writer);
     let named = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
     let script = async {
@@ -419,18 +438,29 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
         let hello = proto::ReplicaHello {
             replica_id: "standby-0".to_owned(),
             last_applied_seq: place.seq,
-            term_seen: 7,
+            term_seen: 1,
             max_backlog: 0,
             last_applied_term: 1,
             settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            last_applied_acquired_at_micros: writer.stamp,
+            last_applied_acquired_by: writer.holder.clone(),
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
-        opened.says(proto::ReplicationBatch::default()).await;
+        opened
+            .says(stamped(
+                proto::ReplicationBatch::default(),
+                &writer.holder,
+                writer.stamp,
+                1,
+            ))
+            .await;
         leader.0.upsert(facts("http://b:8000", 1));
         leader.0.upsert(facts("http://c:8000", 1));
         for entry in entries(&leader.1, place) {
-            opened.says(batch(&entry)).await;
+            opened
+                .says(stamped(batch(&entry), &writer.holder, writer.stamp, 1))
+                .await;
             let seq = entry.at.seq;
             let ack = Frame::Ack(proto::ReplicationAck { seq });
             assert_eq!(opened.frame().await, Some(ack));
@@ -448,6 +478,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
 async fn a_standby_reads_synced_at_the_frame_that_leaves_it_at_its_leaders_head() {
     for stated in [true, false] {
         let mut bed = Bed::new().await;
+        bed.confirm_verified();
         let (_elector, standing, standby) = standing_by(&bed, FIVE);
         let leader = led();
         let now = Instant::now();
@@ -486,6 +517,7 @@ async fn a_standby_reads_synced_at_the_frame_that_leaves_it_at_its_leaders_head(
 #[tokio::test]
 async fn a_head_stated_at_the_number_of_the_standbys_own_row_moves_no_sync() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     // A row of the store's own takes the next number after every place its log drew, and this
     // leader's places start above the standby's own.
@@ -528,6 +560,7 @@ async fn a_head_stated_at_the_number_of_the_standbys_own_row_moves_no_sync() {
 async fn a_restored_standby_reads_synced_once_it_applied_what_was_written_during_the_send() {
     for tail in [false, true] {
         let mut bed = Bed::new().await;
+        bed.confirm_verified();
         let (_elector, standing, standby) = standing_by(&bed, FIVE);
         let leader = led();
         let now = Instant::now();
@@ -604,6 +637,7 @@ async fn a_standby_that_applied_nothing_says_so_and_joins_at_its_leaders_first_w
             last_applied_term: 0,
             settings_digest: standby.shared.replica_digest(0),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         };
         assert_eq!(hello.settings_digest.len(), 32);
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
@@ -825,6 +859,7 @@ async fn a_stream_that_ends_inside_a_snapshot_leaves_the_store_as_it_was() {
 #[tokio::test]
 async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let leader = led();
     let now = Instant::now();
     let place = leader.1.head();
@@ -921,6 +956,7 @@ async fn a_part_or_an_event_in_a_batch_that_says_the_word_is_refused_by_its_path
 #[tokio::test]
 async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_streak_apart() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
@@ -947,6 +983,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
             last_applied_term: term,
             settings_digest: standby.shared.replica_digest(seq),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         }))
     };
 
@@ -1047,6 +1084,7 @@ async fn an_event_that_does_not_land_asks_a_restore_and_two_in_a_row_wait_a_stre
 #[tokio::test]
 async fn a_first_batch_that_lands_in_part_ends_its_stream_as_one_that_applied() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let leader = led();
     let now = Instant::now();
@@ -1098,6 +1136,7 @@ async fn an_ask_states_the_floor_its_place_no_longer_names() {
             last_applied_term: 0,
             settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         };
         assert_eq!(opened.frame().await, Some(Frame::Hello(hello)));
         opened.refuses(Status::failed_precondition("deposed")).await;
@@ -1125,6 +1164,7 @@ async fn a_stream_that_ends_after_a_restore_resumes_from_the_restored_place() {
             last_applied_term: place.term,
             settings_digest: standby.shared.replica_digest(place.seq),
             rate_limit_copies: true,
+            ..proto::ReplicaHello::default()
         }))
     };
     standby.asks.store(true, Relaxed);
@@ -1253,6 +1293,7 @@ pub(super) fn nobody(term: u64) -> ElectionObservation {
 #[tokio::test]
 async fn a_stream_stands_where_the_lease_names_nobody_under_its_term_and_reads_its_leaders_end() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let (door, said) = Said::door();
     standby.shared.told_through(door);
@@ -1358,6 +1399,7 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     };
     let far = Duration::from_secs(60);
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (_elector, standing, standby) = standing_by(&bed, FIVE);
     let lag = Arc::clone(standby.lag.lag());
     let lease = MemoryLease::new();
@@ -1368,7 +1410,13 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
         Elector::new(Box::new(lease.clone()), &holds.holder, settings).expect("valid settings");
     let leader = replica();
     let (mut b, t0) = standby_reading_stream(&lease, &lag);
-    let took = a.tick_taking(t0 - 2 * p, |term, synced| taken(&leader.0, term, synced));
+    let took = a.tick_with_readiness(t0 - 2 * p, true, |term, take, synced| {
+        let ok = taken(&leader.0, term, synced);
+        if ok {
+            leader.1.note_take(term, None, false, take.clone());
+        }
+        ok
+    });
     assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 1 });
     for at in [t0 - p, t0] {
         assert_eq!(
@@ -1387,6 +1435,8 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
         Wakes::none(),
     );
     follow(&standby.follower, &leader.1, lag.origin);
+    let first_take = a.observed().expect("term 1 take").take();
+    standby.follower.log.note_take(1, None, true, first_take);
     let floors = Floors::default();
     let peer = ReplicaIdentity::Stated("standby-0".to_owned());
     let admit = |term, at, hello: proto::ReplicaHello| -> Feed {
@@ -1418,7 +1468,13 @@ async fn a_standby_redialed_across_its_leaders_retake_is_synced_with_the_new_tak
     assert!(lag.synced(lag.origin));
     let retake = t0 + BEAT + BEAT / 2;
     assert!(a.release().expect("the release"));
-    let took = a.tick_taking(retake, |term, synced| taken(&leader.0, term, synced));
+    let took = a.tick_with_readiness(retake, true, |term, take, synced| {
+        let ok = taken(&leader.0, term, synced);
+        if ok {
+            leader.1.note_take(term, None, false, take.clone());
+        }
+        ok
+    });
     assert_eq!(took.expect("the take"), TickOutcome::Acquired { term: 2 });
     assert!(
         !matches!(feed.look(retake), Step::Batch(_)),
@@ -1571,14 +1627,22 @@ async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame
     let lag = Arc::clone(standby.lag.lag());
     follow(&standby.follower, &leader.1, lag.origin);
     let place = standby.follower.place();
+    let holds = bed.holds("leader-1", 1);
+    let writer = take(&holds.holder, 11);
+    standby
+        .follower
+        .log
+        .note_take(1, None, true, writer.clone());
     let (stop, stopped) = watch::channel(false);
-    standing.send_replace(bed.holds("leader-1", 1));
+    standing.send_take(holds, &writer);
     let mut turns = lag.turns();
     let mut running = JoinSet::new();
     running.spawn(standby.run(stopped));
     let mut first = bed.opened().await;
     assert!(matches!(first.frame().await, Some(Frame::Hello(_))));
-    first.says(heartbeat(place)).await;
+    first
+        .says(stamped(heartbeat(place), &writer.holder, writer.stamp, 1))
+        .await;
     timeout(FIVE, turns.changed())
         .await
         .expect("the first stream's frame")
@@ -1590,15 +1654,24 @@ async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame
         panic!("the next hello");
     };
     assert_eq!(
-        (hello.last_applied_term, hello.last_applied_seq),
-        (place.term, place.seq)
+        (
+            hello.last_applied_term,
+            hello.last_applied_seq,
+            hello.last_applied_acquired_at_micros,
+            hello.last_applied_acquired_by.as_str(),
+        ),
+        (place.term, place.seq, writer.stamp, writer.holder.as_str())
     );
     assert!(lag.synced(lag.origin), "the frame outlived the stream");
     let syncs = lag.syncs();
-    second.says(heartbeat(place)).await;
+    second
+        .says(stamped(heartbeat(place), &writer.holder, writer.stamp, 1))
+        .await;
     leader.0.upsert(facts("http://b:8000", 1));
     let entry = entries(&leader.1, place).remove(0);
-    second.says(batch(&entry)).await;
+    second
+        .says(stamped(batch(&entry), &writer.holder, writer.stamp, 1))
+        .await;
     let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
     assert_eq!(second.frame().await, Some(ack), "the same stream goes on");
     assert!(
@@ -1615,6 +1688,7 @@ async fn a_redial_under_the_same_term_resumes_from_its_place_and_keeps_its_frame
 #[tokio::test]
 async fn a_replica_that_led_is_not_synced_before_a_frame_of_its_present_leader() {
     let mut bed = Bed::new().await;
+    bed.confirm_verified();
     let (mut elector, standing, standby) = standing_by(&bed, FIVE);
     let shared = Arc::clone(&standby.shared);
     let held = || shared.sync(Instant::now()).is_some();

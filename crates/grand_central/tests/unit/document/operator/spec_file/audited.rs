@@ -2,28 +2,49 @@ use super::{
     shared_lease::{shown, standby},
     *,
 };
-use crate::document::operator::spec_store::SpecStore;
+use crate::service::proto;
 
-fn follow_audit(bed: &Bed, file: &[u8], audited: &str) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let leader = super::bed(b"");
-    let opened = SpecStore::open(dir.path().to_owned()).expect("spec store opens");
-    leader.generations.bind_store(opened).expect("binds");
-    leader
-        .generations
-        .enforce("", file.to_vec(), Format::Yaml)
-        .expect("no guard")
-        .ran
-        .expect("a document that runs");
-    leader
-        .generations
-        .audit("", audited.into(), Format::Yaml)
-        .expect("no guard")
-        .ran
-        .expect("the audit runs");
-    let told = leader.generations.standing_sent();
-    let following = bed.generations.following(&told);
-    following
+const AUDITED_LEAST_LOAD: &str = "\
+apiVersion: smg.policy/v1
+generation: 2
+profiles:
+  default:
+    filter: [healthy]
+    score: [least-load]
+    pick: best
+  audit/default:
+    filter: [healthy]
+    pick: random
+bindings:
+  - profile: default
+    shadow: audit/default
+";
+
+fn audited_event() -> proto::GenerationEvent {
+    let spec: PolicySpec = serde_yaml::from_str(AUDITED_LEAST_LOAD).expect("valid audit fixture");
+    let digest = spec.digest().expect("digest").to_string();
+    proto::GenerationEvent {
+        status: Some(proto::SpecStatus {
+            generation: 2,
+            digest: digest.clone(),
+            applied_unix_micros: 1_700_000_000_000_000,
+            mode: proto::ApplyMode::Audit.into(),
+            ..proto::SpecStatus::default()
+        }),
+        document: Some(proto::SpecPush {
+            generation: 2,
+            digest,
+            document: AUDITED_LEAST_LOAD.as_bytes().to_vec(),
+            format: Format::Yaml.as_str().to_owned(),
+            needs: None,
+        }),
+    }
+}
+
+fn follow_audit(bed: &Bed) {
+    let told = audited_event();
+    bed.generations
+        .following(&told)
         .and_then(|following| following.land(None))
         .expect("above no generation");
 }
@@ -36,20 +57,36 @@ fn audited(bed: &Bed) -> bool {
 fn a_replica_that_started_under_an_audit_keeps_it_at_its_take() {
     for document in [LEAST_LOAD.as_bytes().to_vec(), with_line(LEAST_LOAD, 1)] {
         let (bed, mut file, mut elector) = standby(&document);
-        follow_audit(&bed, &document, RANDOM);
+        follow_audit(&bed);
         assert_eq!(bed.generation(), 2);
         assert!(audited(&bed), "a standby says the audit it follows");
+        assert_eq!(
+            bed.generations.read(0).expect("held").mode,
+            proto::ApplyMode::Audit as i32
+        );
+        assert_eq!(
+            bed.generations.standing_sent().status.expect("status").mode,
+            proto::ApplyMode::Audit as i32
+        );
         elector.tick(Instant::now()).expect("a take");
         assert_eq!(file.poll(), Look::Same, "the file holds the audit's base");
         assert_eq!((bed.generation(), bed.rejected()), (2, 0));
         assert!(audited(&bed), "the audit stands through the take-over");
+        assert_eq!(
+            bed.generations.read(0).expect("held").mode,
+            proto::ApplyMode::Audit as i32
+        );
+        assert_eq!(
+            bed.generations.standing_sent().status.expect("status").mode,
+            proto::ApplyMode::Audit as i32
+        );
     }
 }
 
 #[test]
 fn the_same_bytes_written_again_end_an_audit_at_its_leaders_look_alone() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
-    follow_audit(&bed, LEAST_LOAD.as_bytes(), RANDOM);
+    follow_audit(&bed);
     let said = bed.generations.status();
     shown(&bed, &mut file, LEAST_LOAD.as_bytes());
     assert_eq!(bed.generations.status(), said, "no status line changed");
@@ -68,7 +105,7 @@ fn a_changed_file_and_a_number_above_the_audits_end_it_through_a_take_over() {
     let moves = [(bound_to(1).into_bytes(), 3), (with_line(LEAST_LOAD, 9), 9)];
     for (moved, number) in moves {
         let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
-        follow_audit(&bed, LEAST_LOAD.as_bytes(), RANDOM);
+        follow_audit(&bed);
         shown(&bed, &mut file, &moved);
         assert!(audited(&bed), "a showing ends nothing");
         elector.tick(Instant::now()).expect("a take");
@@ -92,7 +129,7 @@ fn a_file_that_claims_the_audits_number_is_refused_as_changed_under_its_line() {
     };
 
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
-    follow_audit(&bed, LEAST_LOAD.as_bytes(), RANDOM);
+    follow_audit(&bed);
     shown(&bed, &mut file, &claims);
     elector.tick(Instant::now()).expect("a take");
     changed(settle(&mut file));

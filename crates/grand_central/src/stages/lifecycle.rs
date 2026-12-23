@@ -1,3 +1,7 @@
+use std::{any::type_name, collections::hash_map::Entry, fmt, ptr};
+
+use rustc_hash::FxHashMap;
+
 use crate::{
     engine::decision::{Decision, Target},
     tracking::lease::{EventSet, Lease, Membership, Outcome, ReleaseReason, Side, Signal},
@@ -66,6 +70,370 @@ pub trait Lifecycle: Send + Sync {
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
         None
     }
+
+    /// Visits each inner stage receiving current-build events and the events passed through. The
+    /// default visits the lasting part with [`EventSet::ALL`]: wrappers around a plugin stage must
+    /// visit it here (using [`Forwarding::slot`] for distinct sibling roles) for sizing and reload.
+    ///
+    /// ```compile_fail,E0597
+    /// use smg_grand_central::{stages::{Forwarding, Lifecycle}, tracking::EventSet};
+    /// struct R<'a>(&'a dyn Lifecycle); impl Lifecycle for R<'_> {}
+    /// struct H; impl Lifecycle for H { fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) { let r = R(self); to.stage(&r, EventSet::ALL); } }
+    /// ```
+    fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+        if let Some(part) = self.lasting_part() {
+            to.stage(part, EventSet::ALL);
+        }
+    }
+
+    #[doc(hidden)]
+    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
+        if let Some((idx, fresh)) = walk.enter(self, mask, None, false) {
+            let mut to = Forwarding::new(walk, idx, fresh);
+            self.forwards_to(&mut to);
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EdgeRole {
+    Shared,
+    Slot(usize),
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    Primary,
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    Fallback,
+}
+
+#[cfg(not(feature = "in-process"))]
+#[derive(Clone, Copy)]
+pub(crate) struct EdgeRole;
+
+impl EdgeRole {
+    pub(crate) const SHARED: Self = {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Shared
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    };
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) const PRIMARY: Self = {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Primary
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    };
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) const FALLBACK: Self = {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Fallback
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    };
+
+    pub(crate) const fn slot(_slot: usize) -> Self {
+        #[cfg(feature = "in-process")]
+        {
+            Self::Slot(_slot)
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            Self
+        }
+    }
+}
+
+/// Collector passed to [`Lifecycle::forwards_to`] for reporting forwarded inner stages.
+pub struct Forwarding<'a> {
+    walk: &'a mut PluginWalk,
+    parent: usize,
+    fresh: EventSet,
+}
+
+impl fmt::Debug for Forwarding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Forwarding").finish_non_exhaustive()
+    }
+}
+
+impl<'a> Forwarding<'a> {
+    fn new(walk: &'a mut PluginWalk, parent: usize, fresh: EventSet) -> Self {
+        Self {
+            walk,
+            parent,
+            fresh,
+        }
+    }
+
+    /// Visits an inner stage under the shared sibling role (for a single child or equivalent
+    /// order-insensitive siblings).
+    pub fn stage(&mut self, part: &'a dyn Lifecycle, events: EventSet) {
+        self.walk.step(
+            self.parent,
+            EdgeRole::SHARED,
+            self.fresh.intersection(events),
+            part,
+        );
+    }
+
+    /// Visits an inner stage in a stable functional slot independent of traversal order: distinct
+    /// slot ids separate roles such as scoring vs auxiliary on reload, while equal slot ids stay
+    /// order-insensitive.
+    pub fn slot(&mut self, slot: usize, part: &'a dyn Lifecycle, events: EventSet) {
+        self.walk.step(
+            self.parent,
+            EdgeRole::slot(slot),
+            self.fresh.intersection(events),
+            part,
+        );
+    }
+}
+
+type NodeKey = (usize, &'static str);
+
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct NodeLabel(bool, &'static str, Option<usize>, u8, bool, bool, u8);
+
+#[cfg(feature = "in-process")]
+type GraphNode = (NodeLabel, Vec<(usize, EdgeRole, EventSet)>);
+
+#[cfg(feature = "in-process")]
+type EdgeBundle = Vec<(EdgeRole, u8)>;
+
+#[cfg(feature = "in-process")]
+type NodeSig = (usize, usize, Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+#[cfg(feature = "in-process")]
+#[derive(Default)]
+struct Graph {
+    nodes: Vec<GraphNode>,
+    pending: Option<(usize, EdgeRole, EventSet)>,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct ForwardingGraph(Vec<NodeLabel>, Vec<EdgeBundle>, Vec<NodeSig>);
+
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PluginWalk {
+    seen: FxHashMap<NodeKey, (usize, EventSet)>,
+    sized: Vec<usize>,
+    #[cfg(feature = "in-process")]
+    graph: Option<Graph>,
+}
+
+impl PluginWalk {
+    fn enter<T: Lifecycle + ?Sized>(
+        &mut self,
+        stage: &T,
+        mask: EventSet,
+        plugin_id: Option<usize>,
+        keeps_loads: bool,
+    ) -> Option<(usize, EventSet)> {
+        #[cfg(feature = "in-process")]
+        let all = self.graph.is_some();
+        #[cfg(not(feature = "in-process"))]
+        let all = false;
+        #[cfg(not(feature = "in-process"))]
+        let _ = (plugin_id, keeps_loads);
+        if mask.is_empty() && !all {
+            return None;
+        }
+        let key = (ptr::from_ref(stage).cast::<()>() as usize, type_name::<T>());
+        let (idx, first, fresh) = match self.seen.entry(key) {
+            Entry::Vacant(slot) => {
+                #[cfg(feature = "in-process")]
+                let idx = if let Some(g) = &mut self.graph {
+                    let idx = g.nodes.len();
+                    let label = NodeLabel(
+                        idx == 0,
+                        key.1,
+                        plugin_id,
+                        stage.hears().bits(),
+                        keeps_loads,
+                        stage.needs_lifecycle(),
+                        mask.bits(),
+                    );
+                    g.nodes.push((label, Vec::new()));
+                    idx
+                } else {
+                    0
+                };
+                #[cfg(not(feature = "in-process"))]
+                let idx = 0;
+                slot.insert((idx, mask));
+                (idx, true, mask)
+            }
+            Entry::Occupied(mut slot) => {
+                let (idx, reached) = *slot.get();
+                let fresh = mask.without(reached);
+                let next = reached.union(fresh);
+                slot.insert((idx, next));
+                #[cfg(feature = "in-process")]
+                if let Some(g) = &mut self.graph {
+                    g.nodes[idx].0 .6 = next.bits();
+                }
+                (idx, false, fresh)
+            }
+        };
+        #[cfg(feature = "in-process")]
+        if let Some(g) = &mut self.graph {
+            if let Some((parent, role, edge)) = g.pending.take() {
+                let edges = &mut g.nodes[parent].1;
+                match edges.iter_mut().find(|e| e.0 == idx && e.1 == role) {
+                    Some(e) => e.2 = e.2.union(edge),
+                    None => edges.push((idx, role, edge)),
+                }
+            }
+        }
+        (!fresh.is_empty() || (first && all)).then_some((idx, fresh))
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        parent: usize,
+        role: EdgeRole,
+        mask: EventSet,
+        part: &dyn Lifecycle,
+    ) {
+        #[cfg(feature = "in-process")]
+        if let Some(g) = &mut self.graph {
+            g.pending = Some((parent, role, mask));
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = (parent, role);
+        part.plugins_of(mask, self);
+        #[cfg(feature = "in-process")]
+        if let Some(g) = &mut self.graph {
+            g.pending = None;
+        }
+    }
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) fn adapter<T: Lifecycle + ?Sized>(
+        &mut self,
+        stage: &T,
+        mask: EventSet,
+        id: usize,
+        keeps_loads: bool,
+    ) -> Option<(usize, EventSet)> {
+        self.enter(stage, mask, Some(id), keeps_loads)
+    }
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) fn record<T: Lifecycle + ?Sized>(
+        &mut self,
+        stage: &T,
+        mask: EventSet,
+        id: usize,
+        observes: EventSet,
+        sized: EventSet,
+    ) {
+        if let Some((_, fresh)) = self.enter(stage, mask, Some(id), false) {
+            #[cfg(feature = "in-process")]
+            if self.graph.is_some() {
+                return;
+            }
+            if fresh.intersection(observes).intersects(sized) && !self.sized.contains(&id) {
+                self.sized.push(id);
+            }
+        }
+    }
+}
+
+pub(crate) fn sized_plugins_of(s: &dyn Lifecycle, f: &mut dyn FnMut(usize)) {
+    let mask = s.hears().intersection(EventSet::LEASE);
+    if mask.is_empty() {
+        return;
+    }
+    let mut walk = PluginWalk::default();
+    s.plugins_of(mask, &mut walk);
+    for id in walk.sized {
+        f(id);
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn forwarding_graph(s: &dyn Lifecycle) -> ForwardingGraph {
+    let mask = s
+        .hears()
+        .intersection(EventSet::LEASE)
+        .union(EventSet::ALL.without(EventSet::LEASE));
+    let mut walk = PluginWalk {
+        graph: Some(Graph::default()),
+        ..Default::default()
+    };
+    s.plugins_of(mask, &mut walk);
+    let nodes = walk.graph.map_or_else(Vec::new, |g| g.nodes);
+    let mut palette: Vec<NodeLabel> = nodes.iter().map(|n| n.0).collect();
+    palette.sort_unstable();
+    palette.dedup();
+    let init: Vec<usize> = nodes
+        .iter()
+        .map(|n| palette.binary_search(&n.0).unwrap_or(0))
+        .collect();
+    let mut raw: Vec<(usize, usize, EdgeBundle)> = Vec::new();
+    for (u, (_, mut es)) in nodes.into_iter().enumerate() {
+        es.sort_unstable_by_key(|&(v, r, m)| (v, r, m.bits()));
+        for &(v, r, m) in &es {
+            match raw.last_mut() {
+                Some(last) if last.0 == u && last.1 == v => last.2.push((r, m.bits())),
+                _ => raw.push((u, v, vec![(r, m.bits())])),
+            }
+        }
+    }
+    let mut bundles: Vec<EdgeBundle> = raw.iter().map(|(_, _, b)| b.clone()).collect();
+    bundles.sort_unstable();
+    bundles.dedup();
+    let n = init.len();
+    let (mut out_adj, mut in_adj) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    for (u, v, b) in raw {
+        let id = bundles.binary_search(&b).unwrap_or(0);
+        out_adj[u].push((v, id));
+        in_adj[v].push((u, id));
+    }
+    let (mut ranks, mut classes) = (init.clone(), palette.len());
+    let mut records: Vec<NodeSig>;
+    loop {
+        records = (0..n)
+            .map(|u| {
+                let mut out: Vec<_> = out_adj[u].iter().map(|&(v, b)| (b, ranks[v])).collect();
+                let mut inc: Vec<_> = in_adj[u].iter().map(|&(p, b)| (b, ranks[p])).collect();
+                out.sort_unstable();
+                inc.sort_unstable();
+                (init[u], ranks[u], out, inc)
+            })
+            .collect();
+        let mut next = records.clone();
+        next.sort_unstable();
+        next.dedup();
+        if next.len() == classes {
+            break;
+        }
+        classes = next.len();
+        for (u, rec) in records.iter().enumerate() {
+            ranks[u] = next.binary_search(rec).unwrap_or(0);
+        }
+    }
+    records.sort_unstable();
+    ForwardingGraph(palette, bundles, records)
 }
 
 impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
@@ -113,6 +481,14 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
 
     fn lasting_part(&self) -> Option<&dyn Lifecycle> {
         (**self).lasting_part()
+    }
+
+    fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+        (**self).forwards_to(to);
+    }
+
+    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
+        (**self).plugins_of(mask, walk);
     }
 }
 

@@ -41,7 +41,7 @@ impl Driven {
         copies: bool,
         follower: Option<&standby::Follower>,
     ) -> Self {
-        Self::dial_with(leader, source, place, copies, |headers| {
+        Self::dial_with(leader, source, place, copies, follower, |headers| {
             if let Some(follower) = follower {
                 follower.report_spending(place, headers);
             }
@@ -54,9 +54,17 @@ impl Driven {
         source: &Replication,
         place: Position,
         copies: bool,
+        follower: Option<&standby::Follower>,
         configure: impl FnOnce(&mut MetadataMap),
     ) -> Self {
         let (frames, sent) = mpsc::channel(1);
+        let take = follower.map(|f| f.place_with_take().1).unwrap_or_else(|| {
+            (place != START)
+                .then(|| leader.elector.observed().map(|r| r.take()))
+                .flatten()
+        });
+        let (last_applied_acquired_at_micros, last_applied_acquired_by) =
+            take.map_or((0, String::new()), |t| (t.stamp, t.holder));
         let hello = proto::ReplicaFrame {
             frame: Some(Frame::Hello(proto::ReplicaHello {
                 replica_id: STANDBY.to_owned(),
@@ -64,6 +72,8 @@ impl Driven {
                 term_seen: leader.term,
                 last_applied_term: place.term,
                 rate_limit_copies: copies,
+                last_applied_acquired_at_micros,
+                last_applied_acquired_by,
                 ..Default::default()
             })),
         };
@@ -683,13 +693,14 @@ async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
             if applied == 1 {
                 apply_unheld(&old_store);
             }
-            let mut old_stream = Driven::dial_with(&leader, &source, lost, copies, |headers| {
-                if prior_caps {
-                    headers.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
-                    headers.insert(RATE_LIMIT_FALLBACKS, AsciiMetadataValue::from_static("1"));
-                }
-            })
-            .await;
+            let mut old_stream =
+                Driven::dial_with(&leader, &source, lost, copies, None, |headers| {
+                    if prior_caps {
+                        headers.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
+                        headers.insert(RATE_LIMIT_FALLBACKS, AsciiMetadataValue::from_static("1"));
+                    }
+                })
+                .await;
             assert_eq!(
                 old_stream.batches.feed.deltas.is_some(),
                 copies && prior_caps
@@ -729,13 +740,14 @@ async fn a_leader_gates_documentless_snapshot_generations_on_standby_header() {
             if applied == 1 {
                 apply_unheld(&new_store);
             }
-            let mut new_stream = Driven::dial_with(&leader, &source, lost, copies, |headers| {
-                if prior_caps {
-                    headers.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
-                }
-                new_follower.report_spending(lost, headers);
-            })
-            .await;
+            let mut new_stream =
+                Driven::dial_with(&leader, &source, lost, copies, None, |headers| {
+                    if prior_caps {
+                        headers.insert(RATE_LIMIT_DELTAS, AsciiMetadataValue::from_static("1"));
+                    }
+                    new_follower.report_spending(lost, headers);
+                })
+                .await;
             assert_eq!(
                 new_stream.batches.feed.deltas.is_some(),
                 copies && prior_caps

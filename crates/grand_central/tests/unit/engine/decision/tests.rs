@@ -1020,7 +1020,7 @@ fn read_sources(src: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(Str
 #[test]
 fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
     const NAME_FILES: [&str; 2] = ["engine/decision.rs", "names.rs"];
-    const OTHER_WORDS: [(&str, &str); 19] = [
+    const OTHER_WORDS: [(&str, &str); 20] = [
         (
             "src/engine/framework.rs:",
             ": the constant UNWRITTEN spells \"unwritten\"",
@@ -1088,6 +1088,10 @@ fn the_engines_own_refusal_names_are_spelled_in_their_list_alone() {
         (
             "src/service/controller/replication/mod.rs:",
             ": the constant SNAPSHOT_GENERATION spells \"x-smg-snapshot-generation\"",
+        ),
+        (
+            "src/service/controller/replication/mod.rs:",
+            ": the constant TAKE_VERIFIED spells \"x-smg-take-verified\"",
         ),
         (
             "src/service/protocol.rs:",
