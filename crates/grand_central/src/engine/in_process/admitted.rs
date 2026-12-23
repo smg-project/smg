@@ -21,7 +21,7 @@ use super::{
     pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
-    tickets::{self, Rooms, TRUED_UP},
+    tickets::{self, TRUED_UP},
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -513,7 +513,6 @@ pub(super) fn charge_keeping(
     asker: Option<&Asker>,
     now: Instant,
 ) -> Result<Charged, Decision> {
-    tickets::found::note_charged(0, 0, Charged::NONE);
     let engine = own.document.spec.engine();
     let listed = engine.admitted().and_then(|admitted| {
         let at = engine.binding_position_of(facts, facts.phase)?;
@@ -586,11 +585,7 @@ fn charge_at(
     let told = |amount| would_refuse(requested(late), asker, amount);
     let no_room = match place {
         Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
-            Ok(charged) => {
-                let word = Charged::first(list, place, charged, tenant, body_tokens);
-                tickets::found::note_charged(Rooms::number(own.document), facts.seed, word);
-                return Ok(word);
-            }
+            Ok(charged) => return Ok(Charged::first(list, place, charged, tenant, body_tokens)),
             Err(no_room) => no_room,
         },
         None => match limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
@@ -645,7 +640,6 @@ pub(super) fn charge_looking<'d>(
     late: Option<&Made<'_, '_>>,
     now: Instant,
 ) -> Result<Looked<'d>, Decision> {
-    tickets::found::note_charged(0, 0, Charged::NONE);
     let engine = own.document.spec.engine();
     let listed = engine.admitted().and_then(|admitted| {
         let at = engine.binding_position_of(facts, facts.phase)?;
@@ -711,9 +705,7 @@ pub(super) fn charge_owed(
         Ok(charged) => {
             let (list, tokens) = (owed.list, owed.body_tokens);
             let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
-            let word = word.holding(held.cached());
-            tickets::found::note_charged(Rooms::number(own.document), facts.seed, word);
-            Ok(word)
+            Ok(word.holding(held.cached()))
         }
         Err(no_room) => Err(limited_at(own, facts, no_room, late, owed.at)),
     }
@@ -789,6 +781,7 @@ pub(super) fn pair_unleased_keeping(
     let word = charge_keeping(own, facts, stated, FIRST | DECODES, None, Some(asker), now)?;
     let load_limits = judge(own, facts, &sides, None, loads, now);
     if let Some(load_limits) = load_limits.filter(|load_limits| !load_limits.hold().enforce) {
+        let _c = tickets::found::keep_charged(own, facts.seed, word);
         drop(hold::step(
             own,
             load_limits,

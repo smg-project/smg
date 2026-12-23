@@ -17,7 +17,7 @@ use super::{
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked, Tickets},
+    tickets::{self, found::keep_charged, Asked, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -211,6 +211,8 @@ impl Booking<'_> {
     #[cold]
     #[inline(never)]
     fn end_turn(mut self, own: Loaded<'_, '_>) {
+        (self.flags & PAID != 0)
+            .then(|| tickets::untrue_taken(own.document, own.clock.micros(Instant::now())));
         if self.turn.is_none() {
             if self.pools != 0 && self.load_limits.reads_in_flight() {
                 own.wake_owed(own.document);
@@ -267,6 +269,7 @@ impl Booking<'_> {
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
+            (self.flags & PAID != 0).then(tickets::clear_taken_cached);
             let picked = pick.targets.first().filter(|_| heard != 0);
             let kept = picked
                 .is_some_and(|on| admitted.record(key, self.load_limits, self.part, heard, on));
@@ -406,6 +409,12 @@ pub(super) fn charged(own: Loaded<'_, '_>, decision: &Decision, key: Key, charge
     }
     if let Some(admitted) = own.document.spec.engine().admitted() {
         admitted.charged(key, charged);
+    }
+}
+pub(super) fn finish_turn(own: Loaded<'_, '_>, d: &Decision, l: Option<&Made<'_, '_>>, n: Instant) {
+    if let Some(t) = l.and_then(Made::ticket) {
+        own.tickets
+            .finish_turn(t.id, d.pick().is_some(), own.document, n);
     }
 }
 
@@ -1100,6 +1109,7 @@ fn owing_step<'m>(
         let stated = facts.prompt_size();
         load_limits.left(stated, share.map_or(0, |share| share.held_of(stated)))
     });
+    let _c = keep_charged(own, facts.seed, owing.word.get());
     let step = step_as(
         own,
         load_limits,
@@ -1294,6 +1304,7 @@ pub(super) fn single_charged<'a>(
             said,
         );
         charged(own, &decision, Key::Seed(decision.trace().seed), word);
+        (word.cached() != 0).then(|| finish_turn(own, &decision, late, now));
         untrue_guard.word = None;
         return decision;
     }
@@ -1327,6 +1338,7 @@ pub(super) fn single_charged<'a>(
         }
         None => {
             charged(own, &decision, key, word);
+            (word.cached() != 0).then(|| finish_turn(own, &decision, late, now));
             untrue_guard.word = None;
         }
     }
@@ -1565,8 +1577,10 @@ pub(super) fn sized_unleased(
     }
     let (keeps, who) = (limits.hold().keeps(), holds.then_some(asker).flatten());
     let mut taken = (enforces && !holds).then_some(Step::Go);
-    let take =
-        |f: &RequestFacts<'_>, l| step_as(own, limits, f, road, None, who, now, keeps, Some(l));
+    let take = |f: &RequestFacts<'_>, l| {
+        let _c = word.map(|w| keep_charged(own, f.seed, w));
+        step_as(own, limits, f, road, None, who, now, keeps, Some(l))
+    };
     let mut step_fn = |f: &RequestFacts<'_>, p: &overlap::Column, _: &Constraints<'_>| {
         once(&mut taken, || take(f, pair_estimate(own, limits, f, p)))
     };

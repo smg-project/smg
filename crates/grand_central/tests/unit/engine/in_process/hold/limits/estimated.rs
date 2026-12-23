@@ -3,6 +3,7 @@ use std::{
     cell::Cell,
     num::NonZeroU32,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
+    time::Duration,
 };
 
 use smg_worker::identity::basic::Worker;
@@ -1189,5 +1190,307 @@ fn abandoned_put_back_moves_cached_to_uncached_when_wait_drops_first() {
         AbandonOrder::PutBackThenPushThenDropWait,
     ] {
         run_abandoned_put_back(order);
+    }
+}
+
+#[tokio::test]
+async fn redeemed_put_back_after_removing_scheduler_is_not_untrued_by_sweep_or_drop() {
+    #[derive(Clone, Copy)]
+    enum AfterPick {
+        Sweep,
+        DropHold,
+    }
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+
+    for after in [AfterPick::Sweep, AfterPick::DropHold] {
+        let document = putting_out(holding(stock("cache_aware"), 1, load_limits.clone(), 8));
+        let engine = lent(&limited_by(document, &by_kind(12_000)));
+        let mut warm = engine
+            .place(&stating(0, None, &members, &entry))
+            .expect("warm");
+        let holder = Arc::clone(&warm.worker);
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        stand(engine, whole, 0.0);
+
+        let other = |worker: &dyn Worker| worker.url() != holder.url();
+        let bare = |priority: i32| {
+            let request = PlaceRequest {
+                admits: if priority == -100 { Some(&other) } else { None },
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            };
+            engine.preemptible(|| engine.place(&request))
+        };
+        let stays = [0, 1].map(|_| {
+            let (placed, wait) = bare(-100);
+            (placed.expect("room on other"), wait)
+        });
+        let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+        let holder_stay = engine
+            .place(&PlaceRequest {
+                admits: Some(&on_holder),
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .expect("first slot on holder");
+        let (out, out_wait) =
+            engine.preemptible(|| engine.place(&stating(-100, None, &members, &entry)));
+        let mut out = out.expect("room");
+        assert!(Arc::ptr_eq(&out.worker, &holder));
+        let out_wait = out_wait.expect("listed");
+        stand(engine, whole, whole);
+        out.sent(Side::Single);
+        let (arrival, _) = bare(-5);
+        assert!(matches!(arrival, Err(Unplaced::Held(_))));
+        assert!(!out_wait.first_byte(), "an arrival put it out first");
+
+        let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+            panic!("put back");
+        };
+        out.ended(
+            Side::Single,
+            Outcome::reported(502, TransportClass::ServerError),
+        );
+        stand(engine, whole, whole);
+
+        let hold = engine.turn(back);
+        let mut next = limiting(stock("round_robin"), by_kind(12_000));
+        next.generation = 2;
+        engine
+            .apply(validated(&next))
+            .expect("gen 2 without scheduler");
+
+        let mut again = engine
+            .place(&stating(-100, Some(back), &members, &entry))
+            .expect("back's turn succeeds without scheduler");
+        again.sent(Side::Single);
+        again.ended(Side::Single, good(PROMPT));
+        stand(engine, whole, whole);
+
+        match after {
+            AfterPick::Sweep => {
+                assert_eq!(hold.await, Turn::Now);
+                engine.sweep(Instant::now() + Duration::from_secs(6));
+            }
+            AfterPick::DropHold => {
+                drop(hold);
+            }
+        }
+        stand(engine, whole, whole);
+        drop((out, out_wait, stays, holder_stay));
+    }
+}
+
+#[tokio::test]
+async fn sweeping_expired_turned_put_back_does_not_advance_refill_to_deadline() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let fresh_tokens = prompt(10_000);
+    let fresh_entry = Entry::of(&fresh_tokens);
+    let whole = f64::from(PROMPT);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let mut document = putting_out(holding(stock("cache_aware"), 1, load_limits, 8));
+    let scheduler = document
+        .admissions
+        .get_mut("batch")
+        .expect("batch")
+        .scheduler
+        .as_mut()
+        .expect("scheduler");
+    scheduler.queues[1].timeout_ms = Some(60_000);
+    let engine = lent(&limited_by(document, &by_kind(12_000)));
+
+    let mut warm = engine
+        .place(&stating(0, None, &members, &entry))
+        .expect("warm");
+    let holder = Arc::clone(&warm.worker);
+    warm.sent(Side::Single);
+    warm.ended(Side::Single, good(0));
+    drop(warm);
+    stand(engine, whole, 0.0);
+
+    let other = |worker: &dyn Worker| worker.url() != holder.url();
+    let bare = |priority: i32, ticket: Option<Ticket>| {
+        let request = PlaceRequest {
+            admits: if priority == -100 { Some(&other) } else { None },
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        };
+        engine.preemptible(|| engine.place(&request))
+    };
+    let stays = [0, 1].map(|_| {
+        let (placed, wait) = bare(-100, None);
+        (placed.expect("room on other"), wait)
+    });
+    let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+    let holder_stay = engine
+        .place(&PlaceRequest {
+            admits: Some(&on_holder),
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("first slot on holder");
+    let (out, out_wait) =
+        engine.preemptible(|| engine.place(&stating(-100, None, &members, &entry)));
+    let mut out = out.expect("room");
+    assert!(Arc::ptr_eq(&out.worker, &holder));
+    let out_wait = out_wait.expect("listed");
+    stand(engine, whole, whole);
+    out.sent(Side::Single);
+    let (arrival, _) = bare(-5, None);
+    let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+        panic!("arrival takes a ticket");
+    };
+    assert!(!out_wait.first_byte(), "an arrival put it out first");
+
+    let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+        panic!("put back");
+    };
+    out.ended(
+        Side::Single,
+        Outcome::reported(502, TransportClass::ServerError),
+    );
+
+    let turn = engine.turn(back);
+    drop((out_wait, stays, holder_stay));
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(arrived).await, Turn::Now);
+    let (arrival, _) = bare(-5, Some(arrived));
+    drop(arrival.expect("arrival's turn"));
+    engine.sweep(Instant::now());
+    assert_eq!(turn.await, Turn::Now);
+
+    // Spend unrelated uncached tokens while the turned put-back sits unredeemed.
+    let mut other_req = engine
+        .place(&stating(0, None, &members, &fresh_entry))
+        .expect("unrelated request");
+    other_req.sent(Side::Single);
+    other_req.ended(Side::Single, good(0));
+    drop(other_req);
+    stand(engine, 2.0 * whole, whole);
+
+    // Sweep 6 s after turn (past 5 s DISPATCH_TTL, 54 s before the 60 s deadline).
+    engine.sweep(Instant::now() + Duration::from_secs(6));
+    let spent = inputs(engine);
+    assert!(
+        spent[0] > 9_000.0 && spent[1] == 0.0,
+        "sweep advanced refill to the 60 s deadline instead of now: {spent:?}"
+    );
+    drop(out);
+}
+
+#[tokio::test]
+async fn shed_put_back_turn_moves_cached_estimate_to_uncached() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        WithScheduler,
+        SchedulerRemoved,
+    }
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+
+    for mode in [Mode::WithScheduler, Mode::SchedulerRemoved] {
+        let document = putting_out(holding(stock("cache_aware"), 1, load_limits.clone(), 8));
+        let engine = lent(&limited_by(document, &by_kind(12_000)));
+        let mut warm = engine
+            .place(&stating(0, None, &members, &entry))
+            .expect("warm");
+        let holder = Arc::clone(&warm.worker);
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        stand(engine, whole, 0.0);
+
+        let other = |worker: &dyn Worker| worker.url() != holder.url();
+        let bare = |priority: i32, ticket: Option<Ticket>| {
+            let request = PlaceRequest {
+                admits: if priority == -100 { Some(&other) } else { None },
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            };
+            engine.preemptible(|| engine.place(&request))
+        };
+        let stays = [0, 1].map(|_| {
+            let (placed, wait) = bare(-100, None);
+            (placed.expect("room on other"), wait)
+        });
+        let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+        let holder_stay = engine
+            .place(&PlaceRequest {
+                admits: Some(&on_holder),
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .expect("first slot on holder");
+        let (out, out_wait) =
+            engine.preemptible(|| engine.place(&stating(-100, None, &members, &entry)));
+        let mut out = out.expect("room");
+        assert!(Arc::ptr_eq(&out.worker, &holder));
+        let out_wait = out_wait.expect("listed");
+        stand(engine, whole, whole);
+        out.sent(Side::Single);
+        let (arrival, _) = bare(-5, None);
+        let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+            panic!("arrival takes a ticket");
+        };
+        assert!(!out_wait.first_byte(), "an arrival put it out first");
+
+        let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+            panic!("put back");
+        };
+        out.ended(
+            Side::Single,
+            Outcome::reported(502, TransportClass::ServerError),
+        );
+
+        let turn = engine.turn(back);
+        match mode {
+            Mode::WithScheduler => {
+                drop((out_wait, stays, holder_stay));
+                engine.sweep(Instant::now());
+                assert_eq!(engine.turn(arrived).await, Turn::Now);
+                let (arrival, _) = bare(-5, Some(arrived));
+                drop(arrival.expect("arrival's turn"));
+                engine.sweep(Instant::now());
+                assert_eq!(turn.await, Turn::Now);
+            }
+            Mode::SchedulerRemoved => {
+                let mut next = limiting(stock("round_robin"), by_kind(12_000));
+                next.generation = 2;
+                engine
+                    .apply(validated(&next))
+                    .expect("gen 2 without scheduler");
+                assert_eq!(turn.await, Turn::Now);
+                drop((out_wait, stays, holder_stay));
+            }
+        }
+
+        let demands = Demands {
+            vision: true,
+            ..Demands::default()
+        };
+        let shed = engine.place(&PlaceRequest {
+            demands,
+            ..stating(-100, Some(back), &members, &entry)
+        });
+        assert!(matches!(shed, Err(Unplaced::Shed { .. })));
+        stand(engine, 2.0 * whole, 0.0);
+        engine.sweep(Instant::now() + Duration::from_secs(6));
+        let spent = inputs(engine);
+        assert!(
+            spent[0] > 6_000.0 && spent[1] == 0.0,
+            "follow-up sweep should not double-settle: {spent:?}"
+        );
+        drop(out);
     }
 }

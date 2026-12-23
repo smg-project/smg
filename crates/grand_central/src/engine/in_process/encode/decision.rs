@@ -20,7 +20,9 @@ use crate::engine::{
         pair::{
             count_sides, issued, not_decided, undecided, NoStep, PairStep, Room, SidesSaid, StepBy,
         },
-        single, Loaded, PoolMembers,
+        single,
+        tickets::found::keep_charged,
+        Loaded, PoolMembers,
     },
     records::with_shadow::Lends,
     view::{Constraints, RequestFacts, SessionCountedUnder},
@@ -556,6 +558,7 @@ pub(super) fn decided_keeping<'p>(
         }
     };
     let asked = (&copy, Entry::SettlingBeside);
+    let _c = keep_charged(own, request.facts.seed, word);
     let step = asked_of_its_admission(own, lists, request, asked, loads, None, Some(asker), now);
     let booking = match step {
         Step::Go => None,
@@ -682,6 +685,7 @@ fn decided_settling<'p>(
     let copy = items;
     let asked = (&copy, Entry::Settling);
     let mut sized = None;
+    let _c = keep_charged(own, request.facts.seed, word);
     let booking = match asked_sizing(own, lists, request, asked, loads, late, now, &mut sized) {
         Step::Go => None,
         Step::Answer(refused) => {
@@ -796,6 +800,7 @@ fn decided_sizing<'p>(
         |facts: &RequestFacts<'_>, prefills: &Column, _: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {
                 let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills);
+                let _c = keep_charged(own, facts.seed, word);
                 super::super::hold::sized_step(own, load_limits, facts, road, late, now, left)
             })
         },
@@ -821,6 +826,7 @@ fn decided_sizing<'p>(
     let facts = &request.facts;
     let step = taken.unwrap_or_else(|| {
         let whole = load_limits.left(facts.prompt_size(), 0);
+        let _c = keep_charged(own, facts.seed, word);
         super::super::hold::sized_step(own, load_limits, facts, road, late, now, whole)
     });
     let booking = match step {

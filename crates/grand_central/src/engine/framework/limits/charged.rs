@@ -104,23 +104,18 @@ impl Charged {
 
     /// `prev.marks` indexes the charging list by position, valid here only because `Admitted::succeed` pairs limits by position and restarts `carried_since` otherwise.
     pub(crate) fn turned(l: &[Limit], a: usize, (u, p): (u64, Self), (t, tok): (u64, u32)) -> Self {
-        let ov = u8::from(p.marks & !LIMITS == 0) * (p.admission >> LIMIT_BITS);
+        let ov = u8::from(p.is_first()) * (p.admission >> LIMIT_BITS);
         let (active, ok) = (of_tokens(l), tok != 0 && tok == p.tokens && u != u64::MAX);
         let (m, mut gives) = (u8::from(ok) * (p.marks & active & !ov), 0);
         for (i, lim) in l.iter().take(LIMIT_BITS).enumerate() {
-            let by = lim.by != RateLimitBy::Tenant || t == p.tenant;
-            if m & bit(i) != 0 && by && lim.carried_since().iter().any(|&s| s <= u) {
-                gives |= bit(i);
-            }
+            let hit = m & bit(i) != 0 && (lim.by != RateLimitBy::Tenant || t == p.tenant);
+            gives |= u8::from(hit && lim.carried_since().iter().any(|&s| s <= u)) * bit(i);
         }
         let mut word = Self::of(a, (active, 0), t, tok);
-        if gives == 0 || !word.any() {
-            return Self::again(l, a, t, tok, false);
-        }
         let (stamps, len) = carried_stamps(l, gives);
         let rank = stamps[..len].partition_point(|&s| s <= u);
-        if gives == active && rank == len {
-            return Self::again(l, a, t, tok, true);
+        if gives == 0 || !word.any() || (gives == active && rank == len) {
+            return Self::again(l, a, t, tok, gives != 0 && word.any());
         }
         word.admission |= gives << LIMIT_BITS;
         word.marks |= (rank as u8) << LIMIT_BITS;
@@ -160,6 +155,9 @@ impl Charged {
     pub(crate) const fn any(&self) -> bool {
         self.marks != 0
     }
+    pub(crate) const fn is_first(&self) -> bool {
+        self.marks != 0 && self.marks & !LIMITS == 0
+    }
 
     pub(crate) const fn admission(&self) -> usize {
         (self.admission & LIMITS) as usize
@@ -183,45 +181,35 @@ impl Charged {
 
     /// Only valid for the three rebuilt forms. `Again::No` has no bit to test.
     pub(super) const fn is(&self, again: Again) -> bool {
-        let t = self.marks & !LIMITS != 0 && self.admission >> LIMIT_BITS != 0;
-        (!t && self.marks & again as u8 != 0) || (t && matches!(again, Again::Sized))
+        let p = self.marks & !LIMITS != 0 && self.admission >> LIMIT_BITS != 0;
+        (matches!(again, Again::Sized) && p) || (self.marks & again as u8 != 0 && !p)
     }
 }
-
 const _: () = assert!(LIMIT_BITS * REFUNDABLE.len() <= 1 << (u8::BITS as usize - LIMIT_BITS));
 fn carried_stamps(limits: &[Limit], mask: u8) -> ([u64; LIMIT_BITS * REFUNDABLE.len()], usize) {
     let (mut stamps, mut len) = ([u64::MAX; LIMIT_BITS * REFUNDABLE.len()], 0);
     for (p, l) in limits.iter().take(LIMIT_BITS).enumerate() {
         for s in l.carried_since() {
-            if mask & bit(p) != 0 && s != u64::MAX && !stamps[..len].contains(&s) {
-                (stamps[len], len) = (s, len + 1);
-            }
+            (mask & bit(p) != 0 && s != u64::MAX && !stamps[..len].contains(&s))
+                .then(|| (stamps[len], len) = (s, len + 1));
         }
     }
     stamps[..len].sort_unstable();
     (stamps, len)
 }
-
-fn refund_rule(c: Charged, limits: &[Limit]) -> (u8, u64) {
+#[cold]
+fn settle_turned(limits: &[Limit], c: Charged, end: impl super::End, now: u64) {
     let (g, r) = (c.admission >> LIMIT_BITS, (c.marks >> LIMIT_BITS) as usize);
-    if g == 0 || r == 0 {
-        return (u8::from(!c.is(Again::Taking)) * LIMITS, u64::MAX);
-    }
     let (stamps, len) = carried_stamps(limits, g);
-    stamps[..len].get(r - 1).map_or((0, 0), |&cut| (g, cut))
-}
-
-fn settle_ended(limits: &[Limit], c: Charged, end: Ended, now: u64) {
-    let (again, (gives, cut)) = (c.marks & !LIMITS != 0, refund_rule(c, limits));
+    let (gives, cut) = stamps[..len].get(r - 1).map_or((0, 0), |&cut| (g, cut));
     for (p, l) in limits.iter().enumerate() {
         if c.marks & bit(p) != 0 {
-            let (mut deltas, carried) = (end.deltas, l.carried_since());
-            for (s, a) in REFUNDABLE.into_iter().enumerate() {
-                if gives & bit(p) == 0 || carried[s] > cut {
-                    deltas[a as usize - 1] = deltas[a as usize - 1].max(0.0);
-                }
+            let (mut d, kinds, cs) = (end.deltas(), end.kinds(), l.carried_since());
+            for (s, i) in REFUNDABLE.into_iter().map(|a| a as usize - 1).enumerate() {
+                (gives & bit(p) == 0 || cs[s] > cut).then(|| d[i] = d[i].max(0.0));
             }
-            c.settle_one(l, p, &Ended { deltas, ..end }, now, again);
+            let any = d != [0.0; 5] || kinds != [0; KINDS.len()];
+            any.then(|| c.settle_one(l, p, &Ended { deltas: d, kinds }, now, true));
         }
     }
 }
@@ -269,10 +257,12 @@ pub(crate) fn true_up(
         true_up_by_kind(limits, charged, settled, delta, counts, now);
         return;
     }
-    let (again, (gives, cut)) = (charged.marks & !LIMITS != 0, refund_rule(charged, limits));
+    let again = charged.marks & !LIMITS != 0;
+    if again && delta < 0.0 && charged.admission >> LIMIT_BITS != 0 {
+        return settle_turned(limits, charged, delta, now);
+    }
     for (place, limit) in limits.iter().enumerate() {
-        let ok = delta >= 0.0 || (gives & bit(place) != 0 && limit.carried_since()[0] <= cut);
-        if charged.marks & bit(place) != 0 && ok {
+        if charged.marks & bit(place) != 0 {
             charged.settle_one(limit, place, delta, now, again);
         }
     }
@@ -287,6 +277,7 @@ fn true_up_by_kind(
     read: EndCounts,
     now: u64,
 ) {
+    let marks = word.marks;
     let input = read.tokens_in;
     let cached = read.tokens_cached.min(input);
     let output = f64::from(read.tokens_out);
@@ -295,18 +286,29 @@ fn true_up_by_kind(
     let (held, charged) = charged.map_or((0.0, 0.0), |charged| {
         (f64::from(cached), f64::from(charged))
     });
-    let deltas = [
+    let mut deltas = [
         delta,
         output,
         prompt - held + charged,
         held - charged,
         prompt,
     ];
+    if word.is(Again::Taking) {
+        deltas = deltas.map(|part| part.max(0.0));
+    }
     let end = Ended {
         deltas,
         kinds: [input - cached, cached, read.tokens_out].map(u64::from),
     };
-    settle_ended(limits, word, end, now);
+    let again = marks & !LIMITS != 0;
+    if again && word.admission >> LIMIT_BITS != 0 {
+        return settle_turned(limits, word, &end, now);
+    }
+    for (place, limit) in limits.iter().enumerate() {
+        if marks & bit(place) != 0 {
+            word.settle_one(limit, place, &end, now, again);
+        }
+    }
 }
 
 /// A retry settles against a wholly uncached body, so the unconfirmed cached part is charged as
@@ -319,10 +321,22 @@ pub(crate) fn untrued(limits: &[Limit], charged: Charged, now: impl FnOnce() -> 
         return;
     }
     let part = f64::from(cached);
-    let deltas = [0.0, 0.0, part, -part, 0.0];
+    let mut deltas = [0.0, 0.0, part, -part, 0.0];
+    if charged.is(Again::Taking) {
+        deltas = deltas.map(|part| part.max(0.0));
+    }
     let end = Ended {
         deltas,
         kinds: [0; KINDS.len()],
     };
-    settle_ended(limits, charged, end, now());
+    let again = charged.marks & !LIMITS != 0;
+    let now = now();
+    if again && charged.admission >> LIMIT_BITS != 0 {
+        return settle_turned(limits, charged, &end, now);
+    }
+    for (place, limit) in limits.iter().enumerate() {
+        if charged.marks & bit(place) != 0 {
+            charged.settle_one(limit, place, &end, now, again);
+        }
+    }
 }

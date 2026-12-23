@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::Notify;
 use tracing::info;
 
-pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken};
+pub(super) use self::charged_here::{clear_taken_cached, pop_taken, push_taken, untrue_taken};
 pub(crate) type TurnWord = (u64, u32, Charged);
 /// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
@@ -2106,13 +2106,10 @@ impl File {
         (tickets, file): (&Tickets, &mut FileLock<'_>),
         (ticket, mut emptied): (&Ticket, bool),
         (end, until): (TicketEnd, Instant),
-        rooms: &'a R,
+        (rooms, now): (&'a R, Instant),
     ) -> Option<R::Room<'a>> {
-        let (o, a, u, c) = (file.origin, &ticket.admission, ticket.under, ticket.charged);
-        if end != TicketEnd::Turn && ticket.charged_cached != 0 && c.cached() != 0 {
-            let d = o.map_or(Duration::ZERO, |o| until.saturating_duration_since(o));
-            rooms.untrued(a, u, c, u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
-        }
+        (end != TicketEnd::Turn && ticket.charged_cached != 0 && ticket.charged.cached() != 0)
+            .then(|| untrued_at(file.origin, rooms, ticket, now));
         let room = rooms.room(&ticket.admission, &ticket.model, ticket.pools);
         // A turn survives a push even if its admission does not.
         if let Some(on) = ticket.booked_room() {
@@ -2158,7 +2155,7 @@ impl File {
         rooms: &'a R,
         now: Instant,
     ) -> Option<DeferredSeek<R::Room<'a>>> {
-        let room = Self::release_ticket((tickets, file), (ticket, emptied), ended, rooms)?;
+        let room = Self::release_ticket((tickets, file), (ticket, emptied), ended, (rooms, now))?;
         let passes = room.entries().passes();
         file.wake(
             &ticket.admission,
@@ -2745,14 +2742,9 @@ impl Tickets {
                     || {
                         let under = rooms.number();
                         let (gateway, stated) = (asked.gateway, asked.ticket);
-                        let (word, c) =
-                            found::filed_under(gateway, stated, under, asked.minted_under);
-                        let c = c.unwrap_or_else(|| {
-                            found::take_charged(asked.seed)
-                                .map_or(Charged::NONE, |(u, w)| w.only(u == under))
-                        });
-                        let (cached, kept) = (c.cached(), c.holding(0));
-                        (under, word, cached, kept, asked.held_tokens, false)
+                        let (m, s) = (asked.minted_under, asked.seed);
+                        let (w, c) = found::filed_under(gateway, stated, under, m, s);
+                        (under, w, c.cached(), c.holding(0), asked.held_tokens, false)
                     },
                     |paid| {
                         let same = *paid.admission == *asked.admission;
@@ -3298,6 +3290,16 @@ impl Tickets {
         }
         file.charged_here.take_cached(id)
     }
+    #[cold]
+    pub(crate) fn finish_turn(&self, id: u64, picked: bool, r: &impl Rooms, now: Instant) {
+        let mut f = self.file.lock();
+        let o = f.origin;
+        if let Some(t) = f.tickets.get_mut(&id) {
+            let ok = picked || t.charged.cached() != 0;
+            (ok && std::mem::replace(&mut t.charged_cached, 0) != 0 && !picked)
+                .then(|| untrued_at(o, r, t, now));
+        }
+    }
 
     pub(crate) fn own_for(
         &self,
@@ -3775,6 +3777,11 @@ impl Tickets {
     }
 }
 
+fn untrued_at(o: Option<Instant>, r: &impl Rooms, t: &Ticket, now: Instant) {
+    let d = o.map_or(Duration::ZERO, |o| now.saturating_duration_since(o));
+    let us = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+    r.untrued(&t.admission, t.under, t.charged, us);
+}
 /// Ensures a leaving ticket's booked turn, unbook latch hold, and empty-order
 /// `WAITS` flag are still released if a non-`load()` panic unwinds a refresh.
 struct LeftCleanup<'a, R: Room> {
@@ -3799,7 +3806,7 @@ fn drain_left<'a, R: Rooms>(
         let emptied = !file.order_has_waiting(&ticket.admission, &ticket.model);
         let f = AssertUnwindSafe(|| {
             if panic.is_some() {
-                File::release_ticket((own, file), (&ticket, emptied), end, rooms);
+                File::release_ticket((own, file), (&ticket, emptied), end, (rooms, now));
                 None
             } else {
                 File::left((own, file), (&ticket, emptied), end, rooms, now)

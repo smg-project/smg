@@ -790,10 +790,8 @@ impl Limit {
             let _ = self.state.set(Arc::clone(standing.state()));
             if Arc::ptr_eq(self.state(), standing.state()) {
                 let (s, prev) = (self.budget.states(), standing.carried_since());
-                for ((slot, since), amount) in self.carried_since.iter().zip(prev).zip(REFUNDABLE) {
-                    if s[amount as usize] && since != u64::MAX {
-                        slot.store(since, Relaxed);
-                    }
+                for ((slot, since), a) in self.carried_since.iter().zip(prev).zip(REFUNDABLE) {
+                    (s[a as usize] && since != u64::MAX).then(|| slot.store(since, Relaxed));
                 }
             }
         }

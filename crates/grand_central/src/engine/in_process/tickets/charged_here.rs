@@ -274,6 +274,13 @@ pub(in crate::engine::in_process) fn push_taken(tickets: Arc<Tickets>, id: u64, 
 pub(in crate::engine::in_process) fn clear_taken_cached() {
     TAKEN.with_borrow_mut(|s| _ = s.last_mut().map(|(_, _, p)| p.cached = 0));
 }
+pub(in crate::engine::in_process) fn untrue_taken(r: &impl Rooms, now: u64) {
+    let _ = TAKEN.with_borrow_mut(|s| {
+        let (_, _, p) = s.last_mut()?;
+        (p.charged.cached() != 0 && mem::replace(&mut p.cached, 0) != 0)
+            .then(|| r.untrued(&p.admission, p.under, p.charged, now))
+    });
+}
 
 pub(in crate::engine::in_process) fn pop_taken(restore: bool) {
     let popped = TAKEN.with_borrow_mut(Vec::pop);
