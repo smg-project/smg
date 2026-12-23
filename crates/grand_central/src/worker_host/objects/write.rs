@@ -158,14 +158,19 @@ impl<G: Generation> Objects<G> {
         &self,
         store: &MemoryStore,
         (id, rev, term, before_deadline): (WorkerId, u64, u64, bool),
+        leads: impl FnOnce() -> bool,
     ) -> Option<MembershipChange> {
-        let _turn = self.turn.lock();
-        let mut b = self.row_before(id).filter(|b| b.revision == rev)?;
-        let _booking = before_deadline.then(|| self.idle.booking.write());
-        if before_deadline && self.load_of(id) != 0 {
-            return None;
-        }
-        self.take_decided(store, &mut b, Some(term))
+        let out = (|| {
+            let _turn = self.turn.lock();
+            let mut b = self.row_before(id).filter(|b| b.revision == rev)?;
+            let _booking = before_deadline.then(|| self.idle.booking.write());
+            if (before_deadline && self.load_of(id) != 0) || !leads() {
+                return None;
+            }
+            self.take_decided(store, &mut b, Some(term))
+        })();
+        store.drain_keepers();
+        out
     }
 
     fn guarded(&self, id: WorkerId, revision: u64) -> Option<WorkerRow> {

@@ -1227,7 +1227,7 @@ impl<G: Generation> Objects<G> {
         let laid = Laid {
             remainder,
             object: Arc::clone(&object),
-            count: self.host_count(row.id, &object),
+            count: self.host_count(&id, &object),
             since,
             #[cfg(feature = "in-process")]
             stated,
@@ -1236,7 +1236,7 @@ impl<G: Generation> Objects<G> {
         let left = if self.standing(&id).is_some() {
             None
         } else {
-            self.registry.get(&id).map(|w| self.host_count(row.id, &w))
+            self.registry.get(&id).map(|w| self.host_count(&id, &w))
         };
         let standing = {
             let mut entries = self.held.write();
@@ -1315,7 +1315,7 @@ impl<G: Generation> Objects<G> {
         let stated = self.stated_of(&remainder, object.as_ref());
         let laid = Laid {
             remainder,
-            count: self.host_count(row.id, &object),
+            count: self.host_count(&id, &object),
             since: Arc::new(Since::new(object.status(), Instant::now())),
             object,
             #[cfg(feature = "in-process")]

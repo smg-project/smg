@@ -874,7 +874,9 @@ async fn a_served_controller_auto_removes_a_draining_worker_after_its_last_lease
         let mut gateway = client(gateway_addr).await;
 
         let url = "http://127.0.0.1:9/drain-auto";
-        let mut add = ask(unchecked(url), Mode::Add);
+        let mut spec = unchecked(url);
+        spec.drain_settle_secs = Some(60);
+        let mut add = ask(spec, Mode::Add);
         add.wait_ready = true;
         let registered = row_of(
             &operator

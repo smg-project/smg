@@ -1672,3 +1672,471 @@ async fn draining_many_idle_workers_reads_load_in_constant_time_per_rpc() {
     assert_eq!(door.objects.idle.uncounted.load(Ordering::SeqCst), count);
     assert_eq!(door.objects.idle.armed.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_removal_tells_a_stage_that_keeps_loads_at_once() {
+    use crate::{
+        document::spec::{AppliedSpec, Needs, PolicySpec},
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, RequestFacts},
+        },
+        stages::{Lifecycle, StageRegistry},
+        tracking::lease::Membership,
+    };
+
+    #[derive(Debug)]
+    struct RemovedKeeper(Arc<Mutex<Vec<WorkerId>>>);
+
+    impl Lifecycle for RemovedKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if let Membership::Removed(id) = *change {
+                self.0.lock().expect("the case's own lock").push(id);
+            }
+        }
+    }
+
+    impl Scorer for RemovedKeeper {
+        fn name(&self) -> &'static str {
+            "removed-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+    }
+
+    let (store, door) = door();
+    let removed = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin();
+    let seen = Arc::clone(&removed);
+    catalog
+        .scorer("removed-keeper", move || {
+            Box::new(RemovedKeeper(Arc::clone(&seen)))
+        })
+        .expect("a free scorer name");
+    let raw = r#"{
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "score": ["removed-keeper"], "pick": "best" } },
+        "bindings": [{ "profile": "p" }]
+    }"#;
+    let doc: PolicySpec = serde_json::from_str(raw).expect("a valid policy");
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("a valid keeper spec");
+    store.apply(applied).expect("the keeper spec applies");
+
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(10),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    door.deregister(&operator(), under(TERM), &drain_request(&row))
+        .expect("draining");
+    assert!(removed.lock().expect("the case's own lock").is_empty());
+
+    let at = time::Instant::now().into_std() + Duration::from_secs(10);
+    door.sweep_drains(&Principal::replica("controller-0"), &under(TERM), at);
+    assert_eq!(door.objects.read_row_under(URL), None);
+    assert_eq!(
+        removed.lock().expect("the case's own lock").as_slice(),
+        &[WorkerId(row.id)],
+        "the stage hears the removal with no later write and no load report"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lease_booked_while_a_drain_is_published_is_counted() {
+    let log = Arc::new(replication::Log::new(16).on_watched(|| {
+        let next = BEHIND.with(|held| held.borrow_mut().take());
+        if let Some(write) = next {
+            write();
+        }
+    }));
+    let store = Arc::new(MemoryStore::journaled(log.clone()));
+    MemoryStore::set_term(store.as_ref(), TERM);
+    let door = Arc::new(MembershipCalls::based(
+        Arc::clone(&store),
+        log,
+        0,
+        holder(&store),
+    ));
+    let term = Arc::new(AtomicU64::new(TERM));
+    let runner = DrainRunner::start(&door, &term);
+
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    let id = WorkerId(row.id);
+
+    // A decision's thread books once the drain has read a load of zero.
+    let (go, gone) = mpsc::channel::<()>();
+    let (booked, landed) = mpsc::channel();
+    let issuer = {
+        let store = Arc::clone(&store);
+        thread::spawn(move || {
+            gone.recv().expect("the drain reads the load");
+            let lease = issue_lease(&store, id, 1, TERM);
+            let _ = booked.send(lease);
+            lease
+        })
+    };
+    let on_file = Arc::new(Mutex::new(None));
+    let (hook_door, hook_file) = (Arc::clone(&door), Arc::clone(&on_file));
+    let (journal_store, journal_file) = (Arc::clone(&store), Arc::clone(&on_file));
+    BEHIND.set(Some(Box::new(move || {
+        let lease = journal_file.lock().expect("the case's own lock").take();
+        if let Some(lease) = lease {
+            complete_lease(&journal_store, id, lease);
+        }
+    })));
+    let read = Arc::new(AtomicBool::new(false));
+    {
+        let read = Arc::clone(&read);
+        let _hook = with_load_read_hook(move |seen, load| {
+            if seen != id || load != 0 || read.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            go.send(()).expect("the issuer waits");
+            // Where the drain holds no booking out, the lease lands here and ends in the write.
+            if hook_door.objects.idle.booking.try_read().is_some() {
+                let lease = landed.recv_timeout(Duration::from_secs(10));
+                *hook_file.lock().expect("the case's own lock") = lease.ok();
+            }
+        });
+        door.deregister(&operator(), under(TERM), &drain_request(&row))
+            .expect("draining");
+    }
+    assert!(read.load(Ordering::SeqCst), "the drain read the load");
+    let lease = issuer.join().expect("the issuer books");
+    if door.active_leases(id) != 0 {
+        complete_lease(&store, id, lease);
+    }
+    assert_eq!(door.active_leases(id), 0);
+
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "a lease booked behind the drain's load read leaves the row at its end, not at the deadline"
+    );
+
+    // The converse: a lease that ended before the drain began counts for nothing.
+    let idle_url = "grpc://10.0.0.6:8000";
+    let idle_spec = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(idle_url)
+    };
+    let idle_row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(idle_spec, Mode::Add))
+            .expect("registered"),
+    );
+    let idle_id = WorkerId(idle_row.id);
+    let past = issue_lease(&store, idle_id, 2, TERM);
+    complete_lease(&store, idle_id, past);
+    door.deregister(&operator(), under(TERM), &drain_request(&idle_row))
+        .expect("draining");
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(idle_url).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "a lease that ended before the drain leaves the row its whole window"
+    );
+
+    runner.stop().await;
+}
+
+fn fenced(live: &Arc<AtomicU64>) -> impl Fn() -> Result<u64, Status> {
+    let live = Arc::clone(live);
+    move || match live.load(Ordering::SeqCst) {
+        0 => Err(Status::failed_precondition("the lease is released")),
+        term => Ok(term),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_automatic_removal_asks_the_fence_again_behind_its_locks() {
+    let (store, door) = door();
+    let door = Arc::new(door);
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(URL)
+    };
+    let row = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    let id = WorkerId(row.id);
+    let lease = issue_lease(&store, id, 1, TERM);
+    door.deregister(&operator(), under(TERM), &drain_request(&row))
+        .expect("draining");
+    complete_lease(&store, id, lease);
+    assert_eq!(door.active_leases(id), 0);
+
+    let live = Arc::new(AtomicU64::new(TERM));
+    let now = time::Instant::now().into_std();
+    let by = Principal::replica("controller-0");
+    let next = thread::scope(|scope| {
+        let booking = door.objects.idle.booking.read();
+        let sweeper = scope.spawn(|| door.sweep_drains(&by, &fenced(&live), now));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while door.objects.idle.booking.try_read().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "the removal waits for the booking in flight"
+            );
+            thread::yield_now();
+        }
+        // The lease is released while the log still leads the term.
+        live.store(0, Ordering::SeqCst);
+        drop(booking);
+        sweeper.join().expect("the sweep ends")
+    });
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "no removal is written behind a released lease"
+    );
+    assert!(
+        next.is_some(),
+        "a refusal inside the term keeps the drain and asks for another sweep"
+    );
+
+    live.store(TERM, Ordering::SeqCst);
+    door.sweep_drains(&by, &fenced(&live), now);
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "the kept drain removes the row once the lease is held again"
+    );
+}
+
+#[test]
+fn a_recovery_pass_that_read_an_older_term_spares_a_newer_terms_drains() {
+    let (store, door) = door();
+    let door = Arc::new(door);
+    let wait_url = "grpc://10.0.0.6:8000";
+    let [done, wait] = [URL, wait_url].map(|url| {
+        let spec = proto::WorkerSpec {
+            drain_settle_secs: Some(60),
+            ..unchecked(url)
+        };
+        row_of(
+            &door
+                .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+                .expect("registered"),
+        )
+    });
+    let next_term = TERM + 1;
+
+    let live = Arc::new(AtomicU64::new(TERM));
+    let (led_tx, led_rx) = watch::channel(None);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+    let runner = {
+        let (door, live) = (Arc::clone(&door), Arc::clone(&live));
+        thread::spawn(move || {
+            // The pass's first check answers the term it read, once the case lets it go on.
+            let first = AtomicBool::new(true);
+            let leading = move || {
+                let term = live.load(Ordering::SeqCst);
+                if first.swap(false, Ordering::SeqCst) {
+                    entered_tx.send(()).expect("the case waits");
+                    let gone_on = proceed_rx.recv_timeout(Duration::from_secs(10));
+                    gone_on.expect("the case goes on");
+                }
+                Ok(term)
+            };
+            let by = Principal::replica("controller-0");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("a runtime")
+                .block_on(door.run_drains(by, leading, led_rx, stop_rx));
+        })
+    };
+    led_tx.send_replace(Some(TERM));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the pass checks its term");
+    let checks_in_turn = door.turn.try_lock().is_none();
+
+    let newer = {
+        let (door, store, live) = (Arc::clone(&door), Arc::clone(&store), Arc::clone(&live));
+        let (done, wait) = (done.clone(), wait.clone());
+        thread::spawn(move || {
+            MemoryStore::set_term(store.as_ref(), next_term);
+            live.store(next_term, Ordering::SeqCst);
+            let idle = &door.objects.idle;
+            door.deregister(&operator(), under(next_term), &drain_request(&wait))
+                .expect("draining under the newer term");
+            let deadline = idle.read(|d| d.next_deadline());
+            let lease = issue_lease(&store, WorkerId(done.id), 1, next_term);
+            door.deregister(&operator(), under(next_term), &drain_request(&done))
+                .expect("draining under the newer term");
+            complete_lease(&store, WorkerId(done.id), lease);
+            idle.rescan.store(true, Ordering::SeqCst);
+            idle.wake.notify_one();
+            deadline.expect("the idle drain's deadline")
+        })
+    };
+    // A pass that checks outside the turn lets the newer term's calls in before it goes on.
+    let deadline = if checks_in_turn {
+        proceed_tx.send(()).expect("the pass waits");
+        newer.join().expect("the newer term's calls end")
+    } else {
+        let deadline = newer.join().expect("the newer term's calls end");
+        proceed_tx.send(()).expect("the pass waits");
+        deadline
+    };
+
+    let until = Instant::now() + Duration::from_secs(5);
+    while door.objects.read_row_under(URL).is_some() {
+        assert!(
+            Instant::now() < until,
+            "the newer term's finished drain keeps its record and removes its row"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    stop_tx.send_replace(true);
+    runner.join().expect("the pass's task ends");
+
+    let idle = &door.objects.idle;
+    assert!(
+        idle.rescan.load(Ordering::SeqCst),
+        "a pass under an older term leaves the newer request to scan again"
+    );
+    assert_eq!(
+        idle.read(|d| d.next_deadline()),
+        Some(deadline),
+        "the newer term's idle drain keeps its deadline"
+    );
+    assert!(
+        idle.edit(|d| d.retain(|term| term == next_term)),
+        "the newer term's idle drain keeps its term"
+    );
+    assert_eq!(
+        door.objects.read_row_under(wait_url).map(|r| r.status),
+        Some(WorkerStatus::Draining)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_booking_handle_kept_across_a_replacement_marks_the_new_rows_drain() {
+    let (_store, door) = door();
+    let door = Arc::new(door);
+    let term = Arc::new(AtomicU64::new(TERM));
+    let runner = DrainRunner::start(&door, &term);
+
+    let spec = proto::WorkerSpec {
+        drain_settle_secs: Some(60),
+        ..unchecked(URL)
+    };
+    let old = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec.clone(), Mode::Add))
+            .expect("registered"),
+    );
+    let kept = door
+        .objects
+        .count_of(WorkerId(old.id))
+        .expect("the old row's count");
+    // A change in place lays another handle: the kept one is two lays old at the replacement.
+    let patch = proto::PatchWorkerRequest {
+        worker_id: old.id,
+        labels: [("tier".to_owned(), "gold".to_owned())].into(),
+        revision: old.revision,
+        ..Default::default()
+    };
+    door.patch(&operator(), under(TERM), &patch)
+        .expect("patched");
+    let new = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec.clone(), Mode::Replace))
+            .expect("replaced"),
+    );
+    assert_ne!(new.id, old.id);
+    let new_id = WorkerId(new.id);
+
+    door.deregister(&operator(), under(TERM), &drain_request(&new))
+        .expect("draining");
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "an idle drain waits its window"
+    );
+
+    kept.booked();
+    assert_eq!(door.active_leases(new_id), 1, "one count for both lives");
+    kept.freed();
+    assert_eq!(door.active_leases(new_id), 0);
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL),
+        None,
+        "a booking through the old life's handle counts on the row that holds the counter now"
+    );
+
+    // The converse: a row removed and registered again shares no counter with its old handle.
+    let fresh = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec.clone(), Mode::Add))
+            .expect("registered"),
+    );
+    let unshared = door
+        .objects
+        .count_of(WorkerId(fresh.id))
+        .expect("the row's count");
+    let at_once = proto::DeregisterWorkerRequest {
+        drain: false,
+        ..drain_request(&fresh)
+    };
+    door.deregister(&operator(), under(TERM), &at_once)
+        .expect("removed");
+    let again = row_of(
+        &door
+            .register(&operator(), under(TERM), &ask(spec, Mode::Add))
+            .expect("registered"),
+    );
+    door.deregister(&operator(), under(TERM), &drain_request(&again))
+        .expect("draining");
+    settle_task().await;
+    unshared.booked();
+    unshared.freed();
+    settle_task().await;
+    assert_eq!(
+        door.objects.read_row_under(URL).map(|r| r.status),
+        Some(WorkerStatus::Draining),
+        "a handle of a removed row marks no drain of the row registered after it"
+    );
+
+    runner.stop().await;
+}

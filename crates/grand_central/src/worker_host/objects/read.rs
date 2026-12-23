@@ -124,14 +124,17 @@ impl<G: Generation> Objects<G> {
         }
     }
     #[cfg(feature = "controller")]
-    pub(crate) fn draining_control_rows(&self) -> Vec<(WorkerId, Option<u32>, bool)> {
-        let (_turn, held) = (self.turn.lock(), self.held.read());
+    pub(crate) fn arm_drains(&self, term: u64, due: impl Fn(Option<u32>) -> Option<Instant>) {
+        let (_turn, _booking) = (self.turn.lock(), self.idle.booking.write());
+        let held = self.held.read();
         let rows = held.objects.iter().filter_map(|(&id, (_, l))| {
             let ok = l.object.status() == ObjectStatus::Draining
                 && l.remainder.maker == crate::store::Registrant::Control;
-            ok.then(|| (id, l.remainder.drain_settle_secs, l.count.0.load() > 0))
+            ok.then(|| (id, due(l.remainder.drain_settle_secs), l.count.0.load() > 0))
         });
-        rows.collect()
+        let rows: Vec<_> = rows.collect();
+        drop(held);
+        self.idle.arm(term, rows);
     }
 
     /// Resolves `urls` (or all standing workers) filtered by `model`, returning `(urls, ids)`.

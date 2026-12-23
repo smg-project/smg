@@ -1,12 +1,12 @@
 //! Never file a lease for a request a guard counts on that object: it would count twice.
 
 #[cfg(feature = "controller")]
-use std::sync::atomic::{self, AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
-use super::Objects;
+use super::{ObjectId, Objects};
 use crate::{
     engine::view::{Session, WorkerId},
     tracking::HostCount,
@@ -40,16 +40,10 @@ impl Drains {
             self.counted -= usize::from(self.map.remove(&id).is_some_and(|e| e.counted));
         }
     }
-    fn mark_counted(&mut self, only: Option<WorkerId>, f: impl Fn(WorkerId) -> bool) -> bool {
-        let before = self.counted;
-        if let Some(e) = only.and_then(|w| self.map.get_mut(&w).filter(|e| !e.counted && f(w))) {
-            (e.counted, self.counted) = (true, self.counted + 1);
-        } else if only.is_none() {
-            for (_, e) in self.map.iter_mut().filter(|(&w, e)| !e.counted && f(w)) {
-                (e.counted, self.counted) = (true, self.counted + 1);
-            }
-        }
-        self.counted != before
+    fn mark_counted(&mut self, id: WorkerId) -> bool {
+        let fresh = self.map.get_mut(&id).filter(|e| !e.counted);
+        self.counted += usize::from(fresh.is_some());
+        fresh.map(|e| e.counted = true).is_some()
     }
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(u64) -> bool) -> bool {
         self.map.retain(|_, e| {
@@ -66,33 +60,34 @@ impl Drains {
         &self,
         at: std::time::Instant,
         idle: impl Fn(WorkerId) -> bool,
-    ) -> Result<Vec<(WorkerId, PendingDrain)>, Option<std::time::Instant>> {
+    ) -> Vec<(WorkerId, PendingDrain)> {
         let due = |(&w, &e): (&WorkerId, &PendingDrain)| {
             (e.deadline.is_some_and(|x| at >= x) || (e.counted && idle(w))).then_some((w, e))
         };
-        let ready: Vec<_> = self.map.iter().filter_map(due).collect();
-        let next = || self.next_deadline();
-        (!ready.is_empty()).then_some(ready).ok_or_else(next)
+        self.map.iter().filter_map(due).collect()
     }
 }
+#[cfg(feature = "controller")]
+type OwnerOf = Box<dyn Fn(&ObjectId) -> Option<WorkerId> + Send + Sync>;
 #[cfg(feature = "controller")]
 #[derive(Default)]
 pub(crate) struct IdleWake {
     pub(crate) armed: AtomicUsize,
     pub(crate) uncounted: AtomicUsize,
     pub(crate) rescan: AtomicBool,
-    /// Lock order: after `Objects::turn` or a lease-file turn, before `drains`, store, engine, and
-    /// `Objects::held`. Nothing reachable from `take_decided` may book (`RwLock` is non-reentrant).
+    /// Lock order: after the door's turn, `Objects::turn` or a lease-file turn; before an object's
+    /// lock, `drains`, store, engine and `Objects::held`. Nothing under its write lock may book.
     pub(crate) booking: parking_lot::RwLock<()>,
     drains: parking_lot::Mutex<Drains>,
     pub(crate) wake: tokio::sync::Notify,
+    /// The row that stands under a counter's registry id; the objects' holder sets it once.
+    pub(crate) owner: std::sync::OnceLock<OwnerOf>,
 }
 #[cfg(feature = "controller")]
 impl IdleWake {
-    fn publish(&self, d: &Drains) -> bool {
+    fn publish(&self, d: &Drains) {
         self.armed.store(d.counted, SeqCst);
         self.uncounted.store(d.map.len() - d.counted, SeqCst);
-        d.map.len() > d.counted
     }
     pub(crate) fn ask_rescan(&self, landed: bool, status: crate::store::WorkerStatus) {
         if landed && status == crate::store::WorkerStatus::Draining {
@@ -111,10 +106,10 @@ impl IdleWake {
     }
     pub(crate) fn arm(
         &self,
-        (term, only): (u64, Option<WorkerId>),
+        term: u64,
         rows: impl IntoIterator<Item = (WorkerId, Option<std::time::Instant>, bool)>,
-        busy: impl Fn(WorkerId) -> bool,
     ) {
+        debug_assert!(self.booking.is_locked_exclusive(), "arm under `booking`");
         let mut d = self.drains.lock();
         for (id, deadline, counted) in rows {
             let e = PendingDrain {
@@ -124,13 +119,7 @@ impl IdleWake {
             };
             d.insert(id, e);
         }
-        if self.publish(&d) && !only.is_some_and(|w| d.map.get(&w).is_none_or(|e| e.counted)) {
-            // Pairs with `ObjectCount::booked` / `update_running_requests_metrics` `SeqCst` fence.
-            atomic::fence(SeqCst);
-            if d.mark_counted(only, busy) {
-                self.publish(&d);
-            }
-        }
+        self.publish(&d);
     }
 }
 
@@ -138,7 +127,7 @@ impl IdleWake {
 /// a replacement that inherits the running state shares that count.
 pub(super) struct ObjectCount(
     pub(super) Arc<dyn Worker>,
-    #[cfg(feature = "controller")] WorkerId,
+    #[cfg(feature = "controller")] ObjectId,
     #[cfg(feature = "controller")] Arc<IdleWake>,
 );
 
@@ -150,7 +139,8 @@ impl HostCount for ObjectCount {
         #[cfg(feature = "controller")]
         if self.2.uncounted.load(SeqCst) != 0
             && self.0.status() == smg_worker::worker::WorkerStatus::Draining
-            && self.2.edit(|d| d.mark_counted(Some(self.1), |_| true))
+            && (self.2.owner.get().and_then(|owner| owner(&self.1)))
+                .is_some_and(|w| self.2.edit(|d| d.mark_counted(w)))
         {
             self.2.wake.notify_one();
         }
@@ -177,12 +167,13 @@ impl HostCount for ObjectCount {
 
 impl<G: Generation> Objects<G> {
     #[cfg(feature = "controller")]
-    pub(super) fn host_count(&self, id: WorkerId, object: &Arc<dyn Worker>) -> Arc<ObjectCount> {
-        Arc::new(ObjectCount(Arc::clone(object), id, Arc::clone(&self.idle)))
+    pub(super) fn host_count(&self, id: &ObjectId, object: &Arc<dyn Worker>) -> Arc<ObjectCount> {
+        let (object, idle) = (Arc::clone(object), Arc::clone(&self.idle));
+        Arc::new(ObjectCount(object, id.clone(), idle))
     }
     #[cfg(not(feature = "controller"))]
     #[expect(clippy::unused_self, reason = "controller")]
-    pub(super) fn host_count(&self, _: WorkerId, object: &Arc<dyn Worker>) -> Arc<ObjectCount> {
+    pub(super) fn host_count(&self, _: &ObjectId, object: &Arc<dyn Worker>) -> Arc<ObjectCount> {
         Arc::new(ObjectCount(Arc::clone(object)))
     }
 
