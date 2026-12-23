@@ -237,7 +237,7 @@ fn draw_shadow(
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         singly.write_once(fixed, row, written, mark);
     };
-    let decided = engine.decide_drawn::<false>(
+    let decided = engine.decide_drawn_as::<false, false>(
         drawn.live(),
         facts,
         unsaid,

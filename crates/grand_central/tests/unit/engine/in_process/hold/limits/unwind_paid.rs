@@ -94,7 +94,6 @@ impl EncodeThree {
             facts: &[PLAIN],
             prefill_classes: &[1, 1],
             prepared_input: false,
-            vision_places: None,
         }
     }
 }

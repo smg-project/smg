@@ -300,7 +300,6 @@ fn an_encode_requests_sides_shadows_walk_the_ring_its_call_lends() {
             facts: &said,
             prefill_classes: &[1, 1],
             prepared_input: false,
-            vision_places: None,
         };
         let headers = [("x-smg-routing-key", "conv-1")];
         let items = EncodeItems {

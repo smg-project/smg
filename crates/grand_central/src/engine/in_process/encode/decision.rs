@@ -10,7 +10,7 @@ use crate::engine::{
     framework::{
         admission::{LoadLimits, DECODES, ENCODERS, FIRST},
         limits::Charged,
-        written, EncodeItems, EncodePlaced, UNWRITTEN_ROOM,
+        written, EncodeItems, EncodePlaced, VisionPlaces, UNWRITTEN_ROOM,
     },
     in_process::{
         hold::Step,
@@ -36,6 +36,7 @@ pub(super) fn decide<'p>(
     lists: &EncodeLists<'_>,
     request: &mut Request<'_>,
     items: EncodeItems<'_>,
+    vision_places: Option<&VisionPlaces<'_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
@@ -68,7 +69,7 @@ pub(super) fn decide<'p>(
     let kind = request.facts.hash_kind;
     let flags = late.map_or(AskFlags::NONE, super::super::made::Made::flags);
     if overlap::PoolAffinity::sides_may_walk(&own.document.spec, kind, prefill, decode) {
-        lists.decide_over::<true>(
+        lists.decide_over_vision::<true>(
             own,
             sides,
             encoders,
@@ -76,6 +77,7 @@ pub(super) fn decide<'p>(
             now,
             request,
             items,
+            vision_places,
             placed,
             token_key,
             sends_to,
@@ -88,7 +90,7 @@ pub(super) fn decide<'p>(
         );
         return;
     }
-    lists.decide_over::<false>(
+    lists.decide_over_vision::<false>(
         own,
         sides,
         encoders,
@@ -96,6 +98,7 @@ pub(super) fn decide<'p>(
         now,
         request,
         items,
+        vision_places,
         placed,
         token_key,
         sends_to,
@@ -445,9 +448,10 @@ pub(super) fn decided_unfiled<'p>(
         Option<&Arc<LoadSnapshot>>,
         Instant,
     ),
-    (request, items, placed, room): (
+    (request, items, vision_places, placed, room): (
         &mut Request<'_>,
         EncodeItems<'_>,
+        Option<&VisionPlaces<'_>>,
         &mut EncodePlaced,
         Option<Room<'_, '_>>,
     ),
@@ -467,6 +471,7 @@ pub(super) fn decided_unfiled<'p>(
         lists,
         request,
         items,
+        vision_places,
         loads,
         placed,
         now,
@@ -493,9 +498,10 @@ pub(super) fn decided_keeping<'p>(
         Option<&Arc<LoadSnapshot>>,
         Instant,
     ),
-    (request, items, placed, room): (
+    (request, items, vision_places, placed, room): (
         &mut Request<'_>,
         EncodeItems<'_>,
+        Option<&VisionPlaces<'_>>,
         &mut EncodePlaced,
         Option<Room<'_, '_>>,
     ),
@@ -526,6 +532,7 @@ pub(super) fn decided_keeping<'p>(
         lists,
         request,
         items,
+        vision_places,
         loads,
         placed,
         now,
@@ -556,9 +563,10 @@ fn decided_booked<'p>(
         Option<&Arc<LoadSnapshot>>,
         Instant,
     ),
-    (request, items, placed, lends): (
+    (request, items, vision_places, placed, lends): (
         &mut Request<'_>,
         EncodeItems<'_>,
+        Option<&VisionPlaces<'_>>,
         &mut EncodePlaced,
         Lends<'_>,
     ),
@@ -584,6 +592,7 @@ fn decided_booked<'p>(
         lists,
         request,
         items,
+        vision_places,
         loads,
         placed,
         now,
@@ -614,9 +623,10 @@ fn decided_settling<'p>(
         Option<&Arc<LoadSnapshot>>,
         Instant,
     ),
-    (request, items, placed, lends): (
+    (request, items, vision_places, placed, lends): (
         &mut Request<'_>,
         EncodeItems<'_>,
+        Option<&VisionPlaces<'_>>,
         &mut EncodePlaced,
         Lends<'_>,
     ),
@@ -646,7 +656,8 @@ fn decided_settling<'p>(
         Step::Booked(booked) => Some(booked),
     };
     if let Some(sized) = sized {
-        let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
+        let by = (own, lists, loads, now);
+        let of = (request, items, vision_places, placed, lends);
         let calls = (token_key, sends_to, sends_to_encoder, counted);
         decided_sizing(by, of, calls, (late, sized, Some(word), answer));
         return;
@@ -661,6 +672,7 @@ fn decided_settling<'p>(
         lists,
         request,
         items,
+        vision_places,
         loads,
         placed,
         now,
@@ -691,9 +703,10 @@ fn decided_sizing<'p>(
         Option<&Arc<LoadSnapshot>>,
         Instant,
     ),
-    (request, items, placed, lends): (
+    (request, items, vision_places, placed, lends): (
         &mut Request<'_>,
         EncodeItems<'_>,
+        Option<&VisionPlaces<'_>>,
         &mut EncodePlaced,
         Lends<'_>,
     ),
@@ -746,6 +759,7 @@ fn decided_sizing<'p>(
         lists,
         request,
         items,
+        vision_places,
         loads,
         placed,
         now,
@@ -796,6 +810,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
     lists: &EncodeLists<'_>,
     request: &mut Request<'_>,
     items: EncodeItems<'_>,
+    vision_places: Option<&VisionPlaces<'_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
@@ -816,7 +831,8 @@ pub(in crate::engine::in_process) fn decided<'p>(
             match charged_keeping(own, lists, request, &copy, late, now) {
                 Ok(word) if word.any() => {
                     let calls = (token_key, sends_to, sends_to_encoder, counted);
-                    let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
+                    let by = (own, lists, loads, now);
+                    let of = (request, items, vision_places, placed, lends);
                     decided_settling(by, of, calls, (late, word, answer));
                     return;
                 }
@@ -835,7 +851,8 @@ pub(in crate::engine::in_process) fn decided<'p>(
             Step::Go => {
                 if let Some(sized) = sized {
                     let calls = (token_key, sends_to, sends_to_encoder, counted);
-                    let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
+                    let by = (own, lists, loads, now);
+                    let of = (request, items, vision_places, placed, lends);
                     decided_sizing(by, of, calls, (late, sized, None, answer));
                     return;
                 }
@@ -848,7 +865,8 @@ pub(in crate::engine::in_process) fn decided<'p>(
             }
             Step::Booked(booked) => {
                 let calls = (token_key, sends_to, sends_to_encoder, counted);
-                let (by, of) = ((own, lists, loads, now), (request, items, placed, lends));
+                let by = (own, lists, loads, now);
+                let of = (request, items, vision_places, placed, lends);
                 decided_booked(by, of, calls, (late, booked, answer));
                 return;
             }
@@ -862,6 +880,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
         lists,
         request,
         items,
+        vision_places,
         loads,
         placed,
         now,

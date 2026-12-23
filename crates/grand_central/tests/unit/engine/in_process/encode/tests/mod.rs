@@ -230,7 +230,6 @@ impl Host {
                 .0
                 .iter()
                 .any(|of| of.handoff == EncodeHandoff::PreparedInput),
-            vision_places: None,
         }
     }
 

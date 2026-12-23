@@ -309,7 +309,6 @@ fn item_decided(
         facts: columns.facts(),
         prefill_classes: columns.prefill_classes(),
         prepared_input: columns.prepared_input(),
-        vision_places: None,
     };
     let mut request = Request {
         id: b"encode",

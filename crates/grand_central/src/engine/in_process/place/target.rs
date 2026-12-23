@@ -627,12 +627,18 @@ impl<'a> Beside<'a> for Three<'_, '_> {
                 decode_places: Some(&decodes),
                 ..*pair
             },
-            vision_places: Some(&vision_places),
             ..*lists
         };
         let lent = WorkerLists::Encode(held_to);
-        let placed =
-            super::encode::asks::<true, false>(engine, request, &held_to, items, &lent, &mut call);
+        let placed = super::encode::asks::<true, false>(
+            engine,
+            request,
+            &held_to,
+            items,
+            Some(&vision_places),
+            &lent,
+            &mut call,
+        );
         let over = call.shed_over.get();
         placed.map_err(|unplaced| match unplaced {
             Unplaced::NoWorkers if !call.past_encoder => missed(call.unsent),
@@ -657,11 +663,18 @@ impl<'a> Beside<'a> for Three<'_, '_> {
         let (lists, items) = self;
         let held_to = EncodeLists {
             pair: held_to,
-            vision_places: Some(vision_places),
             ..*lists
         };
         let lent = WorkerLists::Encode(held_to);
-        super::encode::asks::<true, false>(engine, request, &held_to, items, &lent, call)
+        super::encode::asks::<true, false>(
+            engine,
+            request,
+            &held_to,
+            items,
+            Some(vision_places),
+            &lent,
+            call,
+        )
     }
 
     fn held(self, unplaced: Unplaced, call: &Call) -> Unplaced {

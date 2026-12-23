@@ -79,8 +79,6 @@ pub struct EncodeLists<'a> {
     /// `true` is always safe; `false` is valid only where no encoder in [`Self::facts`] uses
     /// prepared input.
     pub prepared_input: bool,
-    /// Transport-reachable `[prefill, decode]` places before target-worker narrowing.
-    pub(crate) vision_places: Option<&'a VisionPlaces<'a>>,
 }
 
 impl<'a> EncodeLists<'a> {
@@ -103,7 +101,6 @@ impl<'a> EncodeLists<'a> {
             facts,
             prefill_classes,
             prepared_input: true,
-            vision_places: None,
         }
     }
 
@@ -146,7 +143,7 @@ impl EncodeLists<'_> {
         }
         let sides = self.asked(engine);
         let mut decision = undecided();
-        self.decide_over::<false>(
+        self.decide_over_vision::<false>(
             engine,
             sides,
             None,
@@ -154,6 +151,7 @@ impl EncodeLists<'_> {
             now,
             request,
             items,
+            None,
             placed,
             |_| None,
             |_| true,
@@ -196,7 +194,7 @@ impl EncodeLists<'_> {
         );
         let sides = self.asked(engine);
         let mut decision = undecided();
-        self.decide_over::<false>(
+        self.decide_over_vision::<false>(
             engine,
             sides,
             None,
@@ -204,6 +202,7 @@ impl EncodeLists<'_> {
             now,
             request,
             items,
+            None,
             placed,
             |_| None,
             |_| true,
@@ -301,11 +300,56 @@ impl EncodeLists<'_> {
         }
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "a pair's inputs, the encode side's, the controller's word, the admission's step and the decision's room"
     )]
     fn decide_over<'p, const TREES: bool>(
+        &self,
+        engine: Loaded<'_, '_>,
+        sides: (&PoolMembers, &PoolMembers),
+        encoders: Option<&PoolMembers>,
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        items: EncodeItems<'_>,
+        placed: &mut EncodePlaced,
+        token_key: impl overlap::SideKeys<'p>,
+        sends_to: impl Fn(&Target) -> bool,
+        sends_to_encoder: impl Fn(u32) -> bool,
+        counted: impl FnOnce() -> SessionCountedUnder,
+        room: Option<Room<'_, '_>>,
+        flags: AskFlags,
+        stepped: impl PairStep,
+        into: &mut Decision,
+    ) {
+        self.decide_over_vision::<TREES>(
+            engine,
+            sides,
+            encoders,
+            loads,
+            now,
+            request,
+            items,
+            None,
+            placed,
+            token_key,
+            sends_to,
+            sends_to_encoder,
+            counted,
+            room,
+            flags,
+            stepped,
+            into,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a pair's inputs, the encode side's, the controller's word, the admission's step and the decision's room"
+    )]
+    fn decide_over_vision<'p, const TREES: bool>(
         &self,
         engine: Loaded<'_, '_>,
         (prefill, decode): (&PoolMembers, &PoolMembers),
@@ -314,6 +358,7 @@ impl EncodeLists<'_> {
         now: Instant,
         request: &mut Request<'_>,
         items: EncodeItems<'_>,
+        vision_places: Option<&VisionPlaces<'_>>,
         placed: &mut EncodePlaced,
         token_key: impl overlap::SideKeys<'p>,
         sends_to: impl Fn(&Target) -> bool,
@@ -595,7 +640,7 @@ impl EncodeLists<'_> {
                     decode_cx,
                     encode_cx,
                     unmet,
-                    self.vision_places,
+                    vision_places,
                     scratch,
                     placed,
                     answer,
@@ -749,6 +794,26 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<Decision, DecisionRefused> {
+        self.decide_encode_without_lease_vision(maker, (items, None), placed, asker, now, sides)
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "controller")),
+        expect(
+            dead_code,
+            reason = "a controller's deciding thread calls it, and no build without one does"
+        )
+    )]
+    pub(crate) fn decide_encode_without_lease_vision(
+        self,
+        #[cfg(not(test))] maker: &impl LendsLists,
+        #[cfg(test)] maker: &dyn LendsLists,
+        (items, vision_places): (EncodeItems<'_>, Option<&VisionPlaces<'_>>),
+        placed: &mut EncodePlaced,
+        asker: Option<&super::hold::Asker>,
+        now: Instant,
+        sides: Option<&mut [Option<Shadowed>; 2]>,
+    ) -> Result<Decision, DecisionRefused> {
         #[cfg(test)]
         let maker = &super::Handed(maker);
         self.over_three(maker, None, placed, |lists, request, loads, placed| {
@@ -780,8 +845,22 @@ impl Loaded<'_, '_> {
                     let d = super::hold::sized_unleased(by, request, at, |o, r, f| {
                         let (mut d, step) = (undecided(), StepBy(f));
                         decide(
-                            o, lists, r, items, loads, placed, now, token_key, sends_to, encoder,
-                            counted, room, None, step, &mut d,
+                            o,
+                            lists,
+                            r,
+                            items,
+                            vision_places,
+                            loads,
+                            placed,
+                            now,
+                            token_key,
+                            sends_to,
+                            encoder,
+                            counted,
+                            room,
+                            None,
+                            step,
+                            &mut d,
                         );
                         d
                     });
@@ -795,7 +874,8 @@ impl Loaded<'_, '_> {
                         .filter(|_| self.document.any_shadow)
                         .map(|said| (said, lends));
                     let calls = (token_key, sends_to, encoder, counted);
-                    let (by, of) = ((self, lists, loads, now), (request, items, placed, room));
+                    let by = (self, lists, loads, now);
+                    let of = (request, items, vision_places, placed, room);
                     let word = word.unwrap_or(Charged::NONE);
                     return decided_keeping(by, of, calls, (asker, word));
                 }
@@ -812,7 +892,8 @@ impl Loaded<'_, '_> {
                             .filter(|_| self.document.any_shadow)
                             .map(|said| (said, lends));
                         let calls = (token_key, sends_to, encoder, counted);
-                        let (by, of) = ((self, lists, loads, now), (request, items, placed, room));
+                        let by = (self, lists, loads, now);
+                        let of = (request, items, vision_places, placed, room);
                         return decided_unfiled(by, of, calls, booked);
                     }
                 }
@@ -823,8 +904,22 @@ impl Loaded<'_, '_> {
             let mut decision = undecided();
             let into = &mut decision;
             decide(
-                self, lists, request, items, loads, placed, now, token_key, sends_to, encoder,
-                counted, room, None, NoStep, into,
+                self,
+                lists,
+                request,
+                items,
+                vision_places,
+                loads,
+                placed,
+                now,
+                token_key,
+                sends_to,
+                encoder,
+                counted,
+                room,
+                None,
+                NoStep,
+                into,
             );
             debug_assert!(written(&decision), "{UNWRITTEN_ROOM}");
             decision
@@ -835,6 +930,18 @@ impl Loaded<'_, '_> {
         self,
         maker: &impl LendsLists,
         items: EncodeItems<'_>,
+        placed: &mut EncodePlaced,
+        clock: impl FnOnce() -> Instant,
+        late: Option<&Made<'_, '_>>,
+        whole: &mut Option<(DecideOutcome, bool)>,
+    ) -> Result<(), DecisionRefused> {
+        self.decide_encode_into_vision(maker, (items, None), placed, clock, late, whole)
+    }
+
+    pub(super) fn decide_encode_into_vision(
+        self,
+        maker: &impl LendsLists,
+        (items, vision_places): (EncodeItems<'_>, Option<&VisionPlaces<'_>>),
         placed: &mut EncodePlaced,
         clock: impl FnOnce() -> Instant,
         late: Option<&Made<'_, '_>>,
@@ -857,6 +964,7 @@ impl Loaded<'_, '_> {
                 lists,
                 request,
                 items,
+                vision_places,
                 loads,
                 placed,
                 clock(),

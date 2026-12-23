@@ -4449,7 +4449,7 @@ fn run_drawn_written_four_alike(
 
 /// The seed's stream is continued, never restarted: a pass that read the refused draws' values
 /// again would skew the picker's law.
-#[inline(never)]
+#[inline]
 fn run_drawn(
     engine: &Engine,
     index: u16,
@@ -4459,28 +4459,61 @@ fn run_drawn(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
+    if places::stated(cx) {
+        return run_drawn_places(engine, index, facts, pool, set, cx, buf);
+    }
+    run_drawn_as::<false>(engine, index, facts, pool, set, cx, buf)
+}
+
+#[cold]
+#[inline(never)]
+fn run_drawn_places(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    run_drawn_as::<true>(engine, index, facts, pool, set, cx, buf)
+}
+
+#[inline(never)]
+fn run_drawn_as<const PLACES: bool>(
+    engine: &Engine,
+    index: u16,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    set: Set<'_>,
+    cx: &Constraints<'_>,
+    buf: &mut Buffers,
+) -> Decision {
+    debug_assert_eq!(PLACES, places::stated(cx));
     let at = usize::from(index);
     let (profile, rows) = (&engine.profiles[at], engine.row_tests[at]);
     let candidates = set.candidates;
-    if !places::stated(cx) && draws_four_alike(engine, at, profile, facts, candidates.len()) {
+    if !PLACES && draws_four_alike(engine, at, profile, facts, candidates.len()) {
         return run_drawn_four_alike(index, profile, facts, pool, candidates, buf);
     }
     buf.reserve_empty(candidates.len());
     buf.reserve_exclusions(rows, facts.tried, cx.excluded);
     let mut draw = Draw::new(facts.seed);
-    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| match cx.places {
-        None => buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw),
-        Some(places) => {
-            places::debug_assert_ascending(places);
-            profile.picker.draws_places(places.len())
-                && profile.picker.draw_first_places(
-                    candidates,
-                    places,
-                    ask,
-                    &mut buf.kept,
-                    &mut draw,
-                )
+    let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
+        if PLACES {
+            if let Some(places) = cx.places {
+                places::debug_assert_ascending(places);
+                return profile.picker.draws_places(places.len())
+                    && profile.picker.draw_first_places(
+                        candidates,
+                        places,
+                        ask,
+                        &mut buf.kept,
+                        &mut draw,
+                    );
+            }
         }
+        buf.draw_first(&*profile.picker, facts, pool, candidates, ask, &mut draw)
     };
     let drew = match rows {
         Some(tests) if tests.masked(cx) => {
@@ -4516,7 +4549,8 @@ fn run_drawn(
         match after.named {
             Some(named) if profile.picker.joined_by_named() => {
                 let mut keep = |at: u32, c: &Candidate| {
-                    places::contains(cx, at) && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                    (!PLACES || places::contains(cx, at))
+                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
                 };
                 order_joined::<false>(
                     engine.planned_at(index),
@@ -4813,7 +4847,7 @@ fn mark_kept_rows(written: &mut Vec<u32>, kept: &[u32]) {
 #[cfg(feature = "in-process")]
 #[cold]
 #[inline(never)]
-fn write_named_marked(
+fn write_named_marked<const PLACES: bool>(
     named: AffinityRows<'_>,
     cx: &Constraints<'_>,
     fixed: &[Candidate],
@@ -4824,7 +4858,7 @@ fn write_named_marked(
     mark_kept_rows(&mut buf.before_soft, &buf.kept);
     let holders = named.holders.iter().map(|holder| holder.row);
     for place in holders.chain(named.warming.iter().copied()) {
-        if !places::contains(cx, place) {
+        if PLACES && !places::contains(cx, place) {
             continue;
         }
         let at = place as usize;
@@ -4839,7 +4873,7 @@ fn write_named_marked(
 
 #[cfg(feature = "in-process")]
 #[inline(always)]
-fn write_named_plain(
+fn write_named_plain<const PLACES: bool>(
     named: AffinityRows<'_>,
     cx: &Constraints<'_>,
     fixed: &[Candidate],
@@ -4851,7 +4885,7 @@ fn write_named_plain(
 
     for holder in named.holders {
         let place = holder.row;
-        if !places::contains(cx, place) {
+        if PLACES && !places::contains(cx, place) {
             continue;
         }
         let at = place as usize;
@@ -4865,7 +4899,7 @@ fn write_named_plain(
     if !named.warming.is_empty() {
         let mut holders = named.holders;
         for &place in named.warming {
-            if !places::contains(cx, place) {
+            if PLACES && !places::contains(cx, place) {
                 continue;
             }
             let mut held = false;
@@ -4979,12 +5013,37 @@ thread_local! {
 }
 
 #[cfg(feature = "in-process")]
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a picker's draw_first inputs alongside the places it draws over"
+)]
+fn draw_first_written<const PLACES: bool>(
+    picker: &dyn Picker,
+    facts: &RequestFacts<'_>,
+    pool: &PoolFacts<'_>,
+    fixed: &[Candidate],
+    cx: &Constraints<'_>,
+    ask: &mut dyn FnMut(&Candidate) -> bool,
+    kept: &mut Vec<u32>,
+    draw: &mut Draw,
+) -> bool {
+    if PLACES {
+        if let Some(places) = cx.places {
+            places::debug_assert_ascending(places);
+            return picker.draw_first_places(fixed, places, ask, kept, draw);
+        }
+    }
+    picker.draw_first(facts, pool, fixed, ask, kept, draw)
+}
+
+#[cfg(feature = "in-process")]
 #[expect(
     clippy::too_many_arguments,
     reason = "the draw's inputs and the host's two halves of a row: the fixed rows, the buffer and the write"
 )]
 #[inline(never)]
-fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
+fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, const PLACES: bool>(
     engine: &Engine,
     index: u16,
     vetoed: AllVetoed,
@@ -4996,6 +5055,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
+    debug_assert_eq!(PLACES, places::stated(cx));
     let at = usize::from(index);
     let (profile, raw_tests) = (&engine.profiles[at], engine.row_tests[at]);
     let tests = raw_tests.map(|t| {
@@ -5007,10 +5067,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     });
     debug_assert_eq!(fixed.len(), rows.len(), "one buffer row a fixed row");
     debug_assert_named(facts, fixed);
-    if !IMPLICIT_HEALTHY
-        && !places::stated(cx)
-        && draws_four_alike(engine, at, profile, facts, fixed.len())
-    {
+    if !IMPLICIT_HEALTHY && !PLACES && draws_four_alike(engine, at, profile, facts, fixed.len()) {
         return run_drawn_written_four_alike(index, profile, facts, pool, fixed, rows, write, buf);
     }
     #[cfg(debug_assertions)]
@@ -5044,15 +5101,6 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     } else {
         let (written, kept) = (&mut buf.before_soft, &mut buf.kept);
         let picker = &*profile.picker;
-        let draw_over = |ask: &mut dyn FnMut(&Candidate) -> bool,
-                         kept: &mut Vec<u32>,
-                         draw: &mut Draw| match cx.places {
-            None => picker.draw_first(facts, pool, fixed, ask, kept, draw),
-            Some(places) => {
-                places::debug_assert_ascending(places);
-                picker.draw_first_places(fixed, places, ask, kept, draw)
-            }
-        };
         let asked = tests.map(|tests| tests.asked(facts, cx));
         match asked {
             Some(asked) if asked == RowTests::none() && !masked && fixed.len() >= 2 => {
@@ -5065,7 +5113,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                     write_ref(fixed, row);
                     true
                 };
-                draw_over(&mut ask, kept, &mut draw)
+                draw_first_written::<PLACES>(
+                    picker, facts, pool, fixed, cx, &mut ask, kept, &mut draw,
+                )
             }
             Some(asked) if !masked && !asked.tests_tried() => {
                 let rows_ref = &mut *rows;
@@ -5095,7 +5145,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                         false
                     }
                 };
-                draw_over(&mut ask, kept, &mut draw)
+                draw_first_written::<PLACES>(
+                    picker, facts, pool, fixed, cx, &mut ask, kept, &mut draw,
+                )
             }
             _ => {
                 let rows_ref = &mut *rows;
@@ -5131,7 +5183,9 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
                         false
                     }
                 };
-                draw_over(&mut ask, kept, &mut draw)
+                draw_first_written::<PLACES>(
+                    picker, facts, pool, fixed, cx, &mut ask, kept, &mut draw,
+                )
             }
         }
     };
@@ -5157,12 +5211,13 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         match after.named {
             Some(named) if profile.picker.joined_by_named() => {
                 if !buf.before_soft.is_empty() || (AGAIN && named.asks_again()) {
-                    write_named_marked(named, cx, fixed, rows, write, buf);
+                    write_named_marked::<PLACES>(named, cx, fixed, rows, write, buf);
                 } else {
-                    write_named_plain(named, cx, fixed, rows, write, buf);
+                    write_named_plain::<PLACES>(named, cx, fixed, rows, write, buf);
                 }
                 let mut keep = |at: u32, c: &Candidate| {
-                    places::contains(cx, at) && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                    (!PLACES || places::contains(cx, at))
+                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
                 };
                 order_joined::<AGAIN>(
                     engine.planned_at(index),
@@ -5203,7 +5258,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
         if let Some(named) = &after.named {
             let (written, kept) = (&mut buf.before_soft, &buf.kept);
             let mut passes = |place: u32| {
-                if !places::contains(cx, place) {
+                if PLACES && !places::contains(cx, place) {
                     return false;
                 }
                 let at = place as usize;
@@ -5226,7 +5281,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     }
     #[cfg(test)]
     DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
-    let reported = if let Some(places) = cx.places {
+    let reported = if let Some(places) = cx.places.filter(|_| PLACES) {
         mark_kept_rows(&mut buf.before_soft, &buf.kept);
         let reported = write_unmarked_places(&mut buf.before_soft, places, fixed, rows, write);
         buf.before_soft.clear();
@@ -9433,6 +9488,8 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn draws_places(&self, drawn: Drawn, places: usize) -> bool {
         self.profiles[usize::from(drawn.index)]
             .picker
@@ -9441,12 +9498,37 @@ impl Engine {
 
     /// The host asks it of a request held to places only when its picker draws over places
     /// (`draws_places`); it asks `decide` for the rest, as a debug build asserts.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one decision's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
     )]
     pub(crate) fn decide_drawn<const AGAIN: bool>(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        if places::stated(cx) {
+            return self.decide_drawn_as::<AGAIN, true>(
+                drawn, facts, pool, fixed, rows, write, cx, scratch,
+            );
+        }
+        self.decide_drawn_as::<AGAIN, false>(drawn, facts, pool, fixed, rows, write, cx, scratch)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
+    )]
+    pub(crate) fn decide_drawn_as<const AGAIN: bool, const PLACES: bool>(
         &self,
         drawn: Drawn,
         facts: &RequestFacts<'_>,
@@ -9463,9 +9545,9 @@ impl Engine {
         }
         scratch.single.reset_exclusions();
         let run = if drawn.claims {
-            run_drawn_written::<AGAIN, true>
+            run_drawn_written::<AGAIN, true, PLACES>
         } else {
-            run_drawn_written::<AGAIN, false>
+            run_drawn_written::<AGAIN, false, PLACES>
         };
         run(
             self,
@@ -9583,8 +9665,9 @@ impl Engine {
                 write(fixed, row);
             }
         };
-        let mut decision =
-            self.decide_drawn::<false>(drawn, facts, pool, fixed, rows, &mut once, cx, scratch);
+        let mut decision = self.decide_drawn_as::<false, false>(
+            drawn, facts, pool, fixed, rows, &mut once, cx, scratch,
+        );
         let Decision::Pick(pick) = &mut decision else {
             if rule.ttl_micros.is_none() {
                 self.sessions.unplaced(key, pins, facts.now_micros);
@@ -9769,7 +9852,11 @@ impl Engine {
         };
         #[cfg(debug_assertions)]
         KEEP_DRAWN_ROWS.with(|keep| keep.set(true));
-        run_drawn_written::<false, false>(
+        debug_assert!(
+            !places::stated(cx),
+            "shadow_drawn is asked only without stated places"
+        );
+        run_drawn_written::<false, false, false>(
             self,
             drawn.shadow.index,
             drawn.shadow.vetoed,
