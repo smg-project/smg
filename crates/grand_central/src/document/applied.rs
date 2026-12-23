@@ -680,13 +680,17 @@ fn reads_output_limit(doc: &PolicySpec) -> bool {
         .iter()
         .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
         || {
-            let reached = doc.reached_profiles();
             let has = |l: &super::spec::CapacityLimit| l.metrics.iter().any(|m| m.name == out);
-            doc.profiles
-                .iter()
-                .filter(|(n, _)| reached(n))
-                .flat_map(|(_, p)| &p.filter)
-                .any(|f| matches!(f, FilterSpec::Params(FilterStage::HasCapacity(c)) if c.limits.iter().any(has)))
+            let limits = |f: &FilterSpec| match f {
+                FilterSpec::Params(FilterStage::HasCapacity(c)) => c.limits.iter().any(has),
+                _ => false,
+            };
+            // The bindings' reach allocates: it is read only where a profile states such a limit.
+            let mut reached = None;
+            doc.profiles.iter().any(|(n, p)| {
+                p.filter.iter().any(limits)
+                    && reached.get_or_insert_with(|| doc.reached_profiles())(n)
+            })
         }
 }
 

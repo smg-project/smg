@@ -4,7 +4,7 @@
 use std::cell::Cell;
 
 use super::{
-    places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Marks, Plan, Profile,
+    places, shadow_index, slot, trace_ordered, vetoed, Engine, Entry, Filter, Marks, Plan, Profile,
 };
 #[cfg(feature = "in-process")]
 use crate::engine::view::Phase;
@@ -14,7 +14,7 @@ use crate::{
         sticky_sessions::{SessionRule, SessionVerdict},
         view::{Candidate, Constraints, PoolFacts, RequestFacts, WorkerId},
     },
-    stages::pickers::target_of,
+    stages::{filters::NotOverloaded, pickers::target_of},
 };
 
 const BESIDE: u32 = MAX_TARGETS as u32 - 1;
@@ -209,6 +209,9 @@ impl Engine {
         let mut steps = [(WorkerId(0), 0.0); MAX_TARGETS];
         let stands = Cell::new(false);
         let first_place = Cell::new(0);
+        // Copied out of `test`: a read through it after the row test holds a register across the
+        // test's call, and every row of the walk pays for that.
+        let planned = test.planned;
         let mut keep = |place: u32| {
             let behind = FIRST && !targets.is_empty();
             if behind && (!kept || stands.get()) {
@@ -220,8 +223,12 @@ impl Engine {
             if !test.keeps(&row) {
                 return false;
             }
-            if kept && !stands.get() && vetoed::overload_keeps_row(test.planned, facts, &row, cx) {
-                stands.set(true);
+            if kept && !stands.get() {
+                if planned.has_capacity_limits() {
+                    vetoed::stands_under_limits(planned, facts, &row, cx, &stands);
+                } else {
+                    stands.set(NotOverloaded.keep(facts, &row, cx));
+                }
             }
             if behind {
                 return true;

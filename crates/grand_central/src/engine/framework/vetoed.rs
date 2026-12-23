@@ -24,7 +24,7 @@
 //!
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
-use std::any::Any;
+use std::{any::Any, cell::Cell};
 
 #[cfg(feature = "in-process")]
 use super::pair;
@@ -242,16 +242,20 @@ fn tests_veto(stage: &str, veto: &str) -> bool {
     stage == veto || (veto == NotOverloaded.name() && stage == HasCapacity.name())
 }
 
-fn is_limits(h: &dyn Filter) -> bool {
+pub(super) fn is_limits(h: &dyn Filter) -> bool {
     (h as &dyn Any).is::<HasCapacityLimits>()
 }
 
+#[inline(always)]
 pub(super) fn overload_keeps_row(
     p: Planned<'_>,
     f: &RequestFacts<'_>,
     r: &Candidate,
     cx: &Constraints<'_>,
 ) -> bool {
+    if !p.has_capacity_limits() {
+        return NotOverloaded.keep(f, r, cx);
+    }
     p.hard_filters().all(|h| {
         if is_limits(h) {
             h.keep(f, r, cx)
@@ -259,6 +263,19 @@ pub(super) fn overload_keeps_row(
             !tests_veto(h.name(), NotOverloaded.name()) || NotOverloaded.keep(f, r, cx)
         }
     })
+}
+
+/// [`overload_keeps_row`] for a ring walk under a profile with limits. It is out of line and writes
+/// `stands` itself, so the walk holds no value across this call: every row would pay for one.
+#[inline(never)]
+pub(super) fn stands_under_limits(
+    p: Planned<'_>,
+    f: &RequestFacts<'_>,
+    r: &Candidate,
+    cx: &Constraints<'_>,
+    stands: &Cell<bool>,
+) {
+    stands.set(overload_keeps_row(p, f, r, cx));
 }
 
 #[inline(always)]
@@ -301,15 +318,29 @@ pub(super) fn emptied(
 ) -> &'static str {
     if let Some(classes) = set.partnered {
         if emptied_by == HasCapacity.name() && !cx.overload_lifted {
-            let lifted = lifted_cx(cx, true, false);
+            // Limits answer only when asked, lifted and standing; the plain filter's answer is two
+            // row bits.
+            if profile.has_capacity_limits() {
+                let lifted = lifted_cx(cx, true, false);
+                for row in places::rows(set.candidates, cx) {
+                    if classed(classes, row.pair_class)
+                        && earlier_hard_keep(profile, emptied_by, facts, row, cx)
+                        && profile.hard_filters().any(|h| {
+                            h.name() == HasCapacity.name()
+                                && h.keep(facts, row, &lifted)
+                                && !h.keep(facts, row, cx)
+                        })
+                    {
+                        return NotOverloaded.name();
+                    }
+                }
+                return emptied_by;
+            }
             for row in places::rows(set.candidates, cx) {
-                if classed(classes, row.pair_class)
+                if row.has_capacity
+                    && row.health.overloaded
+                    && classed(classes, row.pair_class)
                     && earlier_hard_keep(profile, emptied_by, facts, row, cx)
-                    && profile.hard_filters().any(|h| {
-                        h.name() == HasCapacity.name()
-                            && h.keep(facts, row, &lifted)
-                            && !h.keep(facts, row, cx)
-                    })
                 {
                     return NotOverloaded.name();
                 }

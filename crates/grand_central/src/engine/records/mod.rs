@@ -752,12 +752,17 @@ impl PoolRecords {
                     // caller that holds a window writes its own.
                     has_capacity: true,
                     has_room: true,
-                    running_window: worker.metadata().running_window.map_or(0, u32::from),
                     key: address.0 as u32,
                     ..Candidate::default()
                 }
             })
             .collect();
+        // Only a `has-capacity` with limits reads the window: a spec with none pays nothing here.
+        if spec.engine().has_capacity_limits() {
+            for (row, worker) in fixed.iter_mut().zip(workers) {
+                row.running_window = worker.metadata().running_window.map_or(0, u32::from);
+            }
+        }
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
