@@ -10074,4 +10074,327 @@ mod pool_tests {
         }
         assert!(accepted_count >= 22);
     }
+
+    #[tokio::test]
+    async fn typed_poll_responses_input_items_array_parity() {
+        use crate::responses::ResponsesRequest;
+
+        let run_resp = |body: Vec<u8>| async move {
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request builds");
+            ValidatedJson::<ResponsesRequest>::from_request(req, &()).await
+        };
+
+        let assert_accepted = |body: Vec<u8>, label: &'static str| async move {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let Ok(ValidatedJson(direct)) = run_resp(body.clone()).await else {
+                panic!("direct responses array read failed for {label}");
+            };
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                0,
+                "valid responses array body bailed to stock for {label}"
+            );
+            let Ok(ValidatedJson(stock_req)) = stock::<ResponsesRequest>(Bytes::from(body)) else {
+                panic!("stock responses array read failed for {label}");
+            };
+            assert_eq!(
+                serde_json::to_value(&direct).expect("serialize direct"),
+                serde_json::to_value(&stock_req).expect("serialize stock"),
+                "accepted responses array mismatch for {label}"
+            );
+        };
+
+        let assert_refused = |body: Vec<u8>, label: &'static str, expected_fb: usize| async move {
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            let Err(de) = run_resp(body.clone()).await else {
+                panic!("invalid responses array body must be refused for {label}");
+            };
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expected_fb,
+                "unexpected stock fallback count for {label}"
+            );
+            let Err(se) = stock::<ResponsesRequest>(Bytes::from(body)) else {
+                panic!("stock responses array body must be refused for {label}");
+            };
+            assert_eq!(de.status(), se.status(), "status mismatch for {label}");
+            let db = axum::body::to_bytes(de.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            let sb = axum::body::to_bytes(se.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            assert_eq!(db, sb, "refusal body mismatch for {label}");
+        };
+
+        let accepted: &[(&str, &[u8])] = &[
+            (
+                "structured_6_items",
+                br#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"What city?"},{"type":"input_image","image_url":"https://example.com/a.jpg","detail":"auto"}]},{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Think."}],"status":"completed"},{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_weather","arguments":"{\"location\":\"Boston, MA\"}","status":"completed"},{"type":"function_call_output","call_id":"call_1","output":"{\"temp_c\":18,\"condition\":\"sunny\"}"},{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Boston is 18 C.","annotations":[]}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Thanks!"}]}]}"#,
+            ),
+            (
+                "reversed_top_keys_with_optionals",
+                br#"{"input":[{"role":"user","content":"hi","phase":"commentary"},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"ok"},{"type":"input_image","file_id":"f1","detail":"original"}]}],"model":"m","store":false,"temperature":0.25}"#,
+            ),
+            (
+                "pretty_whitespace_everywhere",
+                b" { \n \"model\" : \"m\" , \n \"input\" : [ \n { \"type\" : \"message\" , \"id\" : \"m1\" , \"role\" : \"assistant\" , \"phase\" : \"final_answer\" , \"status\" : null , \"content\" : [ { \"type\" : \"output_text\" , \"text\" : \"hi\" , \"annotations\" : [ \n ] } ] } , { \"type\" : \"reasoning\" , \"id\" : null , \"summary\" : null , \"content\" : null } , { \"type\" : \"function_call\" , \"id\" : null , \"call_id\" : \"c1\" , \"name\" : \"f\" , \"arguments\" : \"{}\" , \"output\" : null , \"status\" : null } ] } \n",
+            ),
+            (
+                "sorted_item_and_part_keys",
+                br#"{"model":"m","input":[{"content":[{"text":"a","type":"input_text"},{"detail":"high","image_url":"https://example.com/x.png","type":"input_image"}],"phase":null,"role":"user","type":"message"},{"arguments":"{\"k\":\"v\"}","call_id":"c1","name":"fn1","output":"res","status":"completed","type":"function_call"}]}"#,
+            ),
+            (
+                "escaped_keys_surrogate_and_utf8",
+                "{\"model\":\"m\",\"input\":[{\"\\u0074ype\":\"message\",\"role\":\"us\\u0065r\",\"content\":[{\"type\":\"input_text\",\"text\":\"caf\\u00e9 \\uD83D\\uDE00 \\\"ok\\\" \u{00e9}\u{1f680}\"}]},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"ar\\u0067uments\":\"{\\\"a\\\":\\\"\\uD83D\\uDE00\\\"}\"}],\"temp\\u0065rature\":0.5}".as_bytes(),
+            ),
+            (
+                "mixed_hot_then_cold_variants_preserved",
+                br#"{"model":"m","input":[{"type":"message","role":"user","content":"first"},{"type":"item_reference","id":"ir_1"},{"type":"message","id":"m2","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"ans","annotations":[{"type":"file_path","file_id":"f1","index":0}]}]},{"type":"message","id":null,"role":"user","content":[{"type":"input_text","text":"null id"}]},{"type":"message","id":"m3","role":"user","content":"id with string content"},{"type":"reasoning","id":"r2","summary":[{"type":"summary_text","text":"s1"},{"type":"summary_text","text":"s2"}],"content":[{"type":"reasoning_text","text":"step"}]},{"type":"function_call","call_id":"c2","name":"f","arguments":"{}","caller":{"type":"direct"}}]}"#,
+            ),
+            (
+                "escaped_dollar_raw_value_valid_json_in_cold_item",
+                br#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"tool_search_call","arguments":{"\u0024serde_json::private::RawValue":"[1,2]"}}]}"#,
+            ),
+            (
+                "raw_value_sentinel_in_cold_item_value",
+                br#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"tool_search_call","arguments":{"$serde_json::private::RawValue":"[1,2]"}}]}"#,
+            ),
+            (
+                "number_sentinel_in_cold_item_value",
+                br#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"tool_search_call","arguments":{"$serde_json::private::Number":"42"}}]}"#,
+            ),
+            (
+                "three_parts_array_and_empty_reasoning_arrays",
+                br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"1"},{"type":"input_text","text":"2"},{"type":"input_text","text":"3"},{"type":"input_image","image_url":null,"detail":null}]},{"type":"reasoning","summary":[],"content":[]}]}"#,
+            ),
+            (
+                "detail_object_forms",
+                br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":{"high":null}},{"type":"input_image","image_url":"https://b","detail":{"low":{}}},{"type":"input_file","file_id":"f1","detail":{"auto":null}},{"type":"input_file","file_id":"f2","detail":{"high":{}}}]}]}"#,
+            ),
+        ];
+        for (label, body) in accepted {
+            assert_accepted(body.to_vec(), label).await;
+        }
+
+        // SWAR/SIMD string boundary lengths (1..=80), 4 KiB escaped newlines, and 2 KiB base64 image + phase.
+        for len in [1usize, 7, 8, 9, 15, 16, 17, 63, 64, 65, 79, 80] {
+            let s = "x".repeat(len);
+            assert_accepted(
+                format!(r#"{{"model":"m","input":[{{"role":"user","content":"{s}"}}]}}"#)
+                    .into_bytes(),
+                "swar_simd_boundary_len",
+            )
+            .await;
+        }
+        let esc4k = "hello world\\n".repeat(320);
+        assert_accepted(
+            format!(r#"{{"model":"m","input":[{{"role":"user","content":"{esc4k}"}}]}}"#)
+                .into_bytes(),
+            "large_4kb_escaped_nl",
+        )
+        .await;
+        let b64 = "QUFB".repeat(512);
+        assert_accepted(
+            format!(r#"{{"model":"m","input":[{{"type":"message","id":"m1","role":"assistant","content":[{{"type":"input_image","image_url":"data:image/png;base64,{b64}","detail":"auto"}}],"phase":"commentary"}}]}}"#).into_bytes(),
+            "b64_image_with_phase",
+        )
+        .await;
+
+        let flat_input: String = (0..130)
+            .map(|i| format!(r#"{{"role":"user","content":"m{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_accepted(
+            format!(r#"{{"model":"m","input":[{flat_input}]}}"#).into_bytes(),
+            "flat_130_input_items",
+        )
+        .await;
+        let flat_tools: String = (0..130)
+            .map(|i| format!(r#"{{"type":"function","name":"f{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_accepted(
+            format!(r#"{{"model":"m","input":"hi","tools":[{flat_tools}]}}"#).into_bytes(),
+            "flat_130_tools",
+        )
+        .await;
+
+        let refused: &[(&str, &[u8], usize)] = &[
+            ("empty_input_array", br#"{"model":"m","input":[]}"#, 0),
+            ("empty_content_parts", br#"{"model":"m","input":[{"role":"user","content":[]}]}"#, 0),
+            ("empty_content_str", br#"{"model":"m","input":[{"role":"user","content":""}]}"#, 0),
+            ("invalid_role", br#"{"model":"m","input":[{"role":"bogus","content":"hi"}]}"#, 0),
+            ("invalid_phase", br#"{"model":"m","input":[{"role":"user","content":"hi","phase":"bogus"}]}"#, 1),
+            ("dup_key_item", br#"{"model":"m","input":[{"role":"user","content":"a","role":"user"}]}"#, 1),
+            ("dup_key_late_item", br#"{"model":"m","input":[{"role":"user","content":"a"},{"type":"function_call","call_id":"c","name":"n","arguments":"{}","name":"n2"}]}"#, 1),
+            ("dup_key_part", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"a","text":"b"}]}]}"#, 1),
+            ("dup_key_summary", br#"{"model":"m","input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"a","text":"b"}]}]}"#, 1),
+            ("trailing_comma_items", br#"{"model":"m","input":[{"role":"user","content":"a"},]}"#, 1),
+            ("trailing_comma_parts", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":"a"},]}]}"#, 1),
+            ("annotations_null", br#"{"model":"m","input":[{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"a","annotations":null}]}]}"#, 1),
+            ("bad_detail", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":"ultra"}]}]}"#, 1),
+            ("detail_brace_null", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":{null}}]}]}"#, 1),
+            ("detail_high_brace_null", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":{"high":{null}}}]}]}"#, 1),
+            ("detail_file_auto_brace_null", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_file","file_id":"f1","detail":{"auto":{null}}}]}]}"#, 1),
+            ("detail_high_brace_null_first", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","detail":{"high":{null},"image_url":"https://a"}}]}]}"#, 1),
+            ("detail_high_nonempty_obj", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":{"high":{"a":1}}}]}]}"#, 1),
+            ("detail_two_keys", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":{"high":null,"low":null}}]}]}"#, 1),
+            ("detail_high_str_val", br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://a","detail":{"high":"x"}}]}]}"#, 1),
+            ("call_id_null_on_call", br#"{"model":"m","input":[{"type":"function_call","call_id":null,"name":"f","arguments":"{}"}]}"#, 1),
+            ("u_plus_escape", br#"{"model":"m","input":[{"role":"user","content":"a\u+041"}]}"#, 1),
+            ("lone_high_surrogate", br#"{"model":"m","input":[{"role":"user","content":"a\uD800"}]}"#, 1),
+            ("bad_low_surrogate", br#"{"model":"m","input":[{"role":"user","content":"a\uD83D\u0041"}]}"#, 1),
+            ("lone_low_surrogate", br#"{"model":"m","input":[{"role":"user","content":"a\uDC00"}]}"#, 1),
+            ("escape_multibyte_e", "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"\\é\"}]}".as_bytes(), 1),
+            ("escape_multibyte_rocket", "{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"\\🚀\"}]}".as_bytes(), 1),
+            ("raw_newline_in_str", b"{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"a\nb\"}]}", 1),
+            ("invalid_utf8", b"{\"model\":\"m\",\"input\":[{\"role\":\"user\",\"content\":\"\xff\"}]}", 1),
+            ("bad_item_after_valid", br#"{"model":"m","input":[{"role":"user","content":"ok"},{"role":"user","content":123}]}"#, 1),
+            ("missing_model_with_array", br#"{"input":[{"role":"user","content":"ok"}]}"#, 1),
+            ("trailing_chars", br#"{"model":"m","input":[{"role":"user","content":"ok"}]}x"#, 1),
+            ("raw_value_sentinel_in_annotations", br#"{"model":"m","input":[{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"a","annotations":{"$serde_json::private::RawValue":"[]"}}]}]}"#, 1),
+            ("escaped_dollar_raw_value_bad_json_in_cold_item", br#"{"model":"m","input":[{"role":"user","content":"hi"},{"type":"tool_search_call","arguments":{"\u0024serde_json::private::RawValue":"x"}}]}"#, 1),
+        ];
+        for (label, body, fb) in refused {
+            assert_refused(body.to_vec(), label, *fb).await;
+        }
+        // Phase + >64B SIMD / SWAR unescape boundary parity.
+        for (label, body) in [
+            ("phase_simple_commentary", br#"{"model":"m","input":[{"role":"assistant","content":"hi","phase":"commentary"}]}"#.to_vec()),
+            ("phase_msg_final_null", br#"{"model":"m","input":[{"type":"message","id":"m1","role":"assistant","content":[{"type":"output_text","text":"ok"}],"phase":"final_answer"},{"role":"user","content":"q","phase":null}]}"#.to_vec()),
+            ("escaped_4kb_nl", format!(r#"{{"model":"m","input":[{{"role":"user","content":"{}"}}]}}"#, "hello world\\n".repeat(320)).into_bytes()),
+        ] {
+            assert_accepted(body, label).await;
+        }
+        for len in [61usize, 62, 63, 64, 65, 79, 80, 81, 500] {
+            let pad = "a".repeat(len);
+            assert_accepted(
+                format!(r#"{{"model":"m","input":[{{"role":"user","content":"{pad}🚀"}}]}}"#)
+                    .into_bytes(),
+                "simd_utf8_boundary",
+            )
+            .await;
+            assert_accepted(
+                format!(r#"{{"model":"m","input":[{{"role":"user","content":"{pad}"}}]}}"#)
+                    .into_bytes(),
+                "simd_plain",
+            )
+            .await;
+            assert_accepted(
+                format!(r#"{{"model":"m","input":[{{"role":"user","content":"{pad}\\n{pad}"}}]}}"#)
+                    .into_bytes(),
+                "simd_esc",
+            )
+            .await;
+            assert_refused(format!("{{\"model\":\"m\",\"input\":[{{\"role\":\"user\",\"content\":\"{pad}\x01z\"}}]}}").into_bytes(), "simd_ctrl", 1).await;
+        }
+        for (label, body) in [
+            ("phase_invalid", br#"{"model":"m","input":[{"role":"assistant","content":"hi","phase":"other"}]}"#.as_slice()),
+            ("phase_dup", br#"{"model":"m","input":[{"role":"assistant","content":"hi","phase":"commentary","phase":"final_answer"}]}"#),
+        ] {
+            assert_refused(body.to_vec(), label, 1).await;
+        }
+
+        // Exact depth-127 vs depth-128/129 parity on item 0 and resumed item 1.
+        for (label_prefix, item0) in [
+            ("item0", ""),
+            ("resumed_item1", r#"{"role":"user","content":"ok"},"#),
+        ] {
+            for total_depth in 126..=129usize {
+                let inner = total_depth - 3;
+                let mut body = format!(
+                    r#"{{"model":"m","input":[{item0}{{"type":"tool_search_call","arguments":"#
+                )
+                .into_bytes();
+                body.resize(body.len() + inner, b'[');
+                body.resize(body.len() + inner, b']');
+                body.extend_from_slice(b"}]}");
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                let direct = run_resp(body.clone()).await;
+                let fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+                let stock_res = stock::<ResponsesRequest>(Bytes::from(body));
+                match (direct, stock_res) {
+                    (Ok(ValidatedJson(d)), Ok(ValidatedJson(s))) => {
+                        assert_eq!(fallbacks, 0, "{label_prefix} depth {total_depth} fallback");
+                        assert_eq!(
+                            serde_json::to_value(&d).expect("serialize direct"),
+                            serde_json::to_value(&s).expect("serialize stock"),
+                            "{label_prefix} depth {total_depth} mismatch"
+                        );
+                    }
+                    (Err(de), Err(se)) => {
+                        assert_eq!(fallbacks, 1, "{label_prefix} depth {total_depth} fallback");
+                        assert_eq!(de.status(), se.status());
+                        let db = axum::body::to_bytes(de.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        let sb = axum::body::to_bytes(se.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        assert_eq!(
+                            db, sb,
+                            "{label_prefix} depth {total_depth} refusal mismatch"
+                        );
+                    }
+                    (d, s) => panic!(
+                        "{label_prefix} depth {total_depth} outcome mismatch: direct={}, stock={}",
+                        d.is_ok(),
+                        s.is_ok()
+                    ),
+                }
+            }
+        }
+
+        struct PendingChunked(std::collections::VecDeque<Option<Bytes>>);
+        impl http_body::Body for PendingChunked {
+            type Data = Bytes;
+            type Error = std::io::Error;
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+            {
+                match self.0.pop_front() {
+                    Some(None) => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                    Some(Some(d)) => std::task::Poll::Ready(Some(Ok(http_body::Frame::data(d)))),
+                    None => std::task::Poll::Ready(None),
+                }
+            }
+        }
+        const STRUCT_BODY: &[u8] = br#"{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"function_call","call_id":"c1","name":"f","arguments":"{\"a\":1}"}]}"#;
+        STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+        let queued = std::collections::VecDeque::from([
+            Some(Bytes::from_static(&STRUCT_BODY[..30])),
+            None,
+            Some(Bytes::from_static(&STRUCT_BODY[30..])),
+        ]);
+        let req = Request::builder()
+            .method("POST")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::new(PendingChunked(queued)))
+            .expect("request builds");
+        let Ok(ValidatedJson(direct)) =
+            ValidatedJson::<ResponsesRequest>::from_request(req, &()).await
+        else {
+            panic!("pending structured responses read must succeed");
+        };
+        assert_eq!(STOCK_FALLBACK_CALLS.with(std::cell::Cell::get), 0);
+        let Ok(ValidatedJson(stock_req)) =
+            stock::<ResponsesRequest>(Bytes::from_static(STRUCT_BODY))
+        else {
+            panic!("stock structured responses read must succeed");
+        };
+        assert_eq!(
+            serde_json::to_value(&direct).expect("serialize direct"),
+            serde_json::to_value(&stock_req).expect("serialize stock")
+        );
+    }
 }

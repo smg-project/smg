@@ -373,9 +373,21 @@ pub(crate) mod fast_json {
         }
         let body = start.strip_prefix('"')?;
         let bytes = body.as_bytes();
-        let (mut out, mut i) = (String::with_capacity(32), 0usize);
+        let (mut out, mut i) = (String::with_capacity(64), 0usize);
         while i < bytes.len() {
             let seg = i;
+            #[cfg(target_endian = "little")]
+            for &chunk in bytes[i..].as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(chunk);
+                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if mask != 0 {
+                    i += (mask.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                i += 8;
+            }
             while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] != b'"' && bytes[i] != b'\\' {
                 i += 1;
             }
