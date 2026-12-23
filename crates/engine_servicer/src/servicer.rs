@@ -306,7 +306,7 @@ impl Shared {
     pub(crate) fn set_kv_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.kv_load_source.set(Arc::clone(&source));
         if let Some(relay) = self.kv_relay() {
-            relay.set_load_source(source);
+            relay.bind_load_source(source);
         }
     }
 
@@ -315,7 +315,7 @@ impl Shared {
         relay: Arc<KvEventRelay>,
     ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
         if let Some(source) = self.kv_load_source.get() {
-            if !relay.set_load_source(Arc::clone(source)) {
+            if !relay.bind_load_source(Arc::clone(source)) {
                 let msg = "KV event relay already has a load source".to_string();
                 return Err(ServicerError::InvalidConfig(msg));
             }
@@ -328,7 +328,7 @@ impl Shared {
             KvRelayState::Ready(relay),
         );
         Ok(match replaced {
-            KvRelayState::Ready(prev) => Some(prev),
+            KvRelayState::Ready(prev) => Some(prev).inspect(|p| p.revoke_load_source()),
             KvRelayState::Pending | KvRelayState::Disabled => None,
         })
     }
@@ -452,13 +452,13 @@ pub(crate) async fn own_handshake_endpoint(handshake_address: &str) -> Option<St
         .then(|| path.to_owned())
 }
 
-pub(crate) async fn await_handshake_release(path: &str, bound: Duration) {
+pub(crate) async fn await_handshake_release(path: &str, bound: Duration) -> bool {
     let (started, grace) = (Instant::now(), Duration::from_millis(20));
     let deadline = tokio::time::Instant::now() + bound;
     while std::fs::metadata(path).is_ok() {
         if tokio::time::Instant::now() >= deadline {
             warn!(path, "the IPC endpoint file outlived the servicer's stop");
-            return;
+            return false;
         }
         if grace.checked_sub(started.elapsed()).is_some() {
             tokio::task::yield_now().await;
@@ -466,6 +466,7 @@ pub(crate) async fn await_handshake_release(path: &str, bound: Duration) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+    true
 }
 
 impl Server {

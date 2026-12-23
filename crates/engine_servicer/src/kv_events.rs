@@ -12,7 +12,7 @@ use std::{
     future::poll_fn,
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::Poll,
@@ -1443,7 +1443,7 @@ impl LiveBatch {
 }
 
 /// Subscribers must take a `watch::Receiver` via `subscribe` before their first `installed_at`
-/// check so a concurrent `set` wakes them.
+/// check so a concurrent `set` wakes them; `set` ignores a send error (no open subscriber).
 struct LoadSourceSlot {
     source: OnceLock<(Arc<dyn LoadSource>, tokio::time::Instant)>,
     installed: watch::Sender<()>,
@@ -1473,9 +1473,29 @@ impl LoadSourceSlot {
         let at = tokio::time::Instant::now();
         let ok = self.source.set((source, at)).is_ok();
         if ok {
-            self.installed.send_replace(());
+            let _ = self.installed.send(());
         }
         ok
+    }
+}
+
+struct RevocableLoadSource(Arc<dyn LoadSource>, Arc<AtomicBool>);
+
+impl LoadSource for RevocableLoadSource {
+    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load(dp_rank))?
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_sample(dp_rank))?
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn note_engine_progress(&self) {
+        let _ = (!self.1.load(Ordering::Acquire)).then(|| self.0.note_engine_progress());
     }
 }
 
@@ -1488,6 +1508,7 @@ pub struct KvEventRelay {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
+    load_revoked: Arc<AtomicBool>,
 }
 
 impl Drop for KvEventRelay {
@@ -1554,18 +1575,33 @@ impl KvEventRelay {
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
+            load_revoked: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    #[cfg(not(feature = "test-util"))]
-    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
-        self.load_source.set(source)
+    #[cfg(all(test, not(feature = "test-util")))]
+    pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
+        let _ = self.load_source.set(source);
     }
 
     /// Install the relay's load source once; returns `true` if installed or `false` if already set.
     #[cfg(feature = "test-util")]
     pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
         self.load_source.set(source)
+    }
+
+    pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
+        !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
+    }
+
+    pub(crate) fn revoke_load_source(&self) {
+        self.load_revoked.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_source.get()?.load(dp_rank)
     }
 
     pub(crate) fn for_publisher(

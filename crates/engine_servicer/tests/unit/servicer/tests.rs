@@ -290,6 +290,206 @@ fn store_kv_relay_replaces_previous_and_rejects_already_bound_relay() {
         Err(ServicerError::InvalidConfig(_))
     ));
     assert!(other_shared.kv_relay().is_none());
+    assert!(matches!(
+        other_shared.store_kv_relay(Arc::clone(&replaced)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(other_shared.kv_relay().is_none());
+}
+
+#[tokio::test]
+async fn store_kv_relay_revokes_replaced_relay_load_source_and_progress() {
+    use std::sync::atomic::AtomicUsize;
+
+    use serde_json::json;
+    use smg_grpc_client::common_proto::{EngineLoad, SubscribeKvEventsRequest};
+    use tokio::sync::watch;
+    use zeromq::{prelude::*, PubSocket, ZmqMessage};
+
+    struct CountingLoadSource {
+        loads: Arc<AtomicUsize>,
+        progress: Arc<AtomicUsize>,
+        closed: watch::Sender<bool>,
+    }
+
+    impl LoadSource for CountingLoadSource {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<EngineLoad> {
+            self.loads.fetch_add(1, Ordering::AcqRel);
+            Some(EngineLoad {
+                running_requests: 3,
+                ..Default::default()
+            })
+        }
+
+        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+            Some(self.closed.subscribe())
+        }
+
+        fn note_engine_progress(&self) {
+            self.progress.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let kv_frame = |seq: u64| {
+        let events = vec![json!({
+            "type": "BlockStored",
+            "block_hashes": [i64::try_from(seq + 1).expect("hash")],
+            "parent_block_hash": null,
+            "token_ids": [1u32, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "lora_name": null,
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention",
+        })];
+        let body = rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, 0])).expect("encode");
+        let mut msg = ZmqMessage::from(b"kv".to_vec());
+        msg.push_back(seq.to_be_bytes().to_vec().into());
+        msg.push_back(body.into());
+        msg
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old_endpoint = format!("ipc://{}", dir.path().join("old.ipc").display());
+    let mut old_pub = PubSocket::new();
+    tokio::time::timeout(Duration::from_secs(5), old_pub.bind(&old_endpoint))
+        .await
+        .expect("bind timeout")
+        .expect("bind old pub");
+
+    let loads = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(AtomicUsize::new(0));
+    let (closed_tx, _) = watch::channel(false);
+    let source = Arc::new(CountingLoadSource {
+        loads: Arc::clone(&loads),
+        progress: Arc::clone(&progress),
+        closed: closed_tx.clone(),
+    });
+    let state = shared();
+    state.set_kv_load_source(source);
+
+    let old_relay = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+        &old_endpoint,
+        None,
+        "kv",
+        1,
+    ));
+    assert!(state
+        .store_kv_relay(Arc::clone(&old_relay))
+        .expect("install old relay")
+        .is_none());
+    old_relay.start();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !old_relay.subscribed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("old relay subscribed");
+
+    let mut sub = old_relay
+        .subscribe(SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            ..Default::default()
+        })
+        .expect("subscribe old relay");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut attempt = 0u32;
+        while old_relay.counts().relayed < 1 {
+            if attempt.is_multiple_of(64) {
+                old_pub.send(kv_frame(0)).await.expect("publish seq 0");
+            }
+            attempt = attempt.wrapping_add(1);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("seq 0 relayed");
+    let first = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("first batch timeout")
+        .expect("first batch item")
+        .expect("first batch ok");
+    assert_eq!(first.sequence_number, 0);
+    assert!(first.load.is_some());
+    assert_eq!(
+        old_relay
+            .load_for_test(None)
+            .expect("load before swap")
+            .running_requests,
+        3
+    );
+    assert!(progress.load(Ordering::Acquire) >= 1);
+    assert!(loads.load(Ordering::Acquire) >= 1);
+
+    let new_endpoint = format!("ipc://{}", dir.path().join("new.ipc").display());
+    let new_relay = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+        &new_endpoint,
+        None,
+        "kv",
+        1,
+    ));
+    let replaced = state
+        .store_kv_relay(Arc::clone(&new_relay))
+        .expect("swap relay")
+        .expect("returned old relay");
+    assert!(Arc::ptr_eq(&replaced, &old_relay));
+
+    let progress_before = progress.load(Ordering::Acquire);
+    let loads_before = loads.load(Ordering::Acquire);
+    assert!(old_relay.load_for_test(None).is_none());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        old_pub.send(kv_frame(1)).await.expect("publish seq 1");
+        while old_relay.counts().relayed < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("seq 1 relayed");
+    let second = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("second batch timeout")
+        .expect("second batch item")
+        .expect("second batch ok");
+    assert_eq!(second.sequence_number, 1);
+    assert!(second.load.is_none());
+    assert_eq!(progress.load(Ordering::Acquire), progress_before);
+    assert_eq!(loads.load(Ordering::Acquire), loads_before);
+
+    closed_tx.send_replace(true);
+    assert!(old_relay
+        .subscribe(SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            ..Default::default()
+        })
+        .is_ok());
+    assert_eq!(
+        new_relay
+            .subscribe(SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: false,
+                ..Default::default()
+            })
+            .err()
+            .expect("active replacement relay must observe engine_closed")
+            .code(),
+        tonic::Code::Unavailable
+    );
+
+    let other = shared();
+    other.set_kv_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    }));
+    assert!(matches!(
+        other.store_kv_relay(Arc::clone(&replaced)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
 }
 
 #[tokio::test]
@@ -388,14 +588,14 @@ async fn await_handshake_release_waits_for_endpoint_removal_up_to_bound() {
         std::fs::remove_file(&remove_path).expect("remove endpoint file");
     });
     let started = tokio::time::Instant::now();
-    await_handshake_release(&path_str, HANDSHAKE_RELEASE_BOUND).await;
+    assert!(await_handshake_release(&path_str, HANDSHAKE_RELEASE_BOUND).await);
     assert_eq!(started.elapsed(), Duration::ZERO);
     assert!(std::fs::metadata(&path).is_err());
     remover.await.expect("remover join");
 
     std::fs::write(&path, b"").expect("recreate persistent file");
     let started = tokio::time::Instant::now();
-    await_handshake_release(&path_str, Duration::from_millis(20)).await;
+    assert!(!await_handshake_release(&path_str, Duration::from_millis(20)).await);
     assert!(started.elapsed() >= Duration::from_millis(20));
     assert!(std::fs::metadata(&path).is_ok());
 }

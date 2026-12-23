@@ -388,15 +388,6 @@ fn sides_reading(
     }
 }
 
-#[cfg(feature = "follower")]
-pub(super) fn a_side_reads(
-    engine: Loaded<'static, '_>,
-    request: &PlaceRequest<'_>,
-    taken: Option<u32>,
-) -> bool {
-    sides_reading(engine, request, taken) != [false; 2]
-}
-
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);
 
 /// Visits `among` (all places for `None`) in ascending order; `masked` must also be sorted.

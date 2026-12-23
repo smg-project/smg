@@ -8061,3 +8061,71 @@ async fn media_gate_second_request_does_not_wake_unrelated_cancel_watcher() {
     assert_eq!(tasks.active(), 0);
     assert!(dropped.load(Ordering::Acquire));
 }
+
+#[tokio::test]
+async fn media_gate_cancel_before_spawned_task_runs_never_invokes_processor() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingProcessor(Arc<AtomicUsize>);
+
+    impl MediaProcessor for CountingProcessor {
+        fn name(&self) -> &str {
+            "counting"
+        }
+
+        fn schemes(&self) -> String {
+            "https".to_string()
+        }
+
+        fn source(&self) -> &str {
+            "test"
+        }
+
+        fn max_inflight(&self) -> usize {
+            1
+        }
+
+        fn modalities(&self) -> &'static [&'static str] {
+            PIXEL_MODALITIES
+        }
+
+        fn applies_item_hints(&self) -> bool {
+            false
+        }
+
+        fn probe(&self) -> BoxFuture<bool> {
+            Box::pin(async { true })
+        }
+
+        fn process(&self, _request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(processed_media()) })
+        }
+    }
+
+    let invocations = Arc::new(AtomicUsize::new(0));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handshake = handshake_address(dir.path());
+    let mut cfg = config(dir.path(), &handshake, model_info());
+    cfg.media_processor = Some(Arc::new(CountingProcessor(Arc::clone(&invocations))));
+    let (state, _routes, _servicer) =
+        VllmServicerServer::build_parts(cfg, None).expect("build parts");
+    let gate = state.media.as_ref().expect("media gate");
+    let mut watch = gate.tasks_watch();
+
+    let mut req = media_request("mc-queued-cancel");
+    let mut call = std::pin::pin!(media::process_media_refs(&state, &mut req));
+    assert!(futures::poll!(call.as_mut()).is_pending());
+    assert_eq!(watch.active(), 1);
+    assert_eq!(invocations.load(Ordering::Acquire), 0);
+
+    gate.cancel();
+    let err = call
+        .bounded()
+        .await
+        .expect_err("cancelled before spawned task runs");
+    assert_eq!(err.code(), Code::Unavailable);
+    watch.wait_idle().bounded().await;
+    assert_eq!(watch.active(), 0);
+    assert_eq!(invocations.load(Ordering::Acquire), 0);
+}

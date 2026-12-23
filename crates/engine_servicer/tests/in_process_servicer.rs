@@ -7,7 +7,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        mpsc as std_mpsc, Arc, Mutex, PoisonError,
     },
     thread::ThreadId,
     time::Duration,
@@ -736,13 +736,34 @@ async fn connect_tracked_channel(
     .expect("connect tracked in-memory channel")
 }
 
+struct ReleaseOnDrop(Option<std_mpsc::SyncSender<()>>);
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 struct DropNotifier {
+    dropping: Option<Arc<Notify>>,
+    release: Option<Arc<Mutex<std_mpsc::Receiver<()>>>>,
     dropped: Arc<AtomicBool>,
     done: Arc<Notify>,
 }
 
 impl Drop for DropNotifier {
     fn drop(&mut self) {
+        if let Some(dropping) = &self.dropping {
+            dropping.notify_one();
+        }
+        if let Some(release) = &self.release {
+            let _ = release
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .recv();
+        }
         self.dropped.store(true, Ordering::Release);
         self.done.notify_one();
     }
@@ -750,8 +771,22 @@ impl Drop for DropNotifier {
 
 struct BlockingMediaProcessor {
     started: Arc<Notify>,
+    dropping: Option<Arc<Notify>>,
+    release: Option<Arc<Mutex<std_mpsc::Receiver<()>>>>,
     dropped: Arc<AtomicBool>,
     done: Arc<Notify>,
+    block_probe: bool,
+}
+
+impl BlockingMediaProcessor {
+    fn guard(&self) -> DropNotifier {
+        DropNotifier {
+            dropping: self.dropping.clone(),
+            release: self.release.clone(),
+            dropped: Arc::clone(&self.dropped),
+            done: Arc::clone(&self.done),
+        }
+    }
 }
 
 impl MediaProcessor for BlockingMediaProcessor {
@@ -780,15 +815,23 @@ impl MediaProcessor for BlockingMediaProcessor {
     }
 
     fn probe(&self) -> BoxFuture<bool> {
-        Box::pin(async { true })
+        if !self.block_probe {
+            return Box::pin(async { true });
+        }
+        let started = Arc::clone(&self.started);
+        let guard = self.guard();
+        Box::pin(async move {
+            let _guard = guard;
+            started.notify_one();
+            std::future::pending().await
+        })
     }
 
     fn process(&self, _request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
         let started = Arc::clone(&self.started);
-        let dropped = Arc::clone(&self.dropped);
-        let done = Arc::clone(&self.done);
+        let guard = self.guard();
         Box::pin(async move {
-            let _guard = DropNotifier { dropped, done };
+            let _guard = guard;
             started.notify_one();
             std::future::pending().await
         })
@@ -1398,8 +1441,11 @@ async fn in_process_vllm_cancels_in_flight_media_task_on_shutdown_and_abort() {
     let mut cfg = test_vllm_config(dir.path());
     cfg.media_processor = Some(Arc::new(BlockingMediaProcessor {
         started: Arc::clone(&started),
+        dropping: None,
+        release: None,
         dropped: Arc::clone(&dropped),
         done: Arc::clone(&done),
+        block_probe: false,
     }));
     let handshake = cfg.servicer.handshake_address.clone();
     let servicer = VllmInProcessServicer::new(cfg, None).expect("servicer");
@@ -1462,8 +1508,11 @@ async fn in_process_vllm_cancels_in_flight_media_task_on_shutdown_and_abort() {
     let mut cfg2 = test_vllm_config(dir2.path());
     cfg2.media_processor = Some(Arc::new(BlockingMediaProcessor {
         started: Arc::clone(&started2),
+        dropping: None,
+        release: None,
         dropped: Arc::clone(&dropped2),
         done: Arc::clone(&done2),
+        block_probe: false,
     }));
     let handshake2 = cfg2.servicer.handshake_address.clone();
     let servicer2 = VllmInProcessServicer::new(cfg2, None).expect("servicer 2");
@@ -1642,88 +1691,6 @@ async fn in_process_vllm_rejects_reusing_kv_relay_bound_to_previous_servicer() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_process_vllm_media_drain_timeout_returns_stop_timeout_and_releases_ipc() {
-    use std::sync::{mpsc as std_mpsc, PoisonError};
-
-    struct ReleaseOnDrop(Option<std_mpsc::SyncSender<()>>);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            if let Some(tx) = self.0.take() {
-                let _ = tx.send(());
-            }
-        }
-    }
-
-    struct BlockingDropGuard {
-        release: Arc<Mutex<std_mpsc::Receiver<()>>>,
-        dropped: Arc<AtomicBool>,
-        done: Arc<Notify>,
-    }
-
-    impl Drop for BlockingDropGuard {
-        fn drop(&mut self) {
-            let _ = self
-                .release
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .recv();
-            self.dropped.store(true, Ordering::Release);
-            self.done.notify_one();
-        }
-    }
-
-    struct StuckDropMediaProcessor {
-        started: Arc<Notify>,
-        release: Arc<Mutex<std_mpsc::Receiver<()>>>,
-        dropped: Arc<AtomicBool>,
-        done: Arc<Notify>,
-    }
-
-    impl MediaProcessor for StuckDropMediaProcessor {
-        fn name(&self) -> &str {
-            "stuck-drop"
-        }
-
-        fn schemes(&self) -> String {
-            "https".to_string()
-        }
-
-        fn source(&self) -> &str {
-            "test"
-        }
-
-        fn max_inflight(&self) -> usize {
-            1
-        }
-
-        fn modalities(&self) -> &'static [&'static str] {
-            PIXEL_MODALITIES
-        }
-
-        fn applies_item_hints(&self) -> bool {
-            false
-        }
-
-        fn probe(&self) -> BoxFuture<bool> {
-            Box::pin(async { true })
-        }
-
-        fn process(&self, _request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
-            let started = Arc::clone(&self.started);
-            let release = Arc::clone(&self.release);
-            let dropped = Arc::clone(&self.dropped);
-            let done = Arc::clone(&self.done);
-            Box::pin(async move {
-                let _guard = BlockingDropGuard {
-                    release,
-                    dropped,
-                    done,
-                };
-                started.notify_one();
-                std::future::pending().await
-            })
-        }
-    }
-
     let dir = tempfile::tempdir().expect("tempdir");
     let started = Arc::new(Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
@@ -1732,11 +1699,13 @@ async fn in_process_vllm_media_drain_timeout_returns_stop_timeout_and_releases_i
     let release_guard = ReleaseOnDrop(Some(release_tx));
 
     let mut cfg = test_vllm_config(dir.path());
-    cfg.media_processor = Some(Arc::new(StuckDropMediaProcessor {
+    cfg.media_processor = Some(Arc::new(BlockingMediaProcessor {
         started: Arc::clone(&started),
-        release: Arc::new(Mutex::new(release_rx)),
+        dropping: None,
+        release: Some(Arc::new(Mutex::new(release_rx))),
         dropped: Arc::clone(&dropped),
         done: Arc::clone(&done),
+        block_probe: false,
     }));
     let handshake = cfg.servicer.handshake_address.clone();
     let handshake_path = handshake
@@ -1817,4 +1786,133 @@ async fn in_process_vllm_media_drain_timeout_returns_stop_timeout_and_releases_i
     drop(client);
     drop(incoming_tx);
     drop(engine);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn in_process_vllm_waits_for_brief_state_holder_without_burning_release_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let started = Arc::new(Notify::new());
+    let dropping = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(Notify::new());
+    let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+    let release_guard = ReleaseOnDrop(Some(release_tx));
+
+    let mut cfg = test_vllm_config(dir.path());
+    cfg.model.supports_vision = true;
+    cfg.media_processor = Some(Arc::new(BlockingMediaProcessor {
+        started: Arc::clone(&started),
+        dropping: Some(Arc::clone(&dropping)),
+        release: Some(Arc::new(Mutex::new(release_rx))),
+        dropped: Arc::clone(&dropped),
+        done: Arc::clone(&done),
+        block_probe: true,
+    }));
+    let servicer = VllmInProcessServicer::new(cfg, None).expect("servicer");
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let mut server = tokio::spawn(
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            }),
+    );
+
+    let client = timed("holding probe connect", connect_vllm(incoming_tx.clone())).await;
+    let info_client = client.clone();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let rpc = tokio::spawn(async move { info_client.get_server_info().await });
+    timed("holding probe started", started.notified()).await;
+
+    shutdown_tx.send(Duration::ZERO).expect("shutdown");
+    timed(
+        "probe drop entered while holding State",
+        dropping.notified(),
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), &mut server)
+            .await
+            .is_err(),
+        "shutdown must wait while another task still holds State"
+    );
+    assert!(!dropped.load(Ordering::Acquire));
+
+    drop(release_guard);
+    tokio::time::timeout(Duration::from_millis(250), server)
+        .await
+        .expect("shutdown must wake promptly when State drops without burning 500ms bound")
+        .expect("server join")
+        .expect("clean exit");
+    assert!(dropped.load(Ordering::Acquire));
+    let _ = timed("holding probe rpc ended", rpc).await;
+    drop(client);
+    drop(incoming_tx);
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_process_vllm_returns_stop_timeout_when_owned_ipc_endpoints_stay_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = test_vllm_config(dir.path());
+    cfg.servicer.engine_startup_timeout = Duration::from_millis(50);
+    let handshake_path = cfg
+        .servicer
+        .handshake_address
+        .strip_prefix("ipc://")
+        .expect("ipc handshake")
+        .to_string();
+    let data_base = cfg
+        .servicer
+        .ipc_base_url
+        .strip_prefix("ipc://")
+        .expect("ipc base")
+        .to_string();
+    let in_sock = format!("{data_base}-in.sock");
+    let out_sock = format!("{data_base}-out.sock");
+
+    let servicer = VllmInProcessServicer::new(cfg, None).expect("servicer");
+    let handle = servicer.handle();
+    let (_incoming_tx, incoming_rx) =
+        mpsc::unbounded_channel::<io::Result<tokio::io::DuplexStream>>();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let server = tokio::spawn(
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            }),
+    );
+
+    timed("connect timeout releases initial ipc paths", async {
+        while handle.last_error().is_none()
+            || std::fs::metadata(&in_sock).is_ok()
+            || std::fs::metadata(&out_sock).is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+
+    let _in_listener = tokio::net::UnixListener::bind(&in_sock).expect("bind in.sock");
+    let _out_listener = tokio::net::UnixListener::bind(&out_sock).expect("bind out.sock");
+
+    let shutdown_started = tokio::time::Instant::now();
+    shutdown_tx.send(Duration::ZERO).expect("shutdown");
+    let result = timed("ipc release timeout returns StopTimeout", server)
+        .await
+        .expect("server join");
+    assert!(
+        matches!(result, Err(ServicerError::StopTimeout)),
+        "expected StopTimeout when owned IPC endpoints stay bound, got {result:?}"
+    );
+    let elapsed = shutdown_started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(500) && elapsed < Duration::from_secs(1),
+        "expected shared 500ms IPC release bound, got {elapsed:?}"
+    );
+    assert!(
+        std::fs::metadata(&handshake_path).is_err(),
+        "owned handshake endpoint must stay absent"
+    );
 }

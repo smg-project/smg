@@ -411,7 +411,7 @@ mod in_process {
     use tonic_health::pb::health_server::HealthServer;
 
     use super::*;
-    use crate::kv_events::KvEventRelay;
+    use crate::kv_events::{KvEventRelay, LoadFromState};
 
     type RuntimeSlot = Arc<Mutex<Option<Handle>>>;
     type CancelFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -446,7 +446,7 @@ mod in_process {
     impl<IO: AsyncRead + Unpin> AsyncRead for CancelIo<IO> {
         fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, b: &mut ReadBuf<'_>) -> IoRes<()> {
             self.get_mut()
-                .poll_or_cancel(cx, |io, cx| io.poll_read(cx, b))
+                .poll_or_cancel(cx, |i, cx| i.poll_read(cx, b))
         }
     }
 
@@ -481,16 +481,12 @@ mod in_process {
 
         /// Toggle serving status and request admission, draining when `false`.
         pub fn set_serving(&self, serving: bool) {
-            if let Some(s) = self.0.upgrade() {
-                s.shared.set_serving(serving);
-            }
+            let _ = self.0.upgrade().inspect(|s| s.shared.set_serving(serving));
         }
 
         /// Hold readiness for warm-up-only admission (`false`) or admit all requests (`true`).
         pub fn set_ready(&self, ready: bool) {
-            if let Some(s) = self.0.upgrade() {
-                s.shared.set_ready(ready);
-            }
+            let _ = self.0.upgrade().inspect(|s| s.shared.set_ready(ready));
         }
 
         /// Return the currently installed KV-event relay, or `None` if pending, disabled, or stopped.
@@ -538,7 +534,7 @@ mod in_process {
             let parallel_config = std::mem::take(&mut config.parallel_config);
             let (state, routes, cfg) = VllmServicerServer::build_parts(config, tokenizer)?;
             let weak = Arc::downgrade(&state);
-            let source = Arc::new(crate::kv_events::LoadFromState(weak.clone()));
+            let source = Arc::new(LoadFromState(weak.clone()));
             state.shared.set_kv_load_source(source);
             let probe = Arc::new(move || weak.upgrade().is_some_and(|s| s.shared.is_serving()));
             let health = crate::health::HealthReporter::new(&["", SERVICE_NAME], probe);
@@ -600,9 +596,7 @@ mod in_process {
                 *rt = Some(Handle::current());
                 self.state.shared.kv_relay()
             };
-            if let Some(relay) = boot_relay {
-                relay.start_at_boot();
-            }
+            let _ = boot_relay.inspect(|r| r.start_at_boot());
             let mut ipc = Vec::new();
             ipc.extend(servicer::own_handshake_endpoint(&self.inputs.handshake_address).await);
             if let Some(b) = self.inputs.ipc_base_url.strip_prefix("ipc://") {
@@ -631,31 +625,27 @@ mod in_process {
                 .serve_with_incoming_shutdown(incoming, shutdown.clone().map(|_| ()));
             let result = tokio::select! {
                 r = servicer::serve_with_grace(graceful, shutdown) => r,
-                () = async {
-                    connect_engine(Arc::clone(&self.state), self.inputs).await;
-                    std::future::pending::<()>().await;
-                } => Ok(()),
+                () = connect_engine(Arc::clone(&self.state), self.inputs)
+                    .then(|()| std::future::pending()) => Ok(()),
                 () = info::log_engine_stats(Arc::clone(&self.state)) => Ok(()),
             };
             drop(cancel_tx);
             *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            if let Some(m) = &self.state.media {
-                m.cancel();
-            }
+            let _ = self.state.media.as_ref().inspect(|m| m.cancel());
             let signal = self.state.shared.engine.load_signal.clone();
             self.state.shared.disable_kv_relay();
             drop(self.state);
             // Drain force-closed connection tasks so `State` (and `EngineLink`'s ZMQ client) drops.
             while conn_rx.recv().await.is_some() {}
-            let (mut media_timed_out, bound) = (false, servicer::HANDSHAKE_RELEASE_BOUND);
+            let (mut timed_out, bound) = (false, servicer::HANDSHAKE_RELEASE_BOUND);
             let _ = timeout(bound, async {
-                while let (v, true) = (signal.version(), weak.upgrade().is_some()) {
+                while let (v, true) = (signal.version(), weak.strong_count() > 0) {
                     signal.changed(v).await;
                 }
             })
             .await;
             if let Some(mut watch) = media_tasks {
-                media_timed_out = timeout(bound, watch.wait_idle()).await.is_err();
+                timed_out = timeout(bound, watch.wait_idle()).await.is_err();
             }
             if weak.upgrade().is_some() {
                 tracing::warn!("in-process servicer state outlived shutdown");
@@ -663,12 +653,10 @@ mod in_process {
             let deadline = Instant::now() + bound;
             for path in &ipc {
                 let rem = deadline.saturating_duration_since(Instant::now());
-                servicer::await_handshake_release(path, rem).await;
+                timed_out |= !servicer::await_handshake_release(path, rem).await;
             }
             result.map_err(ServicerError::Startup)?;
-            (!media_timed_out)
-                .then_some(())
-                .ok_or(ServicerError::StopTimeout)
+            (!timed_out).then_some(()).ok_or(ServicerError::StopTimeout)
         }
     }
 }

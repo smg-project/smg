@@ -142,8 +142,6 @@ impl Drop for ActiveMediaTask {
     }
 }
 
-struct MediaTaskRun(ActiveMediaTask, watch::Receiver<bool>);
-
 #[cfg(any(test, feature = "test-util"))]
 pub(super) struct MediaTasksWatch(watch::Receiver<usize>);
 
@@ -189,10 +187,10 @@ impl MediaGate {
         self.cancelled.subscribe()
     }
 
-    fn enter_task(&self) -> MediaTaskRun {
+    fn enter_task(&self) -> (ActiveMediaTask, watch::Receiver<bool>) {
         self.active.send_modify(|n| *n += 1);
         let task = ActiveMediaTask(self.active.clone());
-        MediaTaskRun(task, self.cancelled.subscribe())
+        (task, self.cancelled.subscribe())
     }
 
     fn cancelled_status(&self, metrics: &crate::metrics::ServicerMetrics) -> Status {
@@ -398,7 +396,7 @@ pub(super) async fn process_media_refs(
     // The task records stage time and outcome itself before it answers, so a caller that gave up
     // still counts, or the histogram would miss the slow runs.
     let task_metrics = Arc::clone(metrics);
-    let MediaTaskRun(active, mut shutdown) = gate.enter_task();
+    let (active, mut shutdown) = gate.enter_task();
     let (tx, rx) = oneshot::channel();
     #[expect(
         clippy::disallowed_methods,
@@ -410,7 +408,7 @@ pub(super) async fn process_media_refs(
         let outcome = tokio::select! {
             biased;
             () = async { let _ = shutdown.wait_for(|&closed| closed).await; } => return,
-            outcome = processor.process(request) => outcome,
+            outcome = async { processor.process(request).await } => outcome,
         };
         let took = started.elapsed();
         drop(permit);
