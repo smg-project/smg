@@ -2634,3 +2634,101 @@ fn atomic_batch_alias_handoff_never_exposes_none_during_flush() {
     assert!(after.members().iter().any(|w| Arc::ptr_eq(w, &rep_a_check)));
     assert!(after.members().iter().any(|w| Arc::ptr_eq(w, &w_c_check)));
 }
+
+#[test]
+fn get_by_model_never_returns_unrelated_workers_after_alias_handoff() {
+    use std::{
+        sync::{mpsc, Arc as StdArc},
+        thread,
+        time::Duration,
+    };
+
+    use crate::test_support::{worker_with_model_aliases, Members};
+
+    let registry = StdArc::new(WorkerRegistry::<Members>::new());
+    let w_m =
+        worker_with_model_aliases("http://alias-race-m:8000", "m", &["x"], WorkerType::Regular);
+    let w_n =
+        worker_with_model_aliases("http://alias-race-n:8000", "n", &["x"], WorkerType::Regular);
+    let id_m = registry.register(Arc::clone(&w_m)).expect("register m");
+    registry.register(Arc::clone(&w_n)).expect("register n");
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    registry.transition_test_hooks.lock().after_alias_resolve = Some((reached_tx, resume_rx));
+
+    let unrelated_m = ready_worker("http://alias-race-unrelated:8000", "m");
+    let unrelated_check = Arc::clone(&unrelated_m);
+    let reader_reg = StdArc::clone(&registry);
+    let writer_reg = StdArc::clone(&registry);
+
+    let got = thread::scope(|scope| {
+        let reader = scope.spawn(move || reader_reg.get_by_model("x"));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader paused after alias lookup");
+
+        let (writer_done_tx, writer_done_rx) = mpsc::channel();
+        let writer = scope.spawn(move || {
+            assert!(writer_reg.remove(&id_m).is_some());
+            assert!(writer_reg.register(unrelated_m).is_some());
+            let _ = writer_done_tx.send(());
+        });
+
+        let _ = writer_done_rx.recv_timeout(Duration::from_millis(50));
+        resume_tx.send(()).expect("resume reader");
+
+        let workers = reader.join().expect("reader finished");
+        writer.join().expect("writer finished");
+        workers
+    });
+
+    assert!(
+        !got.iter().any(|w| Arc::ptr_eq(w, &unrelated_check)),
+        "get_by_model(\"x\") must never return unrelated worker registered under old canonical m"
+    );
+    assert!(
+        got.iter()
+            .all(|w| Arc::ptr_eq(w, &w_m) || Arc::ptr_eq(w, &w_n)),
+        "every worker returned for alias x must have actually served x"
+    );
+
+    let reg2 = StdArc::new(WorkerRegistry::<Members>::new());
+    let w_m1 =
+        worker_with_model_aliases("http://alias-ab-m1:8000", "m", &["x"], WorkerType::Regular);
+    let w_n1 =
+        worker_with_model_aliases("http://alias-ab-n1:8000", "n", &["x"], WorkerType::Regular);
+    let id_m1 = reg2.register(Arc::clone(&w_m1)).expect("register m1");
+    reg2.register(Arc::clone(&w_n1)).expect("register n1");
+    let unrelated_m2 = ready_worker("http://alias-ab-m2:8000", "m");
+    let unrelated_m2_check = Arc::clone(&unrelated_m2);
+
+    let (r1_tx, r1_rx) = mpsc::channel();
+    let (go1_tx, go1_rx) = mpsc::channel();
+    reg2.transition_test_hooks.lock().after_atomic_model_flush = Some((r1_tx, go1_rx));
+
+    let batch_reg = StdArc::clone(&reg2);
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            batch_reg.batch_membership_atomic(2, || {
+                assert!(batch_reg.remove(&id_m1).is_some());
+                assert!(batch_reg.register(unrelated_m2).is_some());
+            });
+        });
+
+        r1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("paused after atomic model flush");
+        let mid = reg2.get_by_model("x");
+        assert!(
+            !mid.iter().any(|w| Arc::ptr_eq(w, &unrelated_m2_check)),
+            "atomic batch flush must not expose unrelated worker under m before alias x redirects"
+        );
+        go1_tx.send(()).expect("resume batch");
+        writer.join().expect("batch finished");
+    });
+
+    let after = reg2.get_by_model("x");
+    assert_eq!(after.len(), 1);
+    assert!(Arc::ptr_eq(&after[0], &w_n1));
+}

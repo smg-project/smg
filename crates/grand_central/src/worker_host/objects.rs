@@ -124,6 +124,44 @@ struct Laid {
     stated: Stated,
 }
 
+#[cfg(all(feature = "in-process", feature = "follower"))]
+fn same_model_set(old: &[String], new: &[String]) -> bool {
+    fn sorted(models: &[String]) -> Vec<&str> {
+        let mut ids: Vec<&str> = models.iter().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+    old == new || sorted(old) == sorted(new)
+}
+
+#[cfg(all(feature = "in-process", feature = "follower"))]
+fn dispatch_compatible(old: &Laid, new_object: &dyn Worker, new_remainder: &RowRemainder) -> bool {
+    let old_meta = old.object.metadata();
+    let new_meta = new_object.metadata();
+    let old_spec = &old_meta.spec;
+    let new_spec = &new_meta.spec;
+    engine_of(old.object.as_ref()) == engine_of(new_object)
+        && old_meta.base_url() == new_meta.base_url()
+        && old_spec.worker_type == new_spec.worker_type
+        && old_spec.connection_mode == new_spec.connection_mode
+        && old_spec.runtime_type == new_spec.runtime_type
+        && old_spec.dp_rank == new_spec.dp_rank
+        && old_spec.dp_size == new_spec.dp_size
+        && old_spec.bootstrap_port == new_spec.bootstrap_port
+        && old_spec.bootstrap_host == new_spec.bootstrap_host
+        && old_meta.http2() == new_meta.http2()
+        && old.object.api_key() == new_object.api_key()
+        && old_spec.provider == new_spec.provider
+        && old.remainder.dp_rank == new_remainder.dp_rank
+        && old.remainder.dp_size == new_remainder.dp_size
+        && old.remainder.wire_modes == new_remainder.wire_modes
+        && runtime(&old.remainder.engine_kind) == runtime(&new_remainder.engine_kind)
+        && old.remainder.http_version == new_remainder.http_version
+        && old.remainder.incarnation == new_remainder.incarnation
+        && same_model_set(&old.remainder.models, &new_remainder.models)
+}
+
 #[cfg(feature = "follower")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HeldRows {
@@ -1232,7 +1270,11 @@ impl<G: Generation> Objects<G> {
             let previous = entries
                 .objects
                 .get(&row.id)
-                .filter(|(old_id, old)| old_id == &id && !Arc::ptr_eq(&old.object, &object))
+                .filter(|(old_id, old)| {
+                    old_id == &id
+                        && !Arc::ptr_eq(&old.object, &object)
+                        && dispatch_compatible(old, object.as_ref(), &remainder)
+                })
                 .map(|(_, old)| Arc::downgrade(&old.object));
             let laid = Laid {
                 remainder,

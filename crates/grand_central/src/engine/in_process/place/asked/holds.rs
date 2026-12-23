@@ -140,7 +140,7 @@ fn open_window_left(worker: &dyn Worker) -> Option<Duration> {
 /// The holder writes the new entry first, so the registry can still list the old row's object under
 /// that id; skip the registry fallback while a row is leaving, while still matching the same row's
 /// previous in-place object.
-pub(super) fn object_in<G: Generation>(
+fn object_in<G: Generation>(
     objects: &Objects<G>,
     list: LentList<'_>,
     row: WorkerId,
@@ -161,6 +161,18 @@ pub(super) fn object_in<G: Generation>(
     let listed = objects.registry().get(&objects.object(row)?)?;
     let at = place(&listed)?;
     Some((listed, at))
+}
+
+/// Decode handles are verified by pointer identity after prefill, so require the row's current
+/// object rather than a predecessor handle.
+pub(super) fn current_object_in<G: Generation>(
+    objects: &Objects<G>,
+    list: LentList<'_>,
+    row: WorkerId,
+) -> Option<(Arc<dyn Worker>, usize)> {
+    let own = objects.object_of(row)?;
+    let at = list.cell.place_of(list.workers, &own)?;
+    Some((own, at))
 }
 
 pub(super) fn holds<G: Generation>(
@@ -232,7 +244,7 @@ pub(super) fn pair_holds<G: Generation>(
     pick.targets.iter().enumerate().find_map(|(index, target)| {
         let (prefill, at) = object_in(objects, lists.prefill, target.id)?;
         let decode_row = target.pair?.decode_id;
-        let (decode, decode_at) = object_in(objects, lists.decode, decode_row)?;
+        let (decode, decode_at) = current_object_in(objects, lists.decode, decode_row)?;
         let both = opens(lists, at, decode_at, false)
             && sends(prefills, request, target.id, prefill.as_ref())
             && sends(decodes, request, decode_row, decode.as_ref())

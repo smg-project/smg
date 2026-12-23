@@ -17,8 +17,8 @@ use smg_worker::{identity::basic::Worker, registry::Generation};
 
 use self::{
     holds::{
-        among, columns_fit, encode_holds, holds, object_in, on_held_runtime, pair_holds, sends,
-        taken, Found,
+        among, columns_fit, current_object_in, encode_holds, holds, on_held_runtime, pair_holds,
+        sends, taken, Found,
     },
     round_trip::{answer, remember, Frame, Wait},
 };
@@ -1003,7 +1003,7 @@ fn decode_holds<G: Generation>(
     target: &Target,
 ) -> Option<Arc<dyn Worker>> {
     let row = target.pair?.decode_id;
-    let (decode, at) = object_in(objects, lists.decode, row)?;
+    let (decode, at) = current_object_in(objects, lists.decode, row)?;
     let list = lists.prefill;
     let prefill = list.cell.place_of(list.workers, prefill)?;
     let found = |link| Found {
