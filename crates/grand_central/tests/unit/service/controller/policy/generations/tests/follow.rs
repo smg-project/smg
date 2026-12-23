@@ -47,7 +47,11 @@ use crate::{
 #[test]
 fn a_standby_runs_its_leaders_generation_under_the_leaders_number() {
     let (led, leader) = generations();
-    assert_eq!(leader.standing_sent(), None, "no document is held yet");
+    assert_eq!(
+        leader.standing_sent(),
+        worker_wire::generation_told(0),
+        "no document is held yet"
+    );
     yaml(&leader, RANDOM).expect("a valid document");
     yaml(&leader, LEAST_LOAD).expect("a changed document");
     let told = sent(&leader);
@@ -980,7 +984,7 @@ impl Standby {
     }
 
     fn send(&self, entries: &[Entry], bare: bool) -> Result<(), Halt> {
-        let held = self.leader.2.standing_sent().filter(|_| !bare);
+        let held = (!bare).then(|| self.leader.2.standing_sent());
         let number = |told: &proto::GenerationEvent| told.status.as_ref().map(|s| s.generation);
         for entry in entries {
             let mut event = worker_wire::replication(entry);
@@ -1096,11 +1100,7 @@ bindings:
             proto::ApplyMode::Audit as i32
         );
         assert_eq!(
-            door.standing_sent()
-                .expect("held")
-                .status
-                .expect("status")
-                .mode,
+            door.standing_sent().status.expect("status").mode,
             proto::ApplyMode::Audit as i32
         );
 

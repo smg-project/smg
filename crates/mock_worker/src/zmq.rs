@@ -380,6 +380,12 @@ impl Drop for StopOnDrop {
     }
 }
 
+async fn close_kv(kv: Option<kv_zmq::Bound>) {
+    if let Some((_, bound)) = kv {
+        bound.close().await;
+    }
+}
+
 pub async fn serve(cfg: Arc<Config>, handshake_address: String, engine_index: u32) {
     serve_until(cfg, handshake_address, engine_index, pending()).await;
 }
@@ -404,6 +410,12 @@ pub async fn serve_until(
         tracing::error!("zmq engine {engine_index} cannot load script: {e}");
         return;
     }
+    let idx = u32::from(cfg.grpc_count).saturating_add(engine_index);
+    let kv_zmq = cfg.try_kv_zmq_for(idx, i32::try_from(engine_index).unwrap_or(i32::MAX));
+    let kv_bound = match kv_zmq::bind_checked(&params, kv_zmq).await {
+        Ok(bound) => bound,
+        Err(e) => return tracing::error!("zmq engine {engine_index}: {e}"),
+    };
     let _stated = stated_load::register(&name, 1);
     script::register(&name);
     let mut ready = default_ready_response();
@@ -438,6 +450,7 @@ pub async fn serve_until(
         Ok(listener) => listener,
         Err(e) => {
             tracing::error!("zmq engine {engine_index}: {e}");
+            close_kv(kv_bound).await;
             return;
         }
     };
@@ -463,6 +476,7 @@ pub async fn serve_until(
                 tracing::info!(
                     "zmq engine {engine_index}: stopping before the frontend bound {handshake_address}"
                 );
+                close_kv(kv_bound).await;
                 return;
             }
         };
@@ -474,6 +488,7 @@ pub async fn serve_until(
             ),
             Err(error) => {
                 tracing::error!("zmq engine {engine_index} handshake failed: {error}");
+                close_kv(kv_bound).await;
                 return;
             }
         }
@@ -485,6 +500,7 @@ pub async fn serve_until(
             tracing::info!(
                 "zmq engine {engine_index}: stopping during the handshake with {handshake_address}"
             );
+            close_kv(kv_bound).await;
             return;
         }
         connected = async {
@@ -500,6 +516,7 @@ pub async fn serve_until(
             Ok(mock) => mock,
             Err(error) => {
                 tracing::error!("zmq engine {engine_index} handshake failed: {error}");
+                close_kv(kv_bound).await;
                 return;
             }
         },
@@ -510,19 +527,13 @@ pub async fn serve_until(
     let engine = cfg
         .realistic
         .then(|| Engine::spawn_named(cfg.engine_for(&name), name.clone(), true));
-    let publisher = engine.as_ref().and_then(|engine| {
-        let index = cfg
-            .grpc_count
-            .checked_add(u16::try_from(engine_index).ok()?)?;
-        let dp_rank = i32::try_from(engine_index).ok()?;
-        cfg.kv_zmq_for(index, dp_rank)
-            .map(|kv| (engine.clone(), kv))
-    });
     #[expect(
         clippy::disallowed_methods,
         reason = "publisher self-terminates when the engine's event channel closes"
     )]
-    let _publisher = publisher.map(|(engine, kv)| tokio::spawn(kv_zmq::serve(engine, kv)));
+    if let (Some(e), Some(kv)) = (&engine, kv_bound) {
+        let _publisher = tokio::spawn(kv_zmq::run_logged(e.clone(), kv, pending::<()>()));
+    }
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<EngineCoreOutputs>();
     // The frontend's aborts take their own lane to the writer so that only they drop a request's
@@ -2540,6 +2551,256 @@ mod tests {
         )
         .await
         .expect("zero block_size returns before dialing handshake");
+    }
+
+    #[tokio::test]
+    async fn serve_until_refuses_overflowing_kv_zmq_ports_before_handshake() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unbound = format!("ipc://{}", dir.path().join("unbound.sock").display());
+        for (zmq_count, engine_index) in [(2u16, 0u32), (1, 1), (1, u32::MAX)] {
+            let cfg = Config {
+                zmq_count,
+                kv_events_zmq_base_port: Some(19_100),
+                kv_events_zmq_replay_base_port: Some(u16::MAX),
+                ..test_config()
+            };
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                serve_until(Arc::new(cfg), unbound.clone(), engine_index, pending()),
+            )
+            .await
+            .expect("overflowing KV ZMQ port config returns before dialing handshake");
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_until_refuses_colliding_kv_port_and_multi_group_sglang_before_ready() {
+        use engine_servicer::kv_wire::WireBatch;
+        use tokio::sync::oneshot;
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            DealerSocket, RouterSocket, SubSocket, ZmqMessage,
+        };
+
+        use crate::{
+            engine::{KvCacheGroup, TimingModel},
+            kv_zmq::Wire,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handshake = format!("ipc://{}", dir.path().join("hs.sock").display());
+        let mut hs_router = RouterSocket::new();
+        hs_router.bind(&handshake).await.expect("bind hs router");
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy replay");
+        let occupied_port = occupied.local_addr().expect("occupied addr").port();
+        let pub_port = kv_zmq::alloc_non_ephemeral_port(1);
+        let colliding = Config {
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(occupied_port),
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_until(Arc::new(colliding), handshake.clone(), 0, pending()),
+        )
+        .await
+        .expect("colliding KV port must return before READY");
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port released immediately on replay collision");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), hs_router.recv())
+                .await
+                .is_err(),
+            "colliding KV port must not send HELLO/READY"
+        );
+        drop(occupied);
+
+        let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let two_group = Config {
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(replay_port),
+            kv_events_wire: Wire::Sglang,
+            engine: EngineParams {
+                kv_cache_groups: vec![
+                    KvCacheGroup::full_attention(),
+                    KvCacheGroup {
+                        kind: "mamba".to_string(),
+                        sliding_window: 0,
+                    },
+                ],
+                ..EngineParams::default()
+            },
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_until(Arc::new(two_group), handshake.clone(), 0, pending()),
+        )
+        .await
+        .expect("2-group SGLang engine must return before READY");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), hs_router.recv())
+                .await
+                .is_err(),
+            "2-group SGLang engine must not send HELLO/READY"
+        );
+        drop(hs_router);
+
+        let unbound = format!("ipc://{}", dir.path().join("unbound.sock").display());
+        let pre_ready_cfg = Config {
+            zmq_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(replay_port),
+            ..test_config()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_until(
+                Arc::new(pre_ready_cfg.clone()),
+                unbound,
+                0,
+                std::future::ready(()),
+            ),
+        )
+        .await
+        .expect("pre-READY shutdown returns immediately");
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port closed synchronously on pre-READY exit");
+        std::net::TcpListener::bind(("127.0.0.1", replay_port))
+            .expect("ROUTER port closed synchronously on pre-READY exit");
+
+        let pub_base = kv_zmq::alloc_non_ephemeral_port(10);
+        let replay_base = pub_base + 5;
+        let (expected_pub, expected_replay) = (pub_base + 2, replay_base + 2);
+        let rank1_cfg = Config {
+            grpc_count: 1,
+            zmq_count: 2,
+            kv_events_zmq_base_port: Some(pub_base),
+            kv_events_zmq_replay_base_port: Some(replay_base),
+            kv_events_topic: "kv".to_string(),
+            engine: EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..EngineParams::default()
+            },
+            ..test_config()
+        };
+        let (hs2, input, output) = (
+            format!("ipc://{}", dir.path().join("hs2.sock").display()),
+            format!("ipc://{}", dir.path().join("in2.sock").display()),
+            format!("ipc://{}", dir.path().join("out2.sock").display()),
+        );
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stops and joins the worker task"
+        )]
+        let rank = tokio::spawn(serve_until(
+            Arc::new(rank1_cfg),
+            hs2.clone(),
+            1,
+            async move {
+                let _ = stop_rx.await;
+            },
+        ));
+        let transport = connect_handshake(&hs2, 1, &input, &output, Duration::from_secs(10))
+            .await
+            .expect("valid KV config completes handshake");
+        let client = EngineCoreClient::new(transport);
+        assert_eq!(client.engines()[0].ready_response.data_parallel_rank, 1);
+
+        // Legacy stride-2 ports for flat slot 2 (pub_base + 4 / pub_base + 5) stay unbound.
+        std::net::TcpListener::bind(("127.0.0.1", pub_base + 4))
+            .expect("legacy stride-2 PUB port must stay unbound");
+        std::net::TcpListener::bind(("127.0.0.1", pub_base + 5))
+            .expect("legacy stride-2 replay port must stay unbound");
+
+        let mut dealer = DealerSocket::new();
+        dealer
+            .connect(&format!("tcp://127.0.0.1:{expected_replay}"))
+            .await
+            .expect("dealer connects to contiguous replay port");
+        let mut req = ZmqMessage::from(Vec::new());
+        req.push_back(0u64.to_be_bytes().to_vec().into());
+        dealer.send(req.clone()).await.expect("send replay probe");
+        let probe = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
+            .await
+            .expect("replay probe before timeout")
+            .expect("replay probe ok");
+        assert_eq!(probe.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+
+        let mut sub = SubSocket::new();
+        sub.subscribe("kv").await.expect("sub subscribes");
+        sub.connect(&format!("tcp://127.0.0.1:{expected_pub}"))
+            .await
+            .expect("sub connects to contiguous PUB port");
+
+        let mut live_batch = None;
+        for i in 0..200u32 {
+            let base = 50_000 + i * 32;
+            let mut stream = client
+                .submit(EngineCoreRequest {
+                    request_id: format!("r1-{i}"),
+                    prompt_token_ids: Some((base..base + 32).collect()),
+                    ..Default::default()
+                })
+                .await
+                .expect("submit to rank 1");
+            while let Some(item) = stream.next().await {
+                if item.expect("output ok").finished() {
+                    break;
+                }
+            }
+            if let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_millis(25), sub.recv()).await {
+                assert_eq!(msg.len(), 3, "[topic, seq, payload]");
+                assert_eq!(msg.get(0).map(|f| f.as_ref()), Some(&b"kv"[..]));
+                let wire: WireBatch =
+                    rmp_serde::from_slice(msg.get(2).expect("live payload")).expect("decodes");
+                live_batch = Some(wire);
+                break;
+            }
+        }
+        let live_wire = live_batch.expect("SUB must receive live KV batch on pub_base + 2");
+        assert_eq!(live_wire.dp_rank, Some(1));
+        assert!(!live_wire.events.is_empty());
+
+        dealer.send(req).await.expect("send replay request");
+        let replayed = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
+            .await
+            .expect("replay batch before timeout")
+            .expect("replay batch ok");
+        assert_eq!(replayed.len(), 4, "[empty, topic, seq, payload]");
+        assert_eq!(replayed.get(1).map(|f| f.as_ref()), Some(&b"kv"[..]));
+        assert_eq!(
+            replayed.get(2).map(|f| f.as_ref()),
+            Some(&0u64.to_be_bytes()[..])
+        );
+        let replay_wire: WireBatch =
+            rmp_serde::from_slice(replayed.get(3).expect("replay payload")).expect("decodes");
+        assert_eq!(replay_wire.dp_rank, Some(1));
+        assert!(!replay_wire.events.is_empty());
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
+                .await
+                .expect("replay end before timeout")
+                .expect("replay end ok");
+            if next.get(2).map(|f| f.as_ref()) == Some(&[0xff; 8][..]) {
+                break;
+            }
+        }
+
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), rank)
+            .await
+            .expect("rank exits within timeout")
+            .expect("rank did not panic");
     }
 
     #[tokio::test]

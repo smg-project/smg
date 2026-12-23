@@ -29,7 +29,7 @@ pub(crate) fn admitting(role: &str, load_limit: &str, bindings: &str) -> Applied
     let catalog = Controller::served_catalog(StageRegistry::builtin());
     let digest = document.digest().expect("the document digests");
     AppliedSpec::validate_digested(&document, digest, &catalog, &[])
-        .expect("a controller's catalog takes an admission under count-only")
+        .expect("a controller's catalog takes an admission")
 }
 
 /// The controller declares `answering_refusal_blocks` so rate-limit, scheduler and `has-capacity`
@@ -53,7 +53,6 @@ fn a_controllers_catalog_accepts_a_written_refusal_block() {
           "admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
-              "mode": "enforce",
               "retry_after_s": { "min": 1, "max": 2 },
               "queues": [{ "priority": 0, "size": 4, "timeout_ms": 1000 }],
               "refusal": { "status": 503, "headers": { "x-busy": "queue" } }
@@ -128,7 +127,6 @@ fn a_controllers_catalog_rejects_gateway_reserved_refusal_headers() {
                       "admissions": {{ "batch": {{
                         "load_limits": {{ "single": [{{ "limit": 4, "metrics": [{{ "name": "sent.requests" }}] }}] }},
                         "scheduler": {{
-                          "mode": "enforce",
                           "retry_after_s": {{ "min": 1, "max": 2 }},
                           "queues": [{{ "priority": 0, "size": 4, "timeout_ms": 1000 }}],
                           "refusal": {{ "headers": {{ "{header}": "other" }} }}
@@ -192,21 +190,28 @@ fn judged(bed: &Bed) -> [u64; 2] {
         let admitted = admitted.expect("an admission that is on");
         admitted.counts(|count| {
             if count.band == Some(0) {
-                judged[usize::from(count.result == AdmissionResult::WouldHold)] = count.count;
+                match count.result {
+                    AdmissionResult::Passed => judged[0] = count.count,
+                    AdmissionResult::Held => judged[1] = count.count,
+                    _ => {}
+                }
             }
         });
     });
     judged
 }
 
-fn counted(bed: &Bed) -> u32 {
-    let mut workers = 0;
+fn counted(bed: &Bed) -> (f64, u32) {
+    let (mut used, mut workers) = (0.0, 0);
     bed.store.deciding(|world| {
         let admitted = world.spec().engine().admitted();
         let admitted = admitted.expect("an admission that is on");
-        admitted.uses(|load_limit| workers = load_limit.workers);
+        admitted.uses(|load_limit| {
+            used = load_limit.used;
+            workers = load_limit.workers;
+        });
     });
-    workers
+    (used, workers)
 }
 
 #[tokio::test]
@@ -228,16 +233,18 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     );
     task.spawn(frame_loads::tell_engine(store, objects, published, stopped));
 
-    let answer = bed.ask(frame(1, 101)).await;
+    let mut first = frame(1, 101);
+    first.holds_requests = true;
+    let answer = bed.ask(first).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
-    assert_eq!((judged(&bed), counted(&bed)), ([0, 1], 0));
+    assert_eq!((judged(&bed), counted(&bed).1), ([1, 0], 0));
 
     let reports =
         ["w0", "w1", "w2"].map(|name| (format!("http://{name}:8000"), one_rank_load(0, 0.1, 10.0)));
     bed.loads
         .send_replace(LoadSnapshot::from_loads_for_test(reports.into()));
     let started = Instant::now();
-    while counted(&bed) < 3 {
+    while counted(&bed).1 < 3 {
         assert!(
             started.elapsed() < Duration::from_secs(20),
             "the task told no publication in 20 s"
@@ -246,7 +253,28 @@ async fn an_admissions_load_limits_read_each_publication_of_the_load_monitor() {
     }
     let answer = bed.ask(frame(2, 102)).await;
     assert!(bed.workers.contains(&picked(&answer)), "{answer:?}");
-    assert_eq!(judged(&bed), [1, 1]);
+    assert_eq!(judged(&bed), [2, 0]);
+
+    let full = ["w0", "w1", "w2"].map(|name| {
+        let mut load = one_rank_load(0, 0.1, 10.0);
+        load.loads[0].num_running_reqs = 4;
+        (format!("http://{name}:8000"), load)
+    });
+    bed.loads
+        .send_replace(LoadSnapshot::from_loads_for_test(full.into()));
+    let started = Instant::now();
+    while counted(&bed).0 < 12.0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the task told no full publication in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let mut third = frame(3, 103);
+    third.holds_requests = true;
+    let answer = bed.ask(third).await;
+    assert!(matches!(outcome(&answer), Outcome::Queue(_)), "{answer:?}");
+    assert_eq!(judged(&bed), [2, 1]);
 
     stop.send_replace(true);
     timeout(Duration::from_secs(20), task.join_next())
@@ -367,7 +395,6 @@ fn refusing_spec(with_limit_and_sched: bool, with_cap: bool) -> AppliedSpec {
             }}],
             "load_limits": {{ "single": [{{ "limit": 1, "metrics": [{{ "name": "sent.requests" }}] }}] }},
             "scheduler": {{
-              "mode": "enforce",
               "retry_after_s": {{ "min": 60, "max": 60 }},
               "queues": [{{ "priority": -1, "size": 1, "timeout_ms": 60000 }}]{sched_refusal}
             }}

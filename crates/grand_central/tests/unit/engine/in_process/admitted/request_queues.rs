@@ -56,7 +56,6 @@ fn queue_spec(load_limits: Value, order: &str, starvation_ms: Option<u32>) -> Po
             "batch": {
                 "load_limits": { "single": load_limits },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [queue]
                 }
@@ -646,7 +645,6 @@ fn preempt_spec(load_limits: Value, order: &str, sent_ttl_ms: Option<u32>) -> Po
             "batch": {
                 "load_limits": { "single": load_limits },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [high, low]
                 }
@@ -685,7 +683,6 @@ async fn unusable_signal_capacity_excludes_worker_from_request_fit_and_measure_w
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 16, "timeout_ms": 5000, "order": "fifo" }]
                 }
@@ -877,7 +874,6 @@ async fn non_sized_request_orders_preempt_by_request_charge_without_send_fit() {
                 "decode": [{ "limit": 100, "reopen_at_percent": 100, "metrics": [{ "name": "sent.tokens" }, { "name": "request.max_output_tokens" }] }]
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "queues": [
                     { "priority": -1, "size": 16, "timeout_ms": 5000, "can_preempt": true, "order": "fifo" },
@@ -952,7 +948,6 @@ async fn fifo_ticket_does_not_strand_when_restated_of_added_overlaps_release_roo
                     }]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [{ "priority": -1, "size": 16, "timeout_ms": 5000, "order": "fifo" }]
                 }

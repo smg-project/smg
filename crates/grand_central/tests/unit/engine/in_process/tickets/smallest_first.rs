@@ -1802,7 +1802,6 @@ fn aged_only_interleave_measures_level_zero_when_lowered_band_is_closed() {
                     ]
                 },
                 "scheduler": {
-                    "mode": "enforce",
                     "retry_after_s": { "min": 1, "max": 2 },
                     "queues": [
                         {

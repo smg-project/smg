@@ -28,7 +28,7 @@ ROUND_ROBIN_ROW = (
     '"round_robin": filter=["healthy", "not-overloaded", "not-tried"] score=[] pick="round-robin"'
 )
 
-# A spec with a hold: an admission under ``enforce``. A gateway takes it.
+# A spec with a hold: a written scheduler always enforces. A gateway takes it.
 HOLDING = """apiVersion: smg.policy/v1
 profiles:
   default:
@@ -42,7 +42,6 @@ admissions:
         - limit: 4
           metrics: [{ name: load.queued }, { name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 10, max: 30 }
       queues:
         - priority: -1
