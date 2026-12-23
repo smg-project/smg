@@ -217,7 +217,7 @@ fn dropped_unaligned_placeholder_self_referencing_and_malformed_size_drop_childr
 }
 
 #[test]
-fn cold_start_unknown_parent_still_indexes_in_chain_index() {
+fn cold_start_unknown_parent_is_declined_by_chain_index() {
     let mut normalizer = Normalizer::new();
     let indexer = ChainIndexer::new();
     let w1 = indexer.intern("http://w1:8000");
@@ -628,7 +628,7 @@ fn restoring_suppressed_child_reconciles_first_removal_without_rerooting() {
 }
 
 #[test]
-fn malformed_main_store_teaches_group_in_batch_prescan_before_window_store() {
+fn malformed_main_store_does_not_teach_group_before_window_store() {
     let mut normalizer = Normalizer::new();
     let indexer = ChainIndexer::new();
     let w1 = indexer.intern("http://w1:8000");
@@ -883,7 +883,7 @@ fn window_only_state_is_isolated_from_main_accounting_on_rank_switch() {
 }
 
 #[test]
-fn group_learned_from_malformed_store_propagates_kind_and_protects_main() {
+fn group_learned_from_malformed_store_suppresses_non_main_and_protects_main() {
     let mut normalizer = Normalizer::new();
     let indexer = ChainIndexer::new();
     let w1 = indexer.intern("http://w1:8000");
@@ -1385,7 +1385,7 @@ fn mixed_group_removal_splits_unknown_main_and_group_evictions() {
 }
 
 #[test]
-fn repeated_kind_learning_updates_group_info_in_place() {
+fn repeated_kind_learning_reuses_advertised_specs_in_place() {
     let mut normalizer = Normalizer::new();
     let mut event_id = 0;
 
@@ -1617,7 +1617,7 @@ fn late_window_discovery_migrates_provisional_parent_omissions() {
 }
 
 #[test]
-fn learned_main_group_kind_propagates_to_kindless_store_preventing_deferred_reset() {
+fn learned_main_group_keeps_kindless_store_untyped_and_indexes_child() {
     let mut normalizer = Normalizer::new();
     let indexer = ChainIndexer::new();
     let w1 = indexer.intern("http://w1:8000");
