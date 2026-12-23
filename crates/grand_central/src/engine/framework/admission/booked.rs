@@ -1,6 +1,8 @@
 //! Each waiting ticket reserves a turn on its pools; arrivals take none, and a booking puts the
 //! part on the picked workers before any turn is given back.
 
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::hash_map::{Entry, OccupiedEntry},
     hint::spin_loop,
@@ -718,6 +720,7 @@ struct EnvSeg {
     c: f64,
     res: f64,
     room: f64,
+    row_sig: u64,
     slots: [u32; RULES],
     slots_len: u8,
     rule: u8,
@@ -730,7 +733,7 @@ impl EnvSeg {
     fn single(
         (x0, x1): (f64, f64),
         (m, c, res, room): (f64, f64, f64, f64),
-        (slot, rule, tied): (u32, u8, bool),
+        (slot, rule, tied, row_sig): (u32, u8, bool, u64),
     ) -> Self {
         let mut slots = [NO_SLOT; RULES];
         slots[0] = slot;
@@ -741,6 +744,7 @@ impl EnvSeg {
             c,
             res,
             room,
+            row_sig,
             slots,
             slots_len: 1,
             rule,
@@ -765,6 +769,7 @@ impl EnvSeg {
             && self.c.to_bits() == other.c.to_bits()
             && self.res.to_bits() == other.res.to_bits()
             && self.room.to_bits() == other.room.to_bits()
+            && self.row_sig == other.row_sig
             && self.rule == other.rule
             && self.tied == other.tied
             && self.overflow == other.overflow
@@ -777,6 +782,23 @@ impl EnvSeg {
             && self.x1.to_bits() == other.x1.to_bits()
             && self.same_geometry(other)
     }
+}
+
+#[inline(always)]
+fn active_row_sig(rq: &Row, on: u8, rc: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for (r, &val) in rq.iter().enumerate().take(rc) {
+        if on & (1 << r) != 0 {
+            h ^= val.to_bits().wrapping_add(r as u64);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+#[inline(always)]
+fn row_dom(a: &Row, b: &Row, on: u8, rc: usize) -> bool {
+    (0..rc).all(|r| on & (1 << r) == 0 || a[r] >= b[r])
 }
 
 #[inline(always)]
@@ -884,7 +906,7 @@ fn build_worker_env(
         out.push(EnvSeg::single(
             (0.0, p_max),
             (0.0, f64::INFINITY, 0.0, f64::INFINITY),
-            (slot, u8::MAX, false),
+            (slot, u8::MAX, false, 0),
         ));
         return;
     }
@@ -926,18 +948,19 @@ fn build_worker_env(
                 if orule == rule {
                     return false;
                 }
-                let t0 = line_tol((c, m), (oc, om), x0);
-                let t1 = line_tol((c, m), (oc, om), x1e);
+                let t0 = 4.0 * line_tol((c, m), (oc, om), x0);
+                let t1 = 4.0 * line_tol((c, m), (oc, om), x1e);
                 let d0 = (oc - om * x0) - (c - m * x0);
                 let d1 = (oc - om * x1e) - (c - m * x1e);
                 (d0 <= t0 && d1 <= t1)
                     || (orule != prev_rule && d0 <= t0)
                     || (orule != next_rule && d1 <= t1)
             });
+            let seg_sig = if tied { active_row_sig(rq, on, rc) } else { 0 };
             out.push(EnvSeg::single(
                 (x0, x1),
                 (m, c, res, room),
-                (slot, rule, tied),
+                (slot, rule, tied, seg_sig),
             ));
         }
     }
@@ -956,23 +979,63 @@ fn push_seg(dst: &mut Vec<EnvSeg>, seg: EnvSeg) {
     }
 }
 
-#[inline(always)]
-fn merge_witnesses(mut win: EnvSeg, other: EnvSeg) -> EnvSeg {
+fn merge_witnesses(
+    mut win: EnvSeg,
+    other: EnvSeg,
+    rows: &[Option<(u64, Row, Row)>],
+    (on, rc): (u8, usize),
+) -> EnvSeg {
     win.tied |= other.tied;
     win.overflow |= other.overflow;
+    let row_of = |slot: u32| {
+        rows.get(slot as usize)
+            .and_then(|r| *r)
+            .map(|(_, rq, _)| rq)
+    };
     for &s in other.witnesses() {
         let len = usize::from(win.slots_len);
         if win.slots[..len].contains(&s) {
             continue;
         }
-        if len < RULES {
-            win.slots[len] = s;
-            win.slots_len += 1;
+        let Some(rq_s) = row_of(s) else {
+            continue;
+        };
+        if win.slots[..len]
+            .iter()
+            .any(|&w| row_of(w).is_some_and(|rq_w| row_dom(&rq_w, &rq_s, on, rc)))
+        {
+            continue;
+        }
+        let mut keep = 0_usize;
+        for idx in 0..len {
+            let w = win.slots[idx];
+            if !row_of(w).is_some_and(|rq_w| row_dom(&rq_s, &rq_w, on, rc)) {
+                win.slots[keep] = w;
+                keep += 1;
+            }
+        }
+        for slot in &mut win.slots[keep..len] {
+            *slot = NO_SLOT;
+        }
+        win.slots_len = keep as u8;
+        if keep < RULES {
+            win.slots[keep] = s;
+            win.slots_len = (keep + 1) as u8;
         } else {
             win.overflow = true;
-            break;
         }
     }
+    win.row_sig = if win.is_ambiguous() {
+        let mut sig = 0_u64;
+        for &s in win.witnesses() {
+            if let Some(rq) = row_of(s) {
+                sig = sig.rotate_left(7) ^ active_row_sig(&rq, on, rc);
+            }
+        }
+        sig
+    } else {
+        0
+    };
     win
 }
 
@@ -999,7 +1062,13 @@ fn pick_parallel_winner(a: EnvSeg, b: EnvSeg) -> (EnvSeg, EnvSeg) {
 }
 
 #[inline(always)]
-fn combine_parallel(sa: EnvSeg, sb: EnvSeg, x: f64, hi: f64) -> EnvSeg {
+fn combine_parallel(
+    sa: EnvSeg,
+    sb: EnvSeg,
+    (x, hi): (f64, f64),
+    rows: &[Option<(u64, Row, Row)>],
+    cfg: (u8, usize),
+) -> EnvSeg {
     if sa.c.is_infinite() || sb.c.is_infinite() {
         return pick_parallel_winner(sa, sb).0;
     }
@@ -1010,14 +1079,14 @@ fn combine_parallel(sa: EnvSeg, sb: EnvSeg, x: f64, hi: f64) -> EnvSeg {
             return if (!amb_a && !amb_b) || (sa.c - sb.c) > 2.0 * tol {
                 sa
             } else {
-                merge_witnesses(sa, sb)
+                merge_witnesses(sa, sb, rows, cfg)
             };
         }
         if sb.room > sa.room {
             return if (!amb_a && !amb_b) || (sb.c - sa.c) > 2.0 * tol {
                 sb
             } else {
-                merge_witnesses(sb, sa)
+                merge_witnesses(sb, sa, rows, cfg)
             };
         }
         if !amb_a && !amb_b {
@@ -1030,7 +1099,7 @@ fn combine_parallel(sa: EnvSeg, sb: EnvSeg, x: f64, hi: f64) -> EnvSeg {
             return sb;
         }
         let (w, other) = pick_parallel_winner(sa, sb);
-        return merge_witnesses(w, other);
+        return merge_witnesses(w, other, rows, cfg);
     }
     let t_scale = if amb_a || amb_b { 2.0 } else { 1.0 };
     if sa.c - sb.c > t_scale * tol {
@@ -1040,10 +1109,16 @@ fn combine_parallel(sa: EnvSeg, sb: EnvSeg, x: f64, hi: f64) -> EnvSeg {
         return sb;
     }
     let (w, other) = pick_parallel_winner(sa, sb);
-    merge_witnesses(w, other)
+    merge_witnesses(w, other, rows, cfg)
 }
 
-fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
+fn merge_env(
+    a: &[EnvSeg],
+    b: &[EnvSeg],
+    dst: &mut Vec<EnvSeg>,
+    rows: &[Option<(u64, Row, Row)>],
+    cfg: (u8, usize),
+) {
     dst.clear();
     if a.is_empty() {
         dst.extend_from_slice(b);
@@ -1077,7 +1152,7 @@ fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
                 let hi = sa.x1.min(sb.x1);
                 if x < hi {
                     if sa.c.is_infinite() || sb.c.is_infinite() || sa.m == sb.m {
-                        let w = combine_parallel(sa, sb, x, hi);
+                        let w = combine_parallel(sa, sb, (x, hi), rows, cfg);
                         push_seg(dst, EnvSeg { x0: x, x1: hi, ..w });
                     } else {
                         let hi_e = eval_hi(x, hi);
@@ -1109,7 +1184,7 @@ fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
                             );
                         } else if (ya0 - yb0).abs() <= t0 && (ya1 - yb1).abs() <= t1 {
                             let (w, other) = pick_parallel_winner(sa, sb);
-                            let merged = merge_witnesses(w, other);
+                            let merged = merge_witnesses(w, other, rows, cfg);
                             push_seg(
                                 dst,
                                 EnvSeg {
@@ -1140,14 +1215,14 @@ fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
                                 );
                             } else if xc <= x {
                                 let w = if (ya0 - yb0).abs() <= t0 {
-                                    merge_witnesses(flat, steep)
+                                    merge_witnesses(flat, steep, rows, cfg)
                                 } else {
                                     flat
                                 };
                                 push_seg(dst, EnvSeg { x0: x, x1: hi, ..w });
                             } else {
                                 let w = if (ya1 - yb1).abs() <= t1 {
-                                    merge_witnesses(steep, flat)
+                                    merge_witnesses(steep, flat, rows, cfg)
                                 } else {
                                     steep
                                 };
@@ -1168,9 +1243,30 @@ fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
     }
 }
 
-fn merge_node(nodes: &mut [Vec<EnvSeg>], i: usize) {
+fn merge_node(
+    nodes: &mut [Vec<EnvSeg>],
+    i: usize,
+    rows: &[Option<(u64, Row, Row)>],
+    cfg: (u8, usize),
+) {
     let (parents, children) = nodes.split_at_mut(2 * i);
-    merge_env(&children[0], &children[1], &mut parents[i]);
+    merge_env(&children[0], &children[1], &mut parents[i], rows, cfg);
+}
+
+#[inline(always)]
+fn merge_sub_max(sub_max: &mut [Row], i: usize, rc: usize) {
+    for r in 0..rc {
+        sub_max[i][r] = sub_max[2 * i][r].max(sub_max[2 * i + 1][r]);
+    }
+}
+
+#[inline(always)]
+fn is_continuous_junction(left: EnvSeg, right: EnvSeg) -> bool {
+    if !left.c.is_finite() || !right.c.is_finite() || left.m == right.m {
+        return false;
+    }
+    let x = left.x1;
+    ((left.c - left.m * x) - (right.c - right.m * x)).abs() <= 4.0 * env_tol(left, right, x)
 }
 
 /// Tournament tree over worker slots maintaining the exact 2D `(prompt, output)` upper envelope
@@ -1179,6 +1275,7 @@ fn merge_node(nodes: &mut [Vec<EnvSeg>], i: usize) {
 struct EnvTree {
     cap: usize,
     nodes: Vec<Vec<EnvSeg>>,
+    sub_max: Vec<Row>,
     leaf_dirty: Vec<bool>,
     node_dirty: Vec<bool>,
     dirty_leaves: Vec<u32>,
@@ -1188,22 +1285,29 @@ struct EnvTree {
     merge_scratch: Vec<EnvSeg>,
     #[cfg(test)]
     merge_count: usize,
+    #[cfg(test)]
+    overflow_checks: AtomicUsize,
 }
 
 impl EnvTree {
-    fn reserve_slot(&mut self, slot: usize) {
+    fn reserve_slot(&mut self, slot: usize, rows: &[Option<(u64, Row, Row)>], cfg: (u8, usize)) {
         if slot < self.cap {
             return;
         }
-        self.flush();
+        self.flush(rows, cfg);
         let old = self.cap;
         let new_cap = (slot + 1).next_power_of_two();
         self.nodes.resize_with(2 * new_cap, Vec::new);
+        self.sub_max.resize(2 * new_cap, [0.0; RULES]);
         for i in 0..old {
             self.nodes.swap(old + i, new_cap + i);
+            self.sub_max.swap(old + i, new_cap + i);
         }
         for node in &mut self.nodes[1..new_cap] {
             node.clear();
+        }
+        for row in &mut self.sub_max[1..new_cap] {
+            *row = [0.0; RULES];
         }
         self.cap = new_cap;
         self.leaf_dirty.resize(new_cap, false);
@@ -1217,7 +1321,26 @@ impl EnvTree {
         self.merge_scratch
             .reserve(new_cap.saturating_sub(self.merge_scratch.len()));
         for i in (1..new_cap).rev() {
-            merge_node(&mut self.nodes, i);
+            merge_node(&mut self.nodes, i, rows, cfg);
+            merge_sub_max(&mut self.sub_max, i, cfg.1);
+        }
+    }
+
+    fn update_sub_max(&mut self, leaf: usize, rc: usize) {
+        let mut p = leaf >> 1;
+        while p > 0 {
+            let mut changed = false;
+            for r in 0..rc {
+                let next = self.sub_max[2 * p][r].max(self.sub_max[2 * p + 1][r]);
+                if next.to_bits() != self.sub_max[p][r].to_bits() {
+                    self.sub_max[p][r] = next;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            p >>= 1;
         }
     }
 
@@ -1231,6 +1354,8 @@ impl EnvTree {
 
     fn set(&mut self, slot: u32, rq: &Row, rule_cfg: (&[RequestTerms; RULES], u8, usize)) {
         let leaf = self.cap + slot as usize;
+        self.sub_max[leaf] = *rq;
+        self.update_sub_max(leaf, rule_cfg.2);
         build_worker_env(slot, rq, rule_cfg, &mut self.leaf_scratch);
         if same_env(&self.nodes[leaf], &self.leaf_scratch) {
             return;
@@ -1240,16 +1365,22 @@ impl EnvTree {
         self.mark_leaf(slot);
     }
 
-    fn remove(&mut self, slot: u32) {
+    fn remove(&mut self, slot: u32, rc: usize) {
         let idx = slot as usize;
-        if idx >= self.cap || self.nodes[self.cap + idx].is_empty() {
+        if idx >= self.cap {
             return;
         }
-        self.nodes[self.cap + idx].clear();
+        let leaf = self.cap + idx;
+        self.sub_max[leaf] = [0.0; RULES];
+        self.update_sub_max(leaf, rc);
+        if self.nodes[leaf].is_empty() {
+            return;
+        }
+        self.nodes[leaf].clear();
         self.mark_leaf(slot);
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self, rows: &[Option<(u64, Row, Row)>], cfg: (u8, usize)) {
         if self.dirty_leaves.is_empty() {
             return;
         }
@@ -1271,6 +1402,8 @@ impl EnvTree {
                     &self.nodes[2 * node],
                     &self.nodes[2 * node + 1],
                     &mut self.merge_scratch,
+                    rows,
+                    cfg,
                 );
                 #[cfg(test)]
                 {
@@ -1297,47 +1430,89 @@ impl EnvTree {
 
     fn fits(
         &self,
-        p: f64,
+        (p, o): (f64, f64),
         (asked, on, rc): (&Row, u8, usize),
         rows: &[Option<(u64, Row, Row)>],
     ) -> bool {
-        let env = self.root_env();
-        if env.is_empty() {
+        if self.cap == 0 || self.root_env().is_empty() {
+            return false;
+        }
+        self.fits_node(1, self.cap.trailing_zeros(), (p, o), (asked, on, rc), rows)
+    }
+
+    fn fits_node(
+        &self,
+        node: usize,
+        height: u32,
+        (p, o): (f64, f64),
+        (asked, on, rc): (&Row, u8, usize),
+        rows: &[Option<(u64, Row, Row)>],
+    ) -> bool {
+        if !(0..rc).all(|r| on & (1 << r) == 0 || asked[r] < self.sub_max[node][r]) {
+            return false;
+        }
+        let env = &self.nodes[node];
+        let Some(last) = env.last() else {
+            return false;
+        };
+        if p >= last.x1 {
             return false;
         }
         let k = env.partition_point(|s| s.x0 <= p).saturating_sub(1);
-        let hit_slot = |slot: u32| {
-            rows.get(slot as usize)
-                .and_then(|r| *r)
-                .is_some_and(|(_, rq, _)| (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < rq[r]))
-        };
         let p_tol = 64.0 * f64::EPSILON * p.max(1.0);
         let mut lo = k;
-        while lo > 0 && p - env[lo - 1].x1 <= p_tol {
+        while lo > 0
+            && is_continuous_junction(env[lo - 1], env[lo])
+            && (p - env[lo - 1].x1 <= p_tol
+                || (env[lo - 1].m > env[k].m
+                    && env[k].c.is_finite()
+                    && ((env[k].c - env[k].m * p) - (env[lo - 1].c - env[lo - 1].m * p)).abs()
+                        <= 2.0 * env_tol(env[lo - 1], env[k], p)))
+        {
             lo -= 1;
         }
-        if lo == k && k > 0 {
-            lo = k - 1;
-        }
         let mut hi = k;
-        while hi + 1 < env.len() && env[hi + 1].x0 - p <= p_tol {
+        while hi + 1 < env.len()
+            && is_continuous_junction(env[hi], env[hi + 1])
+            && (env[hi + 1].x0 - p <= p_tol
+                || (env[k].m > env[hi + 1].m
+                    && env[k].c.is_finite()
+                    && ((env[k].c - env[k].m * p) - (env[hi + 1].c - env[hi + 1].m * p)).abs()
+                        <= 2.0 * env_tol(env[k], env[hi + 1], p)))
+        {
             hi += 1;
         }
-        if hi == k && k + 1 < env.len() {
-            hi = k + 1;
-        }
-        let mut overflow = false;
+        let mut need_descend = false;
         for seg in &env[lo..=hi] {
-            if seg.witnesses().iter().any(|&slot| hit_slot(slot)) {
-                return true;
+            for &slot in seg.witnesses() {
+                #[cfg(test)]
+                self.overflow_checks.fetch_add(1, Relaxed);
+                if rows
+                    .get(slot as usize)
+                    .and_then(|r| *r)
+                    .is_some_and(|(_, rq, _)| {
+                        (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < rq[r])
+                    })
+                {
+                    return true;
+                }
             }
-            overflow |= seg.overflow;
+            if seg.overflow {
+                let under_bound = if seg.c.is_infinite() {
+                    true
+                } else {
+                    let y = seg.c - seg.m * p;
+                    let slack =
+                        f64::from(2 * height + 4) * line_tol((seg.c, seg.m), (seg.c, seg.m), p);
+                    o <= y + slack
+                };
+                need_descend |= under_bound;
+            }
         }
-        overflow
-            && rows
-                .iter()
-                .flatten()
-                .any(|(_, rq, _)| (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < rq[r]))
+        need_descend
+            && node < self.cap
+            && (self.fits_node(2 * node, height - 1, (p, o), (asked, on, rc), rows)
+                || self.fits_node(2 * node + 1, height - 1, (p, o), (asked, on, rc), rows))
     }
 }
 
@@ -1542,6 +1717,15 @@ impl RequestPool {
     }
 
     #[cfg(test)]
+    pub(super) fn env_overflow_checks(&self, level: usize) -> usize {
+        self.inner
+            .lock()
+            .levels
+            .get(level)
+            .map_or(0, |lvl| lvl.env.overflow_checks.load(Relaxed))
+    }
+
+    #[cfg(test)]
     pub(super) fn env_scratch_capacities(&self, level: usize) -> (usize, usize, usize, usize) {
         self.inner
             .lock()
@@ -1584,6 +1768,7 @@ impl RequestPool {
                 st.slots.resize_with(idx + 1, || None);
             }
             st.slots[idx] = Some((id, Arc::clone(load)));
+            let on = st.active_on;
             for lvl in &mut st.levels {
                 if idx >= lvl.rows.len() {
                     lvl.rows.resize(idx + 1, None);
@@ -1594,7 +1779,7 @@ impl RequestPool {
                 if rc == 2 {
                     lvl.dom.reserve_slot(idx);
                 } else if rc >= 3 {
-                    lvl.env.reserve_slot(idx);
+                    lvl.env.reserve_slot(idx, &lvl.rows, (on, rc));
                 }
             }
         }
@@ -1655,6 +1840,7 @@ impl RequestPool {
                     for (slot, row) in lvl.rows.iter().enumerate() {
                         if let Some((_, rq, _)) = row {
                             lvl.env.set(slot as u32, rq, (&self.rule_terms, on, rc));
+                            lvl.env.mark_leaf(slot as u32);
                         }
                     }
                 }
@@ -1739,6 +1925,7 @@ impl RequestPool {
             if row.is_none() && old.is_none_or(|o| o.0 != id) || old == row {
                 continue;
             }
+            lvl.rows[idx] = row;
             for r in 0..rc {
                 match row {
                     Some(n) => lvl.heaps[r].set(slot, n.1[r].to_bits()),
@@ -1753,10 +1940,9 @@ impl RequestPool {
             } else if rc >= 3 {
                 match row {
                     Some(n) => lvl.env.set(slot, &n.1, (&self.rule_terms, on, rc)),
-                    None => lvl.env.remove(slot),
+                    None => lvl.env.remove(slot, rc),
                 }
             }
-            lvl.rows[idx] = row;
             changed |= 1 << lvl_idx;
         }
         changed
@@ -1804,12 +1990,11 @@ impl RequestPool {
                 } else if rc == 2 {
                     (pts_len, exact) = lvl.dom.frontier_2d(&mut pts);
                 } else {
-                    lvl.env.flush();
+                    lvl.env.flush(&lvl.rows, (on, rc));
                     let mut seen = 0_usize;
                     'env: for seg in lvl.env.root_env() {
                         if seg.overflow {
                             exact = false;
-                            break;
                         }
                         for &slot in seg.witnesses() {
                             if seen == FRONTIER_WORKERS {
@@ -1892,9 +2077,12 @@ impl RequestPool {
             if rc == 2 {
                 lvl.dom.fits_2d(asked[0], asked[1])
             } else {
-                lvl.env.flush();
-                lvl.env
-                    .fits(f64::from(part.tokens), (asked, on, rc), &lvl.rows)
+                lvl.env.flush(&lvl.rows, (on, rc));
+                lvl.env.fits(
+                    (f64::from(part.tokens), f64::from(part.output)),
+                    (asked, on, rc),
+                    &lvl.rows,
+                )
             }
         }))
     }

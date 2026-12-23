@@ -2511,3 +2511,461 @@ fn env_tree_reserve_slot_preallocates_full_capacity_for_dirty_and_level_buffers(
         "EnvTree buffers under-reserved for cap={cap}: dirty={dirty_cap}, cur={cur_cap}, next={next_cap}"
     );
 }
+
+#[test]
+fn equal_load_workers_deduplicate_env_witnesses_without_overflow_or_lock() {
+    use std::sync::mpsc;
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    for (total, same_count) in [(8_usize, 7_usize), (128_usize, 120_usize)] {
+        let tally_r = Arc::clone(&tally);
+        let pool = Arc::new(room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+                let mut r0 = load_limit(&[(QUEUED, 10.0)], 1000.0, None);
+                r0.index = 1;
+                r0.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 0.0,
+                };
+                let mut r1 =
+                    load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 1000.0, None);
+                r1.index = 2;
+                r1.request_terms = RequestTerms {
+                    prompt: 0.0,
+                    output: 1.0,
+                };
+                let mut r2 =
+                    load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 1000.0, None);
+                r2.index = 3;
+                r2.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 1.0,
+                };
+                vec![sends, r0, r1, r2]
+            },
+            total,
+        ));
+        let now = Instant::now();
+        let loads: Vec<_> = pool
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let (q, run) = if i < same_count { (5, 2) } else { (0, 6) };
+                let mut r = one_rank_load_reqs_only(q, 0.0, 0.0);
+                r.loads[0].num_running_reqs = run;
+                r.sampled_at = Some(now);
+                (w.url().to_owned(), r)
+            })
+            .collect();
+        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+
+        let rp = pool.load_limits.request_pool(0).expect("request pool");
+        let flags = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
+        let pts_len = (flags >> 8) & 0xff;
+        assert_ne!(
+            flags & 2,
+            0,
+            "total={total}: identical-row workers must deduplicate without overflowing (flags={flags:#x})"
+        );
+        assert_eq!(
+            pts_len, 1,
+            "total={total}: identical (950,980,980) rows collapse to 1 witness that dominates (1000,940,940) (flags={flags:#x})"
+        );
+        assert_eq!(
+            rp.overflow_env_len(0),
+            1,
+            "total={total}: root envelope must collapse to 1 exact segment"
+        );
+
+        let p_fit = Part {
+            tokens: 100,
+            uncached: 0,
+            output: 200,
+        };
+        let p_miss = Part {
+            tokens: 960,
+            uncached: 0,
+            output: 5,
+        };
+        let (got, watcher) = {
+            let _g = rp.inner.lock();
+            let limits = Arc::clone(&pool.load_limits);
+            let handle = thread::spawn(move || {
+                (
+                    limits.fits_request(p_fit, FIRST),
+                    limits.fits_request(p_miss, FIRST),
+                )
+            });
+            let (tx, rx) = mpsc::channel();
+            let watcher = thread::spawn(move || {
+                let _ = tx.send(handle.join());
+            });
+            (rx.recv_timeout(Duration::from_millis(200)), watcher)
+        };
+        let (fit_ok, miss_ok) = match got {
+            Ok(Ok(v)) => {
+                let _ = watcher.join();
+                v
+            }
+            Err(_) => {
+                let _ = watcher.join();
+                panic!("total={total}: equal-load fit/miss blocked on RequestPool::inner");
+            }
+            Ok(Err(e)) => std::panic::resume_unwind(e),
+        };
+        assert!(
+            fit_ok,
+            "total={total}: (100, 200) fits the identical workers"
+        );
+        assert!(
+            !miss_ok,
+            "total={total}: (960, 5) fits neither (950,980,980) nor (1000,940,940)"
+        );
+        assert_eq!(
+            rp.env_overflow_checks(0),
+            0,
+            "total={total}: exact frontier must answer without invoking EnvTree overflow"
+        );
+
+        for p in [0, 100, 949, 950, 960, 999, 1000] {
+            for o in [0, 5, 30, 31, 200, 940, 980] {
+                let part = Part {
+                    tokens: p,
+                    uncached: 0,
+                    output: o,
+                };
+                assert_eq!(
+                    pool.load_limits.fits_request(part, FIRST),
+                    pool.load_limits.taken_on(0, (0, part), false),
+                    "total={total} mismatch at ({p}, {o})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
+    use std::sync::mpsc;
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+
+    // Subcase A: 10 genuinely distinct mutually non-dominated ambiguous witnesses on [0, 950]
+    // plus 1 worker on [950, 1000] and 117 dominated lower-room workers.
+    {
+        let tally_r = Arc::clone(&tally);
+        let pool = Arc::new(room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+                let mut r0 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 1000.0, None);
+                r0.index = 1;
+                r0.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 0.0,
+                };
+                let mut r1 = load_limit(
+                    &[(QUEUED, 1e-12), (CostTerm::Load(LoadField::ActiveKv), 1.0)],
+                    980.0,
+                    None,
+                );
+                r1.index = 2;
+                r1.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 1.0,
+                };
+                let mut r2 = load_limit(
+                    &[
+                        (CostTerm::Load(LoadField::Running), 1.3e-12),
+                        (CostTerm::Load(LoadField::ActiveKv), 1.3),
+                    ],
+                    980.0 * 1.3,
+                    None,
+                );
+                r2.index = 3;
+                r2.request_terms = RequestTerms {
+                    prompt: 1.3,
+                    output: 1.3,
+                };
+                vec![sends, r0, r1, r2]
+            },
+            128,
+        ));
+        let now = Instant::now();
+        let loads: Vec<_> = pool
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let (q, run, kv, active_kv) = if i < 10 {
+                    (i as i32, (9 - i) as i32, 0.05, 0.0)
+                } else if i == 10 {
+                    (0, 0, 0.0, 0.01)
+                } else {
+                    (0, 0, 0.5, 0.4)
+                };
+                let mut r = one_rank_load_reqs_only(q, kv, 0.0);
+                r.loads[0].num_running_reqs = run;
+                r.loads[0].active_token_usage = Some(active_kv);
+                r.sampled_at = Some(now);
+                (w.url().to_owned(), r)
+            })
+            .collect();
+        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+
+        let rp = pool.load_limits.request_pool(0).expect("request pool");
+        let flags = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
+        let pts_len = (flags >> 8) & 0xff;
+        assert_eq!(
+            flags & 2,
+            0,
+            "10 distinct mutually non-dominated witnesses on one segment must set exact=false"
+        );
+        assert!(
+            pts_len >= 7,
+            "segment overflow must still publish recorded and later-segment witnesses (pts_len={pts_len})"
+        );
+
+        let p_seg0_fit = Part {
+            tokens: 100,
+            uncached: 0,
+            output: 200,
+        };
+        let p_seg1_fit = Part {
+            tokens: 960,
+            uncached: 0,
+            output: 5,
+        };
+        let (got, watcher) = {
+            let _g = rp.inner.lock();
+            let limits = Arc::clone(&pool.load_limits);
+            let handle = thread::spawn(move || {
+                (
+                    limits.fits_request(p_seg0_fit, FIRST),
+                    limits.fits_request(p_seg1_fit, FIRST),
+                )
+            });
+            let (tx, rx) = mpsc::channel();
+            let watcher = thread::spawn(move || {
+                let _ = tx.send(handle.join());
+            });
+            (rx.recv_timeout(Duration::from_millis(200)), watcher)
+        };
+        let (s0_ok, s1_ok) = match got {
+            Ok(Ok(v)) => {
+                let _ = watcher.join();
+                v
+            }
+            Err(_) => {
+                let _ = watcher.join();
+                panic!(
+                    "fitting requests blocked on RequestPool::inner despite published witnesses"
+                );
+            }
+            Ok(Err(e)) => std::panic::resume_unwind(e),
+        };
+        assert!(s0_ok, "(100, 200) must hit published witness lock-free");
+        assert!(
+            s1_ok,
+            "(960, 5) must hit later-segment published witness lock-free"
+        );
+
+        // Boundary miss past seg 0's p_max cliff (950) and seg 1's room (970) must not scan rows.
+        let before_cliff = rp.env_overflow_checks(0);
+        let p_cliff_miss = Part {
+            tokens: 975,
+            uncached: 0,
+            output: 5,
+        };
+        assert!(
+            !pool.load_limits.fits_request(p_cliff_miss, FIRST),
+            "(975, 5) fits no worker"
+        );
+        let cliff_checks = rp.env_overflow_checks(0) - before_cliff;
+        assert!(
+            cliff_checks <= 2,
+            "cliff miss past overflowed segment must not scan all rows (checks={cliff_checks})"
+        );
+
+        // Boundary miss above overflowed seg 0's envelope (500 + 485 = 985 > 980) prunes at root.
+        let before_above = rp.env_overflow_checks(0);
+        let p_above_miss = Part {
+            tokens: 500,
+            uncached: 0,
+            output: 485,
+        };
+        assert!(
+            !pool.load_limits.fits_request(p_above_miss, FIRST),
+            "(500, 485) fits no worker"
+        );
+        let above_checks = rp.env_overflow_checks(0) - before_above;
+        assert!(
+            above_checks <= 6,
+            "above-envelope miss on overflowed segment must prune at root (checks={above_checks})"
+        );
+
+        for p in [0, 100, 500, 949, 950, 960, 975, 999, 1000] {
+            for o in [0, 5, 10, 30, 479, 480, 485, 979, 980] {
+                let part = Part {
+                    tokens: p,
+                    uncached: 0,
+                    output: o,
+                };
+                assert_eq!(
+                    pool.load_limits.fits_request(part, FIRST),
+                    pool.load_limits.taken_on(0, (0, part), false),
+                    "subcase A mismatch at ({p}, {o})"
+                );
+            }
+        }
+    }
+
+    // Subcase B: 10 distinct mutually non-dominated ambiguous witnesses where ONLY slot 9
+    // (dropped from root's 6-slot witness array) accepts (7, 14), and all 128 reject (8, 13).
+    {
+        let tally_r = Arc::clone(&tally);
+        let pool = Arc::new(room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+                let mut r0 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 100.0, None);
+                r0.index = 1;
+                r0.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 0.0,
+                };
+                let mut r1 = load_limit(
+                    &[
+                        (
+                            CostTerm::Load(LoadField::ActiveKv),
+                            30.0 * super::super::UNDER_SLACK - 21.0 - 1e-13,
+                        ),
+                        (QUEUED, 1e-13),
+                    ],
+                    30.0,
+                    None,
+                );
+                r1.index = 2;
+                r1.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 1.0,
+                };
+                let mut r2 = load_limit(
+                    &[
+                        (
+                            CostTerm::Load(LoadField::ActiveKv),
+                            50.0 * super::super::UNDER_SLACK - 27.3 - 10e-13,
+                        ),
+                        (CostTerm::Load(LoadField::Running), 1e-13),
+                    ],
+                    50.0,
+                    None,
+                );
+                r2.index = 3;
+                r2.request_terms = RequestTerms {
+                    prompt: 1.3,
+                    output: 1.3,
+                };
+                vec![sends, r0, r1, r2]
+            },
+            128,
+        ));
+        let now = Instant::now();
+        let loads: Vec<_> = pool
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let (q, run, kv, active_kv) = if i < 9 {
+                    ((9 - i) as i32, (1 + i) as i32, 0.0, 0.001)
+                } else if i == 9 {
+                    (0, 10, 0.0, 0.001)
+                } else {
+                    (0, 0, 0.05, 0.002)
+                };
+                let mut r = one_rank_load_reqs_only(q, kv, 0.0);
+                r.loads[0].num_running_reqs = run;
+                r.loads[0].active_token_usage = Some(active_kv);
+                r.sampled_at = Some(now);
+                (w.url().to_owned(), r)
+            })
+            .collect();
+        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+
+        let rp = pool.load_limits.request_pool(0).expect("request pool");
+        let flags = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
+        let pts_len = (flags >> 8) & 0xff;
+        assert_eq!(
+            flags & 2,
+            0,
+            "subcase B must overflow with 10 distinct witnesses"
+        );
+        assert!(
+            pts_len >= 6,
+            "subcase B must still publish 6 witnesses (pts_len={pts_len})"
+        );
+
+        let p_hit = Part {
+            tokens: 7,
+            uncached: 0,
+            output: 14,
+        };
+        let p_miss = Part {
+            tokens: 8,
+            uncached: 0,
+            output: 13,
+        };
+        assert!(
+            pool.load_limits.taken_on(0, (0, p_hit), false),
+            "slot 9 must accept (7, 14)"
+        );
+        assert!(
+            !pool.load_limits.taken_on(0, (0, p_miss), false),
+            "no worker accepts (8, 13)"
+        );
+
+        let before_hit = rp.env_overflow_checks(0);
+        assert!(
+            pool.load_limits.fits_request(p_hit, FIRST),
+            "overflow fallback must find slot 9 for (7, 14)"
+        );
+        let hit_checks = rp.env_overflow_checks(0) - before_hit;
+        assert!(
+            hit_checks <= 32,
+            "overflow hit must prune dominated subtrees rather than scanning all 128 rows (checks={hit_checks})"
+        );
+
+        let before_miss = rp.env_overflow_checks(0);
+        assert!(
+            !pool.load_limits.fits_request(p_miss, FIRST),
+            "overflow fallback must reject (8, 13)"
+        );
+        let miss_checks = rp.env_overflow_checks(0) - before_miss;
+        assert!(
+            miss_checks <= 32,
+            "exact-boundary miss must prune dominated subtrees rather than scanning all 128 rows (checks={miss_checks})"
+        );
+
+        for p in 0..=25 {
+            for o in 0..=25 {
+                let part = Part {
+                    tokens: p,
+                    uncached: 0,
+                    output: o,
+                };
+                assert_eq!(
+                    pool.load_limits.fits_request(part, FIRST),
+                    pool.load_limits.taken_on(0, (0, part), false),
+                    "subcase B mismatch at ({p}, {o})"
+                );
+            }
+        }
+    }
+}
