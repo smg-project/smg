@@ -400,6 +400,20 @@ mod tests {
                             "compiled exp={exp} lane={lane}"
                         );
                     }
+                    // Finite 64-float background keeps the 8-accumulator sum path active.
+                    let mut sum_buf = [0.25_f32; 64];
+                    for pos in [0_usize, 7, 8, 31, 32, 56, 63] {
+                        sum_buf[pos] = v;
+                        assert_eq!(all_finite_f32(&sum_buf), want, "sum exp={exp} pos={pos}");
+                        assert_eq!(all_finite_f32_scalar(&sum_buf), want);
+                        #[cfg(target_arch = "x86_64")]
+                        assert_eq!(
+                            all_finite_f32_compiled_avx2(&sum_buf),
+                            want,
+                            "compiled sum exp={exp} pos={pos}"
+                        );
+                        sum_buf[pos] = 0.25;
+                    }
                 }
             }
         }
@@ -420,17 +434,25 @@ mod tests {
 
         #[cfg(target_arch = "x86_64")]
         {
-            let before = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get);
-            assert!(all_finite_f32_compiled_avx2(&[1.0_f32; 7]));
-            assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - before, 0);
-            assert!(all_finite_f32_compiled_avx2(&[1.0_f32; 8]));
-            assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - before, 8);
-            if std::arch::is_x86_feature_detected!("avx2") {
-                let b2 = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get);
-                assert!(all_finite_f32(&[1.0_f32; 7]));
-                assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - b2, 0);
-                assert!(all_finite_f32(&[1.0_f32; 8]));
-                assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - b2, 8);
+            for len in [7_usize, 8, 9, 63, 64, 65, 4_095, 4_096, 4_097] {
+                let buf = vec![1.0_f32; len];
+                let expected = if len >= 8 { len } else { 0 };
+                let b1 = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get);
+                assert!(all_finite_f32_compiled_avx2(&buf), "compiled len={len}");
+                assert_eq!(
+                    AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - b1,
+                    expected,
+                    "compiled scanned count len={len}"
+                );
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let b2 = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get);
+                    assert!(all_finite_f32(&buf), "dispatch len={len}");
+                    assert_eq!(
+                        AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - b2,
+                        expected,
+                        "dispatch scanned count len={len}"
+                    );
+                }
             }
         }
 
@@ -445,11 +467,9 @@ mod tests {
             check_all_roads(&half_max, false, &format!("half_max_tail_nan={len}"));
         }
 
-        // Single-lane overflow in each of the 8 SIMD lanes while the other 7 stay zero.
         for lane in 0..8_usize {
             let mut buf = [0.0_f32; 128];
             buf[lane] = f32::MAX;
-            buf[lane + 8] = f32::MAX;
             buf[lane + 64] = f32::MAX;
             check_all_roads(&buf, true, &format!("single_lane_overflow={lane}"));
             buf[127] = f32::INFINITY;
@@ -458,6 +478,21 @@ mod tests {
                 false,
                 &format!("single_lane_overflow_plus_inf={lane}"),
             );
+
+            // Overflow only in the final tree fold (each individual accumulator stays finite).
+            let mut fold_buf = [0.0_f32; 64];
+            fold_buf[lane] = f32::MAX * 0.6;
+            fold_buf[56 + lane] = f32::MAX * 0.6;
+            check_all_roads(&fold_buf, true, &format!("final_fold_overflow={lane}"));
+            fold_buf[32 + lane] = f32::NAN;
+            check_all_roads(&fold_buf, false, &format!("final_fold_overflow_nan={lane}"));
+
+            // Stays finite on the vector-sum path while holding f32::MAX / 2.0 once.
+            let mut finite_big = [0.25_f32; 64];
+            finite_big[lane] = f32::MAX / 2.0;
+            check_all_roads(&finite_big, true, &format!("single_half_max={lane}"));
+            finite_big[63 - lane] = f32::NAN;
+            check_all_roads(&finite_big, false, &format!("single_half_max_nan={lane}"));
         }
 
         // Opposite infinities in the same lane sum to NaN; fallback must answer false.
@@ -470,7 +505,6 @@ mod tests {
             }
         }
 
-        // NaN with varied payloads/signs flanked by ±inf, plus subnormal-only octs.
         for nan_bits in [0x7fc0_0000_u32, 0x7f80_0001, 0xff80_0001, 0xffff_ffff] {
             let mut buf = [0.0_f32; 72];
             buf[7] = f32::INFINITY;
@@ -487,7 +521,6 @@ mod tests {
             .collect();
         check_all_roads(&subnormals, true, "subnormals");
 
-        // Exhaustive lengths 0..=600 with non-finite at every position across all roads.
         for len in 0..=600_usize {
             let mut buf = vec![0.25_f32; len];
             check_all_roads(&buf, true, &format!("len={len}_finite"));
