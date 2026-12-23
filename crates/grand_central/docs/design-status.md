@@ -133,8 +133,7 @@ The record writer and its tests are 3,354 more.
 
 - A request that names its profile (`override: allowed`): built under every plan, in a document that matches on a fact of the request too, on a binding of either pair plan there, beside a pair's canary too, for a host that links the library: it says that it hands names (`StageRegistry::naming_profiles`) and hands the engine one (`InProcess::place_overriding`);
   one name decides both sides of a pair, the encode side of `epd` stays the binding's, and a decode decided again goes by the name its placement kept;
-  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3);
-  the stock controller refuses the word, as not in this build, on a binding that matches by `match.uncached_tokens` and on a later binding that can take the same request
+  an SMG gateway hands the name its client states in the header `x-smg-policy-profile`, in its own process and where it asks its controller (`InProcess::place_asked_overriding`), and the stock controller decides a frame by the name it states (`DecideRequest.named_profile`, protocol 3), beside `match.uncached_tokens` too
 
 - `shadow`, `explain.sample`: the engine runs a single request's shadow, but not one that reads affinity rows of its own;
   it runs a pair's shadows by side at the pair's first decision and at an encode request's, and the decode side's at a decode decided again, in a host's own process and through a served controller;
@@ -221,12 +220,12 @@ The record writer and its tests are 3,354 more.
   a standby serves the snapshot's worker rows, spec status, plugins and cache index summary, and refuses its leader's health, loads, sessions, leases and gateways by name, since no entry of the log carries them (section 10.1)
 
 - The controller on the one engine and the worker crate's structures: a single request, a pair at its prefill, its decode call and an encode request that carries its items are decided by `InProcess` over the registry's lists;
-  a decision reads no load report under a document that holds a stage that keeps reports, as no stock stage does (section 10.2)
+  the controller's load task delivers each new load report to stages that declare `Lifecycle::keeps_loads` before keeping that snapshot for decisions (section 10.2)
 
 - The controller finding its own workers: a found gRPC worker's channel is clear text, so the start's client identity and its private CAs reach found HTTP workers alone
 
-- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage unless it carries an item and names its worker, the gRPC pair and the encode request at a first attempt and at a retry, held to one runtime and transport or to none, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
-  an encode request with an item that names its worker, and a pair or an encode request whose held workers the controller reads by two numbers, are decided by the gateway's own engine (section 11);
+- A gateway under a controller: behind `--grand-central-address` the gateway follows the controller's worker list, runs the document the controller pushes, and asks the controller for a single request's worker on the regular HTTP router, a realtime session's set-up among them, and on the gRPC routes, a retry and a request held to one runtime and transport among them, for a pair's two on the HTTP pair router and on the gRPC routes, and for an encode request on the gRPC encode stage, naming a worker or not, the gRPC pair and the encode request at a first attempt and at a retry, held to one runtime and transport or to none, for a pair's later decode on both pair routes, and for an encode request's later decode on the gRPC encode stage;
+  a pair or an encode request whose held workers the controller reads by two numbers is decided by the gateway's own engine (section 11);
   the gateway polls no load under a controller and propagates the controller's published overload bit onto followed worker objects under the pushed document's `overload.enabled` switch (section 11)
 
 - User stages in WebAssembly and over gRPC: a document names a plugin of either kind that its host loaded in code (section 12);

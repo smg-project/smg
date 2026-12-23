@@ -1,6 +1,11 @@
+#[cfg(all(test, feature = "controller"))]
+use std::cell::Cell;
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering;
-use std::{ops::Deref, sync::Arc};
+use std::{
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 
 use smg_worker::identity::basic::Worker;
 
@@ -28,6 +33,8 @@ pub(crate) struct Loaded<'e, 'd> {
     pub(crate) object: &'e InProcess,
     pub(in crate::engine) document: &'d InForce,
     pub(super) reserved: Option<u64>,
+    #[cfg(feature = "controller")]
+    pub(super) list_revision: Option<u64>,
 }
 
 impl Deref for Loaded<'_, '_> {
@@ -49,6 +56,15 @@ impl<'d> Loaded<'_, 'd> {
     pub(crate) fn for_ticket(self, id: Option<u64>, gateway: GatewayId) -> Self {
         Self {
             reserved: id.and_then(|id| self.tickets.reserved_room(id, gateway)),
+            ..self
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline(always)]
+    pub(crate) fn for_list_revision(self, list_revision: Option<u64>) -> Self {
+        Self {
+            list_revision,
             ..self
         }
     }
@@ -113,7 +129,7 @@ impl<'d> Loaded<'_, 'd> {
         maker: &impl RequestMaker,
         phase: Phase,
         name: &[u8],
-    ) -> Option<Self> {
+    ) -> Option<(Self, bool)> {
         let document = self.document;
         let engine = document.spec.engine();
         let binding = match engine.binding_position(maker.model(), phase) {
@@ -123,14 +139,16 @@ impl<'d> Loaded<'_, 'd> {
             found => found,
         };
         let Some(binding) = binding else {
-            return Some(self);
+            return Some((self, false));
         };
-        let named = document.named(binding, name).ok()?;
-        let named = named.and_then(|(named, _)| named);
-        Some(named.map_or(self, |named| Self {
+        let found = document.named(binding, name).ok()?;
+        let accepted = found.is_some();
+        let named = found.and_then(|(named, _)| named);
+        let deciding = named.map_or(self, |named| Self {
             document: named,
             ..self
-        }))
+        });
+        Some((deciding, accepted))
     }
 }
 
@@ -173,14 +191,21 @@ impl Loaded<'_, '_> {
             facts,
         };
         let spec = &self.document.spec;
-        cell.found_or_made(number, self.document.thread_keeps_under, workers, || {
-            self.object.made_of(spec, lent)
+        cell.found_or_made(number, self.document.thread_keeps_under, workers, |live| {
+            self.object.made_of(spec, lent, live)
         })
     }
 }
 
 impl InProcess {
-    fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
+    fn made_of(
+        &self,
+        spec: &AppliedSpec,
+        lent: LentList<'_>,
+        live: Option<&OnceLock<Arc<()>>>,
+    ) -> PoolMembers {
+        #[cfg(all(test, feature = "controller"))]
+        MADE_OF_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(
             lent.facts
                 .is_none_or(|facts| facts.len() == lent.workers.len()),
@@ -200,8 +225,15 @@ impl InProcess {
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
         let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
-        if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
-            records.set_summary(summary);
+        if let Some(live) = live.filter(|_| spec.engine().admitted().is_some()) {
+            members.live = OnceLock::from(Arc::clone(live.get_or_init(|| Arc::new(()))));
+        }
+        if let Some(records) = members.records.get_mut() {
+            if let Some(summary) = lent.cell.summary() {
+                records.set_summary(summary);
+            } else if let Some(decode_members) = lent.cell.standalone_members() {
+                records.set_decode_members(decode_members);
+            }
         }
         members
     }
@@ -217,7 +249,7 @@ impl InProcess {
         if number == 0 {
             return None;
         }
-        let make = || self.made_of(spec, lent);
+        let make = |live: Option<&OnceLock<Arc<()>>>| self.made_of(spec, lent, live);
         Some(
             lent.cell
                 .found_or_made(number, spec.held_base(), lent.workers, make),
@@ -242,4 +274,14 @@ impl InProcess {
         let document = self.in_force();
         self.under(&document).members_of(lent)
     }
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static MADE_OF_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_made_of_calls() -> usize {
+    MADE_OF_CALLS.with(|calls| calls.replace(0))
 }

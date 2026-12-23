@@ -487,7 +487,9 @@ fn check_edited_policy_intervals(
         edits.push(edit);
     }
 
-    let (gw_name, final_gw_page) = gateways[0];
+    let Some(&(gw_name, final_gw_page)) = gateways.first() else {
+        return;
+    };
     let count = edits.len();
     let mut intervals = Vec::with_capacity(count + 1);
     for interval_index in 0..=count {

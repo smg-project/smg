@@ -5,6 +5,8 @@ use std::{
 
 use super::{Claimed, Control, LanePool, LanePoolConfig};
 
+mod internal_invariants;
+
 struct Log {
     seen: Vec<u64>,
 }

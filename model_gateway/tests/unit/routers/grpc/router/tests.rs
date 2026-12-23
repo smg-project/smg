@@ -17,6 +17,7 @@ use smg_grpc_client::{common_proto as common, tokenspeed_proto as ts};
 use smg_worker::{
     identity::basic::{BasicWorker, ConnectionMode, RuntimeType},
     jobs::WorkerJobAsker,
+    worker::WorkerModels,
     workflow::WorkerKind,
 };
 use tokio::sync::oneshot;
@@ -49,6 +50,8 @@ use crate::{
         WorkerWorkflowData, WorkflowEngines,
     },
 };
+
+mod resolved_profile;
 
 /// A mode that does not serve an endpoint refuses it with the JSON error
 /// object under the endpoint's code, as the router trait's default does.
@@ -646,6 +649,117 @@ async fn a_tokenizer_registered_after_a_failed_load_clears_the_failure() {
         .await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(ctx.tokenizer_load_failures.get("m"), None);
+}
+
+#[tokio::test]
+async fn submit_tokenizer_job_loads_every_advertised_card_with_per_card_chat_template() {
+    let tokenizer_dir = hello_tokenizer_dir();
+    let path = tokenizer_dir.path().to_str().expect("utf-8 path");
+    let cfg_tpl = tokenizer_dir.path().join("cfg.jinja");
+    let worker_tpl = tokenizer_dir.path().join("worker.jinja");
+    let default_tpl = tokenizer_dir.path().join("default.jinja");
+    fs::write(&cfg_tpl, "from-config").expect("cfg template");
+    fs::write(&worker_tpl, "from-worker").expect("worker template");
+    fs::write(&default_tpl, "from-router").expect("default template");
+
+    let config = grpc_config(regular_routing_mode())
+        .chat_template(default_tpl.to_str().expect("utf-8 path"))
+        .build_unchecked();
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    ctx.worker_job_queue
+        .set(JobQueue::new(
+            JobQueueConfig::default(),
+            Arc::downgrade(&ctx),
+        ))
+        .ok();
+    ctx.workflow_engines
+        .set(WorkflowEngines::new(&ctx.router_config))
+        .ok();
+
+    let worker_tpl_str = worker_tpl.to_str().expect("utf-8 path");
+    let cfg_tpl_str = cfg_tpl.to_str().expect("utf-8 path");
+    let worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://worker-multi:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![
+                ModelCard::new("card-a").with_chat_template(worker_tpl_str),
+                ModelCard::new("card-b").with_chat_template(worker_tpl_str),
+            ])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    ctx.worker_registry
+        .register(worker.clone())
+        .expect("register multi-card worker");
+
+    let mut step = tokenizer_step_input(&ctx, &worker, &[("tokenizer_path", path)]);
+    step.data.config.models = WorkerModels::Multi(vec![
+        ModelCard::new("card-a").with_chat_template(cfg_tpl_str),
+        ModelCard::new("card-b"),
+    ]);
+    SubmitTokenizerJobStep
+        .execute(&mut step)
+        .await
+        .expect("multi-card step runs");
+
+    let fallback_worker = Arc::new(
+        BasicWorkerBuilder::new("grpc://worker-default-tpl:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .models(vec![ModelCard::new("card-c"), ModelCard::new("card-d")])
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    ctx.worker_registry
+        .register(fallback_worker.clone())
+        .expect("register fallback worker");
+    let mut fallback_step =
+        tokenizer_step_input(&ctx, &fallback_worker, &[("tokenizer_path", path)]);
+    SubmitTokenizerJobStep
+        .execute(&mut fallback_step)
+        .await
+        .expect("fallback step runs");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while ["card-a", "card-b", "card-c", "card-d"]
+        .iter()
+        .any(|model| !ctx.tokenizer_registry.contains(model))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "all card tokenizers did not load"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let messages = [json!({"role": "user", "content": "hello"})];
+    for (model, expected) in [
+        ("card-a", "from-config"),
+        ("card-b", "from-worker"),
+        ("card-c", "from-router"),
+        ("card-d", "from-router"),
+    ] {
+        let entry = ctx
+            .tokenizer_registry
+            .get_by_name(model)
+            .unwrap_or_else(|| panic!("missing tokenizer for {model}"));
+        assert!(ctx.worker_loaded_tokenizers.contains(&entry.id));
+        assert_eq!(
+            entry
+                .tokenizer
+                .apply_chat_template(&messages, Default::default())
+                .expect("chat template"),
+            expected,
+            "wrong template for {model}"
+        );
+    }
 }
 
 /// Two registrations of one model: while worker A's tokenizer load is in
@@ -1287,7 +1401,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     register_aliased_pd_workers(&ctx.worker_registry);
 
     let mut request = responses_request("model-alias");
-    let model_id =
+    let (model_id, _) =
         canonicalize_responses_request(&ctx.worker_registry, &mut request, "model-alias");
     assert_eq!(
         request.model, "canonical-model",
@@ -1300,7 +1414,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
 
     // The canonical ID is left alone, and costs no copy.
     let mut already_canonical = responses_request("canonical-model");
-    let model_id = canonicalize_responses_request(
+    let (model_id, _) = canonicalize_responses_request(
         &ctx.worker_registry,
         &mut already_canonical,
         "canonical-model",
@@ -1341,7 +1455,7 @@ async fn canonicalisation_rewrites_the_owned_request_in_place() {
             .as_deref()
             .expect("instructions")
             .as_ptr();
-        canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
+        let _ = canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
         let after = request
             .instructions
             .as_deref()
@@ -2690,6 +2804,107 @@ async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
 }
 
 #[tokio::test]
+async fn a_streamed_answer_under_grand_central_files_its_first_token_under_engine_selection() {
+    use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
+
+    use crate::routers::common::placement::tests::lending_engine_on;
+
+    let config = grpc_config(regular_routing_mode())
+        .policy(crate::config::PolicyConfig::cache_aware(
+            0.5, 32, 1.1, 0, 4096,
+        ))
+        .build_unchecked();
+    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+        MockTokenizer::new()
+            .with_chat_template(CHAT_TEMPLATE)
+            .expect("chat template")
+            .with_deferred_chat_ids((1..=64).collect())
+            .with_tokens(&[(TABLE_OUTPUT, TABLE_OUTPUT_ID)]),
+    );
+    ctx.tokenizer_registry
+        .load(
+            KNOWN_MODEL,
+            KNOWN_MODEL,
+            "mock",
+            || async move { Ok(tokenizer) },
+        )
+        .await
+        .expect("register tokenizer");
+    for _ in 0..2 {
+        let port = spawn_engine(vec![TABLE_OUTPUT_ID]).await;
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            WorkerType::Regular,
+            ModelCard::new(KNOWN_MODEL),
+        );
+    }
+    let document = config.policy_document().expect("policy document");
+    lending_engine_on(&ctx.policy_registry, &document, &ctx.worker_registry);
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let guard = metrics::set_default_local_recorder(&recorder);
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let prompt = "hello world repeated prompt tokens for cache aware tree match ".repeat(4);
+    for _ in 0..2 {
+        let body: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": KNOWN_MODEL, "stream": true,
+            "messages": [{"role": "user", "content": prompt}]
+        }))
+        .expect("chat request");
+        let response = router
+            .route_chat(None, &tenant_meta, Arc::new(body), KNOWN_MODEL)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+    }
+    let rendered = handle.render();
+    drop(guard);
+    let lines_of = |prefix: &str| -> Vec<&str> {
+        let mut lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+    assert_eq!(
+        lines_of("smg_cache_aware_policy_branch_total"),
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+        ],
+        "{rendered}"
+    );
+    assert_eq!(
+        lines_of("smg_selection_decisions_total"),
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "{rendered}"
+    );
+    assert_eq!(
+        lines_of("smg_selection_time_to_first_token_seconds_count"),
+        [
+            format!(
+                "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+                 selection=\"engine\",outcome=\"deepest_holder\"}} 1"
+            ),
+            format!(
+                "smg_selection_time_to_first_token_seconds_count{{model=\"{KNOWN_MODEL}\",\
+                 selection=\"engine\",outcome=\"miss\"}} 1"
+            ),
+        ],
+        "{rendered}"
+    );
+}
+
+#[tokio::test]
 async fn the_grpc_routers_of_one_context_hold_one_media_connector() {
     let ctx = grpc_ctx(regular_routing_mode()).await;
     let connector = |mode| {
@@ -2930,10 +3145,15 @@ async fn m31_flash_batching_follows_the_requested_alias() {
             ModelCard::new(canonical).with_alias(alias),
         );
         let router = GrpcRouter::new(&app, Mode::Regular).expect("router");
-        let (body, id) = router
-            .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
+        let (body, id, provider) = router
+            .chat_request_for_pipeline(
+                &TenantRequestMeta::new(TenantKey::new("test-tenant")),
+                Arc::new(chat_request(alias, true)),
+                alias,
+            )
             .expect("valid chat request");
-        let mut ctx = RequestContext::for_resolved_chat(body, None, id, router.shared_components);
+        let mut ctx =
+            RequestContext::for_resolved_chat(body, None, id, provider, router.shared_components);
         assert_eq!(ctx.chat_request_arc().model, canonical);
         ChatPreparationStage::new(&[])
             .prepare(&mut ctx)

@@ -730,6 +730,13 @@ fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
 }
 
 #[cfg(feature = "controller")]
+impl<G> Objects<G> {
+    pub(crate) fn lock_staged_for_test(&self) -> impl Drop + '_ {
+        self.staged.lock()
+    }
+}
+
+#[cfg(feature = "controller")]
 #[test]
 fn warm_all_collect_deduplicates_distinct_rings_sharing_a_non_fleet_subset() {
     let replica = Replica::new();
