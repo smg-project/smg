@@ -5,6 +5,7 @@ use kv_index::ChainIndexStats;
 use smg_worker::kv_events::{
     batch_rank,
     port::{BatchOutcome as SinkOutcome, KvCursor, KvEventSink},
+    MemberEnroll,
 };
 
 use super::*;
@@ -40,7 +41,10 @@ fn open_shared_two_ranks() -> (Arc<KvIndex>, Arc<OpenRow>, RowId, u32, u32) {
     let row = sink
         .open(Arc::clone(&index), "m", rank0_url, Some(0), Some(pending))
         .expect("intern rank 0");
-    assert!(!sink.enroll_member(engine, rank1_url, Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(engine, rank1_url, Some(1)),
+        MemberEnroll::Attached
+    );
     let rank0_id = index.worker_id(rank0_url).expect("rank 0 id");
     let rank1_id = index.worker_id(rank1_url).expect("rank 1 id");
     let (feed, id) = row.into_feed();

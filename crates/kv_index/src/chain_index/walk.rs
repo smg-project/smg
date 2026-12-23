@@ -76,8 +76,8 @@ impl ChainIndex {
 
     #[inline(never)]
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
-        let (root_id, key) = self.root_for_key(first);
-        let root = &self.roots[root_id as usize].run;
+        let (shard, key) = self.root_for_key(first);
+        let root = &self.roots[shard as usize].run;
         loop {
             let (window, version) = root.run.snapshot();
             let found = if window.children == NONE {
