@@ -125,6 +125,26 @@ impl Admitted {
 }
 
 impl Held {
+    pub(super) fn refresh_until(
+        &mut self,
+        key: Key,
+        now: u64,
+        (columns, floor): (&[SignalColumn], &AtomicU64),
+        (changed, url_faulted): (bool, bool),
+        payloads: &mut DeferredPayloads,
+    ) -> Option<(u64, bool)> {
+        if !changed && self.valid_through != 0 && now <= self.valid_through {
+            return Some((self.valid_through, false));
+        }
+        let planned = self.next_valid_through(now, columns);
+        if planned < floor.load(Relaxed) {
+            floor.store(planned, Release);
+        }
+        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
+        self.valid_through = planned;
+        Some((self.valid_through, reopened))
+    }
+
     pub(super) fn next_valid_through(&self, now: u64, columns: &[SignalColumn]) -> u64 {
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
@@ -135,22 +155,6 @@ impl Held {
             )
         });
         ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX)
-    }
-
-    pub(super) fn refresh_until(
-        &mut self,
-        key: Key,
-        now: u64,
-        columns: &[SignalColumn],
-        (changed, url_faulted): (bool, bool),
-        payloads: &mut DeferredPayloads,
-    ) -> Option<(u64, bool)> {
-        if !changed && self.valid_through != 0 && now <= self.valid_through {
-            return Some((self.valid_through, false));
-        }
-        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
-        self.valid_through = self.next_valid_through(now, columns);
-        Some((self.valid_through, reopened))
     }
 }
 
@@ -893,7 +897,7 @@ impl Since {
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
