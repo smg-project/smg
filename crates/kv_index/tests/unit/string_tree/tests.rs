@@ -11,6 +11,7 @@ use rand::{
 use tracing_test::traced_test;
 
 use super::*;
+use crate::common::LEAF_EVICTING;
 
 fn get_maintained_counts(tree: &Tree) -> HashMap<String, usize> {
     tree.tenant_char_count
@@ -5829,6 +5830,16 @@ impl Drop for ClearSplitHooksOnDrop {
     }
 }
 
+struct ClearExtendHookOnDrop;
+
+impl Drop for ClearExtendHookOnDrop {
+    fn drop(&mut self) {
+        BEFORE_EXTEND_PUBLISH_HOOK.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
 #[test]
 fn split_prefix_credit_before_parent_exposure_prevents_phantom_chars() {
     let tree = Arc::new(Tree::new());
@@ -6482,39 +6493,368 @@ fn prefix_extension_serializes_with_size_eviction_leaf_check() {
         assert_tenant_counts_match(&tree);
     }
 
+    for use_match_and_insert in [false, true] {
+        let tree = Tree::new();
+        let t1: TenantId = Arc::from("t1");
+        tree.insert_text("abc", "t1");
+        if use_match_and_insert {
+            tree.insert_text("abcxyz", "t2");
+        } else {
+            tree.insert_text("abc", "t2");
+        }
+        tree.insert_text("def", "t2");
+        let max_size = 6 + 2 * NODE_WEIGHT;
+        let abc = tree
+            .root
+            .children
+            .get(&'a')
+            .map(|entry| Arc::clone(entry.value()))
+            .expect("prefix `abc` must exist");
+
+        let writer_paused = Arc::new(AtomicBool::new(false));
+        let resume_writer = Arc::new(AtomicBool::new(false));
+        let evictor_done = Arc::new(AtomicBool::new(false));
+
+        let (waited_on_guard, kept_t1_during_pause) = thread::scope(|scope| {
+            let _resume_guard = SetFlagOnDrop(Arc::clone(&resume_writer));
+            let writer = {
+                let writer_paused = Arc::clone(&writer_paused);
+                let resume_writer = Arc::clone(&resume_writer);
+                let tree = &tree;
+                scope.spawn(move || {
+                    let _clear_hook = ClearExtendHookOnDrop;
+                    BEFORE_EXTEND_PUBLISH_HOOK.with(|cell| {
+                        *cell.borrow_mut() = Some(Box::new(move || {
+                            writer_paused.store(true, Ordering::Release);
+                            assert!(
+                                wait_until(|| resume_writer.load(Ordering::Acquire)),
+                                "timed out waiting to resume writer"
+                            );
+                        }));
+                    });
+                    if use_match_and_insert {
+                        tree.match_and_insert("abcxyz", "t1");
+                    } else {
+                        tree.insert_text("abcxyz", "t1");
+                    }
+                })
+            };
+
+            assert!(
+                wait_until(|| writer_paused.load(Ordering::Acquire)),
+                "use_match_and_insert={use_match_and_insert}: writer never paused after parent check"
+            );
+
+            let evictor = {
+                let evictor_done = Arc::clone(&evictor_done);
+                let tree = &tree;
+                scope.spawn(move || {
+                    let _done_guard = SetFlagOnDrop(evictor_done);
+                    tree.evict_tenant_by_size(max_size);
+                })
+            };
+
+            let waiting = |s: u32| s & LEAF_EVICTING != 0 && s & !LEAF_EVICTING != 0;
+            assert!(
+                wait_until(|| {
+                    waiting(abc.leaf_state.load(Ordering::Acquire))
+                        || evictor_done.load(Ordering::Acquire)
+                }),
+                "use_match_and_insert={use_match_and_insert}: evictor never reached prefix guard"
+            );
+            let waited = waiting(abc.leaf_state.load(Ordering::Acquire))
+                && !evictor_done.load(Ordering::Acquire);
+            let kept = abc.tenant_last_access_time.contains_key(&t1);
+            resume_writer.store(true, Ordering::Release);
+
+            writer.join().expect("writer panicked");
+            evictor.join().expect("evictor panicked");
+            (waited, kept)
+        });
+
+        assert!(
+            waited_on_guard,
+            "use_match_and_insert={use_match_and_insert}: evictor must wait for ExtendGuard through child publication"
+        );
+        assert!(
+            kept_t1_during_pause,
+            "use_match_and_insert={use_match_and_insert}: evictor must not strip `t1` while ExtendGuard is held"
+        );
+        assert_tenant_counts_match(&tree);
+        assert_eq!(tree.prefix_match_tenant("abcxyz", "t1"), "abcxyz");
+        assert_eq!(reachable_chars(&tree, "t1"), 6 + 2 * NODE_WEIGHT);
+        assert_eq!(reachable_chars(&tree, "t2"), 0);
+        assert!(
+            tree.total_char_size() <= max_size,
+            "use_match_and_insert={use_match_and_insert}: final total size must respect budget"
+        );
+    }
+}
+
+#[test]
+fn size_eviction_rechecks_budget_after_evict_guard_wait() {
     let tree = Tree::new();
     let t1: TenantId = Arc::from("t1");
+    let t3: TenantId = Arc::from("t3");
     tree.insert_text("abc", "t1");
     tree.insert_text("abc", "t2");
+    tree.insert_text("zzz", "t3");
+    tree.insert_text("yyy", "t3");
+    let max_size = 9 + 3 * NODE_WEIGHT;
     let abc = tree
         .root
         .children
         .get(&'a')
         .map(|entry| Arc::clone(entry.value()))
         .expect("prefix `abc` must exist");
+
+    let extender_paused = Arc::new(AtomicBool::new(false));
+    let resume_extender = Arc::new(AtomicBool::new(false));
+
     thread::scope(|scope| {
-        let extend = ExtendGuard::lock(&abc);
-        let tree = &tree;
-        let evictor = scope.spawn(move || {
-            tree.evict_tenant_by_size(3 + NODE_WEIGHT);
-        });
+        let _resume_guard = SetFlagOnDrop(Arc::clone(&resume_extender));
+        let extender = {
+            let extender_paused = Arc::clone(&extender_paused);
+            let resume_extender = Arc::clone(&resume_extender);
+            let tree = &tree;
+            scope.spawn(move || {
+                let _clear_hook = ClearExtendHookOnDrop;
+                BEFORE_EXTEND_PUBLISH_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        extender_paused.store(true, Ordering::Release);
+                        assert!(
+                            wait_until(|| resume_extender.load(Ordering::Acquire)),
+                            "timed out waiting to resume extender"
+                        );
+                    }));
+                });
+                tree.insert_text("abcxyz", "t2");
+            })
+        };
+
         assert!(
-            wait_until(|| abc.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING != 0),
-            "evictor never blocked on prefix leaf guard"
+            wait_until(|| extender_paused.load(Ordering::Acquire)),
+            "t2 extender never paused holding ExtendGuard on `abc`"
         );
+
+        let evictor = {
+            let tree = &tree;
+            scope.spawn(move || {
+                tree.evict_tenant_by_size(max_size);
+            })
+        };
+
         assert!(
-            abc.tenant_last_access_time.contains_key(&t1),
-            "evictor must not strip `t1` while ExtendGuard is held"
+            wait_until(|| {
+                let s = abc.leaf_state.load(Ordering::Acquire);
+                s & LEAF_EVICTING != 0 && s & !LEAF_EVICTING != 0
+            }),
+            "evictor never blocked waiting for EvictGuard on `abc`"
         );
-        let leaf = tree.make_leaf(&abc, "xyz", &intern_tenant("t1"), Naming::None);
-        abc.children.insert('x', leaf);
-        drop(extend);
+
+        // Bring total size within budget while the evictor is waiting on `EvictGuard`.
+        tree.remove_tenant_all(&t3);
+        resume_extender.store(true, Ordering::Release);
+
+        extender.join().expect("extender panicked");
         evictor.join().expect("evictor panicked");
     });
+
     assert_tenant_counts_match(&tree);
-    assert_eq!(tree.prefix_match_tenant("abcxyz", "t1"), "abcxyz");
-    assert_eq!(reachable_chars(&tree, "t1"), 6 + 2 * NODE_WEIGHT);
-    assert_eq!(reachable_chars(&tree, "t2"), 0);
+    assert_eq!(
+        tree.prefix_match_tenant("abc", "t1"),
+        "abc",
+        "evictor must not strip `t1` once total size is back within budget"
+    );
+    assert_eq!(reachable_chars(&tree, "t1"), 3 + NODE_WEIGHT);
+    assert_eq!(tree.tenant_char_size(&t1), 3 + NODE_WEIGHT);
+    assert_eq!(reachable_chars(&tree, "t2"), 6 + 2 * NODE_WEIGHT);
+    assert_eq!(reachable_chars(&tree, "t3"), 0);
+    assert_eq!(tree.total_char_size(), max_size);
+}
+
+#[test]
+fn merge_nodes_graft_serializes_with_size_eviction() {
+    // Merger-first: pause the graft under `ab` after acquiring `ExtendGuard` and verify eviction
+    // waits for child publication so `prefix_match_tenant("abcd", "t1")` keeps `"abcd"`.
+    let local = Tree::new();
+    let remote = Tree::new();
+    let t1: TenantId = Arc::from("t1");
+    // Seed remote before local `t2` so `merge_remote_tenants` on `ab` does not bump `t1` past `t2`.
+    remote.insert_text("ab", "t1");
+    remote.insert_text("abcd", "t1");
+    local.insert_text("ab", "t1");
+    local.insert_text("ab", "t2");
+    local.insert_text("xy", "t2");
+    let max_size = 4 + 2 * NODE_WEIGHT;
+    let ab = local
+        .root
+        .children
+        .get(&'a')
+        .map(|entry| Arc::clone(entry.value()))
+        .expect("prefix `ab` must exist");
+
+    let merger_paused = Arc::new(AtomicBool::new(false));
+    let resume_merger = Arc::new(AtomicBool::new(false));
+    let evictor_done = Arc::new(AtomicBool::new(false));
+
+    let waited_on_guard = thread::scope(|scope| {
+        let _resume_guard = SetFlagOnDrop(Arc::clone(&resume_merger));
+        let merger = {
+            let merger_paused = Arc::clone(&merger_paused);
+            let resume_merger = Arc::clone(&resume_merger);
+            let local = &local;
+            let remote = &remote;
+            scope.spawn(move || {
+                let _clear_hook = ClearExtendHookOnDrop;
+                BEFORE_EXTEND_PUBLISH_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        merger_paused.store(true, Ordering::Release);
+                        assert!(
+                            wait_until(|| resume_merger.load(Ordering::Acquire)),
+                            "timed out waiting to resume merger"
+                        );
+                    }));
+                });
+                local.merge_tree(remote);
+            })
+        };
+
+        assert!(
+            wait_until(|| merger_paused.load(Ordering::Acquire)),
+            "merger never paused before grafting `cd` under `ab`"
+        );
+
+        let evictor = {
+            let evictor_done = Arc::clone(&evictor_done);
+            let local = &local;
+            scope.spawn(move || {
+                let _done_guard = SetFlagOnDrop(evictor_done);
+                local.evict_tenant_by_size(max_size);
+            })
+        };
+
+        let waiting = |s: u32| s & LEAF_EVICTING != 0 && s & !LEAF_EVICTING != 0;
+        assert!(
+            wait_until(|| {
+                waiting(ab.leaf_state.load(Ordering::Acquire))
+                    || evictor_done.load(Ordering::Acquire)
+            }),
+            "evictor never reached `ab` leaf guard"
+        );
+        let waited =
+            waiting(ab.leaf_state.load(Ordering::Acquire)) && !evictor_done.load(Ordering::Acquire);
+        resume_merger.store(true, Ordering::Release);
+
+        merger.join().expect("merger panicked");
+        evictor.join().expect("evictor panicked");
+        waited
+    });
+
+    assert_tenant_counts_match(&local);
+    assert_eq!(
+        local.prefix_match_tenant("abcd", "t1"),
+        "abcd",
+        "eviction must not strip `t1` from `ab` while merge grafts `cd`"
+    );
+    assert!(
+        waited_on_guard,
+        "evictor must wait for `ab`'s ExtendGuard while merge grafts `cd`"
+    );
+    assert_eq!(reachable_chars(&local, "t1"), 4 + 2 * NODE_WEIGHT);
+    assert_eq!(reachable_chars(&local, "t2"), 0);
+    assert!(local.total_char_size() <= max_size);
+
+    // Evictor-first: pause eviction after the leaf check on `(ab, t1)` and verify merge waits for
+    // `EvictGuard` and then skips grafting `cd` once `t1` is stripped from `ab`.
+    let local = Tree::new();
+    let remote = Tree::new();
+    local.insert_text("ab", "t1");
+    local.insert_text("ab", "t2");
+    remote.insert_text("ab", "t1");
+    remote.insert_text("abcd", "t1");
+    let ab = local
+        .root
+        .children
+        .get(&'a')
+        .map(|entry| Arc::clone(entry.value()))
+        .expect("prefix `ab` must exist");
+
+    let evictor_paused = Arc::new(AtomicBool::new(false));
+    let resume_evictor = Arc::new(AtomicBool::new(false));
+    let merger_started = Arc::new(AtomicBool::new(false));
+    let merger_done = Arc::new(AtomicBool::new(false));
+
+    let finished_during_pause = thread::scope(|scope| {
+        let _resume_guard = SetFlagOnDrop(Arc::clone(&resume_evictor));
+        let evictor = {
+            let evictor_paused = Arc::clone(&evictor_paused);
+            let resume_evictor = Arc::clone(&resume_evictor);
+            let local = &local;
+            scope.spawn(move || {
+                let _clear_hook = ClearEvictHookOnDrop;
+                AFTER_EVICT_LEAF_CHECK_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        evictor_paused.store(true, Ordering::Release);
+                        assert!(
+                            wait_until(|| resume_evictor.load(Ordering::Acquire)),
+                            "timed out waiting to resume evictor"
+                        );
+                    }));
+                });
+                local.evict_tenant_by_size(2 + NODE_WEIGHT);
+            })
+        };
+
+        assert!(
+            wait_until(|| evictor_paused.load(Ordering::Acquire)),
+            "evictor never paused after leaf check on `ab`"
+        );
+
+        let merger = {
+            let merger_started = Arc::clone(&merger_started);
+            let merger_done = Arc::clone(&merger_done);
+            let local = &local;
+            let remote = &remote;
+            scope.spawn(move || {
+                let _done_guard = SetFlagOnDrop(merger_done);
+                merger_started.store(true, Ordering::Release);
+                local.merge_tree(remote);
+            })
+        };
+
+        assert!(
+            wait_until(|| merger_started.load(Ordering::Acquire)),
+            "merger thread never started"
+        );
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while !merger_done.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let finished = merger_done.load(Ordering::Acquire);
+        resume_evictor.store(true, Ordering::Release);
+
+        merger.join().expect("merger panicked");
+        evictor.join().expect("evictor panicked");
+        finished
+    });
+
+    assert!(
+        !finished_during_pause,
+        "merge must wait while eviction holds `ab`'s leaf guard"
+    );
+    assert_tenant_counts_match(&local);
+    assert_eq!(local.prefix_match_tenant("abcd", "t1"), "");
+    assert_eq!(
+        reachable_chars(&local, "t1"),
+        0,
+        "merge must not orphan `cd` for `t1` after `ab` loses `t1`"
+    );
+    assert_eq!(local.tenant_char_size(&t1), 0);
+    assert!(
+        ab.children.is_empty(),
+        "empty or orphaned child must not attach"
+    );
 }
 
 #[test]
