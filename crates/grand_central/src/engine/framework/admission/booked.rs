@@ -24,8 +24,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
+    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -1069,6 +1069,8 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1344,6 +1346,8 @@ impl Admitted {
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
         charged: Charged,
     ) -> (bool, bool) {
+        let mut payloads = DeferredPayloads::default();
+        let _defer = LoadDefer::enter(&mut payloads);
         let mut kept = self.bookings.of(key).lock();
         let booked = kept.record(key, || self.put_on(load_limits, part, pools, picked));
         let stored = if charged.any() {

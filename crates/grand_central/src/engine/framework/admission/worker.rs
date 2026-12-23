@@ -560,6 +560,7 @@ struct RecheckStep {
     cleared: u64,
     added: u64,
     deferred: bool,
+    reads_full: bool,
 }
 
 impl Since {
@@ -700,13 +701,12 @@ impl Since {
     /// thresholds before reading the tally. Sequential consistency forces one to see
     /// the other's write.
     ///
-    /// On a live `candidate.in_flight` member, newly published overload marks are
-    /// revalidated against current live load in [`Self::stabilize`]: `+free`
-    /// deltas from clearing CAS transitions are held until the follow-up
-    /// re-cross finishes so concurrent increments cannot observe transient free
-    /// capacity, newly set CAS marks are also revalidated, and the net bitmask
-    /// of cleared bits across iterations determines whether the latch opens and
-    /// owes a wake.
+    /// On a live `candidate.in_flight` member, [`Self::stabilize`] revalidates
+    /// overload marks against live load: clearing CAS `+free` deltas wait for
+    /// the follow-up re-cross so concurrent increments see no transient free
+    /// room, newly set CAS marks are revalidated, and enforced queue pools open
+    /// and wake when restored room flushes (or signal a sizing wake on a net
+    /// clear when not reading full); unenforced pools wake on any net clear.
     #[inline(always)]
     pub(super) fn judged(&self) -> bool {
         self.judged_with(true)
@@ -822,31 +822,34 @@ impl Since {
     fn crossed_with_pending(&self, pending: Option<&mut PendingFree<'_>>) -> u64 {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
-        let marks = loop {
-            let panicked_before = self.load.load_panicked.load(SeqCst);
-            let mut marks = 0;
-            let rules = load_limits.readings(&self.load);
-            for (at, (rule, stated)) in rules.enumerate() {
-                if rule.pool != self.pool || !rule.reads_sends() {
-                    continue;
-                }
-                // Read the stated part first. A restate drains the tally before publishing it.
-                let turn = self.load.restating.load(SeqCst);
-                let (held, cap) = stated.read();
-                #[cfg(test)]
-                super::tests::run_the_crossing_step();
-                let (held, added) = rule.live(&self.load, turn, held, stated);
-                for level in 0..entries.levels() {
-                    if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
-                        marks |= over_bit(at, level);
-                    }
-                }
-            }
-            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+        let mut marks = 0;
+        let rules = load_limits.readings(&self.load);
+        for (at, (rule, stated)) in rules.enumerate() {
+            if rule.pool != self.pool || !rule.reads_sends() {
                 continue;
             }
-            break marks;
-        };
+            // Read the stated part first. A restate drains the tally before publishing it.
+            let turn = self.load.restating.load(SeqCst);
+            let (held, cap) = stated.read();
+            #[cfg(test)]
+            super::tests::run_the_crossing_step();
+            let (held, added) = rule.live(&self.load, turn, held, stated);
+            for level in 0..entries.levels() {
+                if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
+                    marks |= over_bit(at, level);
+                }
+            }
+        }
+        if self.load.load_panicked.load(SeqCst) {
+            for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+                if rule.pool == self.pool
+                    && rule.terms.in_flight != 0.0
+                    && stated.read().1.is_finite()
+                {
+                    marks |= entries.every_level() * over_bit(at, 0);
+                }
+            }
+        }
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
         }
@@ -874,8 +877,9 @@ impl Since {
         newly_set
     }
 
-    /// A concurrent send may have seen the old mark and skipped its write; returns whether at least
-    /// one overload mark was net-cleared or restored capacity flushed.
+    /// A concurrent send may have seen the old mark and skipped its write; returns whether
+    /// restored capacity flushed, an unenforced pool net-cleared a mark, or a non-full sized pool
+    /// signaled a sizing wake on a net clear.
     #[cold]
     #[inline(never)]
     pub(super) fn rejudged(&self) -> bool {
@@ -916,33 +920,35 @@ impl Since {
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
-        loop {
+        let reads_full = loop {
             let step = self.rejudged_step(notify, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
-                break;
+                break step.reads_full;
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
+            let mut recheck_panicked = false;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
             {
                 recrossed = self.crossed_with_pending(Some(&mut pending));
                 net_cleared &= !recrossed;
+                recheck_panicked = !step.reads_full && self.load.load_panicked.load(SeqCst);
             }
-            if !live || (recrossed == 0 && step.added == 0) {
-                break;
+            if !live || (recrossed == 0 && step.added == 0 && !recheck_panicked) {
+                break step.reads_full;
             }
-        }
+        };
         let flushed = pending.flush();
-        if flushed
-            || (net_cleared != 0 && self.load_limits.enforced_queue_pools() & (1 << self.pool) == 0)
-        {
+        let enforced = self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0;
+        if flushed || (net_cleared != 0 && !enforced) {
             self.load_limits.latched();
             self.load_limits.owe();
             return true;
         }
-        false
+        // A net clear that reopened no level can still let a smaller sized ticket fit.
+        net_cleared != 0 && !reads_full && self.load_limits.resized(self.pool)
     }
 
     fn rejudged_step(
@@ -969,6 +975,7 @@ impl Since {
                         cleared: 0,
                         added: 0,
                         deferred: true,
+                        reads_full: true,
                     };
                 }
                 drop(room_guard);
@@ -1052,6 +1059,7 @@ impl Since {
                     cleared: 0,
                     added: 0,
                     deferred: false,
+                    reads_full,
                 };
             }
             #[cfg(test)]
@@ -1077,6 +1085,7 @@ impl Since {
                         cleared,
                         added,
                         deferred: false,
+                        reads_full,
                     };
                 }
                 Err(_) => continue,
