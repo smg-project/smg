@@ -135,12 +135,14 @@ fn all_finite_f32_dispatch(samples: &[f32]) -> bool {
 
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
-fn all_finite_f32_exact_block_avx2(block: &[f32], exp_mask: std::arch::x86_64::__m256i) -> bool {
+fn all_finite_f32_exact_block_avx2(block: &[f32]) -> bool {
     use std::arch::x86_64::{
-        __m256i, _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_max_epu32, _mm256_setzero_si256,
-        _mm256_testz_si256,
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_max_epu32, _mm256_set1_epi32,
+        _mm256_setzero_si256, _mm256_testz_si256,
     };
 
+    const EXP_MASK_BITS: i32 = 0x7f80_0000_u32 as i32;
+    let exp_mask = _mm256_set1_epi32(EXP_MASK_BITS);
     let mut acc0 = _mm256_setzero_si256();
     let mut acc1 = _mm256_setzero_si256();
     let mut acc2 = _mm256_setzero_si256();
@@ -188,7 +190,7 @@ fn all_finite_f32_avx2(samples: &[f32]) -> bool {
     let mut exact_mode = false;
     for block in samples.chunks(EARLY_EXIT_BLOCK) {
         if exact_mode {
-            if !all_finite_f32_exact_block_avx2(block, exp_mask) {
+            if !all_finite_f32_exact_block_avx2(block) {
                 return false;
             }
             continue;
@@ -227,7 +229,7 @@ fn all_finite_f32_avx2(samples: &[f32]) -> bool {
             exp_mask,
         );
         if _mm256_testz_si256(eq, eq) == 0 {
-            if !all_finite_f32_exact_block_avx2(block, exp_mask) {
+            if !all_finite_f32_exact_block_avx2(block) {
                 return false;
             }
             exact_mode = true;
@@ -419,6 +421,105 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn all_finite_f32_overflow_fallback_mixed_infinities_and_lengths_0_to_600() {
+        let check_all_roads = |buf: &[f32], want: bool, tag: &str| {
+            assert_eq!(all_finite_f32(buf), want, "all_finite_f32: {tag}");
+            assert_eq!(all_finite_f32_scalar(buf), want, "scalar: {tag}");
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(
+                all_finite_f32_compiled_avx2(buf),
+                want,
+                "compiled_avx2: {tag}"
+            );
+        };
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let before = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get);
+            assert!(all_finite_f32_compiled_avx2(&[1.0_f32; 7]));
+            assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - before, 0);
+            assert!(all_finite_f32_compiled_avx2(&[1.0_f32; 8]));
+            assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - before, 8);
+            if std::arch::is_x86_feature_detected!("avx2") {
+                let b2 = AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get);
+                assert!(all_finite_f32(&[1.0_f32; 7]));
+                assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - b2, 0);
+                assert!(all_finite_f32(&[1.0_f32; 8]));
+                assert_eq!(AVX2_SCANNED_SAMPLES.with(std::cell::Cell::get) - b2, 8);
+            }
+        }
+
+        // Finite inputs whose running vector sum overflows to ±inf must fall back to exact true.
+        for len in [16_usize, 64, 65, 4_096, 4_097, 8_192, 8_195] {
+            check_all_roads(&vec![f32::MAX; len], true, &format!("max_len={len}"));
+            check_all_roads(&vec![f32::MIN; len], true, &format!("min_len={len}"));
+            let mut half_max = vec![f32::MAX / 2.0; len];
+            check_all_roads(&half_max, true, &format!("half_max_len={len}"));
+            // Non-finite in the tail (including after exact_mode flips in block 0) must still fail.
+            half_max[len - 1] = f32::NAN;
+            check_all_roads(&half_max, false, &format!("half_max_tail_nan={len}"));
+        }
+
+        // Single-lane overflow in each of the 8 SIMD lanes while the other 7 stay zero.
+        for lane in 0..8_usize {
+            let mut buf = [0.0_f32; 128];
+            buf[lane] = f32::MAX;
+            buf[lane + 8] = f32::MAX;
+            buf[lane + 64] = f32::MAX;
+            check_all_roads(&buf, true, &format!("single_lane_overflow={lane}"));
+            buf[127] = f32::INFINITY;
+            check_all_roads(
+                &buf,
+                false,
+                &format!("single_lane_overflow_plus_inf={lane}"),
+            );
+        }
+
+        // Opposite infinities in the same lane sum to NaN; fallback must answer false.
+        for acc in 0..8_usize {
+            for lane in 0..8_usize {
+                let mut buf = [0.0_f32; 128];
+                buf[acc * 8 + lane] = f32::INFINITY;
+                buf[64 + acc * 8 + lane] = f32::NEG_INFINITY;
+                check_all_roads(&buf, false, &format!("opp_inf_acc={acc}_lane={lane}"));
+            }
+        }
+
+        // NaN with varied payloads/signs flanked by ±inf, plus subnormal-only octs.
+        for nan_bits in [0x7fc0_0000_u32, 0x7f80_0001, 0xff80_0001, 0xffff_ffff] {
+            let mut buf = [0.0_f32; 72];
+            buf[7] = f32::INFINITY;
+            buf[8] = f32::from_bits(nan_bits);
+            buf[9] = f32::NEG_INFINITY;
+            check_all_roads(&buf, false, &format!("nan_flanked={nan_bits:#010x}"));
+        }
+        let subnormals: Vec<f32> = (0..135)
+            .map(|i| match i % 3 {
+                0 => f32::from_bits(1),
+                1 => f32::from_bits(0x8000_0001),
+                _ => f32::from_bits(0x007f_ffff),
+            })
+            .collect();
+        check_all_roads(&subnormals, true, "subnormals");
+
+        // Exhaustive lengths 0..=600 with non-finite at every position across all roads.
+        for len in 0..=600_usize {
+            let mut buf = vec![0.25_f32; len];
+            check_all_roads(&buf, true, &format!("len={len}_finite"));
+            for pos in 0..len {
+                let bad = match pos % 3 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    _ => f32::NEG_INFINITY,
+                };
+                buf[pos] = bad;
+                check_all_roads(&buf, false, &format!("len={len}_pos={pos}"));
+                buf[pos] = 0.25;
             }
         }
     }
