@@ -2352,6 +2352,7 @@ impl Subscriber {
                 snapshot: None,
                 load: Some(record),
                 publisher_incarnation: self.incarnation,
+                replayed: false,
             };
             self.due.push_back((batch, sample.measured_at));
         }
@@ -2455,9 +2456,10 @@ impl Subscriber {
                 SnapshotPhase::None => {}
             }
             if let Some(encoded) = self.replay.pop_front() {
-                let Some(batch) = encoded.decode() else {
+                let Some(mut batch) = encoded.decode() else {
                     continue;
                 };
+                batch.replayed = true;
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 self.prefer_live = false;
                 return Some(self.emit(batch));
@@ -2830,7 +2832,7 @@ impl Relaying<'_> {
     /// The socket's rank wins over the payload's, as in the Python relay: it is what the gateway
     /// keys its cursors by.
     fn relay_from(&mut self, sequence: u64, decoded: Decoded, replayed: Option<PayloadDigest>) {
-        let (batch, undecodable) = match decoded {
+        let (mut batch, undecodable) = match decoded {
             Decoded::Batch(mut batch) => {
                 batch.dp_rank = Some(self.source.rank);
                 let mut event_id = self
@@ -2851,6 +2853,7 @@ impl Relaying<'_> {
                 true,
             ),
         };
+        batch.replayed = replayed.is_some();
         // Encoded off the lock, so the hold is only the push, the state's apply and the send.
         let encoded = EncodedBatch::new(&batch);
         let log_summary = {

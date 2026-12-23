@@ -63,6 +63,11 @@ message KvEventBatch {
   // subscribers clear old-life blocks instead of applying a new life's
   // batches onto them.
   uint64 publisher_incarnation = 9;
+  // True when the sender stored this batch or sends it again (a catch-up, the
+  // batches since a snapshot's cut, a refill, an engine replay): its timestamp
+  // is older than its send for a reason other than delivery, so a subscriber
+  // observes no lag for it. Unset from servicers that predate the field.
+  bool replayed = 10;
 }
 
 // The servicer's load record, attached to every KvEventBatch it streams so a

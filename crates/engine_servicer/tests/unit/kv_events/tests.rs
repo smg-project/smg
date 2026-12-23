@@ -1053,6 +1053,16 @@ async fn read_end(stream: &mut BoxStream<common::KvEventBatch>) {
         .is_none());
 }
 
+/// The next `count` batches as `(sequence, replayed)`.
+async fn marks(stream: &mut BoxStream<common::KvEventBatch>, count: usize) -> Vec<(u64, bool)> {
+    let mut seen = Vec::with_capacity(count);
+    for _ in 0..count {
+        let batch = read(stream).await;
+        seen.push((batch.sequence_number, batch.replayed));
+    }
+    seen
+}
+
 #[tokio::test]
 async fn history_serves_a_cursor_inside_the_window_then_live() {
     let mut lab = start_lab(100, false).await;
@@ -1075,6 +1085,30 @@ async fn history_serves_a_cursor_inside_the_window_then_live() {
     assert_eq!(read(&mut caught_up).await.sequence_number, 7);
     assert_eq!(read(&mut stream).await.sequence_number, 7);
     assert_eq!(lab.relay.counts().served_from_history, 2);
+}
+
+#[tokio::test]
+async fn a_window_served_from_zero_or_from_a_cursor_is_marked_replayed_and_live_batches_are_not() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    for sequence in 1..=3 {
+        lab.publish(sequence, &batch2).await;
+    }
+    wait_relayed(&lab.relay, 4).await;
+
+    let mut from_zero = lab.subscribe(0).expect("the whole window");
+    assert_eq!(
+        marks(&mut from_zero, 4).await,
+        [(0, true), (1, true), (2, true), (3, true)]
+    );
+    let mut resumed = lab.subscribe(1).expect("inside the window");
+    assert_eq!(marks(&mut resumed, 2).await, [(2, true), (3, true)]);
+
+    lab.publish(4, &batch2).await;
+    for stream in [&mut from_zero, &mut resumed] {
+        assert_eq!(marks(stream, 1).await, [(4, false)]);
+    }
 }
 
 #[tokio::test]
@@ -1934,6 +1968,45 @@ async fn a_first_subscriber_makes_an_empty_relay_ask_the_replay_again() {
 }
 
 #[tokio::test]
+async fn what_the_relay_takes_from_the_engines_replay_reaches_a_subscriber_marked_replayed() {
+    let mut lab = start_lab(100, true).await;
+    let batch2 = golden::bytes(golden::BATCH2);
+    let mut stream = lab.subscribe(0).expect("live, nothing held");
+    lab.answer_replay(
+        0,
+        &[
+            (1, batch2.clone()),
+            (2, batch2.clone()),
+            (3, batch2.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        marks(&mut stream, 3).await,
+        [(1, true), (2, true), (3, true)],
+        "the start replay"
+    );
+    lab.publish(4, &batch2).await;
+    assert_eq!(marks(&mut stream, 1).await, [(4, false)]);
+
+    lab.publish(7, &batch2).await;
+    lab.answer_replay(
+        5,
+        &[
+            (5, batch2.clone()),
+            (6, batch2.clone()),
+            (7, batch2.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        marks(&mut stream, 3).await,
+        [(5, true), (6, true), (7, false)],
+        "the replay gave 5 and 6, and 7 came live"
+    );
+}
+
+#[tokio::test]
 async fn a_start_replay_that_begins_past_the_publishers_start_marks_the_rest_unknown() {
     let mut lab = start_lab_without_replay_socket_yet().await;
     let (lab, replay_endpoint) = (&mut lab.0, lab.1);
@@ -2523,6 +2596,7 @@ fn synthetic_batch(seq: u64, blocks: i64) -> common::KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -2867,6 +2941,32 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
         (first_chunk.dp_rank, first_chunk.sequence_number),
         (Some(0), 170)
     );
+}
+
+#[tokio::test]
+async fn the_windows_since_a_snapshots_cut_are_marked_replayed() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    let _first = lab.subscribe(0).expect("a snapshot");
+    for seq in 101..=102 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    wait_relayed(&lab.relay, 2 + 200 + 2).await;
+    let mut late = lab.subscribe(0).expect("the same snapshot");
+    assert_eq!(lab.relay.counts().snapshots_built, 1);
+    loop {
+        let batch = read(&mut late).await;
+        assert!(!batch.replayed, "a chunk carries its own marker");
+        let chunk = batch.snapshot.expect("a chunk");
+        if chunk.index + 1 == chunk.count {
+            break;
+        }
+    }
+    assert_eq!(marks(&mut late, 2).await, [(101, true), (102, true)]);
+    lab.publish(0, 103, &store_payload(103.0, &[-103], None))
+        .await;
+    assert_eq!(marks(&mut late, 1).await, [(103, false)]);
 }
 
 /// A subscriber that goes away before its snapshot is ready leaves no work
@@ -5775,6 +5875,7 @@ async fn overdue_load_tick_runs_ahead_of_continuously_nonempty_live_receiver() {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
     let mut next_seq = 1_u64;
     for _ in 0..4 {
@@ -5852,6 +5953,7 @@ async fn slow_subscriber_sees_live_events_and_failure_between_overdue_heartbeat_
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     };
     emit_batch(&relay, &rank0_batch(1));
     emit_batch(&relay, &rank0_batch(2));

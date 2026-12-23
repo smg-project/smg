@@ -135,6 +135,100 @@ fn a_snapshot_chunk_publishes_no_event_lag() {
 }
 
 #[test]
+fn a_replayed_batch_publishes_no_event_lag() {
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (_host, sink) = opened(&f);
+        let mut replayed_batch = wide(1, 32);
+        replayed_batch.timestamp = STAMPED_AT;
+        replayed_batch.replayed = true;
+        assert_eq!(
+            sink.admit(f.row, 0, facts(1), &replayed_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(series.read("smg_kv_event_lag_seconds_count", &[]), None);
+        assert_eq!(
+            series.read("smg_kv_event_batches_total", &["disposition=\"applied\""]),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_event_blocks_total", &["op=\"stored\""]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(1.0));
+        assert_eq!(
+            series.read("smg_kv_event_apply_seconds_count", &[]),
+            Some(1.0)
+        );
+
+        let mut live_batch = wide(2, 32);
+        live_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, facts(2), &live_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_lag_seconds_count", &[]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(2.0));
+    });
+}
+
+#[test]
+fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_publishes_no_lag() {
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let series = Series::new();
+    metrics::with_local_recorder(&series.recorder, || {
+        let f = Fixture::single(Some(BLOCK_SIZE));
+        let (_host, sink) = opened(&f);
+        let life = |sequence, publisher_incarnation| BatchFacts {
+            publisher_incarnation,
+            ..facts(sequence)
+        };
+        assert_eq!(
+            sink.admit(f.row, 0, life(5, 7), &wide(1, 32)),
+            BatchOutcome::Applied
+        );
+
+        let mut replayed_batch = wide(2, 32);
+        replayed_batch.timestamp = STAMPED_AT;
+        replayed_batch.replayed = true;
+        assert_eq!(
+            sink.admit(f.row, 0, life(1, 8), &replayed_batch),
+            BatchOutcome::Applied
+        );
+        let restarts = &["reason=\"publisher_restart\""];
+        assert_eq!(
+            series.read("smg_kv_event_resyncs_total", restarts),
+            Some(1.0)
+        );
+        assert_eq!(
+            series.read("smg_kv_index_blocks", &[]),
+            Some(1.0),
+            "the new life's block: the old life's is gone"
+        );
+        assert_eq!(series.read("smg_kv_event_lag_seconds_count", &[]), None);
+
+        let mut live_batch = wide(3, 32);
+        live_batch.timestamp = STAMPED_AT;
+        assert_eq!(
+            sink.admit(f.row, 0, life(2, 8), &live_batch),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series.read("smg_kv_event_lag_seconds_count", &[]),
+            Some(1.0)
+        );
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(2.0));
+    });
+}
+
+#[test]
 fn a_stale_batch_and_a_gap_count_under_their_own_words() {
     let series = Series::new();
     metrics::with_local_recorder(&series.recorder, || {

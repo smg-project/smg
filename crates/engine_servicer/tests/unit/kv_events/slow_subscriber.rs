@@ -59,6 +59,7 @@ fn store_batch(
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -79,6 +80,7 @@ fn remove_batch(rank: i32, seq: u64, hashes: &[i64]) -> common::KvEventBatch {
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -249,7 +251,14 @@ async fn slow_subscriber_lagging_past_live_channel_only_recovers_via_history_ref
     }
 
     for expected in &burst {
-        assert_batch_eq(read(&mut slow).await, expected, &lab.relay);
+        assert_batch_eq(
+            read(&mut slow).await,
+            &common::KvEventBatch {
+                replayed: true,
+                ..expected.clone()
+            },
+            &lab.relay,
+        );
     }
     assert!(futures::poll!(slow.next()).is_pending());
 
@@ -377,7 +386,14 @@ async fn unpolled_slow_subscriber_within_history_is_refilled_from_sequence_zero(
     }
 
     for expected in &burst {
-        assert_batch_eq(read(&mut slow).await, expected, &lab.relay);
+        assert_batch_eq(
+            read(&mut slow).await,
+            &common::KvEventBatch {
+                replayed: true,
+                ..expected.clone()
+            },
+            &lab.relay,
+        );
     }
     assert!(futures::poll!(slow.next()).is_pending());
 

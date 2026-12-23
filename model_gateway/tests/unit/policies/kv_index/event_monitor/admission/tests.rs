@@ -76,6 +76,7 @@ fn batch(seq: u64, rank: Option<i32>, events: Vec<KvCacheEvent>) -> KvEventBatch
         snapshot: None,
         load: None,
         publisher_incarnation: 0,
+        replayed: false,
     }
 }
 
@@ -253,6 +254,108 @@ fn a_relay_snapshot_does_not_observe_event_lag() {
             series("smg_kv_event_lag_seconds_count{", &[worker]),
             Some(1.0),
             "only live batches should observe smg_kv_event_lag_seconds"
+        );
+    });
+}
+
+#[test]
+fn a_replayed_batch_does_not_observe_event_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let series = |name: &str, labels: &[&str]| -> Option<f64> {
+        handle
+            .render()
+            .lines()
+            .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+    let worker = "worker=\"grpc://w1:9000\"";
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        let mut replayed = batch(1, None, vec![stored(None, &[1, 2, 3])]);
+        replayed.timestamp = STAMPED_AT;
+        replayed.replayed = true;
+        assert_eq!(sim.feed(&replayed), BatchOutcome::Applied);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            None,
+            "replayed batches must not observe smg_kv_event_lag_seconds"
+        );
+        assert_eq!(
+            series(
+                "smg_kv_event_batches_total{",
+                &[worker, "disposition=\"applied\""]
+            ),
+            Some(1.0)
+        );
+
+        let mut live = batch(2, None, vec![stored(Some(3), &[4, 5])]);
+        live.timestamp = STAMPED_AT;
+        assert_eq!(sim.feed(&live), BatchOutcome::Applied);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 5);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            Some(1.0),
+            "only live batches should observe smg_kv_event_lag_seconds"
+        );
+    });
+}
+
+#[test]
+fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_observes_no_lag() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    const STAMPED_AT: f64 = 1_700_000_000.0;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let series = |name: &str, labels: &[&str]| -> Option<f64> {
+        handle
+            .render()
+            .lines()
+            .find(|line| line.starts_with(name) && labels.iter().all(|label| line.contains(label)))
+            .and_then(|line| line.rsplit(' ').next())
+            .and_then(|value| value.parse().ok())
+    };
+    let worker = "worker=\"grpc://w1:9000\"";
+    metrics::with_local_recorder(&recorder, || {
+        let mut sim = Sim::new();
+        let mut old_life = batch(5, None, vec![stored(None, &[1, 2, 3])]);
+        old_life.publisher_incarnation = 7;
+        assert_eq!(sim.feed(&old_life), BatchOutcome::Applied);
+
+        let mut replayed = batch(1, None, vec![stored(None, &[4, 5])]);
+        replayed.timestamp = STAMPED_AT;
+        replayed.publisher_incarnation = 8;
+        replayed.replayed = true;
+        assert_eq!(sim.feed(&replayed), BatchOutcome::Applied);
+        assert_eq!(
+            sim.indexer.worker_block_count(sim.worker),
+            2,
+            "the new life's two blocks: the old life's three are gone"
+        );
+        let restarts = &[worker, "reason=\"publisher_restart\""];
+        assert_eq!(series("smg_kv_event_resyncs_total{", restarts), Some(1.0));
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            None,
+            "a replayed batch of a new life must not observe smg_kv_event_lag_seconds"
+        );
+
+        let mut live = batch(2, None, vec![stored(Some(5), &[6])]);
+        live.timestamp = STAMPED_AT;
+        live.publisher_incarnation = 8;
+        assert_eq!(sim.feed(&live), BatchOutcome::Applied);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
+        assert_eq!(
+            series("smg_kv_event_lag_seconds_count{", &[worker]),
+            Some(1.0)
         );
     });
 }
@@ -967,6 +1070,7 @@ fn snapshot_chunks(
                 }),
                 load: None,
                 publisher_incarnation: 0,
+                replayed: false,
             }
         })
         .collect()

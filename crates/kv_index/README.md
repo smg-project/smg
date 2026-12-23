@@ -596,7 +596,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_event_batches_total{disposition}` | KV-event batches by disposition |
 | `smg_kv_event_gaps_total{outcome}` | Sequence gaps by settlement outcome |
 | `smg_kv_event_resyncs_total{reason}` | Stream rank resyncs by trigger reason |
-| `smg_kv_event_lag_seconds` | Event batch age when applied (omits relay snapshot chunks) |
+| `smg_kv_event_lag_seconds` | Event batch age when applied (omits relay snapshot chunks and replayed batches) |
 | `smg_kv_event_degraded_ranks` | Ranks currently marked degraded after an unreplayed gap |
 | `smg_kv_event_subscriptions_total` | Total KV-event stream subscriptions |
 | `smg_worker_stalled{reason}` | Active liveness veto on a worker (`unreachable`, `wedged`) |
