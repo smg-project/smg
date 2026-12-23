@@ -849,6 +849,25 @@ impl Since {
                 }
             }
         }
+        // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
+        // Match read_in_flight on expired Weak (no stabilize spin) without dropping worker Arc.
+        if self.load.load_panicked.load(SeqCst)
+            && observe_liveness(
+                self.load
+                    .live_worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.strong_count() != 0),
+            )
+        {
+            for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+                if rule.pool == self.pool
+                    && rule.terms.in_flight != 0.0
+                    && stated.read().1.is_finite()
+                {
+                    marks |= entries.every_level() * over_bit(at, 0);
+                }
+            }
+        }
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
         }
@@ -1247,6 +1266,14 @@ pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn
             );
         });
     }
+}
+
+/// Runs the step before the `&&` operand drops its temporaries, so a test sees any upgraded `Arc`.
+#[inline(always)]
+fn observe_liveness(live: bool) -> bool {
+    #[cfg(test)]
+    super::tests::load_panics::run_the_liveness_step();
+    live
 }
 
 #[cold]
