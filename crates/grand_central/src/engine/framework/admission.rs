@@ -416,7 +416,9 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
     }
 
-    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+    /// By unit: the sends in flight, the sends since the last restate, and the picks not sent.
+    #[inline(always)]
+    fn send_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[[f64; 3]; 3]> {
         if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
             return None;
         }
@@ -435,10 +437,31 @@ impl LoadLimitRule {
         }
         let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
         Some([
-            s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
-            s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
-            rem + (on.2 - sent.2).max(0) as f64,
+            [s.0 + u.0, s.1 + u.1, rem],
+            [sent.0 as f64, sent.1 as f64, sent.2 as f64],
+            [
+                (on.0 - sent.0).max(0) as f64,
+                (on.1 - sent.1).max(0) as f64,
+                (on.2 - sent.2).max(0) as f64,
+            ],
         ])
+    }
+
+    fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
+        let [flying, _, unsent] = self.send_units(load, turn, sends)?;
+        Some([
+            flying[0] + unsent[0],
+            flying[1] + unsent[1],
+            flying[2] + unsent[2],
+        ])
+    }
+
+    /// What the sends that ended since the last restate weigh: the fall that the next one reads.
+    fn ended_sends(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<f64> {
+        let [flying, since, _] = self.send_units(load, turn, sends)?;
+        let weighed =
+            |[requests, tokens, left]: [f64; 3]| self.weighed_units([requests, tokens, left, 0.0]);
+        Some(sends + weighed(since) - weighed(flying))
     }
 
     fn live(
@@ -472,15 +495,11 @@ impl LoadLimitRule {
         stated: &Stated,
         deferred: Option<&mut worker::DeferredPanics>,
     ) -> LiveSample {
-        let (base, [r, t, l], sends) = match self.live_units(load, turn, held.1) {
-            Some(units) => (
-                (stated.reported(), 0.0),
-                units,
-                Some(self.weighed_units([units[0], units[1], units[2], 0.0])),
-            ),
+        let (base, [r, t, l]) = match self.live_units(load, turn, held.1) {
+            Some(units) => ((stated.reported(), 0.0), units),
             None => {
                 let (requests, tokens, left) = load.on.read();
-                (held, [requests as f64, tokens as f64, left as f64], None)
+                (held, [requests as f64, tokens as f64, left as f64])
             }
         };
         let in_flight = (self.terms.in_flight != 0.0).then(|| {
@@ -492,7 +511,6 @@ impl LoadLimitRule {
             held: base,
             added,
             in_flight,
-            sends,
         }
     }
 
@@ -529,7 +547,6 @@ struct LiveSample {
     held: (f64, f64),
     added: f64,
     in_flight: Option<i64>,
-    sends: Option<f64>,
 }
 
 #[derive(Debug, Default)]
@@ -549,8 +566,6 @@ struct Stated {
     load: AtomicU64,
     sends: AtomicU64,
     reported: AtomicU64,
-    /// Minimum live send total already signalled by a live release since the last restate.
-    handled_sends: AtomicU64,
     /// Highest mark. Infinity prevents sends crossing a mark while the worker is uncounted.
     cap: AtomicU64,
     room: Option<Box<[AtomicU64]>>,
@@ -1071,7 +1086,6 @@ impl LoadLimits {
             load: AtomicU64::new(0.0_f64.to_bits()),
             sends: AtomicU64::new(0.0_f64.to_bits()),
             reported: AtomicU64::new(0.0_f64.to_bits()),
-            handled_sends: inf(),
             cap: inf(),
             room: rule
                 .reads_request()
@@ -1132,6 +1146,9 @@ pub(super) struct Since {
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
     handled_in_flight: AtomicI64,
+    /// The restate turn, and by rule what the sends weigh whose end a live release announced
+    /// in it.
+    handled_sends: Mutex<(u32, [f64; put_out::RULES])>,
 }
 
 /// Identifies the in-flight load counter a guard or membership observes: the shared
@@ -2079,6 +2096,7 @@ impl Held {
             let load = &since.load;
             let sized_pool = load_limits.sized_pool(pool);
             let was = load.over.load(SeqCst);
+            let last_turn = load.restating.load(SeqCst);
             let turn = worker::Turn::begin(&load.restating);
             let at = report
                 .filter(|(r, _)| r.row.source != SignalSource::None)
@@ -2086,13 +2104,11 @@ impl Held {
             load.report_at.store(at, SeqCst);
             let mut try_live = true;
             let prev_on = load.on.read();
-            let mut handled_sends = [f64::INFINITY; put_out::RULES];
-            if sized_pool {
-                for (slot, stated) in handled_sends.iter_mut().zip(&*load.stated) {
-                    *slot =
-                        f64::from_bits(stated.handled_sends.swap(f64::INFINITY.to_bits(), SeqCst));
-                }
-            }
+            let handled_sends = if sized_pool {
+                since.take_handled_sends(last_turn)
+            } else {
+                [0.0; put_out::RULES]
+            };
             let prev_in_flight = if sized_pool && load.live_worker.is_some() {
                 let mode = if try_live {
                     ReadMode::Restate
@@ -2125,8 +2141,7 @@ impl Held {
                     continue;
                 }
                 if at < prev_parts.len() {
-                    let prev_reported = stated.reported();
-                    prev_parts[at] = part.map(|(u, c, s)| (u, c, s, prev_reported));
+                    prev_parts[at] = *part;
                 }
                 *part = rule.part(
                     id,
@@ -2201,41 +2216,25 @@ impl Held {
                     let new_total = used + added;
                     let (more_room, genuine_drop) = match prev_parts[at] {
                         None => (new_total.is_finite(), false),
-                        Some((prev_used, prev_cap, prev_sends, prev_reported)) => {
+                        Some((prev_used, prev_cap, _)) => {
                             let prev_live = if rule.terms.in_flight == 0.0 {
                                 0.0
                             } else {
                                 live_count(prev_in_flight)
                             };
-                            let prev_total = if handled_sends[at].is_finite() {
-                                let prev_on_sends = rule.weighed_units([
+                            // Live releases announced the send ends of `handled_sends` and no
+                            // other fall: what the total fell beyond them is new here.
+                            let prev_total = prev_used
+                                + rule.weighed_units([
                                     prev_on.0 as f64,
                                     prev_on.1 as f64,
                                     prev_on.2 as f64,
-                                    0.0,
-                                ]);
-                                let new_on_sends = rule.weighed_units([
-                                    on.0 as f64,
-                                    on.1 as f64,
-                                    on.2 as f64,
-                                    0.0,
-                                ]);
-                                let prev_send_total = (prev_sends + prev_on_sends)
-                                    .min(handled_sends[at].max(sends + new_on_sends));
-                                prev_reported
-                                    + prev_send_total
-                                    + rule.weighed_units([0.0, 0.0, 0.0, prev_live])
-                            } else {
-                                prev_used
-                                    + rule.weighed_units([
-                                        prev_on.0 as f64,
-                                        prev_on.1 as f64,
-                                        prev_on.2 as f64,
-                                        prev_live,
-                                    ])
-                            };
-                            let more =
-                                cap - new_total > prev_cap - prev_total || new_total < prev_total;
+                                    prev_live,
+                                ])
+                                - handled_sends[at];
+                            // The two totals add the same weighted terms in different orders.
+                            let more = under(new_total + prev_cap, prev_total + cap, 0.0)
+                                || under(new_total, prev_total, 0.0);
                             let queue_rule = en
                                 && load_limits.queue_rules
                                     & (entries.every_level() * over_bit(at, 0))
@@ -2537,6 +2536,7 @@ impl Held {
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
                         handled_in_flight: AtomicI64::new(i64::MAX),
+                        handled_sends: Mutex::default(),
                     });
                     (since, None)
                 }
@@ -4442,10 +4442,10 @@ impl Admitted {
                     since.rejudged();
                     continue;
                 }
-                if since.load_limits.sized_pool(since.pool)
-                    && since.load_limits.counts_for_release(over)
-                    && !since.record_live_sends()
-                {
+                let sized = since.load_limits.sized_pool(since.pool)
+                    && since.load_limits.counts_for_release(over);
+                let ended = if sized { since.ended_sends() } else { None };
+                if sized && ended.is_none() {
                     since.rejudged();
                     continue;
                 }
@@ -4459,6 +4459,10 @@ impl Admitted {
                 if since.load_limits.counts_for_release(over) {
                     since.mark_sizing_dirty();
                     since.load_limits.resized(since.pool);
+                    // Stored behind the release: a refresh that fails above leaves the ends unsaid.
+                    if let Some(ended) = ended {
+                        since.store_handled_sends(ended);
+                    }
                 }
             }
         }

@@ -9100,7 +9100,37 @@ fn routine_sweep_does_not_replay_pre_park_sent_end_from_prev_on() {
 
 #[test]
 fn aged_pd_cross_order_refile_defers_open_prefill_request_scan_off_request_path() {
+    aged_pd_refile_defers_open_prefill_scan(false);
+}
+
+#[test]
+fn inline_reported_behind_aged_pd_refile_defers_open_prefill_request_scan() {
+    aged_pd_refile_defers_open_prefill_scan(true);
+}
+
+/// The wake that runs on a request's path behind the refile is `Tickets::reported` or
+/// `Tickets::woken`.
+fn aged_pd_refile_defers_open_prefill_scan(reported: bool) {
     use crate::engine::framework::admission::sizing::tests::count_member_scans;
+
+    struct Roomless<'a>(&'a InForce);
+
+    impl Rooms for Roomless<'_> {
+        type Room<'a>
+            = Arc<LoadLimits>
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, _: &str, _: &str, _: u8) -> Option<Self::Room<'a>> {
+            None
+        }
+        fn number(&self) -> u64 {
+            self.0.number()
+        }
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.0.unheld(admission, band, end, waited);
+        }
+    }
 
     let spec: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
@@ -9260,6 +9290,24 @@ fn aged_pd_cross_order_refile_defers_open_prefill_request_scan_off_request_path(
     );
     assert!(put_out(&wait_v).is_none());
 
+    let doc = engine.in_force();
+    let inline_scans = || {
+        let wake = || {
+            if reported {
+                engine.tickets.reported(&*doc, Instant::now());
+            } else {
+                engine.tickets.woken(&*doc, Instant::now());
+            }
+        };
+        count_member_scans(wake).1
+    };
+    assert_eq!(
+        inline_scans(),
+        0,
+        "a wake on a request's path must leave the aged open-pool scan to the off-path wake"
+    );
+    assert!(put_out(&wait_v).is_none());
+
     // Off-path wake runs the scan and keeps v_d alive because no open prefill fits 60 tokens.
     let ((), off_path_scans) = count_member_scans(|| engine.wake_tickets(Instant::now()));
     assert!(
@@ -9271,7 +9319,6 @@ fn aged_pd_cross_order_refile_defers_open_prefill_request_scan_off_request_path(
         "no open prefill worker satisfies 60 prompt tokens so v_d must not be evicted"
     );
 
-    let doc = engine.in_force();
     assert!(engine.tickets.give_up(h_aged.id, &*doc, Instant::now()));
 
     // Free p0 (room 100 > 60) while refilling decode 17/17 on p15: refile still skips scan, wake_tickets evicts v_d.
@@ -9300,6 +9347,15 @@ fn aged_pd_cross_order_refile_defers_open_prefill_request_scan_off_request_path(
         "cross-order refile must defer aged open-pool scan even when a prefill worker fits"
     );
     assert!(put_out(&wait_v).is_none());
+
+    assert_eq!(
+        inline_scans(),
+        0,
+        "a wake on a request's path must defer the aged open-pool scan even when a prefill fits"
+    );
+    assert!(put_out(&wait_v).is_none());
+    // A wake on a request's path that seeks no head keeps the order owed to the off-path wake.
+    engine.tickets.reported(&Roomless(&doc), Instant::now());
 
     engine.wake_tickets(Instant::now());
     assert!(
@@ -9431,7 +9487,8 @@ fn unrelated_prefill_restate_does_not_consume_aged_decode_only_eviction() {
     let doc = engine.in_force();
     let hook_ran = Arc::new(AtomicBool::new(false));
     let hook_ran_cb = Arc::clone(&hook_ran);
-    let aged_at = t0 + Duration::from_millis(20);
+    // Read behind `h`'s filing: a pause ahead of it cannot leave `h` under its threshold.
+    let aged_at = Instant::now() + Duration::from_millis(20);
     at_the_put_out_look(move || {
         hook_ran_cb.store(true, Ordering::SeqCst);
         let doc_cb = engine.in_force();
@@ -9447,4 +9504,353 @@ fn unrelated_prefill_restate_does_not_consume_aged_decode_only_eviction() {
 
     let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
     drop((v, wait_v));
+}
+
+/// A plain first-fit queue (-1), a preempting one (-4) and a preemptible one (-11) hold
+/// `adm_a` under `single`'s load limits.
+fn first_fit_put_out_spec(single: Value) -> PolicySpec {
+    serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm_a": {
+                "load_limits": { "single": single },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm_a" }
+        ]
+    }))
+    .expect("a first-fit spec with a preempting queue")
+}
+
+/// Under [`first_fit_put_out_spec`]: on worker `at` of `list`, or on any worker.
+fn place_first_fit(
+    engine: &'static InProcess,
+    list: &PublishedList,
+    at: Option<usize>,
+    (priority, tokens, max_output_tokens): (i32, usize, u32),
+) -> Result<Placement<'static>, Unplaced> {
+    let ids = [7_u32; 100];
+    let wanted = at.map(|at| list.workers()[at].url().to_owned());
+    let rule = |candidate: &dyn Worker| {
+        wanted
+            .as_deref()
+            .is_none_or(|wanted| candidate.url() == wanted)
+    };
+    let ask = PlaceRequest {
+        priority,
+        max_output_tokens,
+        prompt: Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        },
+        admits: Some(&rule),
+        ..PlaceRequest::of("model-a", WorkerLists::Single(list.lent()))
+    };
+    engine.place(&ask).map(Placement::kept)
+}
+
+#[test]
+fn report_retiring_a_send_behind_a_handled_send_end_rearms_the_parked_head() {
+    let spec = first_fit_put_out_spec(json!([{
+        "limit": 100,
+        "reopen_at_percent": 50,
+        "metrics": [{ "name": "sent.tokens" }]
+    }]));
+    let engine = in_flight::counting_hosted(&spec);
+    let single = PublishedList::new(side("single-later-send-retire", WorkerType::Regular, 2));
+    let place = |at, priority, tokens| place_first_fit(engine, &single, at, (priority, tokens, 0));
+
+    let stay = place(Some(0), -2, 30).expect("30 tokens booked on w0");
+    let (v, wait_v) = engine.preemptible(|| place(Some(0), -100, 40));
+    let (v, wait_v) = (v.expect("40-token victim on w0"), wait_v.expect("v listed"));
+    let mut sent_10 = place(Some(0), -2, 10).expect("10-token send on w0");
+    sent_10.sent(Side::Single);
+    engine.upkeep(Instant::now());
+
+    let doc = engine.in_force();
+    let room = doc.room("adm_a", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(t_block)) = place(None, -2, 50).map(|_| ()) else {
+        panic!("blocker must queue while both turns are out");
+    };
+
+    // A live release tells the 10-token send's end; a 30-token send then fills w0.
+    drop(sent_10);
+    room.unbook(FIRST);
+    let mut sent_30 = place(Some(0), 0, 30).expect("30-token send fills w0 to 100");
+    sent_30.sent(Side::Single);
+
+    let Err(Unplaced::Held(h)) = place(None, -5, 10).map(|_| ()) else {
+        panic!("head h must queue behind the blocker");
+    };
+    assert!(engine.tickets.give_up(t_block.id, &*doc, Instant::now()));
+    assert!(
+        put_out(&wait_v).is_none(),
+        "evicting 40 of 100 leaves 60 > 50: h parks with a turn out"
+    );
+
+    // A report retires the 30-token send: w0 falls to 70, and evicting 40 now leaves 30.
+    thread::sleep(Duration::from_millis(2));
+    let sampled = Instant::now();
+    let mut load = one_rank_load_reqs_only(0, 0.0, 0.0);
+    load.sampled_at = Some(sampled);
+    let loads =
+        LoadSnapshot::from_loads_for_test(vec![(single.workers()[0].url().to_owned(), load)]);
+    engine.admitted_loads(&loads, sampled);
+    assert!(
+        put_out(&wait_v).is_some(),
+        "no live release told the fall from 100 to 70: the restate must tell it and h evict v"
+    );
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((sent_30, stay, v, wait_v));
+}
+
+#[test]
+fn unchanged_sweep_behind_a_cancelled_weighted_booking_fabricates_no_release() {
+    unchanged_weighted_sweep_fabricates_no_release(false);
+}
+
+#[test]
+fn unchanged_sweep_behind_a_handled_weighted_send_end_fabricates_no_release() {
+    unchanged_weighted_sweep_fabricates_no_release(true);
+}
+
+/// At the sweep, w0 holds one sent token and a two-token booking: 0.1 + 0.2 + 0.3 by its rule.
+fn unchanged_weighted_sweep_fabricates_no_release(send_ends: bool) {
+    let spec = first_fit_put_out_spec(json!([{
+        "limit": 2.0,
+        "reopen_at_percent": 80,
+        "metrics": [
+            { "name": "sent.tokens", "multiplier": 0.1 },
+            { "name": "candidate.in_flight", "multiplier": 0.3 }
+        ]
+    }]));
+    let engine = in_flight::counting_hosted(&spec);
+    let name = if send_ends {
+        "single-weighted-send-end"
+    } else {
+        "single-weighted-unpick"
+    };
+    let single = PublishedList::new(side(name, WorkerType::Regular, 3));
+    let place = |at, priority, tokens| place_first_fit(engine, &single, at, (priority, tokens, 0));
+    let sent = |tokens| {
+        let mut sent = place(Some(0), -2, tokens).expect("a send on w0");
+        sent.sent(Side::Single);
+        sent
+    };
+
+    let sent_1 = sent(1);
+    let ending = send_ends.then(|| sent(6));
+    let fill_1 = place(Some(1), -2, 16).expect("w1 at 1.9");
+    let (v, wait_v) = engine.preemptible(|| place(Some(2), -100, 17));
+    let (v, wait_v) = (v.expect("victim fills w2"), wait_v.expect("v listed"));
+    engine.upkeep(Instant::now());
+
+    let pick_2 = place(Some(0), -2, 2).expect("2-token booking on w0");
+    if let Some(ending) = ending {
+        // A live release tells the six-token send's end.
+        drop(ending);
+    } else {
+        // A further booking is cancelled: its release tells no send's end.
+        drop(place(Some(0), -2, 1).expect("a further booking on w0"));
+    }
+
+    let doc = engine.in_force();
+    let room = doc.room("adm_a", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(t_block)) = place(None, -2, 15).map(|_| ()) else {
+        panic!("blocker must queue");
+    };
+    let Err(Unplaced::Held(h)) = place(None, -5, 12).map(|_| ()) else {
+        panic!("head h must queue behind the blocker");
+    };
+    room.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(engine.tickets.give_up(t_block.id, &*doc, Instant::now()));
+    assert!(put_out(&wait_v).is_none(), "h parks with a turn out");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+
+    engine.upkeep(Instant::now());
+    assert!(
+        put_out(&wait_v).is_none(),
+        "a sweep that finds w0 as the last look left it must tell no release"
+    );
+
+    let mut fill_1b = place(Some(1), 0, 1).expect("a send that fills w1");
+    fill_1b.sent(Side::Single);
+    room.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(
+        put_out(&wait_v).is_some(),
+        "control: a turn's release must evict v"
+    );
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((fill_1b, fill_1, pick_2, sent_1, v, wait_v));
+}
+
+#[test]
+fn failed_request_room_refresh_at_a_send_end_leaves_its_release_to_the_restate() {
+    use std::panic::panic_any;
+
+    use crate::engine::framework::admission::on_worker_load;
+
+    let spec = first_fit_put_out_spec(json!([{
+        "limit": 100,
+        "reopen_at_percent": 50,
+        "metrics": [
+            { "name": "sent.tokens" },
+            { "name": "candidate.in_flight" },
+            { "name": "request.max_output_tokens" }
+        ]
+    }]));
+    let engine = in_flight::counting_hosted(&spec);
+    let single = PublishedList::new(side("single-room-panic-end", WorkerType::Regular, 2));
+    let place = |at, priority, tokens, output| {
+        place_first_fit(engine, &single, at, (priority, tokens, output))
+    };
+
+    let (v, wait_v) = engine.preemptible(|| place(Some(0), -100, 70, 0));
+    let (v, wait_v) = (v.expect("70-token victim on w0"), wait_v.expect("v listed"));
+    let mut sent_20 = place(Some(0), -2, 20, 0).expect("20-token send on w0");
+    sent_20.sent(Side::Single);
+    let stay_1 = place(Some(1), -2, 95, 0).expect("95 tokens booked on w1");
+    engine.upkeep(Instant::now());
+
+    let doc = engine.in_force();
+    let room = doc.room("adm_a", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(t_block)) = place(None, -2, 5, 50).map(|_| ()) else {
+        panic!("blocker must queue");
+    };
+    let Err(Unplaced::Held(h)) = place(None, -5, 10, 10).map(|_| ()) else {
+        panic!("head h must queue behind the blocker");
+    };
+    room.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(engine.tickets.give_up(t_block.id, &*doc, Instant::now()));
+    assert!(put_out(&wait_v).is_none(), "h parks with a turn out");
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let w0_url = single.workers()[0].url().to_owned();
+    let _hook = on_worker_load(move |worker| {
+        if worker.url() == w0_url && armed_cb.load(Ordering::SeqCst) {
+            panic_any("w0's load read panics inside the request-room refresh");
+        }
+    });
+
+    // The 20-token send ends: the refresh's read panics, which closes w0 and tells no release.
+    drop(sent_20);
+    assert!(
+        put_out(&wait_v).is_none(),
+        "the failed refresh tells the waiters nothing"
+    );
+
+    armed.store(false, Ordering::SeqCst);
+    engine.upkeep(Instant::now());
+    assert!(
+        put_out(&wait_v).is_some(),
+        "no live release told the 20-token end: the restate that reads w0 at 71 must tell it"
+    );
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((stay_1, v, wait_v));
+}
+
+#[test]
+fn send_end_whose_stabilize_sets_another_mark_still_tells_its_release() {
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::tracking::Placed;
+
+    let spec = first_fit_put_out_spec(json!([
+        {
+            "limit": 100,
+            "reopen_at_percent": 50,
+            "metrics": [{ "name": "sent.tokens" }]
+        },
+        { "limit": 3, "metrics": [{ "name": "candidate.in_flight" }] }
+    ]));
+    let engine = in_flight::counting_hosted(&spec);
+    let raw = side("single-stabilize-sets-mark", WorkerType::Regular, 2);
+    let w0 = without_runtime_state(Arc::clone(&raw[0]));
+    let single = PublishedList::new(Arc::from([w0, Arc::clone(&raw[1])]));
+    let place = |at, priority, tokens| place_first_fit(engine, &single, at, (priority, tokens, 0));
+
+    let mut stay = place(Some(0), -2, 30).expect("30-token send on w0");
+    stay.sent(Side::Single);
+    let (v, wait_v) = engine.preemptible(|| place(Some(0), -100, 40));
+    let (v, wait_v) = (v.expect("40-token victim on w0"), wait_v.expect("v listed"));
+    let c1 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+    let mut sent_30 = place(Some(0), -2, 30).expect("30-token send fills w0 to 100");
+    sent_30.sent(Side::Single);
+    engine.upkeep(Instant::now());
+
+    let doc = engine.in_force();
+    let room = doc.room("adm_a", "model-a", FIRST).expect("room");
+    assert!(LoadLimits::book(&room, Part::default(), FIRST));
+    let Err(Unplaced::Held(t_block)) = place(None, -2, 50).map(|_| ()) else {
+        panic!("blocker must queue");
+    };
+    let Err(Unplaced::Held(h)) = place(None, -5, 10).map(|_| ()) else {
+        panic!("head h must queue behind the blocker");
+    };
+    assert!(engine.tickets.give_up(t_block.id, &*doc, Instant::now()));
+    assert!(
+        put_out(&wait_v).is_none(),
+        "evicting 40 of 100 leaves 60 > 50: h parks with a turn out"
+    );
+
+    // A guard that no observer sees takes w0 from 2 to 3 in flight; the 30-token send then ends.
+    let c2 = Placed::from(Arc::clone(&single.workers()[0])).guard(None);
+    drop(sent_30);
+    engine.wake_owed(&doc);
+    assert!(
+        put_out(&wait_v).is_some(),
+        "the pass that sets the in-flight mark must still tell the send's end: evicting v leaves 30"
+    );
+
+    room.unbook(FIRST);
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((c2, c1, stay, v, wait_v));
 }

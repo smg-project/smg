@@ -2411,7 +2411,7 @@ impl File {
         rooms: &'a R,
         now: Instant,
         (refresh, r): (bool, bool),
-        owed_only: bool,
+        (owed_only, scan_open): (bool, bool),
     ) -> Vec<DeferredSeek<R::Room<'a>>> {
         let mut deferred = Vec::new();
         if rooms.number() != locked.under {
@@ -2424,7 +2424,8 @@ impl File {
             }
             only
         } else {
-            if refresh {
+            // A pass that may not scan leaves the owed orders to the pass that may.
+            if refresh && scan_open {
                 let _ = locked.turned.take_deferred();
             }
             None
@@ -3187,11 +3188,12 @@ impl Tickets {
         room.owe();
     }
 
-    fn seek_all<R: Room>(&self, deferred: Vec<DeferredSeek<R>>, now: Instant) {
+    /// `scan_open` is for a caller off every request's path: see [`PutOut::OffPath`].
+    fn seek_all<R: Room>(&self, deferred: Vec<DeferredSeek<R>>, now: Instant, scan_open: bool) {
         for DeferredSeek(id, lent, room) in deferred {
             let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
             if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now, true);
+                self.seek_with(id, lent, &room, seeker, now, scan_open);
             }
         }
     }
@@ -3631,7 +3633,7 @@ impl Tickets {
             file.charged_here.release_all(gateway, rooms, now);
             File::leave_as_given_up((self, &mut file), (gone, Some(gateway)), rooms, now)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
         true
     }
 
@@ -3657,7 +3659,7 @@ impl Tickets {
             file.charged_here.release_all(gateway, rooms, now);
             File::leave_as_given_up((self, &mut file), (gone, None), rooms, now)
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
         true
     }
 
@@ -3840,26 +3842,28 @@ impl Tickets {
         }
         file.charged_here.applied(rooms, now);
         file.sized_again(rooms);
-        let _ = File::wake_all(locked, rooms, now, (true, false), false);
+        let _ = File::wake_all(locked, rooms, now, (true, false), (false, true));
         let file = &mut **locked;
         file.shrink_empty_held();
         file.spare_held.clear();
     }
 
+    /// Runs on a request's own path, as [`Self::woken`] does: neither scans an open pool.
     pub(crate) fn reported(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders_with(rooms, now, (true, true), false);
+        self.wake_orders_with(rooms, now, (true, true), (false, false));
     }
 
     pub(crate) fn woken(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders_with(rooms, now, (false, true), false);
+        self.wake_orders_with(rooms, now, (false, true), (false, false));
     }
 
     pub(crate) fn wake_deferred_orders(&self, rooms: &impl Rooms, now: Instant) {
-        self.wake_orders_with(rooms, now, (true, true), true);
+        self.wake_orders_with(rooms, now, (true, true), (true, true));
     }
 
+    /// For the pass behind a load snapshot, which no request waits on.
     pub(super) fn wake_orders(&self, rooms: &impl Rooms, now: Instant, flags: (bool, bool)) {
-        self.wake_orders_with(rooms, now, flags, false);
+        self.wake_orders_with(rooms, now, flags, (false, true));
     }
 
     fn wake_orders_with(
@@ -3867,7 +3871,7 @@ impl Tickets {
         rooms: &impl Rooms,
         now: Instant,
         flags: (bool, bool),
-        owed_only: bool,
+        (owed_only, scan_open): (bool, bool),
     ) {
         #[cfg(test)]
         tests::run_at_the_file();
@@ -3877,9 +3881,9 @@ impl Tickets {
                 let _ = file.turned.take_deferred();
                 return;
             }
-            File::wake_all(&mut file, rooms, now, flags, owed_only)
+            File::wake_all(&mut file, rooms, now, flags, (owed_only, scan_open))
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, scan_open);
     }
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
@@ -3948,7 +3952,8 @@ impl Tickets {
                 ((end, ticket.waiter.deadline), ticket)
             });
             let mut deferred = drain_left((self, &mut file), gone, (rooms, now));
-            for seek in File::wake_all(&mut file, rooms, now, (true, rooms.take_owed()), false) {
+            let flags = (true, rooms.take_owed());
+            for seek in File::wake_all(&mut file, rooms, now, flags, (false, true)) {
                 if !deferred
                     .iter()
                     .any(|DeferredSeek(d_id, _, _)| *d_id == seek.0)
@@ -3963,7 +3968,7 @@ impl Tickets {
             }
             deferred
         };
-        self.seek_all(deferred, now);
+        self.seek_all(deferred, now, true);
     }
 
     pub(crate) fn waiting(&self) -> Vec<(Arc<str>, u32)> {

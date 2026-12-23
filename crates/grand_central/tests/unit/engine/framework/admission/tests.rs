@@ -4921,3 +4921,44 @@ fn equal_size_dispatch_conversion_race_wakes_first_fit_waiter_without_preempt_re
         "equal-size conversion must not set the preemption release flag"
     );
 }
+
+#[test]
+fn handled_sends_keep_the_most_of_their_turn_and_drop_an_earlier_turns_sample() {
+    let t0 = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let room = room_holding(
+        COUNT_ONLY,
+        move |_| {
+            vec![load_limit(
+                &[(CostTerm::SentTokens, 1.0)],
+                100.0,
+                Some(&tally),
+            )]
+        },
+        1,
+    );
+    room.staffed(&room.loads(&[(0, 0)], t0), t0);
+    let since = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    let each = |ended| [ended; super::put_out::RULES];
+
+    // A restate that ends turn 6 opens turn 8.
+    let _ = since.take_handled_sends(6);
+    since.store_handled_sends((8, each(3.0)));
+    since.store_handled_sends((8, each(2.0)));
+    since.store_handled_sends((6, each(9.0)));
+    assert_eq!(
+        since.take_handled_sends(8),
+        each(3.0),
+        "the most that turn 8 announced, and nothing of the sample read in turn 6"
+    );
+
+    since.store_handled_sends((8, each(9.0)));
+    assert_eq!(
+        since.take_handled_sends(10),
+        each(0.0),
+        "a sample read ahead of the restate is dropped behind it"
+    );
+}

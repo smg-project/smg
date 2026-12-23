@@ -284,22 +284,6 @@ impl Stated {
         let slot = self.room.as_deref().and_then(|r| r.get(level));
         slot.map_or(f64::INFINITY, |r| f64::from_bits(r.load(Acquire)))
     }
-
-    pub(super) fn record_handled_sends(&self, total: f64) {
-        if !total.is_finite() {
-            return;
-        }
-        let mut cur = self.handled_sends.load(SeqCst);
-        while total < f64::from_bits(cur) {
-            match self
-                .handled_sends
-                .compare_exchange_weak(cur, total.to_bits(), SeqCst, SeqCst)
-            {
-                Ok(_) => return,
-                Err(next) => cur = next,
-            }
-        }
-    }
 }
 
 impl LoadLimits {
@@ -857,32 +841,44 @@ impl Since {
         }
     }
 
-    pub(super) fn record_live_sends(&self) -> bool {
+    /// The restate turn and what each rule's ended sends weigh in it. `None` while a restate
+    /// is under way, and on a pool that sizes no ticket.
+    pub(super) fn ended_sends(&self) -> Option<(u32, [f64; super::put_out::RULES])> {
         let turn = self.load.restating.load(SeqCst);
-        if turn & 1 != 0 {
-            return false;
+        if turn & 1 != 0 || !self.load_limits.sized_pool(self.pool) {
+            return None;
         }
-        let mut totals = [f64::INFINITY; super::put_out::RULES];
-        for (slot, (rule, stated)) in totals.iter_mut().zip(self.load_limits.readings(&self.load)) {
-            if rule.pool != self.pool || !rule.reads_sends() {
-                continue;
-            }
-            let (held, _) = stated.read();
-            if let Some([r, t, l]) = rule.live_units(&self.load, turn, held.1) {
-                *slot = rule.weighed_units([r, t, l, 0.0]);
+        let mut ended = [0.0; super::put_out::RULES];
+        for (slot, (rule, stated)) in ended.iter_mut().zip(self.load_limits.readings(&self.load)) {
+            if rule.pool == self.pool {
+                let ((_, sends), _) = stated.read();
+                *slot = rule.ended_sends(&self.load, turn, sends).unwrap_or(0.0);
             }
         }
-        if self.load.restating.load(SeqCst) != turn {
-            return false;
-        }
-        self.store_handled_sends(&totals);
-        true
+        (self.load.restating.load(SeqCst) == turn).then_some((turn, ended))
     }
 
-    fn store_handled_sends(&self, totals: &[f64; super::put_out::RULES]) {
-        for (&total, stated) in totals.iter().zip(&*self.load.stated) {
-            stated.record_handled_sends(total);
+    /// Call behind the release that announces `ended`, read ahead of it: the next restate
+    /// then releases none of these ends again. A sample of an earlier turn is dropped.
+    pub(super) fn store_handled_sends(&self, (turn, ended): (u32, [f64; super::put_out::RULES])) {
+        let mut handled = self.handled_sends.lock();
+        if handled.0 == turn {
+            for (most, ended) in handled.1.iter_mut().zip(ended) {
+                *most = most.max(ended);
+            }
         }
+    }
+
+    /// What `turn`, the restate turn that just ended, announced; the next turn starts at zero.
+    pub(super) fn take_handled_sends(&self, turn: u32) -> [f64; super::put_out::RULES] {
+        let mut handled = self.handled_sends.lock();
+        let ended = if handled.0 == turn {
+            handled.1
+        } else {
+            [0.0; super::put_out::RULES]
+        };
+        *handled = (turn.wrapping_add(2), [0.0; super::put_out::RULES]);
+        ended
     }
 
     pub(super) fn has_sends(&self) -> bool {
@@ -1012,13 +1008,13 @@ impl Since {
         let mut panics = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
-        let mut notify = mode;
         let mut deferred = false;
         let mut sampled = i64::MAX;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, is_release, &mut pending, &mut panics);
-            notify = Stabilize::Fit;
+            // Every step keeps the mode: the one that moves no mark tells the waiters, and
+            // it ends the loop, so a step that only sets a mark does not use the word up.
+            let step = self.rejudged_step(mode, &mut pending, &mut panics);
             if step.deferred {
                 deferred = true;
                 break;
@@ -1056,8 +1052,12 @@ impl Since {
                     .load_limits
                     .counts_for_release(self.load.over.load(SeqCst)))
         {
+            let ended = if is_release { self.ended_sends() } else { None };
             self.load_limits.latched();
             self.load_limits.owe();
+            if let Some(ended) = ended {
+                self.store_handled_sends(ended);
+            }
             return true;
         }
         false
@@ -1065,13 +1065,13 @@ impl Since {
 
     fn rejudged_step(
         &self,
-        notify_resized: Stabilize,
-        defer_as_release: bool,
+        mode: Stabilize,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
     ) -> RecheckStep {
         let load_limits = &*self.load_limits;
         let entries = &load_limits.hold.entries;
+        let defer_as_release = matches!(mode, Stabilize::Release);
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
@@ -1103,7 +1103,6 @@ impl Since {
             let was = self.load.over.load(SeqCst);
             let mut next = was;
             let mut in_flight = i64::MAX;
-            let mut sends_totals = [f64::INFINITY; super::put_out::RULES];
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
             let rules = load_limits.readings(&self.load);
@@ -1124,9 +1123,6 @@ impl Since {
                     );
                     if let Some(s) = sample.in_flight {
                         in_flight = s;
-                    }
-                    if let Some(total) = sample.sends {
-                        sends_totals[at] = total;
                     }
                     (sample.held, sample.added)
                 } else {
@@ -1186,13 +1182,14 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if defer_as_release && !reads_full && counts {
-                    self.store_handled_sends(&sends_totals);
-                }
                 if !reads_full && counts {
-                    match notify_resized {
+                    match mode {
                         Stabilize::Release => {
+                            let ended = self.ended_sends();
                             let _ = load_limits.resized(self.pool);
+                            if let Some(ended) = ended {
+                                self.store_handled_sends(ended);
+                            }
                         }
                         Stabilize::WakeSized => {
                             let _ = load_limits.wake_sized(self.pool);
@@ -1211,9 +1208,6 @@ impl Since {
             super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
-                    if defer_as_release && !reads_full && counts {
-                        self.store_handled_sends(&sends_totals);
-                    }
                     load_limits.moved_over(was, next);
                     self.mark_sizing_dirty();
                     let added = next & !was;
@@ -1285,7 +1279,6 @@ impl Since {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
             stated.sends.store(0.0_f64.to_bits(), SeqCst);
             stated.reported.store(0.0_f64.to_bits(), SeqCst);
-            stated.handled_sends.store(f64::INFINITY.to_bits(), SeqCst);
             stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
             if let Some(room) = stated.room.as_deref() {
                 for slot in room {
@@ -1301,6 +1294,7 @@ impl Since {
         self.load.rejudge_release.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
         self.handled_in_flight.store(i64::MAX, SeqCst);
+        self.handled_sends.lock().1 = [0.0; super::put_out::RULES];
         self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
         self.memberships.store(2, SeqCst);
     }

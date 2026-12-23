@@ -3624,7 +3624,7 @@ fn delayed_wake_all_does_not_reclaim_head_parked_in_turns_out_by_inline_seek() {
     let _ = tickets.file.lock().leave(hp);
     let delayed = {
         let mut f = tickets.file.lock();
-        File::wake_all(&mut f, &rooms, now, (false, false), false)
+        File::wake_all(&mut f, &rooms, now, (false, false), (false, true))
     };
     assert_eq!(delayed.len(), 1, "wake_all collected promoted head");
 
@@ -3634,7 +3634,7 @@ fn delayed_wake_all_does_not_reclaim_head_parked_in_turns_out_by_inline_seek() {
 
     // A new booking closes the pool without any release; the delayed wake must not reclaim head.
     evict.set(true);
-    tickets.seek_all(delayed, now);
+    tickets.seek_all(delayed, now, true);
     assert_eq!(
         calls.get(),
         1,
