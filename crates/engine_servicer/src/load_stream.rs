@@ -15,9 +15,9 @@ use tonic::Status;
 
 use crate::{
     kv_events::{
-        add_queue_age, engine_dead, engine_not_alive, is_engine_dead, unix_seconds, LoadFromState,
-        LoadSample, LoadSource, RankClock, RankLoads, DEFAULT_HEARTBEAT_BACKOFF,
-        DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
+        add_queue_age, engine_dead, engine_not_alive, is_engine_dead, unix_seconds,
+        yield_for_flush, LoadFromState, LoadSample, LoadSource, RankClock, RankLoads,
+        DEFAULT_HEARTBEAT_BACKOFF, DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LOAD_TICK,
     },
     BoxStream,
 };
@@ -105,6 +105,7 @@ struct LoadRecordStream {
     last_read: Option<(Instant, u64)>,
     read_by: Instant,
     sample: u64,
+    yield_before_next: bool,
 }
 
 impl LoadRecordStream {
@@ -120,6 +121,7 @@ impl LoadRecordStream {
             last_read: None,
             read_by: Instant::now(),
             sample: 0,
+            yield_before_next: false,
         }
     }
 
@@ -180,12 +182,17 @@ impl LoadRecordStream {
     }
 
     async fn next(&mut self) -> Option<Result<common::KvEventBatch, Status>> {
+        if self.yield_before_next {
+            self.yield_before_next = false;
+            yield_for_flush().await;
+        }
         loop {
             if is_engine_dead(self.engine_closed.as_ref()) {
                 return Some(Err(engine_not_alive()));
             }
             if let Some((mut batch, measured_at)) = self.pending.pop_front() {
                 add_queue_age(&mut batch, measured_at);
+                self.yield_before_next = batch.load.is_some();
                 return Some(Ok(batch));
             }
             if let Some((read_at, seen)) = self.last_read {

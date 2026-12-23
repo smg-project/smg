@@ -492,31 +492,59 @@ fn multi_shard_group_capped_deepest_matches_reference() {
         chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut cap6_lo);
     });
 
-    let mut draw_checked = false;
-    let mut probe = Vec::with_capacity(6);
-    chain_idx.deepest_into(
-        &request,
-        4,
-        &all_mask,
-        6,
-        &mut |n| {
-            if !draw_checked {
-                draw_checked = true;
-                let (tx, rx) = mpsc::channel();
-                let bg = Arc::clone(&chain_idx);
-                let handle = std::thread::spawn(move || {
-                    bg.groups().remove(u32::MAX);
-                    let _ = tx.send(());
-                });
-                rx.recv_timeout(Duration::from_secs(2))
-                    .expect("group read lock still held during tie-breaking draw");
-                handle.join().unwrap();
-            }
-            n - 1
-        },
-        &mut probe,
+    let check_unlocked = |idx: &Arc<KvIndex>| {
+        let (tx, rx) = mpsc::channel();
+        let bg = Arc::clone(idx);
+        let h = std::thread::spawn(move || _ = (bg.groups().remove(u32::MAX), tx.send(())));
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("group read lock still held during tie-breaking draw");
+        h.join().unwrap();
+    };
+    let (mut draw_checked, mut probe) = (0usize, Vec::with_capacity(6));
+    let mut chk1 = |n: u32| {
+        draw_checked += 1;
+        check_unlocked(&chain_idx);
+        n - 1
+    };
+    chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut chk1, &mut probe);
+    assert!(draw_checked > 0);
+
+    let r3 = Arc::new(KvIndex::chain());
+    let r3_blocks = chain(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
+    let r3_req: Vec<u64> = r3_blocks.iter().map(|b| b.content_hash.0).collect();
+    let r3_pairs: Vec<_> = r3_blocks
+        .iter()
+        .map(|b| (b.seq_hash, b.content_hash))
+        .collect();
+    let r3_ids: Vec<u32> = (0..=SHARD_BAND)
+        .map(|at| r3.intern_worker(&format!("grpc://r3-{at}")).unwrap())
+        .collect();
+    let (wa, wb) = (r3_ids[0], r3_ids[SHARD_BAND]);
+    assert!(wa < SHARD_WORKERS as u32 && wb >= SHARD_WORKERS as u32);
+    for w in [wa, wb] {
+        store(&r3, w, &r3_blocks);
+        let view = r3.groups().get_or_create(w);
+        view.learn(1, Some(GroupKind::State), 0);
+        view.main_stored(None, &r3_pairs);
+        view.group_stored(1, &[r3_blocks[0].seq_hash]);
+    }
+    let (mut r3_draws, mut r3_out) = (0usize, Vec::with_capacity(1));
+    let mut chk3 = |n: u32| {
+        r3_draws += 1;
+        check_unlocked(&r3);
+        assert_eq!(n, 2);
+        0
+    };
+    r3.deepest_into(&r3_req, 4, &naming(&[wa, wb]), 1, &mut chk3, &mut r3_out);
+    assert_eq!(
+        (
+            DEEPEST_STATS.get().rounds,
+            r3_draws,
+            r3_out.len(),
+            r3_out[0].1
+        ),
+        (3, 2, 1, 1)
     );
-    assert!(draw_checked);
 
     let mut raw_scores = Vec::new();
     chain_idx.score_into(&contents, false, |w, d| raw_scores.push((w, d)));
@@ -1075,46 +1103,41 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         "mixed cap=4 shard 0 won {mix_s0}/2000"
     );
 
-    let chain_idx = KvIndex::chain();
-    let ref_idx = KvIndex::reference();
-    let (mut c_ids, mut r_ids) = (Vec::new(), Vec::new());
-    let (mut c_names, mut r_names) = (BTreeMap::new(), BTreeMap::new());
+    let (chain_idx, ref_idx) = (KvIndex::chain(), KvIndex::reference());
+    let (mut c_ids, mut r_ids, mut c_names) = (Vec::new(), Vec::new(), BTreeMap::new());
     for at in 0..72usize {
         let name = format!("grpc://cmp-{at}");
-        let cid = chain_idx.intern_worker(&name).unwrap();
-        let rid = ref_idx.intern_worker(&name).unwrap();
+        let (cid, rid) = (
+            chain_idx.intern_worker(&name).unwrap(),
+            ref_idx.intern_worker(&name).unwrap(),
+        );
         let d = match at {
             0 | 9 => 5,
             1..=3 | 10 => 4,
             _ if at % 7 == 0 => 3,
             _ => 2,
         };
-        let (mut cwb, mut rwb) = (WorkerBlocks::default(), WorkerBlocks::default());
-        chain_idx
-            .apply_stored(cid, &blocks[..d], None, &mut cwb)
-            .unwrap();
-        ref_idx
-            .apply_stored(rid, &blocks[..d], None, &mut rwb)
-            .unwrap();
+        store(&chain_idx, cid, &blocks[..d]);
+        store(&ref_idx, rid, &blocks[..d]);
         c_ids.push(cid);
         r_ids.push(rid);
-        c_names.insert(cid, (name.clone(), d as u32));
-        r_names.insert(rid, (name, d as u32));
+        c_names.insert(cid, (name, d as u32));
     }
     let (c_mask, r_mask) = (naming(&c_ids), naming(&r_ids));
     for cap in [1usize, 3, 6, 72] {
         let (mut got, mut want) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
         chain_idx.deepest_into(&request, 4, &c_mask, cap, &mut |_| 0, &mut got);
         ref_idx.deepest_into(&request, 4, &r_mask, cap, &mut |_| 0, &mut want);
-        assert_eq!(got.len(), want.len());
-        assert_eq!(got.capacity(), cap);
         let uniq: BTreeSet<u32> = got.iter().map(|x| x.0).collect();
-        assert_eq!(uniq.len(), got.len());
-        for &(w, d) in &got {
-            assert_eq!(c_names[&w].1, d);
-        }
-        let mut gd: Vec<u32> = got.iter().map(|x| x.1).collect();
-        let mut wd: Vec<u32> = want.iter().map(|x| x.1).collect();
+        assert_eq!(
+            (got.len(), got.capacity(), uniq.len()),
+            (want.len(), cap, got.len())
+        );
+        assert!(got.iter().all(|&(w, d)| c_names[&w].1 == d));
+        let (mut gd, mut wd): (Vec<u32>, Vec<u32>) = (
+            got.iter().map(|x| x.1).collect(),
+            want.iter().map(|x| x.1).collect(),
+        );
         gd.sort_unstable();
         wd.sort_unstable();
         assert_eq!(gd, wd, "cap {cap}");
@@ -1125,16 +1148,10 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
     for at in 0..5usize {
         split_idx.intern_worker(&format!("grpc://sp-{at}")).unwrap();
     }
-    split_idx
-        .apply_stored(0, &blocks[..6], None, &mut WorkerBlocks::default())
-        .unwrap();
-    split_idx
-        .apply_stored(1, &alt, None, &mut WorkerBlocks::default())
-        .unwrap();
+    store(&split_idx, 0, &blocks[..6]);
+    store(&split_idx, 1, &alt);
     for (w, d) in [(2u32, 2usize), (3, 3), (4, 4)] {
-        split_idx
-            .apply_stored(w, &blocks[..d], None, &mut WorkerBlocks::default())
-            .unwrap();
+        store(&split_idx, w, &blocks[..d]);
     }
     let (mut sp_got, mut sp_args) = (Vec::with_capacity(2), Vec::new());
     split_idx.deepest_into(
@@ -1142,15 +1159,11 @@ fn multi_shard_deepest_into_exact_weights_with_partials_and_mixed_depths() {
         4,
         &naming(&[2, 3, 4]),
         2,
-        &mut |n| {
-            sp_args.push(n);
-            0
-        },
+        &mut |n| (sp_args.push(n), 0).1,
         &mut sp_got,
     );
     sp_got.sort_unstable();
-    assert_eq!(sp_got, vec![(3, 3), (4, 4)]);
-    assert!(sp_args.is_empty());
+    assert_eq!((sp_got, sp_args.is_empty()), (vec![(3, 3), (4, 4)], true));
 }
 
 #[test]
@@ -1171,87 +1184,78 @@ fn multi_shard_deepest_into_retries_when_group_view_appears_mid_walk() {
     let w8 = SHARD_WORKERS as u32;
     let mut h8 = WorkerBlocks::default();
     for w in [0u32, 1] {
-        index
-            .apply_stored(w, &blocks[..2], None, &mut WorkerBlocks::default())
-            .unwrap();
+        store(&index, w, &blocks[..2]);
     }
     index.apply_stored(w8, &blocks[..1], None, &mut h8).unwrap();
-
-    let mut triggered = false;
-    let mut kept = Vec::with_capacity(1);
+    let (mut triggered, mut kept) = (false, Vec::with_capacity(1));
+    let mut on_draw = |n: u32| {
+        if !triggered {
+            triggered = true;
+            assert_eq!(n, 2);
+            index.apply_cleared(w8, &mut h8);
+            let view = index.groups().get_or_create(w8);
+            view.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+            view.main_stored(None, &pairs);
+            view.group_stored(1, &[blocks[0].seq_hash]);
+            index.apply_stored(w8, &blocks, None, &mut h8).unwrap();
+        }
+        0
+    };
     index.deepest_into(
         &request,
         4,
         &naming(&[0, 1, w8]),
         1,
-        &mut |n| {
-            if !triggered {
-                triggered = true;
-                assert_eq!(n, 2);
-                index.apply_cleared(w8, &mut h8);
-                let view = index.groups().get_or_create(w8);
-                view.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-                view.main_stored(None, &pairs);
-                view.group_stored(1, &[blocks[0].seq_hash]);
-                index.apply_stored(w8, &blocks, None, &mut h8).unwrap();
-            }
-            0
-        },
+        &mut on_draw,
         &mut kept,
     );
-    assert!(triggered);
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].1, 2);
-    assert!(kept[0].0 == 0 || kept[0].0 == 1);
+    assert!(triggered && kept.len() == 1 && kept[0].1 == 2 && (kept[0].0 == 0 || kept[0].0 == 1));
 
     let reset_idx = KvIndex::chain();
     for at in 0..10usize {
         reset_idx.intern_worker(&format!("grpc://mr-{at}")).unwrap();
     }
-    let (w8, w9) = (SHARD_WORKERS as u32, SHARD_WORKERS as u32 + 1);
-    let mut h8 = WorkerBlocks::default();
+    let (w8, w9, mut h8) = (
+        SHARD_WORKERS as u32,
+        SHARD_WORKERS as u32 + 1,
+        WorkerBlocks::default(),
+    );
     for w in [0u32, 1, 2, w9] {
-        reset_idx
-            .apply_stored(w, &blocks[..2], None, &mut WorkerBlocks::default())
-            .unwrap();
+        store(&reset_idx, w, &blocks[..2]);
     }
     reset_idx
         .apply_stored(w8, &blocks[..1], None, &mut h8)
         .unwrap();
-
-    let (mut injected, mut retry_args) = (false, Vec::new());
-    let mut kept2 = Vec::with_capacity(1);
+    let (mut injected, mut retry_args, mut kept2) = (false, Vec::new(), Vec::with_capacity(1));
+    let mut on_draw2 = |n: u32| {
+        if injected {
+            retry_args.push(n);
+        } else {
+            injected = true;
+            assert_eq!(n, 3);
+            reset_idx.apply_cleared(w8, &mut h8);
+            let v8 = reset_idx.groups().get_or_create(w8);
+            v8.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+            v8.main_stored(None, &pairs);
+            v8.group_stored(1, &[blocks[0].seq_hash]);
+            reset_idx.apply_stored(w8, &blocks, None, &mut h8).unwrap();
+            let v0 = reset_idx.groups().get_or_create(0);
+            v0.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+            v0.main_stored(None, &pairs[..2]);
+            v0.group_stored(1, &[blocks[0].seq_hash]);
+            v0.group_removed(1, &[blocks[0].seq_hash]);
+        }
+        0
+    };
     reset_idx.deepest_into(
         &request,
         4,
         &naming(&[0, 1, 2, w8, w9]),
         1,
-        &mut |n| {
-            if injected {
-                retry_args.push(n);
-            } else {
-                injected = true;
-                assert_eq!(n, 3);
-                reset_idx.apply_cleared(w8, &mut h8);
-                let v8 = reset_idx.groups().get_or_create(w8);
-                v8.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-                v8.main_stored(None, &pairs);
-                v8.group_stored(1, &[blocks[0].seq_hash]);
-                reset_idx.apply_stored(w8, &blocks, None, &mut h8).unwrap();
-                let v0 = reset_idx.groups().get_or_create(0);
-                v0.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-                v0.main_stored(None, &pairs[..2]);
-                v0.group_stored(1, &[blocks[0].seq_hash]);
-                v0.group_removed(1, &[blocks[0].seq_hash]);
-            }
-            0
-        },
+        &mut on_draw2,
         &mut kept2,
     );
-    assert!(injected);
-    assert_eq!(retry_args, vec![3, 4, 3]);
-    assert_eq!(kept2.len(), 1);
-    assert_eq!(kept2[0].1, 2);
+    assert!(injected && retry_args == vec![3, 4, 3] && kept2.len() == 1 && kept2[0].1 == 2);
     assert!(matches!(kept2[0].0, 1 | 2) || kept2[0].0 == w9);
 }
 
@@ -1266,34 +1270,25 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         .map(|b| (b.seq_hash, b.content_hash))
         .collect();
     let seqs: Vec<_> = blocks.iter().map(|b| b.seq_hash).collect();
-
     let mixed = KvIndex::chain();
-    let mut all_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
-    for at in 0..CHAIN_INDEX_MAX_WORKERS {
-        let id = mixed.intern_worker(&format!("grpc://gm-{at}")).unwrap();
-        let depth = if id == 0 { 3 } else { 2 };
-        mixed
-            .apply_stored(id, &blocks[..depth], None, &mut WorkerBlocks::default())
-            .unwrap();
-        all_ids.push(id);
-    }
+    let all_ids: Vec<u32> = (0..CHAIN_INDEX_MAX_WORKERS)
+        .map(|at| {
+            let id = mixed.intern_worker(&format!("grpc://gm-{at}")).unwrap();
+            store(&mixed, id, &blocks[..if id == 0 { 3 } else { 2 }]);
+            id
+        })
+        .collect();
     let v0 = mixed.groups().get_or_create(0);
     v0.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
     v0.main_stored(None, &pairs);
     v0.group_stored(1, &seqs[..1]);
-
-    let all_mask = naming(&all_ids);
-    let mut kept = Vec::with_capacity(1);
-    let mut args = Vec::new();
+    let (all_mask, mut kept, mut args) = (naming(&all_ids), Vec::with_capacity(1), Vec::new());
     mixed.deepest_into(
         &request,
         4,
         &all_mask,
         1,
-        &mut |n| {
-            args.push(n);
-            0
-        },
+        &mut |n| (args.push(n), 0).1,
         &mut kept,
     );
     assert_eq!(
@@ -1301,9 +1296,14 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         vec![128, 128, 128, 128, 128, 128, 128, 127, 128, 128, 128, 128, 128, 128, 128, 1023]
     );
     let mixed_stats = DEEPEST_STATS.get();
-    assert_eq!(mixed_stats.shard_candidates, 2 * SHARDS);
-    assert_eq!(mixed_stats.cap_visits, 1);
-    assert_eq!(mixed_stats.prefix_hashes, 3);
+    assert_eq!(
+        (
+            mixed_stats.shard_candidates,
+            mixed_stats.cap_visits,
+            mixed_stats.prefix_hashes
+        ),
+        (2 * SHARDS, 1, 3)
+    );
     assert!(
         mixed_stats.peak_done <= 1,
         "peak_done={}",
@@ -1375,91 +1375,66 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     );
 
     let all_grouped = KvIndex::chain();
-    let mut g_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
-    for at in 0..CHAIN_INDEX_MAX_WORKERS {
-        let id = all_grouped
-            .intern_worker(&format!("grpc://ag-{at}"))
-            .unwrap();
-        all_grouped
-            .apply_stored(id, &blocks, None, &mut WorkerBlocks::default())
-            .unwrap();
-        let v = all_grouped.groups().get_or_create(id);
-        v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-        v.main_stored(None, &pairs);
-        v.group_stored(1, &seqs);
-        g_ids.push(id);
-    }
-    let g_mask = naming(&g_ids);
-    let mut fast_args = Vec::new();
+    let g_ids: Vec<u32> = (0..CHAIN_INDEX_MAX_WORKERS)
+        .map(|at| {
+            let id = all_grouped
+                .intern_worker(&format!("grpc://ag-{at}"))
+                .unwrap();
+            store(&all_grouped, id, &blocks);
+            let v = all_grouped.groups().get_or_create(id);
+            v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+            v.main_stored(None, &pairs);
+            v.group_stored(1, &seqs);
+            id
+        })
+        .collect();
+    let (g_mask, mut fast_args) = (naming(&g_ids), Vec::new());
     all_grouped.deepest_into(
         &request,
         4,
         &g_mask,
         1,
-        &mut |n| {
-            fast_args.push(n);
-            0
-        },
+        &mut |n| (fast_args.push(n), 0).1,
         &mut kept,
     );
     assert_eq!(
         fast_args,
         vec![128, 128, 128, 128, 128, 128, 128, 128, 1024]
     );
-    let unshrunk_stats = DEEPEST_STATS.get();
-    assert_eq!(unshrunk_stats.shard_candidates, SHARDS);
-    assert_eq!(unshrunk_stats.cap_visits, 1);
-    assert_eq!(unshrunk_stats.prefix_hashes, 3);
-    assert_eq!(unshrunk_stats.peak_done, 0);
-    assert!(
-        unshrunk_stats.peak_pool <= SHARDS,
-        "peak_pool={}",
-        unshrunk_stats.peak_pool
+    let st = DEEPEST_STATS.get();
+    assert_eq!(
+        (
+            st.shard_candidates,
+            st.cap_visits,
+            st.prefix_hashes,
+            st.peak_done,
+            st.peak_p
+        ),
+        (SHARDS, 1, 3, 0, 1)
     );
-    assert_eq!(unshrunk_stats.peak_p, 1);
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept.capacity(), 1);
-    assert_eq!(kept[0].1, 3);
+    assert!(st.peak_pool <= SHARDS && kept.len() == 1 && kept.capacity() == 1 && kept[0].1 == 3);
+    assert_zero_alloc(|| all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut kept));
 
-    assert_zero_alloc(|| {
-        all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut kept);
-    });
-
-    for id in 10..128u32 {
+    for id in (10..128u32).chain(218..256u32) {
         all_grouped
             .groups()
             .get(id)
             .unwrap()
             .group_removed(1, &seqs);
     }
-    for id in 218..256u32 {
-        all_grouped
-            .groups()
-            .get(id)
-            .unwrap()
-            .group_removed(1, &seqs);
-    }
-    let two_shard_ids: Vec<u32> = (0..256u32).collect();
-    let two_shard_mask = naming(&two_shard_ids);
+    let two_shard_mask = naming(&(0..256u32).collect::<Vec<_>>());
     let mut s0_valid_wins = 0usize;
     for _ in 0..5_000 {
-        all_grouped.deepest_into(
-            &request,
-            4,
-            &two_shard_mask,
-            1,
-            &mut |n| next_draw(&mut state, n),
-            &mut kept,
-        );
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].1, 3);
+        let mut draw = |n| next_draw(&mut state, n);
+        all_grouped.deepest_into(&request, 4, &two_shard_mask, 1, &mut draw, &mut kept);
+        assert_eq!((kept.len(), kept[0].1), (1, 3));
         let w = kept[0].0;
         assert!(w < 10 || (128..218).contains(&w), "evicted worker {w} won");
         s0_valid_wins += usize::from(w < 10);
     }
     assert!(
         (380..=620).contains(&s0_valid_wins),
-        "shard 0 valid won {s0_valid_wins}/5000 (expected ~500)"
+        "s0_valid_wins={s0_valid_wins}"
     );
 
     for &id in &g_ids {
@@ -1474,49 +1449,28 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         4,
         &g_mask,
         1,
-        &mut |n| {
-            shrunk_args.push(n);
-            0
-        },
+        &mut |n| (shrunk_args.push(n), 0).1,
         &mut lo,
     );
-    let shrunk_stats = DEEPEST_STATS.get();
-    assert!(shrunk_stats.rounds <= 3, "rounds={}", shrunk_stats.rounds);
+    let ss = DEEPEST_STATS.get();
     assert!(
-        shrunk_stats.shard_candidates <= 2 * SHARDS,
-        "shard_candidates={}",
-        shrunk_stats.shard_candidates
+        ss.rounds <= 3
+            && ss.shard_candidates <= 2 * SHARDS
+            && ss.peak_done <= 1
+            && ss.peak_pool <= SHARDS + 1
+            && ss.peak_p <= 1
     );
-    assert_eq!(shrunk_stats.cap_visits, CHAIN_INDEX_MAX_WORKERS);
-    assert_eq!(shrunk_stats.prefix_hashes, 3);
-    assert!(
-        shrunk_stats.peak_done <= 1,
-        "peak_done={}",
-        shrunk_stats.peak_done
+    assert_eq!(
+        (ss.cap_visits, ss.prefix_hashes),
+        (CHAIN_INDEX_MAX_WORKERS, 3)
     );
-    assert!(
-        shrunk_stats.peak_pool <= SHARDS + 1,
-        "peak_pool={}",
-        shrunk_stats.peak_pool
-    );
-    assert!(shrunk_stats.peak_p <= 1, "peak_p={}", shrunk_stats.peak_p);
     all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |n| n - 1, &mut hi);
     assert_eq!(
         shrunk_args.last().copied(),
         Some(CHAIN_INDEX_MAX_WORKERS as u32)
     );
-    assert!(
-        shrunk_args.len() <= 50,
-        "1024-holder cap-1 drew {} times",
-        shrunk_args.len()
-    );
-    assert_eq!(lo.len(), 1);
-    assert_eq!(lo.capacity(), 1);
-    assert_eq!(lo[0].1, 1);
-    assert_eq!(hi.len(), 1);
-    assert_eq!(hi.capacity(), 1);
-    assert_eq!(hi[0].1, 1);
-    assert_ne!(lo[0].0, hi[0].0);
+    assert!(shrunk_args.len() <= 50 && lo.len() == 1 && lo.capacity() == 1 && lo[0].1 == 1);
+    assert!(hi.len() == 1 && hi.capacity() == 1 && hi[0].1 == 1 && lo[0].0 != hi[0].0);
 
     let survivor = g_ids[CHAIN_INDEX_MAX_WORKERS - 1];
     all_grouped
@@ -1526,20 +1480,9 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         .group_stored(1, &seqs[1..]);
     let mut found = Vec::with_capacity(1);
     all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut found);
-    let surv_stats = DEEPEST_STATS.get();
-    assert_eq!(found, vec![(survivor, 3)]);
-    assert_eq!(surv_stats.prefix_hashes, 3);
-    assert!(
-        surv_stats.peak_done <= 1,
-        "peak_done={}",
-        surv_stats.peak_done
-    );
-    assert!(
-        surv_stats.peak_pool <= SHARDS + 1,
-        "peak_pool={}",
-        surv_stats.peak_pool
-    );
-    assert!(surv_stats.peak_p <= 1, "peak_p={}", surv_stats.peak_p);
+    let sv = DEEPEST_STATS.get();
+    assert_eq!((found, sv.prefix_hashes), (vec![(survivor, 3)], 3));
+    assert!(sv.peak_done <= 1 && sv.peak_pool <= SHARDS + 1 && sv.peak_p <= 1);
     all_grouped
         .groups()
         .get(survivor)
@@ -1547,66 +1490,60 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         .group_removed(1, &seqs[1..]);
 
     let tiered = KvIndex::chain();
-    let mut t_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
-    for at in 0..CHAIN_INDEX_MAX_WORKERS {
-        let id = tiered.intern_worker(&format!("grpc://tg-{at}")).unwrap();
-        let depth = if at < 10 { 3 } else { 1 };
-        store(&tiered, id, &blocks[..depth]);
-        let v = tiered.groups().get_or_create(id);
-        v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-        v.main_stored(None, &pairs[..depth]);
-        v.group_stored(1, if at < 10 { &seqs[..2] } else { &seqs[..1] });
-        t_ids.push(id);
-    }
-    let t_mask = naming(&t_ids);
+    let t_ids: Vec<u32> = (0..CHAIN_INDEX_MAX_WORKERS)
+        .map(|at| {
+            let id = tiered.intern_worker(&format!("grpc://tg-{at}")).unwrap();
+            let depth = if at < 10 { 3 } else { 1 };
+            store(&tiered, id, &blocks[..depth]);
+            let v = tiered.groups().get_or_create(id);
+            v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+            v.main_stored(None, &pairs[..depth]);
+            v.group_stored(1, if at < 10 { &seqs[..2] } else { &seqs[..1] });
+            id
+        })
+        .collect();
     let mut t_out = Vec::with_capacity(1);
-    tiered.deepest_into(&request, 4, &t_mask, 1, &mut |_| 0, &mut t_out);
-    let tier_stats = DEEPEST_STATS.get();
-    assert_eq!(t_out.len(), 1);
-    assert_eq!(t_out[0].1, 2);
-    assert_eq!(tier_stats.cap_visits, 10);
-    assert_eq!(tier_stats.prefix_hashes, 3);
-    assert!(tier_stats.peak_done <= 1 && tier_stats.peak_pool <= SHARDS + 1);
-    assert!(tier_stats.peak_p <= 1, "peak_p={}", tier_stats.peak_p);
+    tiered.deepest_into(&request, 4, &naming(&t_ids), 1, &mut |_| 0, &mut t_out);
+    let ts = DEEPEST_STATS.get();
+    assert_eq!(
+        (t_out.len(), t_out[0].1, ts.cap_visits, ts.prefix_hashes),
+        (1, 2, 10, 3)
+    );
+    assert!(ts.peak_done <= 1 && ts.peak_pool <= SHARDS + 1 && ts.peak_p <= 1);
 
     let adv = KvIndex::chain();
-    let mut adv_ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
-    for at in 0..CHAIN_INDEX_MAX_WORKERS {
-        let id = adv.intern_worker(&format!("grpc://adv-{at}")).unwrap();
-        store(&adv, id, &blocks);
-        let v = adv.groups().get_or_create(id);
-        v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-        v.main_stored(None, &pairs);
-        if id == 0 {
-            v.group_stored(1, &seqs);
-        } else {
-            v.group_stored(1, &seqs[..1]);
-            v.group_removed(1, &seqs[..1]);
-        }
-        adv_ids.push(id);
-    }
-    let adv_mask = naming(&adv_ids);
+    let adv_ids: Vec<u32> = (0..CHAIN_INDEX_MAX_WORKERS)
+        .map(|at| {
+            let id = adv.intern_worker(&format!("grpc://adv-{at}")).unwrap();
+            store(&adv, id, &blocks);
+            let v = adv.groups().get_or_create(id);
+            v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+            v.main_stored(None, &pairs);
+            if id == 0 {
+                v.group_stored(1, &seqs);
+            } else {
+                v.group_stored(1, &seqs[..1]);
+                v.group_removed(1, &seqs[..1]);
+            }
+            id
+        })
+        .collect();
     let (mut adv_out, mut adv_draws) = (Vec::with_capacity(1), 0usize);
+    let mut draw_hi = |n: u32| (adv_draws += 1, n - 1).1;
     adv.deepest_into(
         &request,
         4,
-        &adv_mask,
+        &naming(&adv_ids),
         1,
-        &mut |n| {
-            adv_draws += 1;
-            n - 1
-        },
+        &mut draw_hi,
         &mut adv_out,
     );
-    let adv_stats = DEEPEST_STATS.get();
-    assert_eq!(adv_out, vec![(0, 3)]);
-    assert!(
-        adv_draws <= 50,
-        "adversarial index-0 valid drew {adv_draws} times"
+    let ast = DEEPEST_STATS.get();
+    assert_eq!(
+        (adv_out, ast.prefix_hashes, ast.peak_done),
+        (vec![(0, 3)], 3, 0)
     );
-    assert_eq!(adv_stats.prefix_hashes, 3);
-    assert_eq!(adv_stats.peak_done, 0);
-    assert!(adv_stats.peak_pool <= SHARDS && adv_stats.peak_p == 1);
+    assert!(adv_draws <= 50 && ast.peak_pool <= SHARDS && ast.peak_p == 1);
 
     let mut all_shrunk = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
     all_grouped.deepest_into(
@@ -1618,52 +1555,44 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
         &mut all_shrunk,
     );
     let uniq_shrunk: BTreeSet<u32> = all_shrunk.iter().map(|&(w, _)| w).collect();
-    assert_eq!(all_shrunk.len(), CHAIN_INDEX_MAX_WORKERS);
-    assert_eq!(uniq_shrunk.len(), CHAIN_INDEX_MAX_WORKERS);
+    assert_eq!(
+        (all_shrunk.len(), uniq_shrunk.len()),
+        (CHAIN_INDEX_MAX_WORKERS, CHAIN_INDEX_MAX_WORKERS)
+    );
     assert!(all_shrunk.iter().all(|&(_, d)| d == 1));
-
-    assert_zero_alloc(|| {
-        all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut lo);
-    });
+    assert_zero_alloc(|| all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut lo));
 
     let cap2_idx = KvIndex::chain();
-    let mut cap2_ids = Vec::with_capacity(110);
-    for at in 0..110usize {
-        let id = cap2_idx.intern_worker(&format!("grpc://c2-{at}")).unwrap();
-        let depth = if at < 10 { 3 } else { 2 };
-        store(&cap2_idx, id, &blocks[..depth]);
-        if at < 10 {
-            let v = cap2_idx.groups().get_or_create(id);
-            v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-            v.main_stored(None, &pairs);
-            v.group_stored(1, if at == 0 { &seqs } else { &seqs[..2] });
-        }
-        cap2_ids.push(id);
-    }
-    let cap2_mask = naming(&cap2_ids);
-    let shrunk_set: BTreeSet<u32> = cap2_ids[1..10].iter().copied().collect();
-    let mut cap2_out = Vec::with_capacity(2);
-    let mut shrunk_d2_wins = 0usize;
+    let cap2_ids: Vec<u32> = (0..110usize)
+        .map(|at| {
+            let id = cap2_idx.intern_worker(&format!("grpc://c2-{at}")).unwrap();
+            store(&cap2_idx, id, &blocks[..if at < 10 { 3 } else { 2 }]);
+            if at < 10 {
+                let v = cap2_idx.groups().get_or_create(id);
+                v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+                v.main_stored(None, &pairs);
+                v.group_stored(1, if at == 0 { &seqs } else { &seqs[..2] });
+            }
+            id
+        })
+        .collect();
+    let (cap2_mask, shrunk_set) = (
+        naming(&cap2_ids),
+        cap2_ids[1..10].iter().copied().collect::<BTreeSet<_>>(),
+    );
+    let (mut cap2_out, mut shrunk_d2_wins) = (Vec::with_capacity(2), 0usize);
     for _ in 0..5_450 {
-        cap2_idx.deepest_into(
-            &request,
-            4,
-            &cap2_mask,
-            2,
-            &mut |n| next_draw(&mut state, n),
-            &mut cap2_out,
-        );
-        assert_eq!(cap2_out.len(), 2);
-        assert_eq!(cap2_out.capacity(), 2);
+        let mut draw = |n| next_draw(&mut state, n);
+        cap2_idx.deepest_into(&request, 4, &cap2_mask, 2, &mut draw, &mut cap2_out);
+        assert_eq!((cap2_out.len(), cap2_out.capacity()), (2, 2));
         let d3: Vec<_> = cap2_out.iter().filter(|x| x.1 == 3).collect();
         let d2: Vec<_> = cap2_out.iter().filter(|x| x.1 == 2).collect();
-        assert_eq!(d3, vec![&(cap2_ids[0], 3)]);
-        assert_eq!(d2.len(), 1);
+        assert_eq!((d3, d2.len()), (vec![&(cap2_ids[0], 3)], 1));
         shrunk_d2_wins += usize::from(shrunk_set.contains(&d2[0].0));
     }
     assert!(
         (340..=560).contains(&shrunk_d2_wins),
-        "shrunk depth-2 group won {shrunk_d2_wins}/5450 (expected ~450)"
+        "shrunk_d2_wins={shrunk_d2_wins}"
     );
 }
 
@@ -1738,71 +1667,47 @@ fn deepest_into_cap2_unshrunk_winner_with_1023_shrunk_bounds_walks_and_samples_u
         .map(|b| (b.seq_hash, b.content_hash))
         .collect();
     let seqs: Vec<_> = blocks.iter().map(|b| b.seq_hash).collect();
-
     let index = KvIndex::chain();
-    let mut ids = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
-    for at in 0..CHAIN_INDEX_MAX_WORKERS {
-        let id = index.intern_worker(&format!("grpc://c2t-{at}")).unwrap();
-        let depth = if id == 0 { 4 } else { 3 };
-        index
-            .apply_stored(id, &blocks[..depth], None, &mut WorkerBlocks::default())
-            .unwrap();
-        let v = index.groups().get_or_create(id);
-        v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
-        v.main_stored(None, &pairs[..depth]);
-        v.group_stored(1, if id == 0 { &seqs } else { &seqs[..1] });
-        ids.push(id);
-    }
-    let all_mask = naming(&ids);
-
-    let (mut lo, mut hi) = (Vec::with_capacity(2), Vec::with_capacity(2));
+    let ids: Vec<u32> = (0..CHAIN_INDEX_MAX_WORKERS)
+        .map(|at| {
+            let id = index.intern_worker(&format!("grpc://c2t-{at}")).unwrap();
+            let depth = if id == 0 { 4 } else { 3 };
+            store(&index, id, &blocks[..depth]);
+            let v = index.groups().get_or_create(id);
+            v.learn(1, Some(GroupKind::SlidingWindow { window: 5 }), 0);
+            v.main_stored(None, &pairs[..depth]);
+            v.group_stored(1, if id == 0 { &seqs } else { &seqs[..1] });
+            id
+        })
+        .collect();
+    let (all_mask, mut lo, mut hi) = (naming(&ids), Vec::with_capacity(2), Vec::with_capacity(2));
     index.deepest_into(&request, 4, &all_mask, 2, &mut |_| 0, &mut lo);
-    let stats = DEEPEST_STATS.get();
-    assert_eq!(lo, vec![(0, 4), (1, 1)]);
-    assert_eq!(lo.capacity(), 2);
-    assert!(stats.rounds <= 3, "rounds={}", stats.rounds);
-    assert!(
-        stats.shard_candidates <= 2 * SHARDS * 2,
-        "shard_candidates={}",
-        stats.shard_candidates
+    let st = DEEPEST_STATS.get();
+    assert_eq!(
+        (&lo, lo.capacity(), st.prefix_hashes),
+        (&vec![(0, 4), (1, 1)], 2, 4)
     );
-    assert!(stats.peak_p <= 2, "peak_p={}", stats.peak_p);
-    assert!(stats.peak_done <= 2, "peak_done={}", stats.peak_done);
     assert!(
-        stats.peak_pool <= SHARDS * 2 + 2,
-        "peak_pool={}",
-        stats.peak_pool
+        st.rounds <= 3
+            && st.shard_candidates <= 2 * SHARDS * 2
+            && st.peak_p <= 2
+            && st.peak_done <= 2
+            && st.peak_pool <= SHARDS * 2 + 2
     );
-    assert_eq!(stats.prefix_hashes, 4);
-
     index.deepest_into(&request, 4, &all_mask, 2, &mut |n| n - 1, &mut hi);
-    assert_eq!(hi, vec![(0, 4), (1023, 1)]);
-    assert_eq!(hi.capacity(), 2);
+    assert_eq!((&hi, hi.capacity()), (&vec![(0, 4), (1023, 1)], 2));
+    assert_zero_alloc(|| index.deepest_into(&request, 4, &all_mask, 2, &mut |_| 0, &mut lo));
 
-    assert_zero_alloc(|| {
-        index.deepest_into(&request, 4, &all_mask, 2, &mut |_| 0, &mut lo);
-    });
-
-    let mut state = 0x517c_c1b7_2722_0a95u64;
+    let (mut state, mut s0_wins, mut s7_wins) = (0x517c_c1b7_2722_0a95u64, 0usize, 0usize);
     let mut next_below = |n: u32| next_draw(&mut state, n);
-    let (mut s0_wins, mut s7_wins) = (0usize, 0usize);
     for _ in 0..4_092 {
         index.deepest_into(&request, 4, &all_mask, 2, &mut next_below, &mut lo);
-        assert_eq!(lo.len(), 2);
-        assert_eq!(lo[0], (0, 4));
         let (w, d) = lo[1];
-        assert!(w > 0 && w < 1024 && d == 1);
+        assert!(lo.len() == 2 && lo[0] == (0, 4) && w > 0 && w < 1024 && d == 1);
         s0_wins += usize::from(w < 128);
         s7_wins += usize::from(w >= 896);
     }
-    assert!(
-        (420..=596).contains(&s0_wins),
-        "shard 0 shrunk won {s0_wins}/4092 (expected ~508)"
-    );
-    assert!(
-        (424..=600).contains(&s7_wins),
-        "shard 7 shrunk won {s7_wins}/4092 (expected ~512)"
-    );
+    assert!((420..=596).contains(&s0_wins) && (424..=600).contains(&s7_wins));
 }
 
 #[test]
@@ -1813,9 +1718,10 @@ fn multi_shard_deepest_into_mid_draw_store_keeps_sampled_shard_weight() {
         &[9, 10, 11, 12],
         &[13, 14, 15, 16],
     ]);
-    let request: Vec<u64> = blocks.iter().map(|b| b.content_hash.0).collect();
-    let w8 = SHARD_WORKERS as u32;
-
+    let (request, w8): (Vec<u64>, u32) = (
+        blocks.iter().map(|b| b.content_hash.0).collect(),
+        SHARD_WORKERS as u32,
+    );
     let whole = KvIndex::chain();
     for at in 0..10usize {
         whole.intern_worker(&format!("grpc://mdw-{at}")).unwrap();
@@ -1824,24 +1730,23 @@ fn multi_shard_deepest_into_mid_draw_store_keeps_sampled_shard_weight() {
         store(&whole, w, &blocks[..2]);
     }
     let (mut stored_newcomer, mut args, mut kept) = (false, Vec::new(), Vec::with_capacity(1));
+    let mut draw_w = |n: u32| {
+        args.push(n);
+        if !stored_newcomer {
+            stored_newcomer = true;
+            store(&whole, 2, &blocks[..2]);
+        }
+        0
+    };
     whole.deepest_into(
         &request,
         4,
         &naming(&[0, 1, 2, w8]),
         1,
-        &mut |n| {
-            args.push(n);
-            if !stored_newcomer {
-                stored_newcomer = true;
-                store(&whole, 2, &blocks[..2]);
-            }
-            0
-        },
+        &mut draw_w,
         &mut kept,
     );
-    assert!(stored_newcomer);
-    assert_eq!(args, vec![2, 3]);
-    assert_eq!(kept, vec![(0, 2)]);
+    assert!(stored_newcomer && args == vec![2, 3] && kept == vec![(0, 2)]);
 
     let partial = KvIndex::chain();
     for at in 0..10usize {
@@ -1852,25 +1757,46 @@ fn multi_shard_deepest_into_mid_draw_store_keeps_sampled_shard_weight() {
         store(&partial, w, &blocks[..2]);
     }
     let (mut stored_partial, mut partial_args) = (false, Vec::new());
+    let mut draw_p = |n: u32| {
+        partial_args.push(n);
+        if !stored_partial {
+            stored_partial = true;
+            store(&partial, 3, &blocks[..2]);
+        }
+        0
+    };
     partial.deepest_into(
         &request,
         4,
         &naming(&[1, 2, 3, w8]),
         1,
-        &mut |n| {
-            partial_args.push(n);
-            if !stored_partial {
-                stored_partial = true;
-                store(&partial, 3, &blocks[..2]);
-            }
-            0
-        },
+        &mut draw_p,
         &mut kept,
     );
-    assert!(stored_partial);
-    assert_eq!(partial_args, vec![2, 3]);
-    assert_eq!(kept.len(), 1);
-    assert!(matches!(kept[0], (1 | 2, 2)));
+    assert!(stored_partial && partial_args == vec![2, 3] && DEEPEST_STATS.get().peak_p == 1);
+    assert!(kept.len() == 1 && matches!(kept[0], (1 | 2, 2)));
+}
+
+#[test]
+fn take_bit_exhaustion_returns_none_and_push_done_deduplicates() {
+    let (mut empty, mut one) = ([0u64; 16], [0u64; 16]);
+    one[0] = 1 << 4;
+    assert_eq!(
+        (
+            take_bit(&mut empty, 0),
+            take_bit(&mut one, 0),
+            take_bit(&mut one, 0)
+        ),
+        (None, Some(4), None)
+    );
+    let (mut dn, mut bm, mut fl) = (Done::new(), [0u64; 16], (0u32, 0u32));
+    for _ in 0..3 {
+        push_done(&mut dn, &mut bm, &mut fl, 2, 4 | DONE, 1);
+    }
+    assert_eq!(
+        (fl, bm[0], take_bit(&mut bm, 0), take_bit(&mut bm, 0)),
+        ((1, 1), 1 << 4, Some(4), None)
+    );
 }
 
 #[test]
@@ -1899,26 +1825,16 @@ fn multi_shard_grouped_round2_increasing_depths_uses_min_heap_without_rescan() {
             id
         })
         .collect();
-
-    let mask = naming(&ids);
-    let mut kept = Vec::with_capacity(64);
+    let (mask, mut kept) = (naming(&ids), Vec::with_capacity(64));
     index.deepest_into(&request, 4, &mask, 64, &mut |_| 0, &mut kept);
-    let stats = DEEPEST_STATS.get();
-    assert_eq!(stats.rounds, 3);
-    assert!(stats.peak_done <= 64, "peak_done={}", stats.peak_done);
-    assert!(
-        stats.done_pops <= CHAIN_INDEX_MAX_WORKERS,
-        "done_pops={}",
-        stats.done_pops
-    );
+    let st = DEEPEST_STATS.get();
+    assert!(st.rounds == 3 && st.peak_done <= 64 && st.done_pops <= CHAIN_INDEX_MAX_WORKERS);
     kept.sort_unstable();
     assert_eq!(
         kept,
         (960..1024u32).map(|id| (id, id + 1)).collect::<Vec<_>>()
     );
-    assert_zero_alloc(|| {
-        index.deepest_into(&request, 4, &mask, 64, &mut |_| 0, &mut kept);
-    });
+    assert_zero_alloc(|| index.deepest_into(&request, 4, &mask, 64, &mut |_| 0, &mut kept));
 }
 
 #[test]
@@ -1933,17 +1849,13 @@ fn probe_mode_deepest_into_handles_ascending_depths_and_mixed_ties() {
     for &id in &s0 {
         store(&index, id, &blocks[..(id as usize + 1)]);
     }
-    let s0_mask = naming(&s0);
     let (mut kept, mut args) = (Vec::with_capacity(64), Vec::new());
     index.deepest_into(
         &request,
         4,
-        &s0_mask,
+        &naming(&s0),
         64,
-        &mut |n| {
-            args.push(n);
-            0
-        },
+        &mut |n| (args.push(n), 0).1,
         &mut kept,
     );
     assert!(args.is_empty(), "distinct depths need no draw: {args:?}");
@@ -1969,14 +1881,115 @@ fn probe_mode_deepest_into_handles_ascending_depths_and_mixed_ties() {
         4,
         &naming(&[1, 2, 3, 4, 5, 6, 7, 128]),
         4,
-        &mut |n| {
-            tie_args.push(n);
-            0
-        },
+        &mut |n| (tie_args.push(n), 0).1,
         &mut tie_out,
     );
-    assert_eq!(tie_args[0], 6);
-    assert_eq!(tie_out.len(), 4);
-    assert!(tie_out.contains(&(7, 15)));
+    assert_eq!(
+        (tie_args[0], tie_out.len(), tie_out.contains(&(7, 15))),
+        (6, 4, true)
+    );
     assert_eq!(tie_out.iter().filter(|x| x.1 == 10).count(), 3);
+}
+
+#[test]
+fn multi_shard_randomized_corpus_score_into_and_deepest_match_reference() {
+    use std::collections::{BTreeMap, HashSet};
+
+    let (prod, ref_idx) = (KvIndex::chain(), KvIndex::reference());
+    let (mut p_held, mut r_held) = (Vec::new(), Vec::new());
+    for i in 0..72usize {
+        let name = format!("grpc://corp-{i}");
+        let (pid, rid) = (
+            prod.intern_worker(&name).unwrap(),
+            ref_idx.intern_worker(&name).unwrap(),
+        );
+        p_held.push((name.clone(), pid, WorkerBlocks::default()));
+        r_held.push((name, rid, WorkerBlocks::default()));
+    }
+    let chains: Vec<_> = (0..6u32)
+        .map(|s| {
+            let (b, r) = synth_chain(12, 50_000 + s * 100);
+            let c: Vec<ContentHash> = b.iter().map(|x| x.content_hash).collect();
+            (b, c, r)
+        })
+        .collect();
+    let (mut rng, mut holes) = (0x517c_c1b7_2722_0a95u64, 0usize);
+    let mut next = |n: usize| {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        ((rng >> 33) as usize) % n
+    };
+    for step in 0..320usize {
+        let (w, (blocks, _, _)) = (next(p_held.len()), &chains[next(chains.len())]);
+        match next(6) {
+            0..=3 => {
+                let len = 1 + next(blocks.len());
+                let _ = prod.apply_stored(p_held[w].1, &blocks[..len], None, &mut p_held[w].2);
+                let _ = ref_idx.apply_stored(r_held[w].1, &blocks[..len], None, &mut r_held[w].2);
+            }
+            4 => {
+                let h = p_held[w].2.hashes();
+                if !h.is_empty() {
+                    let drop_h = h[next(h.len())];
+                    prod.apply_removed(p_held[w].1, &[drop_h], &mut p_held[w].2);
+                    ref_idx.apply_removed(r_held[w].1, &[drop_h], &mut r_held[w].2);
+                    holes += 1;
+                }
+            }
+            _ => {
+                prod.apply_cleared(p_held[w].1, &mut p_held[w].2);
+                ref_idx.apply_cleared(r_held[w].1, &mut r_held[w].2);
+            }
+        }
+        if step % 20 == 19 {
+            let p_names: BTreeMap<u32, &str> =
+                p_held.iter().map(|(n, id, _)| (*id, n.as_str())).collect();
+            let r_names: BTreeMap<u32, &str> =
+                r_held.iter().map(|(n, id, _)| (*id, n.as_str())).collect();
+            let p_mask = naming(&p_held.iter().map(|x| x.1).collect::<Vec<_>>());
+            let r_mask = naming(&r_held.iter().map(|x| x.1).collect::<Vec<_>>());
+            for (_, contents, raw) in &chains {
+                for early in [false, true] {
+                    let want: BTreeMap<_, _> = ref_idx
+                        .find_matches(contents, early)
+                        .scores
+                        .into_iter()
+                        .map(|(id, s)| (r_names[&id], s))
+                        .collect();
+                    let got_map: BTreeMap<_, _> = prod
+                        .find_matches(contents, early)
+                        .scores
+                        .into_iter()
+                        .map(|(id, s)| (p_names[&id], s))
+                        .collect();
+                    assert_eq!(got_map, want);
+                    let (mut seen, mut got_into) = (HashSet::new(), BTreeMap::new());
+                    prod.score_into(contents, early, |id, s| {
+                        assert!(seen.insert(id), "duplicate worker {id}");
+                        got_into.insert(p_names[&id], s);
+                    });
+                    assert_eq!(got_into, want);
+                }
+                let (mut pk, mut rk) = (Vec::new(), Vec::new());
+                prod.deepest_into(raw, 4, &p_mask, 72, &mut |_| 0, &mut pk);
+                ref_idx.deepest_into(raw, 4, &r_mask, 72, &mut |_| 0, &mut rk);
+                let p_full: BTreeMap<_, _> = pk.iter().map(|&(id, d)| (p_names[&id], d)).collect();
+                let r_full: BTreeMap<_, _> = rk.iter().map(|&(id, d)| (r_names[&id], d)).collect();
+                assert_eq!((p_full.len(), &p_full), (pk.len(), &r_full));
+                prod.deepest_into(raw, 4, &p_mask, 3, &mut |n| n / 2, &mut pk);
+                ref_idx.deepest_into(raw, 4, &r_mask, 3, &mut |n| n / 2, &mut rk);
+                let (mut pd, mut rd): (Vec<_>, Vec<_>) = (
+                    pk.iter().map(|x| x.1).collect(),
+                    rk.iter().map(|x| x.1).collect(),
+                );
+                pd.sort_unstable();
+                rd.sort_unstable();
+                assert_eq!(pd, rd);
+                let mut p_seen = HashSet::new();
+                assert!(pk
+                    .iter()
+                    .all(|&(id, d)| p_seen.insert(id) && r_full.get(p_names[&id]) == Some(&d)));
+            }
+        }
+    }
+    assert!(holes > 10);
 }

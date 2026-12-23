@@ -21,7 +21,6 @@ const SHARDS: usize = 8;
 const SHARD_WORKERS: usize = CHAIN_INDEX_MAX_WORKERS / SHARDS;
 // Fill shard 0 to 8 before building later shards: small fleets pay one shard (~220 KiB + arena).
 const SHARD_BAND: usize = 8;
-const _: () = assert!(SHARDS == 8 && SHARD_WORKERS == 128);
 
 // Bit 31 tags holders already capped on an earlier retry; `cap_in` skips them because recapping
 // from a capped depth scans fewer checkpoints and can drop a holder.
@@ -80,15 +79,14 @@ fn extend<T: Copy>(q: &mut Vec<SequenceHash>, h: &[T], d: u32, f: impl Fn(T) -> 
     }
 }
 
-fn take_bit(b: &mut [u64; 16], mut k: u32) -> u32 {
-    for (i, w) in b.iter_mut().enumerate() {
-        let Some(rem) = k.checked_sub(w.count_ones()) else {
-            let bit = (0..k).fold(*w, |x, _| x & (x - 1)).trailing_zeros();
-            return (*w &= !(1u64 << bit), (i * 64) as u32 + bit).1;
-        };
-        k = rem;
-    }
-    0
+fn take_bit(b: &mut [u64; 16], mut k: u32) -> Option<u32> {
+    b.iter_mut().enumerate().find_map(|(i, w)| {
+        if let Some(rem) = k.checked_sub(w.count_ones()) {
+            return (k = rem, None).1;
+        }
+        let bit = (0..k).fold(*w, |x, _| x & (x - 1)).trailing_zeros();
+        Some((*w &= !(1u64 << bit), (i * 64) as u32 + bit).1)
+    })
 }
 
 // Holders whose depth is final: min-heap `dn` keeps those above `fl.0`, `bm` the `fl.1` at it.
@@ -97,7 +95,7 @@ fn take_bit(b: &mut [u64; 16], mut k: u32) -> u32 {
 fn push_done(dn: &mut Done, bm: &mut [u64; 16], fl: &mut (u32, u32), cap: usize, w: u32, d: u32) {
     let (wi, bit) = ((w & !DONE) as usize / 64, 1u64 << (w % 64));
     if d == fl.0 && d > 0 {
-        (bm[wi], fl.1) = (bm[wi] | bit, fl.1 + 1);
+        (bm[wi], fl.1) = (bm[wi] | bit, fl.1 + u32::from(bm[wi] & bit == 0));
     } else if d > fl.0 && cap == 1 {
         (*fl, *bm) = ((d, 1), std::array::from_fn(|i| bit * u64::from(i == wi)));
     } else if d > fl.0 {
@@ -107,10 +105,10 @@ fn push_done(dn: &mut Done, bm: &mut [u64; 16], fl: &mut (u32, u32), cap: usize,
         if dn.len() == cap {
             (*fl, *bm) = ((dn.peek().map_or(0, |r| r.0 .0), 0), [0; 16]);
             while let Some(&std::cmp::Reverse((_, x))) = dn.peek().filter(|r| r.0 .0 == fl.0) {
-                let (_, j) = (dn.pop(), (x & !DONE) as usize);
+                let (_, j, b) = (dn.pop(), (x & !DONE) as usize, 1u64 << (x % 64));
                 #[cfg(test)]
                 note_stat(|st| st.done_pops += 1);
-                (bm[j / 64], fl.1) = (bm[j / 64] | (1 << (j % 64)), fl.1 + 1);
+                (bm[j / 64], fl.1) = (bm[j / 64] | b, fl.1 + u32::from(bm[j / 64] & b == 0));
             }
         }
     }
@@ -214,13 +212,11 @@ impl ChainBackend {
 
     fn remove_worker(&self, worker: u32, held: WorkerBlocks) {
         if let Some((idx, local)) = self.index.at(worker) {
-            let mut map = held.chain.unwrap_or_default();
-            idx.apply_cleared(local, &mut map);
-            let (mut live, s) = (self.index.1.lock(), worker as usize >> 7);
-            idx.remove_worker(local, map);
-            live[worker as usize / 64] &= !(1u64 << (worker % 64));
-            let rel = atomic::Ordering::Release;
-            (live[s * 2] | live[s * 2 + 1] == 0).then(|| self.index.2.fetch_and(!(1 << s), rel));
+            let (mut map, w, s) = (held.chain.unwrap_or_default(), worker as usize, worker >> 7);
+            let mut live = (idx.apply_cleared(local, &mut map), self.index.1.lock()).1;
+            live[(idx.remove_worker(local, map), w / 64).1] &= !(1u64 << (w % 64));
+            let empty = live[s as usize * 2] | live[s as usize * 2 + 1] == 0;
+            empty.then(|| self.index.2.fetch_and(!(1 << s), atomic::Ordering::Release));
         }
     }
 
@@ -250,9 +246,8 @@ impl ChainBackend {
     }
 
     fn stats(&self) -> ChainIndexStats {
-        macro_rules! sum { (s => [$($f:ident),+]) => { self.index.live().fold(
-            ChainIndexStats::default(), |mut t, (_, i)| {
-                let ChainIndexStats { $($f,)+ max_partials } = i.stats();
+        macro_rules! sum { (s => [$($f:ident),+]) => { self.index.live().fold(ChainIndexStats::default(),
+            |mut t, (_, i)| { let ChainIndexStats { $($f,)+ max_partials } = i.stats();
                 $(t.$f += $f;)+ t.max_partials = t.max_partials.max(max_partials); t }) }; }
         sum!(s => [runs_allocated, runs_free, runs_live, blocks_live, arena_bytes, arena_free_bytes,
             arena_chunk_bytes, header_bytes, slab_bytes, engine_conflicts, cap_refusals, runs_died,
@@ -466,8 +461,7 @@ impl KvIndex {
 
     #[cfg(feature = "test-util")]
     pub fn score_into_buf(&self, h: &[ContentHash], early: bool, out: &mut Vec<(u32, u32)>) {
-        out.clear();
-        self.score_into(h, early, |w, s| out.push((w, s)));
+        self.score_into((out.clear(), h).1, early, |w, s| out.push((w, s)));
     }
 
     /// Score every worker by how many leading blocks of the request it holds.
@@ -680,9 +674,8 @@ impl CacheIndex for KvIndex {
                         };
                         idx.score_into(h, |x| *x, false, &mut visit);
                     } else {
-                        let (m, mut f) = (&u[s * 2..s * 2 + 2], 0);
+                        let (m, mut f, ()) = (&u[s * 2..s * 2 + 2], 0, p.push((u32::MAX, 0)));
                         let mut spy = |k| ((f == 0).then(|| f = k), below(k)).1;
-                        p.push((u32::MAX, u32::MAX));
                         idx.deepest_into(h, |x| *x, m, cap.min(128), &mut spy, &mut p);
                         #[cfg(test)]
                         note_stat(|st| {
@@ -694,6 +687,7 @@ impl CacheIndex for KvIndex {
                     }
                 }
             }
+            drop(table);
             kept.clear();
             v.extend(dn.iter().map(|&std::cmp::Reverse((d, w))| (w, d)));
             #[cfg(test)]
@@ -708,8 +702,7 @@ impl CacheIndex for KvIndex {
             kept.extend(v.iter().copied().filter(|x| x.1 > cut));
             let (room, mut r, mut st) = (cap - kept.len(), [0u32; 9], [0usize; 9]);
             v.retain(|x| x.1 == cut && (r[(x.0 as usize >> 7).min(8)] += 1, true).1);
-            v.sort_unstable_by_key(|x| x.0);
-            let (mut c, mut pos, mut b) = (r, 0, bm);
+            let (mut c, mut pos, mut b, ()) = (r, 0, bm, v.sort_unstable_by_key(|x| x.0));
             let m = v.len() + ex as usize > room && !r.contains(&(v.len() as u32 + ex));
             for (s, &(d, n)) in meta.iter().enumerate() {
                 (st[s], pos, c[SHARDS]) = (pos, pos + r[s] as usize, r[SHARDS].max(ex));
@@ -722,13 +715,13 @@ impl CacheIndex for KvIndex {
                 while s < SHARDS && k >= c[s] {
                     (k, s) = (k - c[s], s + 1);
                 }
-                kept.push(if s == SHARDS && ex > 0 {
-                    (take_bit(&mut b, k) | DONE, fl.0)
+                if s == SHARDS && ex > 0 {
+                    kept.extend(take_bit(&mut b, k).map(|w| (w | DONE, fl.0)));
                 } else {
                     let at = st[s] + if c[s] == r[s] { k } else { draw(r[s]) } as usize;
                     let tl = v[st[s] + r[s] as usize - 1];
-                    std::mem::replace(&mut v[at], tl)
-                });
+                    kept.push(std::mem::replace(&mut v[at], tl));
+                }
                 (c[s], r[s], tot) = (c[s] - 1, r[s].saturating_sub(1), tot - 1);
             }
             if rd < 3 {
@@ -736,9 +729,11 @@ impl CacheIndex for KvIndex {
                 // any store a walk saw shows in `is_empty`, and the walks rerun capped.
                 let full = (atomic::fence(atomic::Ordering::Acquire), kept.len() == cap).1;
                 self.cap_in((h, bs, ContentHash), (&mut q, kept), |g| {
-                    let (j, d) = (g.worker as usize, g.capped);
-                    (go, u[j / 64]) = (full, u[j / 64] & !(1 << (j % 64)));
-                    push_done(&mut dn, &mut bm, &mut fl, cap, g.worker | DONE, d);
+                    let (j, d, bit) = (g.worker as usize, g.capped, 1u64 << (g.worker % 64));
+                    if u[j / 64] & bit != 0 {
+                        (go, u[j / 64]) = (full, u[j / 64] & !bit);
+                        push_done(&mut dn, &mut bm, &mut fl, cap, g.worker | DONE, d);
+                    }
                 });
             }
         }

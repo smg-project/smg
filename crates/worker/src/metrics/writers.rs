@@ -575,7 +575,7 @@ pub fn describe_series() {
     describe_counter!(
         "smg_kv_event_resyncs_total",
         "KV event rank resyncs by worker and reason (out_of_range, data_loss, \
-         publisher_restart, gap_cleared, snapshot)"
+         publisher_restart, gap_cleared, snapshot, member_joined)"
     );
     describe_histogram!(
         KV_EVENT_LAG_SECONDS,
@@ -583,8 +583,8 @@ pub fn describe_series() {
     );
     describe_counter!(
         "smg_kv_event_parentless_stores_total",
-        "Stores whose parent block the index did not hold for the worker, placed as a \
-         new chain from the root instead (a parent evicted, dropped, or cleared), by worker"
+        "Stores whose parent block the index did not hold for the worker (a parent evicted, \
+         dropped, or cleared), left out of the index, by worker"
     );
     describe_counter!(
         "smg_kv_event_parentless_blocks_total",
@@ -1007,6 +1007,7 @@ impl Metrics {
             "publisher_restart",
             "gap_cleared",
             "snapshot",
+            "member_joined",
         ] {
             counter!(
                 "smg_kv_event_resyncs_total",
@@ -1284,8 +1285,8 @@ impl Metrics {
             .increment(blocks as u64);
     }
 
-    /// Count the stores a batch placed without their parent (as new chains from the root) and the
-    /// blocks they carried.
+    /// Count the stores a batch left out of the index because their parent block was not held,
+    /// and the blocks they carried.
     pub fn record_kv_event_parentless(worker_url: &str, stores: u64, blocks: u64) {
         let worker = intern_string(worker_url);
         counter!("smg_kv_event_parentless_stores_total", "worker" => worker.clone())

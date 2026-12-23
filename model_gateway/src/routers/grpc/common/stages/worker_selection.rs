@@ -1276,6 +1276,7 @@ impl WorkerSelectionStage {
                     asked_again: false,
                     missed: None,
                 };
+                let pd_stated = ctx.pd_stated;
                 let before = &ctx.workers;
                 let policies = &self.policy_registry;
                 let caller = ctx.caller.as_ref();
@@ -1283,7 +1284,7 @@ impl WorkerSelectionStage {
                     let kept = before
                         .as_ref()
                         .and_then(WorkerSelection::decode)
-                        .map_or_else(placement::Stated::nothing, Placed::stated);
+                        .map_or(pd_stated, Placed::stated);
                     policies.callers().states(kept, caller)
                 };
                 let (pair, guard) = self
@@ -1345,6 +1346,10 @@ impl WorkerSelectionStage {
 
     pub(crate) fn decode_decider(&self) -> placement::Decider {
         placement::OwnPlacer(self.policy_registry.engine()).decider(&self.policy_registry)
+    }
+
+    pub(crate) fn worker_registry(&self) -> &WorkerRegistry {
+        &self.worker_registry
     }
 
     fn keeps_the_id_for_a_decode_call(&self) -> bool {
@@ -2489,6 +2494,47 @@ impl WorkerSelectionStage {
             return Self::workers_unavailable(model_id);
         }
         error::model_not_found(model_id)
+    }
+
+    /// A rejected Chat request never reaches selection. Check only the required roles,
+    /// not worker health, admission or policy, against a single canonical snapshot.
+    pub(crate) fn check_chat_roles(
+        &self,
+        model_id: &str,
+        request_id: Option<&str>,
+        needs_encode: impl FnOnce() -> bool,
+    ) -> Result<(), Response> {
+        let roles: &[(&str, RoutingPool)] = match self.mode {
+            WorkerSelectionMode::Regular => &REGULAR_ROLES,
+            WorkerSelectionMode::PrefillDecode => &PREFILL_DECODE_ROLES,
+            WorkerSelectionMode::EncodePrefillDecode if needs_encode() => {
+                &ENCODE_PREFILL_DECODE_ROLES
+            }
+            WorkerSelectionMode::EncodePrefillDecode => &PREFILL_DECODE_ROLES,
+        };
+        let snapshot = self.canonical_snapshot(model_id);
+        let missing: Vec<_> = roles
+            .iter()
+            .filter_map(|&(role, pool)| snapshot.pool(pool).is_empty().then_some(role))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let refusal = if missing.len() == roles.len() {
+            error::model_not_found(model_id)
+        } else {
+            Self::role_missing(model_id, &missing)
+        };
+        Err(placement::report_role_refusal(
+            &self.worker_registry,
+            RefusalSite {
+                pools: roles,
+                ..self.refusal_site("WorkerSelectionStage::check_chat_roles")
+            },
+            request_id,
+            model_id,
+            refusal,
+        ))
     }
 
     fn role_missing(model_id: &str, missing: &[&'static str]) -> Response {
@@ -7912,6 +7958,7 @@ mod tests {
             constraint_decided_on: None,
             tokenizer: None,
             workers: None,
+            pd_stated: placement::Stated::nothing(),
             sticky_key: None,
             clients: None,
             encode_outputs: None,
@@ -16385,6 +16432,7 @@ mod tests {
             field_layouts: EncoderFieldLayouts::default(),
             keep_on_cpu_keys: vec![],
             encoder_input_key: None,
+            video_timestamps: None,
         }])
         .unwrap()
     }
