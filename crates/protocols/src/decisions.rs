@@ -800,17 +800,41 @@ impl Serialize for DecisionOutputTokensDetails {
 
 #[cfg(feature = "axum")]
 pub(crate) mod fast_json {
-    use std::borrow::Cow;
+    use std::{borrow::Cow, task::Poll};
+
+    use axum::response::Response;
 
     use super::*;
     use crate::{
         common::TaggedValue,
-        rerank::fast_json::{read_key_slow, read_str},
+        rerank::fast_json::{read_key_slow, unescape_json_str},
+        validated::ValidatedJson,
     };
 
-    pub(crate) trait FastJson: Sized {
+    pub(crate) type PollSlot<T> = Poll<Result<ValidatedJson<T>, Response>>;
+
+    pub(crate) trait FastJson: Sized + Validate {
         fn wire_default() -> Self;
-        fn try_deserialize(text: &str, req: &mut Self) -> Option<()>;
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<bool>;
+    }
+
+    #[inline(always)]
+    pub(crate) fn try_parse_poll<R: FastJson>(
+        text: &str,
+        slot: &mut PollSlot<R>,
+        skip: &mut bool,
+    ) -> bool {
+        if matches!(text.as_bytes().first(), Some(&b) if b == b'{' || b <= b' ') {
+            *slot = Poll::Ready(Ok(ValidatedJson(R::wire_default())));
+            if let Poll::Ready(Ok(ValidatedJson(data))) = slot {
+                if let Some(skip_val) = R::try_deserialize(text, data) {
+                    *skip = skip_val;
+                    return true;
+                }
+            }
+            *slot = Poll::Pending;
+        }
+        false
     }
 
     #[inline(always)]
@@ -870,6 +894,36 @@ pub(crate) mod fast_json {
         (*bytes.get(off + p)? == b'"').then_some(off + p)
     }
 
+    #[inline(always)]
+    pub(crate) fn scan_plain(rest: &str) -> Option<(&str, &str)> {
+        let b = rest.as_bytes();
+        let mut off = 0usize;
+        #[cfg(target_endian = "little")]
+        for &c in b.as_chunks::<8>().0 {
+            let m = swar_mask(u64::from_le_bytes(c));
+            if m != 0 {
+                off += (m.trailing_zeros() >> 3) as usize;
+                if *b.get(off)? != b'"' {
+                    return None;
+                }
+                let (v, tail) = rest.split_at_checked(off)?;
+                return Some((v, tail.get(1..)?));
+            }
+            off += 8;
+        }
+        for &c in b.get(off..)? {
+            if c == b'"' {
+                let (v, tail) = rest.split_at_checked(off)?;
+                return Some((v, tail.get(1..)?));
+            }
+            if c == b'\\' || c < 0x20 {
+                return None;
+            }
+            off += 1;
+        }
+        None
+    }
+
     pub(crate) struct Cursor<'a>(pub(crate) &'a str);
 
     impl<'a> Cursor<'a> {
@@ -899,7 +953,8 @@ pub(crate) mod fast_json {
         #[inline(always)]
         pub(crate) fn more(&mut self, close: u8) -> Option<bool> {
             self.ws();
-            if self.0.strip_prefix(',').map(|r| self.0 = r).is_some() {
+            if let Some(r) = self.0.strip_prefix(',') {
+                self.0 = r;
                 self.ws();
                 return Some(true);
             }
@@ -944,8 +999,21 @@ pub(crate) mod fast_json {
             if let Some(s) = self.str_slice() {
                 return Some(s.to_owned());
             }
-            let mut out = String::new();
-            self.0 = read_str(self.0, &mut out)?;
+            let (out, tail) = unescape_json_str(self.0)?;
+            self.0 = tail;
+            Some(out)
+        }
+
+        #[inline(always)]
+        pub(crate) fn str_hot(&mut self) -> Option<String> {
+            if let Some(rest) = self.0.strip_prefix('"') {
+                if let Some((v, tail)) = scan_plain(rest) {
+                    self.0 = tail;
+                    return Some(v.to_owned());
+                }
+            }
+            let (out, tail) = unescape_json_str(self.0)?;
+            self.0 = tail;
             Some(out)
         }
 
@@ -953,6 +1021,12 @@ pub(crate) mod fast_json {
         pub(crate) fn seen_str(&mut self, seen: &mut u8, bit: u8) -> Option<String> {
             mark(seen, bit)?;
             self.str_owned()
+        }
+
+        #[inline(always)]
+        pub(crate) fn seen_str_hot(&mut self, seen: &mut u8, bit: u8) -> Option<String> {
+            mark(seen, bit)?;
+            self.str_hot()
         }
 
         #[cold]
@@ -966,12 +1040,15 @@ pub(crate) mod fast_json {
 
         #[inline(always)]
         pub(crate) fn field(&mut self, q: &str) -> bool {
-            self.0.strip_prefix(q).is_some_and(|a| {
-                a.strip_prefix(':')
-                    .map(|r| (self.0 = r, self.ws()))
-                    .is_some()
-                    || self.colon_slow(a)
-            })
+            if let Some(a) = self.0.strip_prefix(q) {
+                if let Some(r) = a.strip_prefix(':') {
+                    self.0 = r;
+                    self.ws();
+                    return true;
+                }
+                return self.colon_slow(a);
+            }
+            false
         }
 
         #[inline(always)]
@@ -1053,6 +1130,26 @@ pub(crate) mod fast_json {
 
     #[inline(always)]
     fn plain_predicate(cur: &mut Cursor<'_>) -> Option<(String, Option<String>)> {
+        if let Some(r) = cur
+            .0
+            .strip_prefix(r#"{"type":"predicate","#)
+            .and_then(|t| t.strip_prefix(r#""instructions":""#))
+        {
+            if let Some((inst, tail)) = scan_plain(r) {
+                if let Some(after) = tail.strip_prefix('}') {
+                    cur.0 = after;
+                    return Some((inst.to_owned(), None));
+                }
+                if let Some(nr) = tail.strip_prefix(r#","name":""#) {
+                    if let Some((nm, end)) = scan_plain(nr) {
+                        if let Some(after) = end.strip_prefix('}') {
+                            cur.0 = after;
+                            return Some((inst.to_owned(), Some(nm.to_owned())));
+                        }
+                    }
+                }
+            }
+        }
         let (mut seen, mut instructions, mut name) = (0u8, String::new(), None);
         let mut more = cur.open(b'{', b'}')?;
         while more {
@@ -1060,7 +1157,7 @@ pub(crate) mod fast_json {
                 mark(&mut seen, 1)?;
                 cur.0 = cur.0.strip_prefix(r#""predicate""#)?;
             } else if cur.field(r#""instructions""#) {
-                instructions = cur.seen_str(&mut seen, 2)?;
+                instructions = cur.seen_str_hot(&mut seen, 2)?;
             } else if cur.field(r#""name""#) && cur.0.starts_with('"') {
                 name = Some(cur.seen_str(&mut seen, 4)?);
             } else {
@@ -1075,7 +1172,7 @@ pub(crate) mod fast_json {
     fn read_input(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut DecisionsRequest) -> Option<()> {
         mark(seen, 2)?;
         match &mut req.input {
-            DecisionInput::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_owned()?,
+            DecisionInput::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_hot()?,
             _ if cur.0.starts_with('[') => req.input = DecisionInput::Messages(cur.resume(126)?),
             _ => return None,
         }
@@ -1087,19 +1184,29 @@ pub(crate) mod fast_json {
         use DecisionQuestion::Predicate;
         mark(seen, 4)?;
         let mut qm = cur.open(b'[', b']')?;
-        req.questions = Vec::with_capacity(usize::from(qm) * 4);
         while qm {
             let start = cur.0;
             if let Some((instructions, name)) = plain_predicate(cur) {
+                qm = cur.more(b']')?;
+                if req.questions.is_empty() {
+                    req.questions = if qm {
+                        Vec::with_capacity(4)
+                    } else {
+                        Vec::with_capacity(1)
+                    };
+                }
                 req.questions.push(Predicate {
                     instructions,
                     name,
                     other: Map::new(),
                 });
             } else {
+                if req.questions.is_empty() {
+                    req.questions = Vec::with_capacity(4);
+                }
                 req.questions.push(cur.rtag::<QFields>(start)?);
+                qm = cur.more(b']')?;
             }
-            qm = cur.more(b']')?;
         }
         Some(())
     }
@@ -1130,9 +1237,23 @@ pub(crate) mod fast_json {
         }
 
         #[inline(never)]
-        fn try_deserialize(text: &str, req: &mut Self) -> Option<()> {
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<bool> {
             let (mut cur, mut seen) = (Cursor(text), 0u8);
             let mut more = cur.open(b'{', b'}')?.then_some(true)?;
+            if let Some(r) = cur.0.strip_prefix(r#""model":"#) {
+                cur.0 = r;
+                cur.ws();
+                req.model = cur.seen_str(&mut seen, 1)?;
+                more = cur.more(b'}')?;
+                if more {
+                    if let Some(r2) = cur.0.strip_prefix(r#""input":"#) {
+                        cur.0 = r2;
+                        cur.ws();
+                        read_input(&mut cur, &mut seen, req)?;
+                        more = cur.more(b'}')?;
+                    }
+                }
+            }
             while more {
                 if cur.field(r#""model""#) {
                     req.model = cur.seen_str(&mut seen, 1)?;
@@ -1146,7 +1267,16 @@ pub(crate) mod fast_json {
                 more = cur.more(b'}')?;
             }
             cur.ws();
-            (cur.0.is_empty() && (seen & 7) == 7).then_some(())
+            (cur.0.is_empty() && (seen & 7) == 7).then_some(())?;
+            let needs_val = text.len() > MAX_MODEL_CHARS
+                || matches!(req.input, DecisionInput::Messages(_))
+                || req.questions.len() > MAX_BATCH_PROMPTS
+                || req
+                    .safety_identifier
+                    .as_ref()
+                    .is_some_and(|s| s.len() > MAX_SAFETY_IDENTIFIER_CHARS);
+            debug_assert!(needs_val || req.validate().is_ok());
+            Some(!needs_val)
         }
     }
 }
