@@ -57,6 +57,7 @@ use crate::{
 
 mod admission;
 mod explain;
+mod flush_cache;
 mod policy_spec;
 mod regimes;
 mod settings;
@@ -520,7 +521,7 @@ async fn left_with_no_leader(
         let fence = other.fence();
         let (standing, mut stood) = watch::channel(ElectionObservation::default());
         let store = journaled_from(&LeasePlace::Process, 0).0;
-        let running = election::start(other, store, standing).expect("a thread");
+        let running = election::start(other, store, None, standing).expect("a thread");
         let follows = stood.wait_for(|standing| standing.holder == IDENTITY);
         let followed = tokio::time::timeout(wait, follows).await;
         assert!(
@@ -621,7 +622,7 @@ async fn a_store_put_back_to_this_runs_older_record_never_lowers_an_answers_term
         .expect("the deciders start"),
     );
     let service = Service::new(vec![Scope::Gateway], shared);
-    let mut running = election::start(elector, store, standing).expect("a thread");
+    let mut running = election::start(elector, store, None, standing).expect("a thread");
     let mut last = 0;
 
     let first = answers_until(&service, &mut last, "the first take", |info| info.is_leader);
@@ -739,6 +740,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         Call::RegisterWorker
         | Call::PatchWorker
         | Call::DeregisterWorker
+        | Call::FlushWorkerCache
         | Call::Explain
         | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),

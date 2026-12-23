@@ -1,0 +1,11 @@
+# As spec.yaml, with no sessions rule: round-robin splits the key's requests
+# across both live workers instead of pinning them to one.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

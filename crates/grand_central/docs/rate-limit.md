@@ -573,7 +573,7 @@ A limit without a block returns 429 with no extra headers.
 A refusal names an amount and no limit, so the limits in `enforce` of one admission that state one amount answer alike.
 
 The SMG gateway declares `answering_refusal_blocks` and uses the limit's status and headers.
-A controller does not support refusal blocks and supplies none when it refuses a request.
+The standalone controller also declares `answering_refusal_blocks` and sends the limit's block on `Decision.refusal` when a rate limit refuses a request; older controllers omit it and the gateway falls back to 429 with no extra headers.
 
 **The refusal names the amount that had no room.**
 It is requests, tokens, output tokens, uncached tokens, cached tokens or input tokens, and the first in that order where several had none.
@@ -724,7 +724,7 @@ Where a stage asks, the gateway states this of a prompt on main:
 | HTTP, a typed route | A pre-tokenized body's token ids on `/generate`, and on a pair's `/v1/completions`. Else the text: for ids to one worker's `/v1/completions`, their decimal text. |
 | HTTP, a batch | The first prompt alone on `/generate` and on a pair's `/v1/completions`. To one worker's `/v1/completions`, every prompt: texts joined, ids as decimal text. |
 | gRPC | The prompt's token ids, exact. |
-| HTTP to one worker, with an `x-smg-routing-tokens` header | That header's ids in place of the prompt's, 512 at most. Such a request can pass with its body unread. |
+| HTTP, with an `x-smg-routing-tokens` header | That header's ids in place of the prompt's, 512 at most. To one worker, such a request can pass with its body unread. |
 | The realtime selection | Nothing. |
 
 A batch on `/generate` and on a pair's `/v1/completions`, ids as decimal text, the header's road and the realtime selection state no true size.
