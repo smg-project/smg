@@ -449,7 +449,9 @@ impl Wake for WakeTracker {
     fn wake_by_ref(self: &Arc<Self>) {
         let waker = {
             let mut state = self.0.lock();
-            state.1.get_or_insert_with(Instant::now);
+            state
+                .1
+                .get_or_insert_with(|| tokio::time::Instant::now().into_std());
             state.0.take()
         };
         if let Some(waker) = waker {
@@ -486,7 +488,7 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
                 return std::pin::Pin::new(&mut self.stream)
                     .poll_next(cx)
                     .map(|item| {
-                        let now = Instant::now();
+                        let now = tokio::time::Instant::now().into_std();
                         item.map(|batch| (batch, now, now))
                     });
             }
@@ -498,7 +500,7 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
                 state.1 = None;
             }
             drop(state);
-            let before_poll = Instant::now();
+            let before_poll = tokio::time::Instant::now().into_std();
             let mut tracked = Context::from_waker(&self.waker);
             match std::pin::Pin::new(&mut self.stream).poll_next(&mut tracked) {
                 Poll::Pending => {
@@ -506,7 +508,7 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
                     Poll::Pending
                 }
                 Poll::Ready(item) => {
-                    let now = Instant::now();
+                    let now = tokio::time::Instant::now().into_std();
                     let mut state = self.tracker.0.lock();
                     state.0 = None;
                     let woken = state.1.take().filter(|_| waited);
@@ -850,7 +852,7 @@ impl Rounds {
         .await;
         let (stream, opened_at) = match subscribed {
             Subscribed::Stream(stream) => {
-                let opened_at = Instant::now();
+                let opened_at = tokio::time::Instant::now().into_std();
                 info!(
                     worker_url = %Endpoint::redacted_str(worker_url),
                     start_seq,
@@ -4972,5 +4974,151 @@ mod tests {
                 0xf893_a2ee_fb32_555e,
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pushed_load_stream_stamps_advance_with_paused_tokio_clock() {
+        use std::future::Future as _;
+
+        use tokio::sync::mpsc;
+
+        #[derive(Default)]
+        struct TimestampSink(Mutex<Vec<(Instant, Instant)>>);
+
+        impl PushedLoadSink for TimestampSink {
+            fn push_load(
+                self: Arc<Self>,
+                _: &Arc<dyn Worker>,
+                _: i32,
+                _: &EngineLoad,
+                received_at: Instant,
+            ) {
+                self.0
+                    .lock()
+                    .expect("timestamp lock")
+                    .push((received_at, received_at));
+            }
+
+            fn push_load_sent_by(
+                self: Arc<Self>,
+                _: &Arc<dyn Worker>,
+                _: i32,
+                _: &EngineLoad,
+                received_at: Instant,
+                sent_by: Instant,
+            ) {
+                self.0
+                    .lock()
+                    .expect("timestamp lock")
+                    .push((received_at, sent_by));
+            }
+
+            fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+        }
+
+        let load = EngineLoad {
+            running_requests: 2,
+            load_only: true,
+            ..Default::default()
+        };
+        let batch = KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            load: Some(load),
+            ..Default::default()
+        };
+        let (worker, _engine) = connected(Script::Sequence(vec![
+            Script::Stream(vec![Ok(batch.clone())]),
+            Script::Stream(vec![Ok(batch.clone())]),
+        ]));
+        let sink = Arc::new(TimestampSink::default());
+        let weak: Weak<dyn PushedLoadSink> = Arc::downgrade(&sink) as Weak<dyn PushedLoadSink>;
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::<Said>::Loads,
+            model_id: "m",
+            load_sink: Some(&weak),
+            wake: None,
+            avail: &avail,
+        };
+        let (_leave, mut shutdown_rx) = oneshot::channel();
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let expected_t0 = tokio::time::Instant::now().into_std();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        tokio::time::advance(Duration::from_secs(7)).await;
+        let expected_t1 = tokio::time::Instant::now().into_std();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+
+        let pushed = sink.0.lock().expect("timestamp lock").clone();
+        assert_eq!(
+            pushed.as_slice(),
+            &[(expected_t0, expected_t0), (expected_t1, expected_t1)]
+        );
+        assert_eq!(
+            pushed[1].0.saturating_duration_since(pushed[0].0),
+            Duration::from_secs(7)
+        );
+
+        let (tx, rx) = mpsc::unbounded_channel::<Result<KvEventBatch, Status>>();
+        let stream = Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let mut tracked = TrackedStream::new(stream, true, expected_t1);
+        let wake_at = {
+            let mut fut = std::pin::pin!(tracked.next_batch());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            tokio::time::advance(Duration::from_secs(3)).await;
+            let wake_at = tokio::time::Instant::now().into_std();
+            tx.send(Ok(batch.clone())).expect("send waited batch");
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let ready_at = tokio::time::Instant::now().into_std();
+            let Poll::Ready(Some((Ok(_), received_at, sent_by))) = fut.as_mut().poll(&mut cx)
+            else {
+                panic!("waited batch must resolve after wake");
+            };
+            assert_eq!(sent_by, wake_at);
+            assert_eq!(received_at, ready_at);
+            wake_at
+        };
+
+        tx.send(Ok(one_event_batch_with_tokens(1, 300_000, true)))
+            .expect("send burst big");
+        tx.send(Ok(batch.clone())).expect("send post-big");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let big_at = tokio::time::Instant::now().into_std();
+        let (Ok(_), _, sent_big) = tracked.next_batch().await.expect("burst big") else {
+            panic!("expected Ok big batch");
+        };
+        assert_eq!(sent_big, wake_at);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let after_big_at = tokio::time::Instant::now().into_std();
+        let (Ok(_), received_after_big, sent_after_big) =
+            tracked.next_batch().await.expect("post-big")
+        else {
+            panic!("expected Ok post-big batch");
+        };
+        assert_eq!(sent_after_big, big_at);
+        assert_eq!(received_after_big, after_big_at);
+
+        let mut untracked =
+            TrackedStream::new(futures::stream::iter([Ok(batch)]), false, expected_t1);
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let untracked_at = tokio::time::Instant::now().into_std();
+        let (Ok(_), received_at, sent_by) = untracked.next_batch().await.expect("untracked batch")
+        else {
+            panic!("expected Ok batch");
+        };
+        assert_eq!((received_at, sent_by), (untracked_at, untracked_at));
     }
 }
