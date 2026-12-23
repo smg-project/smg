@@ -8415,11 +8415,15 @@ mod pool_tests {
         let many_unknown_objs = format!(
             r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}}],{}}}"#,
             "p".repeat(4000),
-            (0..200)
+            (0..500)
                 .map(|i| format!(r#""k{i}":{{}}"#))
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let k0_suffix =
+            many_unknown_objs.len() - many_unknown_objs.find(r#""k0":{}"#).expect("k0 present") - 5;
+        assert!(k0_suffix > 2048);
+        assert!(k0_suffix >= many_unknown_objs.len() / 2);
         let structured_blocks = r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"Check Boston\n\"now\"","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"step 1","signature":"sig"},{"type":"thinking","thinking":"step 2","signature":null},{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{"location":"Boston, MA","unit":"celsius","nums":[0,42,-1,0.5,1e2],"flags":{"a":true,"b":false,"c":null}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","is_error":false,"content":[{"type":"text","text":"18 C"}]}]},{"role":"assistant","content":[{"type":"text","text":"Done."}]}]}"#;
         let objs130: String = (0..130)
             .map(|i| format!(r#"{{"k":{i},"v":"x{i}"}}"#))

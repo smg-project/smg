@@ -577,9 +577,8 @@ pub(crate) mod fast_json {
 
         fn read_obj(&mut self, mut f: impl FnMut(&mut Self, &'a str) -> Option<()>) -> Option<()> {
             loop {
-                let k = self
-                    .read_str_body(self.0.strip_prefix('"')?)
-                    .or_else(|| self.cold())?;
+                let rest = self.0.strip_prefix('"')?;
+                let k = self.read_str_body(rest).or_else(|| self.cold())?;
                 self.sep(b':')?;
                 f(self, k)?;
                 if !self.next_or_end(b'}')? {
@@ -838,14 +837,13 @@ pub(crate) mod fast_json {
                     self.2 = DEFERRED;
                 }
                 (scan == DepthScan::Ok).then_some(())?;
-            } else if defer && obj && big && exceeds_depth(bytes, limit, false) != DepthScan::Ok {
+            } else if obj && big && exceeds_depth(bytes, limit, false) != DepthScan::Ok {
                 return None;
             }
             let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
             let (val, offset) = read(start)?;
             let slice = bytes.get(..offset)?;
-            (!(obj && (!big || !defer) && offset >= limit * 2)
-                || few_opens(slice, limit)
+            (!(obj && !big && offset >= limit * 2)
                 || exceeds_depth(slice, limit, false) == DepthScan::Ok)
                 .then_some(())?;
             self.0 = start.get(offset..)?;
@@ -865,14 +863,17 @@ pub(crate) mod fast_json {
     }
 
     #[inline(never)]
-    fn few_opens(slice: &[u8], limit: usize) -> bool {
-        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
-        let (chunks, rem) = slice.as_chunks::<224>();
-        chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
-    }
-
-    #[inline(never)]
     fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let ok = |m: u8, &b: &u8| m.max((b | 0x20).wrapping_sub(0x2B));
+        let q = |s: &[u8]| s.iter().fold(0u8, ok) <= 0x4F;
+        let (chunks, rem) = slice.as_chunks::<224>();
+        if !bound
+            && slice.len() <= MAX_RESUME_BYTES
+            && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
+        {
+            return DepthScan::Ok;
+        }
         let end = [slice.len(), MAX_RESUME_BYTES + 1][usize::from(bound)].min(slice.len());
         let (mut depth, mut i) = (0usize, 0usize);
         while let Some(&b) = slice.get(i) {
@@ -882,6 +883,11 @@ pub(crate) mod fast_json {
             i += 1;
             match b {
                 b'"' => loop {
+                    let s = slice.get(i..end).unwrap_or(&[]);
+                    if s.len() >= 512 && q(&s[..16]) {
+                        let c = s.as_chunks::<512>().0;
+                        i += c.iter().take_while(|b| q(*b)).count() * 512;
+                    }
                     #[cfg(target_endian = "little")]
                     for &c in slice.get(i..end).unwrap_or(&[]).as_chunks::<8>().0 {
                         let w = u64::from_le_bytes(c);
@@ -1030,12 +1036,14 @@ pub(crate) mod fast_json {
                 "]".repeat(ROOT_VALUE_DEPTH),
             );
             assert!(tail.len() > MAX_RESUME_BYTES);
-            let mut cur = Cursor(&tail, tail.len() + 1, 0);
-            let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
-                panic!("reader must not run when oversized container exceeds depth");
-            });
-            assert!(res.is_none());
-            assert_ne!(cur.2, DEFERRED);
+            for (state, half) in [(0, tail.len() + 1), (NO_DEFER, tail.len() / 2)] {
+                let mut cur = Cursor(&tail, half, state);
+                let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
+                    panic!("reader must not run when oversized container exceeds depth");
+                });
+                assert!(res.is_none());
+                assert_ne!(cur.2, DEFERRED);
+            }
         }
 
         #[test]
