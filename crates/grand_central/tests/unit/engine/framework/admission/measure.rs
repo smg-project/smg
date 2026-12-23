@@ -1526,7 +1526,8 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
         "(55, 55) must be rejected on frontier overflow when every worker has prompt + output <= 100"
     );
 
-    // Subcase E: 80-worker rc == 3 pool (> 64 workers) overflows to exact DomTree::fits_any.
+    // Subcase E: 80-worker rc == 3 pool with 3 distinct frontier workers collapses into an exact
+    // inline LevelSnap frontier via EnvTree without scanning workers.
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let tally_r = Arc::clone(&tally);
     let overflow3 = room_holding(
@@ -1582,8 +1583,8 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
             .snaps
             .first()
             .map(|s| s.flags.load(SeqCst) & 2 != 0),
-        Some(false),
-        "80-worker rc == 3 pool must overflow the 64-worker frontier cap"
+        Some(true),
+        "80-worker rc == 3 pool with 3 frontier points must publish an exact inline frontier"
     );
     assert!(
         !overflow3.load_limits.fits_request(
@@ -1605,7 +1606,7 @@ fn request_sizing_dirty_mark_on_pick_send_release_is_lock_free_and_rc2_frontier_
             },
             FIRST
         ),
-        "(40, 40) fits non-root worker 79 (50, 50, 90) on rc == 3 frontier overflow"
+        "(40, 40) fits non-root worker 79 (50, 50, 90) on rc == 3 inline frontier"
     );
 }
 
@@ -1642,22 +1643,58 @@ fn request_pool_dom_tree_matches_exact_scan_across_mutations_and_overflow() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         (seed >> 33) as i32
     };
-    for round in 0..25 {
+    let mut overflow_rounds = 0_usize;
+    for round in 0..25_usize {
+        let t = now + Duration::from_millis((round + 1) as u64);
         let loads: Vec<_> = pool
             .workers
             .iter()
-            .map(|w| {
-                // Include full workers (q >= 20 or run >= 20) so rows insert, update, and remove
-                // under reopen hysteresis.
-                let q = next().rem_euclid(23);
-                let run = next().rem_euclid(23);
+            .enumerate()
+            .map(|(i, w)| {
+                let (q, run) = if round < 2 {
+                    (next().rem_euclid(23), next().rem_euclid(23))
+                } else if i < 16 && (i + round) % 7 != 0 {
+                    let base = ((i + round) % 16) as i32;
+                    (base, 15 - base)
+                } else if i < 16 {
+                    (21, 21)
+                } else {
+                    (8 + next().rem_euclid(15), 8 + next().rem_euclid(15))
+                };
                 let mut r = one_rank_load_reqs_only(q, 0.0, 0.0);
                 r.loads[0].num_running_reqs = run;
-                r.sampled_at = Some(now);
+                r.sampled_at = Some(t);
                 (w.url().to_owned(), r)
             })
             .collect();
-        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), t);
+        let _ = pool.load_limits.measure(0);
+        if pool
+            .load_limits
+            .request_pool(0)
+            .expect("request pool")
+            .snaps
+            .first()
+            .is_some_and(|s| s.flags.load(SeqCst) & 2 == 0)
+        {
+            overflow_rounds += 1;
+        }
+        let p95 = Part {
+            tokens: 95,
+            uncached: 0,
+            output: 95,
+        };
+        if round == 0 {
+            assert!(
+                !pool.load_limits.fits_request(p95, FIRST),
+                "round 0 must not fit (95, 95)"
+            );
+        } else if round == 1 {
+            assert!(
+                pool.load_limits.fits_request(p95, FIRST),
+                "round 1 must fit (95, 95) once report timestamps advance"
+            );
+        }
         for p in (0..=100).step_by(5) {
             for o in (0..=100).step_by(5) {
                 let part = Part {
@@ -1672,6 +1709,280 @@ fn request_pool_dom_tree_matches_exact_scan_across_mutations_and_overflow() {
                     "round {round} query ({p}, {o}): fits_request disagreed with exact member scan"
                 );
             }
+        }
+    }
+    assert!(
+        overflow_rounds >= 15,
+        "2-rule mutation test must exercise frontier overflow (got {overflow_rounds} rounds)"
+    );
+}
+
+#[test]
+fn request_pool_env_tree_three_rule_matches_exact_scan_across_mutations_and_overflow() {
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let pool = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut r0 = load_limit(&[(QUEUED, 5.0)], 100.0, None);
+            r0.index = 1;
+            r0.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut r1 = load_limit(&[(CostTerm::Load(LoadField::Running), 5.0)], 100.0, None);
+            r1.index = 2;
+            r1.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            let mut r2 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 200.0, None);
+            r2.index = 3;
+            r2.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 1.0,
+            };
+            vec![sends, r0, r1, r2]
+        },
+        80,
+    );
+    let now = Instant::now();
+    let mut seed = 0x1234_5678_9abc_u64;
+    let mut next = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as i32
+    };
+    let mut overflow_rounds = 0_usize;
+    for round in 0..15_usize {
+        let t = now + Duration::from_millis((round + 1) as u64);
+        let loads: Vec<_> = pool
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let (q, run, kv) = if i < 16 && (i + round) % 7 != 0 {
+                    let base = ((i + round) % 16) as i32;
+                    (base, 15 - base, 76 + next().rem_euclid(10))
+                } else if i < 16 {
+                    (21, 21, 210)
+                } else {
+                    (
+                        9 + next().rem_euclid(14),
+                        9 + next().rem_euclid(14),
+                        90 + next().rem_euclid(120),
+                    )
+                };
+                let mut r = one_rank_load_reqs_only(q, f64::from(kv) / 1000.0, 0.0);
+                r.loads[0].num_running_reqs = run;
+                r.sampled_at = Some(t);
+                (w.url().to_owned(), r)
+            })
+            .collect();
+        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), t);
+        let _ = pool.load_limits.measure(0);
+        if pool
+            .load_limits
+            .request_pool(0)
+            .expect("request pool")
+            .snaps
+            .first()
+            .is_some_and(|s| s.flags.load(SeqCst) & 2 == 0)
+        {
+            overflow_rounds += 1;
+        }
+        for p in (0..=100).step_by(5) {
+            for o in (0..=100).step_by(5) {
+                let part = Part {
+                    tokens: p,
+                    uncached: 0,
+                    output: o,
+                };
+                let want = pool.load_limits.taken_on(0, (0, part), false);
+                let got = pool.load_limits.fits_request(part, FIRST);
+                assert_eq!(
+                    got, want,
+                    "3-rule round {round} query ({p}, {o}): fits_request disagreed with exact scan"
+                );
+            }
+        }
+    }
+    assert!(
+        overflow_rounds >= 10,
+        "3-rule mutation test must exercise EnvTree overflow (got {overflow_rounds} rounds)"
+    );
+}
+
+#[test]
+fn three_rule_alternating_80_worker_pool_avoids_linear_tree_walk_under_pool_lock() {
+    use std::sync::mpsc;
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let pool = Arc::new(room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut r0 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 200.0, None);
+            r0.index = 1;
+            r0.request_terms = RequestTerms {
+                prompt: 0.5,
+                output: 0.5,
+            };
+            let mut r1 = load_limit(&[(QUEUED, 10.0)], 100.0, None);
+            r1.index = 2;
+            r1.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut r2 = load_limit(&[(CostTerm::Load(LoadField::Running), 10.0)], 100.0, None);
+            r2.index = 3;
+            r2.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            vec![sends, r0, r1, r2]
+        },
+        80,
+    ));
+    let now = Instant::now();
+    // Workers ordered by r0 room = 100 + i with alternating (r1, r2) rooms (80, 10) and (10, 80).
+    let loads: Vec<_> = pool
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let (q, run) = if i & 1 == 0 { (2, 9) } else { (9, 2) };
+            let kv = (100 - i) as f64 / 1000.0;
+            let mut r = one_rank_load_reqs_only(q, kv, 0.0);
+            r.loads[0].num_running_reqs = run;
+            r.sampled_at = Some(now);
+            (w.url().to_owned(), r)
+        })
+        .collect();
+    pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+    let _ = pool.load_limits.measure(0);
+
+    let rp = pool.load_limits.request_pool(0).expect("request pool");
+    let flags = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
+    assert_ne!(
+        flags & 2,
+        0,
+        "80-worker 3-rule alternating pool collapses to an exact 2-point frontier (flags={flags:#x})"
+    );
+    assert!(
+        ((flags >> 8) & 0xff) <= 2,
+        "inline frontier must hold at most 2 witness points (flags={flags:#x})"
+    );
+    assert_eq!(
+        rp.overflow_env_len(0),
+        2,
+        "2D upper envelope must collapse 80 alternating workers to 2 segments"
+    );
+
+    let p_mid = Part {
+        tokens: 50,
+        uncached: 0,
+        output: 50,
+    };
+    let p_even = Part {
+        tokens: 70,
+        uncached: 0,
+        output: 5,
+    };
+    let p_odd = Part {
+        tokens: 5,
+        uncached: 0,
+        output: 70,
+    };
+    let (got, watcher) = {
+        let _g = rp.inner.lock();
+        let limits = Arc::clone(&pool.load_limits);
+        let handle = thread::spawn(move || {
+            (
+                limits.fits_request(p_mid, FIRST),
+                limits.open_for_request(p_mid, FIRST, 0),
+                limits.fits_request(p_even, FIRST),
+                limits.fits_request(p_odd, FIRST),
+            )
+        });
+        let (tx, rx) = mpsc::channel();
+        let watcher = thread::spawn(move || {
+            let _ = tx.send(handle.join());
+        });
+        (rx.recv_timeout(Duration::from_millis(200)), watcher)
+    };
+    let out = match got {
+        Ok(Ok(v)) => {
+            let _ = watcher.join();
+            v
+        }
+        Err(_) => {
+            let _ = watcher.join();
+            panic!("3-rule alternating fit check blocked on RequestPool::inner mutex");
+        }
+        Ok(Err(e)) => std::panic::resume_unwind(e),
+    };
+    assert!(
+        !out.0 && !out.1,
+        "(50, 50) -> (50, 50, 50) fits no worker on alternating (100+i, 80/10, 10/80) pool"
+    );
+    assert!(out.2, "(70, 5) fits even workers");
+    assert!(out.3, "(5, 70) fits odd workers");
+
+    // True overflow: 9 distinct 2D Pareto workers + 71 dominated alternating workers force
+    // exact == false and exercise logarithmic binary search on EnvTree.
+    let t2 = now + Duration::from_millis(10);
+    let loads_ov: Vec<_> = pool
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let (q, run, kv) = if i < 9 {
+                let q = i as i32;
+                let run = 8 - q;
+                let kv = 140 + q;
+                (q, run, kv)
+            } else if i & 1 == 0 {
+                (8, 9, 100)
+            } else {
+                (9, 8, 100)
+            };
+            let mut r = one_rank_load_reqs_only(q, f64::from(kv) / 1000.0, 0.0);
+            r.loads[0].num_running_reqs = run;
+            r.sampled_at = Some(t2);
+            (w.url().to_owned(), r)
+        })
+        .collect();
+    pool.staffed(&LoadSnapshot::from_loads_for_test(loads_ov), t2);
+    let _ = pool.load_limits.measure(0);
+    let flags_ov = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
+    assert_eq!(
+        flags_ov & 2,
+        0,
+        "9+ distinct 3-rule Pareto workers must overflow the 8-point inline frontier"
+    );
+    assert!(
+        rp.overflow_env_len(0) <= 32,
+        "dominated alternating workers must be pruned from the 2D envelope (len={})",
+        rp.overflow_env_len(0)
+    );
+    for p in (0..=100).step_by(5) {
+        for o in (0..=100).step_by(5) {
+            let part = Part {
+                tokens: p,
+                uncached: 0,
+                output: o,
+            };
+            assert_eq!(
+                pool.load_limits.fits_request(part, FIRST),
+                pool.load_limits.taken_on(0, (0, part), false),
+                "3-rule overflow mismatch at ({p}, {o})"
+            );
         }
     }
 }

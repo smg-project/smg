@@ -744,7 +744,7 @@ impl LoadLimits {
                 .enumerate()
                 .filter_map(|(i, r)| (r.pool == pool && r.reads_request()).then_some(i))
                 .collect();
-            room.request = Some(booked::RequestPool::new(hold.entries.levels(), idx));
+            room.request = Some(booked::RequestPool::new(hold.entries.levels(), idx, rules));
         }
         let sized_req = u64::from(req_queued != 0) * REQUEST_SIZED;
         let left = rules.iter().find_map(|rule| rule.left.as_ref());

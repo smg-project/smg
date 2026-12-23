@@ -4,10 +4,10 @@
 use std::{
     collections::hash_map::{Entry, OccupiedEntry},
     hint::spin_loop,
-    mem::replace,
+    mem::{replace, swap},
     sync::{
         atomic::{
-            fence, AtomicU64,
+            fence, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
         Arc, OnceLock, Weak,
@@ -29,8 +29,8 @@ use super::{
     reaches,
     sizing::{Dirty, NO_SLOT},
     worker::one,
-    Admitted, BandEntries, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since,
-    WorkerLoad, BEFORE_COUNT, RETIRED, REVISION, UNLISTED, WAITS,
+    Admitted, BandEntries, Engine, Hold, LoadLimitRule, LoadLimits, Part, RequestTerms, Senders,
+    Since, WorkerLoad, BEFORE_COUNT, RETIRED, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -272,7 +272,7 @@ pub(crate) struct Measure {
     pub(crate) request: f64,
     pub(crate) token: f64,
     pub(crate) uncached: f64,
-    pub(crate) request_terms: super::RequestTerms,
+    pub(crate) request_terms: RequestTerms,
     pub(crate) pool: u8,
 }
 
@@ -284,7 +284,7 @@ impl Measure {
         request: 0.0,
         token: 0.0,
         uncached: 0.0,
-        request_terms: super::RequestTerms {
+        request_terms: RequestTerms {
             prompt: 0.0,
             output: 0.0,
         },
@@ -708,36 +708,385 @@ impl DomTree {
         }
         false
     }
+}
 
-    fn fits_any(&self, rc: usize, asked: &Row, on: u8) -> bool {
-        if on == 0b11 {
-            return self.fits_2d(asked[0], asked[1]);
+#[derive(Clone, Copy, Debug)]
+struct EnvSeg {
+    x0: f64,
+    x1: f64,
+    m: f64,
+    c: f64,
+    res: f64,
+    room: f64,
+    slot: u32,
+    rule: u8,
+}
+
+#[inline(always)]
+fn pos_div(num: f64, den: f64) -> f64 {
+    let q = num / den;
+    if q == 0.0 && num > 0.0 {
+        f64::from_bits(1)
+    } else {
+        q
+    }
+}
+
+#[inline(always)]
+fn strict_upper_x(room: f64, a: f64) -> f64 {
+    let mut pm = pos_div(room, a);
+    while pm.is_finite() && a * pm < room {
+        pm = f64::from_bits(pm.to_bits() + 1);
+    }
+    pm
+}
+
+fn build_worker_env(
+    slot: u32,
+    rq: &Row,
+    (terms, on, rc): (&[RequestTerms; RULES], u8, usize),
+    out: &mut Vec<EnvSeg>,
+) {
+    out.clear();
+    if rq
+        .iter()
+        .enumerate()
+        .take(rc)
+        .any(|(r, &room)| on & (1 << r) != 0 && room == 0.0)
+    {
+        return;
+    }
+    let mut p_max = f64::INFINITY;
+    let mut lines = [(0.0_f64, 0.0_f64, 0.0_f64, 0_u8, 0.0_f64); RULES];
+    let mut n = 0_usize;
+    for (r, (&term, &room)) in terms.iter().zip(rq).enumerate().take(rc) {
+        if on & (1 << r) == 0 || !room.is_finite() {
+            continue;
         }
-        if self.root == NO_SLOT {
+        let (a, b) = (term.prompt, term.output);
+        if a > 0.0 {
+            p_max = p_max.min(strict_upper_x(room, a));
+        }
+        if b > 0.0 {
+            let c = pos_div(room, b);
+            if c.is_finite() {
+                let res = (-c).mul_add(b, room) / b;
+                lines[n] = (a / b, c, res, r as u8, room);
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        out.push(EnvSeg {
+            x0: 0.0,
+            x1: p_max,
+            m: 0.0,
+            c: f64::INFINITY,
+            res: 0.0,
+            room: f64::INFINITY,
+            slot,
+            rule: u8::MAX,
+        });
+        return;
+    }
+    lines[..n].sort_unstable_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+    });
+    let mut stack = [(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0_u8, 0.0_f64); RULES];
+    let mut top = 0_usize;
+    for &(m, c, res, rule, room) in &lines[..n] {
+        let mut x = 0.0;
+        while top > 0 {
+            let (tx, tm, tc, ..) = stack[top - 1];
+            if m == tm {
+                x = f64::INFINITY;
+                break;
+            }
+            let xi = (c - tc) / (m - tm);
+            if xi <= tx {
+                top -= 1;
+            } else {
+                x = xi;
+                break;
+            }
+        }
+        if x < p_max {
+            stack[top] = (x, m, c, res, rule, room);
+            top += 1;
+        }
+    }
+    for (i, &(x0, m, c, res, rule, room)) in stack[..top].iter().enumerate() {
+        let x1 = if i + 1 < top { stack[i + 1].0 } else { p_max };
+        if x0 < x1 {
+            out.push(EnvSeg {
+                x0,
+                x1,
+                m,
+                c,
+                res,
+                room,
+                slot,
+                rule,
+            });
+        }
+    }
+}
+
+fn push_seg(dst: &mut Vec<EnvSeg>, seg: EnvSeg) {
+    if seg.x0 < seg.x1 {
+        if let Some(prev) = dst.last_mut().filter(|p| {
+            p.x1 == seg.x0
+                && p.slot == seg.slot
+                && p.rule == seg.rule
+                && p.m == seg.m
+                && p.c == seg.c
+                && p.room == seg.room
+        }) {
+            prev.x1 = seg.x1;
+            return;
+        }
+        dst.push(seg);
+    }
+}
+
+#[inline(always)]
+fn pick_parallel(a: EnvSeg, b: EnvSeg) -> EnvSeg {
+    if a.c.is_infinite() || b.c.is_infinite() {
+        return if a.c.is_infinite() && (!b.c.is_infinite() || a.x1 >= b.x1) {
+            a
+        } else {
+            b
+        };
+    }
+    if a.rule == b.rule && a.rule != u8::MAX && a.room != b.room {
+        return if a.room > b.room { a } else { b };
+    }
+    if a.c != b.c {
+        return if a.c > b.c { a } else { b };
+    }
+    if a.res != b.res {
+        return if a.res > b.res { a } else { b };
+    }
+    if a.x1 >= b.x1 {
+        a
+    } else {
+        b
+    }
+}
+
+fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
+    dst.clear();
+    if a.is_empty() {
+        dst.extend_from_slice(b);
+        return;
+    }
+    if b.is_empty() {
+        dst.extend_from_slice(a);
+        return;
+    }
+    let (mut i, mut j, mut x) = (0_usize, 0_usize, 0.0_f64);
+    while i < a.len() || j < b.len() {
+        while i < a.len() && a[i].x1 <= x {
+            i += 1;
+        }
+        while j < b.len() && b[j].x1 <= x {
+            j += 1;
+        }
+        match (a.get(i).copied(), b.get(j).copied()) {
+            (None, None) => break,
+            (Some(sa), None) => {
+                push_seg(dst, EnvSeg { x0: x, ..sa });
+                x = sa.x1;
+                i += 1;
+            }
+            (None, Some(sb)) => {
+                push_seg(dst, EnvSeg { x0: x, ..sb });
+                x = sb.x1;
+                j += 1;
+            }
+            (Some(sa), Some(sb)) => {
+                let hi = sa.x1.min(sb.x1);
+                if x < hi {
+                    if sa.c.is_infinite() || sb.c.is_infinite() || sa.m == sb.m {
+                        let w = pick_parallel(sa, sb);
+                        push_seg(dst, EnvSeg { x0: x, x1: hi, ..w });
+                    } else {
+                        let xc = (sa.c - sb.c) / (sa.m - sb.m);
+                        let (steep, flat) = if sa.m > sb.m { (sa, sb) } else { (sb, sa) };
+                        if x < xc && xc < hi {
+                            push_seg(
+                                dst,
+                                EnvSeg {
+                                    x0: x,
+                                    x1: xc,
+                                    ..steep
+                                },
+                            );
+                            push_seg(
+                                dst,
+                                EnvSeg {
+                                    x0: xc,
+                                    x1: hi,
+                                    ..flat
+                                },
+                            );
+                        } else if xc <= x {
+                            push_seg(
+                                dst,
+                                EnvSeg {
+                                    x0: x,
+                                    x1: hi,
+                                    ..flat
+                                },
+                            );
+                        } else {
+                            push_seg(
+                                dst,
+                                EnvSeg {
+                                    x0: x,
+                                    x1: hi,
+                                    ..steep
+                                },
+                            );
+                        }
+                    }
+                }
+                x = hi;
+                if sa.x1 <= x {
+                    i += 1;
+                }
+                if sb.x1 <= x {
+                    j += 1;
+                }
+            }
+        }
+    }
+}
+
+fn merge_node(nodes: &mut [Vec<EnvSeg>], i: usize) {
+    let (parents, children) = nodes.split_at_mut(2 * i);
+    merge_env(&children[0], &children[1], &mut parents[i]);
+}
+
+/// Tournament tree over worker slots maintaining the exact 2D `(prompt, output)` upper envelope
+/// of feasible regions for `rc >= 3` request-metric rules.
+#[derive(Debug, Default)]
+struct EnvTree {
+    cap: usize,
+    nodes: Vec<Vec<EnvSeg>>,
+    leaf_dirty: Vec<bool>,
+    node_dirty: Vec<bool>,
+    dirty_leaves: Vec<u32>,
+    cur: Vec<usize>,
+    next: Vec<usize>,
+}
+
+impl EnvTree {
+    fn reserve_slot(&mut self, slot: usize) {
+        if slot < self.cap {
+            return;
+        }
+        self.flush();
+        let old = self.cap;
+        let new_cap = (slot + 1).next_power_of_two();
+        self.nodes.resize_with(2 * new_cap, Vec::new);
+        for i in 0..old {
+            self.nodes.swap(old + i, new_cap + i);
+        }
+        for node in &mut self.nodes[1..new_cap] {
+            node.clear();
+        }
+        self.cap = new_cap;
+        self.leaf_dirty.resize(new_cap, false);
+        self.node_dirty.resize(new_cap, false);
+        self.dirty_leaves
+            .reserve(new_cap.saturating_sub(self.dirty_leaves.capacity()));
+        self.cur
+            .reserve(new_cap.saturating_sub(self.cur.capacity()));
+        self.next
+            .reserve(new_cap.saturating_sub(self.next.capacity()));
+        for i in (1..new_cap).rev() {
+            merge_node(&mut self.nodes, i);
+        }
+    }
+
+    fn mark_leaf(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if !self.leaf_dirty[idx] {
+            self.leaf_dirty[idx] = true;
+            self.dirty_leaves.push(slot);
+        }
+    }
+
+    fn set(&mut self, slot: u32, rq: &Row, rule_cfg: (&[RequestTerms; RULES], u8, usize)) {
+        let leaf = self.cap + slot as usize;
+        build_worker_env(slot, rq, rule_cfg, &mut self.nodes[leaf]);
+        self.mark_leaf(slot);
+    }
+
+    fn remove(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if idx >= self.cap {
+            return;
+        }
+        self.nodes[self.cap + idx].clear();
+        self.mark_leaf(slot);
+    }
+
+    fn flush(&mut self) {
+        if self.dirty_leaves.is_empty() {
+            return;
+        }
+        self.cur.clear();
+        for slot in self.dirty_leaves.drain(..) {
+            let idx = slot as usize;
+            self.leaf_dirty[idx] = false;
+            let p = (self.cap + idx) >> 1;
+            if p > 0 && !self.node_dirty[p] {
+                self.node_dirty[p] = true;
+                self.cur.push(p);
+            }
+        }
+        while !self.cur.is_empty() {
+            self.next.clear();
+            for &node in &self.cur {
+                self.node_dirty[node] = false;
+                merge_node(&mut self.nodes, node);
+                let p = node >> 1;
+                if p > 0 && !self.node_dirty[p] {
+                    self.node_dirty[p] = true;
+                    self.next.push(p);
+                }
+            }
+            swap(&mut self.cur, &mut self.next);
+        }
+    }
+
+    fn root_env(&self) -> &[EnvSeg] {
+        self.nodes.get(1).map_or(&[], Vec::as_slice)
+    }
+
+    fn fits(
+        &self,
+        p: f64,
+        (asked, on, rc): (&Row, u8, usize),
+        rows: &[Option<(u64, Row, Row)>],
+    ) -> bool {
+        let env = self.root_env();
+        if env.is_empty() {
             return false;
         }
-        let mut stack = [NO_SLOT; 64];
-        let mut top = 1;
-        stack[0] = self.root;
-        while top > 0 {
-            top -= 1;
-            let n = &self.nodes[stack[top] as usize];
-            if !(0..rc).all(|r| on & (1 << r) == 0 || asked[r] < n.sub_max[r]) {
-                continue;
-            }
-            if (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < n.rq[r]) {
-                return true;
-            }
-            if (on & 1 == 0 || asked[0] < n.rq[0]) && n.left != NO_SLOT {
-                stack[top] = n.left;
-                top += 1;
-            }
-            if n.right != NO_SLOT {
-                stack[top] = n.right;
-                top += 1;
-            }
-        }
-        false
+        let k = env.partition_point(|s| s.x0 <= p).saturating_sub(1);
+        let hit = |slot: u32| {
+            rows.get(slot as usize)
+                .and_then(|r| *r)
+                .is_some_and(|(_, rq, _)| (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < rq[r]))
+        };
+        hit(env[k].slot)
+            || (k > 0 && hit(env[k - 1].slot))
+            || (k + 1 < env.len() && hit(env[k + 1].slot))
     }
 }
 
@@ -852,12 +1201,14 @@ struct LevelState {
     rows: Vec<Option<(u64, Row, Row)>>,
     heaps: [SlotHeap; RULES],
     dom: DomTree,
+    env: EnvTree,
 }
 
 #[derive(Debug)]
 pub(super) struct RequestState {
     slots: Vec<Option<(u64, Arc<WorkerLoad>)>>,
     levels: Box<[LevelState]>,
+    active_on: u8,
 }
 
 /// Per-pool request-room snapshot: lock-free dirty marks on writes, seqlock reads when clean,
@@ -865,28 +1216,61 @@ pub(super) struct RequestState {
 #[derive(Debug)]
 pub(super) struct RequestPool {
     rule_at: Box<[usize]>,
+    rule_terms: [RequestTerms; RULES],
     dirty: Dirty,
     dirty_gen: AtomicU64,
     clean_gen: AtomicU64,
+    active_on: AtomicU8,
     pub(super) snaps: Box<[LevelSnap]>,
     pub(super) inner: Mutex<RequestState>,
 }
 
 impl RequestPool {
-    pub(super) fn new(levels: usize, rule_at: Box<[usize]>) -> Box<Self> {
+    pub(super) fn new(levels: usize, rule_at: Box<[usize]>, rules: &[LoadLimitRule]) -> Box<Self> {
         let rc = rule_at.len();
+        let init_on = if rc == 0 {
+            0
+        } else {
+            ((1_u16 << rc) - 1) as u8
+        };
+        let mut rule_terms = [RequestTerms::default(); RULES];
+        for (dst, &at) in rule_terms.iter_mut().zip(&rule_at) {
+            *dst = rules[at].request_terms;
+        }
         let st = RequestState {
             slots: Vec::new(),
             levels: (0..levels).map(|_| LevelState::default()).collect(),
+            active_on: init_on,
         };
         Box::new(Self {
             rule_at,
+            rule_terms,
             dirty: Dirty::new(),
             dirty_gen: AtomicU64::new(0),
             clean_gen: AtomicU64::new(0),
+            active_on: AtomicU8::new(init_on),
             snaps: (0..levels).map(|_| LevelSnap::new(rc)).collect(),
             inner: Mutex::new(st),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn overflow_env_len(&self, level: usize) -> usize {
+        self.inner
+            .lock()
+            .levels
+            .get(level)
+            .map_or(0, |lvl| lvl.env.root_env().len())
+    }
+
+    fn active_mask(&self, lim: &LoadLimits) -> u8 {
+        let mut on = 0_u8;
+        for (r, &at) in self.rule_at.iter().enumerate() {
+            if !lim.counts_nothing(&lim.rules[at]) {
+                on |= 1 << r;
+            }
+        }
+        on
     }
 
     pub(super) fn register(&self, slot: u32, id: u64, load: &Arc<WorkerLoad>) {
@@ -908,8 +1292,10 @@ impl RequestPool {
                 for h in lvl.heaps.iter_mut().take(rc) {
                     h.reserve_slot(idx);
                 }
-                if rc >= 2 {
+                if rc == 2 {
                     lvl.dom.reserve_slot(idx);
+                } else if rc >= 3 {
+                    lvl.env.reserve_slot(idx);
                 }
             }
         }
@@ -934,7 +1320,7 @@ impl RequestPool {
         self.dirty.clear(slot);
         let changed = self.apply_rows(&mut st, slot, id, [None; BandEntries::LEVELS]);
         if changed != 0 {
-            self.publish_levels(&st, changed, lim);
+            self.publish_levels(&mut st, changed, lim);
         }
     }
 
@@ -944,21 +1330,36 @@ impl RequestPool {
         self.dirty_gen.fetch_add(1, SeqCst);
     }
 
-    fn reconcile(&self, lim: &LoadLimits) {
+    fn reconcile(&self, lim: &LoadLimits, on: u8) {
         let want = self.dirty_gen.load(SeqCst);
-        if self.clean_gen.load(SeqCst) >= want {
+        if self.clean_gen.load(SeqCst) >= want && self.active_on.load(SeqCst) == on {
             return;
         }
         let mut st = self.inner.lock();
-        self.drain_locked(&mut st, lim);
+        self.drain_locked(&mut st, lim, on);
     }
 
-    fn drain_locked(&self, st: &mut RequestState, lim: &LoadLimits) {
+    fn drain_locked(&self, st: &mut RequestState, lim: &LoadLimits, on: u8) {
         let target = self.dirty_gen.load(SeqCst);
-        if self.clean_gen.load(SeqCst) >= target {
+        let mask_changed = st.active_on != on;
+        if !mask_changed && self.clean_gen.load(SeqCst) >= target {
             return;
         }
         let mut changed = 0_u16;
+        if mask_changed {
+            st.active_on = on;
+            let rc = self.rule_at.len();
+            if rc >= 3 {
+                for (lvl_idx, lvl) in st.levels.iter_mut().enumerate() {
+                    for (slot, row) in lvl.rows.iter().enumerate() {
+                        if let Some((_, rq, _)) = row {
+                            lvl.env.set(slot as u32, rq, (&self.rule_terms, on, rc));
+                        }
+                    }
+                    changed |= 1 << lvl_idx;
+                }
+            }
+        }
         self.dirty.drain(|idx| {
             let Some((id, load)) = st.slots.get(idx).and_then(Option::as_ref) else {
                 return;
@@ -969,6 +1370,9 @@ impl RequestPool {
         });
         if changed != 0 {
             self.publish_levels(st, changed, lim);
+        }
+        if mask_changed {
+            self.active_on.store(on, SeqCst);
         }
         self.clean_gen.store(target, SeqCst);
     }
@@ -1028,7 +1432,7 @@ impl RequestPool {
         id: u64,
         rows: [Option<(u64, Row, Row)>; BandEntries::LEVELS],
     ) -> u16 {
-        let (idx, rc, mut changed) = (slot as usize, self.rule_at.len(), 0_u16);
+        let (idx, rc, on, mut changed) = (slot as usize, self.rule_at.len(), st.active_on, 0_u16);
         for (lvl_idx, (lvl, row)) in st.levels.iter_mut().zip(rows).enumerate() {
             let old = lvl.rows.get(idx).copied().flatten();
             if row.is_none() && old.is_none_or(|o| o.0 != id) || old == row {
@@ -1040,10 +1444,15 @@ impl RequestPool {
                     None => lvl.heaps[r].remove(slot),
                 }
             }
-            if rc >= 2 {
+            if rc == 2 {
                 match row {
                     Some(n) => lvl.dom.set(slot, n.1, rc),
                     None => lvl.dom.remove(slot, rc),
+                }
+            } else if rc >= 3 {
+                match row {
+                    Some(n) => lvl.env.set(slot, &n.1, (&self.rule_terms, on, rc)),
+                    None => lvl.env.remove(slot),
                 }
             }
             lvl.rows[idx] = row;
@@ -1052,10 +1461,10 @@ impl RequestPool {
         changed
     }
 
-    fn publish_levels(&self, st: &RequestState, changed: u16, lim: &LoadLimits) {
-        let rc = self.rule_at.len();
-        let dom = |a: &Row, b: &Row| (0..rc).all(|r| a[r] >= b[r]);
-        for (lvl_idx, lvl) in st.levels.iter().enumerate() {
+    fn publish_levels(&self, st: &mut RequestState, changed: u16, lim: &LoadLimits) {
+        let (rc, on) = (self.rule_at.len(), st.active_on);
+        let dom = |a: &Row, b: &Row| (0..rc).all(|r| on & (1 << r) == 0 || a[r] >= b[r]);
+        for (lvl_idx, lvl) in st.levels.iter_mut().enumerate() {
             if changed & (1 << lvl_idx) == 0 {
                 continue;
             }
@@ -1086,22 +1495,19 @@ impl RequestPool {
                     (pts[0], pts_len) = (rq, 1);
                 } else if rc == 2 {
                     (pts_len, exact) = lvl.dom.frontier_2d(&mut pts);
-                } else if lvl.heaps[0].heap.len() <= FRONTIER_WORKERS {
-                    for &(_, s) in &lvl.heaps[0].heap {
-                        let Some((_, rq, _)) = lvl.rows[s as usize] else {
+                } else {
+                    lvl.env.flush();
+                    for (seen, seg) in lvl.env.root_env().iter().enumerate() {
+                        if seen == FRONTIER_WORKERS {
+                            exact = false;
+                            break;
+                        }
+                        let Some((_, rq, _)) = lvl.rows[seg.slot as usize] else {
                             continue;
                         };
                         if pts[..pts_len].iter().any(|p| dom(p, &rq)) {
                             continue;
                         }
-                        let mut write = 0;
-                        for read in 0..pts_len {
-                            if !dom(&rq, &pts[read]) {
-                                pts[write] = pts[read];
-                                write += 1;
-                            }
-                        }
-                        pts_len = write;
                         if pts_len < FRONTIER_CAP {
                             (pts[pts_len], pts_len) = (rq, pts_len + 1);
                         } else {
@@ -1109,18 +1515,6 @@ impl RequestPool {
                             break;
                         }
                     }
-                } else {
-                    for h in &lvl.heaps[..rc] {
-                        let Some((_, rq, _)) =
-                            h.heap.first().and_then(|&(_, s)| lvl.rows[s as usize])
-                        else {
-                            continue;
-                        };
-                        if !pts[..pts_len].iter().any(|p| dom(p, &rq)) && pts_len < FRONTIER_CAP {
-                            (pts[pts_len], pts_len) = (rq, pts_len + 1);
-                        }
-                    }
-                    exact = false;
                 }
             }
             self.snaps[lvl_idx].write(rc, (usable, exact), &max_rq, best, (&pts, pts_len));
@@ -1141,9 +1535,9 @@ impl RequestPool {
             }
         }
         on == 0 || {
-            self.reconcile(lim);
+            self.reconcile(lim, on);
             snap.read_fits(rc, &asked, on)
-                .unwrap_or_else(|| self.fits_overflow(level, rc, &asked, on, lim))
+                .unwrap_or_else(|| self.fits_overflow((level, part), (&asked, on, rc), lim))
         }
     }
 
@@ -1151,22 +1545,26 @@ impl RequestPool {
     #[inline(never)]
     fn fits_overflow(
         &self,
-        level: usize,
-        rc: usize,
-        asked: &Row,
-        on: u8,
+        (level, part): (usize, Part),
+        (asked, on, rc): (&Row, u8, usize),
         lim: &LoadLimits,
     ) -> bool {
         let mut st = self.inner.lock();
-        self.drain_locked(&mut st, lim);
-        st.levels
-            .get(level)
-            .is_some_and(|lvl| lvl.dom.fits_any(rc, asked, on))
+        self.drain_locked(&mut st, lim, on);
+        st.levels.get_mut(level).is_some_and(|lvl| {
+            if rc == 2 {
+                lvl.dom.fits_2d(asked[0], asked[1])
+            } else {
+                lvl.env.flush();
+                lvl.env
+                    .fits(f64::from(part.tokens), (asked, on, rc), &lvl.rows)
+            }
+        })
     }
 
     fn measure(&self, level: usize, lim: &LoadLimits) -> Option<(bool, Option<Best>)> {
         let snap = self.snaps.get(level)?;
-        self.reconcile(lim);
+        self.reconcile(lim, self.active_mask(lim));
         Some(snap.read_measure())
     }
 }

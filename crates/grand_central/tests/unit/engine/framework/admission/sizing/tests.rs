@@ -501,6 +501,7 @@ fn concurrent_mark_on_already_dirty_slot_synchronizes_release_store_with_drain()
         hint::spin_loop,
         sync::atomic::Ordering::{Acquire, Relaxed, Release},
         thread,
+        time::{Duration, Instant},
     };
 
     use super::Dirty;
@@ -530,23 +531,30 @@ fn concurrent_mark_on_already_dirty_slot_synchronizes_release_store_with_drain()
         done: AtomicBool::new(false),
     });
 
-    let reconcile = |st: &State| {
+    let reconcile = |st: &State| -> bool {
         let want = st.dirty_gen.0.load(SeqCst);
         if st.clean_gen.0.load(SeqCst) >= want {
-            return;
+            return false;
         }
         let target = st.dirty_gen.0.load(SeqCst);
         st.dirty.drain(|_| {
             st.cached.0.store(st.room.0.load(Acquire), Relaxed);
         });
         st.clean_gen.0.store(target, SeqCst);
+        true
     };
+
+    const MAX_SPINS: u32 = 64;
+    const MAX_YIELDS: u32 = 512;
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
     let reader_st = Arc::clone(&state);
     let reader = thread::spawn(move || {
         let mut last = 0_u64;
+        let mut idle = 0_u32;
+        let mut wait_start = Instant::now();
         while !reader_st.done.load(Acquire) {
-            reconcile(&reader_st);
+            let drained = reconcile(&reader_st);
             let r = reader_st.round.0.load(Acquire);
             if r != last {
                 reconcile(&reader_st);
@@ -561,7 +569,26 @@ fn concurrent_mark_on_already_dirty_slot_synchronizes_release_store_with_drain()
                     );
                 }
                 last = r;
+                idle = 0;
                 reader_st.acked.0.store(r, Release);
+            } else if drained {
+                idle = 0;
+            } else {
+                if idle == 0 {
+                    wait_start = Instant::now();
+                }
+                if idle < MAX_SPINS {
+                    spin_loop();
+                } else if idle < MAX_YIELDS {
+                    thread::yield_now();
+                } else {
+                    assert!(
+                        wait_start.elapsed() < WAIT_TIMEOUT,
+                        "reader timed out waiting for writer after round {last}"
+                    );
+                    thread::park_timeout(Duration::from_millis(1));
+                }
+                idle = idle.saturating_add(1);
             }
         }
     });
@@ -583,8 +610,21 @@ fn concurrent_mark_on_already_dirty_slot_synchronizes_release_store_with_drain()
         state.dirty_gen.0.fetch_add(1, SeqCst);
 
         state.round.0.store(r, Release);
+        let mut spins = 0_u32;
+        let wait_start = Instant::now();
         while state.acked.0.load(Acquire) < r {
-            spin_loop();
+            if spins < MAX_SPINS {
+                spin_loop();
+            } else if spins < MAX_YIELDS {
+                thread::yield_now();
+            } else {
+                assert!(
+                    wait_start.elapsed() < WAIT_TIMEOUT,
+                    "writer timed out waiting for reader ack on round {r}"
+                );
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            spins = spins.saturating_add(1);
         }
     }
     state.done.store(true, Release);
