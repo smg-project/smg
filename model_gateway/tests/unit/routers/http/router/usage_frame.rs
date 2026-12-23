@@ -20,6 +20,7 @@ use crate::{
             tests::{engine_on, hearing_engine_on, Heard},
         },
     },
+    server::http_client,
     tenant::TenantKey,
 };
 
@@ -335,7 +336,7 @@ async fn latency_feedback_collects_reported_http_usage_without_admission_limits(
         let (fast_url, fast_hits, fast_sent) =
             spawn_usage_worker(Duration::ZERO, content_type, payload).await;
         let (slow_url, slow_hits, slow_sent) =
-            spawn_usage_worker(Duration::from_millis(80), content_type, payload).await;
+            spawn_usage_worker(Duration::from_millis(250), content_type, payload).await;
         let router = streaming_router(
             PolicyConfig::RoundRobin,
             1024 * 1024,
@@ -540,7 +541,7 @@ async fn unread_generate_route_streaming_request_collects_usage_without_admissio
     ] {
         let (fast_url, fast_hits) = spawn_gen_worker(Duration::ZERO, content_type, payload).await;
         let (slow_url, slow_hits) =
-            spawn_gen_worker(Duration::from_millis(80), content_type, payload).await;
+            spawn_gen_worker(Duration::from_millis(250), content_type, payload).await;
         let router = streaming_router(
             PolicyConfig::RoundRobin,
             1024 * 1024,
@@ -843,9 +844,361 @@ async fn slow_client_upload_does_not_penalize_worker_under_latency_feedback() {
         let mut out = [0.0f32; 2];
         feedback.score(&RequestFacts::default(), &pool, &[0, 1], &mut out);
         assert_eq!(
+            *seen.lock().expect("seen"),
+            vec![(0, 0), (1000, 20)],
+            "{label}: slow upload skips tokens while fast upload is sampled"
+        );
+        assert_eq!(
             out,
             [1.0, 1.0],
             "{label}: slow client upload must not penalize identical worker, got {out:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn typed_multi_sequence_chat_and_completions_skip_feedback_even_when_choice_one_exceeds_sse_bound(
+) {
+    use smg_grand_central::{
+        engine::{worker_id, Candidate, RequestFacts, Scorer, TieBand},
+        stages::{Lifecycle, StageRegistry},
+        tracking::{EventKind, EventSet, Lease, Outcome},
+    };
+
+    #[derive(Debug)]
+    struct Seen(Arc<Mutex<Vec<(u32, u32)>>>);
+    impl Lifecycle for Seen {
+        fn on_completed(&self, _: &Lease, o: &Outcome) {
+            self.0
+                .lock()
+                .expect("seen")
+                .push((o.tokens_in, o.tokens_out));
+        }
+        fn hears(&self) -> EventSet {
+            EventSet::NONE.with(EventKind::Completed)
+        }
+    }
+    impl Scorer for Seen {
+        fn name(&self) -> &'static str {
+            "seen"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let oversized_choice_one = format!(
+        "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"a\"}}}}]}}\n\n\
+         data: {{\"choices\":[{{\"index\":1,\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n\
+         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":256,\"completion_tokens\":128}}}}\n\n\
+         data: [DONE]\n\n",
+        "x".repeat((1 << 20) + 128)
+    );
+    let sse_payload: Arc<str> = Arc::from(oversized_choice_one);
+    let app = axum::Router::new().fallback(axum::routing::any(move |_body: Bytes| {
+        let body = Arc::clone(&sse_payload);
+        async move { ([(CONTENT_TYPE, "text/event-stream")], body.to_string()) }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![plain_worker(&url)],
+    );
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy"],
+                "score": [
+                    {"latency-feedback": {"decay_ms": 0}},
+                    {"seen": {"weight": 0.0001}}
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{"match": {"model": "*"}, "profile": "p"}]
+    }))
+    .expect("valid policy doc");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer("seen", move || Box::new(Seen(Arc::clone(&sink))))
+        .expect("register seen");
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+    engine_on(&router.policy_registry, spec);
+
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let wait_seen = |want: usize| {
+        let seen = Arc::clone(&seen);
+        async move {
+            for _ in 0..1_000 {
+                if seen.lock().expect("seen").len() >= want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    let chat_multi: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "stream": true,
+        "n": 2,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("chat request");
+    let resp = router
+        .route_chat(None, &tenant, Arc::new(chat_multi), UNKNOWN_MODEL_ID)
+        .await;
+    let _ = read(resp).await;
+    wait_seen(1).await;
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(0, 0)],
+        "typed chat n=2 must not state aggregate usage even when choice 1 is dropped as oversized"
+    );
+
+    let comp_multi: CompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "stream": true,
+        "n": 2,
+        "prompt": "hi"
+    }))
+    .expect("completion request");
+    let resp = router
+        .route_completion(None, &tenant, comp_multi, UNKNOWN_MODEL_ID)
+        .await;
+    let _ = read(resp).await;
+    wait_seen(2).await;
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(0, 0), (0, 0)],
+        "typed completions n=2 must not state aggregate usage"
+    );
+
+    let comp_batch: CompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "stream": true,
+        "prompt": ["hi", "there"]
+    }))
+    .expect("batched completion request");
+    let resp = router
+        .route_completion(None, &tenant, comp_batch, UNKNOWN_MODEL_ID)
+        .await;
+    let _ = read(resp).await;
+    wait_seen(3).await;
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(0, 0), (0, 0), (0, 0)],
+        "typed batched completions must not state aggregate usage"
+    );
+
+    let w = &router.worker_registry.get_all()[0];
+    let engine = router.policy_registry.engine().expect("gc engine");
+    let spec = engine.spec();
+    let feedback = &spec.engine().profiles()[0].scorers[0].scorer;
+    let mut cand = Candidate::default();
+    cand.id = worker_id(w.as_ref());
+    cand.health.healthy = true;
+    let mut out = [0.0f32; 1];
+    feedback.score(&RequestFacts::default(), &[cand], &[0], &mut out);
+    assert_eq!(out, [1.0]);
+}
+
+#[tokio::test]
+async fn fast_multi_chunk_real_listener_upload_is_sampled_by_latency_feedback() {
+    use openai_protocol::worker::WorkerStatus;
+    use smg_grand_central::{
+        engine::{worker_id, Candidate, RequestFacts, Scorer, TieBand},
+        stages::{Lifecycle, StageRegistry},
+        tracking::{EventKind, EventSet, Lease, Outcome},
+    };
+
+    #[derive(Debug)]
+    struct Seen(Arc<Mutex<Vec<(u32, u32)>>>);
+    impl Lifecycle for Seen {
+        fn on_completed(&self, _: &Lease, o: &Outcome) {
+            self.0
+                .lock()
+                .expect("seen")
+                .push((o.tokens_in, o.tokens_out));
+        }
+        fn hears(&self) -> EventSet {
+            EventSet::NONE.with(EventKind::Completed)
+        }
+    }
+    impl Scorer for Seen {
+        fn name(&self) -> &'static str {
+            "seen"
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test stub server lives for the duration of the test process"
+    )]
+    async fn spawn_chat_worker(delay: Duration) -> String {
+        const BODY: &str = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":20}}"#;
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |_body: Bytes| async move {
+                tokio::time::sleep(delay).await;
+                ([(CONTENT_TYPE, "application/json")], BODY)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        url
+    }
+
+    let fast_url = spawn_chat_worker(Duration::from_millis(50)).await;
+    let slow_url = spawn_chat_worker(Duration::from_millis(300)).await;
+    let router = Arc::new(streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![plain_worker(&fast_url), plain_worker(&slow_url)],
+    ));
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy"],
+                "score": [
+                    {"latency-feedback": {"decay_ms": 0}},
+                    {"seen": {"weight": 0.0001}}
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{"match": {"model": "*"}, "profile": "p"}]
+    }))
+    .expect("valid policy doc");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer("seen", move || Box::new(Seen(Arc::clone(&sink))))
+        .expect("register seen");
+    let spec = AppliedSpec::validate_in(&doc, &stages, &[]).expect("valid spec");
+    engine_on(&router.policy_registry, spec);
+
+    let gw_router = Arc::clone(&router);
+    let gw_app = axum::Router::new().fallback(axum::routing::any(move |req: Request| {
+        let gw = Arc::clone(&gw_router);
+        async move {
+            gw.route_streaming_request(req, "/v1/chat/completions", false)
+                .await
+                .expect("unread streaming route must handle request")
+        }
+    }));
+    let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_url = format!(
+        "http://{}/v1/chat/completions",
+        gw_listener.local_addr().unwrap()
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test gateway listener lives for the duration of the test process"
+    )]
+    tokio::spawn(async move {
+        axum::serve(gw_listener, gw_app).await.unwrap();
+    });
+
+    let all = router.worker_registry.get_all();
+    let fast_w = all.iter().find(|w| w.url() == fast_url).expect("fast");
+    let slow_w = all.iter().find(|w| w.url() == slow_url).expect("slow");
+    let payload = serde_json::to_vec(&json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "a".repeat(64 * 1024)}]
+    }))
+    .unwrap();
+    let client = http_client();
+
+    slow_w.set_status(WorkerStatus::NotReady);
+    let resp = client
+        .post(&gw_url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("fast worker request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.bytes().await.expect("body");
+    for _ in 0..1_000 {
+        if !seen.lock().expect("seen").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    slow_w.set_status(WorkerStatus::Ready);
+    fast_w.set_status(WorkerStatus::NotReady);
+    let resp = client
+        .post(&gw_url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(payload)
+        .send()
+        .await
+        .expect("slow worker request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = resp.bytes().await.expect("body");
+    for _ in 0..1_000 {
+        if seen.lock().expect("seen").len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fast_w.set_status(WorkerStatus::Ready);
+
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(1000, 20), (1000, 20)],
+        "fast 64 KB real-listener uploads must still be sampled"
+    );
+    let engine = router.policy_registry.engine().expect("gc engine");
+    let spec = engine.spec();
+    let feedback = &spec.engine().profiles()[0].scorers[0].scorer;
+    let cand = |pos: u32, w: &Arc<dyn Worker>| {
+        let mut c = Candidate::default();
+        c.position = pos;
+        c.id = worker_id(w.as_ref());
+        c.health.healthy = true;
+        c
+    };
+    let pool = [cand(0, fast_w), cand(1, slow_w)];
+    let mut out = [0.0f32; 2];
+    feedback.score(&RequestFacts::default(), &pool, &[0, 1], &mut out);
+    assert_eq!(out[0], 1.0, "fast worker must score 1.0, got {out:?}");
+    assert!(out[1] < 0.5, "slow worker must score < 0.5, got {out:?}");
 }

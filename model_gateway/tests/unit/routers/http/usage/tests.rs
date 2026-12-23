@@ -1241,7 +1241,6 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":0}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":null}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":99}}"#,
-        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":"bad"}}"#,
         r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
         r#" { "meta_info" : { "finish_reason" : "null" , "prompt_tokens" : 0 , "completion_tokens" : 9 } } "#,
         r#"{"index":null,"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
@@ -1267,6 +1266,27 @@ fn a_generate_frame_scan_reads_as_the_frame_parse() {
         let [parsed, whole, bytewise] = readers(frame);
         assert_eq!(whole, parsed, "{frame}");
         assert_eq!(bytewise, parsed, "{frame} a byte at a time");
+    }
+    let expected_uncached = Some(ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    });
+    for frame in [
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":"bad"}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":-1}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":4.0}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":4e0}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":true}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":[1]}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":{"a":1}}}"#,
+        r#"{"meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9,"cached_tokens":18446744073709551616}}"#,
+    ] {
+        let [parsed, whole, bytewise] = readers(frame);
+        assert_eq!(parsed, expected_uncached, "{frame}");
+        assert_eq!(whole, expected_uncached, "{frame}");
+        assert_eq!(bytewise, expected_uncached, "{frame} a byte at a time");
     }
     let escaped = [
         r#"{"te\u0078t":"a","meta_info":{"finish_reason":"stop","prompt_tokens":7,"completion_tokens":9}}"#,
@@ -1444,6 +1464,10 @@ fn only_an_event_of_usage_alone_is_kept() {
     ];
     let passed = [
         "data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":{\"delta\":{\"content\":\"hi\"}},\"usage\":{}}\n\n",
+        "data: {\"choices\":{\"delta\":{\"content\":\"hi\"}},\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n",
+        "data: {\"choices\":\"not-an-array\",\"usage\":{}}\n\n",
+        "data: {\"choices\":7,\"usage\":{}}\n\n",
         "data: {\"choices\":[],\"usage\":null}\n\n",
         "data: {\"choices\":[],\"usage\":7}\n\n",
         "data: {\"choices\":[]}\n\n",
@@ -1821,8 +1845,7 @@ fn multi_sequence_http_usage_tracks_sequences_and_guards_feedback_only_ends() {
         "feedback-only multi-choice SSE chat skips stating summed tokens"
     );
 
-    // Single-sequence SSE still states tokens on feedback-only HTTP, while with_samples(Some(4))
-    // marks the stream multi-sequence even before any delta chunk arrives.
+    // Single-sequence SSE still states tokens on feedback-only HTTP.
     let single_sse = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
         "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":64}}\n\n",
@@ -1837,32 +1860,13 @@ fn multi_sequence_http_usage_tracks_sequences_and_guards_feedback_only_ends() {
         CachedPart::Stated,
         false,
     )
-    .expect("observer")
-    .with_samples(Some(1));
+    .expect("observer");
     observer.feed(single_sse.as_bytes());
     assert!(!observer.tracker.multi_sequence);
     observer.state(&end);
     end.report(200, || true);
     drop((end, guard));
     assert_eq!(last_heard(&heard), "completed Ok 200 in 256 out 64");
-
-    let (heard, guard, end) = heard_request();
-    let mut observer = StreamUsageObserver::for_stream(
-        None,
-        CHAT_COMPLETIONS_ROUTE,
-        &end,
-        feedback.callers(),
-        CachedPart::Stated,
-        false,
-    )
-    .expect("observer")
-    .with_samples(Some(4));
-    observer.feed(single_sse.as_bytes());
-    assert!(observer.tracker.multi_sequence);
-    observer.state(&end);
-    end.report(200, || true);
-    drop((end, guard));
-    assert_eq!(last_heard(&heard), "completed Ok 200");
 
     // Under token limits, tokens are still stated for multi-sequence responses.
     let limited = limiting_tokens();
@@ -1879,4 +1883,126 @@ fn multi_sequence_http_usage_tracks_sequences_and_guards_feedback_only_ends() {
     end.report(200, || true);
     drop((end, guard));
     assert_eq!(last_heard(&heard), "completed Ok 200 in 256 out 128");
+}
+
+#[test]
+fn generate_buffered_cached_tokens_takes_max_per_prompt_and_sums_prompts() {
+    let one_prompt = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":2}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5,"cached_tokens":6}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), one_prompt),
+        Some(ReportedUsage {
+            input_tokens: 9,
+            output_tokens: 8,
+            cached_tokens: Some(6),
+            cache_write_tokens: None,
+        })
+    );
+
+    let two_prompts = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":2}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5,"cached_tokens":6}},
+        {"meta_info":{"prompt_tokens":20,"completion_tokens":4,"cached_tokens":15}},
+        {"meta_info":{"prompt_tokens":20,"completion_tokens":2,"cached_tokens":7}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), two_prompts),
+        Some(ReportedUsage {
+            input_tokens: 29,
+            output_tokens: 14,
+            cached_tokens: Some(21),
+            cache_write_tokens: None,
+        })
+    );
+
+    let partial_missing = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":2}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), partial_missing),
+        Some(ReportedUsage {
+            input_tokens: 9,
+            output_tokens: 8,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+
+    let clamped = br#"[
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":3,"cached_tokens":99}},
+        {"meta_info":{"prompt_tokens":9,"completion_tokens":5,"cached_tokens":4}}
+    ]"#;
+    assert_eq!(
+        generate_usage(Some(2), clamped),
+        Some(ReportedUsage {
+            input_tokens: 9,
+            output_tokens: 8,
+            cached_tokens: Some(9),
+            cache_write_tokens: None,
+        })
+    );
+
+    let limited = limiting_tokens();
+    let (heard, guard, end) = heard_request();
+    read_whole(
+        GENERATE_ROUTE,
+        one_prompt,
+        None,
+        &end,
+        limited.callers(),
+        Some(2),
+        CachedPart::Stated,
+    );
+    end.report(200, || true);
+    drop((end, guard));
+    assert_eq!(last_heard(&heard), "completed Ok 200 in 9 out 8 cached 6");
+}
+
+#[test]
+fn deeply_nested_choice_extension_preserves_usage_while_usage_stays_strict() {
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let buffered = format!(
+        r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"hi"}},"ext":{nested}}}],"usage":{{"prompt_tokens":11,"completion_tokens":7}}}}"#
+    );
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, buffered.as_bytes()),
+        Some(ReportedUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+    assert_eq!(
+        usage_from_body(CHAT_COMPLETIONS_ROUTE, 1, buffered.as_bytes())
+            .map(|s| (s.actual_input_tokens, s.completion_tokens)),
+        Some((11, 7))
+    );
+
+    let sse = format!(
+        "data: {{\"choices\":[{{\"index\":1,\"delta\":{{\"content\":\"hi\"}},\"ext\":{nested}}}],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":7}}}}\n\ndata: [DONE]\n\n"
+    );
+    let mut tracker = SseUsageTracker::new(CHAT_COMPLETIONS_ROUTE);
+    tracker.feed(sse.as_bytes());
+    assert!(tracker.multi_sequence);
+    assert_eq!(
+        tracker.finish_clean(),
+        UsageOutcome::Reported(ReportedUsage {
+            input_tokens: 11,
+            output_tokens: 7,
+            cached_tokens: None,
+            cache_write_tokens: None,
+        })
+    );
+
+    let strict_usage = format!(
+        r#"{{"choices":[{{"index":0}}],"usage":{{"prompt_tokens":11,"completion_tokens":7,"other":{nested}}}}}"#
+    );
+    assert_eq!(
+        extract_buffered_usage(CHAT_COMPLETIONS_ROUTE, strict_usage.as_bytes()),
+        None
+    );
 }

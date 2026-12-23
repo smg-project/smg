@@ -595,7 +595,7 @@ Any other decoding side, such as an HTTP or non-streaming PD decode side, learns
 
 Over HTTP, a reachable `latency-feedback` profile collects worker-reported usage on chat, completions, responses, messages and `/generate` without a token rate limit.
 Chat and completions streams carry usage only when asked, via `stream_options.include_usage` or a token rate limit.
-Without a token rate limit, multi-sequence HTTP completions (`n > 1` or batched `/generate`) and uploads that waited on the client skip latency sampling.
+Without a token rate limit, multi-sequence HTTP completions and unread uploads whose client wait reaches 5 ms and 20% of header time skip latency sampling.
 They still record failures and clear failure streaks on success.
 Under a token rate limit or gRPC, `Outcome` carries summed `tokens_out` for accounting, so multi-sequence completions read as faster per token.
 

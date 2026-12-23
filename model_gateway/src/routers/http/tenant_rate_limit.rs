@@ -63,6 +63,10 @@ pub(crate) trait TenantCharge: GenerationRequest {
     fn samples_per_prompt(&self) -> u32 {
         1
     }
+
+    fn requested_sequences(&self) -> u32 {
+        self.samples_per_prompt()
+    }
 }
 
 impl TenantCharge for ChatCompletionRequest {
@@ -115,6 +119,10 @@ impl TenantCharge for ChatCompletionRequest {
             })
             .sum()
     }
+
+    fn requested_sequences(&self) -> u32 {
+        self.n.unwrap_or(1).max(1)
+    }
 }
 
 /// The routing text of ids renders each id as a word, which the word estimate would charge at 1.3.
@@ -129,6 +137,16 @@ impl TenantCharge for CompletionRequest {
             return u32::try_from(ids).unwrap_or(u32::MAX);
         }
         tokens_for_words(routed_words(self, routing_text) + self.unrouted_words())
+    }
+
+    fn requested_sequences(&self) -> u32 {
+        let prompts = match &self.prompt {
+            CompletionPrompt::Texts(v) => u32::try_from(v.len()).unwrap_or(u32::MAX),
+            CompletionPrompt::TokenIdBatches(v) => u32::try_from(v.len()).unwrap_or(u32::MAX),
+            CompletionPrompt::Text(_) | CompletionPrompt::TokenIds(_) => 1,
+        };
+        let per_prompt = self.n.unwrap_or(1).max(self.best_of.unwrap_or(1)).max(1);
+        prompts.max(1).saturating_mul(per_prompt)
     }
 }
 
@@ -212,6 +230,14 @@ impl TenantCharge for GenerateRequest {
             .and_then(|params| params.n)
             .unwrap_or(1)
             .max(1)
+    }
+
+    fn requested_sequences(&self) -> u32 {
+        let prompts = match &self.input_ids {
+            Some(InputIds::Batch(sequences)) => u32::try_from(sequences.len()).unwrap_or(u32::MAX),
+            _ => 1,
+        };
+        prompts.max(1).saturating_mul(self.samples_per_prompt())
     }
 }
 

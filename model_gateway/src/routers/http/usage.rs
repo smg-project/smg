@@ -7,7 +7,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use openai_protocol::event_types::ResponseEvent;
 use serde::{
-    de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor},
+    de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
 };
 
@@ -21,8 +21,6 @@ use crate::{
 #[derive(Deserialize)]
 struct UsageOnly {
     usage: Option<Usage>,
-    #[serde(default)]
-    choices: ChoicesMeta,
 }
 
 #[derive(Deserialize)]
@@ -214,10 +212,10 @@ fn read_for(
 ) {
     let (reported, multi) = match target {
         // A target reads by its own route.
-        Some(target) => extract_buffered_usage_and_multi(target.route, body, samples),
+        Some(target) => extract_buffered_usage_and_multi(target.route, body),
         None if route == GENERATE_ROUTE => generate_usage_with_multi(samples, body)
             .map_or((None, false), |(usage, multi)| (Some(usage), multi)),
-        None => extract_buffered_usage_and_multi(route, body, samples),
+        None => extract_buffered_usage_and_multi(route, body),
     };
     if let (Some(cached), Some(usage)) = (stated.filter(|_| !multi || limits_tokens), reported) {
         usage.state(end, cached);
@@ -231,13 +229,12 @@ fn read_for(
 /// `None` where nobody read the request, in which case a single-object answer infers one sample
 /// while an array stays uncounted.
 fn generate_usage_with_multi(samples: Option<u32>, body: &[u8]) -> Option<(ReportedUsage, bool)> {
-    let counts = generate_counts(body)?;
-    let samples = match samples {
-        Some(samples) => samples,
-        None if !counts.is_array => 1,
-        None => return None,
-    };
-    let samples = u64::from(samples.max(1));
+    let group = samples.unwrap_or(1).max(1);
+    let counts = generate_counts_for(body, group)?;
+    if samples.is_none() && counts.is_array {
+        return None;
+    }
+    let samples = u64::from(group);
     if !counts.entries.is_multiple_of(samples) {
         return None;
     }
@@ -245,7 +242,7 @@ fn generate_usage_with_multi(samples: Option<u32>, body: &[u8]) -> Option<(Repor
     let output_tokens = u32::try_from(counts.completion_tokens).ok()?;
     let cached_tokens = counts
         .cached_tokens
-        .map(|cached| (cached / samples).min(u64::from(input_tokens)));
+        .map(|cached| cached.min(u64::from(input_tokens)));
     Some((
         ReportedUsage {
             input_tokens: u64::from(input_tokens),
@@ -262,37 +259,34 @@ fn generate_usage(samples: Option<u32>, body: &[u8]) -> Option<ReportedUsage> {
     generate_usage_with_multi(samples, body).map(|(usage, _)| usage)
 }
 
-fn extract_buffered_usage_and_multi(
-    route: &str,
-    body: &[u8],
-    samples: Option<u32>,
-) -> (Option<ReportedUsage>, bool) {
+fn extract_buffered_usage_and_multi(route: &str, body: &[u8]) -> (Option<ReportedUsage>, bool) {
     if !reads_usage(route) {
         return (None, false);
     }
-    let Some((counts, choices)) = body_usage_and_choices(body) else {
+    if matches!(route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE) {
+        let Some((counts, choices)) = chat_body_usage_and_choices(body) else {
+            return (None, false);
+        };
+        return (parse_route_usage(route, &counts), choices.is_multi());
+    }
+    let Some(counts) = body_usage(body) else {
         return (None, false);
     };
-    let multi = matches!(route, CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE)
-        && (samples.is_some_and(|n| n > 1) || choices.is_multi());
-    (parse_route_usage(route, &counts), multi)
+    (parse_route_usage(route, &counts), false)
 }
 
-pub(crate) fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<ReportedUsage> {
-    if !reads_usage(route) {
-        return None;
-    }
-
-    parse_route_usage(route, &body_usage(body)?)
+#[cfg(test)]
+fn extract_buffered_usage(route: &str, body: &[u8]) -> Option<ReportedUsage> {
+    extract_buffered_usage_and_multi(route, body).0
 }
 
-fn body_usage_and_choices(body: &[u8]) -> Option<(UsageCounts, ChoicesMeta)> {
-    let parsed = serde_json::from_slice::<UsageOnly>(body).ok()?;
+fn chat_body_usage_and_choices(body: &[u8]) -> Option<(UsageCounts, ChoicesMeta)> {
+    let parsed = serde_json::from_slice::<StreamChunk>(body).ok()?;
     Some((parsed.usage?.0?, parsed.choices))
 }
 
 pub(crate) fn body_usage(body: &[u8]) -> Option<UsageCounts> {
-    body_usage_and_choices(body).map(|(counts, _)| counts)
+    serde_json::from_slice::<UsageOnly>(body).ok()?.usage?.0
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -302,11 +296,16 @@ pub(crate) struct GenerateCounts {
     pub(crate) prompt_tokens: u64,
     pub(crate) completion_tokens: u64,
     pub(crate) cached_tokens: Option<u64>,
+    prompt_cached_max: Option<u64>,
 }
 
 pub(crate) fn generate_counts(body: &[u8]) -> Option<GenerateCounts> {
+    generate_counts_for(body, 1)
+}
+
+fn generate_counts_for(body: &[u8], samples: u32) -> Option<GenerateCounts> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let GenerateAnswer(counts) = whole::<GenerateAnswer>()
+    let counts = GenerateSeed(u64::from(samples.max(1)))
         .deserialize(&mut deserializer)
         .ok()?;
     deserializer.end().ok()?;
@@ -431,7 +430,6 @@ enum UsageKey {
     TotalThoughtTokens,
     TotalToolUseTokens,
     MetaInfo,
-    Index,
     #[serde(other)]
     Other,
 }
@@ -530,7 +528,7 @@ impl Take for Usage {
                 UsageKey::TotalOutputTokens => counts.total_output_tokens = keys.value()?,
                 UsageKey::TotalThoughtTokens => counts.total_thought_tokens = keys.value()?,
                 UsageKey::TotalToolUseTokens => counts.total_tool_use_tokens = keys.value()?,
-                UsageKey::CachedTokens | UsageKey::MetaInfo | UsageKey::Index | UsageKey::Other => {
+                UsageKey::CachedTokens | UsageKey::MetaInfo | UsageKey::Other => {
                     keys.skip()?;
                 }
             }
@@ -543,9 +541,16 @@ impl Take for Usage {
 struct ChoicesMeta {
     count: u32,
     max_index: u32,
+    invalid: bool,
 }
 
 impl ChoicesMeta {
+    const INVALID: Self = Self {
+        count: 0,
+        max_index: 0,
+        invalid: true,
+    };
+
     fn is_multi(self) -> bool {
         self.count > 1 || self.max_index > 0
     }
@@ -553,80 +558,272 @@ impl ChoicesMeta {
 
 impl<'de> Deserialize<'de> for ChoicesMeta {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        whole().deserialize(deserializer)
-    }
-}
+        struct MetaVisitor;
 
-impl Take for ChoicesMeta {
-    const OTHER: Self = Self {
-        count: 0,
-        max_index: 0,
-    };
+        impl<'de> Visitor<'de> for MetaVisitor {
+            type Value = ChoicesMeta;
 
-    fn array<'de, A: SeqAccess<'de>>(mut items: A) -> Result<Self, A::Error> {
-        let mut meta = Self::OTHER;
-        while let Some(ChoiceEntry(idx)) = items.next_element_seed(whole())? {
-            meta.count = meta.count.saturating_add(1);
-            meta.max_index = meta.max_index.max(idx);
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a choices array or null")
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(ChoicesMeta::default())
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
+                let mut meta = ChoicesMeta::default();
+                while let Some(ChoiceEntry(idx)) = items.next_element()? {
+                    meta.count = meta.count.saturating_add(1);
+                    meta.max_index = meta.max_index.max(idx);
+                }
+                Ok(meta)
+            }
+
+            fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ChoicesMeta::INVALID)
+            }
+
+            fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ChoicesMeta::INVALID)
+            }
+
+            fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ChoicesMeta::INVALID)
+            }
+
+            fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ChoicesMeta::INVALID)
+            }
+
+            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ChoicesMeta::INVALID)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(ChoicesMeta::INVALID)
+            }
         }
-        Ok(meta)
+
+        deserializer.deserialize_any(MetaVisitor)
     }
 }
 
 struct ChoiceEntry(u32);
 
-impl Take for ChoiceEntry {
-    const OTHER: Self = Self(0);
+impl<'de> Deserialize<'de> for ChoiceEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum ChoiceKey {
+            Index,
+            #[serde(other)]
+            Other,
+        }
 
-    fn object<'de, A: MapAccess<'de>>(mut keys: Keys<A>) -> Result<Self, A::Error> {
-        let mut idx = 0;
-        while let Some(key) = keys.next()? {
-            match key {
-                UsageKey::Index => idx = keys.value::<Count>()?.as_u32().unwrap_or(0),
-                _ => keys.skip()?,
+        struct EntryVisitor;
+
+        impl<'de> Visitor<'de> for EntryVisitor {
+            type Value = ChoiceEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a choice entry")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut idx = 0;
+                while let Some(key) = map.next_key::<ChoiceKey>()? {
+                    match key {
+                        ChoiceKey::Index => {
+                            idx = map
+                                .next_value::<OptionalCount>()?
+                                .0
+                                .and_then(|v| u32::try_from(v).ok())
+                                .unwrap_or(0);
+                        }
+                        ChoiceKey::Other => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ChoiceEntry(idx))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ChoiceEntry(0))
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(ChoiceEntry(0))
+            }
+
+            fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ChoiceEntry(0))
+            }
+
+            fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ChoiceEntry(0))
+            }
+
+            fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ChoiceEntry(0))
+            }
+
+            fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ChoiceEntry(0))
+            }
+
+            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ChoiceEntry(0))
             }
         }
-        Ok(Self(idx))
+
+        deserializer.deserialize_any(EntryVisitor)
     }
 }
 
-struct GenerateAnswer(Option<GenerateCounts>);
+#[derive(Default)]
+struct OptionalCount(Option<u64>);
 
-impl Take for GenerateAnswer {
-    const OTHER: Self = Self(None);
+impl<'de> Deserialize<'de> for OptionalCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CountVisitor;
 
-    fn object<'de, A: MapAccess<'de>>(keys: Keys<A>) -> Result<Self, A::Error> {
-        let Entry(counts) = Entry::object(keys)?;
-        Ok(Self(
-            counts.map(|counts| GenerateCounts::default().add(counts)),
-        ))
+        impl<'de> Visitor<'de> for CountVisitor {
+            type Value = OptionalCount;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_u64<E: Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(OptionalCount(Some(value)))
+            }
+
+            fn visit_i64<E: Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(OptionalCount(u64::try_from(value).ok()))
+            }
+
+            fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+                Ok(OptionalCount(None))
+            }
+
+            fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalCount(None))
+            }
+
+            fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalCount(None))
+            }
+
+            fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptionalCount(None))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalCount(None))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalCount(None))
+            }
+        }
+
+        deserializer.deserialize_any(CountVisitor)
+    }
+}
+
+struct GenerateSeed(u64);
+
+impl<'de> DeserializeSeed<'de> for GenerateSeed {
+    type Value = Option<GenerateCounts>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for GenerateSeed {
+    type Value = Option<GenerateCounts>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        formatter.write_str("any JSON value")
     }
 
-    fn array<'de, A: SeqAccess<'de>>(mut items: A) -> Result<Self, A::Error> {
+    fn visit_unit<E: Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        let Entry(counts) = Entry::object(Keys(map))?;
+        Ok(counts.map(|counts| GenerateCounts::default().add(counts, self.0)))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self::Value, A::Error> {
         let mut sums = Some(GenerateCounts {
             is_array: true,
             ..GenerateCounts::default()
         });
         while let Some(Entry(counts)) = items.next_element_seed(whole())? {
-            sums = sums.zip(counts).map(|(sums, counts)| sums.add(counts));
+            sums = sums
+                .zip(counts)
+                .map(|(sums, counts)| sums.add(counts, self.0));
         }
-        Ok(Self(sums.filter(|sums| sums.entries > 0)))
+        Ok(sums.filter(|sums| sums.entries > 0))
     }
 }
 
 impl GenerateCounts {
-    fn add(self, (prompt, completion, cached): (u32, u32, Option<u64>)) -> Self {
-        let cached_tokens = if self.entries == 0 {
+    fn add(self, (prompt, completion, cached): (u32, u32, Option<u64>), samples: u64) -> Self {
+        let prompt_cached_max = if self.entries.is_multiple_of(samples) {
             cached
         } else {
-            self.cached_tokens.zip(cached).map(|(a, b)| a + b)
+            self.prompt_cached_max.zip(cached).map(|(a, b)| a.max(b))
+        };
+        let entries = self.entries + 1;
+        let (cached_tokens, prompt_cached_max) = if entries.is_multiple_of(samples) {
+            let total = if entries == samples {
+                prompt_cached_max
+            } else {
+                self.cached_tokens
+                    .zip(prompt_cached_max)
+                    .map(|(sum, max)| sum.saturating_add(max))
+            };
+            (total, None)
+        } else {
+            (self.cached_tokens, prompt_cached_max)
         };
         Self {
-            entries: self.entries + 1,
+            entries,
             is_array: self.is_array,
             prompt_tokens: self.prompt_tokens + u64::from(prompt),
             completion_tokens: self.completion_tokens + u64::from(completion),
             cached_tokens,
+            prompt_cached_max,
         }
     }
 }
@@ -1118,6 +1315,9 @@ impl SseUsageTracker {
                 let Ok(frame) = serde_json::from_slice::<StreamChunk>(data) else {
                     return;
                 };
+                if frame.choices.invalid {
+                    return;
+                }
                 *multi_sequence |= frame.choices.is_multi();
                 if let Some(Usage(Some(usage))) = frame.usage {
                     if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
@@ -1193,15 +1393,16 @@ impl SseUsageTracker {
     fn generate_frame(latest: &mut Option<ReportedUsage>, multi_sequence: &mut bool, data: &[u8]) {
         #[derive(Deserialize)]
         struct Frame {
-            index: Option<serde::de::IgnoredAny>,
+            index: Option<IgnoredAny>,
             meta_info: Counts,
         }
         #[derive(Deserialize)]
         struct Counts {
-            finish_reason: Option<serde::de::IgnoredAny>,
+            finish_reason: Option<IgnoredAny>,
             prompt_tokens: u64,
             completion_tokens: u64,
-            cached_tokens: Option<u64>,
+            #[serde(default)]
+            cached_tokens: OptionalCount,
         }
         if memchr::memmem::rfind(data, b"\"finish_reason\":null").is_some() {
             return;
@@ -1215,7 +1416,7 @@ impl SseUsageTracker {
         let (prompt, completion, cached) = (
             meta_info.prompt_tokens,
             meta_info.completion_tokens,
-            meta_info.cached_tokens,
+            meta_info.cached_tokens.0,
         );
         Self::sample_ended(
             latest,
@@ -1389,22 +1590,42 @@ impl FrameScan {
         if let Some(count) = self.count {
             if byte.is_ascii_digit() {
                 // A whole number has no leading zero.
-                self.count = count
+                if count == 0 {
+                    self.count = None;
+                    self.broken = true;
+                    return;
+                }
+                let next = count
                     .checked_mul(10)
-                    .and_then(|tens| tens.checked_add(u64::from(byte - b'0')))
-                    .filter(|_| count > 0);
-                self.broken |= self.count.is_none();
+                    .and_then(|tens| tens.checked_add(u64::from(byte - b'0')));
+                match next {
+                    Some(n) => self.count = Some(n),
+                    None if self.key == CACHED_TOKENS => {
+                        self.count = None;
+                        self.key = 0;
+                    }
+                    None => {
+                        self.count = None;
+                        self.broken = true;
+                    }
+                }
                 return;
             }
             self.count = None;
+            let is_float = matches!(byte, b'.' | b'e' | b'E');
             match self.key {
-                PROMPT_TOKENS => self.prompt = Some(count),
-                COMPLETION_TOKENS => self.completion = Some(count),
-                CACHED_TOKENS => self.cached = Some(count),
+                PROMPT_TOKENS => {
+                    self.prompt = Some(count);
+                    self.broken |= is_float;
+                }
+                COMPLETION_TOKENS => {
+                    self.completion = Some(count);
+                    self.broken |= is_float;
+                }
+                CACHED_TOKENS if !is_float => self.cached = Some(count),
                 _ => {}
             }
             self.key = 0;
-            self.broken |= matches!(byte, b'.' | b'e' | b'E');
         }
         if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
             return;
@@ -1449,8 +1670,13 @@ impl FrameScan {
                 self.meta = byte == b'{';
                 self.broken |= !self.meta;
             }
-            CACHED_TOKENS if byte == b'n' => {}
-            PROMPT_TOKENS | COMPLETION_TOKENS | CACHED_TOKENS => {
+            CACHED_TOKENS => {
+                if byte.is_ascii_digit() {
+                    self.count = Some(u64::from(byte - b'0'));
+                    return;
+                }
+            }
+            PROMPT_TOKENS | COMPLETION_TOKENS => {
                 self.count = byte.is_ascii_digit().then(|| u64::from(byte - b'0'));
                 self.broken |= self.count.is_none();
                 return;
@@ -1549,11 +1775,6 @@ impl StreamUsageObserver {
         let mut observer = Self::reading(target, route, states, callers.limits_tokens());
         observer.held = Some(Vec::new());
         Some(observer)
-    }
-
-    pub(crate) fn with_samples(mut self, samples: Option<u32>) -> Self {
-        self.tracker.multi_sequence |= samples.is_some_and(|n| n > 1);
-        self
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) {

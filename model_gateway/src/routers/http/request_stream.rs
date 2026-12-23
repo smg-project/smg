@@ -14,14 +14,19 @@ use futures_util::Stream;
 use tokio::{sync::Notify, time::Instant};
 
 const NOT_WAITING: u64 = u64::MAX;
+/// Skip latency sampling only when cumulative client wait reaches both 5 ms and 20% of elapsed
+/// time, keeping worst-case wait inflation (1.25x) below the 1.35x tie band without dropping fast
+/// multi-chunk uploads under scheduling load.
+const MIN_MATERIAL_CLIENT_WAIT_US: u64 = 5_000;
+const MATERIAL_WAIT_SHARE_DIVISOR: u64 = 5;
 
 /// Worker backpressure leaves the body unpolled and must not count as a client stall.
 pub(crate) struct StreamProgress {
     started: Instant,
-    /// Wait start in milliseconds since `started`, or `NOT_WAITING` when no wait is active.
-    waiting_since_ms: AtomicU64,
+    /// Wait start in microseconds since `started`, or `NOT_WAITING` when no wait is active.
+    waiting_since_us: AtomicU64,
     wait_started: Notify,
-    client_waited: AtomicBool,
+    client_wait_us: AtomicU64,
     body_complete: AtomicBool,
     limit_exceeded: AtomicBool,
     inbound_error: AtomicBool,
@@ -31,29 +36,36 @@ impl StreamProgress {
     pub(crate) fn new() -> Self {
         Self {
             started: Instant::now(),
-            waiting_since_ms: AtomicU64::new(NOT_WAITING),
+            waiting_since_us: AtomicU64::new(NOT_WAITING),
             wait_started: Notify::new(),
-            client_waited: AtomicBool::new(false),
+            client_wait_us: AtomicU64::new(0),
             body_complete: AtomicBool::new(false),
             limit_exceeded: AtomicBool::new(false),
             inbound_error: AtomicBool::new(false),
         }
     }
 
+    fn elapsed_micros(&self) -> u64 {
+        u64::try_from(self.started.elapsed().as_micros())
+            .unwrap_or(NOT_WAITING - 1)
+            .min(NOT_WAITING - 1)
+    }
+
     fn client_pending(&self) {
-        self.client_waited.store(true, Ordering::Relaxed);
-        if self.waiting_since_ms.load(Ordering::Relaxed) != NOT_WAITING {
+        if self.waiting_since_us.load(Ordering::Relaxed) != NOT_WAITING {
             return;
         }
-        let elapsed = u64::try_from(self.started.elapsed().as_millis())
-            .unwrap_or(NOT_WAITING - 1)
-            .min(NOT_WAITING - 1);
-        self.waiting_since_ms.store(elapsed, Ordering::Relaxed);
+        let elapsed = self.elapsed_micros();
+        self.waiting_since_us.store(elapsed, Ordering::Relaxed);
         self.wait_started.notify_one();
     }
 
     fn client_progress(&self) {
-        self.waiting_since_ms.store(NOT_WAITING, Ordering::Relaxed);
+        let since = self.waiting_since_us.swap(NOT_WAITING, Ordering::Relaxed);
+        if since != NOT_WAITING {
+            let waited = self.elapsed_micros().saturating_sub(since);
+            self.client_wait_us.fetch_add(waited, Ordering::Relaxed);
+        }
     }
 
     fn over_limit(&self) {
@@ -65,6 +77,7 @@ impl StreamProgress {
     }
 
     fn body_completed(&self) {
+        self.client_progress();
         self.body_complete.store(true, Ordering::Relaxed);
     }
 
@@ -77,8 +90,20 @@ impl StreamProgress {
         self.inbound_error.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn client_waited(&self) -> bool {
-        self.client_waited.load(Ordering::Relaxed)
+    pub(crate) fn client_wait(&self) -> Duration {
+        let mut total = self.client_wait_us.load(Ordering::Relaxed);
+        let since = self.waiting_since_us.load(Ordering::Relaxed);
+        if since != NOT_WAITING {
+            total = total.saturating_add(self.elapsed_micros().saturating_sub(since));
+        }
+        Duration::from_micros(total)
+    }
+
+    pub(crate) fn upload_wait_material(&self) -> bool {
+        let waited = u64::try_from(self.client_wait().as_micros()).unwrap_or(u64::MAX);
+        let elapsed = self.elapsed_micros();
+        waited >= MIN_MATERIAL_CLIENT_WAIT_US
+            && waited.saturating_mul(MATERIAL_WAIT_SHARE_DIVISOR) >= elapsed
     }
 
     pub(crate) async fn stalled(&self, idle: Option<Duration>) {
@@ -89,13 +114,13 @@ impl StreamProgress {
             if self.body_complete.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await;
             }
-            let seen = self.waiting_since_ms.load(Ordering::Relaxed);
+            let seen = self.waiting_since_us.load(Ordering::Relaxed);
             if seen == NOT_WAITING {
                 // `notify_one` saves a permit if a wait starts between the load and this await.
                 self.wait_started.notified().await;
                 continue;
             }
-            match Duration::from_millis(seen)
+            match Duration::from_micros(seen)
                 .checked_add(idle)
                 .and_then(|window| self.started.checked_add(window))
             {
@@ -105,7 +130,7 @@ impl StreamProgress {
             if self.body_complete.load(Ordering::Relaxed) {
                 continue;
             }
-            if self.waiting_since_ms.load(Ordering::Relaxed) == seen {
+            if self.waiting_since_us.load(Ordering::Relaxed) == seen {
                 return;
             }
         }

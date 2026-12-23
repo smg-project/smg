@@ -232,8 +232,8 @@ async fn stalled_none_disables_watchdog() {
         .expect_err("a disabled watchdog must never fire");
 }
 
-#[test]
-fn client_waited_tracks_pending_polls_only() {
+#[tokio::test(start_paused = true)]
+async fn client_wait_accumulates_pending_duration_and_gates_material_waits() {
     let progress = Arc::new(StreamProgress::new());
     let mut ready = CappedBodyStream::new(
         scripted([chunk_step(b"abc"), Poll::Ready(None)]),
@@ -242,16 +242,68 @@ fn client_waited_tracks_pending_polls_only() {
     );
     assert!(matches!(poll_once(&mut ready), Poll::Ready(Some(Ok(_)))));
     assert!(matches!(poll_once(&mut ready), Poll::Ready(None)));
-    assert!(!progress.client_waited());
+    assert_eq!(progress.client_wait(), Duration::ZERO);
+    assert!(!progress.upload_wait_material());
 
     let progress = Arc::new(StreamProgress::new());
-    let mut delayed = CappedBodyStream::new(
+    let mut fast_chunks = CappedBodyStream::new(
+        scripted([
+            Poll::Pending,
+            chunk_step(b"a"),
+            Poll::Pending,
+            chunk_step(b"b"),
+            Poll::Pending,
+            chunk_step(b"c"),
+            Poll::Pending,
+            chunk_step(b"d"),
+            Poll::Ready(None),
+        ]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    for _ in 0..4 {
+        assert!(poll_once(&mut fast_chunks).is_pending());
+        advance(Duration::from_micros(200)).await;
+        assert!(matches!(
+            poll_once(&mut fast_chunks),
+            Poll::Ready(Some(Ok(_)))
+        ));
+    }
+    assert!(matches!(poll_once(&mut fast_chunks), Poll::Ready(None)));
+    advance(Duration::from_millis(30)).await;
+    assert_eq!(progress.client_wait(), Duration::from_micros(800));
+    assert!(!progress.upload_wait_material());
+
+    let progress = Arc::new(StreamProgress::new());
+    let mut small_share = CappedBodyStream::new(
         scripted([Poll::Pending, chunk_step(b"abc"), Poll::Ready(None)]),
         usize::MAX,
         Arc::clone(&progress),
     );
-    assert!(poll_once(&mut delayed).is_pending());
-    assert!(progress.client_waited());
-    assert!(matches!(poll_once(&mut delayed), Poll::Ready(Some(Ok(_)))));
-    assert!(progress.client_waited());
+    assert!(poll_once(&mut small_share).is_pending());
+    advance(Duration::from_millis(10)).await;
+    assert!(matches!(
+        poll_once(&mut small_share),
+        Poll::Ready(Some(Ok(_)))
+    ));
+    assert!(matches!(poll_once(&mut small_share), Poll::Ready(None)));
+    advance(Duration::from_millis(100)).await;
+    assert_eq!(progress.client_wait(), Duration::from_millis(10));
+    assert!(!progress.upload_wait_material());
+
+    let progress = Arc::new(StreamProgress::new());
+    let mut slow = CappedBodyStream::new(
+        scripted([Poll::Pending, chunk_step(b"abc"), Poll::Ready(None)]),
+        usize::MAX,
+        Arc::clone(&progress),
+    );
+    assert!(poll_once(&mut slow).is_pending());
+    advance(Duration::from_millis(300)).await;
+    assert_eq!(progress.client_wait(), Duration::from_millis(300));
+    assert!(progress.upload_wait_material());
+    assert!(matches!(poll_once(&mut slow), Poll::Ready(Some(Ok(_)))));
+    assert!(matches!(poll_once(&mut slow), Poll::Ready(None)));
+    advance(Duration::from_millis(60)).await;
+    assert_eq!(progress.client_wait(), Duration::from_millis(300));
+    assert!(progress.upload_wait_material());
 }

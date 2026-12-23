@@ -156,6 +156,7 @@ struct StreamRelayMode {
     chat_wire: Option<Wire>,
     usage: Option<TenantUsageTarget>,
     samples: Option<u32>,
+    multi_sequence: bool,
     /// Whether the route asked the stream's worker for its usage frame: the relay then keeps that
     /// frame from the client, which did not ask for it.
     keeps_frame: bool,
@@ -175,6 +176,7 @@ struct TypedAttempt<'a, T> {
     usage_target: Option<&'a TenantUsageTarget>,
     body_tokens: Option<BodyTokens>,
     samples: u32,
+    multi_sequence: bool,
     scope: Option<&'a InferencePoolScope>,
 }
 
@@ -645,6 +647,7 @@ impl Router {
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
         let samples = typed_req.samples_per_prompt();
+        let multi_sequence = typed_req.requested_sequences() > 1;
         let routing = self.routing_derivatives(headers, &typed_req);
         // Resolve once, here, so every registry, policy and metrics lookup
         // below is keyed by the canonical model ID. Only `get_by_model`
@@ -698,6 +701,7 @@ impl Router {
                 usage_target: usage_target.as_ref(),
                 body_tokens,
                 samples,
+                multi_sequence,
                 scope: scope_of_meta(caller.or(tenant_meta)),
             };
 
@@ -1311,6 +1315,7 @@ impl Router {
             chat_wire,
             usage: attempt.usage_target.cloned(),
             samples: Some(attempt.samples),
+            multi_sequence: attempt.multi_sequence,
             keeps_frame: false,
             upload_waited: false,
         }
@@ -2165,6 +2170,7 @@ impl Router {
             chat_wire,
             usage,
             samples,
+            multi_sequence,
             keeps_frame,
             upload_waited,
         } = mode;
@@ -2191,12 +2197,13 @@ impl Router {
             };
             let rechunker = chat_wire.filter(|_| upstream_sse).and_then(Wire::rechunker);
             let end = placement::RequestEnd::of(&load_guard);
-            let usage_end = if upload_waited {
+            let callers = self.policy_registry.callers();
+            let skip_end = (upload_waited || multi_sequence) && !callers.limits_tokens();
+            let usage_end = if skip_end {
                 placement::RequestEnd::default()
             } else {
                 end.clone()
             };
-            let callers = self.policy_registry.callers();
             let read = status.is_success()
                 && (keeps_frame || usage.is_some() || usage::end_takes(&usage_end, callers));
             let cached = usage::CachedPart::Stated;
@@ -2211,7 +2218,6 @@ impl Router {
                         cached,
                         keeps_frame,
                     )
-                    .map(|observer| observer.with_samples(samples))
                 })
                 .flatten();
             let mut response = relay_streaming_body(
@@ -2250,7 +2256,9 @@ impl Router {
                         // its handle behind the two readers' tests: an
                         // answer nobody reads asks it nothing.
                         let callers = self.policy_registry.callers();
-                        let state_end = !upload_waited && callers.reads_usage();
+                        let skip_end =
+                            (upload_waited || multi_sequence) && !callers.limits_tokens();
+                        let state_end = !skip_end && callers.reads_usage();
                         if usage.is_some() || state_end {
                             let end = if state_end {
                                 placement::RequestEnd::of(&load_guard)
@@ -2387,8 +2395,9 @@ impl Router {
                 chat_wire: None,
                 usage,
                 samples: None,
+                multi_sequence: false,
                 keeps_frame: false,
-                upload_waited: progress.client_waited(),
+                upload_waited: progress.upload_wait_material(),
             },
             source,
             load_guard,
@@ -5410,6 +5419,7 @@ mod tests {
             usage_target: None,
             body_tokens: None,
             samples: 1,
+            multi_sequence: false,
             scope: None,
         };
         let site = "Router::route_typed_request";
@@ -8156,6 +8166,7 @@ mod tests {
                     chat_wire: None,
                     usage: None,
                     samples: None,
+                    multi_sequence: false,
                     keeps_frame: false,
                     upload_waited: false,
                 },
