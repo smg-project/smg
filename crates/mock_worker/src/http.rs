@@ -2507,7 +2507,7 @@ mod tests {
             assert!(
                 chunks[..2]
                     .iter()
-                    .all(|chunk| chunk["choices"][0]["finish_reason"].is_null()),
+                    .all(|chunk| chunk.pointer("/choices/0/finish_reason") == Some(&Value::Null)),
                 "token frames carry null finish_reason: {chunks:?}"
             );
             assert_eq!(
@@ -2527,9 +2527,12 @@ mod tests {
             &text_of(handle(Route::Chat, state, Bytes::from(with_usage.to_string())).await).await,
         );
         assert_eq!(chunks.len(), 4, "2 tokens + finish + usage: {chunks:?}");
-        assert!(chunks[..2]
-            .iter()
-            .all(|chunk| chunk["choices"][0]["finish_reason"].is_null()));
+        assert!(
+            chunks[..2]
+                .iter()
+                .all(|chunk| chunk.pointer("/choices/0/finish_reason") == Some(&Value::Null)),
+            "token frames carry null finish_reason: {chunks:?}"
+        );
         assert_eq!(
             chunks[2]["choices"][0]["finish_reason"], "length",
             "{chunks:?}"
@@ -2620,7 +2623,11 @@ mod tests {
                 .await,
             );
             assert_eq!(chunks.len(), 2, "1 token + abort finish: {chunks:?}");
-            assert!(chunks[0]["choices"][0]["finish_reason"].is_null());
+            assert_eq!(
+                chunks[0].pointer("/choices/0/finish_reason"),
+                Some(&Value::Null),
+                "{chunks:?}"
+            );
             assert_eq!(
                 chunks[1]["choices"][0]["finish_reason"], "abort",
                 "{chunks:?}"
