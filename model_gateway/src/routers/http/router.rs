@@ -3062,14 +3062,21 @@ async fn untraced<F: Future>(future: F) -> F::Output {
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_with_stale_conn_retry_if(builder, || true).await
+}
+
+pub(crate) async fn send_with_stale_conn_retry_if(
+    builder: reqwest::RequestBuilder,
+    should_retry: impl FnOnce() -> bool,
+) -> Result<reqwest::Response, reqwest::Error> {
     let retry = builder.try_clone();
     match untraced(builder.send()).await {
         Err(e) if is_pre_response_transport_error(&e) => match retry {
-            Some(retry) => {
+            Some(retry) if should_retry() => {
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                 untraced(retry.send()).await
             }
-            None => Err(e),
+            _ => Err(e),
         },
         other => other,
     }
@@ -8579,14 +8586,14 @@ mod tests {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let clock = placement::tests::refusal_log_clock();
         let router = create_test_regular_router();
         for worker in router.worker_registry.get_all() {
             worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
         }
         let allowance = usize::try_from(placement::REFUSAL_LINES_PER_SECOND).unwrap();
         let refusals = 5 * allowance;
-
-        for (model, status, code) in [
+        let cases = [
             (
                 UNKNOWN_MODEL_ID,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -8597,8 +8604,10 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 placement::MODEL_NOT_FOUND_CODE,
             ),
-        ] {
-            for _ in 0..refusals {
+        ];
+        let send = |model: &'static str, status: StatusCode, code: &'static str| {
+            let router = &router;
+            async move {
                 let response = router
                     .route_typed_request(
                         None,
@@ -8618,15 +8627,40 @@ mod tests {
                     "the {code} refusal is marked as reported, so the access log keeps quiet"
                 );
             }
+        };
+
+        for (i, &(model, status, code)) in cases.iter().enumerate() {
+            for _ in 0..refusals {
+                send(model, status, code).await;
+            }
+            assert_eq!(
+                refusal_lines.load(AtomicOrdering::Relaxed),
+                (i + 1) * allowance,
+                "{refusals} refusals of {code} inside one second write {allowance} lines"
+            );
         }
+        clock.advance(placement::REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+        for (model, status, code) in cases {
+            send(model, status, code).await;
+        }
+        assert_eq!(
+            refusal_lines.load(AtomicOrdering::Relaxed),
+            2 * allowance,
+            "the allowance stays spent until the second ends"
+        );
+        clock.advance(Duration::from_millis(1));
+        for (model, status, code) in cases {
+            send(model, status, code).await;
+        }
+        assert_eq!(
+            refusal_lines.load(AtomicOrdering::Relaxed),
+            2 * allowance + 2,
+            "a new second opens a fresh allowance for each kind"
+        );
         assert_eq!(
             errors.load(AtomicOrdering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
-        );
-        assert!(
-            refusal_lines.load(AtomicOrdering::Relaxed) <= 2 * allowance,
-            "{refusals} refusals of each kind inside one second write at most {allowance} lines each"
         );
     }
 

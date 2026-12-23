@@ -1,9 +1,12 @@
 //! The reader: Symphony's assignment to a response and the reader the drivers run over the
 //! stop decoder's output, one per choice.
 
-use std::sync::{atomic::AtomicBool, Arc, LazyLock};
+use std::{
+    ops::Range,
+    sync::{atomic::AtomicBool, Arc, LazyLock},
+};
 
-use llm_tokenizer::stop::StopSequenceDecoder;
+use llm_tokenizer::{stop::StopSequenceDecoder, traits::Tokenizer};
 use openai_protocol::{
     common::{Tool, ToolChoice},
     profile::ProviderProfile,
@@ -14,7 +17,7 @@ use symphony::{
     grammar::GrammarStart, Declared, DropReason, Engine, EngineFinish, Event, Events, ForcedCall,
     Format, Input, Parser as _, Text, TokenSpan,
 };
-use tracing::{debug, Span};
+use tracing::{debug, warn, Span};
 
 use super::{
     constraint::{Asks, Forbids},
@@ -415,11 +418,21 @@ struct Undecided {
     held: Delta,
 }
 
+#[derive(Debug)]
+struct StopAtom {
+    id: u32,
+    atom: Option<String>,
+}
+
 pub(crate) struct Reader {
     engine: Engine,
+    format: Arc<Format>,
+    past_the_end: bool,
     table: &'static str,
     tally: Tally,
     last_token: Option<u32>,
+    stop_atoms: Vec<StopAtom>,
+    pending_stop_ranges: Vec<Range<usize>>,
     read: usize,
     ended: bool,
     first_call_only: bool,
@@ -448,16 +461,22 @@ impl Reader {
             Some(name) => Declared::shared(tools).forcing(name.clone()),
             None => Declared::shared(tools),
         };
-        let engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        let mut engine = Engine::shared(Arc::clone(&assignment.format), declared);
+        if assignment.json_answer {
+            engine = engine.reads_json_answer();
+        }
+        if assignment.past_the_end {
+            engine = engine.past_the_end();
+        }
         let mut reader = Self {
             table: assignment.table(),
-            engine: if assignment.json_answer {
-                engine.reads_json_answer()
-            } else {
-                engine
-            },
+            format: Arc::clone(&assignment.format),
+            past_the_end: assignment.past_the_end,
+            engine,
             tally: Tally::new(assignment.past_the_end),
             last_token: None,
+            stop_atoms: Vec::new(),
+            pending_stop_ranges: Vec::new(),
             read: 0,
             ended: false,
             first_call_only: false,
@@ -549,6 +568,73 @@ impl Reader {
         self
     }
 
+    pub(crate) fn with_stop_tokenizer(
+        mut self,
+        tokenizer: &dyn Tokenizer,
+        marked_by_the_model: bool,
+    ) -> Self {
+        if !self.past_the_end {
+            return self;
+        }
+        let mut atoms: Vec<StopAtom> = Vec::new();
+        for stop in self.format.all_stop_tokens() {
+            let resolved = resolve_stop_token_id(tokenizer, self.table, stop).or_else(|| {
+                marked_by_the_model
+                    .then(|| {
+                        self.format
+                            .engine_stops()
+                            .iter()
+                            .find(|(text, _)| text == stop)
+                            .map(|(_, id)| *id)
+                            .filter(|&id| !fallback_id_conflicts(tokenizer, id, stop))
+                    })
+                    .flatten()
+            });
+            if let Some(id) = resolved {
+                push_stop_atom(&mut atoms, id, Some(stop.to_string()));
+            }
+        }
+        if marked_by_the_model {
+            for (text, own_id) in self.format.engine_stops() {
+                if self.format.all_stop_tokens().any(|stop| stop == text) {
+                    continue;
+                }
+                let resolved = resolve_stop_token_id(tokenizer, self.table, text).or_else(|| {
+                    (!fallback_id_conflicts(tokenizer, *own_id, text)).then_some(*own_id)
+                });
+                if let Some(id) = resolved {
+                    push_stop_atom(&mut atoms, id, Some(text.clone()));
+                }
+            }
+        }
+        for &id in tokenizer.eos_token_ids() {
+            if atoms.iter().any(|known| known.id == id) {
+                continue;
+            }
+            let atom = match tokenizer.decode(&[id], false) {
+                Ok(decoded) if !decoded.is_empty() => Some(decoded),
+                Ok(_) => None,
+                Err(e) => {
+                    warn!(
+                        table = self.table,
+                        token_id = id,
+                        error = %e,
+                        "Failed to decode EOS token for past-the-end matching"
+                    );
+                    tokenizer.id_to_token(id).filter(|s| !s.is_empty())
+                }
+            };
+            push_stop_atom(&mut atoms, id, atom);
+        }
+        self.engine = self.engine.with_explicit_stop_ranges();
+        self.stop_atoms = atoms;
+        self
+    }
+
+    fn stop_entry(&self, token_id: u32) -> Option<&StopAtom> {
+        self.stop_atoms.iter().find(|entry| entry.id == token_id)
+    }
+
     /// Not applied under a choice that drops calls or first-call-only: a call ending before its
     /// arguments must stay content, which a call dropped at its name would take with it.
     pub(crate) fn starts_calls_at_name(mut self) -> Self {
@@ -593,20 +679,49 @@ impl Reader {
         delta: &mut Delta,
     ) -> Result<bool, SymphonyError> {
         let mut stopped = false;
+        let base = self.read;
+        let track_origins = !self.stop_atoms.is_empty();
         for &token_id in token_ids {
             let start = delta.text.len();
-            stopped = decoder
-                .process_token_into(token_id, &mut delta.text)
+            let released_before = base + start;
+            let stop_entry = track_origins.then(|| self.stop_entry(token_id)).flatten();
+            let is_stop = stop_entry.is_some();
+            let atom = stop_entry.and_then(|entry| entry.atom.as_deref());
+            let (step, prior_decoded_end) = decoder
+                .process_token_into_tracking(token_id, &mut delta.text, is_stop, atom)
                 .map_err(|e| {
                     self.failed(format!(
                         "Stop decoder failed to process token {token_id}: {e}"
                     ))
-                })?
-                .stopped();
+                })?;
+            stopped = step.stopped();
+            let end = delta.text.len();
+            let released_after = base + end;
+            if track_origins {
+                self.pending_stop_ranges
+                    .extend(decoder.drain_resolved_stop_ranges());
+            }
+            let mut span_start = start;
+            let prior_end_abs = prior_decoded_end.min(released_after);
+            if prior_end_abs > released_before {
+                let prior_end = prior_end_abs - base;
+                if let Some(prev) = self
+                    .last_token
+                    .filter(|_| delta.text.is_char_boundary(prior_end))
+                {
+                    delta.spans.push(TokenSpan {
+                        token_id: prev,
+                        start,
+                        end: prior_end,
+                        continued: true,
+                    });
+                    span_start = prior_end;
+                }
+            }
             delta.spans.push(TokenSpan {
                 token_id,
-                start,
-                end: delta.text.len(),
+                start: span_start,
+                end,
                 continued: false,
             });
             delta.tokens.push(token_id);
@@ -636,6 +751,12 @@ impl Reader {
         }
         self.feed(delta.input(), out)?;
         Ok(stopped)
+    }
+
+    pub(crate) fn note_stop_ranges(&mut self, ranges: impl IntoIterator<Item = Range<usize>>) {
+        if !self.stop_atoms.is_empty() {
+            self.pending_stop_ranges.extend(ranges);
+        }
     }
 
     pub(crate) fn tail<'d>(
@@ -710,6 +831,13 @@ impl Reader {
     }
 
     fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), SymphonyError> {
+        // Decoder `decoded_bytes` aligns with Engine output bytes because every released byte is
+        // fed in order and the reader never calls `StopSequenceDecoder::resume`.
+        if matches!(input, Input::Delta { .. }) {
+            for range in self.pending_stop_ranges.drain(..) {
+                self.engine.note_stop_range(range);
+            }
+        }
         let before = out.len();
         let last = out.as_slice().last().map_or(0, telemetry::bytes_of);
         self.engine.feed(input, out).map_err(|e| {
@@ -967,7 +1095,7 @@ fn hold_text(held: &mut String, text: &str) {
 }
 
 struct Framing {
-    text: std::ops::Range<usize>,
+    text: Range<usize>,
     at: usize,
     marker: bool,
 }
@@ -980,6 +1108,78 @@ fn release_before_the_finish(released: String, out: &mut Events<'_>) {
             out.push(finish);
         }
         _ => out.push(content),
+    }
+}
+
+fn fallback_id_conflicts(tokenizer: &dyn Tokenizer, id: u32, stop: &str) -> bool {
+    if let Some(token) = tokenizer.id_to_token(id) {
+        if token != stop {
+            return true;
+        }
+    }
+    if let Ok(decoded) = tokenizer.decode(&[id], false) {
+        if !decoded.is_empty() && decoded != stop {
+            return true;
+        }
+    }
+    false
+}
+
+fn push_stop_atom(atoms: &mut Vec<StopAtom>, id: u32, atom: Option<String>) {
+    if let Some(existing) = atoms.iter_mut().find(|known| known.id == id) {
+        if existing.atom.is_none() {
+            existing.atom = atom;
+        }
+    } else {
+        atoms.push(StopAtom { id, atom });
+    }
+}
+
+fn verify_stop_spelling(
+    tokenizer: &dyn Tokenizer,
+    table: &'static str,
+    id: u32,
+    stop: &str,
+) -> bool {
+    match tokenizer.decode(&[id], false) {
+        Ok(decoded) => decoded == stop,
+        Err(e) => {
+            warn!(
+                table,
+                token_id = id,
+                error = %e,
+                "Failed to decode stop token for past-the-end matching"
+            );
+            false
+        }
+    }
+}
+
+fn resolve_stop_token_id(
+    tokenizer: &dyn Tokenizer,
+    table: &'static str,
+    stop: &str,
+) -> Option<u32> {
+    if let Some(id) = tokenizer.token_to_id(stop) {
+        if tokenizer.id_to_token(id).as_deref() == Some(stop)
+            && verify_stop_spelling(tokenizer, table, id, stop)
+        {
+            return Some(id);
+        }
+    }
+    match tokenizer.encode(stop, false) {
+        Ok(encoding) => match encoding.token_ids() {
+            [id] if verify_stop_spelling(tokenizer, table, *id, stop) => Some(*id),
+            _ => None,
+        },
+        Err(e) => {
+            warn!(
+                table,
+                error = %e,
+                "Failed to encode stop token for past-the-end matching"
+            );
+            None
+        }
     }
 }
 
