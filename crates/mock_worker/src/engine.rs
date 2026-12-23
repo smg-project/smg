@@ -6,13 +6,15 @@ use std::{
         atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use futures::{stream, Stream, StreamExt};
 use smg_grpc_client::common_proto as common;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tonic::Status;
+
+type Instant = tokio::time::Instant;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TimingModel {
@@ -1118,7 +1120,7 @@ impl Engine {
             *next = Some(at + Duration::from_secs_f64(1.0 / per_sec as f64));
             at
         };
-        tokio::time::sleep_until(slot.into()).await;
+        tokio::time::sleep_until(slot).await;
     }
 
     pub(crate) async fn admit_without_tokens(&self) -> Result<bool, u16> {
@@ -1720,7 +1722,7 @@ async fn publish(
     kv_tx: broadcast::Sender<Published>,
 ) {
     while let Some((item, release_at)) = rx.recv().await {
-        tokio::time::sleep_until(release_at.into()).await;
+        tokio::time::sleep_until(release_at).await;
         let _ = kv_tx.send(item);
     }
 }
@@ -1729,7 +1731,7 @@ async fn deliver(
     mut rx: mpsc::UnboundedReceiver<(Instant, mpsc::UnboundedSender<GenEvent>, GenEvent)>,
 ) {
     while let Some((at, tx, ev)) = rx.recv().await {
-        tokio::time::sleep_until(at.into()).await;
+        tokio::time::sleep_until(at).await;
         let _ = tx.send(ev);
     }
 }
@@ -6823,7 +6825,7 @@ mod tests {
 
     #[test]
     fn pass_schedule_advances_deadlines_bounds_lag_and_restarts() {
-        let t0 = tokio::time::Instant::from_std(Instant::now());
+        let t0 = Instant::now();
         let (ms, us, ns) = (
             Duration::from_millis,
             Duration::from_micros,
@@ -9540,5 +9542,106 @@ mod tests {
                 assert_eq!(a, b, "{name} seed={seed}: non-deterministic trace");
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_drives_fault_until_output_silence_and_prefill_ttl() {
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            ..Default::default()
+        });
+
+        engine.fault_fail(Some(RequestFault {
+            status: 503,
+            stall: Duration::ZERO,
+            after_tokens: None,
+            finish_error: false,
+            scope: FaultScope::Until(Instant::now() + Duration::from_secs(30)),
+        }));
+        assert!(engine.inject().is_some());
+        tokio::time::advance(Duration::from_secs(29)).await;
+        assert!(engine.fault_status().fail.is_some());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(engine.fault_status().fail, None);
+        assert_eq!(engine.inject(), None);
+
+        engine.pause();
+        let (request, mut rx) = req("paused-silence", vec![1; 16], 2);
+        engine.submit(request);
+        tokio::task::yield_now().await;
+        let before = engine.output_silence().expect("in flight while paused");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let after = engine.output_silence().expect("still in flight");
+        assert_eq!(after.saturating_sub(before), Duration::from_secs(5));
+
+        engine.resume();
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx.recv().await, Some(GenEvent::Token { .. })));
+        assert!(matches!(rx.recv().await, Some(GenEvent::Done { .. })));
+        tokio::task::yield_now().await;
+        assert_eq!(engine.load().prefill_throughput, Some(1600.0));
+
+        tokio::time::advance(PREFILL_RATE_TTL - Duration::from_millis(10)).await;
+        assert_eq!(engine.load().prefill_throughput, Some(1600.0));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(engine.load().prefill_throughput, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_drives_load_lag_delay_overhead_and_admit_rate() {
+        use futures::FutureExt;
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let engine = Engine::spawn(EngineParams {
+            timing: TimingModel::Linear {
+                prefill_tps: 1600.0,
+                decode_base_ms: 10.0,
+                decode_per_req_ms: 0.0,
+            },
+            request_overhead_ms: 250.0,
+            ..Default::default()
+        });
+
+        engine.fault_load_lag_ms(500);
+        let mut busy = LoadSnapshot::idle(&EngineParams::default());
+        busy.num_running_reqs = 4;
+        engine.shared.publish(&SchedulerState::new(), busy);
+        assert_eq!(engine.load().num_running_reqs, 0);
+        assert_eq!(engine.load_truth().num_running_reqs, 4);
+        tokio::time::advance(Duration::from_millis(499)).await;
+        assert_eq!(engine.load().num_running_reqs, 0);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_eq!(engine.load().num_running_reqs, 4);
+
+        let mut live_stream = engine.subscribe_kv(0);
+        engine.fault_delay_ms(5_000);
+        let (request, mut rx) = req("delayed", vec![7; 64], 1);
+        engine.submit(request);
+        tokio::time::sleep(Duration::from_millis(289)).await;
+        assert!(rx.try_recv().is_err());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(rx.try_recv(), Ok(GenEvent::Token { .. })));
+        assert!(matches!(rx.try_recv(), Ok(GenEvent::Done { .. })));
+
+        tokio::time::sleep(Duration::from_millis(4_749)).await;
+        assert!(live_stream.next().now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            live_stream.next().now_or_never(),
+            Some(Some(Ok(_)))
+        ));
+
+        engine.fault_admit_per_sec(2);
+        let t_admit = Instant::now();
+        for _ in 0..3 {
+            engine.admit().await;
+        }
+        assert_eq!(t_admit.elapsed(), Duration::from_secs(1));
     }
 }

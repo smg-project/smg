@@ -5331,12 +5331,16 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
             None,
         ));
 
-    let first_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
-        .await
-        .expect("stream open")
-        .expect("first frame")
-        .into_data()
-        .expect("data frame");
+    let first_frame = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("first frame timeout")
+    .expect("stream open")
+    .expect("first frame")
+    .into_data()
+    .expect("data frame");
     let first = decode_frame(first_frame);
     assert_eq!(
         first.len(),
@@ -5346,12 +5350,16 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
     assert_eq!(first[0].dp_rank, Some(0));
 
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let second_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
-        .await
-        .expect("stream open")
-        .expect("second frame")
-        .into_data()
-        .expect("data frame");
+    let second_frame = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("second frame timeout")
+    .expect("stream open")
+    .expect("second frame")
+    .into_data()
+    .expect("data frame");
     let second = decode_frame(second_frame);
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].dp_rank, Some(1));
@@ -5385,12 +5393,16 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
             SingleMessageCompressionOverride::default(),
             None,
         ));
-    let coalesced = poll_fn(|cx| raw_body.as_mut().poll_frame(cx))
-        .await
-        .expect("raw stream open")
-        .expect("coalesced frame")
-        .into_data()
-        .expect("data frame");
+    let coalesced = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| raw_body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("coalesced frame timeout")
+    .expect("raw stream open")
+    .expect("coalesced frame")
+    .into_data()
+    .expect("data frame");
     assert_eq!(
         decode_frame(coalesced).len(),
         2,
