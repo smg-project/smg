@@ -949,7 +949,6 @@ fn cross_shard_prefix_handoff_never_false_misses() {
         },
     );
     assert!(reads.load(Ordering::Relaxed) > 0);
-    let (mut seq0, mut seq8) = seqs;
     let extend_22 = |row: WorkerId, seq: u64, base: u64| {
         let block = StoredBlock {
             seq_hash: SequenceHash(1_000 * seq + 22),
@@ -960,49 +959,52 @@ fn cross_shard_prefix_handoff_never_false_misses() {
                 .expect("ext");
         });
     };
-    let (base0, base8) = (seq0, seq8 + 1);
-    seq8 = base8;
+    let (base0, base8) = (seqs.0, seqs.1 + 1);
     store_ok(&bed.tables, rows[8], base8, &[11]);
-    let (mut s0_22, mut s8_22, suffix_reads) = (base0, 0u64, AtomicUsize::new(0));
-    run_coordinated_rounds(
-        500,
-        &mut (),
-        |(), r| {
-            (seq0, seq8) = (seq0 + 1, seq8 + 1);
-            if r.is_multiple_of(2) {
-                s8_22 = seq8;
-                extend_22(rows[8], s8_22, base8);
-                remove_keys(
-                    &bed.tables,
-                    rows[0],
-                    seq0,
-                    &[SequenceHash(1_000 * s0_22 + 22)],
-                );
-            } else {
-                s0_22 = seq0;
-                extend_22(rows[0], s0_22, base0);
-                remove_keys(
-                    &bed.tables,
-                    rows[8],
-                    seq8,
-                    &[SequenceHash(1_000 * s8_22 + 22)],
-                );
-            }
+    let mut suffix_state = (base0 + 1, base8 + 1, 0u64, base8 + 1);
+    extend_22(rows[8], suffix_state.3, base8);
+    remove_keys(
+        &bed.tables,
+        rows[0],
+        suffix_state.0,
+        &[SequenceHash(1_000 * base0 + 22)],
+    );
+    // Gate each transfer of block 22 from n8 to n0 after shard 0's probe and assert the original lookup.
+    run_gated_rounds(
+        40,
+        true,
+        &mut suffix_state,
+        |(s0, s8, s0_22, s8_22), _| {
+            (*s0, *s8) = (*s0 + 1, *s8 + 1);
+            *s0_22 = *s0;
+            extend_22(rows[0], *s0_22, base0);
+            remove_keys(
+                &bed.tables,
+                rows[8],
+                *s8,
+                &[SequenceHash(1_000 * *s8_22 + 22)],
+            );
         },
-        |(), _| {},
-        |done| {
+        |(s0, s8, s0_22, s8_22), _| {
+            (*s0, *s8) = (*s0 + 1, *s8 + 1);
+            *s8_22 = *s8;
+            extend_22(rows[8], *s8_22, base8);
+            remove_keys(
+                &bed.tables,
+                rows[0],
+                *s0,
+                &[SequenceHash(1_000 * *s0_22 + 22)],
+            );
+        },
+        || {
             let mut kept = Vec::new();
-            loop {
-                index.deepest_into(&[11, 22], 4, &both, 1, &mut |_| 0, &mut kept);
-                suffix_reads.fetch_add(1, Ordering::Relaxed);
-                if done.load(Ordering::Acquire) {
-                    check2(1, &mut kept);
-                    break;
-                }
-            }
+            index.deepest_into(&[11, 22], 4, &both, 1, &mut |_| 0, &mut kept);
+            assert_eq!(
+                (kept, overlap::take_lookup_stats().scans),
+                (vec![(n0, 2)], 2)
+            );
         },
     );
-    assert!(suffix_reads.load(Ordering::Relaxed) > 0);
 }
 
 #[test]

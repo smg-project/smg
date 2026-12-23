@@ -1636,8 +1636,8 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
         );
         let s = overlap::take_lookup_stats();
         assert_eq!(
-            (kept, s.word_probes, s.peak_buffer),
-            (all_ties.clone(), 16, 1_024)
+            (kept, s.word_probes, s.peak_buffer, s.heap_steps),
+            (all_ties.clone(), 0, 1_024, 0)
         );
     }
     let mut u_kept = Vec::new();
@@ -1651,20 +1651,87 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
         &mut |_| panic!("all ties fit"),
         &mut u_kept,
     );
+    let us = overlap::take_lookup_stats();
     assert_eq!(
-        (u_kept, overlap::take_lookup_stats().word_probes),
-        (all_ties, 16)
+        (u_kept, us.word_probes, us.peak_heap, us.candidate_visits),
+        (all_ties.clone(), 0, 0, 1_024)
     );
+
+    let cap_g = GroupViews::new();
+    let v0 = cap_g.get_or_create(0);
+    v0.learn(1, Some(kv_index::GroupKind::State), 4);
+    v0.main_stored(None, &[(SequenceHash(99), ContentHash(99))]);
+    v0.group_stored(1, &[SequenceHash(99)]);
+    let mut capped = Vec::new();
+    overlap::deepest_within_groups(
+        &unsharded,
+        &cap_g,
+        &[11, 22],
+        4,
+        &[0b111],
+        3,
+        &mut |_| panic!("all ties fit"),
+        &mut capped,
+    );
+    let cs = overlap::take_lookup_stats();
+    assert_eq!(
+        (capped, cs.word_probes, cs.peak_heap, cs.candidate_visits),
+        (vec![(1, 2), (2, 2)], 0, 0, 3)
+    );
+
+    #[cfg(feature = "test-util")]
+    {
+        for g in [&empty_g, &unrel_g] {
+            let mut compacted = Vec::new();
+            overlap::deepest_of_within_groups(
+                [(0, 0), (1, 2), (2, 0)],
+                g,
+                &[11, 22],
+                4,
+                &[0b111],
+                3,
+                &mut |_| panic!("fits cap"),
+                &mut compacted,
+            );
+            let s = overlap::take_lookup_stats();
+            assert_eq!(
+                (compacted, s.word_probes, s.peak_heap, s.candidate_visits),
+                (vec![(1, 2)], 0, 0, 3)
+            );
+        }
+        let mut dup_kept = Vec::new();
+        overlap::deepest_of_within_groups(
+            all_ties.iter().copied().chain(std::iter::once((0, 2))),
+            &unrel_g,
+            &[11, 22],
+            4,
+            &all,
+            1_024,
+            &mut |_| panic!("all ties fit"),
+            &mut dup_kept,
+        );
+        assert_eq!(
+            (dup_kept, overlap::take_lookup_stats().word_probes),
+            (all_ties.clone(), 16)
+        );
+    }
 
     for s in [0usize, 2, 4, 6] {
         let (id, m) = &mut s_maps[s * 128];
         full.apply_stored(*id, &blks[2..], Some(SequenceHash(22)), m)
             .expect("ext");
     }
-    let top4 = vec![(0, 3), (256, 3), (512, 3), (768, 3)];
-    let rest: Vec<(u32, u32)> = (0..1_024u32)
-        .filter(|w| !matches!(w, 0 | 256 | 512 | 768))
-        .map(|w| (w, 2))
+    let mixed_want: Vec<(u32, u32)> = (0..1_024u32)
+        .map(|w| {
+            (
+                w,
+                if matches!(w, 0 | 256 | 512 | 768) {
+                    3
+                } else {
+                    2
+                },
+            )
+        })
         .collect();
     for g in [&empty_g, &unrel_g] {
         let mut kept = Vec::new();
@@ -1681,9 +1748,8 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
             &mut kept,
         );
         let probes = overlap::take_lookup_stats().word_probes;
-        let tail = kept.split_off(4);
         kept.sort_unstable();
-        assert_eq!((kept, tail, probes), (top4.clone(), rest.clone(), 16));
+        assert_eq!((kept, probes), (mixed_want.clone(), 0));
     }
 
     let wide = ShardedChainIndex::new(2, 16);
@@ -1712,6 +1778,24 @@ fn top_finish_drains_all_fitting_ties_in_one_forward_pass() {
     );
     assert_eq!(
         (wk, overlap::take_lookup_stats().word_probes),
-        (vec![(0, 2), (1, 2), (1088, 2), (1089, 2)], 18)
+        (vec![(0, 2), (1, 2), (1088, 2), (1089, 2)], 0)
     );
+    #[cfg(feature = "test-util")]
+    {
+        let mut w_dup = Vec::new();
+        overlap::deepest_of_within_groups(
+            [(0, 2), (1, 2), (1088, 2), (1089, 2), (0, 2)],
+            &empty_g,
+            &[11, 22],
+            4,
+            &wm,
+            4,
+            &mut |_| panic!("all ties fit"),
+            &mut w_dup,
+        );
+        assert_eq!(
+            (w_dup, overlap::take_lookup_stats().word_probes),
+            (vec![(0, 2), (1, 2), (1088, 2), (1089, 2)], 18)
+        );
+    }
 }

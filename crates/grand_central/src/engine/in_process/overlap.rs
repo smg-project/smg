@@ -295,6 +295,28 @@ impl Top {
         if d == 0 || d < self.cut {
             return;
         }
+        if self.len == cap {
+            if d < above[0].1 {
+                return;
+            }
+            self.clear_ties(above[0].1, self.len);
+            while self.len > 0 && above[0].1 == self.cut {
+                self.set_tie(above[0].0);
+                let (mut i, len) = (0, self.len - 1);
+                (self.len, above[0]) = (len, above[len]);
+                while 2 * i + 1 < len {
+                    #[cfg(all(test, feature = "controller"))]
+                    note_stats(|s| s.heap_steps += 1);
+                    let mut c = 2 * i + 1;
+                    c += usize::from(c + 1 < len && above[c + 1].1 < above[c].1);
+                    if above[i].1 <= above[c].1 {
+                        break;
+                    }
+                    above.swap(i, c);
+                    i = c;
+                }
+            }
+        }
         if d == self.cut {
             return self.set_tie(w);
         }
@@ -315,25 +337,6 @@ impl Top {
             s.peak_buffer = s.peak_buffer.max(above.len());
             s.peak_heap = s.peak_heap.max(self.len);
         });
-        if self.len == cap {
-            self.clear_ties(above[0].1, self.len);
-            while self.len > 0 && above[0].1 == self.cut {
-                self.set_tie(above[0].0);
-                let (mut i, len) = (0, self.len - 1);
-                (self.len, above[0]) = (len, above[len]);
-                while 2 * i + 1 < len {
-                    #[cfg(all(test, feature = "controller"))]
-                    note_stats(|s| s.heap_steps += 1);
-                    let mut c = 2 * i + 1;
-                    c += usize::from(c + 1 < len && above[c + 1].1 < above[c].1);
-                    if above[i].1 <= above[c].1 {
-                        break;
-                    }
-                    above.swap(i, c);
-                    i = c;
-                }
-            }
-        }
     }
 
     fn finish(&mut self, cap: usize, below: &mut dyn FnMut(u32) -> u32, out: &mut Vec<(u32, u32)>) {
@@ -505,25 +508,40 @@ fn keep_within_groups(
     if cap == 0 || kept.is_empty() {
         return kept.clear();
     }
-    let (table, mut top) = (groups.map(GroupViews::read), Top::default());
-    let mut prefixes = PREFIXES.try_with(Cell::take).unwrap_or_default();
-    prefixes.clear();
-    for i in 0..kept.len() {
-        let (worker, mut depth) = kept[i];
-        if let Some(view) = table.as_ref().and_then(|t| t.view(worker)) {
-            let until = (depth as usize).min(block_hashes.len());
+    if let Some(groups) = groups {
+        let table = groups.read();
+        let mut prefixes = PREFIXES.try_with(Cell::take).unwrap_or_default();
+        prefixes.clear();
+        kept.retain_mut(|(worker, depth)| {
+            let Some(view) = table.view(*worker) else {
+                return *depth > 0;
+            };
+            let until = (*depth as usize).min(block_hashes.len());
             for &hash in block_hashes.get(prefixes.len()..until).unwrap_or_default() {
                 let prefix = prefixes.last().map_or(SequenceHash(hash), |&last| {
                     chain_prefix_hash(last, ContentHash(hash))
                 });
                 prefixes.push(prefix);
             }
-            depth = depth.min(view.cap(&prefixes, depth, block_size as usize).depth);
-        }
+            *depth = (*depth).min(view.cap(&prefixes, *depth, block_size as usize).depth);
+            *depth > 0
+        });
+        let _ = PREFIXES.try_with(|list| list.set(prefixes));
+    } else {
+        kept.retain(|&(_, depth)| depth > 0);
+    }
+    keep_deepest(kept, cap, below);
+}
+
+fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
+    if kept.len() <= cap {
+        return;
+    }
+    let mut top = Top::default();
+    for i in 0..kept.len() {
+        let (worker, depth) = kept[i];
         top.push(kept, cap, worker, depth);
     }
-    drop(table);
-    let _ = PREFIXES.try_with(|list| list.set(prefixes));
     top.finish(cap, below, kept);
 }
 
