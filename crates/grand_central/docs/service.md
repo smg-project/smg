@@ -591,6 +591,7 @@ It builds the protocol and the clients, and no part of the controller.
 - `--grand-central-address` puts the SMG gateway under the service.
   It needs `--grand-central on`.
   The start refuses the address together with `--worker-urls`, `--encode`, `--prefill`, `--decode`, `--service-discovery` or `--discovery-provider`.
+  It also refuses ZMQ worker settings: `ipc://` or `tcp://` URLs, a ZMQ connection mode, `--zmq-engine-count`, `--decode-zmq-engine-count` or `--zmq-startup-timeout-secs`.
 
 - The gateway follows the service's worker list.
   It registers, discovers and probes no worker of its own.
@@ -709,7 +710,7 @@ It builds the protocol and the clients, and no part of the controller.
   A decode the gateway's own engine placed asks the service nothing.
 
 - An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it, and is asked under that hold.
-  One with an item that names its worker is not asked.
+  One with an item that names its worker is asked too.
   A retry selects its pair alone and is asked too.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
@@ -1950,8 +1951,7 @@ let placement = asked.place(&request)?;
 - Each call sends the controller one request with its hard demands.
   The gateway checks the answer against its local rules.
 
-- The call asks for a single request, for a pair and for an encode request.
-  The host's engine decides an encode request that names its worker.
+- The call asks for a single request, for a pair and for an encode request, including one that names its worker.
 
 - A request with items beside facts or classes of another length than their list is not asked.
   The host's engine declines it.

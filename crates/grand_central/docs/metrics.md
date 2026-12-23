@@ -127,6 +127,8 @@ A spec source adds the four spec series.
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
 | `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
 | `smg_cache_aware_match_ratio` | Histogram of the chosen worker's cached prefix overlap ratio (0..1) on decile buckets under `selection="engine"`. Absent until a decision states an overlap; pairs count once for prefill. |
+| `smg_cache_aware_policy_branch_total` | Cache-aware execution branch of single named-holder picks under `selection="engine"`, by `branch`. Absent until a pick is classified. |
+| `smg_selection_decisions_total` | Cache-aware single named-holder picks under `selection="engine"`, by prefix `outcome`. Absent until a pick is classified. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
@@ -324,11 +326,13 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | Classic gateway | Embedded gateway | Class and plan |
 | --- | --- | --- |
 | `smg_worker_selection_total{policy}` | Same | Kept. Under the engine `policy` holds the name a single request's or a pair side's entry states in the routing evidence, or would state. See [The selection's policy label](#the-selections-policy-label). |
-| `smg_worker_overload_fallback_total` | Same | Kept. At `stage="selection"`, the gateway counts each accepted local or controller decision that names overload as the fallback reason. A prefill/decode pair counts once. |
-| `smg_worker_overload_shed_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
+| `smg_worker_overload_fallback_total` | Same | Kept (`stage="selection"`): accepted overload-lifted decisions, including encoders on liveness-lifted pairs. A pair counts at most once: its encoders and a decode picked again after its prefill add no second count. |
+| `smg_worker_liveness_fallback_total` | Same | Kept (`stage="selection"`): accepted local or controller decisions that lift liveness. A pair counts at most once: a decode picked again after its prefill adds no second count. |
+| `smg_worker_overload_shed_total` | Same | Kept. The embedded writer will use the decision's outcome. |
 | `smg_pd_admission_queued`, `smg_pd_admission_wait_seconds`, `smg_pd_admission_waits_total`, `smg_pd_admission_sheds_total`, `smg_pd_admission_window`, `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued`, `smg_pd_prefill_admission_rejections_total`, `smg_pd_prefill_admission_wait_seconds` | Same | Kept. The gateway owns admission. |
 | `smg_routing_key_source_total{source}` | Same | Kept. Under the engine a placed request counts once for each side whose sessions rule read its key as an override. Silent where a controller decides. |
-| `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
+| `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}` | Same | Kept (`selection="engine"`) for single named-holder picks. Gateway emits all three in process; controller emits the two counters. See [Selection decisions](#selection-decisions). |
+| `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
 | `smg_policy_inflight_reconciled_total{policy}` | — | Planned rename to `smg_policy_lease_expired_total{kind}`. No code writes the new name yet. |
 | `smg_cache_aware_match_ratio{selection}` | Same | Kept (`selection="engine"`). With a controller, the gateway observes its own placements and the controller observes its picks on its page. [The match ratio](#the-match-ratio) has the rules. |
 | `smg_kv_index_lookup_seconds` | — | Written by the classic `cache_aware` policy alone, at its index lookup. |
@@ -491,6 +495,24 @@ These still differ there, among others:
 
 - Past 65,535 tokens or bytes both counts are halved together, as often as it takes the request's to fit 16 bits.
   A count past 4,294,967,295 is cut to that number first.
+
+### Selection decisions
+
+Under the engine single named-holder cache-aware picks emit `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, and on gRPC streams `smg_selection_time_to_first_token_seconds{model,selection,outcome}`.
+
+- All three series carry `selection="engine"`, keeping cardinality bounded across presets and custom profile names.
+
+- In process the gateway records branch, outcome, and streamed time to first token from the placement's class (`InProcess::with_selection`).
+
+- Under a remote controller the controller exports `smg_cache_aware_policy_branch_total` and `smg_selection_decisions_total` on its `/metrics`.
+  The gateway records only the requests it places itself.
+
+- The controller counts at the decider's answer, so a pick the gateway gives up still counts there: late, past its dispatch deadline, dropped, or `no-target-held`.
+  Such a request, counted in `smg_policy_placed_without_controller_total`, can count on both pages.
+
+- Profiles that read no prefix affinity, such as `power_of_two` and `round_robin`, emit none of the three series.
+
+- Pair and encode prefill picks, warm-up branches, and remote-mode first-token attribution are not classified yet.
 
 ### The tree sizes
 
