@@ -25,7 +25,7 @@ use self::{
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     engine::{
-        decision::{Decision, ShedReason, Target, ADMISSION_LIMIT},
+        decision::{Decision, ShedReason, Target, ADMISSION, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         in_process::{
             document::InForce,
@@ -835,11 +835,24 @@ impl<G: Generation> Asked<'_, G> {
                         if let Some(guard) = &mut unfiled {
                             guard.taken();
                         }
-                        engine.asked_held(link, request, queue)
+                        let answered = engine.asked_held(link, request, queue);
+                        if matches!(answered, Unplaced::Held(_)) {
+                            request.keep_refusal_block(held.refusal_block());
+                        }
+                        answered
                     }
-                    // Controllers predating the amount field leave the supplied cell with `None`.
+                    // Controllers predating the amount or refusal fields leave the cells unset.
                     refused @ Decision::Shed(shed) if shed.emptied_by == ADMISSION_LIMIT => {
                         super::single::names_amount(request, refused);
+                        request.keep_refusal_block(held.refusal_block());
+                        unplaced
+                    }
+                    Decision::Shed(shed)
+                        if shed.emptied_by == ADMISSION
+                            || (shed.reason == ShedReason::Saturated
+                                && unplaced.refusal().is_none()) =>
+                    {
+                        request.keep_refusal_block(held.refusal_block());
                         unplaced
                     }
                     _ => unplaced,
@@ -1076,9 +1089,11 @@ impl<G: Generation> DecodeAsked<'_, G> {
             }
             WorkerLists::None | WorkerLists::Single(_) => None,
         };
-        let unpicked = match &answer {
-            DecodeAnswer::Kept(Some(decision)) => picked(decision).err(),
-            _ => None,
+        let (unpicked, unpicked_block) = match &answer {
+            DecodeAnswer::Kept(Some((decision, refusal))) => {
+                (picked(decision).err(), refusal.clone())
+            }
+            _ => (None, None),
         };
         let link = self.over.as_ref().map(|(link, _)| link);
         let mut taken = None;
@@ -1093,7 +1108,20 @@ impl<G: Generation> DecodeAsked<'_, G> {
                 request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((Arc::clone(decode.insert(taken)), None))
             }
-            _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),
+            _ => {
+                let miss = unpicked.unwrap_or(Unplaced::NoWorkers);
+                let sat = matches!(
+                    miss,
+                    Unplaced::Shed {
+                        reason: ShedReason::Saturated,
+                        ..
+                    }
+                );
+                if sat && miss.refusal().is_none() {
+                    request.keep_refusal_block(unpicked_block);
+                }
+                Err(miss)
+            }
         }
     }
 }

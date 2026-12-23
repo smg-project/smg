@@ -369,6 +369,7 @@ fn clips_match_the_reference_sampling_fingerprints_and_stamps() {
                 source_fps: case.source.fps,
                 frame_indices: indices.clone(),
             }),
+            ..MediaItemInfo::default()
         }];
         let replacements = spec
             .prompt_replacements_with_media(&metadata, &out, Modality::Video, &media, &config)

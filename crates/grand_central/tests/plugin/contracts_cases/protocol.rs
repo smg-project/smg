@@ -1346,6 +1346,7 @@ fn a_rate_limit_copy_pins_each_amount_and_its_number() {
         ("replacement_seq", 12, Type::Uint64),
         ("tenant_fingerprints", 13, Type::Fixed64),
         ("spent", 14, Type::Double),
+        ("base_seq", 15, Type::Uint64),
     ]
     .map(|(name, number, kind)| {
         let repeated = matches!(name, "tenant_fingerprints" | "spent");
@@ -1428,4 +1429,42 @@ fn the_encode_placed_fields_are_pinned() {
         ("overload_lifted".to_owned(), 3, Type::Bool, false, false),
     ];
     assert_eq!(found, expected, "an EncodePlaced field moved");
+}
+
+#[test]
+fn the_decision_refusal_block_fields_are_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let plugin = file(&set, PLUGIN_PROTO).expect("the plugin file is in the descriptor set");
+    let decision = message(plugin, "Decision").expect("Decision is in the plugin file");
+    let refusal = decision
+        .field
+        .iter()
+        .find(|f| f.name() == "refusal")
+        .expect("Decision.refusal exists");
+    assert_eq!(
+        (refusal.number(), refusal.type_name(), refusal.label()),
+        (7, ".smg.policy.v1.RefusalBlock", Label::Optional),
+        "Decision.refusal moved"
+    );
+
+    let block = message(plugin, "RefusalBlock").expect("RefusalBlock is in the plugin file");
+    assert_eq!(
+        fields(block),
+        [
+            ("status".to_owned(), 1, Type::Uint32, false, false),
+            ("headers".to_owned(), 2, Type::Message, true, false),
+        ],
+        "RefusalBlock fields moved"
+    );
+    assert_eq!(block.field[1].type_name(), ".smg.policy.v1.RefusalHeader");
+
+    let header = message(plugin, "RefusalHeader").expect("RefusalHeader is in the plugin file");
+    assert_eq!(
+        fields(header),
+        [
+            ("name".to_owned(), 1, Type::String, false, false),
+            ("value".to_owned(), 2, Type::String, false, false),
+        ],
+        "RefusalHeader fields moved"
+    );
 }
