@@ -1599,6 +1599,10 @@ impl KvEventRelay {
         self.load_revoked.store(true, Ordering::Release);
     }
 
+    pub(crate) fn is_bound_or_revoked(&self) -> bool {
+        self.load_revoked.load(Ordering::Acquire) || self.load_source.get().is_some()
+    }
+
     #[cfg(test)]
     pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
         self.load_source.get()?.load(dp_rank)

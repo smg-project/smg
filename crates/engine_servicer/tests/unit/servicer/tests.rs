@@ -690,3 +690,129 @@ async fn await_handshake_release_waits_for_endpoint_removal_up_to_bound() {
     assert!(started.elapsed() >= Duration::from_millis(15));
     assert!(std::fs::metadata(&path).is_ok());
 }
+
+#[test]
+fn store_kv_relay_without_load_source_rejects_bound_and_revoked_relays() {
+    let relay = || {
+        KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+            "ipc:///tmp/unused",
+            None,
+            "kv",
+            1,
+        ))
+    };
+    let state = shared();
+    let fresh = relay();
+    assert!(state
+        .store_kv_relay(Arc::clone(&fresh))
+        .expect("fresh unbound relay installs")
+        .is_none());
+    assert!(Arc::ptr_eq(&state.kv_relay().expect("installed"), &fresh));
+
+    let bound = relay();
+    assert!(bound.bind_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    })));
+    assert!(matches!(
+        state.store_kv_relay(bound),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(&state.kv_relay().expect("preserved"), &fresh));
+
+    let revoked = relay();
+    let other = shared_with_relay(Some(Arc::clone(&revoked)));
+    other.disable_kv_relay();
+    assert!(matches!(
+        state.store_kv_relay(revoked),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &state.kv_relay().expect("still preserved"),
+        &fresh
+    ));
+
+    let replacement = relay();
+    let prev = state
+        .store_kv_relay(Arc::clone(&replacement))
+        .expect("fresh replacement installs")
+        .expect("returns previous relay");
+    assert!(Arc::ptr_eq(&prev, &fresh));
+    assert!(matches!(
+        state.store_kv_relay(fresh),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(Arc::ptr_eq(
+        &state.kv_relay().expect("replacement stays"),
+        &replacement
+    ));
+}
+
+#[tokio::test]
+async fn grpc_server_builder_advertises_16_mib_stream_window_and_1_mib_frame_size() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::{mpsc, oneshot},
+    };
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    incoming_tx
+        .send(Ok::<_, std::io::Error>(server_io))
+        .expect("send server io");
+    let health = HealthReporter::new(&[""], Arc::new(|| true));
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(
+        grpc_server_builder()
+            .add_service(HealthServer::new(health))
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                let _ = shutdown_rx.await;
+            }),
+    );
+
+    client_io
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .expect("write h2 preface and settings");
+
+    let mut header = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), client_io.read_exact(&mut header))
+        .await
+        .expect("settings header timeout")
+        .expect("settings header");
+    assert_eq!(header[3], 0x04, "expected HTTP/2 SETTINGS frame");
+    assert_eq!(header[4], 0x00, "expected non-ACK SETTINGS frame");
+    let payload_len =
+        usize::from(header[0]) << 16 | usize::from(header[1]) << 8 | usize::from(header[2]);
+    let mut payload = vec![0u8; payload_len];
+    tokio::time::timeout(Duration::from_secs(5), client_io.read_exact(&mut payload))
+        .await
+        .expect("settings payload timeout")
+        .expect("settings payload");
+
+    let mut initial_window = None;
+    let mut max_frame = None;
+    for chunk in payload.as_chunks::<6>().0 {
+        let id = u16::from_be_bytes([chunk[0], chunk[1]]);
+        let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+        match id {
+            0x0004 => initial_window = Some(val),
+            0x0005 => max_frame = Some(val),
+            _ => {}
+        }
+    }
+    assert_eq!(initial_window, Some(16_777_216));
+    assert_eq!(max_frame, Some(1_048_576));
+
+    drop(client_io);
+    drop(incoming_tx);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server stop timeout")
+        .expect("server join")
+        .expect("clean server exit");
+}

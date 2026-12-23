@@ -13,7 +13,12 @@ use std::{
     time::Duration,
 };
 
-use engine_servicer::{kv_events::RankSource, KvEventRelay, LoadSample, LoadSource, RelayConfig};
+use engine_servicer::{
+    kv_events::RankSource,
+    vllm::{VllmModelInfo, VllmServicerConfig},
+    KvEventRelay, LoadSample, LoadSource, RelayConfig, ServicerConfig, VllmInProcessHandle,
+    VllmInProcessServicer,
+};
 use futures::StreamExt;
 use serde_json::json;
 use smg_grpc_client::{
@@ -610,4 +615,84 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
 fn with_live_channel_capacity_rejects_zero() {
     let cfg = RelayConfig::for_publisher("ipc:///tmp/unused", None, "kv", 1);
     let _ = KvEventRelay::with_live_channel_capacity(cfg, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn vllm_in_process_servicer_reexport_serves_health_and_kv_relay_over_duplex() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut servicer_cfg = ServicerConfig::new(
+        "127.0.0.1:0",
+        format!("ipc://{}", dir.path().join("engine").display()),
+        format!("ipc://{}", dir.path().join("handshake").display()),
+    );
+    servicer_cfg.engine_startup_timeout = Duration::from_secs(10);
+    servicer_cfg.engine_startup_ceiling = None;
+    let config = VllmServicerConfig {
+        servicer: servicer_cfg,
+        model: VllmModelInfo {
+            model_path: "org/inproc-smoke".to_string(),
+            served_model_name: "inproc-smoke".to_string(),
+            is_generation: true,
+            max_context_length: 1024,
+            data_parallel_size: 1,
+            ..Default::default()
+        },
+        parallel_config: Default::default(),
+        media_processor: None,
+    };
+
+    let servicer = VllmInProcessServicer::new(config, None).expect("build servicer");
+    let handle: VllmInProcessHandle = servicer.handle();
+    assert!(!handle.engine_ready());
+    assert!(handle.last_error().is_none());
+
+    let unbound = format!("ipc://{}", dir.path().join("smoke-kv.ipc").display());
+    let mut relay_cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);
+    relay_cfg.load_tick = Duration::from_millis(100);
+    relay_cfg.heartbeat_interval = Duration::from_secs(1);
+    relay_cfg.heartbeat_backoff = Duration::from_secs(5);
+    let relay = KvEventRelay::new(relay_cfg);
+    assert!(handle
+        .install_kv_relay(Arc::clone(&relay))
+        .expect("install relay")
+        .is_none());
+    assert!(handle.kv_relay().is_some());
+
+    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Duration>();
+    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
+    let server = tokio::spawn(async move {
+        servicer
+            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
+                shutdown_rx.await.unwrap_or(Duration::ZERO)
+            })
+            .await
+    });
+
+    let client = timed("connect in-process vllm", connect_vllm(incoming_tx.clone())).await;
+    let info = timed("get model info", client.get_model_info())
+        .await
+        .expect("model info");
+    assert_eq!(info.model_path, "org/inproc-smoke");
+
+    let health = timed("health check", client.health_check())
+        .await
+        .expect("health check");
+    assert!(!health.healthy);
+
+    handle.set_ready(false);
+    let warming = timed("warming check", client.health_check())
+        .await
+        .expect("warming check");
+    assert_eq!(warming.message, "Warming up");
+    handle.set_serving(false);
+
+    drop(client);
+    drop(incoming_tx);
+    let _ = shutdown_tx.send(Duration::ZERO);
+    timed("servicer stop", server)
+        .await
+        .expect("join")
+        .expect("clean stop");
+    assert!(handle.kv_relay().is_none());
 }

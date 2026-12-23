@@ -35,6 +35,28 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// HTTP/2 window and frame sizes sized for multi-megabyte inline media tensors.
+pub(crate) fn grpc_server_builder() -> transport::Server {
+    transport::Server::builder()
+        .initial_stream_window_size(Some(16_777_216))
+        .initial_connection_window_size(Some(67_108_864))
+        .max_frame_size(Some(1_048_576))
+}
+
+/// Enable `TCP_NODELAY` on accepted connections, which tonic sets only on listeners it owns.
+pub(crate) fn tcp_incoming(
+    listener: TcpListener,
+) -> impl futures::Stream<Item = std::io::Result<tokio::net::TcpStream>> + Send + 'static {
+    TcpListenerStream::new(listener).map(|conn| {
+        if let Ok(stream) = &conn {
+            if let Err(error) = stream.set_nodelay(true) {
+                warn!(%error, "could not set TCP_NODELAY on an accepted connection");
+            }
+        }
+        conn
+    })
+}
+
 pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
     serving: impl Future<Output = Result<(), E>>,
     shutdown: Shutdown,
@@ -307,11 +329,13 @@ impl Shared {
         &self,
         relay: Arc<KvEventRelay>,
     ) -> Result<Option<Arc<KvEventRelay>>, ServicerError> {
-        if let Some(source) = self.kv_load_source.get() {
-            if !relay.bind_load_source(Arc::clone(source)) {
-                let msg = "KV event relay already has a load source".to_string();
-                return Err(ServicerError::InvalidConfig(msg));
-            }
+        let ok = match self.kv_load_source.get() {
+            Some(source) => relay.bind_load_source(Arc::clone(source)),
+            None => !relay.is_bound_or_revoked(),
+        };
+        if !ok {
+            let msg = "KV event relay already has a load source or was revoked".to_string();
+            return Err(ServicerError::InvalidConfig(msg));
         }
         Ok(self.replace_kv_relay(KvRelayState::Ready(relay)))
     }
@@ -417,17 +441,17 @@ pub(crate) struct Server {
 
 /// Half the stop margin at most, so a file that stays cannot turn a stop that drained in time into
 /// a timeout.
-const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
+pub(crate) const HANDSHAKE_RELEASE_BOUND: Duration = Duration::from_millis(500);
 const _: () = assert!(HANDSHAKE_RELEASE_BOUND.as_millis() * 2 <= STOP_MARGIN.as_millis());
 
 /// `None` when the address names no file, or when another process's file already sits at the path.
-async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
+pub(crate) async fn own_handshake_endpoint(handshake_address: &str) -> Option<String> {
     let path = handshake_address.strip_prefix("ipc://")?;
     (std::fs::metadata(path).is_err() || is_leftover_handshake_socket(handshake_address).await)
         .then(|| path.to_owned())
 }
 
-async fn await_handshake_release(path: &str, bound: Duration) -> bool {
+pub(crate) async fn await_handshake_release(path: &str, bound: Duration) -> bool {
     let (started, grace) = (Instant::now(), Duration::from_millis(20));
     let deadline = tokio::time::Instant::now() + bound;
     while std::fs::metadata(path).is_ok() {
@@ -532,30 +556,11 @@ impl Server {
                 // purely graceful shutdown forever, so the drain grace bounds
                 // it and the server future is dropped (connections closed)
                 // after.
-                let graceful = transport::Server::builder()
-                    // Router-preprocessed media arrives as multi-megabyte
-                    // inline tensors; hyper's server defaults (1 MiB stream
-                    // and connection windows, 16 KiB frames) would stall each
-                    // such message on window updates. Size the windows and
-                    // frames for them (grpc-core's BDP probing gets the
-                    // Python servicer there on its own).
-                    .initial_stream_window_size(Some(16 * 1024 * 1024))
-                    .initial_connection_window_size(Some(64 * 1024 * 1024))
-                    .max_frame_size(Some(1024 * 1024))
+                let graceful = grpc_server_builder()
                     .add_routes(routes)
                     .add_service(HealthServer::new(health))
                     .serve_with_incoming_shutdown(
-                        // tonic sets TCP_NODELAY only on listeners it owns; on
-                        // this one Nagle would coalesce per-token frames into
-                        // bursts whenever a connection is lightly loaded.
-                        TcpListenerStream::new(listener).map(|conn| {
-                            if let Ok(stream) = &conn {
-                                if let Err(error) = stream.set_nodelay(true) {
-                                    warn!(%error, "could not set TCP_NODELAY on an accepted connection");
-                                }
-                            }
-                            conn
-                        }),
+                        tcp_incoming(listener),
                         shutdown.clone().map(|_| ()),
                     );
                 let result = serve_with_grace(graceful, shutdown).await;
