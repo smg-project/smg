@@ -443,6 +443,11 @@ impl EventSet {
         Self(self.0 & !other.0)
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+
     /// Whether the two sets hold a kind in common.
     #[must_use]
     pub const fn intersects(self, other: Self) -> bool {

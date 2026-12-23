@@ -20,8 +20,6 @@ use super::{
     records::{PoolRecords, RowWords},
     RefusedPlaces,
 };
-#[cfg(feature = "in-process")]
-use crate::policies::cache_aware::DEFAULT_THRESHOLD;
 use crate::{
     document::spec::{Assignment, Needs},
     engine::{
@@ -47,7 +45,7 @@ use crate::{
     },
     stages::{
         filters::{NotTried, RowTests},
-        lifecycle::{plugins_of, Lifecycle},
+        lifecycle::{sized_plugins_of, Lifecycle},
         pickers::{draw_four_alike, push_drawn, push_turn, target_of, Best},
         scorers::{FewestSessions, LeastRequests},
     },
@@ -57,6 +55,8 @@ use crate::{
     },
     Draw,
 };
+#[cfg(feature = "in-process")]
+use crate::{policies::cache_aware::DEFAULT_THRESHOLD, stages::lifecycle::forwarding_graph};
 
 #[cfg(feature = "in-process")]
 pub(crate) mod admission;
@@ -823,19 +823,11 @@ impl Profile {
         }
     }
 
-    pub(super) fn plugins_of(
-        &self,
-        all: bool,
-        f: &mut dyn FnMut(usize, usize, [EventSet; 2], bool),
-    ) {
-        let n = self.filters.len();
-        for (i, flt) in self.filters.iter().enumerate().filter(|_| all) {
-            flt.plugins_of(&mut |id, _| f(i, id, [EventSet::NONE; 2], false));
+    pub(super) fn sized_plugins(&self, f: &mut dyn FnMut(usize)) {
+        for w in &self.scorers {
+            sized_plugins_of(&*w.scorer, f);
         }
-        for (i, w) in self.scorers.iter().enumerate() {
-            plugins_of(&*w.scorer, all, &mut |id, m, s| f(n + i, id, m, s));
-        }
-        plugins_of(&*self.picker, all, &mut |id, m, s| f(usize::MAX, id, m, s));
+        sized_plugins_of(&*self.picker, f);
     }
 
     /// Whether any stage holds a [`DecisionScope`].
@@ -7397,9 +7389,17 @@ impl Engine {
             filters.chain(scorers).chain([picker]).collect::<Vec<_>>()
         };
         let forwarded = |of: &Profile| {
-            let mut ids = Vec::new();
-            of.plugins_of(true, &mut |i, id, m, _| ids.push((i, id, m)));
-            ids
+            let mut filters = Vec::new();
+            for (i, flt) in of.filters.iter().enumerate() {
+                flt.plugins_of(&mut |id, _| filters.push((i, id)));
+            }
+            let scorers = of
+                .scorers
+                .iter()
+                .map(|w| forwarding_graph(&*w.scorer))
+                .collect::<Vec<_>>();
+            let picker = forwarding_graph(&*of.picker);
+            (filters, scorers, picker)
         };
         let check_ids = ids && self.stage_table != Some(0);
         let mut places = HashMap::with_capacity(standing.profiles.len());

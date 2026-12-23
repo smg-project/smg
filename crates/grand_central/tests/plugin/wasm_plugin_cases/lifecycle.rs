@@ -2162,7 +2162,7 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
 
     use smg_grand_central::{
         document::{AppliedSpec, Needs, PolicySpec},
-        engine::{Candidate, InProcess, LoadRow, Scorer, TieBand},
+        engine::{Candidate, DecisionScope, InProcess, LoadRow, Scorer, TieBand},
         plugins::wasm::WasmScorer,
         stages::{ResidentWork, StageRegistry},
     };
@@ -2219,6 +2219,10 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
 
         fn needs(&self) -> Needs {
             self.inner.needs()
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            self.inner.scope()
         }
     }
 
@@ -2293,6 +2297,11 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
             .copied(),
         Some(100)
     );
+    assert_eq!(
+        quiet.stats().declined,
+        1,
+        "WideningWrapper must open the Wasm scope so mode::DECLINE_SCORE runs"
+    );
     host.spec()
         .engine()
         .on_dispatched(&dispatch, &target0, Side::Single, 0);
@@ -2303,6 +2312,7 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
         Some(100),
         "gen 1 wrapper suppresses Dispatched to ResidentWork fallback"
     );
+    assert_eq!(quiet.stats().declined, 2);
 
     widened.store(true, Ordering::Relaxed);
     let gen2 = AppliedSpec::validate_in(&doc_of(2), &stages, &[]).expect("gen 2 validates");
@@ -2318,6 +2328,7 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
             .copied(),
         Some(100)
     );
+    assert_eq!(quiet.stats().declined, 3);
     host.spec()
         .engine()
         .on_dispatched(&dispatch, &target0, Side::Single, 0);
@@ -2328,6 +2339,7 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
         Some(101),
         "rebuilt gen 2 wrapper must deliver Dispatched so ResidentWork records dispatch credits"
     );
+    assert_eq!(quiet.stats().declined, 4);
 
     let gen3 = AppliedSpec::validate_in(&doc_of(3), &stages, &[]).expect("gen 3 validates");
     host.apply(gen3).expect("gen 3 applies");
@@ -2335,5 +2347,206 @@ fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resi
     assert!(
         Arc::ptr_eq(&gen3_profile, &gen2_profile),
         "unchanged widened forwarding must keep profile on subsequent reload"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn wasm_reload_rebuilds_when_wrapper_switches_dispatched_from_lasting_part_to_full_scorer() {
+    use std::sync::atomic::AtomicBool;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, Needs, PolicySpec},
+        engine::{Candidate, DecisionScope, InProcess, LoadRow, Scorer, TieBand},
+        plugins::wasm::WasmScorer,
+        stages::{ResidentWork, StageRegistry},
+    };
+
+    #[derive(Debug)]
+    struct SplitToFullWrapper {
+        inner: WasmScorer,
+        full_dispatched: bool,
+    }
+
+    impl Lifecycle for SplitToFullWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.inner.on_decision_issued(lease, decision);
+        }
+
+        fn on_dispatched(
+            &self,
+            lease: &Lease,
+            target: &Target,
+            side: Side,
+            since_decision_micros: u32,
+        ) {
+            if self.full_dispatched {
+                self.inner
+                    .on_dispatched(lease, target, side, since_decision_micros);
+            } else if let Some(part) = self.inner.lasting_part() {
+                part.on_dispatched(lease, target, side, since_decision_micros);
+            }
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Issued, EventKind::Dispatched])
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            if self.full_dispatched {
+                visit(
+                    &self.inner,
+                    EventSet::of([EventKind::Issued, EventKind::Dispatched]),
+                );
+            } else {
+                visit(&self.inner, EventSet::of([EventKind::Issued]));
+                if let Some(part) = self.inner.lasting_part() {
+                    visit(part, EventSet::of([EventKind::Dispatched]));
+                }
+            }
+        }
+    }
+
+    impl Scorer for SplitToFullWrapper {
+        fn name(&self) -> &'static str {
+            "split-to-full-resident"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+
+        fn scope(&self) -> Option<&dyn DecisionScope> {
+            self.inner.scope()
+        }
+    }
+
+    let runtime = runtime();
+    let mut cfg = spec("observer", guest::record_guest(), mode::DECLINE_SCORE);
+    cfg.observes = EventSet::of([EventKind::Issued, EventKind::Dispatched]);
+    let observer = loaded(&runtime, cfg);
+
+    let full_dispatched = Arc::new(AtomicBool::new(false));
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer_with("split-to-full-resident", {
+            let observer = Arc::clone(&observer);
+            let full_dispatched = Arc::clone(&full_dispatched);
+            move |_| {
+                Ok(Box::new(SplitToFullWrapper {
+                    inner: WasmScorer::new(
+                        observer.bind(),
+                        Some(Box::new(ResidentWork::new(1_000))),
+                    ),
+                    full_dispatched: full_dispatched.load(Ordering::Relaxed),
+                }))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{"p":{{"filter":["healthy"],"score":["split-to-full-resident"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let candidate_of = |pos: u32, id: u64, resident_tokens: u32| -> Candidate {
+        let mut c = Candidate::default();
+        c.position = pos;
+        c.id = WorkerId(id);
+        c.health.healthy = true;
+        c.load_sampled_at_micros = 1_000;
+        let mut load = LoadRow::default();
+        load.running = 1;
+        load.resident_tokens = resident_tokens;
+        load.resident_counted = true;
+        c.load = Some(load);
+        c
+    };
+    let candidates = [candidate_of(0, 100, 2_000), candidate_of(1, 101, 4_000)];
+    let profile_of = |engine: &Engine| {
+        engine
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+    let mut dispatch = Lease::default();
+    dispatch.issued_micros = 2_000;
+    dispatch.tokens = 1_500;
+    let mut target0 = Target::default();
+    target0.id = WorkerId(100);
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &stages, &[]).expect("gen 1 validates");
+    let host = InProcess::new(gen1);
+    let gen1_profile = profile_of(host.spec().engine());
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(100)
+    );
+    assert_eq!(observer.stats().declined, 1);
+    host.spec()
+        .engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(observer.stats().observed, 1);
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(100),
+        "gen 1 wrapper forwards Dispatched through lasting_part() only, skipping ResidentWork"
+    );
+    assert_eq!(observer.stats().declined, 2);
+
+    full_dispatched.store(true, Ordering::Relaxed);
+    let gen2 = AppliedSpec::validate_in(&doc_of(2), &stages, &[]).expect("gen 2 validates");
+    host.apply(gen2).expect("gen 2 applies");
+    let gen2_profile = profile_of(host.spec().engine());
+    assert!(
+        !Arc::ptr_eq(&gen2_profile, &gen1_profile),
+        "switching Dispatched from lasting_part() to full WasmScorer must rebuild profile"
+    );
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(100)
+    );
+    assert_eq!(observer.stats().declined, 3);
+    host.spec()
+        .engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(observer.stats().observed, 2);
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(101),
+        "rebuilt gen 2 wrapper must forward Dispatched through full WasmScorer so ResidentWork records dispatch credits"
+    );
+    assert_eq!(observer.stats().declined, 4);
+
+    let gen3 = AppliedSpec::validate_in(&doc_of(3), &stages, &[]).expect("gen 3 validates");
+    host.apply(gen3).expect("gen 3 applies");
+    let gen3_profile = profile_of(host.spec().engine());
+    assert!(
+        Arc::ptr_eq(&gen3_profile, &gen2_profile),
+        "unchanged full-scorer forwarding must keep profile on subsequent reload"
     );
 }

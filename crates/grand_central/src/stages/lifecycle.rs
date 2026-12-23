@@ -86,37 +86,138 @@ pub trait Lifecycle: Send + Sync {
 
     #[doc(hidden)]
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
-        if let Some((_, fresh, _)) = walk.visit(self, mask) {
-            self.forwards_to(&mut |part, events| part.plugins_of(fresh.intersection(events), walk));
+        if let Some((idx, fresh)) = walk.enter(self, mask, None) {
+            self.forwards_to(&mut |part, events| {
+                walk.step(idx, 0, fresh.intersection(events), part);
+            });
         }
     }
 }
 
 type NodeKey = (usize, &'static str);
 
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct NodeLabel(bool, &'static str, Option<usize>, u8, bool, bool, u8);
+
+#[cfg(feature = "in-process")]
+type GraphNode = (NodeLabel, Vec<(usize, u8, EventSet)>);
+
+#[cfg(feature = "in-process")]
+type NodeSig = (usize, usize, Vec<(u8, u8, usize)>);
+
+#[cfg(feature = "in-process")]
+#[derive(Default)]
+struct Graph {
+    nodes: Vec<GraphNode>,
+    pending: Option<(usize, u8, EventSet)>,
+}
+
+#[cfg(feature = "in-process")]
+#[derive(PartialEq, Eq)]
+pub(crate) struct ForwardingGraph(Vec<NodeLabel>, Vec<NodeSig>);
+
 #[doc(hidden)]
-pub struct PluginWalk(
-    FxHashMap<NodeKey, EventSet>,
-    Vec<(NodeKey, usize, EventSet, EventSet)>,
-    bool,
-);
+#[derive(Default)]
+pub struct PluginWalk {
+    seen: FxHashMap<NodeKey, (usize, EventSet)>,
+    sized: Vec<usize>,
+    #[cfg(feature = "in-process")]
+    graph: Option<Graph>,
+}
 
 impl PluginWalk {
-    fn visit<T: ?Sized>(&mut self, stage: &T, mask: EventSet) -> Option<(NodeKey, EventSet, bool)> {
-        if mask.is_empty() && !self.2 {
+    fn enter<T: Lifecycle + ?Sized>(
+        &mut self,
+        stage: &T,
+        mask: EventSet,
+        plugin_id: Option<usize>,
+    ) -> Option<(usize, EventSet)> {
+        #[cfg(feature = "in-process")]
+        let all = self.graph.is_some();
+        #[cfg(not(feature = "in-process"))]
+        let all = false;
+        #[cfg(not(feature = "in-process"))]
+        let _ = plugin_id;
+        if mask.is_empty() && !all {
             return None;
         }
         let key = (ptr::from_ref(stage).cast::<()>() as usize, type_name::<T>());
-        let entry = self.0.entry(key);
-        let first = matches!(entry, Entry::Vacant(_));
-        let slot = entry.or_insert(EventSet::NONE);
-        let fresh = mask.without(*slot);
-        *slot = slot.union(fresh);
-        (!fresh.is_empty() || (first && self.2)).then_some((key, fresh, first))
+        let (idx, first, fresh) = match self.seen.entry(key) {
+            Entry::Vacant(slot) => {
+                #[cfg(feature = "in-process")]
+                let idx = if let Some(g) = &mut self.graph {
+                    let idx = g.nodes.len();
+                    let label = NodeLabel(
+                        idx == 0,
+                        key.1,
+                        plugin_id,
+                        stage.hears().bits(),
+                        stage.keeps_loads(),
+                        stage.needs_lifecycle(),
+                        mask.bits(),
+                    );
+                    g.nodes.push((label, Vec::new()));
+                    idx
+                } else {
+                    0
+                };
+                #[cfg(not(feature = "in-process"))]
+                let idx = 0;
+                slot.insert((idx, mask));
+                (idx, true, mask)
+            }
+            Entry::Occupied(mut slot) => {
+                let (idx, reached) = *slot.get();
+                let fresh = mask.without(reached);
+                let next = reached.union(fresh);
+                slot.insert((idx, next));
+                #[cfg(feature = "in-process")]
+                if let Some(g) = &mut self.graph {
+                    g.nodes[idx].0 .6 = next.bits();
+                }
+                (idx, false, fresh)
+            }
+        };
+        #[cfg(feature = "in-process")]
+        if let Some(g) = &mut self.graph {
+            if let Some((parent, role, edge)) = g.pending.take() {
+                let edges = &mut g.nodes[parent].1;
+                match edges.iter_mut().find(|e| e.0 == idx && e.1 == role) {
+                    Some(e) => e.2 = e.2.union(edge),
+                    None => edges.push((idx, role, edge)),
+                }
+            }
+        }
+        (!fresh.is_empty() || (first && all)).then_some((idx, fresh))
+    }
+
+    pub(crate) fn step(&mut self, parent: usize, role: u8, mask: EventSet, part: &dyn Lifecycle) {
+        #[cfg(feature = "in-process")]
+        if let Some(g) = &mut self.graph {
+            g.pending = Some((parent, role, mask));
+        }
+        #[cfg(not(feature = "in-process"))]
+        let _ = (parent, role);
+        part.plugins_of(mask, self);
+        #[cfg(feature = "in-process")]
+        if let Some(g) = &mut self.graph {
+            g.pending = None;
+        }
     }
 
     #[cfg(any(feature = "wasm", feature = "controller"))]
-    pub(crate) fn record<T: ?Sized>(
+    pub(crate) fn adapter<T: Lifecycle + ?Sized>(
+        &mut self,
+        stage: &T,
+        mask: EventSet,
+        id: usize,
+    ) -> Option<(usize, EventSet)> {
+        self.enter(stage, mask, Some(id))
+    }
+
+    #[cfg(any(feature = "wasm", feature = "controller"))]
+    pub(crate) fn record<T: Lifecycle + ?Sized>(
         &mut self,
         stage: &T,
         mask: EventSet,
@@ -124,32 +225,77 @@ impl PluginWalk {
         observes: EventSet,
         sized: EventSet,
     ) {
-        if let Some((key, _, true)) = self.visit(stage, mask) {
-            self.1.push((key, id, observes, sized));
+        if let Some((_, fresh)) = self.enter(stage, mask, Some(id)) {
+            #[cfg(feature = "in-process")]
+            if self.graph.is_some() {
+                return;
+            }
+            if fresh.intersection(observes).intersects(sized) && !self.sized.contains(&id) {
+                self.sized.push(id);
+            }
         }
     }
 }
 
-pub(crate) fn plugins_of(
-    s: &dyn Lifecycle,
-    all: bool,
-    f: &mut dyn FnMut(usize, [EventSet; 2], bool),
-) {
-    let extra = [EventSet::NONE, EventSet::ALL.without(EventSet::LEASE)][usize::from(all)];
-    let mask = s.hears().intersection(EventSet::LEASE).union(extra);
+pub(crate) fn sized_plugins_of(s: &dyn Lifecycle, f: &mut dyn FnMut(usize)) {
+    let mask = s.hears().intersection(EventSet::LEASE);
     if mask.is_empty() {
         return;
     }
-    let mut walk = PluginWalk(FxHashMap::default(), Vec::new(), all);
+    let mut walk = PluginWalk::default();
     s.plugins_of(mask, &mut walk);
-    for (key, id, observes, sized) in walk.1 {
-        if let Some(&reached) = walk.0.get(&key) {
-            let observed = reached.intersection(observes);
-            if !observed.is_empty() || all {
-                f(id, [observed, reached], observed.intersects(sized));
-            }
+    for id in walk.sized {
+        f(id);
+    }
+}
+
+#[cfg(feature = "in-process")]
+pub(crate) fn forwarding_graph(s: &dyn Lifecycle) -> ForwardingGraph {
+    let mask = s
+        .hears()
+        .intersection(EventSet::LEASE)
+        .union(EventSet::ALL.without(EventSet::LEASE));
+    let mut walk = PluginWalk {
+        graph: Some(Graph::default()),
+        ..Default::default()
+    };
+    s.plugins_of(mask, &mut walk);
+    let nodes = walk.graph.map_or_else(Vec::new, |g| g.nodes);
+    let mut palette: Vec<NodeLabel> = nodes.iter().map(|n| n.0).collect();
+    palette.sort_unstable();
+    palette.dedup();
+    let init: Vec<usize> = nodes
+        .iter()
+        .map(|n| palette.binary_search(&n.0).unwrap_or(0))
+        .collect();
+    let (mut ranks, mut classes) = (init.clone(), palette.len());
+    let mut records: Vec<NodeSig>;
+    loop {
+        records = nodes
+            .iter()
+            .enumerate()
+            .map(|(u, (_, es))| {
+                let mut out: Vec<_> = es
+                    .iter()
+                    .map(|&(v, r, m)| (r, m.bits(), ranks[v]))
+                    .collect();
+                out.sort_unstable();
+                (init[u], ranks[u], out)
+            })
+            .collect();
+        let mut next = records.clone();
+        next.sort_unstable();
+        next.dedup();
+        if next.len() == classes {
+            break;
+        }
+        classes = next.len();
+        for (u, rec) in records.iter().enumerate() {
+            ranks[u] = next.binary_search(rec).unwrap_or(0);
         }
     }
+    records.sort_unstable();
+    ForwardingGraph(palette, records)
 }
 
 impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {

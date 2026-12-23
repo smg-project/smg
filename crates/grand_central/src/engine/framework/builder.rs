@@ -105,8 +105,8 @@ impl Engine {
         if engine.stages_hear.intersects(EventSet::LEASE) {
             let mut ids = Vec::new();
             for p in &engine.profiles {
-                p.plugins_of(false, &mut |_, id, _, s| {
-                    if s && !ids.contains(&id) {
+                p.sized_plugins(&mut |id| {
+                    if !ids.contains(&id) {
                         ids.push(id);
                     }
                 });

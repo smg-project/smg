@@ -594,6 +594,15 @@ macro_rules! forward_lifecycle {
                 visit(&self.forwards, EventSet::ALL);
                 self.fallback.iter().for_each(|f| visit(f, EventSet::ALL));
             }
+
+            fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
+                if let Some((idx, fresh)) = walk.adapter(self, mask, self.bound.plugin_id()) {
+                    walk.step(idx, 0, fresh, &self.forwards);
+                    if let Some(fallback) = &self.fallback {
+                        walk.step(idx, 1, fresh, fallback);
+                    }
+                }
+            }
         }
     };
 }
