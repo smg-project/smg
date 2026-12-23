@@ -4584,6 +4584,155 @@ fn fallback_dispatch_relinks_preemption_listing_to_replacement_worker() {
 }
 
 #[test]
+fn dispatch_during_publication_gap_preserves_matching_parked_link_for_revival() {
+    let t0 = Instant::now();
+    let clock = DecisionClock::new();
+    let sent = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, Some(&sent));
+    let mut admitted = Admitted::new(1);
+    admitted.admit("cap", (i32::MIN, -1), vec![rule], look::putting_out(), [0]);
+    let lim = admitted.load_limits(0, MODEL).expect("load limits");
+
+    let url = "http://pub-gap-dispatch:8000";
+    let worker_a = ready_worker(url, MODEL);
+    let id = worker_id(&*worker_a);
+    let target_a = Target {
+        id,
+        ..Target::default()
+    };
+    let slice_a: Arc<[Arc<dyn Worker>]> = Arc::from([worker_a]);
+    let token_a = Arc::new(());
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a)), &[id], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+
+    let weak_a = Arc::downgrade(&admitted.member_of(&lim, 0, (id, 0)).expect("member A"));
+    let part = Part::default();
+    assert!(admitted.record(Key::Seed(1), &lim, part, FIRST, &target_a));
+    assert!(admitted.record(Key::Seed(2), &lim, part, FIRST, &target_a));
+    let listed = admitted
+        .list_placed(
+            &lim,
+            (part, FIRST, -50),
+            &target_a,
+            Some((0, Key::Seed(2))),
+            super::put_out::Carried::default(),
+        )
+        .expect("low-priority band must list");
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "two bookings must fill worker A at sent.requests = 2"
+    );
+
+    drop(token_a);
+    let t_gap = t0 + Duration::from_millis(1);
+    assert_eq!(admitted.swept(&clock, t_gap).1, 0);
+    assert!(
+        admitted.member_of(&lim, 0, (id, 0)).is_none(),
+        "expired publication sweep must remove worker A from senders"
+    );
+    let parked_a = weak_a
+        .upgrade()
+        .expect("other booking keeps retired worker A alive for revival");
+    assert!(parked_a.is_retired());
+    drop(parked_a);
+
+    let dispatch_at = t0 + Duration::from_millis(2);
+    assert!(
+        !admitted.sent_booked((0, Key::Seed(2)), FIRST, (id, 0), (part, None)),
+        "Booking::sent must reject retired A during publication gap"
+    );
+    let lease = Lease {
+        issued_micros: clock.micros(dispatch_at),
+        ..Lease::default()
+    };
+    sent.dispatched(&lease, &target_a, Side::Single, 0, || true);
+    admitted.sent(id, 0, part);
+    admitted.sent_listed(
+        &lim,
+        &listed,
+        Side::Single,
+        &target_a,
+        Some((part.tokens, 0)),
+    );
+    assert_eq!(
+        lim.put_out(0, None),
+        None,
+        "parked worker A must not be preemptible before revival"
+    );
+
+    let token_a2 = Arc::new(());
+    let t_revive = t0 + Duration::from_millis(3);
+    admitted.staffed_into(
+        &lim,
+        0,
+        (&slice_a, Some(Arc::downgrade(&token_a2)), &[id], None),
+        None,
+        (&clock, t_revive),
+        &mut deferred,
+    );
+    assert_eq!(admitted.swept(&clock, t_revive).1, 0);
+    let revived_a = admitted
+        .member_of(&lim, 0, (id, 0))
+        .expect("revived member A");
+    assert!(
+        Arc::ptr_eq(&revived_a, &weak_a.upgrade().expect("same parked member")),
+        "same worker slice must revive the parked Since"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "revived A must count both the surviving booking and the dispatched credit"
+    );
+    assert_eq!(
+        lim.put_out(0, None),
+        Some(-50),
+        "dispatch during a publication gap must preserve A's parked link so revival can evict it"
+    );
+
+    let other_id = worker_id(&*ready_worker("http://absent-other:8000", MODEL));
+    let target_other = Target {
+        id: other_id,
+        ..Target::default()
+    };
+    let listed_mismatch = admitted
+        .list_placed(
+            &lim,
+            (part, FIRST, -40),
+            &target_a,
+            None,
+            super::put_out::Carried::default(),
+        )
+        .expect("second listing on A");
+    admitted.sent_listed(
+        &lim,
+        &listed_mismatch,
+        Side::Single,
+        &target_other,
+        Some((part.tokens, 0)),
+    );
+    assert_eq!(
+        lim.put_out(0, None),
+        None,
+        "lookup miss for a different worker key must clear A's link rather than evicting A"
+    );
+    admitted.unbook(Key::Seed(1), FIRST);
+    sent.send_ended(0, (id, 0), &lease, Side::Single, 0);
+    drop((revived_a, deferred, token_a2, slice_a));
+}
+
+#[test]
 fn ordinary_rebind_between_booking_and_list_placed_preserves_preemption_after_revival() {
     use std::sync::{
         atomic::{AtomicU8, Ordering::SeqCst},

@@ -1101,6 +1101,7 @@ struct WorkerLoad {
     restating: AtomicU32,
     /// First-pool `candidate.in_flight` only. A booking can outlive the worker without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
+    live_runtime: Option<Weak<WorkerRuntime>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
@@ -1288,12 +1289,23 @@ fn read_live_load(
 
 impl WorkerLoad {
     #[inline(always)]
-    pub(super) fn is_live_for(&self, (worker, rank): (WorkerId, u16)) -> bool {
+    pub(super) fn matches_target(&self, (worker, rank): (WorkerId, u16)) -> bool {
         let (id, first, ranks) = self.worker;
-        id == worker
-            && rank >= first
-            && rank - first < ranks
-            && self.over.load(SeqCst) & RETIRED == 0
+        id == worker && rank >= first && rank - first < ranks
+    }
+
+    #[inline(always)]
+    pub(super) fn is_live_for(&self, target: (WorkerId, u16)) -> bool {
+        self.matches_target(target) && self.over.load(SeqCst) & RETIRED == 0
+    }
+
+    #[inline(always)]
+    pub(super) fn can_stand_for(&self, target: (WorkerId, u16)) -> bool {
+        self.matches_target(target) && self.over.load(SeqCst) & SUSPENDED == 0
+    }
+
+    pub(super) fn shares_in_flight(&self, owner: &put_out::GuardOwner) -> bool {
+        owner.matches(self.live_worker.as_ref(), self.live_runtime.as_ref())
     }
 
     /// When moving live load, surround the transfer with [`defer_in_flight_observers`].
@@ -2327,8 +2339,8 @@ impl Held {
                 stated: load_limits.unstated(),
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
-                live_worker: (pool == 0 && load_limits.reads_in_flight())
-                    .then(|| Arc::downgrade(&self.worker)),
+                live_worker: reads_if.then(|| Arc::downgrade(&self.worker)),
+                live_runtime: runtime.as_ref().map(Arc::downgrade),
                 unsent_in_flight: AtomicI64::new(0),
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),

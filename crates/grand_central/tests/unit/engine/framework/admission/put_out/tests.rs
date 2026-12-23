@@ -35,6 +35,7 @@ impl List {
         self.list_as(
             (part, pools, band),
             [None, None],
+            GuardOwner::default(),
             Mark::new(),
             Some(carried),
             |_| {},
@@ -403,6 +404,7 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
         .list_as(
             (PART, 1, -50),
             [None, None],
+            GuardOwner::default(),
             Mark::waking(waker),
             None,
             before,

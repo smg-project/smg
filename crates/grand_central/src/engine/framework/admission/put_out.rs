@@ -16,6 +16,7 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+use smg_worker::{identity::basic::Worker, runtime::WorkerRuntime};
 
 #[cfg(feature = "controller")]
 use super::booked::Key;
@@ -26,7 +27,7 @@ use super::{
 };
 use crate::{
     document::spec::QueuePreemptible,
-    engine::decision::Target,
+    engine::{decision::Target, view::WorkerId},
     tracking::{lease::Side, rank_credit::SendSize},
 };
 
@@ -185,6 +186,69 @@ pub(crate) enum Handoff {
     Done,
 }
 
+fn same_weak<T: ?Sized>(a: Option<&Weak<T>>, b: Option<&Weak<T>>) -> bool {
+    a.and_then(Weak::upgrade)
+        .zip(b.and_then(Weak::upgrade))
+        .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct GuardOwner {
+    worker: Option<Weak<dyn Worker>>,
+    runtime: Option<Weak<WorkerRuntime>>,
+}
+
+impl GuardOwner {
+    fn of(first: Option<&Weak<WorkerLoad>>, worker: Option<&Arc<dyn Worker>>) -> Self {
+        let from_load = first.and_then(Weak::upgrade);
+        if let Some(worker) = worker {
+            if let Some(load) = from_load.as_ref().filter(|load| {
+                load.live_worker
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|live| Arc::ptr_eq(&live, worker))
+            }) {
+                return Self {
+                    worker: load.live_worker.clone(),
+                    runtime: load.live_runtime.clone(),
+                };
+            }
+            return Self {
+                worker: Some(Arc::downgrade(worker)),
+                runtime: worker.runtime_state().as_ref().map(Arc::downgrade),
+            };
+        }
+        from_load.map_or_else(Self::default, |load| Self {
+            worker: load.live_worker.clone(),
+            runtime: load.live_runtime.clone(),
+        })
+    }
+
+    pub(super) fn matches(
+        &self,
+        worker: Option<&Weak<dyn Worker>>,
+        runtime: Option<&Weak<WorkerRuntime>>,
+    ) -> bool {
+        same_weak(self.worker.as_ref(), worker) || same_weak(self.runtime.as_ref(), runtime)
+    }
+}
+
+fn keep_or_relink(
+    slot: &mut Option<Weak<WorkerLoad>>,
+    target: Option<(WorkerId, u16)>,
+    found: Option<Weak<WorkerLoad>>,
+) {
+    if found.is_some() {
+        *slot = found;
+    } else if !target.is_some_and(|target| {
+        slot.as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|load| load.can_stand_for(target))
+    }) {
+        *slot = None;
+    }
+}
+
 #[derive(Debug)]
 struct FirstState {
     on: Option<Weak<WorkerLoad>>,
@@ -207,6 +271,7 @@ pub(crate) struct Listed {
     pools: u8,
     sent: AtomicU8,
     live_guards: AtomicU32,
+    guard_owner: GuardOwner,
     handoff: Mutex<Handoff>,
     /// Active pool 0 membership and credit (`None` when not holding) under one lock.
     first: Mutex<FirstState>,
@@ -511,6 +576,7 @@ impl List {
         &self,
         (part, pools, band): (Part, u8, i32),
         on: [Option<Weak<WorkerLoad>>; 2],
+        guard_owner: GuardOwner,
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -534,6 +600,7 @@ impl List {
             pools,
             sent: AtomicU8::new(pools & DECODES),
             live_guards: AtomicU32::new(0),
+            guard_owner,
             handoff: Mutex::new(Handoff::Pending),
             first: Mutex::new(FirstState {
                 on: first,
@@ -797,8 +864,13 @@ impl LoadLimits {
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
         // already lowered `worker.load()` before this restate is reflected here.
         let dispatched = listed.sent_on(pool);
-        let live_guards = if pool == 0 {
+        let raw_guards = if pool == 0 {
             i64::from(listed.live_guards())
+        } else {
+            0
+        };
+        let live_guards = if raw_guards > 0 && load.shares_in_flight(&listed.guard_owner) {
+            raw_guards
         } else {
             0
         };
@@ -806,10 +878,12 @@ impl LoadLimits {
             0
         } else if dispatched {
             live_guards
+        } else if raw_guards > 0 {
+            // `ahead` / `guard_ahead` already transferred the unsent booking unit into the
+            // guard(s) on `guard_owner`.
+            live_guards
         } else {
-            // An unsent placement may already hold several `ahead` / `guard_ahead` guards; evicting
-            // it releases all of them, or its unsent booking unit when no guard exists yet.
-            off.0.max(live_guards)
+            off.0
         };
         let entries = &self.hold.entries;
         let on = load.on.read();
@@ -916,7 +990,7 @@ impl LoadLimits {
         let unchanged = load.restating.load(SeqCst) == turn
             && (pool != 0
                 || (listed.sent_on(pool) == dispatched
-                    && i64::from(listed.live_guards()) == live_guards));
+                    && i64::from(listed.live_guards()) == raw_guards));
         frees && unchanged
     }
 
@@ -953,20 +1027,21 @@ impl LoadLimits {
             let mut decode = listed.decode.lock();
             if tokens.is_some() {
                 if let Some((admitted, room, placed)) = relink {
-                    let keep = placed.pair.is_some_and(|pair| {
+                    let target = placed
+                        .pair
+                        .map(|pair| (pair.decode_id, pair.decode_dp_rank));
+                    let keep = target.is_some_and(|target| {
                         decode
                             .on
                             .as_ref()
                             .and_then(Weak::upgrade)
-                            .is_some_and(|load| {
-                                load.is_live_for((pair.decode_id, pair.decode_dp_rank))
-                            })
+                            .is_some_and(|load| load.is_live_for(target))
                     });
                     if !keep {
                         drop(decode);
                         let on = admitted.sent_member(room, pool, placed);
                         decode = listed.decode.lock();
-                        decode.on = on;
+                        keep_or_relink(&mut decode.on, target, on);
                     }
                 }
             }
@@ -989,16 +1064,17 @@ impl LoadLimits {
         };
         let mut first = listed.first.lock();
         if let Some((admitted, room, placed)) = relink {
+            let target = (placed.id, placed.dp_rank);
             let keep = first
                 .on
                 .as_ref()
                 .and_then(Weak::upgrade)
-                .is_some_and(|load| load.is_live_for((placed.id, placed.dp_rank)));
+                .is_some_and(|load| load.is_live_for(target));
             if !keep {
                 drop(first);
                 let on = admitted.sent_member(room, pool, placed);
                 first = listed.first.lock();
-                first.on = on;
+                keep_or_relink(&mut first.on, Some(target), on);
             }
         }
         first.part = Some(part);
@@ -1127,17 +1203,42 @@ impl LoadLimits {
 }
 
 impl Admitted {
+    #[cfg(test)]
     pub(crate) fn list_placed(
+        &self,
+        room: &Arc<LoadLimits>,
+        stated: (Part, u8, i32),
+        placed: &Target,
+        booked: Option<BookingKey>,
+        carried: Carried,
+    ) -> Option<Arc<Listed>> {
+        self.list_placed_on(room, stated, placed, booked, carried, None)
+    }
+
+    pub(crate) fn list_placed_on(
         &self,
         room: &Arc<LoadLimits>,
         (part, pools, band): (Part, u8, i32),
         placed: &Target,
         booked: Option<BookingKey>,
         carried: Carried,
+        worker: Option<&Arc<dyn Worker>>,
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
         let on = self.listed_members(room, pools, placed, booked);
-        list.list_as((part, pools, band), on, Mark::new(), Some(carried), |_| {})
+        let guard_owner = if room.reads_in_flight() {
+            GuardOwner::of(on[0].as_ref(), worker)
+        } else {
+            GuardOwner::default()
+        };
+        list.list_as(
+            (part, pools, band),
+            on,
+            guard_owner,
+            Mark::new(),
+            Some(carried),
+            |_| {},
+        )
     }
 
     #[cfg(feature = "controller")]
@@ -1157,7 +1258,14 @@ impl Admitted {
             placed,
             booked.map(|key| (self.generation, key)),
         );
-        list.list_as((part, pools, band), on, Mark::waking(waker), None, sent)
+        list.list_as(
+            (part, pools, band),
+            on,
+            GuardOwner::default(),
+            Mark::waking(waker),
+            None,
+            sent,
+        )
     }
 
     pub(crate) fn sent_listed(

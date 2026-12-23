@@ -662,6 +662,7 @@ impl InProcess {
         placed: &Result<Placement<'_>, Unplaced>,
     ) -> Option<Preemptible> {
         let own = placed.as_ref().ok().and_then(Placement::listed_as);
+        let worker = placed.as_ref().ok().map(|placed| &placed.worker);
         let left = consent.left(own.map(|(seed, ..)| seed));
         let chosen = placed.as_ref().ok().is_some_and(Placement::decode_chosen);
         let wait = left
@@ -671,8 +672,14 @@ impl InProcess {
                 let admitted = rooms.spec.engine().admitted()?;
                 let stated = (offer.part, offer.pools, offer.band);
                 let booked = booking.map(|key| (generation, key));
-                let listed =
-                    admitted.list_placed(&offer.room, stated, &on, booked, offer.carried)?;
+                let listed = admitted.list_placed_on(
+                    &offer.room,
+                    stated,
+                    &on,
+                    booked,
+                    offer.carried,
+                    worker,
+                )?;
                 // No lease's number is given twice: a listing that stood under this one is of a
                 // lease that ended with no word.
                 if let Some(before) = self.listings.keep(lease, &offer.room, &listed, !chosen) {
