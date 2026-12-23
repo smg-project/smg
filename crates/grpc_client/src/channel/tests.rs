@@ -794,7 +794,13 @@ fn the_header_maker_refuses_a_key_that_is_no_header_value_in_words_without_it() 
         let text = format!("{refused} {refused:?}");
         assert!(!text.contains("made-up"), "{text}");
         assert!(text.contains("API key"), "{text}");
+        assert!(!super::is_key_independent_connect_failure(
+            &refused.to_string()
+        ));
     }
+    assert!(super::is_key_independent_connect_failure(
+        "no connection to 127.0.0.1:9000 within 10s"
+    ));
 }
 
 #[tokio::test]

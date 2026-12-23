@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "controller"))]
+use std::cell::Cell;
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering;
 use std::{ops::Deref, sync::Arc};
@@ -113,7 +115,7 @@ impl<'d> Loaded<'_, 'd> {
         maker: &impl RequestMaker,
         phase: Phase,
         name: &[u8],
-    ) -> Option<Self> {
+    ) -> Option<(Self, bool)> {
         let document = self.document;
         let engine = document.spec.engine();
         let binding = match engine.binding_position(maker.model(), phase) {
@@ -123,14 +125,16 @@ impl<'d> Loaded<'_, 'd> {
             found => found,
         };
         let Some(binding) = binding else {
-            return Some(self);
+            return Some((self, false));
         };
-        let named = document.named(binding, name).ok()?;
-        let named = named.and_then(|(named, _)| named);
-        Some(named.map_or(self, |named| Self {
+        let found = document.named(binding, name).ok()?;
+        let accepted = found.is_some();
+        let named = found.and_then(|(named, _)| named);
+        let deciding = named.map_or(self, |named| Self {
             document: named,
             ..self
-        }))
+        });
+        Some((deciding, accepted))
     }
 }
 
@@ -181,6 +185,8 @@ impl Loaded<'_, '_> {
 
 impl InProcess {
     fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
+        #[cfg(all(test, feature = "controller"))]
+        MADE_OF_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(
             lent.facts
                 .is_none_or(|facts| facts.len() == lent.workers.len()),
@@ -246,4 +252,14 @@ impl InProcess {
         let document = self.in_force();
         self.under(&document).members_of(lent)
     }
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static MADE_OF_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_made_of_calls() -> usize {
+    MADE_OF_CALLS.with(|calls| calls.replace(0))
 }

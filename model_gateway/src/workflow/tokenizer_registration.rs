@@ -168,6 +168,7 @@ struct ModelLoadState {
     deferred_error: Option<String>,
     active_candidates: HashMap<String, TokenizerCandidate>,
     pending_recoveries: VecDeque<PendingReadyRecovery>,
+    reconcile_armed_workers: HashMap<WorkerId, Weak<dyn Worker>>,
 }
 
 impl ModelLoadState {
@@ -195,6 +196,7 @@ impl ModelLoadState {
         self.deferred_error = None;
         self.active_candidates.clear();
         self.pending_recoveries.clear();
+        self.reconcile_armed_workers.clear();
     }
 
     fn retire_job(&mut self, job_id: Option<&str>) {
@@ -213,12 +215,27 @@ impl ModelLoadState {
         newly
     }
 
+    fn remember_ready_recovery(&mut self, recovery: PendingReadyRecovery) {
+        self.pending_recoveries
+            .retain(|r| r.worker.strong_count() > 0);
+        if let Some(slot) = self
+            .pending_recoveries
+            .iter_mut()
+            .find(|r| r.worker_id == recovery.worker_id)
+        {
+            *slot = recovery;
+        } else {
+            self.pending_recoveries.push_back(recovery);
+        }
+    }
+
     fn take_ready_handoff(
         &mut self,
         is_ready: &dyn Fn(&PendingReadyRecovery) -> bool,
     ) -> Option<(String, TokenizerCandidate)> {
         while let Some(r) = self.pending_recoveries.pop_front() {
             if is_ready(&r) {
+                self.reconcile_armed_workers.insert(r.worker_id, r.worker);
                 self.pending_recoveries
                     .retain(|x| x.candidate != r.candidate);
                 let handoff_id = TokenizerRegistry::generate_id();
@@ -439,6 +456,7 @@ impl TokenizerLoadFailures {
     pub(crate) fn record_removed(&self, model: &str) -> bool {
         let mut state = self.by_model.entry(model.to_string()).or_default();
         state.pending_recoveries.clear();
+        state.reconcile_armed_workers.clear();
         if state.has_active() {
             state.removed_during_flight = true;
             state.pending_failure = None;
@@ -490,6 +508,7 @@ impl TokenizerLoadFailures {
         state.pending_failure = None;
         state.failure = None;
         state.pending_recoveries.clear();
+        state.reconcile_armed_workers.clear();
         false
     }
 
@@ -502,21 +521,59 @@ impl TokenizerLoadFailures {
     }
 
     /// Whether an automatic reload must skip `model`: a load or restore is active, or it was removed.
+    #[cfg(test)]
     pub(crate) fn blocks_auto_reload(&self, model: &str) -> bool {
         self.by_model
             .get(model)
             .is_some_and(|state| state.has_active() || state.is_removed())
     }
 
-    /// Skip reconciliation for `model` only if removed or the same `(source, tpl)` is in flight.
-    pub(crate) fn blocks_reconcile(&self, model: &str, source: &str, tpl: Option<&str>) -> bool {
-        self.by_model.get(model).is_some_and(|s| {
-            s.is_removed()
-                || (s.in_flight > 0
-                    && s.active_candidates
-                        .values()
-                        .any(|(src, t)| src == source && t.as_deref() == tpl))
+    pub(crate) fn blocks_no_source_reconcile(&self, model: &str) -> bool {
+        self.by_model.get(model).is_some_and(|state| {
+            state.has_active() || state.is_removed() || state.failure.is_some()
         })
+    }
+
+    /// Skip reconciliation for `model` only if removed or the same `(source, tpl)` is in flight.
+    #[cfg(test)]
+    pub(crate) fn blocks_reconcile(&self, model: &str, source: &str, tpl: Option<&str>) -> bool {
+        !self.should_submit_reconcile(model, source, tpl, None)
+    }
+
+    /// Return `true` to submit immediately; while the same `(source, tpl)` is in flight, arm at
+    /// most one `ready_recovery` per worker instance per failure chain and return `false`.
+    pub(crate) fn should_submit_reconcile(
+        &self,
+        model: &str,
+        source: &str,
+        tpl: Option<&str>,
+        ready_recovery: Option<PendingReadyRecovery>,
+    ) -> bool {
+        let Some(mut s) = self.by_model.get_mut(model) else {
+            return true;
+        };
+        if s.is_removed() {
+            return false;
+        }
+        let same_in_flight = s.in_flight > 0
+            && s.active_candidates
+                .values()
+                .any(|(src, t)| src == source && t.as_deref() == tpl);
+        if same_in_flight {
+            if let Some(recovery) = ready_recovery {
+                let already_armed = s
+                    .reconcile_armed_workers
+                    .get(&recovery.worker_id)
+                    .is_some_and(|armed| Weak::ptr_eq(armed, &recovery.worker));
+                if !already_armed {
+                    s.reconcile_armed_workers
+                        .insert(recovery.worker_id.clone(), Weak::clone(&recovery.worker));
+                    s.remember_ready_recovery(recovery);
+                }
+            }
+            return false;
+        }
+        true
     }
 
     /// Return `true` to submit immediately; if a load or restore is active, remember `recovery`
@@ -535,16 +592,7 @@ impl TokenizerLoadFailures {
         if !s.has_active() {
             return true;
         }
-        s.pending_recoveries.retain(|r| r.worker.strong_count() > 0);
-        if let Some(slot) = s
-            .pending_recoveries
-            .iter_mut()
-            .find(|r| r.worker_id == recovery.worker_id)
-        {
-            *slot = recovery;
-        } else {
-            s.pending_recoveries.push_back(recovery);
-        }
+        s.remember_ready_recovery(recovery);
         false
     }
 
@@ -598,11 +646,13 @@ impl TokenizerLoadFailures {
             s.removed_during_flight = false;
             s.pending_failure = None;
             s.pending_recoveries.clear();
+            s.reconcile_armed_workers.clear();
             if !s.has_active() {
                 s.clear_flight();
             }
         } else if removed {
             s.pending_recoveries.clear();
+            s.reconcile_armed_workers.clear();
             if s.has_active() {
                 s.removed_during_flight = true;
             } else {
@@ -1029,6 +1079,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let chat_template = config.chat_template_path.clone();
         let cache_config = config.cache_config.clone();
         let for_worker = config.for_worker;
+        let attempt = context.attempt();
 
         let result = app_context
             .tokenizer_registry
@@ -1047,6 +1098,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         &source,
                         chat_template.as_deref(),
                         cache_cfg,
+                        attempt,
                     )
                     .await?;
                     // Record ownership under the per-name lock before publication so readers
@@ -1099,6 +1151,7 @@ async fn load_tokenizer(
     source: &str,
     chat_template: Option<&str>,
     cache_cfg: Option<TokenizerCacheConfig>,
+    attempt: u32,
 ) -> Result<Arc<dyn Tokenizer>, String> {
     let config = &app_context.router_config;
     // Only the source selected at startup may execute checkpoint code.
@@ -1150,13 +1203,19 @@ async fn load_tokenizer(
                     source, local_err
                 );
 
-            fetch_tokenizer_from_worker(app_context, tokenizer_id, model_id, chat_template)
-                    .await
-                    .map_err(|worker_err| {
-                        format!(
-                            "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
-                        )
-                    })?
+            fetch_tokenizer_from_worker(
+                app_context,
+                tokenizer_id,
+                model_id,
+                chat_template,
+                attempt,
+            )
+            .await
+            .map_err(|worker_err| {
+                format!(
+                    "Failed to load tokenizer locally ({local_err}) and remotely from worker ({worker_err})"
+                )
+            })?
         }
     };
 
@@ -1432,11 +1491,27 @@ fn tokenizer_worker_key(worker: &dyn Worker) -> TokenizerWorkerKey {
     }
 }
 
+const TOKENIZER_REGISTRATION_MAX_ATTEMPTS: u32 = 3;
+
+fn worker_rotation_offset(len: usize, attempt: u32, max_attempts: u32) -> usize {
+    if len <= 1 || max_attempts <= 1 {
+        return 0;
+    }
+    let retry = u128::from(attempt.saturating_sub(1) % max_attempts);
+    let len_u128 = len as u128;
+    let max_u128 = u128::from(max_attempts);
+    ((retry * len_u128).div_ceil(max_u128) % len_u128) as usize
+}
+
 /// Lists the model's ready gRPC workers, then its pending ones, deduplicated by engine `base_url`,
 /// runtime, and effective dial authentication (all identically configured DP ranks of one engine
-/// dial the same address with a rankless `GetTokenizer` request).
-/// A newly registered worker can serve its tokenizer before health checks promote it.
-fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn Worker>> {
+/// dial the same address with a rankless `GetTokenizer` request). Retry attempts rotate ready and
+/// pending slices independently while keeping ready workers ahead of pending ones.
+fn tokenizer_workers(
+    registry: &WorkerRegistry,
+    model_id: &str,
+    attempt: u32,
+) -> Vec<Arc<dyn Worker>> {
     let mut ready = Vec::new();
     let mut pending = Vec::new();
     for worker in registry.get_by_model(model_id).iter() {
@@ -1449,9 +1524,16 @@ fn tokenizer_workers(registry: &WorkerRegistry, model_id: &str) -> Vec<Arc<dyn W
             WorkerStatus::NotReady | WorkerStatus::Failed | WorkerStatus::Draining => {}
         }
     }
-    ready.extend(pending);
     let mut seen = HashSet::new();
     ready.retain(|worker| seen.insert(tokenizer_worker_key(worker.as_ref())));
+    pending.retain(|worker| seen.insert(tokenizer_worker_key(worker.as_ref())));
+    let ready_offset =
+        worker_rotation_offset(ready.len(), attempt, TOKENIZER_REGISTRATION_MAX_ATTEMPTS);
+    ready.rotate_left(ready_offset);
+    let pending_offset =
+        worker_rotation_offset(pending.len(), attempt, TOKENIZER_REGISTRATION_MAX_ATTEMPTS);
+    pending.rotate_left(pending_offset);
+    ready.extend(pending);
     ready
 }
 
@@ -1460,8 +1542,9 @@ async fn fetch_tokenizer_from_worker(
     tokenizer_id: &str,
     model_id: &str,
     chat_template_path: Option<&str>,
+    attempt: u32,
 ) -> Result<Arc<dyn Tokenizer>, String> {
-    let workers = tokenizer_workers(&app_context.worker_registry, model_id);
+    let workers = tokenizer_workers(&app_context.worker_registry, model_id, attempt);
 
     if workers.is_empty() {
         return Err(format!(
@@ -1649,7 +1732,7 @@ pub fn create_tokenizer_registration_workflow() -> WorkflowDefinition<TokenizerW
             Arc::new(LoadTokenizerStep),
         )
         .with_retry(RetryPolicy {
-            max_attempts: 3,
+            max_attempts: TOKENIZER_REGISTRATION_MAX_ATTEMPTS,
             backoff: BackoffStrategy::Fixed(Duration::from_secs(2)),
         })
         .with_timeout(Duration::from_secs(300)) // 5 min for HuggingFace downloads

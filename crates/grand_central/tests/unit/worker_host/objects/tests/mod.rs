@@ -729,7 +729,7 @@ fn a_stated_block_keeps_its_word_on_references_over_the_labels() {
     assert_eq!(references(refusing), Some(false));
 }
 
-#[cfg(feature = "discovery")]
+#[cfg(feature = "controller")]
 impl<G> Objects<G> {
     pub(crate) fn lock_staged_for_test(&self) -> impl Drop + '_ {
         self.staged.lock()
