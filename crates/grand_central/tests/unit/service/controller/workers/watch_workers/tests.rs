@@ -65,7 +65,7 @@ mod standby_watches;
 
 impl Feed {
     pub(in crate::service::controller) fn kept(&self) -> Option<Arc<StoreCheckpoint>> {
-        self.rows.lock().clone()
+        self.rows.lock().as_ref().map(|(_, cut)| Arc::clone(cut))
     }
 }
 
@@ -1090,7 +1090,7 @@ async fn a_stream_that_waits_on_the_log_is_not_ended_at_the_bound() {
 async fn watches_that_start_at_one_place_share_one_cut_and_a_write_ends_it() {
     let leader = leader();
     leader.register(0, 1, "model-a");
-    let kept = || leader.feed.rows.lock().clone().expect("a cut is kept");
+    let kept = || leader.feed.kept().expect("a cut is kept");
     let mut first = leader.watch(Start::Snapshot, &[]);
     let page = next(&mut first).await;
     let cut = kept();
