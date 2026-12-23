@@ -2542,9 +2542,10 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
-    /// Keys whose last report read or restate failed, with any unread request snapshot;
-    /// publications and sweeps force them, never `Update::Refresh`. A continuing key leaves only
-    /// after a pass rereads and restates it (retire removes it; sweep rebind inserts `None`).
+    /// Keys whose last read or restate failed, or that a sweep rebound, with any unread request
+    /// snapshot; publications and sweeps force them, never `Update::Refresh`. A continuing key
+    /// leaves only when a pass that reread and restated it ends, so an unwind keeps it (retire
+    /// and a join's rebind remove it).
     retry: RetryMap,
     share_changed: bool,
 }
