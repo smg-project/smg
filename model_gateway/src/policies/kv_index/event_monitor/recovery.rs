@@ -38,6 +38,7 @@ pub(crate) enum Admission {
 #[derive(Debug, Default)]
 pub(crate) struct RankState {
     cursor: Cursor,
+    incarnation: u64,
     replay: Option<PendingReplay>,
     degraded: bool,
     fresh: bool,
@@ -47,6 +48,10 @@ impl RankState {
     #[cfg(test)]
     pub(crate) fn cursor(&self) -> Cursor {
         self.cursor
+    }
+
+    pub(crate) fn incarnation(&self) -> u64 {
+        self.incarnation
     }
 
     /// The cursor to send when (re)subscribing: the last sequence applied, or 0 for none.
@@ -82,16 +87,28 @@ impl RankState {
             .map_or(0, |replay| replay.received - replay.expected)
     }
 
-    pub(crate) fn admit(&mut self, seq: u64, clears: bool) -> Admission {
+    fn track_incarnation(&mut self, incarnation: u64) {
+        if incarnation != 0 {
+            self.incarnation = incarnation;
+        }
+    }
+
+    pub(crate) fn admit(&mut self, seq: u64, clears: bool, incarnation: u64) -> Admission {
         let fresh = std::mem::replace(&mut self.fresh, false);
+        if incarnation != 0 && self.incarnation != 0 && incarnation != self.incarnation {
+            self.resync_to(seq, incarnation);
+            return Admission::Restart;
+        }
         match self.cursor {
             Cursor::Initial => {
                 self.cursor = Cursor::Live(seq);
+                self.track_incarnation(incarnation);
                 self.replay = None;
                 Admission::Apply
             }
             Cursor::Live(last) if seq == last + 1 => {
                 self.cursor = Cursor::Live(seq);
+                self.track_incarnation(incarnation);
                 self.replay = None;
                 Admission::Apply
             }
@@ -104,6 +121,7 @@ impl RankState {
                     || seq + RESTART_WINDOW <= last;
                 if restarted {
                     self.cursor = Cursor::Live(seq);
+                    self.track_incarnation(incarnation);
                     self.replay = None;
                     self.degraded = false;
                     Admission::Restart
@@ -128,6 +146,7 @@ impl RankState {
                         self.replay = None;
                         self.degraded = !cleared;
                         self.cursor = Cursor::Live(seq);
+                        self.track_incarnation(incarnation);
                         Admission::Unrecovered { missed, cleared }
                     }
                 }
@@ -135,8 +154,9 @@ impl RankState {
         }
     }
 
-    pub(crate) fn resync_to(&mut self, seq: u64) {
+    pub(crate) fn resync_to(&mut self, seq: u64, incarnation: u64) {
         self.cursor = Cursor::Live(seq);
+        self.incarnation = incarnation;
         self.replay = None;
         self.degraded = false;
         self.fresh = false;
@@ -146,8 +166,15 @@ impl RankState {
         self.degraded = true;
     }
 
+    pub(crate) fn reset_sequence(&mut self) {
+        self.cursor = Cursor::Initial;
+        self.replay = None;
+        self.degraded = false;
+    }
+
     pub(crate) fn reset(&mut self) {
         self.cursor = Cursor::Initial;
+        self.incarnation = 0;
         self.replay = None;
         self.degraded = false;
     }

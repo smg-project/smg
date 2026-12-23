@@ -13,7 +13,8 @@ use std::{
 
 use parking_lot::Mutex;
 use tokio::{
-    net::TcpListener,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
     task::{
         coop::{consume_budget, has_budget_remaining, unconstrained},
@@ -38,7 +39,7 @@ use crate::{
     engine::view::{Role, WireModes, WorkerId},
     service::{
         controller::{
-            config::Scope,
+            config::{tests::valid, Scope},
             decision_slots::{
                 tests::{
                     busy,
@@ -60,10 +61,13 @@ use crate::{
             session::GRACE_PERIOD,
             wire::{Checked, Decided, MAX_FRAME},
             workers::watch_workers::tests::Woken,
+            Controller,
         },
         elector::{Elector, TickOutcome},
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
-        protocol::TAKES_TICKETS,
+        protocol::{
+            HTTP2_CONNECTION_WINDOW, HTTP2_MAX_FRAME_SIZE, HTTP2_STREAM_WINDOW, TAKES_TICKETS,
+        },
     },
     stages::StageRegistry,
     store::MemoryStore,
@@ -1472,3 +1476,126 @@ async fn a_stream_reads_whether_its_gateway_takes_tickets_off_its_sessions_versi
 }
 
 const FIRST: u64 = 1 << LeaseId::MINTED_UNDER | 1;
+
+/// A client's preface: the 24 bytes every HTTP/2 connection opens with, then an empty SETTINGS.
+const PREFACE: [u8; 33] = *b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+
+/// The stream window, the connection window and the frame size both sides of the protocol set.
+const SIZES: [u32; 3] = [
+    HTTP2_STREAM_WINDOW,
+    HTTP2_CONNECTION_WINDOW,
+    HTTP2_MAX_FRAME_SIZE,
+];
+
+/// Reads `SIZES` off a peer's opening HTTP/2 frames. A SETTINGS frame (type 4) states the stream
+/// window (setting 4) and the frame size (setting 5). A WINDOW_UPDATE (type 8) of stream zero adds
+/// to the 65,535 a connection's window starts at.
+async fn announced(socket: &mut TcpStream) -> [u32; 3] {
+    let number = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .fold(0_u32, |read, byte| read << 8 | u32::from(*byte))
+    };
+    let opening = async {
+        let mut sizes = [None; 3];
+        while sizes.contains(&None) {
+            let mut head = [0; 9];
+            socket.read_exact(&mut head).await.expect("a frame's head");
+            let mut payload = vec![0; number(&head[..3]) as usize];
+            let read = socket.read_exact(&mut payload).await;
+            read.expect("a frame's payload");
+            match head[3..] {
+                [4, ..] => {
+                    for setting in payload.as_chunks::<6>().0 {
+                        match number(&setting[..2]) {
+                            4 => sizes[0] = Some(number(&setting[2..])),
+                            5 => sizes[2] = Some(number(&setting[2..])),
+                            _ => {}
+                        }
+                    }
+                }
+                [8, _, 0, 0, 0, 0] => sizes[1] = Some(65_535 + number(&payload)),
+                _ => {}
+            }
+        }
+        sizes.map(|size| size.expect("each is read"))
+    };
+    let read = timeout(PATIENCE, opening).await;
+    read.expect("a peer's opening frames within the case's patience")
+}
+
+#[tokio::test]
+async fn every_listener_announces_the_http2_windows_and_frame_size_the_protocol_sets() {
+    let controller = Controller::bind(valid()).await.expect("the listeners bind");
+    let listeners: Vec<_> = controller
+        .listeners
+        .iter()
+        .map(|bound| bound.addr)
+        .collect();
+    let mut read = Vec::new();
+    let serve = controller.serve(async {
+        for addr in listeners {
+            let mut socket = TcpStream::connect(addr).await.expect("a listener accepts");
+            let sent = socket.write_all(&PREFACE).await;
+            sent.expect("the preface leaves");
+            read.push(announced(&mut socket).await);
+        }
+    });
+    let served = timeout(2 * PATIENCE, Box::pin(serve)).await;
+    let served = served.expect("the serve ends with its case");
+    served.expect("a serve that leaves by its signal");
+    assert_eq!(
+        read, [SIZES; 3],
+        "the gateway, control and replication listeners"
+    );
+}
+
+#[cfg(feature = "follower")]
+#[tokio::test]
+async fn a_gateways_dial_announces_the_http2_windows_and_frame_size_the_protocol_sets() {
+    use crate::service::client::{self, Client};
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    let address = format!("http://{addr}");
+    let heard = async {
+        let accepted = timeout(PATIENCE, listener.accept()).await;
+        let (mut socket, _) = accepted
+            .expect("the dial arrives within the case's patience")
+            .expect("the dial arrives");
+        let mut preface = [0; 24];
+        let read = timeout(PATIENCE, socket.read_exact(&mut preface)).await;
+        read.expect("the dial's preface arrives within the case's patience")
+            .expect("the dial's preface");
+        assert_eq!(preface, PREFACE[..24]);
+        announced(&mut socket).await
+    };
+    let dial = Client::connect(&address, NAME);
+    let joined = timeout(2 * PATIENCE, async { tokio::join!(heard, dial) }).await;
+    let (sizes, dialed) = joined.expect("the dial and its listener end within the case's patience");
+    assert!(
+        matches!(
+            dialed,
+            Err(client::Error::Connect(_)
+                | client::Error::Status(_)
+                | client::Error::NoAnswer {
+                    what: "the Leader ask",
+                    ..
+                })
+        ),
+        "an unanswered raw socket ends the dial in transport failure or Leader timeout: {dialed:?}"
+    );
+    assert_eq!(sizes, SIZES);
+}
+
+#[test]
+fn a_decide_frame_fits_an_http2_frame_that_fits_a_stream_window_that_fits_the_connections() {
+    let [stream, connection, largest] = SIZES.map(|size| usize::try_from(size).expect("a size"));
+    // gRPC writes five bytes ahead of each message.
+    assert!(
+        MAX_FRAME + 5 <= largest && largest <= stream && stream <= connection,
+        "{SIZES:?}"
+    );
+}
