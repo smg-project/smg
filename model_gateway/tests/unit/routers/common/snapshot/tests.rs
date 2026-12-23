@@ -1378,27 +1378,34 @@ fn registry_lists_absent_model_does_not_fill_shared_empty_generation_cell() {
         "RegistryLists::lists_of must not turn on fill-ahead in the gateway"
     );
 
-    let alias_worker = <BasicWorkerBuilder>::new("http://alias-check:8000")
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Http)
-        .model(
-            ModelCard::new("model-b")
-                .with_alias("accepted-alias")
-                .with_alias("llama-3"),
-        )
-        .health_config(no_health_check())
-        .build();
+    let g0 = lists.model_alias_generation();
+    let alias_worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://alias-check:8000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(
+                ModelCard::new("model-b")
+                    .with_alias("accepted-alias")
+                    .with_alias("llama-3"),
+            )
+            .health_config(no_health_check())
+            .build(),
+    );
     registry
-        .register(Arc::new(alias_worker))
+        .register(Arc::clone(&alias_worker))
         .expect("register alias worker");
     assert_eq!(
         lists.resolve_model_alias("accepted-alias").as_deref(),
         Some("model-b")
     );
     assert_eq!(lists.resolve_model_alias("llama-3"), None);
+    assert!(lists.model_alias_generation() > g0);
     assert_eq!(
-        lists.model_workers("accepted-alias").map(|ws| ws.len()),
-        Some(1)
+        lists.model_has_worker("accepted-alias", &alias_worker),
+        Some(true)
     );
-    assert_eq!(lists.model_workers("missing").map(|ws| ws.len()), Some(0));
+    assert_eq!(
+        lists.model_has_worker("missing", &alias_worker),
+        Some(false)
+    );
 }

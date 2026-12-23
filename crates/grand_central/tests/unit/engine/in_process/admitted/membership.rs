@@ -106,8 +106,12 @@ impl ModelLists for HostLists {
         self.0.resolve_model_alias(model)
     }
 
-    fn model_workers(&self, model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
-        Some(Arc::clone(self.0.generation(model).members()))
+    fn model_alias_generation(&self) -> Option<u64> {
+        Some(self.0.model_alias_generation())
+    }
+
+    fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+        Some(self.0.contains_model_worker(model, worker))
     }
 }
 
@@ -1051,22 +1055,26 @@ fn controller_lists_absent_model_does_not_fill_shared_empty_generation_cell() {
         "shared empty_generation cell must retain no PoolMembers: {cell_dbg}"
     );
 
-    let aliased = <BasicWorkerBuilder>::new(url(9))
-        .worker_type(WorkerType::Regular)
-        .connection_mode(ConnectionMode::Http)
-        .model(ModelCard::new("model-b").with_alias("alias-a"))
-        .health_config(no_health_check())
-        .build();
+    let g0 = lists.model_alias_generation();
+    let aliased: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new(url(9))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new("model-b").with_alias("alias-a"))
+            .health_config(no_health_check())
+            .build(),
+    );
     objects
         .registry()
-        .register(Arc::new(aliased))
+        .register(Arc::clone(&aliased))
         .expect("register aliased worker");
     assert_eq!(
         lists.resolve_model_alias("alias-a").as_deref(),
         Some("model-b")
     );
-    assert_eq!(lists.model_workers("alias-a").map(|ws| ws.len()), Some(1));
-    assert_eq!(lists.model_workers("missing").map(|ws| ws.len()), Some(0));
+    assert!(lists.model_alias_generation() > g0);
+    assert_eq!(lists.model_has_worker("alias-a", &aliased), Some(true));
+    assert_eq!(lists.model_has_worker("missing", &aliased), Some(false));
 }
 
 #[test]
@@ -2986,9 +2994,13 @@ fn cold_replacement_skips_incoming_pool_and_caches_alias_resolution() {
             self.inner.resolve_model_alias(model)
         }
 
-        fn model_workers(&self, model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
+        fn model_alias_generation(&self) -> Option<u64> {
+            self.inner.model_alias_generation()
+        }
+
+        fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
             self.worker_calls.fetch_add(1, SeqCst);
-            self.inner.model_workers(model)
+            self.inner.model_has_worker(model, worker)
         }
     }
 
@@ -3042,7 +3054,7 @@ fn cold_replacement_skips_incoming_pool_and_caches_alias_resolution() {
     assert_eq!(
         worker_calls.load(SeqCst),
         0,
-        "replacing N workers of one canonical model must skip model_workers for the incoming pool"
+        "replacing N workers of one canonical model must skip model_has_worker for the incoming pool"
     );
 
     for i in 0..(N - 1) {
@@ -3078,6 +3090,677 @@ fn cold_replacement_skips_incoming_pool_and_caches_alias_resolution() {
     assert_eq!(
         worker_calls.load(SeqCst),
         0,
-        "incoming canonical list must confirm its own alias without querying model_workers"
+        "incoming canonical list must confirm its own alias without querying model_has_worker"
+    );
+}
+
+#[test]
+fn compaction_and_restaff_park_expired_listing_to_preserve_sent_requests_tally() {
+    use crate::tracking::Placed;
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let w0 = ready_worker(&url(0), MODEL);
+    let w1 = ready_worker(&url(1), MODEL);
+    registry
+        .register(Arc::clone(&w1))
+        .expect("register replacement worker w1");
+
+    // Case A: compaction in join_pool (`compact_provisional`) must park expired listing before upkeep.
+    {
+        let engine = enforced(&sent_only_enforce_spec(1));
+        engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+
+        let arr0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let booking0 = {
+            let pub0 = PublishedList::new(Arc::clone(&arr0)).with_role(Role::Single);
+            Placed::try_from(
+                engine
+                    .place(&request(-100, 0, WorkerLists::Single(pub0.lent())))
+                    .expect("first booking on w0 admitted"),
+            )
+            .expect("owned booking on w0")
+        };
+
+        let pub1 = PublishedList::new(Arc::from([Arc::clone(&w1)])).with_role(Role::Single);
+        let _booking1 = engine
+            .place(&request(-100, 0, WorkerLists::Single(pub1.lent())))
+            .expect("booking on different worker w1 admitted");
+
+        let pub0_again = PublishedList::new(Arc::clone(&arr0)).with_role(Role::Single);
+        let second = engine.place(&request(-100, 0, WorkerLists::Single(pub0_again.lent())));
+        assert!(
+            matches!(second, Err(Unplaced::Held(_))),
+            "republished array must resume parked Since and enforce sent.requests=1 before upkeep, got {second:?}"
+        );
+        drop(booking0);
+    }
+
+    // Case B: restaff_pools replacing an expired slot must also park the removed listing.
+    {
+        let engine = enforced(&sent_only_enforce_spec(1));
+        engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+        let now = Instant::now();
+
+        let arr0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let booking0 = {
+            let pub0 = PublishedList::new(Arc::clone(&arr0)).with_role(Role::Single);
+            Placed::try_from(
+                engine
+                    .place(&request(-100, 0, WorkerLists::Single(pub0.lent())))
+                    .expect("first booking on w0 admitted"),
+            )
+            .expect("owned booking on w0")
+        };
+
+        engine.upkeep(now + Duration::from_secs(1));
+
+        // Fill w1 as well so only w0's resumed parked tally prevents admission on pub0_again.
+        let gen1 = registry.generation(MODEL);
+        let booking1 = Placed::try_from(
+            engine
+                .place(&request(-100, 0, WorkerLists::Single(gen1.single.lent())))
+                .expect("booking on replacement worker w1 admitted"),
+        )
+        .expect("owned booking on w1");
+        drop(gen1);
+
+        let pub0_again = PublishedList::new(Arc::clone(&arr0)).with_role(Role::Single);
+        let second = engine.place(&request(-100, 0, WorkerLists::Single(pub0_again.lent())));
+        assert!(
+            matches!(second, Err(Unplaced::Held(_))),
+            "republished array after restaff_pools replacement must resume parked Since, got {second:?}"
+        );
+        drop(booking1);
+        drop(booking0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retargeting_alias_to_full_replacement_at_same_address_grants_no_unbooked_turn() {
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let b_worker = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-b").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    b_worker.set_status(WorkerStatus::Ready);
+    registry
+        .register(Arc::new(b_worker))
+        .expect("register full model-b worker claiming model-a");
+
+    let engine = enforced(&single_enforce_spec(1));
+    engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+    let now = Instant::now();
+    let (feed, ch) = monitor(&queued_report(&[(0, 1)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen_a = registry.generation(MODEL);
+    let Err(Unplaced::Held(t1)) =
+        engine.place(&request(-100, 0, WorkerLists::Single(gen_a.single.lent())))
+    else {
+        panic!("request for alias model-a must be held while full model-b worker serves it");
+    };
+    drop(gen_a);
+    let mut fut1 = Box::pin(engine.turn(t1));
+    assert_eq!(poll_once(fut1.as_mut()), Poll::Pending);
+
+    // Replace at same address with a full model-c worker also claiming alias model-a.
+    let c_worker = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-c").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    c_worker.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::new(c_worker));
+    assert_eq!(
+        registry.resolve_model_alias(MODEL).as_deref(),
+        Some("model-c")
+    );
+
+    let gen_c = registry.generation("model-c");
+    let req_c = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-c", WorkerLists::Single(gen_c.single.lent()))
+    };
+    let _ = engine.place(&req_c);
+    drop(gen_c);
+
+    assert_eq!(
+        poll_once(fut1.as_mut()),
+        Poll::Pending,
+        "retargeting alias to full replacement at same address must not grant an unbooked free turn"
+    );
+    assert_eq!(
+        gauge_for(engine, MODEL, "single"),
+        ("1".into(), "1".into()),
+        "retargeted full replacement must remain counted under model-a before upkeep"
+    );
+
+    // Once capacity opens on the replacement, the queued ticket wakes cleanly.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    feed.publish(&queued_report(&[(0, 0)]));
+    let snap2 = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap2, now + Duration::from_secs(1));
+    assert_eq!(poll_once(fut1.as_mut()), Poll::Ready(Turn::Now));
+
+    // Also verify 2-worker retargeting retires unchanged peer of old target while keeping replacement.
+    let registry2 = Arc::new(WorkerRegistry::<RoleLists>::new());
+    registry2
+        .register(ready_worker(&url(0), "model-b"))
+        .expect("register unchanged b peer");
+    let b_claim = <BasicWorkerBuilder>::new(url(1))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-b").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    b_claim.set_status(WorkerStatus::Ready);
+    registry2
+        .register(Arc::new(b_claim))
+        .expect("register b claimant");
+
+    let engine2 = enforced(&single_enforce_spec(1));
+    engine2.set_lists(Arc::new(HostLists(Arc::clone(&registry2))));
+    let (_feed2, ch2) = monitor(&queued_report(&[(0, 1), (1, 1)]));
+    let snap3 = Arc::clone(&ch2.borrow());
+    engine2.admitted_loads(&snap3, now);
+    let gen_a2 = registry2.generation(MODEL);
+    let Err(Unplaced::Held(t2)) =
+        engine2.place(&request(-100, 0, WorkerLists::Single(gen_a2.single.lent())))
+    else {
+        panic!("request on full 2-worker model-b must be held");
+    };
+    drop(gen_a2);
+    let mut fut2 = Box::pin(engine2.turn(t2));
+    assert_eq!(poll_once(fut2.as_mut()), Poll::Pending);
+
+    let c_claim = <BasicWorkerBuilder>::new(url(1))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-c").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    c_claim.set_status(WorkerStatus::Ready);
+    registry2.register_or_replace(Arc::new(c_claim));
+
+    let gen_c2 = registry2.generation("model-c");
+    let req_c2 = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-c", WorkerLists::Single(gen_c2.single.lent()))
+    };
+    let _ = engine2.place(&req_c2);
+    drop(gen_c2);
+
+    assert_eq!(
+        poll_once(fut2.as_mut()),
+        Poll::Pending,
+        "2-worker retargeting to full replacement must not grant an unbooked free turn"
+    );
+    assert_eq!(
+        gauge_for(engine2, MODEL, "single"),
+        ("1".into(), "1".into()),
+        "unchanged model-b peer must leave model-a while model-c replacement stays counted"
+    );
+}
+
+#[test]
+fn partial_alias_refresh_panic_persists_decode_refresh_until_convergence() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    #[derive(Debug)]
+    struct PanicDecodeOnce {
+        inner: HostLists,
+        arm: Arc<AtomicBool>,
+        decode_calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelLists for PanicDecodeOnce {
+        fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.inner.lists_of(model, hand);
+        }
+
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            if model == MODEL && role == Role::Decode {
+                self.decode_calls.fetch_add(1, SeqCst);
+                assert!(
+                    !self.arm.swap(false, SeqCst),
+                    "injected one-shot decode refresh failure"
+                );
+            }
+            self.inner.role_lists_of(model, role, hand);
+        }
+
+        fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+            self.inner.resolve_model_alias(model)
+        }
+
+        fn model_alias_generation(&self) -> Option<u64> {
+            self.inner.model_alias_generation()
+        }
+
+        fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+            self.inner.model_has_worker(model, worker)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let b_prefill = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Prefill)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-b").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    b_prefill.set_status(WorkerStatus::Ready);
+    let b_decode = <BasicWorkerBuilder>::new(url(1))
+        .worker_type(WorkerType::Decode)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-b").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    b_decode.set_status(WorkerStatus::Ready);
+    registry.register(Arc::new(b_prefill)).expect("b prefill");
+    registry.register(Arc::new(b_decode)).expect("b decode");
+
+    let arm = Arc::new(AtomicBool::new(false));
+    let decode_calls = Arc::new(AtomicUsize::new(0));
+    let engine = enforced(&pair_enforce_spec());
+    engine.set_lists(Arc::new(PanicDecodeOnce {
+        inner: HostLists(Arc::clone(&registry)),
+        arm: Arc::clone(&arm),
+        decode_calls: Arc::clone(&decode_calls),
+    }));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 0), (2, 0), (3, 0), (4, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // Staff and confirm both prefill and decode of A -> B.
+    let gen_a = registry.generation(MODEL);
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let req_pd = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(
+            MODEL,
+            WorkerLists::Pair(PairLists::of(
+                gen_a.prefill.lent(),
+                gen_a.decode.lent(),
+                &classes,
+                &super::Open,
+            )),
+        )
+    };
+    drop(engine.place(&req_pd).expect("placed PD under alias A -> B"));
+    drop(gen_a);
+    engine.upkeep(now + Duration::from_secs(1));
+    assert_eq!(
+        gauge_for(engine, MODEL, "prefill"),
+        ("1".into(), "0".into())
+    );
+    assert_eq!(gauge_for(engine, MODEL, "decode"), ("1".into(), "0".into()));
+
+    // Register canonical A (1 prefill + 2 decodes) while B stays live, and panic decode once.
+    registry
+        .register(typed_worker(2, MODEL, WorkerType::Prefill))
+        .expect("canonical A prefill");
+    registry
+        .register(typed_worker(3, MODEL, WorkerType::Decode))
+        .expect("canonical A decode 1");
+    registry
+        .register(typed_worker(4, MODEL, WorkerType::Decode))
+        .expect("canonical A decode 2");
+    assert_eq!(registry.resolve_model_alias(MODEL), None);
+
+    decode_calls.store(0, SeqCst);
+    arm.store(true, SeqCst);
+    engine.upkeep(now + Duration::from_secs(2));
+    assert_eq!(
+        decode_calls.load(SeqCst),
+        1,
+        "first upkeep attempted decode"
+    );
+
+    // Second upkeep must retry decode (still marked pending) and converge to canonical A's 2 decoders.
+    engine.upkeep(now + Duration::from_secs(3));
+    assert_eq!(
+        decode_calls.load(SeqCst),
+        2,
+        "subsequent upkeep must retry the failed decode slot after prefill succeeded"
+    );
+    assert_eq!(
+        gauge_for(engine, MODEL, "decode"),
+        ("2".into(), "0".into()),
+        "decode pool must converge to canonical model-a's 2 decoders instead of staying on model-b"
+    );
+}
+
+#[test]
+fn rebind_of_one_worker_in_large_model_avoids_full_list_scan() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use crate::engine::framework::admission::rebind_probes;
+
+    #[derive(Debug)]
+    struct CountingLists {
+        inner: HostLists,
+        has_worker_calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelLists for CountingLists {
+        fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.inner.lists_of(model, hand);
+        }
+
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.inner.role_lists_of(model, role, hand);
+        }
+
+        fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+            self.inner.resolve_model_alias(model)
+        }
+
+        fn model_alias_generation(&self) -> Option<u64> {
+            self.inner.model_alias_generation()
+        }
+
+        fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+            self.has_worker_calls.fetch_add(1, SeqCst);
+            self.inner.model_has_worker(model, worker)
+        }
+    }
+
+    const N: usize = 128;
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    for i in 0..N {
+        registry
+            .register(ready_worker(&url(i), MODEL))
+            .expect("register worker");
+    }
+
+    let has_worker_calls = Arc::new(AtomicUsize::new(0));
+    let engine = enforced(&single_enforce_spec(4));
+    engine.set_lists(Arc::new(CountingLists {
+        inner: HostLists(Arc::clone(&registry)),
+        has_worker_calls: Arc::clone(&has_worker_calls),
+    }));
+    let now = Instant::now();
+    let entries: Vec<(usize, u32)> = (0..N).map(|i| (i, 0)).collect();
+    let (_feed, ch) = monitor(&queued_report(&entries));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    let gen_a = registry.generation(MODEL);
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(gen_a.single.lent())))
+            .expect("placed model-a"),
+    );
+    drop(gen_a);
+
+    let ab = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .models(vec![ModelCard::new(MODEL), ModelCard::new("model-b")])
+        .health_config(no_health_check())
+        .build();
+    ab.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::new(ab));
+
+    has_worker_calls.store(0, SeqCst);
+    let gen_b = registry.generation("model-b");
+    let req_b = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b.single.lent()))
+    };
+    let probes = rebind_probes(|| {
+        drop(engine.place(&req_b).expect("placed model-b"));
+    });
+    drop(gen_b);
+
+    assert_eq!(
+        gauge_for(engine, MODEL, "single"),
+        (N.to_string(), "0".into())
+    );
+    assert_eq!(
+        gauge_for(engine, "model-b", "single"),
+        ("1".into(), "0".into())
+    );
+    assert_eq!(
+        has_worker_calls.load(SeqCst),
+        1,
+        "placing model-b must confirm model-a membership via one O(1) index lookup"
+    );
+    assert!(
+        probes <= 4,
+        "single-worker rebind in N={N} model must stay O(1), got {probes} probes"
+    );
+}
+
+#[test]
+fn cold_placement_of_unrelated_model_performs_zero_alias_lookups() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[derive(Debug)]
+    struct CountingLists {
+        inner: HostLists,
+        alias_calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelLists for CountingLists {
+        fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.inner.lists_of(model, hand);
+        }
+
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.inner.role_lists_of(model, role, hand);
+        }
+
+        fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+            self.alias_calls.fetch_add(1, SeqCst);
+            self.inner.resolve_model_alias(model)
+        }
+
+        fn model_alias_generation(&self) -> Option<u64> {
+            self.inner.model_alias_generation()
+        }
+
+        fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+            self.inner.model_has_worker(model, worker)
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let b_worker = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-b").with_alias(MODEL))
+        .health_config(no_health_check())
+        .build();
+    b_worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::new(b_worker)).expect("register b");
+
+    let alias_calls = Arc::new(AtomicUsize::new(0));
+    let engine = enforced(&single_enforce_spec(4));
+    engine.set_lists(Arc::new(CountingLists {
+        inner: HostLists(Arc::clone(&registry)),
+        alias_calls: Arc::clone(&alias_calls),
+    }));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // Staff alias MODEL -> model-b.
+    let gen_a = registry.generation(MODEL);
+    drop(
+        engine
+            .place(&request(-100, 0, WorkerLists::Single(gen_a.single.lent())))
+            .expect("placed alias model-a"),
+    );
+    drop(gen_a);
+
+    // Register and cold-place an unrelated canonical model.
+    registry
+        .register(ready_worker(&url(1), "model-u"))
+        .expect("register unrelated model-u");
+    alias_calls.store(0, SeqCst);
+    let gen_u = registry.generation("model-u");
+    let req_u = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-u", WorkerLists::Single(gen_u.single.lent()))
+    };
+    drop(engine.place(&req_u).expect("placed unrelated model-u"));
+    drop(gen_u);
+    assert_eq!(
+        alias_calls.load(SeqCst),
+        0,
+        "cold placement of an unrelated model must perform zero alias lookups"
+    );
+
+    // Replacing the unrelated model's worker still performs zero alias lookups.
+    registry.register_or_replace(ready_worker(&url(1), "model-u"));
+    let gen_u2 = registry.generation("model-u");
+    let req_u2 = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-u", WorkerLists::Single(gen_u2.single.lent()))
+    };
+    drop(
+        engine
+            .place(&req_u2)
+            .expect("placed replaced unrelated model-u"),
+    );
+    drop(gen_u2);
+    assert_eq!(
+        alias_calls.load(SeqCst),
+        0,
+        "unrelated worker replacement placement must still perform zero alias lookups"
+    );
+
+    // Withdrawing the alias bumps model_alias_generation and invalidates MODEL on the next join.
+    registry.register_or_replace(ready_worker(&url(0), "model-b"));
+    let gen_b = registry.generation("model-b");
+    let req_b = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(gen_b.single.lent()))
+    };
+    drop(
+        engine
+            .place(&req_b)
+            .expect("placed model-b after withdrawal"),
+    );
+    drop(gen_b);
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("0".into(), "1".into()));
+}
+
+#[test]
+fn rejoining_many_expired_aliases_of_one_target_stays_linear() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    use crate::engine::framework::admission::rebind_probes;
+
+    #[derive(Debug)]
+    struct CountingLists {
+        inner: HostLists,
+        has_worker_calls: Arc<AtomicUsize>,
+    }
+
+    impl ModelLists for CountingLists {
+        fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.inner.lists_of(model, hand);
+        }
+
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.inner.role_lists_of(model, role, hand);
+        }
+
+        fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+            self.inner.resolve_model_alias(model)
+        }
+
+        fn model_alias_generation(&self) -> Option<u64> {
+            self.inner.model_alias_generation()
+        }
+
+        fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+            self.has_worker_calls.fetch_add(1, SeqCst);
+            self.inner.model_has_worker(model, worker)
+        }
+    }
+
+    const M: usize = 64;
+    let names: Vec<String> = (0..M).map(|i| format!("alias-m-{i}")).collect();
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let initial = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .models(
+            names
+                .iter()
+                .map(|n| ModelCard::new(n.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .health_config(no_health_check())
+        .build();
+    initial.set_status(WorkerStatus::Ready);
+    registry.register(Arc::new(initial)).expect("register w0");
+
+    let has_worker_calls = Arc::new(AtomicUsize::new(0));
+    let engine = enforced(&single_enforce_spec(4));
+    engine.set_lists(Arc::new(CountingLists {
+        inner: HostLists(Arc::clone(&registry)),
+        has_worker_calls: Arc::clone(&has_worker_calls),
+    }));
+    let now = Instant::now();
+    let (_feed, ch) = monitor(&queued_report(&[(0, 0)]));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    for name in &names {
+        let gen = registry.generation(name);
+        let req = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(name, WorkerLists::Single(gen.single.lent()))
+        };
+        drop(engine.place(&req).expect("placed canonical alias-m"));
+        drop(gen);
+    }
+
+    let mut card_b = ModelCard::new("model-b");
+    for name in &names {
+        card_b = card_b.with_alias(name.as_str());
+    }
+    let replacement = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .models(vec![card_b, ModelCard::new("model-c")])
+        .health_config(no_health_check())
+        .build();
+    replacement.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::new(replacement));
+
+    has_worker_calls.store(0, SeqCst);
+    let gen_c = registry.generation("model-c");
+    let req_c = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-c", WorkerLists::Single(gen_c.single.lent()))
+    };
+    let probes = rebind_probes(|| {
+        drop(engine.place(&req_c).expect("placed model-c"));
+    });
+    drop(gen_c);
+
+    for name in &names {
+        assert_eq!(gauge_for(engine, name, "single"), ("1".into(), "0".into()));
+    }
+    assert_eq!(
+        has_worker_calls.load(SeqCst),
+        1,
+        "confirming M expired aliases of one canonical target must check that target once, not M times"
+    );
+    assert!(
+        probes <= 3 * M,
+        "rejoining M={M} expired aliases of one target must stay O(M), got {probes} probes"
     );
 }

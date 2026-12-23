@@ -6860,3 +6860,73 @@ fn ranked_dp_bases_track_register_replace_and_remove() {
     assert!(registry.ranked_dp_bases.is_empty());
     assert!(registry.remove(&plain_id).is_some());
 }
+
+#[test]
+fn contains_model_worker_and_model_alias_generation_track_published_index() {
+    let registry = WorkerRegistry::new();
+    let g0 = registry.model_alias_generation();
+
+    let w_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://idx-b:8080")
+            .model(ModelCard::new("model-b").with_alias("alias-a"))
+            .build(),
+    );
+    let id_b = registry.register(Arc::clone(&w_b)).unwrap();
+    let g1 = registry.model_alias_generation();
+    assert!(g1 > g0, "activating an alias must bump alias_generation");
+    assert!(registry.contains_model_worker("model-b", &w_b));
+    assert!(registry.contains_model_worker("alias-a", &w_b));
+    assert!(registry.contains_model_worker(UNKNOWN_MODEL_ID, &w_b));
+    assert!(!registry.contains_model_worker("missing", &w_b));
+
+    // Registering and removing an unrelated canonical model must not bump alias_generation.
+    let w_u: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://idx-u:8080")
+            .model(ModelCard::new("model-u"))
+            .build(),
+    );
+    let id_u = registry.register(Arc::clone(&w_u)).unwrap();
+    assert_eq!(registry.model_alias_generation(), g1);
+    assert!(registry.contains_model_worker("model-u", &w_u));
+    assert!(!registry.contains_model_worker("model-b", &w_u));
+    assert!(!registry.contains_model_worker("alias-a", &w_u));
+
+    // Refreshed cards do not index w_u under model-b or alias-a.
+    assert!(registry.refresh_models(
+        &w_u,
+        vec![ModelCard::new("model-u"), ModelCard::new("model-b")],
+    ));
+    assert!(!registry.contains_model_worker("model-b", &w_u));
+    assert!(!registry.contains_model_worker("alias-a", &w_u));
+
+    assert!(registry.remove(&id_u).is_some());
+    assert_eq!(registry.model_alias_generation(), g1);
+    assert!(!registry.contains_model_worker("model-u", &w_u));
+    assert!(!registry.contains_model_worker(UNKNOWN_MODEL_ID, &w_u));
+
+    // Replacing w_b with w_c claiming the same alias retargets alias-a and bumps generation.
+    let w_c: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://idx-b:8080")
+            .model(ModelCard::new("model-c").with_alias("alias-a"))
+            .build(),
+    );
+    assert!(registry.replace(&id_b, Arc::clone(&w_c)));
+    let g2 = registry.model_alias_generation();
+    assert!(g2 > g1, "retargeting an alias must bump alias_generation");
+    assert!(!registry.contains_model_worker("model-b", &w_b));
+    assert!(!registry.contains_model_worker("alias-a", &w_b));
+    assert!(registry.contains_model_worker("model-c", &w_c));
+    assert!(registry.contains_model_worker("alias-a", &w_c));
+
+    // Shadowing alias-a with canonical alias-a bumps generation and limits membership to w_a.
+    let w_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://idx-a:8080")
+            .model(ModelCard::new("alias-a"))
+            .build(),
+    );
+    let _id_a = registry.register(Arc::clone(&w_a)).unwrap();
+    let g3 = registry.model_alias_generation();
+    assert!(g3 > g2, "shadowing an alias must bump alias_generation");
+    assert!(registry.contains_model_worker("alias-a", &w_a));
+    assert!(!registry.contains_model_worker("alias-a", &w_c));
+}

@@ -326,6 +326,7 @@ struct FleetUpdate {
     events: Vec<MonitorEvent>,
     held_aliases: Vec<String>,
     alias_claims: AliasClaims,
+    alias_target_counts: FxHashMap<String, usize>,
     #[cfg(any(test, feature = "test-util"))]
     builds: usize,
 }
@@ -451,6 +452,8 @@ pub struct WorkerRegistry<G> {
     /// `model_index`; never take them in the reverse order.
     model_alias_index: ModelAliasIndex,
 
+    alias_generation: AtomicU64,
+
     #[cfg(any(test, feature = "test-util"))]
     transition_test_hooks: parking_lot::Mutex<TransitionTestHooks>,
 
@@ -535,6 +538,7 @@ impl<G: Generation> WorkerRegistry<G> {
             global_routing_snapshot: ArcSwap::from(Arc::clone(&empty_generation)),
             empty_generation,
             model_alias_index: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            alias_generation: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-util"))]
             transition_test_hooks: parking_lot::Mutex::new(TransitionTestHooks::default()),
             type_workers: Arc::new(DashMap::new()),
@@ -1007,6 +1011,36 @@ impl<G: Generation> WorkerRegistry<G> {
     /// date-stamped variants become aliases that name different models.
     pub fn resolve_model_alias(&self, model_id: &str) -> Option<Arc<str>> {
         self.resolve_alias(model_id, false)
+    }
+
+    /// Monotonic generation bumped whenever [`Self::resolve_model_alias`] may change for any model.
+    pub fn model_alias_generation(&self) -> u64 {
+        self.alias_generation.load(Ordering::Acquire)
+    }
+
+    /// Whether `worker` is currently published under `model_id` (following an active alias to its
+    /// canonical model), checked in O(1) via the per-worker model index.
+    pub fn contains_model_worker(&self, model_id: &str, worker: &Arc<dyn Worker>) -> bool {
+        if model_id == UNKNOWN_MODEL_ID {
+            return self.is_current_handle(worker);
+        }
+        if self
+            .with_indexed_models(worker, |models| models.contains(model_id))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if self.model_index.contains_key(model_id) {
+            return false;
+        }
+        let canonical = self
+            .model_alias_index
+            .get(model_id)
+            .map(|resolved| Arc::clone(&resolved.canonical_id));
+        canonical.is_some_and(|canonical| {
+            self.with_indexed_models(worker, |models| models.contains(canonical.as_ref()))
+                .unwrap_or(false)
+        })
     }
 
     /// The canonical model a self-hosted alias names; `None` for a canonical model, an unknown name
@@ -1857,20 +1891,34 @@ impl<G: Generation> WorkerRegistry<G> {
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_model_deindex);
         for removed_model in old_models.difference(&new_models) {
-            self.remove_worker_from_model_index(removed_model, &old_worker);
+            if self.remove_worker_from_model_index(removed_model, &old_worker)
+                && update.alias_target_counts.contains_key(removed_model)
+            {
+                self.bump_alias_generation();
+            }
         }
         for added_model in new_models.difference(&old_models) {
-            self.add_worker_to_model_index(added_model, new_worker.clone(), entered_origin);
+            if self.add_worker_to_model_index(added_model, new_worker.clone(), entered_origin)
+                && (self.model_alias_index.contains_key(added_model)
+                    || update.alias_target_counts.contains_key(added_model))
+            {
+                self.bump_alias_generation();
+            }
             self.drop_alias_shadowed_by_model(&mut update, added_model);
         }
         for kept_model in old_models.intersection(&new_models) {
-            self.add_worker_to_model_index(kept_model, new_worker.clone(), entered_origin);
+            if self.add_worker_to_model_index(kept_model, new_worker.clone(), entered_origin)
+                && (self.model_alias_index.contains_key(kept_model)
+                    || update.alias_target_counts.contains_key(kept_model))
+            {
+                self.bump_alias_generation();
+            }
             self.drop_alias_shadowed_by_model(&mut update, kept_model);
         }
 
         // Update alias claims after canonical indexes so collision checks and
         // alias reconciliation see the final worker set for each canonical model.
-        let added_claims = self.filter_alias_claims(new_alias_claims);
+        let added_claims = self.filter_alias_claims(&mut update, new_alias_claims);
         let old_claims = update.alias_claims.replace_worker(
             worker_id.clone(),
             new_self_hosted,
@@ -2415,7 +2463,11 @@ impl<G: Generation> WorkerRegistry<G> {
             #[cfg(test)]
             self.pause_at_hook(|h| &mut h.before_model_deindex);
             for model_id in self.models_left_by(&worker) {
-                self.remove_worker_from_model_index(&model_id, &worker);
+                if self.remove_worker_from_model_index(&model_id, &worker)
+                    && update.alias_target_counts.contains_key(&model_id)
+                {
+                    self.bump_alias_generation();
+                }
             }
             for (alias, canonical_id) in update.alias_claims.remove_worker(worker_id) {
                 self.reconcile_alias_after_release(&mut update, &alias, &canonical_id);
@@ -2676,14 +2728,19 @@ impl<G: Generation> WorkerRegistry<G> {
         Metrics::init_worker_requests(worker.url(), worker.model_id());
 
         for model_id in model_ids {
-            self.add_worker_to_model_index(&model_id, worker.clone(), origin);
+            if self.add_worker_to_model_index(&model_id, worker.clone(), origin)
+                && (self.model_alias_index.contains_key(&model_id)
+                    || update.alias_target_counts.contains_key(&model_id))
+            {
+                self.bump_alias_generation();
+            }
             // Run after the model index so alias checks below see the model IDs
             // this worker just contributed, and never while an index entry is held.
             self.drop_alias_shadowed_by_model(&mut update, &model_id);
             #[cfg(test)]
             self.pause_at_hook(|h| &mut h.after_model_index_write);
         }
-        let added_claims = self.filter_alias_claims(alias_claims);
+        let added_claims = self.filter_alias_claims(&mut update, alias_claims);
         update
             .alias_claims
             .add_worker(worker_id.clone(), self_hosted, added_claims.clone());
@@ -2718,10 +2775,11 @@ impl<G: Generation> WorkerRegistry<G> {
         model_id: &str,
         worker: Arc<dyn Worker>,
         origin: WorkerOrigin,
-    ) {
+    ) -> bool {
         // The replaced snapshot (and its cached projections) must not drop under the shard write
         // guard.
         let mut previous = None;
+        let mut became_present = false;
         self.model_index
             .entry(model_id.to_string())
             .and_modify(|existing| {
@@ -2741,6 +2799,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 // An entry a removal emptied and has not evicted yet takes its first worker again.
                 if existing.members().is_empty() {
                     self.indexed_models.fetch_add(1, Ordering::Relaxed);
+                    became_present = true;
                 }
                 previous = Some(std::mem::replace(existing, next));
             })
@@ -2753,9 +2812,11 @@ impl<G: Generation> WorkerRegistry<G> {
                 let first = Self::model_value(model_id, Arc::from([Arc::clone(&worker)]));
                 self.record_group_index_add(model_id, &worker, &[]);
                 self.indexed_models.fetch_add(1, Ordering::Relaxed);
+                became_present = true;
                 first
             });
         drop(previous);
+        became_present
     }
 
     fn record_group_index_add(
@@ -2974,7 +3035,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// By handle and not by URL: a registration of the same URL can stand in the slice already, and
     /// it keeps its place.
-    fn remove_worker_from_model_index(&self, model_id: &str, worker: &Arc<dyn Worker>) {
+    fn remove_worker_from_model_index(&self, model_id: &str, worker: &Arc<dyn Worker>) -> bool {
         let mut should_remove_entry = false;
         let mut previous = None;
 
@@ -3015,9 +3076,34 @@ impl<G: Generation> WorkerRegistry<G> {
             self.model_index
                 .remove_if(model_id, |_, workers| workers.members().is_empty());
         }
+        should_remove_entry
     }
 
-    fn filter_alias_claims(&self, claims: Vec<(String, String)>) -> Vec<(String, String)> {
+    fn bump_alias_generation(&self) {
+        self.alias_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn count_alias_target(update: &mut FleetUpdate, canonical_id: &str) {
+        *update
+            .alias_target_counts
+            .entry(canonical_id.to_owned())
+            .or_insert(0) += 1;
+    }
+
+    fn uncount_alias_target(update: &mut FleetUpdate, canonical_id: &str) {
+        if let Some(count) = update.alias_target_counts.get_mut(canonical_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                update.alias_target_counts.remove(canonical_id);
+            }
+        }
+    }
+
+    fn filter_alias_claims(
+        &self,
+        update: &mut FleetUpdate,
+        claims: Vec<(String, String)>,
+    ) -> Vec<(String, String)> {
         let mut accepted = Vec::with_capacity(claims.len());
         for (alias, canonical_id) in claims {
             if alias == canonical_id {
@@ -3037,7 +3123,10 @@ impl<G: Generation> WorkerRegistry<G> {
                     canonical_id,
                     "Ignoring model alias that collides with a registered model ID"
                 );
-                self.model_alias_index.remove(&alias);
+                if let Some((_, removed)) = self.model_alias_index.remove(&alias) {
+                    Self::uncount_alias_target(update, removed.canonical_id.as_ref());
+                    self.bump_alias_generation();
+                }
                 continue;
             }
             accepted.push((alias, canonical_id));
@@ -3092,7 +3181,9 @@ impl<G: Generation> WorkerRegistry<G> {
         let entry = self.model_alias_index.entry(alias.to_string());
         if self.model_index.contains_key(alias) {
             if let Entry::Occupied(entry) = entry {
-                entry.remove();
+                let removed = entry.remove();
+                Self::uncount_alias_target(update, removed.canonical_id.as_ref());
+                self.bump_alias_generation();
             }
             return;
         }
@@ -3100,6 +3191,7 @@ impl<G: Generation> WorkerRegistry<G> {
             return;
         };
 
+        let mut bumped = false;
         match entry {
             Entry::Occupied(entry) if entry.get().canonical_id.as_ref() != canonical_id => {
                 tracing::warn!(
@@ -3116,6 +3208,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     } else {
                         self.unpublished_body_edit.store(true, Ordering::SeqCst);
                         entry.get_mut().self_hosted = self_hosted;
+                        bumped = true;
                     }
                 }
             }
@@ -3129,7 +3222,12 @@ impl<G: Generation> WorkerRegistry<G> {
                     canonical_id: Arc::from(canonical_id),
                     self_hosted,
                 });
+                Self::count_alias_target(update, canonical_id);
+                bumped = true;
             }
+        }
+        if bumped {
+            self.bump_alias_generation();
         }
     }
 
@@ -3137,7 +3235,11 @@ impl<G: Generation> WorkerRegistry<G> {
         update.held_aliases.retain(|alias| alias != model_id);
         let dropped = update.alias_claims.drop_alias(model_id);
         let shadowed = match self.model_alias_index.remove(model_id) {
-            Some((_, active)) => vec![active.canonical_id.to_string()],
+            Some((_, active)) => {
+                Self::uncount_alias_target(update, active.canonical_id.as_ref());
+                self.bump_alias_generation();
+                vec![active.canonical_id.to_string()]
+            }
             None => dropped,
         };
         for shadowed_canonical_id in shadowed {
@@ -3155,46 +3257,58 @@ impl<G: Generation> WorkerRegistry<G> {
         alias: &str,
         canonical_id: &str,
     ) {
-        let Entry::Occupied(mut entry) = self.model_alias_index.entry(alias.to_string()) else {
-            return;
-        };
-        if entry.get().canonical_id.as_ref() != canonical_id {
-            return;
-        }
-        if let Some(self_hosted) = update.alias_claims.self_hosted_for(alias, canonical_id) {
-            if entry.get().self_hosted && !self_hosted {
-                entry.get_mut().self_hosted = false;
-            }
-            return;
-        }
-
-        match update
-            .alias_claims
-            .indexed_claimants_for(alias, Some(canonical_id), |id| {
-                self.model_index.contains_key(id)
-            })
-            .next()
+        let mut bumped = false;
         {
-            Some((next_canonical_id, self_hosted)) => {
-                tracing::debug!(
-                    alias,
-                    previous_canonical_id = canonical_id,
-                    next_canonical_id,
-                    "Handing model alias to another model that declares it"
-                );
-                let hold_promotion = self_hosted && update.batch.is_some();
-                self.unpublished_body_edit.store(true, Ordering::SeqCst);
-                entry.insert(ResolvedAlias {
-                    canonical_id: Arc::from(next_canonical_id),
-                    self_hosted: self_hosted && !hold_promotion,
-                });
-                if hold_promotion {
-                    update.held_aliases.push(alias.to_owned());
+            let Entry::Occupied(mut entry) = self.model_alias_index.entry(alias.to_string()) else {
+                return;
+            };
+            if entry.get().canonical_id.as_ref() != canonical_id {
+                return;
+            }
+            if let Some(self_hosted) = update.alias_claims.self_hosted_for(alias, canonical_id) {
+                if entry.get().self_hosted && !self_hosted {
+                    entry.get_mut().self_hosted = false;
+                    bumped = true;
+                }
+            } else {
+                let next = update
+                    .alias_claims
+                    .indexed_claimants_for(alias, Some(canonical_id), |id| {
+                        self.model_index.contains_key(id)
+                    })
+                    .next()
+                    .map(|(id, sh)| (Arc::<str>::from(id), sh));
+                match next {
+                    Some((next_canonical_id, self_hosted)) => {
+                        tracing::debug!(
+                            alias,
+                            previous_canonical_id = canonical_id,
+                            next_canonical_id = next_canonical_id.as_ref(),
+                            "Handing model alias to another model that declares it"
+                        );
+                        let hold_promotion = self_hosted && update.batch.is_some();
+                        self.unpublished_body_edit.store(true, Ordering::SeqCst);
+                        let old = entry.insert(ResolvedAlias {
+                            canonical_id: Arc::clone(&next_canonical_id),
+                            self_hosted: self_hosted && !hold_promotion,
+                        });
+                        Self::uncount_alias_target(update, old.canonical_id.as_ref());
+                        Self::count_alias_target(update, next_canonical_id.as_ref());
+                        bumped = true;
+                        if hold_promotion {
+                            update.held_aliases.push(alias.to_owned());
+                        }
+                    }
+                    None => {
+                        let removed = entry.remove();
+                        Self::uncount_alias_target(update, removed.canonical_id.as_ref());
+                        bumped = true;
+                    }
                 }
             }
-            None => {
-                entry.remove();
-            }
+        }
+        if bumped {
+            self.bump_alias_generation();
         }
     }
 

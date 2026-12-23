@@ -2519,6 +2519,7 @@ impl ParkedSince {
 }
 
 type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
+type ExpiredLists = FxHashMap<(u64, usize, Key), Vec<WeakWorkers>>;
 type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
 
 fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
@@ -2597,7 +2598,8 @@ struct Kept {
     last_cursor: LoadCursor,
     known: Vec<Known>,
     known_by_number: FxHashMap<u64, usize>,
-    alias_known: usize,
+    aliased_known: FxHashSet<usize>,
+    alias_generation: Option<u64>,
     workers: FxHashMap<Key, Held>,
     /// Keys whose senders entries the next whole pass republishes, with the widest rank span each
     /// stood for; kept across an unwind so that pass catches up.
@@ -2610,6 +2612,7 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
+    expired_lists: ExpiredLists,
     /// Keys whose last report read or restate failed, with any unread request snapshot;
     /// publications and sweeps force them, never `Update::Refresh`. A continuing key leaves only
     /// when a pass that reread and restated it ends, so an unwind keeps it (rebind/retire remove it).
@@ -2977,12 +2980,42 @@ fn unindex_listed(
     }
 }
 
+fn dead_weak_workers() -> WeakWorkers {
+    let empty: Workers = Arc::from([]);
+    Arc::downgrade(&empty)
+}
+
+fn dead_weak_token() -> Weak<()> {
+    let tok = Arc::new(());
+    Arc::downgrade(&tok)
+}
+
+const fn slot_role(slot: u16) -> Option<Role> {
+    const ROLES: [Role; 4] = [Role::Single, Role::Prefill, Role::Decode, Role::Encode];
+    if slot == 0 {
+        return None;
+    }
+    Some(ROLES[(slot.trailing_zeros() as usize) % 4])
+}
+
+fn record_expired(expired: &mut ExpiredLists, number: u64, pool: usize, entry: &Listed) {
+    if entry.list.strong_count() != 0 {
+        for &(_, key) in &entry.keys {
+            expired
+                .entry((number, pool, key))
+                .or_default()
+                .push(Weak::clone(&entry.list));
+        }
+    }
+}
+
 fn retain_listed(
     lists: &mut Vec<Listed>,
     by_key: &mut FxHashMap<Key, Vec<KeyListing>>,
     known: usize,
     pool: usize,
     mut keep: impl FnMut(&Listed) -> bool,
+    mut on_removed: impl FnMut(&Listed),
 ) {
     let mut i = 0;
     while i < lists.len() {
@@ -2990,6 +3023,7 @@ fn retain_listed(
             i += 1;
         } else {
             let removed = lists.remove(i);
+            on_removed(&removed);
             unindex_listed(by_key, known, pool, &removed);
         }
     }
@@ -3079,7 +3113,6 @@ fn push_listed(standing: &mut Vec<Listed>, entry: Listed) -> bool {
 }
 
 type AliasCache = FxHashMap<usize, Option<Option<Arc<str>>>>;
-type PublishedWorkersCache = FxHashMap<usize, Option<Option<FxHashSet<*const ()>>>>;
 type EnterList<'a> = (
     &'a Workers,
     Option<&'a Arc<()>>,
@@ -3102,14 +3135,18 @@ fn serves_canonical(worker: &Arc<dyn Worker>, model: &str) -> bool {
     matched || (!has_cards && worker.model_id() == model)
 }
 
-fn set_alias_target(known: &mut Known, alias_known: &mut usize, target: Option<Arc<str>>) {
-    let was = known.alias_target.is_some();
+fn set_alias_target(
+    idx: usize,
+    known: &mut Known,
+    aliased_known: &mut FxHashSet<usize>,
+    target: Option<Arc<str>>,
+) {
     let is = target.is_some();
     known.alias_target = target;
-    match (was, is) {
-        (false, true) => *alias_known += 1,
-        (true, false) => *alias_known -= 1,
-        _ => {}
+    if is {
+        aliased_known.insert(idx);
+    } else {
+        aliased_known.remove(&idx);
     }
 }
 
@@ -3125,58 +3162,6 @@ fn cached_alias(
         Entry::Vacant(e) => e
             .insert(caught(|| lists.resolve_model_alias(model), payloads))
             .clone(),
-    }
-}
-
-fn cached_model_workers<'a>(
-    at: usize,
-    model: &str,
-    lists: &dyn ModelLists,
-    cache: &'a mut PublishedWorkersCache,
-    payloads: &mut DeferredPayloads,
-) -> Option<Option<&'a FxHashSet<*const ()>>> {
-    let slot = cache.entry(at).or_insert_with(|| {
-        caught(|| lists.model_workers(model), payloads)
-            .map(|opt| opt.map(|ws| ws.iter().map(object).collect()))
-    });
-    slot.as_ref().map(Option::as_ref)
-}
-
-fn invalidate_withdrawn_aliases(
-    kept: &mut Kept,
-    lists: &dyn ModelLists,
-    resolved: &mut AliasCache,
-    payloads: &mut DeferredPayloads,
-) {
-    if kept.alias_known == 0 {
-        return;
-    }
-    let Kept {
-        known,
-        by_key,
-        alias_known,
-        ..
-    } = kept;
-    for (at, k) in known.iter_mut().enumerate() {
-        let Some(prev) = k.alias_target.as_deref() else {
-            continue;
-        };
-        let Some(cur) = cached_alias(at, &k.model, lists, resolved, payloads) else {
-            continue;
-        };
-        if cur.as_deref() == Some(prev) {
-            continue;
-        }
-        set_alias_target(k, alias_known, None);
-        for pool in 0..POOLS {
-            if !k.lists[pool].is_empty() {
-                retain_listed(&mut k.lists[pool], by_key, at, pool, |_| false);
-            }
-            if k.slots[pool] != 0 {
-                k.refresh[pool] |= k.slots[pool];
-                k.staff_seq[pool] = k.staff_seq[pool].wrapping_add(1);
-            }
-        }
     }
 }
 
@@ -3801,21 +3786,17 @@ impl Admitted {
         let mut joined = 0_u8;
         let mut join_panic = None;
         let mut resolved_aliases = AliasCache::default();
-        let mut checked_aliases = false;
+        let mut alias_gen = None;
+        let mut read_alias_gen = false;
         for &(pool, list) in pools.iter().flatten() {
             if !should_join(pool) {
                 continue;
             }
-            if !checked_aliases {
-                checked_aliases = true;
-                if let Some(provider) = lists {
-                    invalidate_withdrawn_aliases(
-                        &mut kept,
-                        provider,
-                        &mut resolved_aliases,
-                        defer.sink(),
-                    );
-                }
+            if !read_alias_gen {
+                read_alias_gen = true;
+                alias_gen = lists.and_then(|provider| {
+                    caught(|| provider.model_alias_generation(), defer.sink()).flatten()
+                });
             }
             let step = || {
                 self.join_pool(
@@ -3841,6 +3822,15 @@ impl Admitted {
         }
         let mut restate_panic = None;
         let woke = if joined != 0 {
+            if let Some(provider) = lists {
+                self.reconcile_changed_aliases(
+                    &mut kept,
+                    provider,
+                    alias_gen,
+                    &mut resolved_aliases,
+                    defer.sink(),
+                );
+            }
             #[cfg(test)]
             tests::run_the_staff_step();
             let prune = if lists.is_some() {
@@ -3906,9 +3896,16 @@ impl Admitted {
                     cached_alias(known_idx, &k.model, provider, resolved_aliases, payloads)
                 {
                     let Kept {
-                        known, alias_known, ..
+                        known,
+                        aliased_known,
+                        ..
                     } = kept;
-                    set_alias_target(&mut known[known_idx], alias_known, Some(target));
+                    set_alias_target(
+                        known_idx,
+                        &mut known[known_idx],
+                        aliased_known,
+                        Some(target),
+                    );
                 }
             }
         }
@@ -3930,6 +3927,7 @@ impl Admitted {
             known,
             by_key,
             parked,
+            expired_lists,
             ..
         } = kept;
         let k = &mut known[known_idx];
@@ -3948,10 +3946,188 @@ impl Admitted {
             k.staff_seq[pool] = k.staff_seq[pool].wrapping_add(1);
         }
         if lists.is_some() {
-            compact_provisional(&mut k.lists[pool], by_key, known_idx, pool, |_| {});
+            let number = k.load_limits.number();
+            compact_provisional(&mut k.lists[pool], by_key, known_idx, pool, |removed| {
+                record_expired(expired_lists, number, pool, removed);
+            });
         }
         for pk in resumed_parked {
             parked.remove(&pk);
+        }
+    }
+
+    fn reconcile_changed_aliases(
+        &self,
+        kept: &mut Kept,
+        lists: &dyn ModelLists,
+        alias_gen: Option<u64>,
+        resolved: &mut AliasCache,
+        payloads: &mut DeferredPayloads,
+    ) {
+        if kept.aliased_known.is_empty() {
+            kept.alias_generation = alias_gen;
+            return;
+        }
+        if alias_gen.is_some() && kept.alias_generation == alias_gen {
+            return;
+        }
+        let indices: Vec<usize> = kept.aliased_known.iter().copied().collect();
+        let wake = self.in_flight_wake.get();
+        let mut all_checked = true;
+        for at in indices {
+            let Some(prev) = kept.known[at].alias_target.as_deref() else {
+                kept.aliased_known.remove(&at);
+                continue;
+            };
+            let Some(cur) = cached_alias(at, &kept.known[at].model, lists, resolved, payloads)
+            else {
+                all_checked = false;
+                continue;
+            };
+            if cur.as_deref() == Some(prev) {
+                continue;
+            }
+            let Kept {
+                known,
+                aliased_known,
+                workers,
+                dirty,
+                by_key,
+                unobservable,
+                expired_lists,
+                ..
+            } = kept;
+            let k = &mut known[at];
+            let number = k.load_limits.number();
+            let target_model: &str = cur.as_deref().unwrap_or(&k.model);
+            for pool in 0..POOLS {
+                if k.slots[pool] != 0 {
+                    k.refresh[pool] |= k.slots[pool];
+                    k.staff_seq[pool] = k.staff_seq[pool].wrapping_add(1);
+                }
+                if k.lists[pool].is_empty() {
+                    continue;
+                }
+                let old_lists = std::mem::take(&mut k.lists[pool]);
+                let mut placeholder_meta: Option<(u16, u8, Option<u64>, u64)> = None;
+                for old in old_lists {
+                    if placeholder_meta.is_none() {
+                        placeholder_meta = Some((old.slot, old.source, old.labels, old.cut_id));
+                    }
+                    let keep_live =
+                        old.upgrade()
+                            .filter(|_| !old.keys.is_empty())
+                            .is_some_and(|live| {
+                                old.keys.iter().all(|&(pos, _)| {
+                                    live.get(pos as usize).is_some_and(|w| {
+                                        match caught(
+                                            || lists.model_has_worker(target_model, w),
+                                            payloads,
+                                        ) {
+                                            Some(Some(ok)) => ok,
+                                            Some(None) => {
+                                                cur.is_none() && serves_canonical(w, target_model)
+                                            }
+                                            None => {
+                                                all_checked = false;
+                                                false
+                                            }
+                                        }
+                                    })
+                                })
+                            });
+                    if keep_live {
+                        k.lists[pool].push(old);
+                        continue;
+                    }
+                    unindex_listed(by_key, at, pool, &old);
+                    record_expired(expired_lists, number, pool, &old);
+                    let (Some(role), Some(mask)) = (slot_role(old.slot), old.labels) else {
+                        continue;
+                    };
+                    let mut kept_keys: Vec<(u32, Key)> = Vec::new();
+                    for &(_, key) in &old.keys {
+                        let Some(held) = workers.get_mut(&key) else {
+                            continue;
+                        };
+                        if held.role != role {
+                            continue;
+                        }
+                        if mask != 0
+                            && !self
+                                .view_lists
+                                .matches_mask(&held.worker.metadata().spec.labels, mask)
+                        {
+                            continue;
+                        }
+                        let published = match caught(
+                            || lists.model_has_worker(target_model, &held.worker),
+                            payloads,
+                        ) {
+                            Some(Some(ok)) => ok,
+                            Some(None) => {
+                                cur.is_none() && serves_canonical(&held.worker, target_model)
+                            }
+                            None => {
+                                all_checked = false;
+                                false
+                            }
+                        };
+                        if !published {
+                            continue;
+                        }
+                        let joined = caught(
+                            || held.join(&k.load_limits, pool, key, wake, true, None),
+                            payloads,
+                        );
+                        if let Some(Some(_)) = joined {
+                            mark_dirty(dirty, key, held.ranks);
+                            if let Some(m) = held.of.last() {
+                                index_unobservable_member(unobservable, key, m);
+                            }
+                        }
+                        if joined.is_some() {
+                            kept_keys.push((kept_keys.len() as u32, key));
+                        }
+                    }
+                    if !kept_keys.is_empty() {
+                        let reconciled = Listed {
+                            list: dead_weak_workers(),
+                            token: Some(dead_weak_token()),
+                            keys: kept_keys.into_boxed_slice(),
+                            slot: old.slot,
+                            source: old.source,
+                            labels: old.labels,
+                            cut_id: old.cut_id,
+                            confirmed: false,
+                        };
+                        if push_listed(&mut k.lists[pool], reconciled) {
+                            if let Some(pushed) = k.lists[pool].last() {
+                                index_listed(by_key, at, pool, pushed);
+                            }
+                        }
+                    }
+                }
+                if k.lists[pool].is_empty() && cur.is_some() {
+                    if let Some((slot, source, labels, cut_id)) = placeholder_meta {
+                        let placeholder = Listed {
+                            list: dead_weak_workers(),
+                            token: Some(dead_weak_token()),
+                            keys: Box::default(),
+                            slot,
+                            source,
+                            labels,
+                            cut_id,
+                            confirmed: false,
+                        };
+                        let _ = push_listed(&mut k.lists[pool], placeholder);
+                    }
+                }
+            }
+            set_alias_target(at, k, aliased_known, cur);
+        }
+        if all_checked {
+            kept.alias_generation = alias_gen;
         }
     }
 
@@ -3960,24 +4136,33 @@ impl Admitted {
         let mut defer = LoadDefer::enter(&mut payloads);
         let mut out = Vec::new();
         {
-            let kept = self.kept.lock();
+            let mut kept = self.kept.lock();
+            let alias_gen = caught(|| provider.model_alias_generation(), defer.sink()).flatten();
+            let check_aliases = !kept.aliased_known.is_empty()
+                && !(alias_gen.is_some() && kept.alias_generation == alias_gen);
+            if check_aliases {
+                let indices: Vec<usize> = kept.aliased_known.iter().copied().collect();
+                for at in indices {
+                    let k = &mut kept.known[at];
+                    let alias_changed = k.alias_target.as_deref().is_some_and(|prev| {
+                        caught(|| provider.resolve_model_alias(&k.model), defer.sink())
+                            .is_some_and(|cur| cur.as_deref() != Some(prev))
+                    });
+                    if alias_changed {
+                        for pool in 0..POOLS {
+                            if k.slots[pool] != 0 {
+                                k.refresh[pool] |= k.slots[pool];
+                            }
+                        }
+                    }
+                }
+            }
             for k in &kept.known {
-                let alias_changed = k.alias_target.as_deref().is_some_and(|prev| {
-                    caught(|| provider.resolve_model_alias(&k.model), defer.sink())
-                        .is_some_and(|cur| cur.as_deref() != Some(prev))
-                });
                 for (pool, lists) in k.lists.iter().enumerate() {
                     if k.slots[pool] == 0 {
                         continue;
                     }
-                    let (mut ask, mut present) = (
-                        if alias_changed {
-                            k.slots[pool]
-                        } else {
-                            k.refresh[pool]
-                        },
-                        0u16,
-                    );
+                    let (mut ask, mut present) = (k.refresh[pool], 0u16);
                     for e in lists {
                         present |= e.slot;
                         if !e.live() || e.keys.is_empty() {
@@ -4024,6 +4209,7 @@ impl Admitted {
         let mut applied = Vec::new();
         let mut conflicted = false;
         let mut resolved_aliases = AliasCache::default();
+        let alias_gen = caught(|| provider.model_alias_generation(), defer.sink()).flatten();
         for (lim, pool, covered, seq, lists) in batches {
             let Some(&idx) = kept.known_by_number.get(&lim.number()) else {
                 continue;
@@ -4037,7 +4223,9 @@ impl Admitted {
             }
             if same_listed(&kept.known[idx].lists[*pool], *covered, lists) {
                 let Kept {
-                    known, alias_known, ..
+                    known,
+                    aliased_known,
+                    ..
                 } = &mut *kept;
                 let k = &mut known[idx];
                 for entry in &mut k.lists[*pool] {
@@ -4048,11 +4236,11 @@ impl Admitted {
                 k.refresh[*pool] &= !*covered;
                 if k.model.as_ref() != UNKNOWN_MODEL_ID {
                     if !k.lists.iter().flatten().any(|e| !e.keys.is_empty()) {
-                        set_alias_target(k, alias_known, None);
+                        set_alias_target(idx, k, aliased_known, None);
                     } else if let Some(target) =
                         cached_alias(idx, &k.model, provider, &mut resolved_aliases, defer.sink())
                     {
-                        set_alias_target(k, alias_known, target);
+                        set_alias_target(idx, k, aliased_known, target);
                     }
                 }
                 continue;
@@ -4080,15 +4268,22 @@ impl Admitted {
             }
             let Kept {
                 known,
-                alias_known,
+                aliased_known,
                 by_key,
                 parked,
+                expired_lists,
                 ..
             } = &mut *kept;
             let k = &mut known[idx];
-            retain_listed(&mut k.lists[*pool], by_key, idx, *pool, |e| {
-                e.slot & *covered == 0
-            });
+            let number = k.load_limits.number();
+            retain_listed(
+                &mut k.lists[*pool],
+                by_key,
+                idx,
+                *pool,
+                |e| e.slot & *covered == 0,
+                |removed| record_expired(expired_lists, number, *pool, removed),
+            );
             for entry in entered {
                 if push_listed(&mut k.lists[*pool], entry) {
                     if let Some(pushed) = k.lists[*pool].last() {
@@ -4102,11 +4297,11 @@ impl Admitted {
             k.refresh[*pool] &= !*covered;
             if k.model.as_ref() != UNKNOWN_MODEL_ID {
                 if !k.lists.iter().flatten().any(|e| !e.keys.is_empty()) {
-                    set_alias_target(k, alias_known, None);
+                    set_alias_target(idx, k, aliased_known, None);
                 } else if let Some(target) =
                     cached_alias(idx, &k.model, provider, &mut resolved_aliases, defer.sink())
                 {
-                    set_alias_target(k, alias_known, target);
+                    set_alias_target(idx, k, aliased_known, target);
                 }
             }
             applied.push((idx, *pool, *covered));
@@ -4114,7 +4309,13 @@ impl Admitted {
         if applied.is_empty() {
             return (false, conflicted, defer.sink().faults - before);
         }
-        invalidate_withdrawn_aliases(&mut kept, provider, &mut resolved_aliases, defer.sink());
+        self.reconcile_changed_aliases(
+            &mut kept,
+            provider,
+            alias_gen,
+            &mut resolved_aliases,
+            defer.sink(),
+        );
         let up = Update::Join(Prune::Many(&applied), loads, None);
         let _reopened = self.restated(
             &mut kept,
@@ -4137,7 +4338,7 @@ impl Admitted {
         let Kept {
             known,
             known_by_number,
-            alias_known,
+            aliased_known: kept_aliased,
             workers: held,
             dirty,
             by_url,
@@ -4161,12 +4362,7 @@ impl Admitted {
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         let mut resumed_parked = Vec::new();
-        let mut published_workers = PublishedWorkersCache::default();
         let mut aliased_known: Vec<(usize, Arc<str>)> = Vec::new();
-        let incoming_target = known[meta.known]
-            .alias_target
-            .as_deref()
-            .unwrap_or(&known[meta.known].model);
         for ((_, key), worker) in members {
             let mut rebound = false;
             let held = match held.entry(key) {
@@ -4207,6 +4403,13 @@ impl Admitted {
                             }
                         }
                         if same_role && !dead_eligible.is_empty() {
+                            let mut target_confirmed: FxHashMap<Arc<str>, bool> =
+                                FxHashMap::default();
+                            for &(k, _) in &rejoin {
+                                if known[k].alias_target.is_none() {
+                                    target_confirmed.insert(Arc::clone(&known[k].model), true);
+                                }
+                            }
                             for m in &held.of {
                                 let Some(&at) = known_by_number.get(&m.load_limits.number()) else {
                                     continue;
@@ -4238,40 +4441,55 @@ impl Admitted {
                                     None => None,
                                 };
                                 if let Some(target) = resolved {
-                                    let confirmed = target.as_ref() == incoming_target
-                                        || rejoin.iter().any(|&(k, _)| {
-                                            known[k].model.as_ref() == target.as_ref()
-                                        })
-                                        || lists.is_some_and(|lists| {
-                                            cached_model_workers(
-                                                at,
-                                                model,
-                                                lists,
-                                                &mut published_workers,
+                                    #[cfg(test)]
+                                    tests::count_rebind_probe();
+                                    let confirmed = match target_confirmed
+                                        .get(target.as_ref())
+                                        .copied()
+                                    {
+                                        Some(ok) => ok,
+                                        None => match lists.and_then(|lists| {
+                                            caught(
+                                                || lists.model_has_worker(target.as_ref(), worker),
                                                 payloads,
                                             )
-                                            .flatten()
-                                            .is_some_and(|set| set.contains(&object(worker)))
-                                        });
+                                        }) {
+                                            Some(Some(ok)) => {
+                                                target_confirmed.insert(Arc::clone(&target), ok);
+                                                ok
+                                            }
+                                            _ => false,
+                                        },
+                                    };
                                     if confirmed {
                                         rejoin.insert((at, m.pool));
                                         aliased_known.push((at, target));
                                     }
                                     continue;
                                 }
-                                let confirmed = match lists {
-                                    Some(lists) => match cached_model_workers(
-                                        at,
-                                        model,
-                                        lists,
-                                        &mut published_workers,
-                                        payloads,
-                                    ) {
-                                        None => false,
-                                        Some(Some(set)) => set.contains(&object(worker)),
-                                        Some(None) => serves_canonical(worker, model),
-                                    },
-                                    None => serves_canonical(worker, model),
+                                let confirmed = match target_confirmed.get(model).copied() {
+                                    Some(ok) => ok,
+                                    None => {
+                                        let check = match lists {
+                                            Some(lists) => match caught(
+                                                || lists.model_has_worker(model, worker),
+                                                payloads,
+                                            ) {
+                                                None => None,
+                                                Some(Some(ok)) => Some(ok),
+                                                Some(None) => Some(serves_canonical(worker, model)),
+                                            },
+                                            None => Some(serves_canonical(worker, model)),
+                                        };
+                                        match check {
+                                            Some(ok) => {
+                                                target_confirmed
+                                                    .insert(Arc::clone(&known[at].model), ok);
+                                                ok
+                                            }
+                                            None => false,
+                                        }
+                                    }
                                 };
                                 if confirmed {
                                     rejoin.insert((at, m.pool));
@@ -4330,7 +4548,9 @@ impl Admitted {
             }
         }
         for (at, target) in aliased_known {
-            set_alias_target(&mut known[at], alias_known, Some(target));
+            if known[at].alias_target.is_none() {
+                set_alias_target(at, &mut known[at], kept_aliased, Some(target));
+            }
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -4598,9 +4818,11 @@ impl Admitted {
             unobservable,
             expiries,
             parked,
+            expired_lists,
             retry,
             share_changed,
-            alias_known: _,
+            aliased_known: _,
+            alias_generation: _,
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);
@@ -4617,8 +4839,7 @@ impl Admitted {
         };
         if let Some((deferred_workers, deferred_lists, deferred_reopened)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
-            let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
-                FxHashMap::default();
+            let mut expired = std::mem::take(expired_lists);
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
@@ -4628,27 +4849,20 @@ impl Admitted {
                 let masks = std::array::from_fn::<_, POOLS, _>(|p| prune.mask(at, p, known));
                 for (pool, lists) in known.lists.iter_mut().enumerate() {
                     let mask = masks[pool];
-                    let mut record_expired = |e: &Listed| {
-                        if e.list.strong_count() != 0 {
-                            for &(_, key) in &e.keys {
-                                expired_lists
-                                    .entry((number, pool, key))
-                                    .or_default()
-                                    .push(Weak::clone(&e.list));
-                            }
-                        }
-                    };
                     if mask != 0 {
-                        retain_listed(lists, by_key, at, pool, |e| {
-                            if e.live() || e.slot & mask == 0 {
-                                return true;
-                            }
-                            record_expired(e);
-                            false
-                        });
+                        retain_listed(
+                            lists,
+                            by_key,
+                            at,
+                            pool,
+                            |e| e.live() || e.slot & mask == 0,
+                            |removed| record_expired(&mut expired, number, pool, removed),
+                        );
                     }
                     if is_sweep {
-                        compact_provisional(lists, by_key, at, pool, &mut record_expired);
+                        compact_provisional(lists, by_key, at, pool, |removed| {
+                            record_expired(&mut expired, number, pool, removed);
+                        });
                     }
                     let keys = lists.iter().flat_map(|e| e.keys.iter());
                     let before = standing.len();
@@ -4705,7 +4919,7 @@ impl Admitted {
                         unindex_unobservable(unobservable, number, *key);
                     }
                     member.since.gone();
-                    if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
+                    if let Some(lists) = expired.get(&(number, member.pool, *key)) {
                         for list in lists {
                             parked.insert(
                                 (number, member.pool, *key, list_addr(list.as_ptr())),
@@ -5658,7 +5872,7 @@ pub(crate) use tests::{
     at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
-    on_set_step, on_staff_step,
+    on_set_step, on_staff_step, rebind_probes,
 };
 
 #[cfg(test)]

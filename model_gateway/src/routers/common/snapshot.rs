@@ -423,8 +423,12 @@ impl ModelLists for RegistryLists {
         self.0.resolve_model_alias(model)
     }
 
-    fn model_workers(&self, model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
-        Some(Arc::clone(self.0.get_routing_snapshot(model).members()))
+    fn model_alias_generation(&self) -> Option<u64> {
+        Some(self.0.model_alias_generation())
+    }
+
+    fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+        Some(self.0.contains_model_worker(model, worker))
     }
 }
 

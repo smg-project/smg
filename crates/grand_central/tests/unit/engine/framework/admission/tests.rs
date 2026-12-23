@@ -3873,7 +3873,7 @@ fn sender_probes(f: impl FnOnce()) -> usize {
     SENDER_PROBES.with(std::cell::Cell::get)
 }
 
-fn rebind_probes(f: impl FnOnce()) -> usize {
+pub(crate) fn rebind_probes(f: impl FnOnce()) -> usize {
     REBIND_PROBES.with(|count| count.set(0));
     f();
     REBIND_PROBES.with(std::cell::Cell::get)

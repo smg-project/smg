@@ -499,11 +499,18 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
         None
     }
 
-    /// Published workers currently indexed for `model` (following an active alias to its canonical
-    /// model), or `None` when the host does not expose published slices here. The engine calls
-    /// this under its admission lock, on the request path too: do not wait here or call back into
-    /// the engine.
-    fn model_workers(&self, _model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
+    /// Monotonic generation bumped whenever [`Self::resolve_model_alias`] may change for any
+    /// model, or `None` when the host does not track alias changes. The engine calls this under
+    /// its admission lock, on the request path too: do not wait here or call back into the engine.
+    fn model_alias_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether `worker` is currently published under `model` (following an active alias to its
+    /// canonical model), or `None` when the host does not expose an O(1) membership index here.
+    /// The engine calls this under its admission lock, on the request path too: do not wait here
+    /// or call back into the engine.
+    fn model_has_worker(&self, _model: &str, _worker: &Arc<dyn Worker>) -> Option<bool> {
         None
     }
 }

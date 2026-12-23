@@ -169,9 +169,12 @@ impl crate::engine::ModelLists for ControllerLists {
         self.0.registry().resolve_model_alias(model)
     }
 
-    fn model_workers(&self, model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
-        use smg_worker::registry::Generation as _;
-        Some(Arc::clone(self.0.registry().generation(model).members()))
+    fn model_alias_generation(&self) -> Option<u64> {
+        Some(self.0.registry().model_alias_generation())
+    }
+
+    fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+        Some(self.0.registry().contains_model_worker(model, worker))
     }
 }
 
