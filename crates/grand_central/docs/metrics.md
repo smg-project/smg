@@ -816,7 +816,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
 
-- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at its good end.
+- `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` counts a charged request's tokens at an end that states them, good or not.
   `kind` is `uncached`, `cached` or `output`.
   A limit that states a kind of token has the three rows, and any other limit has none.
 
