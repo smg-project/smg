@@ -3543,6 +3543,20 @@ impl RouterTrait for PDRouter {
         let model = ResolvedModel::new(&self.worker_registry, model_id);
         let mut body = Arc::unwrap_or_clone(body);
         if let Err(refusal) = model.prepare_chat(&mut body) {
+            let snapshot = self
+                .worker_registry
+                .get_canonical_routing_snapshot(model.id());
+            for (pool, role) in [
+                (RoutingPool::HttpPrefill, WorkerRole::Prefill),
+                (RoutingPool::HttpDecode, WorkerRole::Decode),
+            ] {
+                if snapshot.pool(pool).is_empty() {
+                    return Self::handle_server_selection_error(Self::pair_failure(PairFailure {
+                        role,
+                        verdict: PlacementFailure::NoCandidates,
+                    }));
+                }
+            }
             return refusal;
         }
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)

@@ -158,6 +158,12 @@ pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator
         validate_flash_sampling(req)?;
     }
     validate_thinking(req, is_glm53(&req.model))?;
+    validate_tools_and_content(req)
+}
+
+pub(super) fn validate_tools_and_content(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
     validate_tools(req)?;
     validate_content_parts(req)
 }

@@ -467,8 +467,9 @@ impl ProviderProfile {
         match self {
             Self::DeepSeek if routed => {
                 deepseek::normalize_thinking(req);
-                deepseek::validate_chat(req)
+                validate_deepseek_chat(req)
             }
+            Self::Minimax if routed => validate_minimax_chat(req),
             Self::Zai => {
                 let glm53 =
                     flash || self.is_resolved_series(requested, canonical, zai::is_glm53_name);
@@ -487,6 +488,9 @@ impl ProviderProfile {
                     zai::validate_flash_sampling(req)?;
                 }
                 zai::validate_thinking(req, glm53)?;
+                if routed {
+                    zai::validate_tools_and_content(req)?;
+                }
                 if glm53 {
                     zai::map_glm53_efforts(req);
                 }
@@ -511,7 +515,7 @@ impl ProviderProfile {
         // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
         // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
         let family = match self {
-            Self::Kimi => kimi::is_k3_name,
+            Self::Kimi => kimi::is_versioned_kimi_name,
             Self::Zai => zai::is_versioned_glm_name,
             _ => return false,
         };

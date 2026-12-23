@@ -174,6 +174,16 @@ fn on_role(code: &'static str, role: &str, rule: &str) -> validator::ValidationE
     )
 }
 
+pub(super) fn is_versioned_kimi_name(model: &str) -> bool {
+    is_k3_name(model)
+        || model.split('/').any(|segment| {
+            ["kimi-k2", "kimi_k2"].iter().any(|prefix| {
+                super::starts_with_ignore_ascii_case(segment, prefix)
+                    && !segment[prefix.len()..].starts_with(|c: char| c.is_ascii_digit())
+            })
+        })
+}
+
 pub(super) fn is_k3_name(model: &str) -> bool {
     model.split('/').any(|segment| {
         super::starts_with_ignore_ascii_case(segment, "kimi-k3")

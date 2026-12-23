@@ -883,6 +883,86 @@ async fn resolved_glm53_rejects_disabled_thinking_and_none_efforts() {
 }
 
 #[tokio::test]
+async fn a_card_alias_checks_tool_history_and_content_under_the_live_vendor() {
+    const FAST: &str = "vendor-tool-parity/fast";
+    let orphan = json!({"messages":[{"role":"user", "content":"hi"},
+        {"role":"tool","tool_call_id":"orphan","content":"ok"}]});
+    let call =
+        json!({"id":"call_one", "type":"function", "function":{"name":"search", "arguments":"{}"}});
+    for (target, mut body, code) in [
+        (
+            "vendor-tool-parity/deepseek-v4-pro",
+            orphan.clone(),
+            "tool_message_without_tool_calls",
+        ),
+        (
+            "vendor-tool-parity/MiniMax-M3",
+            orphan,
+            "tool_call_id_mismatch",
+        ),
+        (
+            "vendor-tool-parity/MiniMax-M3",
+            json!({"messages":[{"role":"user","content":"hi"},
+            {"role":"assistant", "tool_calls":[call, call]}]}),
+            "tool_call_id_duplicate",
+        ),
+        (
+            "vendor-tool-parity/MiniMax-M3",
+            json!({"messages":[{"role":"user","content":"hi"},
+            {"role":"assistant", "tool_calls":[{"id":"call_one", "type":"function", "function":{"name":"search", "arguments":"not-json"}}]}]}),
+            "tool_call_arguments_invalid_json",
+        ),
+        (
+            "vendor-tool-parity/glm-5.3",
+            json!({"messages":[{"role":"user", "content":"hi"}],
+            "tools":[{"type":"other", "function":{"name":"search", "parameters":{"type":"object"}}}]}),
+            "tool_type_not_supported",
+        ),
+        (
+            "vendor-tool-parity/glm-5.3",
+            json!({"messages":[{"role":"user", "content":[
+            {"type":"file_url", "file_url":{"url":"https://example.com/file.txt"}}]}]}),
+            "content_part_not_supported",
+        ),
+    ] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let seen = Seen::default();
+        serve(&ctx, &seen, ModelCard::new(target).with_alias(FAST)).await;
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        body["model"] = json!(FAST);
+        let chat = validated::<ChatCompletionRequest>(body).await;
+        let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+        assert_refused_before_dispatch(response, &seen, code).await;
+    }
+}
+
+#[tokio::test]
+async fn a_live_k2_does_not_inherit_a_k3_alias_after_deepseek_ingress() {
+    const NAME: &str = "live-k2-override/kimi-k3";
+    ProviderProfile::register_model_aliases([(NAME, "live-k2-override/deepseek-v4-pro")]);
+    assert_eq!(ProviderProfile::for_model(NAME), ProviderProfile::DeepSeek);
+    for target in [
+        "live-k2-override/kimi-k2",
+        "live-k2-override/Kimi_K2.6",
+        "live-k2-override/kimi-k3.1",
+    ] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let seen = Seen::default();
+        serve(&ctx, &seen, ModelCard::new(target).with_alias(NAME)).await;
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+        let response =
+            chat_under_alias(&router, NAME, json!({"thinking":{"type":"adaptive"}})).await;
+        if target.ends_with("k3.1") {
+            assert_refused_before_dispatch(response, &seen, "thinking_type_not_supported").await;
+        } else {
+            assert_eq!(response.status(), StatusCode::OK, "{target}");
+            assert!(prompt_sent(&seen).is_some());
+        }
+    }
+}
+
+#[tokio::test]
 async fn resolved_k3_enforces_single_choice_sampling_and_thinking() {
     const ALIAS: &str = "k3-choice/kimi-k3";
     const GLM: &str = "k3-choice/glm-5.2";
@@ -908,8 +988,11 @@ async fn resolved_k3_enforces_single_choice_sampling_and_thinking() {
             "thinking_effort_invalid",
         ),
     ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         assert_refused_before_dispatch(chat_under_alias(&router, ALIAS, fields).await, &seen, code)
             .await;
+        assert_early_refusal(&recorder.handle().render(), LIVE, "chat");
     }
 }
 
@@ -1193,7 +1276,6 @@ async fn an_out_of_pool_alias_cannot_reject_a_tool_reference_during_chat_prepara
     assert_early_refusal(&recorder.handle().render(), PROD, "chat");
 }
 
-#[cfg(feature = "gateway-api")]
 fn assert_early_refusal(rendered: &str, model: &str, endpoint: &str) {
     let labels = [
         format!("model=\"{model}\""),

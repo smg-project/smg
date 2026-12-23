@@ -289,15 +289,21 @@ impl GrpcRouter {
         });
         let provider = ProviderProfile::for_resolved_model(model_id, target);
         let validation = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target);
-        if let Err(refusal) =
-            self.check_scope_at_admission(tenant_meta, served, validation.is_err())
-        {
+        let result = self
+            .check_scope_at_admission(tenant_meta, served, validation.is_err())
+            .and_then(|()| {
+                validation
+                    .map_err(|err| openai_protocol::validated::validation_error_response(&err))
+            });
+        if let Err(refusal) = result {
             const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
-            self.pipeline.record_request(ENDPOINT, served, body.stream);
-            self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
+            let label = self.worker_registry.metric_model_label(served);
+            self.pipeline
+                .record_labeled_request(ENDPOINT, label, body.stream);
+            self.pipeline
+                .record_labeled_error(ENDPOINT, label, &refusal);
             return Err(refusal);
         }
-        validation.map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
         let model_id_cloned = served.to_owned();
         Ok((body, model_id_cloned, provider))
     }

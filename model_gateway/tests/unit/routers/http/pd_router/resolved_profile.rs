@@ -19,7 +19,9 @@ async fn send(
     mut fields: Value,
 ) -> Response {
     fields["model"] = json!(alias);
-    fields["messages"] = json!([{"role":"user", "content":"hi"}]);
+    if fields.get("messages").is_none() {
+        fields["messages"] = json!([{"role":"user", "content":"hi"}]);
+    }
     let request = Request::builder()
         .header(CONTENT_TYPE, "application/json")
         .body(Body::from(fields.to_string()))
@@ -47,6 +49,67 @@ async fn http_workers(live: &str, alias: &str) -> (Router, PDRouter, Vec<Recorde
     let single = Router::new(&app).await.expect("regular router");
     let pair = PDRouter::new(&app).await.expect("PD router");
     (single, pair, recorded)
+}
+
+#[tokio::test]
+async fn a_grpc_only_card_cannot_supply_an_http_validation_error() {
+    use openai_protocol::model_card::ModelCard;
+    use smg_worker::{identity::basic::ConnectionMode, test_support::no_health_check};
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    const FAST: &str = "http-other-family/fast";
+    let app = create_test_app_context();
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:9111")
+        .model(ModelCard::new("http-other-family/kimi-k3").with_alias(FAST))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Vllm)
+        .health_config(no_health_check())
+        .build();
+    app.worker_registry
+        .register(Arc::new(worker))
+        .expect("worker");
+    let regular = Router::new(&app).await.expect("regular router");
+    let pair = PDRouter::new(&app).await.expect("PD router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let routes: [(&dyn RouterTrait, _, _); 2] = [
+        (&regular, StatusCode::NOT_FOUND, "model_not_found"),
+        (
+            &pair,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_available_workers",
+        ),
+    ];
+    for (router, status, code) in routes {
+        for fields in [json!({}), json!({"top_p":0.8})] {
+            let response = send(router, &tenant, FAST, fields).await;
+            assert_eq!(response.status(), status, "{code}");
+            assert_eq!(error::extract_error_code_from_response(&response), code);
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_http_routes_reject_orphan_tool_results_for_a_deepseek_card() {
+    const FAST: &str = "http-pairing/fast";
+    let (regular, pair, recorded) = http_workers("http-pairing/deepseek-v4-pro", FAST).await;
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let routes: [&dyn RouterTrait; 2] = [&regular, &pair];
+    for router in routes {
+        let body = json!({"messages":[{"role":"user", "content":"hi"},
+            {"role":"tool", "tool_call_id":"missing", "content":"ok"}]});
+        let response = send(router, &tenant, FAST, body).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let error: Value = serde_json::from_slice(&bytes).expect("json error");
+        assert_eq!(error["error"]["code"], "tool_message_without_tool_calls");
+    }
+    assert!(recorded
+        .iter()
+        .all(|log| log.lock().expect("requests").is_empty()));
 }
 
 #[tokio::test]
