@@ -3565,7 +3565,7 @@ fn end_the_arena_keeping_free_arrays(index: &ChainIndex) {
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
-    for list in &index.arena.free_tables {
+    for list in &*index.arena.free_tables {
         while list.pop().is_some() {}
     }
 }
@@ -4875,3 +4875,313 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
     expected_scores.sort_unstable();
     assert_eq!(scores(&index, &chain), expected_scores);
 }
+
+#[test]
+fn root_nonempty_tracks_every_root_shard_and_bit() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+
+    let mut per_shard: Vec<Option<StoredBlock>> = vec![None; ROOT_SHARDS as usize];
+    let mut found = 0usize;
+    for attempt in 0..10_000u64 {
+        let hash = content(10_000 + attempt, 0);
+        let shard = index.root_for(hash.0) as usize;
+        if per_shard[shard].is_none() {
+            per_shard[shard] = Some(blocks_of(&[hash])[0]);
+            found += 1;
+            if found == ROOT_SHARDS as usize {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        found, ROOT_SHARDS as usize,
+        "root sharding did not reach all {ROOT_SHARDS} shards within 10_000 attempts"
+    );
+    let blocks: Vec<StoredBlock> = per_shard.into_iter().map(Option::unwrap).collect();
+
+    assert!(index.is_empty());
+    assert_eq!(index.root_nonempty.load(Ordering::Acquire), 0);
+    for (shard, &block) in blocks.iter().enumerate() {
+        index
+            .apply_stored(w, &[block], None, &mut map)
+            .expect("store");
+        assert!(!index.is_empty());
+        assert_eq!(index.root_nonempty.load(Ordering::Acquire), 1u64 << shard);
+        index.apply_removed(w, &[block.seq_hash], &mut map);
+        assert!(index.is_empty());
+        assert_eq!(index.root_nonempty.load(Ordering::Acquire), 0);
+    }
+
+    for &block in &blocks {
+        index
+            .apply_stored(w, &[block], None, &mut map)
+            .expect("store all");
+    }
+    assert!(!index.is_empty());
+    assert_eq!(index.root_nonempty.load(Ordering::Acquire), u64::MAX);
+    for (idx, &block) in blocks.iter().enumerate() {
+        index.apply_removed(w, &[block.seq_hash], &mut map);
+        assert_eq!(index.is_empty(), idx + 1 == blocks.len());
+    }
+
+    for &block in &blocks {
+        index
+            .apply_stored(w, &[block], None, &mut map)
+            .expect("store all again");
+    }
+    for (idx, &block) in blocks.iter().rev().enumerate() {
+        index.apply_removed(w, &[block.seq_hash], &mut map);
+        assert_eq!(index.is_empty(), idx + 1 == blocks.len());
+    }
+}
+
+#[test]
+fn is_empty_never_observes_true_during_root_63_to_root_0_handoff() {
+    use std::sync::{atomic::AtomicBool, Barrier};
+
+    struct SetFlag<'a>(&'a AtomicBool);
+    impl Drop for SetFlag<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let index = ChainIndex::with_max_workers(4);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    let mut root_0 = None;
+    let mut root_63 = None;
+    for attempt in 0..10_000u64 {
+        let hash = content(20_000 + attempt, 0);
+        match index.root_for(hash.0) {
+            0 if root_0.is_none() => root_0 = Some(blocks_of(&[hash])[0]),
+            id if id == ROOT_SHARDS - 1 && root_63.is_none() => {
+                root_63 = Some(blocks_of(&[hash])[0]);
+            }
+            _ => {}
+        }
+        if root_0.is_some() && root_63.is_some() {
+            break;
+        }
+    }
+    let block_0 = root_0.expect("root 0 not reached within 10_000 attempts");
+    let block_63 = root_63.expect("root 63 not reached within 10_000 attempts");
+
+    index
+        .apply_stored(w, &[block_63], None, &mut map)
+        .expect("initial root 63 store");
+    assert_eq!(
+        index.root_nonempty.load(Ordering::Acquire),
+        1u64 << (ROOT_SHARDS - 1)
+    );
+
+    let done = AtomicBool::new(false);
+    let first_on_root_0 = AtomicBool::new(false);
+    let reader_ack = AtomicBool::new(false);
+    let reader_done = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let gate = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _exit = SetFlag(&reader_done);
+            gate.wait();
+            let mut local = 0usize;
+            let mut acked = false;
+            while !done.load(Ordering::Acquire) {
+                let on_root_0 = !acked && first_on_root_0.load(Ordering::Acquire);
+                assert!(!index.is_empty());
+                local += 1;
+                if on_root_0 {
+                    reader_ack.store(true, Ordering::Release);
+                    acked = true;
+                }
+            }
+            reads.store(local, Ordering::Release);
+        });
+        gate.wait();
+        let _finish = SetFlag(&done);
+        for round in 0..=2_000 {
+            index
+                .apply_stored(w, &[block_0], None, &mut map)
+                .expect("store root 0");
+            index.apply_removed(w, &[block_63.seq_hash], &mut map);
+            if round == 0 {
+                assert_eq!(index.root_nonempty.load(Ordering::Acquire), 1u64);
+                first_on_root_0.store(true, Ordering::Release);
+                while !reader_ack.load(Ordering::Acquire) && !reader_done.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                if reader_done.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            index
+                .apply_stored(w, &[block_63], None, &mut map)
+                .expect("store root 63");
+            index.apply_removed(w, &[block_0.seq_hash], &mut map);
+        }
+    });
+
+    assert!(reader_ack.load(Ordering::Acquire));
+    assert!(reads.load(Ordering::Acquire) > 0);
+    assert_eq!(
+        index.root_nonempty.load(Ordering::Acquire),
+        1u64 << (ROOT_SHARDS - 1)
+    );
+    index.apply_removed(w, &[block_63.seq_hash], &mut map);
+    assert!(index.is_empty());
+}
+
+#[test]
+fn per_worker_runs_died_sums_across_workers_clears_and_reuse() {
+    let index = ChainIndex::with_max_workers(4);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    assert_eq!([w0, w1, w2], [0, 1, 2]);
+    let mut m0 = ChainBlockMap::default();
+    let mut m1 = ChainBlockMap::default();
+    let mut m2 = ChainBlockMap::default();
+    let runs_died_slots = || {
+        [
+            index.worker_counters[w0 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[w1 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[w2 as usize]
+                .runs_died
+                .load(Ordering::Relaxed),
+            index.worker_counters[3].runs_died.load(Ordering::Relaxed),
+        ]
+    };
+
+    let mut distinct = Vec::with_capacity(4);
+    let mut shards = FxHashSet::default();
+    for attempt in 0..10_000u64 {
+        let head = content(200 + attempt, 0);
+        if shards.insert(index.root_for(head.0)) {
+            distinct.push(blocks_of(&[head, content(200 + attempt, 1)]));
+            if distinct.len() == 4 {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        distinct.len(),
+        4,
+        "root sharding did not yield 4 distinct shards within 10_000 attempts"
+    );
+    let [c0, c1, c2, c3]: [Vec<StoredBlock>; 4] = distinct.try_into().expect("4 chains");
+
+    index.apply_stored(w0, &c0, None, &mut m0).expect("s0");
+    index.apply_stored(w1, &c1, None, &mut m1).expect("s1");
+    index.apply_stored(w2, &c2, None, &mut m2).expect("s2");
+    assert_eq!(index.current_size(), 6);
+    assert_eq!(index.entry_count(), 6);
+    assert_eq!(index.worker_block_count(w1), 2);
+    assert_eq!(index.stats().runs_died, 0);
+    assert_eq!(runs_died_slots(), [0, 0, 0, 0]);
+
+    let seqs1: Vec<SequenceHash> = c1.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &seqs1, &mut m1);
+    assert_eq!(index.worker_block_count(w1), 0);
+    assert_eq!(index.stats().runs_died, 1);
+    assert_eq!(runs_died_slots(), [0, 1, 0, 0]);
+
+    index.apply_cleared(w2, &mut m2);
+    assert_eq!(index.worker_block_count(w2), 0);
+    assert_eq!(index.stats().runs_died, 2);
+    assert_eq!(runs_died_slots(), [0, 1, 1, 0]);
+
+    index.remove_worker(w0, m0);
+    assert_eq!(index.stats().runs_died, 3);
+    assert_eq!(runs_died_slots(), [1, 1, 1, 0]);
+    assert!(index.is_empty());
+
+    let reused = index.intern_worker("w3").expect("w3");
+    assert_eq!(reused, w0);
+    let mut m3 = ChainBlockMap::default();
+    index.apply_stored(reused, &c3, None, &mut m3).expect("s3");
+    assert_eq!(index.stats().runs_died, 3);
+    assert_eq!(runs_died_slots(), [1, 1, 1, 0]);
+    index.apply_cleared(reused, &mut m3);
+    assert_eq!(index.stats().runs_died, 4);
+    assert_eq!(runs_died_slots(), [2, 1, 1, 0]);
+    assert_eq!(index.current_size(), 0);
+    assert_eq!(index.entry_count(), 0);
+    assert!(index.is_empty());
+}
+
+#[test]
+fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
+    let pad = align_of::<CachePadded<u64>>();
+    assert!(pad >= 64);
+    assert_eq!(align_of::<ChainIndex>() % pad, 0);
+    assert_eq!(size_of::<ChainIndex>() % pad, 0);
+    assert_eq!(align_of::<WordArena>() % pad, 0);
+    assert_eq!(align_of::<RunSlab>() % pad, 0);
+
+    let arena_base = std::mem::offset_of!(ChainIndex, arena);
+    let slab_base = std::mem::offset_of!(ChainIndex, slab);
+    let root_base = std::mem::offset_of!(ChainIndex, root_nonempty);
+    assert_eq!(arena_base % pad, 0);
+    assert_eq!(slab_base % pad, 0);
+    assert_eq!(root_base % pad, 0);
+    assert!(std::mem::offset_of!(WordArena, cap_words) <= 64);
+
+    let read_blocks = [
+        std::mem::offset_of!(ChainIndex, child_key_xor) / pad,
+        std::mem::offset_of!(ChainIndex, words) / pad,
+        std::mem::offset_of!(ChainIndex, worker_counters) / pad,
+        std::mem::offset_of!(ChainIndex, max_workers) / pad,
+        std::mem::offset_of!(ChainIndex, worker_to_id) / pad,
+        std::mem::offset_of!(ChainIndex, ids_reused) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, dir)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, free_arrays)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, free_tables)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, free_partials)) / pad,
+        (arena_base + std::mem::offset_of!(WordArena, cap_words)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, first)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, dir)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, words)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, live_words)) / pad,
+    ];
+    let free_off = slab_base + std::mem::offset_of!(RunSlab, free);
+    let write_blocks = [
+        (arena_base + std::mem::offset_of!(WordArena, next)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, next)) / pad,
+        free_off / pad,
+        (free_off + size_of::<SegQueue<u32>>() - 1) / pad,
+        root_base / pad,
+        std::mem::offset_of!(ChainIndex, registry) / pad,
+        std::mem::offset_of!(ChainIndex, cap_refusals) / pad,
+        std::mem::offset_of!(ChainIndex, splits_prefix_holders) / pad,
+    ];
+    for (r_idx, &r_block) in read_blocks.iter().enumerate() {
+        for (w_idx, &w_block) in write_blocks.iter().enumerate() {
+            assert_ne!(
+                r_block, w_block,
+                "read field {r_idx} shares a {pad}-byte block with mutable field {w_idx}"
+            );
+        }
+    }
+    assert_ne!(
+        root_base / pad,
+        std::mem::offset_of!(ChainIndex, registry) / pad
+    );
+    assert_ne!(
+        (slab_base + std::mem::offset_of!(RunSlab, next)) / pad,
+        (slab_base + std::mem::offset_of!(RunSlab, free)) / pad
+    );
+    assert_eq!(size_of::<CachePadded<WorkerCounters>>(), pad);
+    assert_eq!(align_of::<CachePadded<WorkerCounters>>(), pad);
+    assert_eq!(size_of::<CachePadded<AtomicU64>>(), pad);
+    assert_eq!(align_of::<CachePadded<AtomicU64>>(), pad);
+}
+
+mod arena_and_slab_invariants;
+mod internal_invariants;

@@ -3,6 +3,8 @@ use std::sync::{
     Arc,
 };
 
+use parking_lot::ReentrantMutex;
+
 use super::{
     super::{LoadLimits, Tally, WorkerLoad, UNCOUNTED, UNREPORTED},
     DirtyPage, Sizing, NO_SLOT, PAGE_SLOTS,
@@ -25,7 +27,7 @@ pub(in super::super) fn stub_load(id: u64) -> Arc<WorkerLoad> {
         worker: (WorkerId(id), 0, 1),
         report_at: AtomicU64::new(0),
         load_panicked: AtomicBool::new(false),
-        room_lock: None,
+        judging: ReentrantMutex::new(()),
     })
 }
 

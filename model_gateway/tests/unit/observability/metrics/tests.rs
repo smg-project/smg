@@ -2288,6 +2288,99 @@ fn a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap() {
     }
 }
 
+/// Runs in a process of its own so filling the global custom profile table does not affect sibling tests.
+#[test]
+fn reloading_over_cap_custom_profiles_bounds_selection_handles_and_series() {
+    use std::{env, process::Command};
+
+    const NAME: &str = "observability::metrics::tests::\
+                        reloading_over_cap_custom_profiles_bounds_selection_handles_and_series";
+    const ALONE: &str = "SMG_GATEWAY_PROFILE_SERIES_CAP_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let child = Command::new(env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the case's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    const CUSTOM_CAP: usize = 1024;
+    const TOTAL_CUSTOM: usize = 1050;
+    let model = "m_profile_series_capped";
+    let (workers, policies) = gateway_under(model, "overflow_profile_0");
+    let mut max_kept = 0;
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        select_one(&workers, &policies, model);
+        max_kept = max_kept.max(selection_handles());
+        for at in 1..TOTAL_CUSTOM {
+            reload(
+                &workers,
+                &policies,
+                &format!("overflow_profile_{at}"),
+                (at + 1) as u64,
+            );
+            select_one(&workers, &policies, model);
+            max_kept = max_kept.max(selection_handles());
+        }
+        reload(
+            &workers,
+            &policies,
+            "overflow_profile_0",
+            (TOTAL_CUSTOM + 1) as u64,
+        );
+        select_one(&workers, &policies, model);
+        max_kept = max_kept.max(selection_handles());
+        reload(
+            &workers,
+            &policies,
+            "round_robin",
+            (TOTAL_CUSTOM + 2) as u64,
+        );
+        select_one(&workers, &policies, model);
+        max_kept = max_kept.max(selection_handles());
+        handles::reset();
+    });
+
+    assert_eq!(
+        max_kept, 1,
+        "reloads must keep at most one selection handle"
+    );
+    let prefix = format!(
+        "smg_worker_selection_total{{worker_type=\"regular\",connection_mode=\"http\",\
+         model=\"{model}\",policy=\""
+    );
+    let series: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .collect();
+    assert_eq!(
+        series.len(),
+        CUSTOM_CAP + 2,
+        "expected {CUSTOM_CAP} custom + other + round_robin series, got {}",
+        series.len()
+    );
+    for expected in [
+        selections_line(model, "overflow_profile_0", 2),
+        selections_line(model, "other", TOTAL_CUSTOM - CUSTOM_CAP),
+        selections_line(model, "round_robin", 1),
+    ] {
+        assert!(
+            series.contains(&expected.as_str()),
+            "missing {expected} among {} series",
+            series.len()
+        );
+    }
+}
+
 #[test]
 #[ignore = "a timing, not a check"]
 #[expect(clippy::print_stdout, reason = "the timing is the output")]

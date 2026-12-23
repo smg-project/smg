@@ -348,10 +348,50 @@ pub(crate) struct SpecFile {
     unsettled: u32,
 }
 
+#[cfg(feature = "controller")]
+pub(crate) struct Staged {
+    path: PathBuf,
+    format: Format,
+    found: Seen,
+    document: Vec<u8>,
+}
+
+#[cfg(feature = "controller")]
+impl Staged {
+    /// Under a shared lease the commit validates without applying; [`Door::deferred_now`] applies
+    /// the startup bytes only if no generation stands.
+    pub(crate) fn commit(self, door: Arc<impl Door + 'static>) -> Result<SpecFile, SpecRejected> {
+        let Self {
+            path,
+            format,
+            found,
+            document,
+        } = self;
+        let read_digest = Some(digest_of(&document));
+        door.start_with(document, format)?;
+        let took = door.takes();
+        Ok(SpecFile {
+            path,
+            format,
+            door,
+            recorded: Recorded::Read {
+                state: FileState::of(found, read_digest),
+                took,
+                under: None,
+            },
+            pending: None,
+            unsettled: 0,
+        })
+    }
+}
+
 impl SpecFile {
-    /// Under a shared lease startup validates without applying; [`Door::deferred_now`] applies the
-    /// startup bytes only if no generation stands.
     #[cfg(feature = "controller")]
+    pub(crate) fn stage(path: PathBuf) -> Result<Staged, SpecRejected> {
+        Self::stage_reading(path, look, read)
+    }
+
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn start(
         path: PathBuf,
         door: Arc<impl Door + 'static>,
@@ -359,7 +399,7 @@ impl SpecFile {
         Self::start_looking(path, door, look)
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     fn start_looking(
         path: PathBuf,
         door: Arc<impl Door + 'static>,
@@ -380,13 +420,22 @@ impl SpecFile {
         }
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     fn start_reading(
         path: PathBuf,
         door: Arc<impl Door + 'static>,
+        look: impl FnMut(&Path) -> Seen,
+        read: impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>>,
+    ) -> Result<Self, SpecRejected> {
+        Self::stage_reading(path, look, read)?.commit(door)
+    }
+
+    #[cfg(feature = "controller")]
+    fn stage_reading(
+        path: PathBuf,
         mut look: impl FnMut(&Path) -> Seen,
         mut read: impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>>,
-    ) -> Result<Self, SpecRejected> {
+    ) -> Result<Staged, SpecRejected> {
         let format = Format::of(&path);
         for _ in 0..START_READS {
             let found = look(&path);
@@ -399,20 +448,11 @@ impl SpecFile {
             };
             if look(&path) == found {
                 let document = document?;
-                let read_digest = Some(digest_of(&document));
-                door.start_with(document, format)?;
-                let took = door.takes();
-                return Ok(Self {
+                return Ok(Staged {
                     path,
                     format,
-                    door,
-                    recorded: Recorded::Read {
-                        state: FileState::of(found, read_digest),
-                        took,
-                        under: None,
-                    },
-                    pending: None,
-                    unsettled: 0,
+                    found,
+                    document,
                 });
             }
         }
