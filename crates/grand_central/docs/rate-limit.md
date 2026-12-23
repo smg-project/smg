@@ -1070,7 +1070,7 @@ The others:
 
 16. What a token is.
     Recommended: at the decision the prompt's tokens, in the size that decision 17 names.
-    The output's tokens come at a lease's good end, where its route reports them.
+    The output's tokens come at a lease's end, where its route reports them.
 
 17. A request's size under a limit of tokens.
     Recommended: the body's own, whole, the scope that the gateway's own limiter reads.
@@ -1186,7 +1186,7 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
    A controller takes an admission whose scheduler's `mode` is `enforce`, limits and all.
 
 9. **The true-up.**
-   A good end that states its counts settles each limit of tokens that charged its request.
+   An end that states its counts settles each limit of tokens that charged its request.
    Built: in a host's own process and under a controller.
    The gateway's routes state those counts with piece 4.
    Under a controller the gateway's cases true only a single request up.

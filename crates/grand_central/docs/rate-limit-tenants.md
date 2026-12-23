@@ -381,7 +381,7 @@ Leave a limit's `mode` out, and that limit only counts:
 |---|---|
 | `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by answer: `passed`, `refused`, `would-refuse`, `no-tenant`, or `past-bound` (the last two passed on shared fallbacks). Under `refused` and `would-refuse`, `amount` names the short budget. |
 | `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | With `shared: true` the limit holds one counter. Otherwise it holds one per tracked tenant (excluding the two fixed fallback buckets) until upkeep drops refilled counters. |
-| `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of charged requests at their good ends, by `kind`: `uncached`, `cached` or `output`. Only a limit that sets a kind of token has it. |
+| `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of charged requests at any end that states them, by `kind`: `uncached`, `cached` or `output`. Only a limit that sets a kind of token has it. |
 
 `rate_limit` is the limit's place in its list, from 0.
 A request that a `count-only` limit would refuse still charges every other limit that has room, so a limit under trial loosens no enforced one.
