@@ -98,7 +98,9 @@ impl LoadOutcome {
         load: Arc<WorkerLoadResponse>,
         placeholder_observe: &[(i32, Instant)],
     ) -> Self {
-        let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
+        let sampled_at = load
+            .sampled_at
+            .unwrap_or_else(|| tokio::time::Instant::now().into_std());
         Self::Report(
             Reading::with_observe(load, sampled_at, SampleState::Live, placeholder_observe),
             ReadBaselines::default(),
@@ -130,7 +132,7 @@ impl LoadOutcome {
     pub(super) fn retired(mut self) -> Self {
         if let Self::Report(sample, _) = &mut self {
             sample.replayed = false;
-            sample.retain(Some(Instant::now()));
+            sample.retain(Some(tokio::time::Instant::now().into_std()));
         }
         self
     }
@@ -1550,7 +1552,7 @@ impl LoadSnapshot {
         loads: Vec<(String, WorkerLoadResponse)>,
         source: impl Fn(&str) -> Option<Arc<dyn Worker>>,
     ) -> Arc<Self> {
-        let published_at = Instant::now();
+        let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
@@ -1634,7 +1636,7 @@ impl TestFeed {
     /// Publish `loads` as the current snapshot; a report without a sample instant is sampled now.
     pub fn publish(&self, loads: &HashMap<String, WorkerLoadResponse>) {
         let previous = self.0.borrow().clone();
-        let published_at = Instant::now();
+        let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
@@ -1675,7 +1677,7 @@ impl TestFeed {
         joined: &[&str],
     ) {
         let previous = self.0.borrow().clone();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let idle = Arc::new(WorkerLoadResponse {
             dp_rank_count: 1,
@@ -1738,7 +1740,7 @@ impl TestFeed {
             .inspect(|w| w.enable_load_timeline())
             .map(|w| (w.url(), w))
             .collect();
-        let published_at = Instant::now();
+        let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut placeholder_waiting = 0usize;
         let mut counts = DecodeCounts::default();
@@ -1924,7 +1926,7 @@ impl<G: Generation> LoadState<G> {
         touched: &mut Vec<Arc<str>>,
         changed: &mut ChangedBuilder,
     ) -> usize {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut skipped = 0;
         for (worker, outcome) in outcomes {
@@ -6360,5 +6362,93 @@ mod tests {
             },
         )]));
         assert_eq!(rx.expect("rx").borrow().latest_complete_at(), Some(t3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_report_expires_under_paused_clock() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        time::advance(std::time::Duration::from_secs(10)).await;
+        let expected_sampled = time::Instant::now().into_std();
+        let mut busy = one_rank_load_reqs_only(1, 0.5, 10.0);
+        busy.loads[0].num_running_reqs = 1;
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(busy)),
+        )]);
+        assert_eq!(
+            state.snapshot().report_for(&worker).expect("live").1,
+            expected_sampled
+        );
+        time::advance(KEPT_REPORT_LIFE).await;
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
+
+        let mut retired = one_rank_load_reqs_only(1, 0.5, 10.0);
+        retired.loads[0].num_running_reqs = 1;
+        retired.sampled_at = Some(time::Instant::now().into_std());
+        time::advance(KEPT_REPORT_LIFE).await;
+        let outcome = LoadOutcome::report(Arc::new(retired)).retired();
+        state.publish(vec![(Arc::clone(&worker), outcome)]);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_feed_and_test_snapshots_follow_paused_tokio_clock() {
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|attached| rx = attached);
+        let rx = rx.expect("attached receiver");
+
+        let w1 = ready_worker("http://w1:8080", "m");
+        let w2 = ready_worker("http://w2:8080", "m");
+        adjust_load(&w1, 3);
+        time::advance(std::time::Duration::from_secs(10)).await;
+        let t1 = time::Instant::now().into_std();
+
+        let mut busy = one_rank_load_reqs_only(1, 0.5, 10.0);
+        busy.loads[0].num_running_reqs = 3;
+        let mut loads = HashMap::new();
+        loads.insert(w1.url().to_string(), busy.clone());
+
+        feed.publish_with_workers(&[Arc::clone(&w1)], &loads);
+        let snap = rx.borrow().clone();
+        let (_, sampled_at, local_at_sample) =
+            snap.report_for_worker(&w1).expect("live report for w1");
+        assert_eq!(local_at_sample, Some(3));
+        assert_eq!(sampled_at, t1);
+
+        time::advance(std::time::Duration::from_secs(5)).await;
+        let t2 = time::Instant::now().into_std();
+        feed.publish_with_starting(&loads, &[w1.url(), w2.url()]);
+        let snap = rx.borrow().clone();
+        let s1 = snap.sample_for(&w1).expect("reported w1");
+        assert!(!s1.starting);
+        assert_eq!(s1.sampled_at, t2);
+        assert_eq!(s1.load.loads[0].num_running_reqs, 3);
+        let s2 = snap.sample_for(&w2).expect("starting w2");
+        assert!(s2.starting);
+        assert_eq!(s2.sampled_at, t2);
+
+        time::advance(std::time::Duration::from_secs(5)).await;
+        let t3 = time::Instant::now().into_std();
+        let with_sources = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (w1.url().to_string(), busy.clone()),
+                (w2.url().to_string(), busy.clone()),
+                ("http://w3:8080".to_string(), busy),
+            ],
+            |url| (url == w1.url()).then(|| Arc::clone(&w1)),
+        );
+        assert_eq!(with_sources.report_for(&w1).expect("w1").1, t3);
+        assert_eq!(with_sources.report(w2.url()).expect("w2").1, t3);
+        assert_eq!(with_sources.counts.unmeasured, 2);
+
+        time::advance(std::time::Duration::from_secs(5)).await;
+        let t4 = time::Instant::now().into_std();
+        feed.publish(&loads);
+        let snap = rx.borrow().clone();
+        assert_eq!(snap.report(w1.url()).expect("published w1").1, t4);
+        assert_eq!(snap.counts.unmeasured, 1);
     }
 }
