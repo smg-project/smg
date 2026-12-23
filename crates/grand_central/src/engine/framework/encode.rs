@@ -99,7 +99,7 @@ impl EncodeItems<'_> {
 pub struct EncodePlaced {
     encoders: Vec<Target>,
     one: bool,
-    overload_lifted: bool,
+    pub(crate) overload_lifted: bool,
 }
 
 impl EncodePlaced {
@@ -136,11 +136,6 @@ impl EncodePlaced {
         self.encoders.clear();
         self.one = false;
         self.overload_lifted = false;
-    }
-
-    #[cfg(feature = "in-process")]
-    pub(crate) fn note_overload_lifted(&mut self) {
-        self.overload_lifted = true;
     }
 
     /// The caller that reads a link's answer empties it first ([`Self::clear`]) and writes the

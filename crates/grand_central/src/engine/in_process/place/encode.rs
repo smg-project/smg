@@ -135,6 +135,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     let (missed, no_send) = (&mut call.missed, |_| Encoders::default());
     let mut taken = walk_naming_side(
         engine,
+        request,
         decided,
         *later,
         now,
@@ -164,7 +165,6 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         }
     }
     if let Some(placement) = walked {
-        request.note_lifted(decided.decision.trace().lifted);
         placement.routing_key = key;
         let label = decode_label_under(engine, request, call, canary, from, placement);
         placement.decode_profile = Some(label);

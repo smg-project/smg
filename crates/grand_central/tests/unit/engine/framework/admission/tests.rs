@@ -5433,3 +5433,148 @@ async fn withdrawing_reports_with_mixed_veto_preserves_veto_on_uncounted_worker(
     );
     monitor.stop().await;
 }
+
+#[test]
+fn missing_placement_only_signal_without_veto_keeps_queue_open() {
+    use crate::load::signals::SignalColumn;
+
+    let running_and_sent = |limit: f64| {
+        let terms = [
+            (CostTerm::Load(LoadField::Running), 1.0),
+            (CostTerm::SentRequests, 1.0),
+        ];
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        load_limit(&terms, limit, Some(&tally))
+    };
+    let report = |worker: &Arc<dyn Worker>, held: Option<(f64, Option<u32>)>, at: Instant| {
+        let mut r = one_rank_load_reqs_only(0, 0.0, 0.0);
+        r.sampled_at = Some(at);
+        if let Some((value, age_ms)) = held {
+            r.loads[0].values = vec![NamedValue {
+                name: "held".into(),
+                unit: "tokens".into(),
+                value,
+                age_ms,
+            }];
+        }
+        (worker.url().to_owned(), r)
+    };
+
+    for count in [1_usize, 2] {
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let room = room_holding(
+            enforce,
+            |admitted| {
+                let held = SignalColumn::new("held", "tokens", 0, Some(1_000));
+                admitted.name_signals(std::slice::from_ref(&held));
+                let mut second = load_limit(&[], 4.0, None);
+                second.index = 1;
+                second.signals = [(held, 1.0)].into_iter().collect();
+                vec![running_and_sent(4.0), second]
+            },
+            count,
+        );
+        let t0 = Instant::now();
+        let no_signal = LoadSnapshot::from_loads_for_test(
+            room.workers.iter().map(|w| report(w, None, t0)).collect(),
+        );
+        room.staffed(&no_signal, t0);
+        assert!(
+            !room.load_limits.pools[0].all_vetoed(),
+            "missing placement-only signal without any veto must not engage all_vetoed (count={count})"
+        );
+        assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
+        assert_eq!(room.load_limits.workers_counted(0, 0), count as u32);
+        assert!(room.load_limits.open());
+        assert_eq!(
+            judge(&room.load_limits, &request(-100)),
+            Some(Judged::Passed)
+        );
+
+        let t1 = t0 + Duration::from_millis(10);
+        let stale = LoadSnapshot::from_loads_for_test(
+            room.workers
+                .iter()
+                .map(|w| report(w, Some((0.0, Some(5_000))), t1))
+                .collect(),
+        );
+        room.admitted.reported(&stale, &room.clock, t1);
+        assert!(!room.load_limits.pools[0].all_vetoed());
+        assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
+        assert!(room.load_limits.open());
+
+        let t2 = t1 + Duration::from_millis(10);
+        for w in room.workers.iter() {
+            assert!(w.set_overloaded(true));
+        }
+        let fresh = LoadSnapshot::from_loads_for_test(
+            room.workers
+                .iter()
+                .map(|w| report(w, Some((0.0, None)), t2))
+                .collect(),
+        );
+        room.admitted.reported(&fresh, &room.clock, t2);
+        assert!(room.load_limits.pools[0].all_vetoed());
+        assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
+
+        let t3 = t2 + Duration::from_millis(10);
+        for w in room.workers.iter() {
+            assert!(w.set_overloaded(false));
+        }
+        let dropped_signal = LoadSnapshot::from_loads_for_test(
+            room.workers.iter().map(|w| report(w, None, t3)).collect(),
+        );
+        room.admitted.reported(&dropped_signal, &room.clock, t3);
+        assert!(!room.load_limits.pools[0].all_vetoed());
+        assert_eq!(room.load_limits.pools[0].free_at(0), count as i32);
+        assert!(room.load_limits.open());
+    }
+}
+
+#[test]
+fn concurrent_veto_clear_does_not_erase_observed_lift_from_trace() {
+    use super::WorkerVerdicts;
+    use crate::engine::decision::{Decision, LiftedVeto, Pick, Targets};
+
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(enforce, |_| vec![queued_and_sent(4.0)], 1);
+    let t0 = Instant::now();
+    assert!(room.workers[0].set_overloaded(true));
+    let loads = room.loads(&[(0, 0)], t0);
+    room.staffed(&loads, t0);
+    assert!(room.load_limits.pools[0].all_vetoed());
+
+    let verdicts = WorkerVerdicts::Plain(room.admitted.verdicts(&room.load_limits, Some(-100)));
+    assert_eq!(
+        verdicts.as_dyn().overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+
+    assert!(room.workers[0].set_overloaded(false));
+    room.admitted
+        .swept(&room.clock, t0 + Duration::from_millis(10));
+
+    let mut targets = Targets::new();
+    targets.push(Target {
+        position: 0,
+        id: room.ids[0],
+        dp_rank: 0,
+        pair: None,
+    });
+    let mut decision = Decision::Pick(Pick {
+        targets,
+        ..Pick::default()
+    });
+    verdicts.note_lifted(&mut decision, None, 1);
+    assert_eq!(
+        decision.trace().lifted,
+        LiftedVeto::Overload,
+        "clearing VETOED between standing and note_lifted must not erase the observed lift"
+    );
+}

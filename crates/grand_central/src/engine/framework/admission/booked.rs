@@ -20,7 +20,7 @@ pub(crate) use self::{DECODE_POOL as DECODES, FIRST_POOL as FIRST};
 #[cfg(feature = "controller")]
 use super::put_out::OfLease;
 use super::{
-    crossed_for, fits,
+    crossed_for, fits, has_room,
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
@@ -344,7 +344,7 @@ impl LoadLimits {
         rejudge: bool,
     ) -> bool {
         let turn = load.restating.load(SeqCst);
-        if !self.pool_has_room(pool, load.over.load(SeqCst), level) {
+        if !has_room(self.pool_word(pool, load.over.load(SeqCst)), level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -407,7 +407,7 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
-            if !self.pool_has_room(pool, load.over.load(SeqCst), level) {
+            if !has_room(self.pool_word(pool, load.over.load(SeqCst)), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -447,7 +447,7 @@ impl LoadLimits {
             }));
         };
         for member in members.iter() {
-            if !self.pool_has_room(rule.pool, member.over.load(SeqCst), level) {
+            if !has_room(self.pool_word(rule.pool, member.over.load(SeqCst)), level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);

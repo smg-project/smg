@@ -745,10 +745,7 @@ pub(super) fn decide_lent(
         engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
     let mut lent = lent;
-    let pass = lent.as_mut().map(|l| Lent {
-        room: l.room,
-        kept: l.kept,
-    });
+    let pass = lent.as_mut().map(|Lent { room, kept }| Lent { room, kept });
     let mut decision = if facts.tried.is_empty()
         || !(records.has_ranks() || (turns_retries(&whole) && turned()))
     {

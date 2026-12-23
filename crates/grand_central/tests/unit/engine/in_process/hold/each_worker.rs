@@ -1034,3 +1034,97 @@ async fn all_vetoed_worker_veto_lift_records_overload_fallback_telemetry() {
     assert_eq!(held_lifted, LiftedVeto::None);
     task2.abort();
 }
+
+#[tokio::test(start_paused = true)]
+async fn accepted_alternate_target_records_its_own_veto_lift_mark() {
+    use std::cell::Cell;
+
+    use crate::engine::{decision::LiftedVeto, records::worker_id, view::WorkerId};
+
+    let mut document = stock("round_robin");
+    document.generation = 1;
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": single(&[limit(4, &["load.queued"])])
+    }))
+    .expect("report-only admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let engine = hosted(&document);
+    let list = pool(2);
+    assert!(list[1].set_overloaded(true));
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut loads = Reports::new();
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.sampled_at = Some(tokio::time::Instant::now().into_std());
+    loads.insert(url(1), report);
+    let (_feed, channel) = monitor(&loads);
+    engine.set_loads(channel.clone());
+    let task = spawned(engine.run()).await;
+    let (id_a, id_b) = (worker_id(&*list[0]), worker_id(&*list[1]));
+
+    let probe = || {
+        let lifted = Cell::new(LiftedVeto::None);
+        let mut req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        req.lifted_veto_kept = Some(&lifted);
+        let placed = engine.place(&req).expect("places");
+        (worker_id(&*placed.worker), req.lifted_veto())
+    };
+    let (first_id, first_lifted) = probe();
+    assert_eq!(
+        first_lifted,
+        if first_id == id_b {
+            LiftedVeto::Overload
+        } else {
+            LiftedVeto::None
+        }
+    );
+
+    let place_alt = |reject_first: WorkerId| {
+        let lifted = Cell::new(LiftedVeto::None);
+        let calls = Cell::new(0_usize);
+        let rule = |w: &dyn Worker| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            n <= 2 || worker_id(w) != reject_first
+        };
+        let mut req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        req.admits = Some(&rule);
+        req.lifted_veto_kept = Some(&lifted);
+        let placed = engine.place(&req).expect("alternate places");
+        (worker_id(&*placed.worker), req.lifted_veto(), calls.get())
+    };
+
+    let next_first = if first_id == id_a { id_b } else { id_a };
+    let (got1, lifted1, calls1) = place_alt(next_first);
+    assert_eq!(got1, first_id, "must accept alternate target");
+    assert_eq!(
+        calls1, 4,
+        "must reject target 0 and accept target 1 in walk"
+    );
+    assert_eq!(
+        lifted1,
+        if got1 == id_b {
+            LiftedVeto::Overload
+        } else {
+            LiftedVeto::None
+        },
+        "accepted alternate must record its own lift mark (got={got1:?}, first={next_first:?})"
+    );
+
+    let (got2, lifted2, calls2) = place_alt(first_id);
+    assert_eq!(got2, next_first, "must accept opposite alternate target");
+    assert_eq!(
+        calls2, 4,
+        "must reject target 0 and accept target 1 in walk"
+    );
+    assert_eq!(
+        lifted2,
+        if got2 == id_b {
+            LiftedVeto::Overload
+        } else {
+            LiftedVeto::None
+        },
+        "accepted alternate must record its own lift mark (got={got2:?}, first={first_id:?})"
+    );
+    task.abort();
+}

@@ -436,6 +436,7 @@ pub(super) type Sides = (Arc<dyn Worker>, Option<Arc<dyn Worker>>);
 )]
 pub(super) fn walk<'a>(
     engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
     decided: &DecideOutcome,
     later: bool,
     now: Instant,
@@ -445,7 +446,7 @@ pub(super) fn walk<'a>(
     sides: impl Fn(&Target) -> Result<Sides, [Option<WorkerId>; 2]>,
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     walk_naming_side(
-        engine, decided, later, now, missed, None, owes, states, sides,
+        engine, request, decided, later, now, missed, None, owes, states, sides,
     )
 }
 
@@ -464,6 +465,7 @@ pub(super) fn walk<'a>(
 )]
 pub(super) fn walk_naming_side<'a>(
     engine: Loaded<'static, '_>,
+    request: &PlaceRequest<'_>,
     decided: &DecideOutcome,
     later: bool,
     now: Instant,
@@ -543,7 +545,8 @@ pub(super) fn walk_naming_side<'a>(
     };
     Ok(Placement::taken(
         engine, decided, later, now, index, worker, decode, owes, states,
-    ))
+    )
+    .inspect(|_| request.note_lifted(pick.lifted_at(index))))
 }
 
 pub(super) fn give_up(

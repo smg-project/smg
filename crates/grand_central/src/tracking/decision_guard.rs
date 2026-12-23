@@ -17,7 +17,7 @@ use std::{
 use crate::engine::decision::LimitAmount;
 #[cfg(feature = "in-process")]
 use crate::{
-    engine::view::Session,
+    engine::{decision::LiftedVeto, view::Session},
     tracking::placement::{KeyRead, KeyReads, Told},
 };
 use crate::{
@@ -447,6 +447,12 @@ impl<D: Deref<Target: DecisionEngine>> DecisionGuard<D> {
     #[must_use]
     pub(crate) fn later_ended(&self) -> bool {
         self.later && !self.owes()
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn lifted(&self) -> LiftedVeto {
+        let p = self.decided.decision.pick();
+        p.map_or(LiftedVeto::None, |p| p.lifted_at(usize::from(self.index)))
     }
 
     #[cfg(feature = "in-process")]

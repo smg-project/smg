@@ -867,6 +867,7 @@ where
             let missed = &mut call.missed;
             let taken = walk(
                 engine,
+                request,
                 decided,
                 *later,
                 now,
@@ -892,7 +893,6 @@ where
             );
             match taken {
                 Ok(Some(mut placement)) => {
-                    request.note_lifted(decided.decision.trace().lifted);
                     // Only a placement on the pick's first target states its overlap: an alternate takes no class.
                     if placement.overlap.of != 0 {
                         super::note_selection(&decided.decision);
@@ -1037,6 +1037,7 @@ fn try_pin_ahead<'a>(
     };
     let taken = walk(
         engine,
+        request,
         decided,
         *later,
         now,
@@ -1056,7 +1057,6 @@ fn try_pin_ahead<'a>(
     );
     match taken? {
         Some(mut placement) => {
-            request.note_lifted(decided.decision.trace().lifted);
             // Only a placement on the pick's first target states its overlap: an alternate takes no class.
             if placement.overlap.of != 0 {
                 super::note_selection(&decided.decision);

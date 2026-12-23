@@ -245,7 +245,7 @@ impl Targets {
             return;
         }
         let word = held.decode_placing.0 & !DecodePlacing::CANARY;
-        for target in &mut self.items[..usize::from(self.len)] {
+        for target in &mut self.items[..usize::from(self.len & 0xF)] {
             if let Some(pair) = &mut target.pair {
                 let own = pair.decode_placing.0 & DecodePlacing::CANARY;
                 pair.decode_placing.0 = word | own;
@@ -255,8 +255,8 @@ impl Targets {
 
     /// Append a target; a list already full keeps what it has.
     pub fn push(&mut self, target: Target) {
-        if usize::from(self.len) < MAX_TARGETS {
-            self.items[usize::from(self.len)] = target;
+        if usize::from(self.len & 0xF) < MAX_TARGETS {
+            self.items[usize::from(self.len & 0xF)] = target;
             self.len += 1;
         }
     }
@@ -274,7 +274,7 @@ impl Targets {
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
         let placing = DecodePlacing(self.placing | bit);
-        for target in &mut self.items[..usize::from(self.len)] {
+        for target in &mut self.items[..usize::from(self.len & 0xF)] {
             *target = Target {
                 position: prefill.position,
                 id: prefill.id,
@@ -313,11 +313,11 @@ impl Targets {
     }
 
     pub fn len(&self) -> usize {
-        usize::from(self.len)
+        usize::from(self.len & 0xF)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len & 0xF == 0
     }
 
     pub fn first(&self) -> Option<&Target> {
@@ -325,7 +325,7 @@ impl Targets {
     }
 
     pub fn as_slice(&self) -> &[Target] {
-        &self.items[..usize::from(self.len)]
+        &self.items[..self.len()]
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Target> {
@@ -733,6 +733,23 @@ impl Pick {
     pub fn selection(&self) -> Option<super::SelectionClass> {
         let stated = self.targets.overlap.of != 0;
         super::selection::coded(self.targets.placing >> Placing::BITS).filter(|_| stated)
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn note_lifted(&mut self, mask: u8) {
+        self.targets.len = (self.targets.len & 0xF) | (mask << 4);
+        if mask & 1 != 0 {
+            self.trace.lifted = LiftedVeto::Overload;
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn lifted_at(&self, index: usize) -> LiftedVeto {
+        match self.targets.len >> 4 {
+            0 => self.trace.lifted,
+            m if index < MAX_TARGETS && m & (1 << index) != 0 => LiftedVeto::Overload,
+            _ => LiftedVeto::None,
+        }
     }
 
     /// Only the first target receives the share. Alternates get no credit.

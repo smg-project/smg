@@ -189,10 +189,9 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     let no_send = |_| Encoders::default();
     let missed = &mut call.missed;
     let placement = walk_naming_side(
-        engine, decided, *later, now, missed, unsent, no_send, states, held,
+        engine, request, decided, *later, now, missed, unsent, no_send, states, held,
     )?;
     Ok(placement.map(|mut placement| {
-        request.note_lifted(decided.decision.trace().lifted);
         placement.routing_key = key;
         let label = decode_label_under(engine, request, call, canary, from, &mut placement);
         placement.decode_profile = Some(label);
