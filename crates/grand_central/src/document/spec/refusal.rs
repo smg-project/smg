@@ -97,6 +97,16 @@ impl RefusalSpec {
         "upgrade",
     ];
 
+    /// Whether `name` is reserved by the gateway and disallowed on refusal blocks.
+    pub fn is_gateway_reserved(name: &str) -> bool {
+        const NAMED: &[&str] = &["x-request-id", "request-id", "traceparent", "tracestate"];
+        NAMED.contains(&name)
+            || name
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("x-smg-"))
+            || name.starts_with("access-control-")
+    }
+
     /// The status the block answers by at a place whose own is `unstated`.
     pub(crate) fn status_or(&self, unstated: u16) -> u16 {
         self.status.unwrap_or(unstated)

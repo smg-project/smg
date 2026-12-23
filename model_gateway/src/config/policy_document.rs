@@ -8,7 +8,7 @@ use axum::http::HeaderMap;
 use smg_grand_central::{
     document::{
         AppliedSpec, Assignment, ConnectionModeSetting, IndexKind, LeftOut, LoadMetricSetting,
-        ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec,
+        ModeSettings, OverloadWord, Pairing, PolicySettings, PolicySpec, RefusalSpec,
         RoutingKeyOverrideSettings, RoutingSettings, RoutingSettingsError, SpecError, TenantSpec,
     },
     engine::RefusalBlock,
@@ -332,7 +332,7 @@ impl RouterConfig {
                 .headers
                 .keys()
                 .map(String::as_str)
-                .find(|n| is_reserved_refusal_header(n))
+                .find(|n| RefusalSpec::is_gateway_reserved(n))
         }
         for (name, admission) in &document.admissions {
             if !document.names_admission(name) {
@@ -639,20 +639,10 @@ fn policy_settings(policy: &PolicyConfig) -> PolicySettings {
 
 pub(crate) fn extend_refusal_headers(headers: &mut HeaderMap, block: &RefusalBlock) {
     for (name, value) in block.headers() {
-        if !is_reserved_refusal_header(name.as_str()) {
+        if !RefusalSpec::is_gateway_reserved(name.as_str()) {
             headers.append(name.clone(), value.clone());
         }
     }
-}
-
-fn is_reserved_refusal_header(name: &str) -> bool {
-    use crate::middleware::request_id::REQUEST_ID;
-    matches!(name, "x-request-id" | "traceparent" | "tracestate")
-        || name == REQUEST_ID.as_str()
-        || name
-            .get(..6)
-            .is_some_and(|h| h.eq_ignore_ascii_case("x-smg-"))
-        || name.starts_with("access-control-")
 }
 
 #[cfg(test)]

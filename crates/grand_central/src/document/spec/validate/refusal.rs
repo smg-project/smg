@@ -159,12 +159,9 @@ impl PolicySpec {
     pub(crate) fn check_gateway_refusal_headers(&self) -> Result<(), SpecError> {
         const WHY: &str = "a header a refusal may set (the gateway reserves this name)";
         fn hit(r: &RefusalSpec) -> Option<&String> {
-            const NAMED: &[&str] = &["x-request-id", "request-id", "traceparent", "tracestate"];
-            r.headers.keys().find(|k| {
-                NAMED.contains(&k.as_str())
-                    || k.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("x-smg-"))
-                    || k.starts_with("access-control-")
-            })
+            r.headers
+                .keys()
+                .find(|k| RefusalSpec::is_gateway_reserved(k))
         }
         let bad = |s, v: &String| Err(At::new(s).bad("headers", v, WHY));
         for (n, a) in &self.admissions {
