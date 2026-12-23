@@ -121,7 +121,7 @@ async fn a_delta_streams_chunks_are_its_outputs_count() {
     assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 6"]);
 }
 
-/// `delta_tokens()` must return `Some` exactly when `chunk_semantics()` says `Delta`.
+/// `frame_counts()` marks a chunk `is_delta` exactly when `chunk_semantics()` says `Delta`.
 #[test]
 fn the_layer_counts_the_chunks_of_the_shapes_the_usage_accumulates() {
     let chunks = [
