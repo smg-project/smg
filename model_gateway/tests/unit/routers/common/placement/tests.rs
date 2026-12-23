@@ -3817,7 +3817,7 @@ pub(crate) fn overload_fallbacks(rendered: &str) -> u64 {
     count.map_or(0, |value| value.parse().expect("a counter"))
 }
 
-fn liveness_fallbacks(rendered: &str) -> u64 {
+pub(crate) fn liveness_fallbacks(rendered: &str) -> u64 {
     let series = r#"smg_worker_liveness_fallback_total{stage="selection"} "#;
     let count = rendered.lines().find_map(|line| line.strip_prefix(series));
     count.map_or(0, |value| value.parse().expect("a counter"))
