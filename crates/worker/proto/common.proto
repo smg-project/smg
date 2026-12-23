@@ -39,6 +39,11 @@ message SubscribeKvEventsRequest {
   // blocks with token_ids. A servicer that predates the field, or does not
   // implement it, sends blocks: the subscriber reads either, per store.
   bool content_hashes_only = 4;
+  // Publisher incarnation the subscriber's `start_sequence_number` came from
+  // (0 = legacy subscriber or unknown incarnation). When non-zero and
+  // different from the relay's current incarnation, the relay rejects the
+  // stale cursor with OUT_OF_RANGE so the subscriber clears and resyncs.
+  uint64 publisher_incarnation = 5;
 }
 
 message KvEventBatch {
@@ -53,6 +58,11 @@ message KvEventBatch {
   // The engine's load as the servicer knows it when it sends this batch (see
   // EngineLoad); absent from servicers that predate the field.
   EngineLoad load = 8;
+  // Non-zero identity of the publisher incarnation that produced this batch
+  // (0 = legacy servicer). Changes on servicer or publisher restart so
+  // subscribers clear old-life blocks instead of applying a new life's
+  // batches onto them.
+  uint64 publisher_incarnation = 9;
 }
 
 // The servicer's load record, attached to every KvEventBatch it streams so a

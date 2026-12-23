@@ -63,6 +63,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import secrets
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
@@ -1845,6 +1846,8 @@ async def relay(
     load_tick: float = LOAD_TICK,
     heartbeat_interval: float = HEARTBEAT_INTERVAL,
     heartbeat_backoff: float = HEARTBEAT_BACKOFF,
+    requested_incarnation: int = 0,
+    publisher_incarnation: int | None = None,
 ) -> AsyncIterator[common_pb2.KvEventBatch]:
     """Relay every rank in ``sources`` into one ``KvEventBatch`` stream.
 
@@ -1864,6 +1867,18 @@ async def relay(
     import zmq
     import zmq.asyncio
 
+    incarnation = (
+        secrets.randbits(64) or 1 if publisher_incarnation is None else int(publisher_incarnation)
+    )
+    if requested_incarnation and (
+        publisher_incarnation is None or (incarnation and requested_incarnation != incarnation)
+    ):
+        await context.abort(
+            grpc.StatusCode.OUT_OF_RANGE,
+            f"KV event publisher incarnation {requested_incarnation} does not match current "
+            f"incarnation {incarnation}; resubscribe with zero and rebuild",
+        )
+        return
     if start_sequence_number:
         await context.abort(
             grpc.StatusCode.OUT_OF_RANGE,
@@ -1894,7 +1909,14 @@ async def relay(
     )
     poll_timeout = poll_timeout_for(recorder, recv_timeout)
 
+    has_incarnation = (
+        bool(incarnation)
+        and "publisher_incarnation" in common_pb2.KvEventBatch.DESCRIPTOR.fields_by_name
+    )
+
     def stamped(proto: common_pb2.KvEventBatch) -> common_pb2.KvEventBatch:
+        if has_incarnation:
+            proto.publisher_incarnation = incarnation
         return recorder.stamp(proto) if recorder is not None else proto
 
     def forward(payload: bytes, stream: _RankStream, seq: int, kind: str):
@@ -1937,6 +1959,8 @@ async def relay(
             ready = await poller.poll(timeout=int(poll_timeout * 1000))
             if recorder is not None and (not ready or time.monotonic() >= next_tick):
                 for heartbeat in recorder.heartbeats():
+                    if has_incarnation:
+                        heartbeat.publisher_incarnation = incarnation
                     yield heartbeat
                     if context.cancelled():
                         return

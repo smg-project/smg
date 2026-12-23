@@ -2440,6 +2440,7 @@ impl Normalizer {
             dp_rank: batch.dp_rank,
             snapshot: None,
             load: None,
+            publisher_incarnation: 0,
         }
     }
 
