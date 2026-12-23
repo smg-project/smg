@@ -6651,3 +6651,533 @@ fn reload_rebuilds_when_distinct_slot_siblings_swap_forwarded_masks() {
         "swapping (Dispatched, Issued) back to (Issued, Dispatched) across distinct-slot siblings must rebuild profile"
     );
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_rebuilds_fixed_keep_wrapper_when_wrapped_or_delegated_adapter_keeps_loads_changes() {
+    use crate::document::AppliedSpec;
+
+    #[derive(Debug)]
+    struct FixedKeepScorer {
+        inner: PluginScorer<Told>,
+        delegate: bool,
+    }
+
+    impl Lifecycle for FixedKeepScorer {
+        fn on_signal(&self, signal: &Signal<'_>) {
+            self.inner.on_signal(signal);
+        }
+
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn hears(&self) -> EventSet {
+            self.inner.hears()
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.inner.lasting_part()
+        }
+
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            if self.delegate {
+                self.inner.forwards_to(to);
+            } else {
+                to.stage(&self.inner, EventSet::ALL);
+            }
+        }
+    }
+
+    impl Scorer for FixedKeepScorer {
+        fn name(&self) -> &'static str {
+            "fixed-keep-scorer"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+    }
+
+    #[derive(Debug)]
+    struct FixedKeepPicker {
+        inner: PluginPicker<Told>,
+        delegate: bool,
+    }
+
+    impl Lifecycle for FixedKeepPicker {
+        fn on_signal(&self, signal: &Signal<'_>) {
+            self.inner.on_signal(signal);
+        }
+
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+
+        fn hears(&self) -> EventSet {
+            self.inner.hears()
+        }
+
+        fn lasting_part(&self) -> Option<&dyn Lifecycle> {
+            self.inner.lasting_part()
+        }
+
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            if self.delegate {
+                self.inner.forwards_to(to);
+            } else {
+                to.stage(&self.inner, EventSet::ALL);
+            }
+        }
+    }
+
+    impl Picker for FixedKeepPicker {
+        fn name(&self) -> &'static str {
+            "fixed-keep-picker"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            self.inner.pick(facts, candidates, kept, scores, band, out);
+        }
+    }
+
+    let profile_of = |spec: &AppliedSpec| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+    let report = Signal::load(WorkerId(100), 0, LoadRow::default(), 0);
+
+    for as_picker in [false, true] {
+        for delegate in [false, true] {
+            let plugin = Told::listing(EventSet::of([EventKind::Signal]));
+            let next_keeps = Arc::new(AtomicBool::new(true));
+            let made: Arc<Mutex<Vec<Arc<Signals>>>> = Arc::new(Mutex::new(Vec::new()));
+            let mut catalog = StageRegistry::builtin();
+            if as_picker {
+                catalog
+                    .picker_with("fixed-keep-picker", {
+                        let plugin = Arc::clone(&plugin);
+                        let next_keeps = Arc::clone(&next_keeps);
+                        let made = Arc::clone(&made);
+                        move |_| {
+                            let signals = Signals::keeping(next_keeps.load(Ordering::Relaxed));
+                            made.lock().expect("log").push(Arc::clone(&signals));
+                            let fallback = Reports {
+                                plugin: Arc::clone(&plugin),
+                                signals,
+                            };
+                            Ok(Box::new(FixedKeepPicker {
+                                inner: PluginPicker::new(
+                                    Arc::clone(&plugin),
+                                    Some(Box::new(fallback)),
+                                ),
+                                delegate,
+                            }))
+                        }
+                    })
+                    .expect("a free name");
+            } else {
+                catalog
+                    .scorer_with("fixed-keep-scorer", {
+                        let plugin = Arc::clone(&plugin);
+                        let next_keeps = Arc::clone(&next_keeps);
+                        let made = Arc::clone(&made);
+                        move |_| {
+                            let signals = Signals::keeping(next_keeps.load(Ordering::Relaxed));
+                            made.lock().expect("log").push(Arc::clone(&signals));
+                            let fallback = Reports {
+                                plugin: Arc::clone(&plugin),
+                                signals,
+                            };
+                            Ok(Box::new(FixedKeepScorer {
+                                inner: PluginScorer::new(
+                                    Arc::clone(&plugin),
+                                    Some(Box::new(fallback)),
+                                ),
+                                delegate,
+                            }))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            let doc_of = |generation: u64| -> PolicySpec {
+                let profile = if as_picker {
+                    r#"{"filter":["healthy"],"pick":"fixed-keep-picker"}"#
+                } else {
+                    r#"{"filter":["healthy"],"score":["fixed-keep-scorer"],"pick":"best"}"#
+                };
+                serde_json::from_str(&format!(
+                    r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                        "profiles":{{"p":{profile}}},
+                        "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+                ))
+                .expect("valid policy spec")
+            };
+
+            plugin.observer_taken.store(false, Ordering::Relaxed);
+            let w1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("w1 validates");
+            w1.engine().tell_loads(|tell| tell(&report));
+            assert_eq!(plugin.signals(), 0);
+
+            made.lock().expect("log")[0].turn(false);
+            plugin.observer_taken.store(false, Ordering::Relaxed);
+            let mut w2 = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("w2 validates");
+            w2.keep_from(&w1);
+            assert!(
+                Arc::ptr_eq(&profile_of(&w2), &profile_of(&w1)),
+                "flipping standing fallback keeps_loads() must keep profile ({}, delegate: {delegate})",
+                role(as_picker)
+            );
+            w2.engine().tell_loads(|tell| tell(&report));
+            assert_eq!(plugin.signals(), 0);
+
+            next_keeps.store(false, Ordering::Relaxed);
+            plugin.observer_taken.store(false, Ordering::Relaxed);
+            let mut w3 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("w3 validates");
+            w3.keep_from(&w2);
+            assert!(
+                !Arc::ptr_eq(&profile_of(&w3), &profile_of(&w2)),
+                "true-to-false cached keeps_loads() change must rebuild profile ({}, delegate: {delegate})",
+                role(as_picker)
+            );
+            w3.engine().tell_loads(|tell| tell(&report));
+            assert_eq!(
+                plugin.signals(),
+                1,
+                "rebuilt adapter with keeps=false must deliver Signal::Load to plugin ({}, delegate: {delegate})",
+                role(as_picker)
+            );
+
+            next_keeps.store(true, Ordering::Relaxed);
+            plugin.observer_taken.store(false, Ordering::Relaxed);
+            let mut w4 = AppliedSpec::validate_in(&doc_of(4), &catalog, &[]).expect("w4 validates");
+            w4.keep_from(&w3);
+            assert!(
+                !Arc::ptr_eq(&profile_of(&w4), &profile_of(&w3)),
+                "false-to-true cached keeps_loads() change must rebuild profile ({}, delegate: {delegate})",
+                role(as_picker)
+            );
+            w4.engine().tell_loads(|tell| tell(&report));
+            assert_eq!(
+                plugin.signals(),
+                1,
+                "rebuilt adapter with keeps=true must suppress Signal::Load to plugin ({}, delegate: {delegate})",
+                role(as_picker)
+            );
+
+            let log = made.lock().expect("log");
+            assert!(
+                log.iter().all(|s| s.asked() == 1),
+                "each fallback keeps_loads() must be queried only once ({}, delegate: {delegate})",
+                role(as_picker)
+            );
+            assert_eq!(log[0].told(), (2, 0));
+            assert_eq!(log[2].told(), (1, 0));
+            assert_eq!(log[3].told(), (1, 0));
+        }
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_rebuilds_when_distinct_slots_change_which_roles_share_a_scorer() {
+    use crate::{
+        document::AppliedSpec,
+        engine::{framework::Scratch, view::Constraints},
+        stages::ResidentWork,
+    };
+
+    #[derive(Debug)]
+    struct Relay {
+        target: Arc<ResidentWork>,
+    }
+
+    impl Lifecycle for Relay {
+        fn on_dispatched(
+            &self,
+            lease: &Lease,
+            target: &Target,
+            side: Side,
+            since_decision_micros: u32,
+        ) {
+            self.target
+                .on_dispatched(lease, target, side, since_decision_micros);
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Dispatched])
+        }
+
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            to.stage(self.target.as_ref(), EventSet::of([EventKind::Dispatched]));
+        }
+    }
+
+    #[derive(Debug)]
+    struct ThreeSlotWrapper {
+        a: Arc<ResidentWork>,
+        b: Arc<ResidentWork>,
+        prefill_to_a: bool,
+        decode: Relay,
+        reverse: bool,
+    }
+
+    impl Lifecycle for ThreeSlotWrapper {
+        fn on_dispatched(
+            &self,
+            lease: &Lease,
+            target: &Target,
+            side: Side,
+            since_decision_micros: u32,
+        ) {
+            match side {
+                Side::Single => {
+                    self.a
+                        .on_dispatched(lease, target, side, since_decision_micros);
+                }
+                Side::Prefill => {
+                    let dst = if self.prefill_to_a { &self.a } else { &self.b };
+                    dst.on_dispatched(lease, target, side, since_decision_micros);
+                }
+                Side::Decode => {
+                    self.decode
+                        .on_dispatched(lease, target, side, since_decision_micros);
+                }
+                Side::Encode => {}
+            }
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Dispatched])
+        }
+
+        fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
+            let dispatched = EventSet::of([EventKind::Dispatched]);
+            let prefill: &dyn Lifecycle = if self.prefill_to_a {
+                self.a.as_ref()
+            } else {
+                self.b.as_ref()
+            };
+            let slots: [(usize, &dyn Lifecycle); 3] =
+                [(0, self.a.as_ref()), (1, prefill), (2, &self.decode)];
+            let order: [usize; 3] = if self.reverse { [2, 1, 0] } else { [0, 1, 2] };
+            for idx in order {
+                let (slot, child) = slots[idx];
+                to.slot(slot, child, dispatched);
+            }
+        }
+    }
+
+    impl Scorer for ThreeSlotWrapper {
+        fn name(&self) -> &'static str {
+            "three-slot-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.a.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.a.needs()
+        }
+    }
+
+    let mode = Arc::new(AtomicU32::new(0));
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer_with("three-slot-wrapper", {
+            let mode = Arc::clone(&mode);
+            move |_| {
+                let a = Arc::new(ResidentWork::new(1_000));
+                let b = Arc::new(ResidentWork::new(1_000));
+                let (prefill_to_a, decode_to_a, reverse) = match mode.load(Ordering::Relaxed) {
+                    0 => (false, false, false),
+                    1 => (false, false, true),
+                    2 => (true, false, false),
+                    3 => (true, false, true),
+                    _ => (false, true, false),
+                };
+                let decode = Relay {
+                    target: if decode_to_a {
+                        Arc::clone(&a)
+                    } else {
+                        Arc::clone(&b)
+                    },
+                };
+                Ok(Box::new(ThreeSlotWrapper {
+                    a,
+                    b,
+                    prefill_to_a,
+                    decode,
+                    reverse,
+                }))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{"p":{{"filter":["healthy"],"score":["three-slot-wrapper"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+    let candidate_of = |pos: u32, id: u64, resident_tokens: u32| -> Candidate {
+        Candidate {
+            position: pos,
+            id: WorkerId(id),
+            health: Health {
+                healthy: true,
+                ..Health::default()
+            },
+            load_sampled_at_micros: 1_000,
+            load: Some(LoadRow {
+                running: 1,
+                resident_tokens,
+                resident_counted: true,
+                ..LoadRow::default()
+            }),
+            ..Candidate::default()
+        }
+    };
+    let candidates = [candidate_of(0, 100, 2_000), candidate_of(1, 101, 4_000)];
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let facts = RequestFacts {
+        model: "m",
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let pick_first = |engine: &Engine| -> Option<WorkerId> {
+        let decision = engine.decide(
+            &facts,
+            &pool_facts,
+            &candidates,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        decision
+            .pick()
+            .and_then(|p| p.targets.first().map(|t| t.id))
+    };
+    let profile_of = |spec: &AppliedSpec| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+    let dispatch = Lease {
+        issued_micros: 2_000,
+        tokens: 1_500,
+        ..Lease::default()
+    };
+    let target0 = Target {
+        id: WorkerId(100),
+        ..Target::default()
+    };
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1 validates");
+    assert_eq!(pick_first(gen1.engine()), Some(WorkerId(100)));
+    gen1.engine()
+        .on_dispatched(&dispatch, &target0, Side::Prefill, 0);
+    gen1.engine()
+        .on_dispatched(&dispatch, &target0, Side::Decode, 0);
+    assert_eq!(
+        pick_first(gen1.engine()),
+        Some(WorkerId(100)),
+        "gen 1 (A, B, relay->B) sends prefill and decode dispatches to B, leaving scoring A uncredited"
+    );
+
+    mode.store(1, Ordering::Relaxed);
+    let mut gen1b = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 1b validates");
+    gen1b.keep_from(&gen1);
+    assert!(
+        Arc::ptr_eq(&profile_of(&gen1b), &profile_of(&gen1)),
+        "reversing slot traversal order of unchanged (A, B, relay->B) must keep profile"
+    );
+
+    mode.store(2, Ordering::Relaxed);
+    let mut gen2 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 2 validates");
+    gen2.keep_from(&gen1b);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&gen2), &profile_of(&gen1b)),
+        "changing (A, B, relay->B) to (A, A, relay->B) must rebuild profile"
+    );
+    assert_eq!(pick_first(gen2.engine()), Some(WorkerId(100)));
+    gen2.engine()
+        .on_dispatched(&dispatch, &target0, Side::Prefill, 0);
+    assert_eq!(
+        pick_first(gen2.engine()),
+        Some(WorkerId(101)),
+        "rebuilt gen 2 (A, A, relay->B) must credit scoring instance A on prefill dispatches"
+    );
+
+    mode.store(3, Ordering::Relaxed);
+    let mut gen2b = AppliedSpec::validate_in(&doc_of(4), &catalog, &[]).expect("gen 2b validates");
+    gen2b.keep_from(&gen2);
+    assert!(
+        Arc::ptr_eq(&profile_of(&gen2b), &profile_of(&gen2)),
+        "reversing slot traversal order of unchanged (A, A, relay->B) must keep profile"
+    );
+
+    mode.store(0, Ordering::Relaxed);
+    let mut gen3 = AppliedSpec::validate_in(&doc_of(5), &catalog, &[]).expect("gen 3 validates");
+    gen3.keep_from(&gen2b);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&gen3), &profile_of(&gen2b)),
+        "changing (A, A, relay->B) back to (A, B, relay->B) must rebuild profile"
+    );
+    gen3.engine()
+        .on_dispatched(&dispatch, &target0, Side::Prefill, 0);
+    assert_eq!(
+        pick_first(gen3.engine()),
+        Some(WorkerId(100)),
+        "rebuilt gen 3 (A, B, relay->B) must send prefill dispatches back to B"
+    );
+
+    mode.store(4, Ordering::Relaxed);
+    let mut gen4 = AppliedSpec::validate_in(&doc_of(6), &catalog, &[]).expect("gen 4 validates");
+    gen4.keep_from(&gen3);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&gen4), &profile_of(&gen3)),
+        "changing (A, B, relay->B) to (A, B, relay->A) must rebuild profile"
+    );
+    assert_eq!(pick_first(gen4.engine()), Some(WorkerId(100)));
+    gen4.engine()
+        .on_dispatched(&dispatch, &target0, Side::Decode, 0);
+    assert_eq!(
+        pick_first(gen4.engine()),
+        Some(WorkerId(101)),
+        "rebuilt gen 4 (A, B, relay->A) must credit scoring instance A on decode dispatches"
+    );
+}

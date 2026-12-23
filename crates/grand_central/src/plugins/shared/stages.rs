@@ -591,10 +591,7 @@ macro_rules! forward_lifecycle {
             }
 
             fn forwards_to<'a>(&'a self, to: &mut Forwarding<'a>) {
-                to.edge(EdgeRole::PRIMARY, &self.forwards, EventSet::ALL);
-                if let Some(fallback) = &self.fallback {
-                    to.edge(EdgeRole::FALLBACK, fallback, EventSet::ALL);
-                }
+                to.stage(self, EventSet::ALL);
             }
 
             fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {

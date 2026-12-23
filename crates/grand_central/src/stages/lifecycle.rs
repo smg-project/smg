@@ -199,12 +199,6 @@ impl<'a> Forwarding<'a> {
             part,
         );
     }
-
-    #[cfg(any(feature = "wasm", feature = "controller"))]
-    pub(crate) fn edge(&mut self, role: EdgeRole, part: &'a dyn Lifecycle, events: EventSet) {
-        self.walk
-            .step(self.parent, role, self.fresh.intersection(events), part);
-    }
 }
 
 type NodeKey = (usize, &'static str);
@@ -217,7 +211,10 @@ struct NodeLabel(bool, &'static str, Option<usize>, u8, bool, bool, u8);
 type GraphNode = (NodeLabel, Vec<(usize, EdgeRole, EventSet)>);
 
 #[cfg(feature = "in-process")]
-type NodeSig = (usize, usize, Vec<(EdgeRole, u8, usize)>);
+type EdgeBundle = Vec<(EdgeRole, u8)>;
+
+#[cfg(feature = "in-process")]
+type NodeSig = (usize, usize, Vec<(usize, usize)>, Vec<(usize, usize)>);
 
 #[cfg(feature = "in-process")]
 #[derive(Default)]
@@ -228,7 +225,7 @@ struct Graph {
 
 #[cfg(feature = "in-process")]
 #[derive(PartialEq, Eq)]
-pub(crate) struct ForwardingGraph(Vec<NodeLabel>, Vec<NodeSig>);
+pub(crate) struct ForwardingGraph(Vec<NodeLabel>, Vec<EdgeBundle>, Vec<NodeSig>);
 
 #[doc(hidden)]
 #[derive(Default)]
@@ -389,19 +386,36 @@ pub(crate) fn forwarding_graph(s: &dyn Lifecycle) -> ForwardingGraph {
         .iter()
         .map(|n| palette.binary_search(&n.0).unwrap_or(0))
         .collect();
+    let mut raw: Vec<(usize, usize, EdgeBundle)> = Vec::new();
+    for (u, (_, mut es)) in nodes.into_iter().enumerate() {
+        es.sort_unstable_by_key(|&(v, r, m)| (v, r, m.bits()));
+        for &(v, r, m) in &es {
+            match raw.last_mut() {
+                Some(last) if last.0 == u && last.1 == v => last.2.push((r, m.bits())),
+                _ => raw.push((u, v, vec![(r, m.bits())])),
+            }
+        }
+    }
+    let mut bundles: Vec<EdgeBundle> = raw.iter().map(|(_, _, b)| b.clone()).collect();
+    bundles.sort_unstable();
+    bundles.dedup();
+    let n = init.len();
+    let (mut out_adj, mut in_adj) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+    for (u, v, b) in raw {
+        let id = bundles.binary_search(&b).unwrap_or(0);
+        out_adj[u].push((v, id));
+        in_adj[v].push((u, id));
+    }
     let (mut ranks, mut classes) = (init.clone(), palette.len());
     let mut records: Vec<NodeSig>;
     loop {
-        records = nodes
-            .iter()
-            .enumerate()
-            .map(|(u, (_, es))| {
-                let mut out: Vec<_> = es
-                    .iter()
-                    .map(|&(v, r, m)| (r, m.bits(), ranks[v]))
-                    .collect();
+        records = (0..n)
+            .map(|u| {
+                let mut out: Vec<_> = out_adj[u].iter().map(|&(v, b)| (b, ranks[v])).collect();
+                let mut inc: Vec<_> = in_adj[u].iter().map(|&(p, b)| (b, ranks[p])).collect();
                 out.sort_unstable();
-                (init[u], ranks[u], out)
+                inc.sort_unstable();
+                (init[u], ranks[u], out, inc)
             })
             .collect();
         let mut next = records.clone();
@@ -416,7 +430,7 @@ pub(crate) fn forwarding_graph(s: &dyn Lifecycle) -> ForwardingGraph {
         }
     }
     records.sort_unstable();
-    ForwardingGraph(palette, records)
+    ForwardingGraph(palette, bundles, records)
 }
 
 impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
