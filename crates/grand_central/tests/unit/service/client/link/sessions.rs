@@ -164,121 +164,123 @@ async fn two_dials_at_once_take_their_turns() {
     assert!(link.stands());
 }
 
-#[tokio::test]
-async fn is_current_session_tracks_seat_start_unseat_and_close() {
-    let link = Link::idle();
-    let shared = &link.shared;
-    assert!(!shared.is_current_session(0));
-    assert!(!shared.is_current_session(1));
+#[test]
+fn is_current_session_tracks_seat_start_unseat_and_close() {
+    channel_sends::block_in_thread("decide_requests during close", || async {
+        let link = Link::idle();
+        let shared = &link.shared;
+        assert!(!shared.is_current_session(0));
+        assert!(!shared.is_current_session(1));
 
-    let seat = seated(&link);
-    let first = seat.session();
-    assert!(shared.is_current_session(first));
-    drop(seat);
-    assert!(!shared.is_current_session(first));
+        let seat = seated(&link);
+        let first = seat.session();
+        assert!(shared.is_current_session(first));
+        drop(seat);
+        assert!(!shared.is_current_session(first));
 
-    let mut peer = Peer::new(1);
-    let peer_shared = Arc::clone(&peer.link.shared);
-    let active = peer_shared.state().session;
-    assert!(peer_shared.is_current_session(active));
-    assert!(!peer_shared.is_current_session(active + 1));
-    peer.end_session().await;
-    assert!(!peer_shared.is_current_session(active));
+        let mut peer = Peer::new(1);
+        let peer_shared = Arc::clone(&peer.link.shared);
+        let active = peer_shared.state().session;
+        assert!(peer_shared.is_current_session(active));
+        assert!(!peer_shared.is_current_session(active + 1));
+        peer.end_session().await;
+        assert!(!peer_shared.is_current_session(active));
 
-    let mut peer = Peer::new(1);
-    peer.read_hello().await;
-    let session = peer.link.shared.state().session;
-    assert!(peer.link.shared.is_current_session(session));
-    let mut buffered = Box::pin(peer.link.ask(request(1), WAIT));
-    assert!(poll(buffered.as_mut()).is_pending());
-    for _ in 0..FRAME_QUEUE {
-        peer.link.queue_frame(gone(7));
-    }
-    let ended_at_close = Rc::new(Cell::new(None));
-    let observed = Rc::clone(&ended_at_close);
-    let mut requests = peer.requests;
-    AT_THE_CLOSE.with(|at| {
-        *at.borrow_mut() = Some(Box::new(move || {
-            observed.set(Some(matches!(
-                poll(pin!(requests.next())),
-                Poll::Ready(None)
-            )));
-        }));
-    });
-    closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
-    assert_eq!(
-        ended_at_close.get(),
-        Some(true),
-        "decide_requests ended before hand_back"
-    );
-    assert!(!peer.link.shared.is_current_session(session));
-    assert!(matches!(
-        within(buffered).await,
-        Err(DecisionUnavailable::Ended)
-    ));
-
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let session = peer.link.shared.state().session;
-    assert!(peer.link.shared.is_current_session(session));
-    for _ in 0..FRAME_QUEUE {
-        peer.link.queue_frame(gone(7));
-    }
-    closes(&peer.link, || peer.link.spec_ack(7, Ok(()))).await;
-    assert!(!peer.link.shared.is_current_session(session));
-
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let session = peer.link.shared.state().session;
-    for _ in 0..FRAME_QUEUE {
-        peer.link.queue_frame(gone(7));
-    }
-    closes(&peer.link, || {
-        let _ = peer.link.veto(
-            WorkerId(7),
-            gateway_veto::Kind::Breaker,
-            Duration::from_secs(30),
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let session = peer.link.shared.state().session;
+        assert!(peer.link.shared.is_current_session(session));
+        let mut buffered = Box::pin(peer.link.ask(request(1), WAIT));
+        assert!(poll(buffered.as_mut()).is_pending());
+        for _ in 0..FRAME_QUEUE {
+            peer.link.queue_frame(gone(7));
+        }
+        let ended_at_close = Rc::new(Cell::new(None));
+        let observed = Rc::clone(&ended_at_close);
+        let mut requests = peer.requests;
+        AT_THE_CLOSE.with(|at| {
+            *at.borrow_mut() = Some(Box::new(move || {
+                observed.set(Some(matches!(
+                    poll(pin!(requests.next())),
+                    Poll::Ready(None)
+                )));
+            }));
+        });
+        closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
+        assert_eq!(
+            ended_at_close.get(),
+            Some(true),
+            "decide_requests ended before hand_back"
         );
-    })
-    .await;
-    assert!(!peer.link.shared.is_current_session(session));
+        assert!(!peer.link.shared.is_current_session(session));
+        assert!(matches!(
+            within(buffered).await,
+            Err(DecisionUnavailable::Ended)
+        ));
 
-    let mut peer = Peer::new(1);
-    let old_session = peer.link.shared.state().session;
-    let mut redialed_ask = Box::pin(peer.link.ask(request(2), WAIT));
-    assert!(poll(redialed_ask.as_mut()).is_pending());
-    let next_seat = seated(&peer.link);
-    assert!(!peer.link.shared.is_current_session(old_session));
-    assert!(peer.link.shared.is_current_session(next_seat.session()));
-    assert!(matches!(
-        poll(pin!(peer.requests.next())),
-        Poll::Ready(None)
-    ));
-    assert!(matches!(
-        within(redialed_ask).await,
-        Err(DecisionUnavailable::Ended)
-    ));
-    drop(next_seat);
-    assert!(!peer.link.shared.is_current_session(old_session + 1));
+        let mut peer = Peer::patient(1);
+        peer.read_hello().await;
+        let session = peer.link.shared.state().session;
+        assert!(peer.link.shared.is_current_session(session));
+        for _ in 0..FRAME_QUEUE {
+            peer.link.queue_frame(gone(7));
+        }
+        closes(&peer.link, || peer.link.spec_ack(7, Ok(()))).await;
+        assert!(!peer.link.shared.is_current_session(session));
 
-    let mut peer = Peer::new(1);
-    drop(
-        peer.link
-            .shared
-            .begin(request(9), None, 0)
-            .expect("queued request"),
-    );
-    let mut requests = peer.requests;
-    let controller = peer.controller.take();
-    let decide = peer.decide.take();
-    let readers = peer.readers;
-    let weak = Arc::downgrade(&peer.link.shared);
-    drop(peer.link);
-    assert!(weak.upgrade().is_none());
-    assert!(matches!(poll(pin!(requests.next())), Poll::Ready(None)));
-    drop(controller);
-    drop(decide);
-    Peer::readers_end(readers).await;
+        let mut peer = Peer::patient(1);
+        peer.read_hello().await;
+        let session = peer.link.shared.state().session;
+        for _ in 0..FRAME_QUEUE {
+            peer.link.queue_frame(gone(7));
+        }
+        closes(&peer.link, || {
+            let _ = peer.link.veto(
+                WorkerId(7),
+                gateway_veto::Kind::Breaker,
+                Duration::from_secs(30),
+            );
+        })
+        .await;
+        assert!(!peer.link.shared.is_current_session(session));
+
+        let mut peer = Peer::new(1);
+        let old_session = peer.link.shared.state().session;
+        let mut redialed_ask = Box::pin(peer.link.ask(request(2), WAIT));
+        assert!(poll(redialed_ask.as_mut()).is_pending());
+        let next_seat = seated(&peer.link);
+        assert!(!peer.link.shared.is_current_session(old_session));
+        assert!(peer.link.shared.is_current_session(next_seat.session()));
+        assert!(matches!(
+            poll(pin!(peer.requests.next())),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(
+            within(redialed_ask).await,
+            Err(DecisionUnavailable::Ended)
+        ));
+        drop(next_seat);
+        assert!(!peer.link.shared.is_current_session(old_session + 1));
+
+        let mut peer = Peer::new(1);
+        drop(
+            peer.link
+                .shared
+                .begin(request(9), None, 0)
+                .expect("queued request"),
+        );
+        let mut requests = peer.requests;
+        let controller = peer.controller.take();
+        let decide = peer.decide.take();
+        let readers = peer.readers;
+        let weak = Arc::downgrade(&peer.link.shared);
+        drop(peer.link);
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(poll(pin!(requests.next())), Poll::Ready(None)));
+        drop(controller);
+        drop(decide);
+        Peer::readers_end(readers).await;
+    });
 }
 
 async fn assert_close_contains_waker_panics(
@@ -412,7 +414,8 @@ async fn early_turns_deduplicate_prune_and_refresh_gone() {
     assert!(link.stands());
     assert!(!link.shared.state().turned.contains_key(&10_000));
 
-    while link.shared.state().gone.len() < 2 * TURNS {
+    let need = 2 * TURNS - link.shared.state().gone.len();
+    for _ in 0..need {
         link.lets_go(10_000);
     }
     assert_eq!(link.shared.state().gone.len(), 2 * TURNS);
