@@ -11,10 +11,7 @@ fn a_lookup_reports_every_partial_holder_when_the_prefix_holder_split_is_refused
         .apply_stored(w0, &blocks, None, &mut map0)
         .expect("store full chain");
     let run_id = map0.get(blocks[0].seq_hash).expect("mapped").run;
-    index
-        .slab
-        .next
-        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
     for worker in 1..=85usize {
         let id = index.intern_worker(&format!("w{worker}")).expect("id");
         let mut map = ChainBlockMap::default();

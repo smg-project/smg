@@ -65,7 +65,7 @@ impl RunWriter {
             engine: AtomicU32::new(NONE),
             forwards: AtomicU32::new(NONE),
             inflight: AtomicU16::new(0),
-            meta: Mutex::new(RunMeta::default()),
+            meta: Mutex::new(RunMeta { dead: true }),
         }
     }
 
@@ -298,6 +298,7 @@ pub(super) struct RunSlab {
     pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
+    pub(super) shards: RunFreeCache,
 }
 
 impl RunSlab {
@@ -309,6 +310,7 @@ impl RunSlab {
             free: SegQueue::new(),
             words,
             live_words: AtomicUsize::new(0),
+            shards: RunFreeCache::new(),
         }
     }
 
@@ -413,7 +415,8 @@ impl RunSlab {
         window: Window,
         init_coverage: impl FnOnce(Coverage<'_>),
     ) -> Option<u32> {
-        if let Some(id) = self.free.pop() {
+        let (id, reused) = self.shards.take_id(&self.free, &self.next)?;
+        if reused {
             let (run, writer, coverage) = self.run_writer_and_coverage(id);
             let mut meta = writer.meta.lock();
             debug_assert!(meta.dead && coverage_is_empty(coverage, self.words));
@@ -421,13 +424,8 @@ impl RunSlab {
             meta.dead = false;
             return Some(id);
         }
-        let id = self
-            .next
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-                ((id as usize) < RUN_DIR * RUN_CHUNK).then_some(id + 1)
-            })
-            .ok()?;
         let (run, writer, coverage) = self.run_writer_and_coverage(id);
+        let mut meta = writer.meta.lock();
         run.start.store(start as u32, Ordering::Relaxed);
         writer.parent.store(parent, Ordering::Relaxed);
         run.block.store(window.block, Ordering::Relaxed);
@@ -438,11 +436,31 @@ impl RunSlab {
         run.partials.store(window.partials, Ordering::Relaxed);
         writer.forwards.store(window.forwards, Ordering::Relaxed);
         init_coverage(coverage);
+        meta.dead = false;
         Some(id)
     }
 
+    pub(super) fn free_run(&self, id: u32) {
+        self.shards.push_free(id, &self.free);
+    }
+
+    pub(super) fn free_count(&self) -> usize {
+        let g = self.shards.lock_init();
+        self.free.len() + g.iter().flatten().fold(0, |n, s| n + s.free.len as usize)
+    }
+
     pub(super) fn allocated(&self) -> usize {
-        self.next.load(Ordering::Relaxed) as usize
+        let g = self.shards.lock_all();
+        let fresh = g
+            .iter()
+            .fold(0, |n, s| n + (s.fresh_end - s.fresh_next) as usize);
+        (self.next.load(Ordering::Relaxed) as usize).saturating_sub(fresh)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_next_for_test(&self, next: u32) {
+        self.shards.clear_fresh();
+        self.next.store(next, Ordering::Relaxed);
     }
 
     pub(super) fn chunk_bytes(&self) -> usize {
