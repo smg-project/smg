@@ -3439,6 +3439,7 @@ impl Admitted {
         }
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
+        let _obs_defer = defer_in_flight_observers();
         let _turning = self.turning.lock();
         let hosts = stated();
         if stands(hosts) {

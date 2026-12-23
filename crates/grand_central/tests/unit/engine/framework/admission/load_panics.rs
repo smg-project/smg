@@ -3144,3 +3144,270 @@ fn sent_booked_releases_unsent_in_flight_when_deferred_wake_panics() {
     assert_eq!(limits.pools[0].free[0].load(SeqCst), 1);
     assert_eq!(limits.pools[0].open[0].load(SeqCst), 1);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn follow_hosts_falling_share_defers_readiness_wake_past_kept_unlock() {
+    use std::{num::NonZeroU32, sync::atomic::AtomicU32};
+
+    use serde_json::json;
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder, test_support::no_health_check, worker::WorkerStatus,
+    };
+
+    use crate::{
+        document::spec::{AppliedSpec, PolicySpec},
+        engine::{
+            decision_engine::DecisionEngine,
+            framework::admission::{at_the_unobservable_recheck, NOT_READY},
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            PlaceRequest, Prompt, Turn, Unplaced,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    const AUTO_MODEL: &str = "m_auto";
+    const QUEUED_MODEL: &str = "m_queued";
+
+    let retired: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://turn-auto:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    retired.set_status(WorkerStatus::Ready);
+    let w_auto: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("http://turn-auto:8000")
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert!(w_auto.inherit_shared_state_from(&*retired));
+    retired.abort_background_tasks();
+    let w_unobs = without_runtime_state(ready_worker("http://turn-unobs:8000", QUEUED_MODEL));
+    assert!(w_unobs.runtime_state().is_none());
+
+    let doc: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            "auto": {
+                "share": "auto",
+                "load_limits": {
+                    "single": [
+                        {
+                            "limit": 2,
+                            "metrics": [{ "name": "sent.requests" }]
+                        },
+                        {
+                            "limit": 1000,
+                            "metrics": [
+                                { "name": "candidate.in_flight", "multiplier": 100 },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        }
+                    ]
+                }
+            },
+            "queued": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "priority": -1, "size": 4, "timeout_ms": 60_000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": AUTO_MODEL }, "profile": "default", "admission": "auto" },
+            { "match": { "model": QUEUED_MODEL }, "profile": "default", "admission": "queued" }
+        ]
+    }))
+    .expect("valid policy spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .stating_hosts()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validated spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let start = Instant::now();
+    engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+    engine.sweep(start);
+    assert!(!engine.awaits_hosts());
+
+    let auto_list = PublishedList::new(Arc::from([Arc::clone(&w_auto)]));
+    let queued_list = PublishedList::new(Arc::from([Arc::clone(&w_auto), Arc::clone(&w_unobs)]));
+    let tokens_100 = vec![1_u32; 100];
+
+    let mut auto_req = PlaceRequest::of(AUTO_MODEL, WorkerLists::Single(auto_list.lent()));
+    auto_req.prompt = Prompt {
+        tokens: Some(&tokens_100),
+        ..Prompt::NONE
+    };
+    let mut placed_auto = engine
+        .place(&auto_req)
+        .expect("one send at share 1/2 marks sent.requests overloaded");
+    placed_auto.sent(Side::Single);
+
+    let mut queued_req = PlaceRequest::of(QUEUED_MODEL, WorkerLists::Single(queued_list.lent()));
+    queued_req.priority = -100;
+    drop(engine.place(&queued_req).expect("prime queued room"));
+
+    let busy_unobs = Placed::from(Arc::clone(&w_unobs)).guard(None);
+    let w_auto_id = worker_id(&*w_auto);
+    let (auto_member, queued_limits, queued_member) = engine.with_spec(|spec| {
+        let admitted = spec.engine().admitted().expect("admitted");
+        let idx = |name: &str| {
+            admitted
+                .admissions
+                .iter()
+                .position(|of| &*of.name == name)
+                .expect("admission index")
+        };
+        let auto_limits = admitted
+            .load_limits(idx("auto"), AUTO_MODEL)
+            .expect("auto limits");
+        let queued_limits = admitted
+            .load_limits(idx("queued"), QUEUED_MODEL)
+            .expect("queued limits");
+        let auto_member = admitted
+            .member_of(&auto_limits, 0, (w_auto_id, 0))
+            .expect("auto member");
+        let queued_member = admitted
+            .member_of(&queued_limits, 0, (w_auto_id, 0))
+            .expect("queued member");
+        (auto_member, queued_limits, queued_member)
+    });
+    assert!(auto_member.load.room_lock.is_some());
+    assert_ne!(
+        auto_member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "sent.requests must start overloaded at two hosts"
+    );
+    assert_eq!(auto_member.load.over.load(SeqCst) & NOT_READY, 0);
+    assert!(queued_limits.needs_unobservable_recheck());
+
+    // Mark only `queued`'s membership NOT_READY so a stale-state republish reopens it.
+    {
+        let _panic_once = on_readiness_check(|_| panic_any("mark queued worker not ready"));
+        let _ = queued_member.readiness_changed();
+    }
+    assert_ne!(queued_member.load.over.load(SeqCst) & NOT_READY, 0);
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&queued_req) else {
+        panic!("queued request must hold while w_auto is NOT_READY and w_unobs is full");
+    };
+
+    let restating_before = auto_member.load.restating.load(SeqCst);
+    let republished = Arc::new(AtomicBool::new(false));
+    let recheck_hits = Arc::new(AtomicUsize::new(0));
+    let recheck_kept_locked = Arc::new(AtomicBool::new(true));
+    let recheck_turning_locked = Arc::new(AtomicBool::new(true));
+    let recheck_hosts = Arc::new(AtomicU32::new(0));
+    let recheck_restating = Arc::new(AtomicU32::new(u32::MAX));
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let republished_bg = Arc::clone(&republished);
+    let recheck_hits_bg = Arc::clone(&recheck_hits);
+    let recheck_kept_bg = Arc::clone(&recheck_kept_locked);
+    let recheck_turning_bg = Arc::clone(&recheck_turning_locked);
+    let recheck_hosts_bg = Arc::clone(&recheck_hosts);
+    let recheck_restating_bg = Arc::clone(&recheck_restating);
+    let auto_member_bg = Arc::clone(&auto_member);
+    let w_auto_url = w_auto.url().to_owned();
+    let at = start + Duration::from_secs(1);
+    let rt = tokio::runtime::Handle::current();
+
+    let handle = thread::spawn(move || {
+        let _entered = rt.enter();
+        at_the_unobservable_recheck(move |kept_locked| {
+            recheck_hits_bg.fetch_add(1, SeqCst);
+            recheck_kept_bg.store(kept_locked, SeqCst);
+            recheck_restating_bg.store(auto_member_bg.load.restating.load(SeqCst), SeqCst);
+            let (turning_locked, hosts) = engine.with_spec(|spec| {
+                let admitted = spec.engine().admitted().expect("admitted");
+                (admitted.turning.is_locked(), admitted.hosts())
+            });
+            recheck_turning_bg.store(turning_locked, SeqCst);
+            recheck_hosts_bg.store(hosts, SeqCst);
+        });
+        let panic_once = Arc::new(AtomicBool::new(true));
+        let load_url = w_auto_url.clone();
+        let _load_hook = on_worker_load(move |worker| {
+            if worker.url() == load_url && panic_once.swap(false, SeqCst) {
+                panic_any("turn publish_request_room load panic");
+            }
+        });
+        let ready_url = w_auto_url;
+        let _ready_hook = on_readiness_check(move |worker| {
+            if worker.url() == ready_url && !republished_bg.swap(true, SeqCst) {
+                retired.republish_state();
+            }
+        });
+        let log = logged(|| {
+            engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+            engine.sweep(at);
+        });
+        let _ = done_tx.send(log);
+    });
+
+    let log = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("falling Admitted::turn must defer readiness wakes past kept unlock");
+    handle.join().expect("turn probe thread");
+
+    assert!(
+        republished.load(SeqCst),
+        "stale-state readiness hook must fire"
+    );
+    assert_eq!(
+        recheck_hits.load(SeqCst),
+        1,
+        "deferred readiness wake must refresh the queued unobservable room"
+    );
+    assert!(
+        !recheck_kept_locked.load(SeqCst),
+        "kept must be unlocked before deferred readiness wake refreshes unobservable room"
+    );
+    assert!(
+        !recheck_turning_locked.load(SeqCst),
+        "turning must be unlocked before deferred readiness wake runs"
+    );
+    assert_eq!(
+        recheck_hosts.load(SeqCst),
+        1,
+        "updated host count must be visible when deferred readiness wake runs"
+    );
+    assert_eq!(
+        recheck_restating.load(SeqCst),
+        restating_before,
+        "unobservable refresh must run during Admitted::turn drain before sweep restates"
+    );
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("a worker's load read panicked"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        auto_member.load.over.load(SeqCst) & over_bit(0, 0),
+        0,
+        "falling host share must clear sent.requests overload mark"
+    );
+    assert_eq!(
+        queued_member.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "queued membership must reopen on deferred readiness drain"
+    );
+    assert_eq!(
+        engine.turn(ticket).await,
+        Turn::Now,
+        "queued ticket must wake after Admitted::turn drains deferred observers"
+    );
+    drop((placed_auto, busy_unobs));
+}
