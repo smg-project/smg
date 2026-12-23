@@ -454,15 +454,15 @@ impl RunSlab {
     }
 
     pub(super) fn free_count(&self) -> usize {
-        self.free.len() + self.shards.free_count()
-    }
-
-    pub(super) fn high_water(&self) -> u32 {
-        self.next.load(Ordering::Relaxed)
+        let (cached, _guards) = self.shards.snapshot(|s| s.free.len as usize);
+        self.free.len() + cached
     }
 
     pub(super) fn allocated(&self) -> usize {
-        (self.next.load(Ordering::Relaxed) as usize).saturating_sub(self.shards.fresh_remaining())
+        let (fresh, _g) = self
+            .shards
+            .snapshot(|s| (s.fresh_end - s.fresh_next) as usize);
+        (self.next.load(Ordering::Relaxed) as usize).saturating_sub(fresh)
     }
 
     #[cfg(test)]

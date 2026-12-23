@@ -1,4 +1,4 @@
-//! Lazy, index-owned per-worker free caches and 8-slot aligned run batching.
+//! Lazy, index-owned free caches (`worker % 64`) and 8-slot aligned run batching.
 
 use std::{cell::Cell, cmp::Ordering as Cmp};
 
@@ -39,25 +39,31 @@ pub(super) fn table_words(class: usize) -> usize {
 }
 
 #[derive(Clone, Copy, Default)]
-struct SmallBin {
+pub(super) struct SmallBin {
     items: [u32; SHARD_CLASS_CAP],
-    len: u8,
+    pub(super) len: u8,
+    /// Mirrors this shard's bit in the bin's `ShardPool` mask; both change only under the shard
+    /// lock: set by `push`, cleared only once the bin is empty. Stealers read the mask alone, so a
+    /// bin holding items must stay announced, or no peer finds them, even at the run or arena cap.
     announced: bool,
 }
 
 impl SmallBin {
-    fn pop(&mut self) -> Option<u32> {
+    pub(super) fn pop(&mut self) -> Option<u32> {
         (self.len > 0).then(|| {
             self.len -= 1;
             self.items[self.len as usize]
         })
     }
 
-    fn push(&mut self, item: u32, mask: &AtomicU64, shard: usize) -> Option<[u32; SPILL_COUNT]> {
-        let spilled = ((self.len as usize) == SHARD_CLASS_CAP).then(|| {
+    fn push(&mut self, item: u32, mask: &AtomicU64, shard: usize, global: &SegQueue<u32>) -> bool {
+        let spilled = (self.len as usize) == SHARD_CLASS_CAP;
+        if spilled {
             self.len -= SPILL_COUNT as u8;
-            std::array::from_fn(|i| self.items[self.len as usize + i])
-        });
+            for &x in &self.items[self.len as usize..SHARD_CLASS_CAP] {
+                global.push(x);
+            }
+        }
         self.items[self.len as usize] = item;
         self.len += 1;
         if !self.announced {
@@ -68,14 +74,16 @@ impl SmallBin {
     }
 
     fn silence(&mut self, mask: &AtomicU64, shard: usize) {
+        debug_assert_eq!(self.len, 0);
         if self.announced {
             self.announced = false;
-            mask.fetch_and(!(1u64 << shard), Ordering::Relaxed);
+            mask.fetch_and(!(1u64 << shard), Ordering::Release);
         }
     }
 }
 
 type ShardSlots<T> = [OnceLock<Box<CachePadded<Mutex<T>>>>; FREE_SHARDS];
+type ShardGuards<'a, T> = [Option<MutexGuard<'a, T>>; FREE_SHARDS];
 
 pub(super) struct ShardPool<T, const BINS: usize> {
     dir: Box<(ShardSlots<T>, [AtomicU64; BINS])>,
@@ -87,8 +95,8 @@ impl<T: Default, const BINS: usize> ShardPool<T, BINS> {
     pub(super) fn new() -> Self {
         Self {
             dir: Box::new((
-                std::array::from_fn(|_| OnceLock::new()),
-                std::array::from_fn(|_| AtomicU64::new(0)),
+                [const { OnceLock::new() }; FREE_SHARDS],
+                [const { AtomicU64::new(0) }; BINS],
             )),
             #[cfg(test)]
             steal_probes: AtomicUsize::new(0),
@@ -99,46 +107,52 @@ impl<T: Default, const BINS: usize> ShardPool<T, BINS> {
         self.dir.0[index].get_or_init(|| Box::new(CachePadded::new(Mutex::new(T::default()))))
     }
 
-    fn scan<R>(
+    fn steal(
         &self,
         bin: usize,
         own: usize,
-        mut f: impl FnMut(usize, &Mutex<T>) -> Option<R>,
-    ) -> Option<R> {
-        let mut rot = self.dir.1[bin]
-            .load(Ordering::Acquire)
-            .rotate_right(own as u32);
-        for _ in 0..FREE_SHARDS {
-            if rot == 0 {
-                break;
+        global: &SegQueue<u32>,
+        mut f: impl FnMut(usize, &Mutex<T>) -> Option<u32>,
+    ) -> Option<u32> {
+        let mask = &self.dir.1[bin];
+        if mask.load(Ordering::Acquire) != 0 {
+            if let Some(hit) = global.pop() {
+                return Some(hit);
             }
-            let idx = (own + rot.trailing_zeros() as usize) & (FREE_SHARDS - 1);
-            rot &= rot - 1;
-            if let Some(slot) = self.dir.0[idx].get() {
-                #[cfg(test)]
-                self.steal_probes.fetch_add(1, Ordering::Relaxed);
-                if let Some(hit) = f(idx, slot) {
+            let mut rot = mask.load(Ordering::Acquire).rotate_right(own as u32);
+            for _ in 0..FREE_SHARDS {
+                if rot == 0 {
+                    break;
+                }
+                let idx = (own + rot.trailing_zeros() as usize) & (FREE_SHARDS - 1);
+                rot &= rot - 1;
+                if let Some(hit) = self.dir.0[idx].get().and_then(|s| {
+                    #[cfg(test)]
+                    self.steal_probes.fetch_add(1, Ordering::Relaxed);
+                    f(idx, s)
+                }) {
                     return Some(hit);
                 }
             }
         }
-        None
+        global.pop()
     }
 
-    fn sum(&self, mut f: impl FnMut(&T) -> usize) -> usize {
-        self.dir
-            .0
-            .iter()
-            .filter_map(OnceLock::get)
-            .map(|s| f(&s.lock()))
-            .sum()
+    pub(super) fn snapshot(&self, mut f: impl FnMut(&T) -> usize) -> (usize, ShardGuards<'_, T>) {
+        let mut total = 0;
+        let guards = std::array::from_fn(|i| {
+            let g = self.dir.0[i].get()?.lock();
+            total += f(&g);
+            Some(g)
+        });
+        (total, guards)
     }
 }
 
 #[derive(Default)]
 pub(super) struct ArenaShard {
     bins: [SmallBin; TOTAL_BINS],
-    cached_words: usize,
+    pub(super) cached_words: usize,
 }
 
 impl ArenaShard {
@@ -169,20 +183,21 @@ impl ArenaFreeCache {
     }
 
     pub(super) fn take_pair(&self, w: usize, globals: &[SegQueue<u32>]) -> Option<(usize, u32)> {
-        if w < SMALL_ARRAY_CLASSES {
-            if let Some(b) = self.pop_local(w, pair_words(w)) {
-                return Some((w, b));
-            }
-        }
-        self.take_pair_slow(w, globals)
+        (w < SMALL_ARRAY_CLASSES)
+            .then(|| self.pop_local(w, pair_words(w)).map(|b| (w, b)))
+            .flatten()
+            .or_else(|| self.take_pair_slow(w, globals))
     }
 
     #[cold]
     fn take_pair_slow(&self, w: usize, globals: &[SegQueue<u32>]) -> Option<(usize, u32)> {
         (w..ARRAY_CLASSES.min(w + ARRAY_FIT_SPAN + 1)).find_map(|c| {
-            WordArena::freed(&globals[c])
-                .or_else(|| (c < SMALL_ARRAY_CLASSES).then(|| self.steal_bin(c, pair_words(c)))?)
-                .map(|b| (c, b))
+            let b = if c < SMALL_ARRAY_CLASSES {
+                self.take_slow(c, pair_words(c), &globals[c])
+            } else {
+                WordArena::freed(&globals[c])
+            }?;
+            Some((c, b))
         })
     }
 
@@ -192,8 +207,7 @@ impl ArenaFreeCache {
         }
         let (bin, words) = (SMALL_ARRAY_CLASSES + c, table_words(c));
         self.pop_local(bin, words)
-            .or_else(|| WordArena::freed(global))
-            .or_else(|| self.steal_bin(bin, words))
+            .or_else(|| self.take_slow(bin, words, global))
     }
 
     pub(super) fn put_pair(&self, c: usize, block: u32, global: &SegQueue<u32>) {
@@ -211,8 +225,8 @@ impl ArenaFreeCache {
     }
 
     #[cold]
-    fn steal_bin(&self, bin: usize, words: usize) -> Option<u32> {
-        let hit = self.scan(bin, CURRENT_SHARD.get() as usize, |peer, slot| {
+    fn take_slow(&self, bin: usize, words: usize, global: &SegQueue<u32>) -> Option<u32> {
+        let hit = self.steal(bin, CURRENT_SHARD.get() as usize, global, |peer, slot| {
             let mut g = slot.lock();
             let hit = g.pop(bin, words);
             if g.bins[bin].len == 0 {
@@ -232,25 +246,16 @@ impl ArenaFreeCache {
             drop(g);
             return global.push(block);
         }
-        let spilled = g.bins[bin].push(block, &self.dir.1[bin], own);
-        g.cached_words =
-            g.cached_words + words - usize::from(spilled.is_some()) * SPILL_COUNT * words;
-        drop(g);
-        for item in spilled.into_iter().flatten() {
-            global.push(item);
-        }
-    }
-
-    pub(super) fn free_words(&self) -> usize {
-        self.sum(|s| s.cached_words)
+        let spilled = g.bins[bin].push(block, &self.dir.1[bin], own, global);
+        g.cached_words = g.cached_words + words - usize::from(spilled) * SPILL_COUNT * words;
     }
 }
 
 #[derive(Default)]
 pub(super) struct RunShard {
-    free: SmallBin,
-    fresh_next: u32,
-    fresh_end: u32,
+    pub(super) free: SmallBin,
+    pub(super) fresh_next: u32,
+    pub(super) fresh_end: u32,
 }
 
 impl RunShard {
@@ -274,82 +279,71 @@ impl RunFreeCache {
             return Some((id, true));
         }
         g.free.silence(&self.dir.1[0], own);
-        if !global.is_empty() || self.dir.1[0].load(Ordering::Acquire) != 0 {
+        if self.dir.1[0].load(Ordering::Acquire) != 0 || !global.is_empty() {
             drop(g);
-            if let Some(id) = self.steal_or_global(own, global) {
+            if let Some(id) = self.steal_run(own, global) {
                 return Some((id, true));
             }
             g = self.slot(own).lock();
+            if let Some(id) = g.free.pop() {
+                return Some((id, true));
+            }
+            g.free.silence(&self.dir.1[0], own);
         }
-        if let Some(id) = g.pop_fresh() {
-            return Some((id, false));
-        }
-        self.bump_fresh(g, next).map(|id| (id, false))
+        g.pop_fresh()
+            .or_else(|| self.bump_fresh(g, next))
+            .map(|id| (id, false))
     }
 
     pub(super) fn push_free(&self, id: u32, global: &SegQueue<u32>) {
         let own = CURRENT_SHARD.get() as usize;
-        let spilled = self.slot(own).lock().free.push(id, &self.dir.1[0], own);
-        for item in spilled.into_iter().flatten() {
-            global.push(item);
-        }
+        let mut g = self.slot(own).lock();
+        g.free.push(id, &self.dir.1[0], own, global);
     }
 
     #[cold]
-    fn steal_or_global(&self, own: usize, global: &SegQueue<u32>) -> Option<u32> {
-        global.pop().or_else(|| {
-            let own_slot = self.slot(own);
-            // Lock shards in ascending index order so concurrent stealers never deadlock.
-            self.scan(0, own, |peer, peer_slot| {
-                let (mut og, mut pg) = match own.cmp(&peer) {
-                    Cmp::Less => (own_slot.lock(), peer_slot.lock()),
-                    Cmp::Greater => {
-                        let pg = peer_slot.lock();
-                        (own_slot.lock(), pg)
-                    }
-                    Cmp::Equal => return None,
-                };
-                let id = pg.free.pop();
-                if pg.free.len == 0 {
-                    pg.free.silence(&self.dir.1[0], peer);
+    fn steal_run(&self, own: usize, global: &SegQueue<u32>) -> Option<u32> {
+        let own_slot = self.slot(own);
+        // Lock shards in ascending index order so concurrent stealers never deadlock.
+        self.steal(0, own, global, |peer, peer_slot| {
+            let (mut og, mut pg) = match own.cmp(&peer) {
+                Cmp::Less => (own_slot.lock(), peer_slot.lock()),
+                Cmp::Greater => {
+                    let pg = peer_slot.lock();
+                    (own_slot.lock(), pg)
                 }
-                let id = id?;
-                if og.fresh_next == og.fresh_end && pg.fresh_next / RUN_BATCH == id / RUN_BATCH {
-                    (og.fresh_next, og.fresh_end) = (pg.fresh_next, pg.fresh_end);
-                    pg.fresh_next = pg.fresh_end;
-                }
-                Some(id)
-            })
+                Cmp::Equal => return None,
+            };
+            let id = pg.free.pop();
+            if pg.free.len == 0 {
+                pg.free.silence(&self.dir.1[0], peer);
+            }
+            let id = id?;
+            if og.fresh_next == og.fresh_end && pg.fresh_next / RUN_BATCH == id / RUN_BATCH {
+                (og.fresh_next, og.fresh_end) = (pg.fresh_next, pg.fresh_end);
+                pg.fresh_next = pg.fresh_end;
+            }
+            Some(id)
         })
     }
 
     #[cold]
     fn bump_fresh(&self, mut g: MutexGuard<'_, RunShard>, next: &AtomicU32) -> Option<u32> {
         let cap = (RUN_DIR * RUN_CHUNK) as u32;
-        let mut end = 0;
         if let Ok(base) = next.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            (cur < cap).then(|| {
-                end = cur + (cap - cur).min(RUN_BATCH);
-                end
-            })
+            (cur < cap).then(|| cur + (cap - cur).min(RUN_BATCH))
         }) {
-            (g.fresh_next, g.fresh_end) = (base + 1, end);
+            (g.fresh_next, g.fresh_end) = (base + 1, base + (cap - base).min(RUN_BATCH));
             return Some(base);
         }
         drop(g);
-        self.dir
-            .0
-            .iter()
-            .filter_map(OnceLock::get)
-            .find_map(|s| s.lock().pop_fresh())
-    }
-
-    pub(super) fn free_count(&self) -> usize {
-        self.sum(|s| s.free.len as usize)
-    }
-
-    pub(super) fn fresh_remaining(&self) -> usize {
-        self.sum(|s| (s.fresh_end - s.fresh_next) as usize)
+        let mut guards = [const { None }; FREE_SHARDS];
+        for (i, slot) in guards.iter_mut().enumerate() {
+            if let Some(id) = slot.insert(self.slot(i).lock()).pop_fresh() {
+                return Some(id);
+            }
+        }
+        None
     }
 }
 
@@ -363,8 +357,20 @@ impl<T: Default, const BINS: usize> ShardPool<T, BINS> {
         self.steal_probes.swap(0, Ordering::Relaxed)
     }
 
+    pub(super) fn steal_probes(&self) -> usize {
+        self.steal_probes.load(Ordering::Relaxed)
+    }
+
     pub(super) fn is_shard_init(&self, shard: usize) -> bool {
         self.dir.0[shard].get().is_some()
+    }
+
+    pub(super) fn lock_shard(&self, shard: usize) -> MutexGuard<'_, T> {
+        self.slot(shard).lock()
+    }
+
+    pub(super) fn try_lock_shard(&self, shard: usize) -> Option<MutexGuard<'_, T>> {
+        self.dir.0[shard].get()?.try_lock()
     }
 }
 

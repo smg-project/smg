@@ -127,14 +127,15 @@ or new child).
 - **Window matching:** a run is matched by the engine hash at the end of a window, bisecting to the
   first differing position on mismatch; the content hash at landing is checked, and a store failing
   it falls back to placing by content, block by block.
-- **Sharded recycling and size classes:** freed run IDs (8/shard), small hash-array pairs (classes
-  `< 19`, 8/class within `64 KiB`/shard), and small child/forwards tables (`2..=16` slots) return to
-  per-worker `Mutex` bins first, spilling half on overflow or the word cap to lock-free `SegQueue`
-  free lists (large classes go straight to `SegQueue`). Lock order: a shard lock may be taken under
-  a run's `meta` lock, never the reverse; two shard locks are taken only in ascending index order.
-  Run IDs carry a generation so stale pointers to reused IDs are recognized. Hash arrays use size
-  classes a quarter of an octave apart with best-fit search, wasting at most a quarter of their
-  words to their class.
+- **Cached recycling and size classes:** each index keeps 64 `Mutex` free caches, picked by
+  `worker % 64` (unrelated to `ShardedChainIndex` shards). Freed run IDs (8 per cache), small
+  hash-array pairs (classes `< 19`) and small child/forwards tables (`2..=16` slots), 8 per class
+  within `64 KiB` per cache, go there first. A full class spills half to the lock-free `SegQueue`
+  free lists; a block past the `64 KiB` cap, and every larger class, goes there directly. Lock
+  order: a cache lock may be taken under a run's `meta` lock, never the reverse; multiple cache
+  locks are taken only in ascending index order. Run IDs carry a generation so stale pointers to
+  reused IDs are recognized. Hash arrays use size classes a quarter of an octave apart with
+  best-fit search, wasting at most a quarter of their words to their class.
 
 ### Event lanes and work stealing
 
@@ -178,7 +179,7 @@ the lanes assigned to it.
 - **Removal map:** `12 B` compact (`16 B` wide) `ChainBlockMap` slot kept by each lane per held
   block.
 - **Retention:** the index holds exactly what engines report—nothing ages or is pruned. Removals
-  drop live entries and return freed runs, hash arrays, and child tables to per-shard free caches
+  drop live entries and return freed runs, hash arrays, and child tables to the index's free caches
   and lock-free free lists. A worker's lane-map buffers stay at their high-water mark until its
   clear or removal; `8 MiB` arena chunks and slab chunks stay allocated until the index is dropped.
 
@@ -329,7 +330,7 @@ Capacity notes:
 
 - **Monotonic HWM on `apply_removed`:** `WordArena` `8 MiB` chunks, `RunSlab` chunks, and
   per-worker `ChainBlockMap` buffers never shrink on `apply_removed`. Freed runs, hash arrays, and
-  child tables return to per-shard free caches and lock-free `SegQueue` free lists (`98.5%–100%` of
+  child tables return to the index's free caches and lock-free `SegQueue` free lists (`98.5%–100%` of
   `arena_bytes` free after full eviction, with `~3–7%` transient RSS for free-list blocks).
 - **Releasing buffers:** only `apply_cleared` or `remove_worker` drops `ChainBlockMap` buffers
   (glibc `munmap`s maps `>= 4–16 MiB` immediately; smaller maps stay in the glibc heap until reused

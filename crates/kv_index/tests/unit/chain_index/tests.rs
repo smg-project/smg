@@ -5122,7 +5122,10 @@ fn run_batches_isolate_workers_to_eight_slot_lines_and_steal_fresh_at_cap() {
     let r2 = slab.alloc(0, ROOT, blank).expect("r2");
     assert_eq!((r0, r1, r2), (64, 72, 80));
     assert_eq!(slab.allocated(), ROOT_SHARDS as usize + 3);
-    assert_eq!(slab.high_water(), ROOT_SHARDS + 3 * RUN_BATCH);
+    assert_eq!(
+        slab.next.load(Ordering::Relaxed),
+        ROOT_SHARDS + 3 * RUN_BATCH
+    );
 
     set_shard(0);
     slab.writer(r0).meta.lock().dead = true;
@@ -5168,7 +5171,7 @@ fn run_batches_isolate_workers_to_eight_slot_lines_and_steal_fresh_at_cap() {
     cap_slab.set_next_for_test(cap - 4);
     set_shard(0);
     assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 4));
-    assert_eq!(cap_slab.high_water(), cap);
+    assert_eq!(cap_slab.next.load(Ordering::Relaxed), cap);
     set_shard(1);
     assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 3));
     assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 2));
@@ -5398,4 +5401,395 @@ fn nonempty_bitmask_skips_empty_peers_silences_stale_bits_and_rotates_past_wrap(
     set_shard(8);
     assert_eq!(slab.alloc(0, ROOT, blank), Some(r7));
     assert_eq!(slab.shards.nonempty_mask(0), 0);
+}
+
+struct SignalOnDrop<'a>(&'a AtomicUsize);
+
+impl Drop for SignalOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(1, Ordering::Release);
+    }
+}
+
+fn wait_until(done: &AtomicUsize, mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..500_000 {
+        if ready() {
+            return true;
+        }
+        if done.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+#[test]
+fn failed_run_steal_rechecks_local_shard_returned_while_unlocked() {
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(slab.alloc_root(id), id);
+    }
+    set_shard(3);
+    let r1 = slab.alloc(0, ROOT, blank).expect("r1");
+    set_shard(2);
+    let r2 = slab.alloc(0, ROOT, blank).expect("r2");
+    slab.writer(r1).meta.lock().dead = true;
+    slab.writer(r2).meta.lock().dead = true;
+    slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    slab.free_run(r2);
+
+    let done = AtomicUsize::new(0);
+    let (got, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = slab.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(3);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || slab.shards.steal_probes() > 0);
+        if parked {
+            assert_eq!(hold_s2.free.pop(), Some(r2));
+            set_shard(67);
+            slab.free_run(r1);
+        }
+        drop(hold_s2);
+        (t.join().expect("worker 3"), parked)
+    });
+    assert!(parked, "worker 3 did not park probing shard 2");
+    assert_eq!(got, Some(r1));
+    assert_eq!(slab.free_count(), 0);
+}
+
+#[test]
+fn exhausted_slab_sweep_blocks_batch_tail_transfer_behind_sweep() {
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(slab.alloc_root(id), id);
+    }
+    let cap = (RUN_DIR * RUN_CHUNK) as u32;
+    slab.set_next_for_test(cap - RUN_BATCH);
+    set_shard(2);
+    let first = slab.alloc(0, ROOT, blank).expect("first of final batch");
+    assert_eq!(first, cap - RUN_BATCH);
+    drop(slab.shards.lock_shard(0));
+
+    let done = AtomicUsize::new(0);
+    let (swept, stolen, parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let sweeper = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(3);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || slab.shards.try_lock_shard(0).is_none());
+        let stealer = parked.then(|| {
+            slab.writer(first).meta.lock().dead = true;
+            set_shard(2);
+            slab.free_run(first);
+            scope.spawn(|| {
+                set_shard(0);
+                slab.alloc(0, ROOT, blank)
+            })
+        });
+        drop(hold_s1);
+        (
+            sweeper.join().expect("sweeper"),
+            stealer.and_then(|s| s.join().expect("stealer")),
+            parked,
+        )
+    });
+    assert!(parked, "sweeper did not lock shard 0 before blocking on 1");
+    assert_eq!(swept, Some(cap - RUN_BATCH + 1));
+    assert_eq!(stolen, Some(first));
+    set_shard(0);
+    for expected in (cap - RUN_BATCH + 2)..cap {
+        assert_eq!(slab.alloc(0, ROOT, blank), Some(expected));
+    }
+    assert_eq!(slab.alloc(0, ROOT, blank), None);
+    assert_eq!(slab.allocated(), cap as usize);
+}
+
+#[test]
+fn concurrent_spill_during_peer_scan_is_visible_at_cap() {
+    let arena = WordArena::new();
+    set_shard(1);
+    let t_gate = arena.alloc_table(2).expect("t_gate");
+    set_shard(2);
+    let tables: Vec<u32> = (0..9)
+        .map(|_| arena.alloc_table(2).expect("table"))
+        .collect();
+    set_shard(1);
+    arena.free_table(t_gate);
+    assert_eq!(arena.alloc_table(2), Some(t_gate));
+    set_shard(2);
+    for &t in &tables[..SHARD_CLASS_CAP] {
+        arena.free_table(t);
+    }
+    arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let _ = arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_table, parked) = std::thread::scope(|scope| {
+        let hold_s1 = arena.shards.lock_shard(1);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            arena.alloc_table(2)
+        });
+        let parked = wait_until(&done, || arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(2);
+            arena.free_table(tables[8]);
+            for _ in 0..5 {
+                assert!(arena.alloc_table(2).is_some());
+            }
+            assert_eq!(arena.shards.shard_table_len(2, 0), 0);
+            assert_eq!(arena.free_tables[0].len(), 4);
+        }
+        drop(hold_s1);
+        (t.join().expect("table waiter"), parked)
+    });
+    assert!(parked, "table waiter did not park probing shard 1");
+    assert!(got_table.is_some());
+    assert_eq!(arena.free_tables[0].len(), 3);
+
+    let pair_arena = WordArena::new();
+    set_shard(1);
+    let (pg, eg) = pair_arena
+        .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
+        .expect("pg");
+    set_shard(2);
+    let pairs: Vec<(u32, u32)> = (0..9)
+        .map(|i| {
+            pair_arena
+                .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+                .expect("pair")
+        })
+        .collect();
+    set_shard(1);
+    pair_arena.pair_release(pg, eg);
+    assert_eq!(
+        pair_arena
+            .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
+            .expect("re-pop pg")
+            .0,
+        pg
+    );
+    set_shard(2);
+    for &(b, e) in &pairs[..SHARD_CLASS_CAP] {
+        pair_arena.pair_release(b, e);
+    }
+    pair_arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let _ = pair_arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_pair, parked) = std::thread::scope(|scope| {
+        let hold_s1 = pair_arena.shards.lock_shard(1);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            pair_arena.alloc_pair([99u64].into_iter(), [99u64].into_iter(), 8)
+        });
+        let parked = wait_until(&done, || pair_arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(2);
+            pair_arena.pair_release(pairs[8].0, pairs[8].1);
+            for i in 0..5 {
+                assert!(pair_arena
+                    .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+                    .is_some());
+            }
+            assert_eq!(pair_arena.shards.shard_pair_len(2, 0), 0);
+            assert_eq!(pair_arena.free_arrays[ARRAY_CLASSES].len(), 4);
+        }
+        drop(hold_s1);
+        (t.join().expect("pair waiter"), parked)
+    });
+    assert!(parked, "pair waiter did not park probing shard 1");
+    assert!(got_pair.is_some());
+    assert_eq!(pair_arena.free_arrays[ARRAY_CLASSES].len(), 3);
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(slab.alloc_root(id), id);
+    }
+    set_shard(1);
+    let r_gate = slab.alloc(0, ROOT, blank).expect("r_gate");
+    set_shard(2);
+    let runs: Vec<u32> = (0..9)
+        .map(|_| slab.alloc(0, ROOT, blank).expect("run"))
+        .collect();
+    slab.writer(r_gate).meta.lock().dead = true;
+    for &id in &runs {
+        slab.writer(id).meta.lock().dead = true;
+    }
+    slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    set_shard(1);
+    slab.free_run(r_gate);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r_gate));
+    set_shard(2);
+    for &id in &runs[..SHARD_CLASS_CAP] {
+        slab.free_run(id);
+    }
+    let _ = slab.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_run, parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || slab.shards.steal_probes() > 0);
+        if parked {
+            set_shard(2);
+            slab.free_run(runs[8]);
+            for _ in 0..5 {
+                assert!(slab.alloc(0, ROOT, blank).is_some());
+            }
+            assert_eq!(slab.shards.shard_free_len(2), 0);
+            assert_eq!(slab.free.len(), 4);
+        }
+        drop(hold_s1);
+        (t.join().expect("run waiter"), parked)
+    });
+    assert!(parked, "run waiter did not park probing shard 1");
+    assert!(got_run.is_some());
+    assert_eq!(slab.free.len(), 3);
+}
+
+#[test]
+fn shard_snapshots_hold_earlier_locks_and_never_double_count() {
+    let arena = WordArena::new();
+    set_shard(0);
+    let (p0, e0) = arena
+        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 8)
+        .expect("p0");
+    arena.pair_release(p0, e0);
+    let done = AtomicUsize::new(0);
+    let (fw, parked) = std::thread::scope(|scope| {
+        let hold_s1 = arena.shards.lock_shard(1);
+        let reader = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            arena.free_words()
+        });
+        let parked = wait_until(&done, || arena.shards.try_lock_shard(0).is_none());
+        drop(hold_s1);
+        (reader.join().expect("free_words reader"), parked)
+    });
+    assert!(parked, "free_words did not hold shard 0 across shard 1");
+    assert_eq!(fw, pair_words(0));
+
+    let pairs: Vec<(u32, u32)> = (0..10)
+        .map(|i| {
+            arena
+                .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+                .expect("pool pair")
+        })
+        .collect();
+    let used_fixed = arena.used() as usize;
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let w = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            let mut held = pairs;
+            for iter in 0..300usize {
+                set_shard((iter & 1) as u32);
+                for (b, e) in held.drain(..) {
+                    arena.pair_release(b, e);
+                }
+                set_shard(((iter + 1) & 1) as u32);
+                for i in 0..10u64 {
+                    held.push(
+                        arena
+                            .alloc_pair([i].into_iter(), [i].into_iter(), 8)
+                            .expect("reuse"),
+                    );
+                }
+            }
+            held
+        });
+        while done.load(Ordering::Acquire) == 0 {
+            assert!(arena.free_words() < used_fixed);
+        }
+        let _held = w.join().expect("churn");
+    });
+    assert_eq!(arena.used() as usize, used_fixed);
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(slab.alloc_root(id), id);
+    }
+    set_shard(0);
+    let r0 = slab.alloc(0, ROOT, blank).expect("r0");
+    slab.writer(r0).meta.lock().dead = true;
+    slab.free_run(r0);
+    let done_free = AtomicUsize::new(0);
+    let done_alloc = AtomicUsize::new(0);
+    let (fc, fc_parked, alloc, alloc_parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let r_free = scope.spawn(|| {
+            let _done = SignalOnDrop(&done_free);
+            slab.free_count()
+        });
+        let fc_parked = wait_until(&done_free, || slab.shards.try_lock_shard(0).is_none());
+        drop(hold_s1);
+        let fc = r_free.join().expect("free_count");
+
+        let hold_s1 = slab.shards.lock_shard(1);
+        let r_alloc = scope.spawn(|| {
+            let _done = SignalOnDrop(&done_alloc);
+            slab.allocated()
+        });
+        let alloc_parked = wait_until(&done_alloc, || slab.shards.try_lock_shard(0).is_none());
+        drop(hold_s1);
+        let alloc = r_alloc.join().expect("allocated");
+        (fc, fc_parked, alloc, alloc_parked)
+    });
+    assert!(fc_parked, "free_count did not hold shard 0 across shard 1");
+    assert!(
+        alloc_parked,
+        "allocated did not hold shard 0 across shard 1"
+    );
+    assert_eq!(fc, 1);
+    assert_eq!(alloc, ROOT_SHARDS as usize + 1);
 }

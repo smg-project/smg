@@ -2176,13 +2176,13 @@ impl ChainIndex {
     }
 
     pub fn stats(&self) -> ChainIndexStats {
-        let allocated = self.slab.allocated();
-        let high_water = self.slab.high_water();
+        let (runs_free, allocated) = (self.slab.free_count(), self.slab.allocated());
+        let arena_free_bytes = self.arena.free_words() * size_of::<AtomicU64>();
         let mut stats = ChainIndexStats {
             runs_allocated: allocated,
-            runs_free: self.slab.free_count(),
+            runs_free,
             arena_bytes: self.arena.used() as usize * size_of::<AtomicU64>(),
-            arena_free_bytes: self.arena.free_words() * size_of::<AtomicU64>(),
+            arena_free_bytes,
             arena_chunk_bytes: self.arena.chunk_bytes(),
             header_bytes: allocated
                 * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>()),
@@ -2198,7 +2198,7 @@ impl ChainIndex {
             runs_died: self.runs_died.load(Ordering::Relaxed),
             ..ChainIndexStats::default()
         };
-        for id in ROOT_SHARDS..high_water {
+        for id in ROOT_SHARDS..self.slab.next.load(Ordering::Relaxed) {
             let (run, writer) = self.slab.run_and_writer(id);
             if writer.meta.lock().dead {
                 continue;

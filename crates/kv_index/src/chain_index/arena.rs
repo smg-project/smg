@@ -147,6 +147,7 @@ impl WordArena {
 
     /// Words sitting in free lists.
     pub(super) fn free_words(&self) -> usize {
+        let (cached, _guards) = self.shards.snapshot(|s| s.cached_words);
         let arrays: usize = self.free_arrays[..ARRAY_CLASSES]
             .iter()
             .enumerate()
@@ -164,7 +165,7 @@ impl WordArena {
             .enumerate()
             .map(|(class, list)| list.len() * (2 + (MIN_TABLE_SLOTS << class)))
             .sum();
-        arrays + self.free_pair_words() + tables + partials + self.shards.free_words()
+        arrays + self.free_pair_words() + tables + partials + cached
     }
 
     pub(super) fn alloc_array(
