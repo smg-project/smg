@@ -1,9 +1,11 @@
 //! `SMGMCK01` v1 corpus codec, synthetic generator, and deadline/window validation.
 
 use std::{
+    collections::hash_map::RandomState,
     env,
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
+    hash::{BuildHasher, Hasher},
     io::{self, BufReader, BufWriter, Cursor, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -350,16 +352,32 @@ fn load_smgmck01_reader<R: Read>(
             1 => {
                 let dp = read_u32(r)?;
                 let _event_id = read_u64(r)?;
-                let has_parent = read_u8(r)? != 0;
+                let has_parent_raw = read_u8(r)?;
                 let parent_raw = read_u64(r)?;
-                let _has_start = read_u8(r)?;
-                let _start_pos = read_u32(r)?;
+                let has_start_raw = read_u8(r)?;
+                let start_pos_raw = read_u32(r)?;
+                ensure!(
+                    has_parent_raw <= 1,
+                    "invalid has_parent flag {has_parent_raw} at op {exp} in {source}"
+                );
+                ensure!(
+                    has_parent_raw != 0 || parent_raw == 0,
+                    "non-zero parent {parent_raw:#x} with has_parent=0 at op {exp} in {source}"
+                );
+                ensure!(
+                    has_start_raw <= 1,
+                    "invalid has_start_position flag {has_start_raw} at op {exp} in {source}"
+                );
+                ensure!(
+                    has_start_raw != 0 || start_pos_raw == 0,
+                    "non-zero start_position {start_pos_raw} with has_start_position=0 at op {exp} in {source}"
+                );
                 let (s, l) =
                     check_slab_bounds(read_u64(r)?, read_u32(r)?, stored_blocks.len(), "stored")?;
                 (
                     dp,
                     OpKind::Stored {
-                        parent: has_parent.then_some(SequenceHash(parent_raw)),
+                        parent: (has_parent_raw == 1).then_some(SequenceHash(parent_raw)),
                         start: s,
                         len: l,
                     },
@@ -603,19 +621,39 @@ pub(super) fn synthetic(workers: usize, reqs: usize, ref_ns: u64) -> Corpus {
     }
 }
 
-fn make_temp_path(tag: &str) -> TempFile {
+fn temp_corpus_path(dir: &Path, tag: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    TempFile(env::temp_dir().join(format!(
-        "smg-mooncake-numa-{}-{}-{seq}.smgmck01",
-        tag,
-        std::process::id()
-    )))
+    let pid = std::process::id();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(pid);
+    hasher.write_usize(seq);
+    let nonce = hasher.finish();
+    dir.join(format!(
+        "smg-mooncake-numa-{tag}-{pid}-{nonce:016x}-{seq}.smgmck01"
+    ))
+}
+
+fn create_unique_temp(mut next_path: impl FnMut(usize) -> PathBuf) -> Result<(TempFile, File)> {
+    const MAX_ATTEMPTS: usize = 64;
+    for attempt in 0..MAX_ATTEMPTS {
+        let path = next_path(attempt);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((TempFile(path), file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt + 1 < MAX_ATTEMPTS => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to create temp corpus {}", path.display()));
+            }
+        }
+    }
+    bail!("exhausted temp corpus filename attempts")
 }
 
 pub(super) fn roundtrip_temp(corpus: &Corpus, tag: &str) -> Result<Corpus> {
-    let tmp = make_temp_path(tag);
+    let dir = env::temp_dir();
+    let (tmp, file) = create_unique_temp(|_| temp_corpus_path(&dir, tag))?;
     {
-        let mut w = BufWriter::new(File::create(&tmp.0)?);
+        let mut w = BufWriter::new(file);
         encode_smgmck01(corpus, &mut w)?;
     }
     load_smgmck01(&tmp.0)
@@ -788,6 +826,70 @@ pub(super) fn self_test_loader() -> Result<()> {
         "expected logical_workers error, got: {wid_err:#}"
     );
 
+    let op0_off = nops_off + 8;
+    let mut bad_sp = raw.clone();
+    ensure!(
+        bad_sp[op0_off + 42] == 0 && bad_sp[op0_off + 43..op0_off + 47] == 0u32.to_le_bytes(),
+        "unexpected op 0 start_position offset in fixture"
+    );
+    bad_sp[op0_off + 43..op0_off + 47].copy_from_slice(&7u32.to_le_bytes());
+    let sp_err = load_smgmck01_reader(&mut Cursor::new(&bad_sp), "sp".into(), "sp".into())
+        .err()
+        .context("loader accepted non-zero start_position with has_start_position=0")?;
+    ensure!(
+        format!("{sp_err:#}").contains("has_start_position=0"),
+        "expected has_start_position=0 error, got: {sp_err:#}"
+    );
+    bad_sp[op0_off + 42] = 1;
+    load_smgmck01_reader(&mut Cursor::new(&bad_sp), "sp-ok".into(), "sp-ok".into())?;
+
+    let mut bad_hp_flag = raw.clone();
+    bad_hp_flag[op0_off + 33] = 2;
+    ensure!(
+        load_smgmck01_reader(&mut Cursor::new(&bad_hp_flag), "hpf".into(), "hpf".into()).is_err(),
+        "loader accepted invalid has_parent flag"
+    );
+    let mut bad_hs_flag = raw.clone();
+    bad_hs_flag[op0_off + 42] = 2;
+    ensure!(
+        load_smgmck01_reader(&mut Cursor::new(&bad_hs_flag), "hsf".into(), "hsf".into()).is_err(),
+        "loader accepted invalid has_start_position flag"
+    );
+
+    let child_store = Corpus::from_parts(
+        "cs",
+        100,
+        Vec::new(),
+        vec![blk(seqs[1].0, c1.0)],
+        Vec::new(),
+        vec![op(
+            0,
+            0,
+            wk,
+            OpKind::Stored {
+                parent: Some(SequenceHash(0xDEAD_BEEF)),
+                start: 0,
+                len: 1,
+            },
+        )],
+    )?;
+    let mut child_raw = Vec::new();
+    encode_smgmck01(&child_store, &mut child_raw)?;
+    let cs_op0 = 120 + child_store.source.len() + 8 + (8 + 16) + 8 + 8;
+    ensure!(
+        child_raw[cs_op0 + 33] == 1
+            && child_raw[cs_op0 + 34..cs_op0 + 42] == 0xDEAD_BEEFu64.to_le_bytes(),
+        "unexpected child_store parent offset in fixture"
+    );
+    child_raw[cs_op0 + 33] = 0;
+    let par_err = load_smgmck01_reader(&mut Cursor::new(&child_raw), "par".into(), "par".into())
+        .err()
+        .context("loader accepted non-zero parent with has_parent=0")?;
+    ensure!(
+        format!("{par_err:#}").contains("has_parent=0"),
+        "expected has_parent=0 error, got: {par_err:#}"
+    );
+
     let mut oob_dl = raw;
     // First op deadline starts at nops_off + 8 (nops) + 4 (id).
     let op0_dl_off = nops_off + 12;
@@ -929,6 +1031,28 @@ pub(super) fn self_test_loader() -> Result<()> {
     let mut q_then_ev_raw = Vec::new();
     encode_smgmck01(&q_then_ev, &mut q_then_ev_raw)?;
     load_smgmck01_reader(&mut Cursor::new(&q_then_ev_raw), "qe".into(), "qe".into())?;
+
+    let dir = env::temp_dir();
+    let (guard, mut f) = create_unique_temp(|_| temp_corpus_path(&dir, "collide"))?;
+    f.write_all(b"keep")?;
+    drop(f);
+    let (retried, _) = create_unique_temp(|attempt| {
+        if attempt == 0 {
+            guard.0.clone()
+        } else {
+            temp_corpus_path(&dir, "retry")
+        }
+    })?;
+    ensure!(
+        retried.0 != guard.0 && fs::read(&guard.0)? == b"keep",
+        "temp collision overwrote existing corpus"
+    );
+    drop(retried);
+    ensure!(
+        create_unique_temp(|_| guard.0.clone()).is_err() && fs::read(&guard.0)? == b"keep",
+        "failed temp creation must not truncate or delete colliding file"
+    );
+    drop(guard);
 
     let missing = Path::new("/nonexistent-smg-mooncake-corpus.smgmck01");
     let open_err = load_smgmck01(missing)

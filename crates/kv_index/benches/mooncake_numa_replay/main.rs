@@ -1789,19 +1789,8 @@ fn run_bench() -> Result<()> {
     let usable = phys.min(topo.quota.unwrap_or(usize::MAX));
     let is_local = args.placement != Placement::Unpinned;
     let require_local_mem = args.placement == Placement::NumaLocalAlloc;
-    if args.bench && is_local {
-        ensure!(
-            topo.ok,
-            "cannot satisfy --placement {} under --bench: Linux NUMA/CPU topology unavailable",
-            args.placement.as_str()
-        );
-        if require_local_mem {
-            ensure!(
-                topo.mems_ok,
-                "cannot satisfy --placement {} under --bench: /proc/self/status Mems_allowed_list unavailable",
-                args.placement.as_str()
-            );
-        }
+    if args.bench {
+        topo.check_timed(args.placement)?;
     }
     let def_l = if args.bench {
         if is_local {

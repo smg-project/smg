@@ -60,6 +60,27 @@ pub(super) struct NumaTopology {
     pub(super) quota: Option<usize>,
 }
 
+impl NumaTopology {
+    pub(super) fn check_timed(&self, placement: Placement) -> Result<()> {
+        if placement == Placement::Unpinned {
+            return Ok(());
+        }
+        ensure!(
+            self.ok,
+            "cannot satisfy --placement {} under --bench: Linux NUMA/CPU topology unavailable",
+            placement.as_str()
+        );
+        if placement == Placement::NumaLocalAlloc {
+            ensure!(
+                self.mems_ok,
+                "cannot satisfy --placement {} under --bench: Linux NUMA memory policy/eligibility unavailable or unrecognized",
+                placement.as_str()
+            );
+        }
+        Ok(())
+    }
+}
+
 fn status_field(status: &str, prefix: &str) -> Option<String> {
     status
         .lines()
@@ -92,7 +113,7 @@ fn parse_id_list(list: &str) -> Option<Vec<usize>> {
     Some(out)
 }
 
-fn narrow_mems_by_policy(numa_maps: &str, allowed: &BTreeSet<usize>) -> BTreeSet<usize> {
+fn narrow_mems_by_policy(numa_maps: &str, allowed: &BTreeSet<usize>) -> Option<BTreeSet<usize>> {
     let line = numa_maps
         .lines()
         .find(|l| l.split_whitespace().any(|t| t == "stack"))
@@ -101,41 +122,58 @@ fn narrow_mems_by_policy(numa_maps: &str, allowed: &BTreeSet<usize>) -> BTreeSet
                 .lines()
                 .find(|l| l.split_whitespace().any(|t| t == "heap"))
         })
-        .or_else(|| numa_maps.lines().next());
-    let Some(rest) = line.and_then(|l| l.split_once(' ').map(|(_, r)| r.trim_start())) else {
-        return allowed.clone();
+        .or_else(|| numa_maps.lines().next())?;
+    let (_, rest) = line.split_once(' ')?;
+    let rest = rest.trim_start();
+    let is_word = |kw: &str| {
+        rest.strip_prefix(kw)
+            .is_some_and(|t| t.is_empty() || t.starts_with(char::is_whitespace))
     };
-    if rest.starts_with("default") || rest.starts_with("local") {
-        return allowed.clone();
+    if is_word("default") || is_word("local") {
+        return Some(allowed.clone());
     }
-    let (is_interleave, tail) = if let Some(t) = rest.strip_prefix("weighted interleave") {
-        (true, t)
-    } else if let Some(t) = rest.strip_prefix("interleave") {
-        (true, t)
-    } else if let Some(t) = rest.strip_prefix("prefer (many)") {
-        (false, t)
-    } else if let Some(t) = rest
-        .strip_prefix("bind")
-        .or_else(|| rest.strip_prefix("prefer"))
-    {
-        (false, t)
-    } else {
-        return allowed.clone();
-    };
-    let token = tail.split_whitespace().next().unwrap_or("");
-    let Some((_, nodes_str)) = token.split_once(':') else {
-        return allowed.clone();
-    };
-    let Some(pol_nodes) = parse_id_list(nodes_str) else {
-        return BTreeSet::new();
-    };
-    let pol_set: BTreeSet<usize> = pol_nodes.into_iter().collect();
+    let (is_interleave, tail) = [
+        ("weighted interleave", true),
+        ("interleave", true),
+        ("prefer (many)", false),
+        ("bind", false),
+        ("prefer", false),
+    ]
+    .into_iter()
+    .find_map(|(prefix, interleave)| rest.strip_prefix(prefix).map(|t| (interleave, t)))?;
+    if !(tail.starts_with(':') || tail.starts_with('=')) {
+        return None;
+    }
+    let token = tail.split_whitespace().next()?;
+    let (flags, nodes_str) = token.split_once(':')?;
+    if !flags.is_empty() {
+        let flag_str = flags.strip_prefix('=')?;
+        if flag_str.is_empty()
+            || !flag_str
+                .split('|')
+                .all(|f| matches!(f, "static" | "balancing"))
+        {
+            return None;
+        }
+    }
+    let pol_set: BTreeSet<usize> = parse_id_list(nodes_str)?.into_iter().collect();
     let eff: BTreeSet<usize> = allowed.intersection(&pol_set).copied().collect();
-    if is_interleave && eff.len() != 1 {
+    Some(if is_interleave && eff.len() != 1 {
         BTreeSet::new()
     } else {
         eff
-    }
+    })
+}
+
+fn resolve_allowed_mems(
+    mems_list: Option<&str>,
+    has_memory: Option<&str>,
+    numa_maps: Option<&str>,
+) -> Option<BTreeSet<usize>> {
+    let mems: BTreeSet<usize> = parse_id_list(mems_list?)?.into_iter().collect();
+    let hm: BTreeSet<usize> = parse_id_list(has_memory?)?.into_iter().collect();
+    let allowed: BTreeSet<usize> = mems.intersection(&hm).copied().collect();
+    narrow_mems_by_policy(numa_maps?, &allowed)
 }
 
 fn read_cpu_to_node() -> Option<BTreeMap<usize, usize>> {
@@ -179,21 +217,14 @@ pub(super) fn discover_numa_nodes() -> NumaTopology {
             quota,
         };
     };
-    let allowed_mems: Option<BTreeSet<usize>> = status_field(&status, "Mems_allowed_list:")
-        .and_then(|s| parse_id_list(&s))
-        .map(|mems| {
-            let mut set: BTreeSet<usize> = mems.into_iter().collect();
-            if let Ok(has_mem) = fs::read_to_string("/sys/devices/system/node/has_memory") {
-                if let Some(hm) = parse_id_list(&has_mem) {
-                    let hm_set: BTreeSet<usize> = hm.into_iter().collect();
-                    set = set.intersection(&hm_set).copied().collect();
-                }
-            }
-            if let Ok(maps) = fs::read_to_string("/proc/self/numa_maps") {
-                set = narrow_mems_by_policy(&maps, &set);
-            }
-            set
-        });
+    let mems_list = status_field(&status, "Mems_allowed_list:");
+    let has_mem = fs::read_to_string("/sys/devices/system/node/has_memory").ok();
+    let numa_maps = fs::read_to_string("/proc/self/numa_maps").ok();
+    let allowed_mems = resolve_allowed_mems(
+        mems_list.as_deref(),
+        has_mem.as_deref(),
+        numa_maps.as_deref(),
+    );
     let mems_ok = allowed_mems.is_some();
     let Some(cpu_to_node) = read_cpu_to_node() else {
         return NumaTopology {
@@ -470,13 +501,19 @@ pub(super) fn self_test_numa_plan() -> Result<()> {
         max_local_lps(&two_sock, 2, 64, false) == 31,
         "2 shards on 64 cores must leave a core for issuer"
     );
+    let span_err = plan_numa_cpus(&two_sock, 1, 33, false)
+        .err()
+        .ok_or_else(|| anyhow!("1 shard x 33 lanes must not span 2 NUMA nodes"))?;
     ensure!(
-        plan_numa_cpus(&two_sock, 1, 64, false).is_err(),
-        "1 shard x 64 lanes must not span 2 NUMA nodes"
+        format!("{span_err:#}").contains("single NUMA nodes"),
+        "expected single-node locality error, got: {span_err:#}"
     );
+    let iss_err = plan_numa_cpus(&two_sock, 2, 64, false)
+        .err()
+        .ok_or_else(|| anyhow!("2 shards x 32 lanes on 64 cores leaves no issuer core"))?;
     ensure!(
-        plan_numa_cpus(&two_sock, 2, 64, false).is_err(),
-        "2 shards x 32 lanes on 64 cores leaves no issuer core"
+        format!("{iss_err:#}").contains("dedicated issuer"),
+        "expected issuer exhaustion error, got: {iss_err:#}"
     );
     let ok_2x31 = plan_numa_cpus(&two_sock, 2, 62, false)?;
     ensure!(
@@ -526,18 +563,60 @@ pub(super) fn self_test_numa_plan() -> Result<()> {
 
     let both = BTreeSet::from([0usize, 1]);
     ensure!(
-        narrow_mems_by_policy("7fff0000 default stack anon=1", &both) == both
-            && narrow_mems_by_policy("7fff0000 local stack anon=1", &both) == both
-            && narrow_mems_by_policy("7fff0000 bind:0 stack anon=1", &both) == BTreeSet::from([0])
+        narrow_mems_by_policy("7fff0000 default stack anon=1", &both) == Some(both.clone())
+            && narrow_mems_by_policy("7fff0000 local stack anon=1", &both) == Some(both.clone())
+            && narrow_mems_by_policy("7fff0000 bind:0 stack anon=1", &both)
+                == Some(BTreeSet::from([0]))
+            && narrow_mems_by_policy("7fff0000 bind=static:0 stack anon=1", &both)
+                == Some(BTreeSet::from([0]))
             && narrow_mems_by_policy("7fff0000 prefer:1 stack anon=1", &both)
-                == BTreeSet::from([1])
-            && narrow_mems_by_policy("7fff0000 prefer (many):0-1 stack anon=1", &both) == both
-            && narrow_mems_by_policy("7fff0000 interleave:0-1 stack anon=1", &both).is_empty()
+                == Some(BTreeSet::from([1]))
+            && narrow_mems_by_policy("7fff0000 prefer (many):0-1 stack anon=1", &both)
+                == Some(both.clone())
+            && narrow_mems_by_policy("7fff0000 interleave:0-1 stack anon=1", &both)
+                == Some(BTreeSet::new())
             && narrow_mems_by_policy("7fff0000 interleave:0 stack anon=1", &both)
-                == BTreeSet::from([0])
+                == Some(BTreeSet::from([0]))
             && narrow_mems_by_policy("7fff0000 weighted interleave:0-1 stack anon=1", &both)
-                .is_empty(),
+                == Some(BTreeSet::new()),
         "unexpected mempolicy filtering result"
+    );
+    ensure!(
+        narrow_mems_by_policy("", &both).is_none()
+            && narrow_mems_by_policy("7fff0000 unknown:0 stack anon=1", &both).is_none()
+            && narrow_mems_by_policy("7fff0000 bind stack anon=1", &both).is_none()
+            && narrow_mems_by_policy("7fff0000 bind:bad stack anon=1", &both).is_none()
+            && narrow_mems_by_policy("7fff0000 bind=relative:0 stack anon=1", &both).is_none()
+            && narrow_mems_by_policy("7fff0000 default2 stack anon=1", &both).is_none()
+            && narrow_mems_by_policy("7fff0000 bindfoo:0 stack anon=1", &both).is_none(),
+        "unrecognized or malformed mempolicy must return None"
+    );
+    ensure!(
+        resolve_allowed_mems(Some("0-1"), Some("0-1"), None).is_none()
+            && resolve_allowed_mems(Some("0-1"), None, Some("7fff0000 default stack")).is_none()
+            && resolve_allowed_mems(Some("0-1"), Some("0-1"), Some("7fff0000 mystery:0 stack"))
+                .is_none()
+            && resolve_allowed_mems(Some("0-1"), Some("0-1"), Some("7fff0000 bind:0 stack"))
+                == Some(BTreeSet::from([0])),
+        "resolve_allowed_mems failed to require readable, recognized policy"
+    );
+    let unreadable_policy_topo = NumaTopology {
+        nodes: vec![mk(1, vec![32, 33, 34, 35], false)],
+        ok: true,
+        mems_ok: false,
+        quota: Some(4),
+    };
+    ensure!(
+        unreadable_policy_topo
+            .check_timed(Placement::NumaLocalAlloc)
+            .is_err()
+            && unreadable_policy_topo
+                .check_timed(Placement::NumaLocal)
+                .is_ok()
+            && unreadable_policy_topo
+                .check_timed(Placement::Unpinned)
+                .is_ok(),
+        "timed numa-local-alloc must reject unreadable/unrecognized memory policy"
     );
     Ok(())
 }
