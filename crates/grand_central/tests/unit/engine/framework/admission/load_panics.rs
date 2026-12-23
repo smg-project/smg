@@ -1341,6 +1341,87 @@ fn a_later_unbound_running_window_panic_in_deferred_recheck_closes_earlier_finit
 }
 
 #[test]
+fn deferred_recheck_panic_on_unbound_running_window_wakes_new_and_reactivated_fifo_member() {
+    for (reactivate, with_finite) in [(false, false), (true, false), (false, true)] {
+        let rules = if with_finite {
+            vec![live(0, 10.0), unbound_running_window(1)]
+        } else {
+            vec![unbound_running_window(0)]
+        };
+        let panic_call = if with_finite { 3 } else { 1 };
+        let mut admitted = Admitted::new(1);
+        admitted.admit("batch", (i32::MIN, -1), rules, COUNT_ONLY, [0]);
+        let limits = admitted.load_limits(0, MODEL).expect("admission on");
+        let clock = DecisionClock::new();
+        let start = Instant::now();
+        let worker = ready_worker("http://unbound-fifo-recheck:8000", MODEL);
+        let id = worker_id(&*worker);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+
+        let parked = reactivate.then(|| {
+            let pub1 = Arc::new(());
+            admitted.staffed_published(
+                &limits,
+                0,
+                (&list, Some(&pub1), &[id], None, 0),
+                None,
+                &clock,
+                start,
+            );
+            let since = admitted.member_of(&limits, 0, (id, 0)).expect("staffed");
+            drop(pub1);
+            admitted.swept(&clock, start + Duration::from_secs(1));
+            assert_eq!(since.memberships((id, 0)), 0);
+            since
+        });
+
+        limits.waits(true);
+        let mut guard = Some(Placed::from(Arc::clone(&worker)).guard(None));
+        look::on_the_look_step(move || drop(guard.take()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let _hook = on_worker_load(move |_| {
+            if calls_cb.fetch_add(1, SeqCst) == panic_call {
+                panic_any("unbound running-window rule panics in deferred recheck");
+            }
+        });
+        let pub2 = Arc::new(());
+        let woke = admitted.staffed_published(
+            &limits,
+            0,
+            (&list, Some(&pub2), &[id], None, 0),
+            None,
+            &clock,
+            start + Duration::from_secs(2),
+        );
+        assert_eq!(calls.load(SeqCst), panic_call + 1);
+        let member = admitted.member_of(&limits, 0, (id, 0)).expect("member");
+        if let Some(prev) = parked {
+            assert!(
+                Arc::ptr_eq(&member, &prev),
+                "rejoin must reactivate parked Since"
+            );
+        }
+        assert!(member.load.load_panicked.load(SeqCst));
+        if with_finite {
+            assert!(
+                !woke,
+                "finite candidate.in_flight rule closed room; must not spuriously wake waiters"
+            );
+            assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
+        } else {
+            assert!(
+                woke,
+                "unbound RunningWindow member still has FIFO room and must wake waiters \
+                 (reactivate={reactivate})"
+            );
+            assert_eq!(member.load.over.load(SeqCst), 0);
+        }
+        limits.waits(false);
+    }
+}
+
+#[test]
 fn a_later_unbound_running_window_panic_closes_earlier_request_in_flight_room() {
     use crate::engine::{records::WorkerVerdict, view::Role};
 
