@@ -403,14 +403,6 @@ impl RunSlab {
         (&arrays.runs[slot], &arrays.writers[slot], coverage)
     }
 
-    pub(super) fn alloc_root(&self, parent: u32) -> u32 {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let writer = self.writer(id);
-        writer.parent.store(parent, Ordering::Relaxed);
-        writer.meta.lock().dead = false;
-        id
-    }
-
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
         self.alloc_with(start, parent, window, |_| {})
     }
@@ -424,7 +416,6 @@ impl RunSlab {
         init_coverage: impl FnOnce(Coverage<'_>),
     ) -> Option<u32> {
         let (id, reused) = self.shards.take_id(&self.free, &self.next)?;
-        debug_assert!(!is_root(id));
         if reused {
             let (run, writer, coverage) = self.run_writer_and_coverage(id);
             let mut meta = writer.meta.lock();
@@ -454,14 +445,15 @@ impl RunSlab {
     }
 
     pub(super) fn free_count(&self) -> usize {
-        let (cached, _guards) = self.shards.snapshot(|s| s.free.len as usize);
-        self.free.len() + cached
+        let g = self.shards.lock_init();
+        self.free.len() + g.iter().flatten().fold(0, |n, s| n + s.free.len as usize)
     }
 
     pub(super) fn allocated(&self) -> usize {
-        let (fresh, _g) = self
-            .shards
-            .snapshot(|s| (s.fresh_end - s.fresh_next) as usize);
+        let g = self.shards.lock_all();
+        let fresh = g
+            .iter()
+            .fold(0, |n, s| n + (s.fresh_end - s.fresh_next) as usize);
         (self.next.load(Ordering::Relaxed) as usize).saturating_sub(fresh)
     }
 

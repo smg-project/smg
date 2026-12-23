@@ -4062,10 +4062,10 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let mut wrong_gen_offsets = vec![0];
     assert!(!index.remove_from_run(
         holder,
-        run_id,
-        Some(live_gen.wrapping_add(1)),
+        (run_id, Some(live_gen.wrapping_add(1))),
         &mut wrong_gen_offsets,
         &mut work,
+        None,
         &mut freed,
     ));
     assert_eq!(index.worker_block_count(holder), 6);
@@ -4073,10 +4073,10 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let mut bystander_offsets = vec![3, 1];
     assert!(!index.remove_from_run(
         bystander,
-        run_id,
-        None,
+        (run_id, None),
         &mut bystander_offsets,
         &mut work,
+        None,
         &mut freed,
     ));
     assert_eq!(bystander_offsets, vec![3, 1]);
@@ -4088,10 +4088,10 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let mut dead_offsets = vec![3, 1];
     assert!(!index.remove_from_run(
         holder,
-        run_id,
-        None,
+        (run_id, None),
         &mut dead_offsets,
         &mut work,
+        None,
         &mut freed,
     ));
     assert_eq!(dead_offsets, vec![3, 1]);
@@ -4127,6 +4127,57 @@ fn removing_deep_segmented_chain_in_one_batch_avoids_deep_recursion() {
     assert_eq!(stats_after.runs_free, stats_before.runs_free + depth);
     assert_eq!(words_in_use(&index), words_before);
     assert!(index.debug_blocks().is_empty());
+
+    let batched = ChainIndex::with_max_workers(8);
+    let w0 = batched.intern_worker("w0").expect("w0");
+    let w1 = batched.intern_worker("w1").expect("w1");
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let words_batched = words_in_use(&batched);
+    let seed_block = blocks_of(&[content(700, 0)]);
+    batched
+        .apply_stored(w0, &seed_block, None, &mut m0)
+        .expect("w0 consumes ID 64");
+    assert_eq!(m0.get(seed_block[0].seq_hash).expect("seed").run, 64);
+
+    let contents: Vec<ContentHash> = (0..=depth).map(|p| content(701, p)).collect();
+    let chain = blocks_of(&contents);
+    for i in 0..depth {
+        let parent = (i > 0).then(|| chain[i - 1].seq_hash);
+        batched
+            .apply_stored(w1, &chain[i..=i], parent, &mut m1)
+            .expect("w1 extends");
+        batched
+            .apply_stored(w0, &chain[i..=i], parent, &mut m0)
+            .expect("w0 joins");
+    }
+    batched
+        .apply_stored(
+            w0,
+            &chain[depth..=depth],
+            Some(chain[depth - 1].seq_hash),
+            &mut m0,
+        )
+        .expect("w0 appends leaf 65");
+    assert_eq!(m0.get(chain[depth].seq_hash).expect("leaf").run, 65);
+    assert!(m0.get(chain[0].seq_hash).expect("root").run >= 72);
+    batched.apply_cleared(w1, &mut m1);
+
+    let all_batched: Vec<SequenceHash> = chain.iter().map(|b| b.seq_hash).collect();
+    let (batched, mut m0) = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            batched.apply_removed(w0, &all_batched, &mut m0);
+            (batched, m0)
+        })
+        .expect("spawn batched")
+        .join()
+        .expect("join batched");
+    assert_eq!(batched.stats().runs_live, 1);
+    batched.apply_removed(w0, &[seed_block[0].seq_hash], &mut m0);
+    assert!(m0.is_empty());
+    assert_eq!(batched.stats().runs_live, 0);
+    assert_eq!(words_in_use(&batched), words_batched);
+    assert!(batched.debug_blocks().is_empty());
 }
 
 #[test]
@@ -4583,9 +4634,6 @@ fn drop_worker_wraps_low_version_and_reincarnate_inits_coverage_in_step() {
     assert_eq!(index.stats().blocks_live, 0);
 
     let slab = RunSlab::new(1);
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
     let window = Window {
         block: 10,
         base: 0,
@@ -4663,6 +4711,1348 @@ fn in_place_table_shape_loads_use_acquire_ordering() {
             "{writer} must publish its header with Ordering::Release:\n{writer_body}"
         );
     }
+}
+
+#[test]
+fn shard_cache_holds_small_classes_locally_and_spills_half_on_overflow() {
+    let arena = WordArena::new();
+    set_shard(1);
+    let pairs: Vec<(u32, u32)> = (0..9)
+        .map(|i| {
+            arena
+                .alloc_pair([i as u64].into_iter(), [i as u64 + 100].into_iter(), 8)
+                .expect("pair")
+        })
+        .collect();
+    for &(block, engine) in &pairs[..SHARD_CLASS_CAP] {
+        arena.pair_release(block, engine);
+    }
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 0);
+    assert_eq!(arena.shards.shard_pair_len(1, 0), SHARD_CLASS_CAP);
+    assert_eq!(arena.shards.shard_pair_len(0, 0), 0);
+    assert_eq!(arena.free_words(), SHARD_CLASS_CAP * pair_words(0));
+
+    set_shard(65);
+    arena.pair_release(pairs[8].0, pairs[8].1);
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 4);
+    assert_eq!(arena.shards.shard_pair_len(1, 0), 5);
+    assert_eq!(arena.free_words(), 9 * pair_words(0));
+
+    let used_before = arena.used();
+    let (p_local, _) = arena
+        .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
+        .expect("local pair popped before global");
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 4);
+    assert_eq!(arena.shards.shard_pair_len(1, 0), 4);
+    let mut reused = BTreeSet::from([p_local]);
+    for i in 1..9 {
+        let (block, _) = arena
+            .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+            .expect("reused pair");
+        assert!(reused.insert(block));
+    }
+    assert_eq!(arena.used(), used_before);
+    assert_eq!(arena.free_words(), 0);
+
+    set_shard(1);
+    let tables: Vec<u32> = (0..9)
+        .map(|_| arena.alloc_table(16).expect("table"))
+        .collect();
+    for &t in &tables[..SHARD_CLASS_CAP] {
+        arena.free_table(t);
+    }
+    assert_eq!(arena.free_tables[3].len(), 0);
+    assert_eq!(arena.shards.shard_table_len(1, 3), SHARD_CLASS_CAP);
+    assert_eq!(arena.free_words(), SHARD_CLASS_CAP * table_words(3));
+    set_shard(65);
+    arena.free_table(tables[8]);
+    assert_eq!(arena.free_tables[3].len(), 4);
+    assert_eq!(arena.shards.shard_table_len(1, 3), 5);
+    assert_eq!(arena.free_words(), 9 * table_words(3));
+    let t_local = arena
+        .alloc_table(16)
+        .expect("local table popped before global");
+    assert_eq!(arena.free_tables[3].len(), 4);
+    assert_eq!(arena.shards.shard_table_len(1, 3), 4);
+    let mut reused_tables = BTreeSet::from([t_local]);
+    for _ in 1..9 {
+        let t = arena.alloc_table(16).expect("reused table");
+        assert!(reused_tables.insert(t));
+    }
+    assert_eq!(arena.free_words(), 0);
+
+    let big_table = arena.alloc_table(32).expect("32-slot table");
+    arena.free_table(big_table);
+    assert_eq!(arena.free_tables[SMALL_TABLE_CLASSES].len(), 1);
+    assert_eq!(arena.shards.shard_cached_words(1), 0);
+    assert_eq!(arena.alloc_table(32), Some(big_table));
+
+    let guard_table = arena.alloc_table(2).expect("2-slot table in bin 19");
+    arena.free_table(guard_table);
+    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
+
+    let large_cap = class_capacity(SMALL_ARRAY_CLASSES);
+    let (lb, le) = arena
+        .alloc_pair(
+            (0..8).map(|i| i as u64),
+            (0..8).map(|i| i as u64),
+            large_cap,
+        )
+        .expect("large pair");
+    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
+    arena.pair_release(lb, le);
+    assert_eq!(
+        arena.free_arrays[ARRAY_CLASSES + SMALL_ARRAY_CLASSES].len(),
+        1
+    );
+    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
+    assert_eq!(arena.shards.shard_cached_words(1), table_words(0));
+    let (lb2, _) = arena
+        .alloc_pair(
+            (0..8).map(|i| i as u64),
+            (0..8).map(|i| i as u64),
+            large_cap,
+        )
+        .expect("reused large pair");
+    assert_eq!(lb2, lb);
+    assert_eq!(arena.alloc_table(2), Some(guard_table));
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    set_shard(1);
+    let runs: Vec<u32> = (0..9)
+        .map(|_| slab.alloc(0, ROOT, blank).expect("run"))
+        .collect();
+    for &id in &runs {
+        slab.writer(id).meta.lock().dead = true;
+    }
+    for &id in &runs[..SHARD_CLASS_CAP] {
+        slab.free_run(id);
+    }
+    assert_eq!(slab.free.len(), 0);
+    assert_eq!(slab.shards.shard_free_len(1), SHARD_CLASS_CAP);
+    assert_eq!(slab.free_count(), SHARD_CLASS_CAP);
+    set_shard(65);
+    slab.free_run(runs[8]);
+    assert_eq!(slab.free.len(), 4);
+    assert_eq!(slab.shards.shard_free_len(1), 5);
+    assert_eq!(slab.free_count(), 9);
+    let r_local = slab.alloc(0, ROOT, blank).expect("local run before global");
+    assert_eq!(slab.free.len(), 4);
+    assert_eq!(slab.shards.shard_free_len(1), 4);
+    let mut reused_runs = BTreeSet::from([r_local]);
+    for _ in 1..9 {
+        let id = slab.alloc(0, ROOT, blank).expect("reused run");
+        assert!(reused_runs.insert(id));
+    }
+    assert_eq!(slab.free_count(), 0);
+}
+
+#[test]
+fn shard_cache_enforces_word_cap_and_steals_exact_class_before_widening() {
+    let arena = WordArena::new();
+    set_shard(2);
+    let alloc_n = |class: usize, count: usize| {
+        let cap = class_capacity(class);
+        (0..count)
+            .map(|_| {
+                arena
+                    .alloc_pair([1u64].into_iter(), [2u64].into_iter(), cap)
+                    .expect("pair")
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut held = Vec::new();
+    for &(class, count) in &[
+        (18usize, 8usize),
+        (17, 8),
+        (16, 8),
+        (15, 8),
+        (14, 3),
+        (6, 2),
+        (0, 1),
+    ] {
+        held.extend(alloc_n(class, count));
+    }
+    let exact_table = arena.alloc_table(4).expect("4-slot table");
+    let overflow_table = arena.alloc_table(2).expect("2-slot table");
+    let extra_c18 = arena
+        .alloc_pair([1u64].into_iter(), [2u64].into_iter(), class_capacity(18))
+        .expect("9th c18");
+
+    for (block, engine) in held {
+        arena.pair_release(block, engine);
+    }
+    arena.free_table(exact_table);
+    assert_eq!(arena.shards.shard_cached_words(2), SHARD_WORD_CAP);
+    assert_eq!(arena.free_words(), SHARD_WORD_CAP);
+    assert_eq!(arena.free_tables[1].len(), 0);
+
+    arena.free_table(overflow_table);
+    assert_eq!(arena.shards.shard_cached_words(2), SHARD_WORD_CAP);
+    assert_eq!(arena.free_tables[0].len(), 1);
+    assert_eq!(arena.free_words(), SHARD_WORD_CAP + table_words(0));
+
+    arena.pair_release(extra_c18.0, extra_c18.1);
+    assert_eq!(arena.free_arrays[ARRAY_CLASSES + 18].len(), 4);
+    assert_eq!(arena.shards.shard_pair_len(2, 18), 5);
+    assert_eq!(
+        arena.shards.shard_cached_words(2),
+        SHARD_WORD_CAP - 3 * pair_words(18)
+    );
+    assert_eq!(
+        arena.free_words(),
+        SHARD_WORD_CAP + table_words(0) + pair_words(18)
+    );
+
+    let steal_arena = WordArena::new();
+    set_shard(3);
+    let (p3, e3) = steal_arena
+        .alloc_pair([1u64].into_iter(), [2u64].into_iter(), 8)
+        .expect("p3");
+    let t3 = steal_arena.alloc_table(2).expect("t3");
+    steal_arena.pair_release(p3, e3);
+    steal_arena.free_table(t3);
+
+    set_shard(4);
+    let (p4_wide, e4_wide) = steal_arena
+        .alloc_pair([3u64].into_iter(), [4u64].into_iter(), 16)
+        .expect("p4_wide");
+    steal_arena.pair_release(p4_wide, e4_wide);
+
+    let used_before = steal_arena.used();
+    let (got_p, _) = steal_arena
+        .alloc_pair([5u64].into_iter(), [6u64].into_iter(), 8)
+        .expect("exact steal");
+    assert_eq!(got_p, p3);
+    assert_eq!(steal_arena.alloc_table(2), Some(t3));
+    assert_eq!(steal_arena.used(), used_before);
+    assert_eq!(steal_arena.free_words(), pair_words(2));
+
+    set_shard(5);
+    let (got_wide, _) = steal_arena
+        .alloc_pair([7u64].into_iter(), [8u64].into_iter(), 8)
+        .expect("fit-span peer steal");
+    assert_eq!(got_wide, p4_wide);
+    assert_eq!(steal_arena.free_words(), 0);
+
+    let large_cap = class_capacity(SMALL_ARRAY_CLASSES);
+    let (big_p, big_e) = steal_arena
+        .alloc_pair([9u64].into_iter(), [10u64].into_iter(), large_cap)
+        .expect("class 19");
+    steal_arena.pair_release(big_p, big_e);
+    let small_edge_cap = class_capacity(SMALL_ARRAY_CLASSES - 1);
+    let (got_big, _) = steal_arena
+        .alloc_pair([11u64].into_iter(), [12u64].into_iter(), small_edge_cap)
+        .expect("span into global class 19");
+    assert_eq!(got_big, big_p);
+    assert_eq!(steal_arena.free_words(), 0);
+}
+
+#[test]
+fn run_batches_isolate_workers_to_eight_slot_lines_and_steal_fresh_at_cap() {
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    set_shard(0);
+    let r0 = slab.alloc(0, ROOT, blank).expect("r0");
+    set_shard(1);
+    let r1 = slab.alloc(0, ROOT, blank).expect("r1");
+    set_shard(2);
+    let r2 = slab.alloc(0, ROOT, blank).expect("r2");
+    assert_eq!((r0, r1, r2), (64, 72, 80));
+    assert_eq!(slab.allocated(), ROOT_SHARDS as usize + 3);
+    assert_eq!(
+        slab.next.load(Ordering::Relaxed),
+        ROOT_SHARDS + 3 * RUN_BATCH
+    );
+
+    set_shard(0);
+    slab.writer(r0).meta.lock().dead = true;
+    slab.free_run(r0);
+    set_shard(3);
+    let r3 = slab.alloc(0, ROOT, blank).expect("steal r0 > peer");
+    assert_eq!(r3, r0);
+    assert_eq!(slab.free_count(), 0);
+    let r3b = slab.alloc(0, ROOT, blank).expect("transferred fresh");
+    assert_eq!(r3b, r0 + 1);
+    set_shard(0);
+    let r0b = slab.alloc(0, ROOT, blank).expect("fresh new line for w0");
+    assert_ne!(r0b / RUN_BATCH, r3 / RUN_BATCH);
+    assert_eq!(r0b, 88);
+
+    set_shard(3);
+    slab.writer(r3).meta.lock().dead = true;
+    slab.free_run(r3);
+    let alloc_before = slab.allocated();
+    set_shard(0);
+    let r0_steal = slab.alloc(0, ROOT, blank).expect("steal r3 < peer");
+    assert_eq!(r0_steal, r3);
+    assert_eq!(slab.allocated(), alloc_before);
+    let r0_own_fresh = slab.alloc(0, ROOT, blank).expect("w0 kept own fresh");
+    assert_eq!(r0_own_fresh, r0b + 1);
+
+    slab.writer(r0_steal).meta.lock().dead = true;
+    slab.free_run(r0_steal);
+    set_shard(6);
+    let r6 = slab.alloc(0, ROOT, blank).expect("different-line steal");
+    assert_eq!(r6, r0_steal);
+    let r6_next = slab.alloc(0, ROOT, blank).expect("w6 bumps own line");
+    assert_ne!(r6_next / RUN_BATCH, r0b / RUN_BATCH);
+    set_shard(0);
+    let r0_still_fresh = slab.alloc(0, ROOT, blank).expect("w0 still holds fresh");
+    assert_eq!(r0_still_fresh, r0b + 2);
+
+    let cap_slab = RunSlab::new(1);
+    let cap = (RUN_DIR * RUN_CHUNK) as u32;
+    cap_slab.set_next_for_test(cap - 4);
+    set_shard(0);
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 4));
+    assert_eq!(cap_slab.next.load(Ordering::Relaxed), cap);
+    set_shard(1);
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 3));
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 2));
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 1));
+    assert_eq!(cap_slab.alloc(0, ROOT, blank), None);
+    assert_eq!(cap_slab.allocated(), cap as usize);
+}
+
+#[test]
+fn chain_index_entry_points_route_each_worker_to_its_own_shard() {
+    let index = ChainIndex::with_max_workers(16);
+    let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
+    let w2 = index.intern_worker("w2").expect("w2");
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    let b0 = blocks_of(&[content(901, 0), content(901, 1)]);
+    let b1 = blocks_of(&[content(902, 0), content(902, 1)]);
+    let b2 = blocks_of(&[content(903, 0), content(903, 1)]);
+
+    index.apply_stored(w0, &b0, None, &mut m0).expect("s0");
+    index.apply_stored(w1, &b1, None, &mut m1).expect("s1");
+    index.apply_stored(w2, &b2, None, &mut m2).expect("s2");
+    let r0 = m0.get(b0[0].seq_hash).expect("r0").run;
+    let r1 = m1.get(b1[0].seq_hash).expect("r1").run;
+    let r2 = m2.get(b2[0].seq_hash).expect("r2").run;
+    assert_ne!(r0 / RUN_BATCH, r1 / RUN_BATCH);
+    assert_ne!(r1 / RUN_BATCH, r2 / RUN_BATCH);
+
+    let seq1: Vec<SequenceHash> = b1.iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w1, &seq1, &mut m1);
+    assert_eq!(index.slab.shards.shard_free_len(w1 as usize), 1);
+    assert_eq!(index.slab.shards.shard_free_len(w2 as usize), 0);
+
+    index.apply_cleared(w2, &mut m2);
+    assert_eq!(index.slab.shards.shard_free_len(w2 as usize), 1);
+    assert_eq!(index.arena.shards.shard_pair_len(w2 as usize, 0), 1);
+}
+
+#[test]
+fn nonempty_bitmask_skips_empty_peers_silences_stale_bits_and_rotates_past_wrap() {
+    let arena = WordArena::new();
+    for s in 0..FREE_SHARDS as u32 {
+        set_shard(s);
+        let _ = arena
+            .alloc_pair([u64::from(s)].into_iter(), [u64::from(s)].into_iter(), 8)
+            .expect("cold pair");
+        let _ = arena.alloc_table(2).expect("cold table");
+        assert!(!arena.shards.is_shard_init(s as usize));
+    }
+    assert_eq!(arena.shards.take_steal_probes(), 0);
+    assert_eq!(arena.shards.nonempty_mask(0), 0);
+
+    set_shard(1);
+    let (p1, e1) = arena
+        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 12)
+        .expect("p1");
+    arena.pair_release(p1, e1);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 1);
+    assert_eq!(
+        arena
+            .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 12)
+            .expect("local pop")
+            .0,
+        p1
+    );
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 1);
+
+    set_shard(2);
+    let (p2a, e2a) = arena
+        .alloc_pair([2u64].into_iter(), [2u64].into_iter(), 12)
+        .expect("p2a clears stale bit 1");
+    assert_eq!(arena.shards.take_steal_probes(), 1);
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+    let (p2b, e2b) = arena
+        .alloc_pair([3u64].into_iter(), [3u64].into_iter(), 12)
+        .expect("p2b zero probes");
+    assert_eq!(arena.shards.take_steal_probes(), 0);
+    set_shard(62);
+    let (p62, e62) = arena
+        .alloc_pair([4u64].into_iter(), [4u64].into_iter(), 12)
+        .expect("p62");
+    set_shard(2);
+    arena.pair_release(p2a, e2a);
+    arena.pair_release(p2b, e2b);
+    set_shard(62);
+    arena.pair_release(p62, e62);
+    assert_eq!(arena.shards.nonempty_mask(1), (1u64 << 2) | (1u64 << 62));
+
+    set_shard(60);
+    let (got62, _) = arena
+        .alloc_pair([5u64].into_iter(), [5u64].into_iter(), 12)
+        .expect("rotate to 62 before 2");
+    assert_eq!(got62, p62);
+    assert_eq!(arena.shards.take_steal_probes(), 1);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 2);
+
+    set_shard(63);
+    let (got2b, _) = arena
+        .alloc_pair([6u64].into_iter(), [6u64].into_iter(), 12)
+        .expect("wrap past 63 to 2");
+    assert_eq!(got2b, p2b);
+    assert_eq!(arena.shards.take_steal_probes(), 1);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 2);
+    let (got2a, _) = arena
+        .alloc_pair([7u64].into_iter(), [7u64].into_iter(), 12)
+        .expect("2nd item still announced");
+    assert_eq!(got2a, p2a);
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+
+    set_shard(5);
+    let (stale_p, stale_e) = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("stale");
+    set_shard(10);
+    let (live_p, live_e) = arena
+        .alloc_pair([9u64].into_iter(), [9u64].into_iter(), 12)
+        .expect("live");
+    set_shard(5);
+    arena.pair_release(stale_p, stale_e);
+    let _ = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("pop stale");
+    set_shard(10);
+    arena.pair_release(live_p, live_e);
+    assert_eq!(arena.shards.nonempty_mask(1), (1u64 << 5) | (1u64 << 10));
+    set_shard(3);
+    let _ = arena.shards.take_steal_probes();
+    let (got_live, _) = arena
+        .alloc_pair([10u64].into_iter(), [10u64].into_iter(), 12)
+        .expect("skip stale 5 and take 10");
+    assert_eq!(got_live, live_p);
+    assert_eq!(arena.shards.take_steal_probes(), 2);
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+
+    set_shard(5);
+    arena.pair_release(stale_p, stale_e);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 5);
+    let _ = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("re-pop");
+    let _ = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("local miss silences");
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    for s in 0..FREE_SHARDS as u32 {
+        set_shard(s);
+        let _ = slab.alloc(0, ROOT, blank).expect("cold run");
+    }
+    assert_eq!(slab.shards.take_steal_probes(), 0);
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+
+    set_shard(2);
+    let r2a = slab.alloc(0, ROOT, blank).expect("r2a");
+    let r2b = slab.alloc(0, ROOT, blank).expect("r2b");
+    set_shard(62);
+    let r62 = slab.alloc(0, ROOT, blank).expect("r62");
+    for id in [r2a, r2b, r62] {
+        slab.writer(id).meta.lock().dead = true;
+    }
+    set_shard(2);
+    slab.free_run(r2a);
+    slab.free_run(r2b);
+    set_shard(62);
+    slab.free_run(r62);
+    assert_eq!(slab.shards.nonempty_mask(0), (1u64 << 2) | (1u64 << 62));
+
+    set_shard(60);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r62));
+    assert_eq!(slab.shards.take_steal_probes(), 1);
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 2);
+
+    set_shard(63);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r2b));
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 2);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r2a));
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+    let _ = slab.alloc(0, ROOT, blank).expect("fresh with zero probes");
+    assert_eq!(slab.shards.take_steal_probes(), 2);
+
+    set_shard(5);
+    let r5 = slab.alloc(0, ROOT, blank).expect("r5");
+    set_shard(10);
+    let r10 = slab.alloc(0, ROOT, blank).expect("r10");
+    slab.writer(r5).meta.lock().dead = true;
+    slab.writer(r10).meta.lock().dead = true;
+    set_shard(5);
+    slab.free_run(r5);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r5));
+    set_shard(10);
+    slab.free_run(r10);
+    assert_eq!(slab.shards.nonempty_mask(0), (1u64 << 5) | (1u64 << 10));
+    set_shard(3);
+    let _ = slab.shards.take_steal_probes();
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r10));
+    assert_eq!(slab.shards.take_steal_probes(), 2);
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+
+    set_shard(7);
+    let r7 = slab.alloc(0, ROOT, blank).expect("r7");
+    slab.writer(r7).meta.lock().dead = true;
+    slab.free_run(r7);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r7));
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 7);
+    let _ = slab.alloc(0, ROOT, blank).expect("local miss silences run");
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+    slab.writer(r7).meta.lock().dead = true;
+    slab.free_run(r7);
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 7);
+    set_shard(8);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r7));
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+}
+
+struct SignalOnDrop<'a>(&'a AtomicUsize);
+
+impl Drop for SignalOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(1, Ordering::Release);
+    }
+}
+
+fn wait_until(done: &AtomicUsize, mut ready: impl FnMut() -> bool) -> bool {
+    for _ in 0..500_000 {
+        if ready() {
+            return true;
+        }
+        if done.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+#[test]
+fn failed_run_steal_rechecks_local_shard_returned_while_unlocked() {
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    set_shard(3);
+    let r1 = slab.alloc(0, ROOT, blank).expect("r1");
+    set_shard(2);
+    let r2 = slab.alloc(0, ROOT, blank).expect("r2");
+    slab.writer(r1).meta.lock().dead = true;
+    slab.writer(r2).meta.lock().dead = true;
+    slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    slab.free_run(r2);
+
+    let done = AtomicUsize::new(0);
+    let (got, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = slab.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(3);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || slab.shards.steal_probes() > 0);
+        if parked {
+            assert_eq!(hold_s2.free.pop(), Some(r2));
+            set_shard(67);
+            slab.free_run(r1);
+        }
+        drop(hold_s2);
+        (t.join().expect("worker 3"), parked)
+    });
+    assert!(parked, "worker 3 did not park probing shard 2");
+    assert_eq!(got, Some(r1));
+    assert_eq!(slab.free_count(), 0);
+}
+
+#[test]
+fn exhausted_slab_sweep_blocks_batch_tail_transfer_behind_sweep() {
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    let cap = (RUN_DIR * RUN_CHUNK) as u32;
+    slab.set_next_for_test(cap - RUN_BATCH);
+    set_shard(2);
+    let first = slab.alloc(0, ROOT, blank).expect("first of final batch");
+    assert_eq!(first, cap - RUN_BATCH);
+    assert!(!slab.shards.is_shard_init(0));
+
+    let done = AtomicUsize::new(0);
+    let (swept, stolen, parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let sweeper = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(3);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || {
+            slab.shards.is_shard_init(0) && slab.shards.try_lock_shard(0).is_none()
+        });
+        let stealer = parked.then(|| {
+            slab.writer(first).meta.lock().dead = true;
+            set_shard(2);
+            slab.free_run(first);
+            scope.spawn(|| {
+                set_shard(0);
+                slab.alloc(0, ROOT, blank)
+            })
+        });
+        drop(hold_s1);
+        (
+            sweeper.join().expect("sweeper"),
+            stealer.and_then(|s| s.join().expect("stealer")),
+            parked,
+        )
+    });
+    assert!(parked, "sweeper did not lock shard 0 before blocking on 1");
+    assert_eq!(swept, Some(cap - RUN_BATCH + 1));
+    assert_eq!(stolen, Some(first));
+    set_shard(0);
+    for expected in (cap - RUN_BATCH + 2)..cap {
+        assert_eq!(slab.alloc(0, ROOT, blank), Some(expected));
+    }
+    assert_eq!(slab.alloc(0, ROOT, blank), None);
+    assert_eq!(slab.allocated(), cap as usize);
+}
+
+#[test]
+fn concurrent_spill_during_peer_scan_is_visible_at_cap() {
+    let arena = WordArena::new();
+    set_shard(1);
+    let t_gate = arena.alloc_table(2).expect("t_gate");
+    set_shard(2);
+    let tables: Vec<u32> = (0..9)
+        .map(|_| arena.alloc_table(2).expect("table"))
+        .collect();
+    set_shard(1);
+    arena.free_table(t_gate);
+    assert_eq!(arena.alloc_table(2), Some(t_gate));
+    set_shard(2);
+    for &t in &tables[..SHARD_CLASS_CAP] {
+        arena.free_table(t);
+    }
+    arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let _ = arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_table, parked) = std::thread::scope(|scope| {
+        let hold_s1 = arena.shards.lock_shard(1);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            arena.alloc_table(2)
+        });
+        let parked = wait_until(&done, || arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(2);
+            arena.free_table(tables[8]);
+            for _ in 0..5 {
+                assert!(arena.alloc_table(2).is_some());
+            }
+            assert_eq!(arena.shards.shard_table_len(2, 0), 0);
+            assert_eq!(arena.free_tables[0].len(), 4);
+        }
+        drop(hold_s1);
+        (t.join().expect("table waiter"), parked)
+    });
+    assert!(parked, "table waiter did not park probing shard 1");
+    assert!(got_table.is_some());
+    assert_eq!(arena.free_tables[0].len(), 3);
+
+    let pair_arena = WordArena::new();
+    set_shard(1);
+    let (pg, eg) = pair_arena
+        .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
+        .expect("pg");
+    set_shard(2);
+    let pairs: Vec<(u32, u32)> = (0..9)
+        .map(|i| {
+            pair_arena
+                .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+                .expect("pair")
+        })
+        .collect();
+    set_shard(1);
+    pair_arena.pair_release(pg, eg);
+    assert_eq!(
+        pair_arena
+            .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
+            .expect("re-pop pg")
+            .0,
+        pg
+    );
+    set_shard(2);
+    for &(b, e) in &pairs[..SHARD_CLASS_CAP] {
+        pair_arena.pair_release(b, e);
+    }
+    pair_arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    let _ = pair_arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_pair, parked) = std::thread::scope(|scope| {
+        let hold_s1 = pair_arena.shards.lock_shard(1);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            pair_arena.alloc_pair([99u64].into_iter(), [99u64].into_iter(), 8)
+        });
+        let parked = wait_until(&done, || pair_arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(2);
+            pair_arena.pair_release(pairs[8].0, pairs[8].1);
+            for i in 0..5 {
+                assert!(pair_arena
+                    .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+                    .is_some());
+            }
+            assert_eq!(pair_arena.shards.shard_pair_len(2, 0), 0);
+            assert_eq!(pair_arena.free_arrays[ARRAY_CLASSES].len(), 4);
+        }
+        drop(hold_s1);
+        (t.join().expect("pair waiter"), parked)
+    });
+    assert!(parked, "pair waiter did not park probing shard 1");
+    assert!(got_pair.is_some());
+    assert_eq!(pair_arena.free_arrays[ARRAY_CLASSES].len(), 3);
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    set_shard(1);
+    let r_gate = slab.alloc(0, ROOT, blank).expect("r_gate");
+    set_shard(2);
+    let runs: Vec<u32> = (0..9)
+        .map(|_| slab.alloc(0, ROOT, blank).expect("run"))
+        .collect();
+    slab.writer(r_gate).meta.lock().dead = true;
+    for &id in &runs {
+        slab.writer(id).meta.lock().dead = true;
+    }
+    slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    set_shard(1);
+    slab.free_run(r_gate);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r_gate));
+    set_shard(2);
+    for &id in &runs[..SHARD_CLASS_CAP] {
+        slab.free_run(id);
+    }
+    let _ = slab.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_run, parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || slab.shards.steal_probes() > 0);
+        if parked {
+            set_shard(2);
+            slab.free_run(runs[8]);
+            for _ in 0..5 {
+                assert!(slab.alloc(0, ROOT, blank).is_some());
+            }
+            assert_eq!(slab.shards.shard_free_len(2), 0);
+            assert_eq!(slab.free.len(), 4);
+        }
+        drop(hold_s1);
+        (t.join().expect("run waiter"), parked)
+    });
+    assert!(parked, "run waiter did not park probing shard 1");
+    assert!(got_run.is_some());
+    assert_eq!(slab.free.len(), 3);
+}
+
+#[test]
+fn shard_snapshots_hold_earlier_locks_and_never_double_count() {
+    let arena = WordArena::new();
+    set_shard(0);
+    let (p0, e0) = arena
+        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 8)
+        .expect("p0");
+    arena.pair_release(p0, e0);
+    let done = AtomicUsize::new(0);
+    let (fw, parked) = std::thread::scope(|scope| {
+        let hold_s1 = arena.shards.lock_shard(1);
+        let reader = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            arena.free_words()
+        });
+        let parked = wait_until(&done, || arena.shards.try_lock_shard(0).is_none());
+        drop(hold_s1);
+        (reader.join().expect("free_words reader"), parked)
+    });
+    assert!(parked, "free_words did not hold shard 0 across shard 1");
+    assert_eq!(fw, pair_words(0));
+
+    let pairs: Vec<(u32, u32)> = (0..10)
+        .map(|i| {
+            arena
+                .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
+                .expect("pool pair")
+        })
+        .collect();
+    let used_fixed = arena.used() as usize;
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let w = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            let mut held = pairs;
+            for iter in 0..300usize {
+                set_shard((iter & 1) as u32);
+                for (b, e) in held.drain(..) {
+                    arena.pair_release(b, e);
+                }
+                set_shard(((iter + 1) & 1) as u32);
+                for i in 0..10u64 {
+                    held.push(
+                        arena
+                            .alloc_pair([i].into_iter(), [i].into_iter(), 8)
+                            .expect("reuse"),
+                    );
+                }
+            }
+            held
+        });
+        while done.load(Ordering::Acquire) == 0 {
+            assert!(arena.free_words() < used_fixed);
+        }
+        let _held = w.join().expect("churn");
+    });
+    assert_eq!(arena.used() as usize, used_fixed);
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    set_shard(0);
+    let r0 = slab.alloc(0, ROOT, blank).expect("r0");
+    slab.writer(r0).meta.lock().dead = true;
+    slab.free_run(r0);
+    let done_free = AtomicUsize::new(0);
+    let done_alloc = AtomicUsize::new(0);
+    let (fc, fc_parked, alloc, alloc_parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let r_free = scope.spawn(|| {
+            let _done = SignalOnDrop(&done_free);
+            slab.free_count()
+        });
+        let fc_parked = wait_until(&done_free, || slab.shards.try_lock_shard(0).is_none());
+        drop(hold_s1);
+        let fc = r_free.join().expect("free_count");
+
+        let hold_s1 = slab.shards.lock_shard(1);
+        let r_alloc = scope.spawn(|| {
+            let _done = SignalOnDrop(&done_alloc);
+            slab.allocated()
+        });
+        let alloc_parked = wait_until(&done_alloc, || slab.shards.try_lock_shard(0).is_none());
+        drop(hold_s1);
+        let alloc = r_alloc.join().expect("allocated");
+        (fc, fc_parked, alloc, alloc_parked)
+    });
+    assert!(fc_parked, "free_count did not hold shard 0 across shard 1");
+    assert!(
+        alloc_parked,
+        "allocated did not hold shard 0 across shard 1"
+    );
+    assert_eq!(fc, 1);
+    assert_eq!(alloc, ROOT_SHARDS as usize + 1);
+}
+
+#[test]
+fn non_spilling_peer_return_during_steal_is_visible_at_cap() {
+    let cap_words = (WORD_DIR * WORD_CHUNK) as u64;
+
+    let arena = WordArena::new();
+    set_shard(1);
+    let t1 = arena.alloc_table(2).expect("t1");
+    set_shard(2);
+    let t2 = arena.alloc_table(2).expect("t2");
+    arena.free_table(t2);
+    arena.next.store(cap_words, Ordering::Relaxed);
+    let _ = arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_table, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = arena.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            arena.alloc_table(2)
+        });
+        let parked = wait_until(&done, || arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(1);
+            arena.free_table(t1);
+            assert_eq!(arena.free_tables[0].len(), 0);
+            assert_eq!(hold_s2.pop_for_test(SMALL_ARRAY_CLASSES), Some(t2));
+        }
+        drop(hold_s2);
+        (t.join().expect("table waiter"), parked)
+    });
+    assert!(parked, "table waiter did not park on shard 2");
+    assert_eq!(got_table, Some(t1));
+    assert_eq!(arena.free_words(), 0);
+    assert_eq!(arena.shards.nonempty_mask(SMALL_ARRAY_CLASSES), 0);
+
+    set_shard(2);
+    arena.free_table(t2);
+    let _ = arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_fwd, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = arena.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            arena.alloc_forwards(2)
+        });
+        let parked = wait_until(&done, || arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(1);
+            arena.free_table(t1);
+            assert_eq!(hold_s2.pop_for_test(SMALL_ARRAY_CLASSES), Some(t2));
+        }
+        drop(hold_s2);
+        (t.join().expect("forwards waiter"), parked)
+    });
+    assert!(parked, "forwards waiter did not park on shard 2");
+    assert_eq!(got_fwd, Some(t1));
+    assert_eq!(arena.free_words(), 0);
+
+    let pair_arena = WordArena::new();
+    set_shard(1);
+    let (p1, e1) = pair_arena
+        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 8)
+        .expect("p1");
+    set_shard(2);
+    let (p2, e2) = pair_arena
+        .alloc_pair([2u64].into_iter(), [2u64].into_iter(), 8)
+        .expect("p2");
+    let (p2_wide, e2_wide) = pair_arena
+        .alloc_pair([3u64].into_iter(), [3u64].into_iter(), 16)
+        .expect("p2_wide");
+    pair_arena.pair_release(p2, e2);
+    pair_arena.next.store(cap_words, Ordering::Relaxed);
+    let _ = pair_arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_pair, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = pair_arena.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            pair_arena.alloc_pair([9u64].into_iter(), [9u64].into_iter(), 8)
+        });
+        let parked = wait_until(&done, || pair_arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(1);
+            pair_arena.pair_release(p1, e1);
+            assert_eq!(pair_arena.free_arrays[ARRAY_CLASSES].len(), 0);
+            assert_eq!(hold_s2.pop_for_test(0), Some(p2 - 1));
+        }
+        drop(hold_s2);
+        (t.join().expect("pair waiter"), parked)
+    });
+    assert!(parked, "pair waiter did not park on shard 2");
+    assert_eq!(got_pair, Some((p1, e1)));
+    assert_eq!(pair_arena.shards.nonempty_mask(0), 0);
+
+    set_shard(2);
+    pair_arena.pair_release(p2_wide, e2_wide);
+    let _ = pair_arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_cross, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = pair_arena.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            pair_arena.alloc_pair([10u64].into_iter(), [10u64].into_iter(), 8)
+        });
+        let parked = wait_until(&done, || pair_arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(1);
+            pair_arena.pair_release(p1, e1);
+            assert_eq!(hold_s2.pop_for_test(2), Some(p2_wide - 1));
+        }
+        drop(hold_s2);
+        (t.join().expect("cross-class pair waiter"), parked)
+    });
+    assert!(parked, "cross-class pair waiter did not park on shard 2");
+    assert_eq!(got_cross, Some((p1, e1)));
+    assert_eq!(pair_arena.free_words(), 0);
+
+    let span_arena = WordArena::new();
+    let cap_w1 = class_capacity(1);
+    let edge_class = 1 + ARRAY_FIT_SPAN;
+    let cap_edge = class_capacity(edge_class);
+    set_shard(1);
+    let (pe, ee) = span_arena
+        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), cap_edge)
+        .expect("edge pair 1");
+    set_shard(2);
+    let (p2_edge, e2_edge) = span_arena
+        .alloc_pair([2u64].into_iter(), [2u64].into_iter(), cap_edge)
+        .expect("edge pair 2");
+    span_arena.pair_release(p2_edge, e2_edge);
+    span_arena.next.store(cap_words, Ordering::Relaxed);
+    let _ = span_arena.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_edge, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = span_arena.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            span_arena.alloc_pair([11u64].into_iter(), [11u64].into_iter(), cap_w1)
+        });
+        let parked = wait_until(&done, || span_arena.shards.steal_probes() > 0);
+        if parked {
+            set_shard(1);
+            span_arena.pair_release(pe, ee);
+            assert_eq!(hold_s2.pop_for_test(edge_class), Some(p2_edge - 1));
+        }
+        drop(hold_s2);
+        (t.join().expect("edge pair waiter"), parked)
+    });
+    assert!(parked, "edge pair waiter did not park on shard 2");
+    assert_eq!(got_edge, Some((pe, ee)));
+    assert_eq!(span_arena.free_words(), 0);
+
+    let cold_arena = WordArena::new();
+    cold_arena.next.store(cap_words, Ordering::Relaxed);
+    set_shard(0);
+    assert_eq!(cold_arena.alloc_table(32), None);
+    assert_eq!(cold_arena.alloc_table(64), None);
+    assert_eq!(
+        cold_arena.alloc_pair(
+            [1u64].into_iter(),
+            [1u64].into_iter(),
+            class_capacity(SMALL_ARRAY_CLASSES),
+        ),
+        None
+    );
+    assert_eq!(
+        cold_arena.alloc_pair(
+            [1u64].into_iter(),
+            [1u64].into_iter(),
+            class_capacity(SMALL_ARRAY_CLASSES + 1),
+        ),
+        None
+    );
+    assert!(!cold_arena.shards.is_shard_init(0));
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    set_shard(1);
+    let r1 = slab.alloc(0, ROOT, blank).expect("r1");
+    set_shard(2);
+    let r2 = slab.alloc(0, ROOT, blank).expect("r2");
+    let r_global = slab.alloc(0, ROOT, blank).expect("r_global");
+    for id in [r1, r2, r_global] {
+        slab.writer(id).meta.lock().dead = true;
+    }
+    let gen_r1 = slab.run(r1).generation();
+    let gen_global = slab.run(r_global).generation();
+    slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    set_shard(2);
+    slab.free_run(r2);
+    let _ = slab.shards.take_steal_probes();
+    let done = AtomicUsize::new(0);
+    let (got_run, parked) = std::thread::scope(|scope| {
+        let mut hold_s2 = slab.shards.lock_shard(2);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(0);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || slab.shards.steal_probes() > 0);
+        if parked {
+            set_shard(1);
+            slab.free_run(r1);
+            assert_eq!(slab.free.len(), 0);
+            assert_eq!(hold_s2.free.pop(), Some(r2));
+        }
+        drop(hold_s2);
+        (t.join().expect("run waiter"), parked)
+    });
+    assert!(parked, "run waiter did not park on shard 2");
+    assert_eq!(got_run, Some(r1));
+    assert_eq!(slab.run(r1).generation(), gen_r1 + 1);
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+    assert_eq!(slab.free_count(), 0);
+
+    let done = AtomicUsize::new(0);
+    let (got_global, parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let t = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            set_shard(3);
+            slab.alloc(0, ROOT, blank)
+        });
+        let parked = wait_until(&done, || {
+            slab.shards.is_shard_init(0) && slab.shards.try_lock_shard(0).is_none()
+        });
+        if parked {
+            slab.free.push(r_global);
+        }
+        drop(hold_s1);
+        (t.join().expect("global run waiter"), parked)
+    });
+    assert!(parked, "run sweep did not park on shard 1");
+    assert_eq!(got_global, Some(r_global));
+    assert_eq!(slab.run(r_global).generation(), gen_global + 1);
+    assert_eq!(slab.free_count(), 0);
+}
+
+#[test]
+fn warmed_lifo_cache_defers_failed_splits_until_batch_frees_slots() {
+    let warm_lifo = |index: &ChainIndex, w: u32, map: &mut ChainBlockMap, base_stream: u64| {
+        let s1 = blocks_of(&[content(base_stream, 0)]);
+        let s2 = blocks_of(&[content(base_stream + 1, 0)]);
+        index.apply_stored(w, &s1, None, map).expect("seed 1");
+        index.apply_stored(w, &s2, None, map).expect("seed 2");
+        index.apply_removed(w, &[s1[0].seq_hash], map);
+        index.apply_removed(w, &[s2[0].seq_hash], map);
+    };
+
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let mut map = ChainBlockMap::default();
+    warm_lifo(&index, w, &mut map, 800);
+    let chain_a: Vec<ContentHash> = (0..4).map(|p| content(802, p)).collect();
+    let chain_b: Vec<ContentHash> = (0..4).map(|p| content(803, p)).collect();
+    let blocks_a = blocks_of(&chain_a);
+    let blocks_b = blocks_of(&chain_b);
+    let mut reference = ReferenceIndexer::new();
+    index.apply_stored(w, &blocks_a, None, &mut map).expect("a");
+    reference.apply_stored(w, &blocks_a, None).expect("ref a");
+    index.apply_stored(w, &blocks_b, None, &mut map).expect("b");
+    reference.apply_stored(w, &blocks_b, None).expect("ref b");
+    let run_a = map.get(blocks_a[0].seq_hash).expect("run a").run;
+    let run_b = map.get(blocks_b[0].seq_hash).expect("run b").run;
+    assert_eq!((run_a, run_b), (65, 64));
+    index.apply_removed(w, &[blocks_b[1].seq_hash], &mut map);
+    reference.apply_removed(w, &[blocks_b[1].seq_hash]);
+    assert_eq!(index.stats().runs_free, 0);
+    index.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    let batch = [
+        blocks_a[1].seq_hash,
+        blocks_b[2].seq_hash,
+        blocks_b[3].seq_hash,
+    ];
+    index.apply_removed(w, &batch, &mut map);
+    reference.apply_removed(w, &batch);
+    assert_eq!(index.worker_block_count(w), 4);
+    assert_eq!(map.len(), 4);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+    assert_eq!(scores(&index, &chain_a), vec![(w, 1)]);
+    assert_eq!(scores(&index, &chain_b), vec![(w, 1)]);
+
+    let multi = ChainIndex::with_max_workers(8);
+    let wm = multi.intern_worker("wm").expect("wm");
+    let mut mm = ChainBlockMap::default();
+    warm_lifo(&multi, wm, &mut mm, 810);
+    let ca6: Vec<ContentHash> = (0..6).map(|p| content(812, p)).collect();
+    let cb4: Vec<ContentHash> = (0..4).map(|p| content(813, p)).collect();
+    let ba6 = blocks_of(&ca6);
+    let bb4 = blocks_of(&cb4);
+    let mut ref_m = ReferenceIndexer::new();
+    multi.apply_stored(wm, &ba6, None, &mut mm).expect("ba6");
+    ref_m.apply_stored(wm, &ba6, None).expect("ref ba6");
+    multi.apply_stored(wm, &bb4, None, &mut mm).expect("bb4");
+    ref_m.apply_stored(wm, &bb4, None).expect("ref bb4");
+    assert!(mm.get(ba6[0].seq_hash).expect("a").run > mm.get(bb4[0].seq_hash).expect("b").run);
+    multi.apply_removed(wm, &[bb4[1].seq_hash], &mut mm);
+    ref_m.apply_removed(wm, &[bb4[1].seq_hash]);
+    multi.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    let multi_batch = [
+        ba6[1].seq_hash,
+        ba6[2].seq_hash,
+        ba6[5].seq_hash,
+        bb4[2].seq_hash,
+        bb4[3].seq_hash,
+    ];
+    multi.apply_removed(wm, &multi_batch, &mut mm);
+    ref_m.apply_removed(wm, &multi_batch);
+    assert_eq!(multi.debug_blocks(), ref_m.blocks());
+    assert_eq!(scores(&multi, &ca6), vec![(wm, 1)]);
+
+    let fwd = ChainIndex::with_max_workers(8);
+    let wf = fwd.intern_worker("wf").expect("wf");
+    let mut mf = ChainBlockMap::default();
+    warm_lifo(&fwd, wf, &mut mf, 820);
+    let ca7: Vec<ContentHash> = (0..7).map(|p| content(822, p)).collect();
+    let cb4f: Vec<ContentHash> = (0..4).map(|p| content(823, p)).collect();
+    let ba7 = blocks_of(&ca7);
+    let bb4f = blocks_of(&cb4f);
+    let mut ref_f = ReferenceIndexer::new();
+    fwd.apply_stored(wf, &ba7, None, &mut mf).expect("ba7");
+    ref_f.apply_stored(wf, &ba7, None).expect("ref ba7");
+    fwd.apply_stored(wf, &bb4f, None, &mut mf).expect("bb4f");
+    ref_f.apply_stored(wf, &bb4f, None).expect("ref bb4f");
+    assert!(mf.get(ba7[0].seq_hash).expect("a").run > mf.get(bb4f[0].seq_hash).expect("b").run);
+    fwd.apply_removed(wf, &[ba7[1].seq_hash, bb4f[1].seq_hash], &mut mf);
+    ref_f.apply_removed(wf, &[ba7[1].seq_hash, bb4f[1].seq_hash]);
+    fwd.slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
+    let fwd_batch = [ba7[3].seq_hash, bb4f[2].seq_hash, bb4f[3].seq_hash];
+    fwd.apply_removed(wf, &fwd_batch, &mut mf);
+    ref_f.apply_removed(wf, &fwd_batch);
+    assert_eq!(fwd.debug_blocks(), ref_f.blocks());
+
+    let fwd_cap = ChainIndex::with_max_workers(8);
+    let wa = fwd_cap.intern_worker("wa").expect("wa");
+    let wb = fwd_cap.intern_worker("wb").expect("wb");
+    let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain8: Vec<ContentHash> = (0..8).map(|p| content(830, p)).collect();
+    let b8 = blocks_of(&chain8);
+    fwd_cap.apply_stored(wa, &b8, None, &mut ma).expect("wa");
+    fwd_cap.apply_stored(wb, &b8, None, &mut mb).expect("wb");
+    fwd_cap.apply_removed(wb, &[b8[3].seq_hash], &mut mb);
+    fwd_cap
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+    for list in &fwd_cap.arena.free_partials {
+        while list.pop().is_some() {}
+    }
+    fwd_cap.apply_removed(wa, &[b8[7].seq_hash], &mut ma);
+    assert_eq!(fwd_cap.worker_block_count(wa), 0);
+    assert!(ma.is_empty());
+}
+
+#[test]
+fn allocated_locks_uninitialized_shards_to_block_batch_transfer() {
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    slab.set_next_for_test(ROOT_SHARDS);
+    set_shard(2);
+    let r = slab.alloc(0, ROOT, blank).expect("r64");
+    assert_eq!(r, ROOT_SHARDS);
+    slab.writer(r).meta.lock().dead = true;
+    slab.free_run(r);
+    assert!(!slab.shards.is_shard_init(0));
+
+    let done = AtomicUsize::new(0);
+    let (alloc, stolen, parked) = std::thread::scope(|scope| {
+        let hold_s1 = slab.shards.lock_shard(1);
+        let reader = scope.spawn(|| {
+            let _done = SignalOnDrop(&done);
+            slab.allocated()
+        });
+        let parked = wait_until(&done, || {
+            slab.shards.is_shard_init(0) && slab.shards.try_lock_shard(0).is_none()
+        });
+        let stealer = parked.then(|| {
+            scope.spawn(|| {
+                set_shard(0);
+                slab.alloc(0, ROOT, blank)
+            })
+        });
+        drop(hold_s1);
+        (
+            reader.join().expect("reader"),
+            stealer.and_then(|s| s.join().expect("stealer")),
+            parked,
+        )
+    });
+    assert!(parked, "allocated did not lock cold shard 0 across shard 1");
+    assert_eq!(alloc, ROOT_SHARDS as usize + 1);
+    assert_eq!(stolen, Some(r));
+    assert_eq!(slab.allocated(), ROOT_SHARDS as usize + 1);
 }
 
 #[test]
@@ -4852,944 +6242,4 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
     assert_eq!(scores(&index, &chain), expected_scores);
 }
 
-#[test]
-fn shard_cache_holds_small_classes_locally_and_spills_half_on_overflow() {
-    let arena = WordArena::new();
-    set_shard(1);
-    let pairs: Vec<(u32, u32)> = (0..9)
-        .map(|i| {
-            arena
-                .alloc_pair([i as u64].into_iter(), [i as u64 + 100].into_iter(), 8)
-                .expect("pair")
-        })
-        .collect();
-    for &(block, engine) in &pairs[..SHARD_CLASS_CAP] {
-        arena.pair_release(block, engine);
-    }
-    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 0);
-    assert_eq!(arena.shards.shard_pair_len(1, 0), SHARD_CLASS_CAP);
-    assert_eq!(arena.shards.shard_pair_len(0, 0), 0);
-    assert_eq!(arena.free_words(), SHARD_CLASS_CAP * pair_words(0));
-
-    set_shard(65);
-    arena.pair_release(pairs[8].0, pairs[8].1);
-    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 4);
-    assert_eq!(arena.shards.shard_pair_len(1, 0), 5);
-    assert_eq!(arena.free_words(), 9 * pair_words(0));
-
-    let used_before = arena.used();
-    let (p_local, _) = arena
-        .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
-        .expect("local pair popped before global");
-    assert_eq!(arena.free_arrays[ARRAY_CLASSES].len(), 4);
-    assert_eq!(arena.shards.shard_pair_len(1, 0), 4);
-    let mut reused = BTreeSet::from([p_local]);
-    for i in 1..9 {
-        let (block, _) = arena
-            .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
-            .expect("reused pair");
-        assert!(reused.insert(block));
-    }
-    assert_eq!(arena.used(), used_before);
-    assert_eq!(arena.free_words(), 0);
-
-    set_shard(1);
-    let tables: Vec<u32> = (0..9)
-        .map(|_| arena.alloc_table(16).expect("table"))
-        .collect();
-    for &t in &tables[..SHARD_CLASS_CAP] {
-        arena.free_table(t);
-    }
-    assert_eq!(arena.free_tables[3].len(), 0);
-    assert_eq!(arena.shards.shard_table_len(1, 3), SHARD_CLASS_CAP);
-    assert_eq!(arena.free_words(), SHARD_CLASS_CAP * table_words(3));
-    set_shard(65);
-    arena.free_table(tables[8]);
-    assert_eq!(arena.free_tables[3].len(), 4);
-    assert_eq!(arena.shards.shard_table_len(1, 3), 5);
-    assert_eq!(arena.free_words(), 9 * table_words(3));
-    let t_local = arena
-        .alloc_table(16)
-        .expect("local table popped before global");
-    assert_eq!(arena.free_tables[3].len(), 4);
-    assert_eq!(arena.shards.shard_table_len(1, 3), 4);
-    let mut reused_tables = BTreeSet::from([t_local]);
-    for _ in 1..9 {
-        let t = arena.alloc_table(16).expect("reused table");
-        assert!(reused_tables.insert(t));
-    }
-    assert_eq!(arena.free_words(), 0);
-
-    let big_table = arena.alloc_table(32).expect("32-slot table");
-    arena.free_table(big_table);
-    assert_eq!(arena.free_tables[SMALL_TABLE_CLASSES].len(), 1);
-    assert_eq!(arena.shards.shard_cached_words(1), 0);
-    assert_eq!(arena.alloc_table(32), Some(big_table));
-
-    let guard_table = arena.alloc_table(2).expect("2-slot table in bin 19");
-    arena.free_table(guard_table);
-    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
-
-    let large_cap = class_capacity(SMALL_ARRAY_CLASSES);
-    let (lb, le) = arena
-        .alloc_pair(
-            (0..8).map(|i| i as u64),
-            (0..8).map(|i| i as u64),
-            large_cap,
-        )
-        .expect("large pair");
-    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
-    arena.pair_release(lb, le);
-    assert_eq!(
-        arena.free_arrays[ARRAY_CLASSES + SMALL_ARRAY_CLASSES].len(),
-        1
-    );
-    assert_eq!(arena.shards.shard_table_len(1, 0), 1);
-    assert_eq!(arena.shards.shard_cached_words(1), table_words(0));
-    let (lb2, _) = arena
-        .alloc_pair(
-            (0..8).map(|i| i as u64),
-            (0..8).map(|i| i as u64),
-            large_cap,
-        )
-        .expect("reused large pair");
-    assert_eq!(lb2, lb);
-    assert_eq!(arena.alloc_table(2), Some(guard_table));
-
-    let slab = RunSlab::new(1);
-    let blank = Window {
-        block: NONE,
-        base: 0,
-        engine: NONE,
-        len: 0,
-        children: NONE,
-        partials: NONE,
-        forwards: NONE,
-    };
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
-    set_shard(1);
-    let runs: Vec<u32> = (0..9)
-        .map(|_| slab.alloc(0, ROOT, blank).expect("run"))
-        .collect();
-    for &id in &runs {
-        slab.writer(id).meta.lock().dead = true;
-    }
-    for &id in &runs[..SHARD_CLASS_CAP] {
-        slab.free_run(id);
-    }
-    assert_eq!(slab.free.len(), 0);
-    assert_eq!(slab.shards.shard_free_len(1), SHARD_CLASS_CAP);
-    assert_eq!(slab.free_count(), SHARD_CLASS_CAP);
-    set_shard(65);
-    slab.free_run(runs[8]);
-    assert_eq!(slab.free.len(), 4);
-    assert_eq!(slab.shards.shard_free_len(1), 5);
-    assert_eq!(slab.free_count(), 9);
-    let r_local = slab.alloc(0, ROOT, blank).expect("local run before global");
-    assert_eq!(slab.free.len(), 4);
-    assert_eq!(slab.shards.shard_free_len(1), 4);
-    let mut reused_runs = BTreeSet::from([r_local]);
-    for _ in 1..9 {
-        let id = slab.alloc(0, ROOT, blank).expect("reused run");
-        assert!(reused_runs.insert(id));
-    }
-    assert_eq!(slab.free_count(), 0);
-}
-
-#[test]
-fn shard_cache_enforces_word_cap_and_steals_exact_class_before_widening() {
-    let arena = WordArena::new();
-    set_shard(2);
-    let alloc_n = |class: usize, count: usize| {
-        let cap = class_capacity(class);
-        (0..count)
-            .map(|_| {
-                arena
-                    .alloc_pair([1u64].into_iter(), [2u64].into_iter(), cap)
-                    .expect("pair")
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut held = Vec::new();
-    for &(class, count) in &[
-        (18usize, 8usize),
-        (17, 8),
-        (16, 8),
-        (15, 8),
-        (14, 3),
-        (6, 2),
-        (0, 1),
-    ] {
-        held.extend(alloc_n(class, count));
-    }
-    let exact_table = arena.alloc_table(4).expect("4-slot table");
-    let overflow_table = arena.alloc_table(2).expect("2-slot table");
-    let extra_c18 = arena
-        .alloc_pair([1u64].into_iter(), [2u64].into_iter(), class_capacity(18))
-        .expect("9th c18");
-
-    for (block, engine) in held {
-        arena.pair_release(block, engine);
-    }
-    arena.free_table(exact_table);
-    assert_eq!(arena.shards.shard_cached_words(2), SHARD_WORD_CAP);
-    assert_eq!(arena.free_words(), SHARD_WORD_CAP);
-    assert_eq!(arena.free_tables[1].len(), 0);
-
-    arena.free_table(overflow_table);
-    assert_eq!(arena.shards.shard_cached_words(2), SHARD_WORD_CAP);
-    assert_eq!(arena.free_tables[0].len(), 1);
-    assert_eq!(arena.free_words(), SHARD_WORD_CAP + table_words(0));
-
-    arena.pair_release(extra_c18.0, extra_c18.1);
-    assert_eq!(arena.free_arrays[ARRAY_CLASSES + 18].len(), 4);
-    assert_eq!(arena.shards.shard_pair_len(2, 18), 5);
-    assert_eq!(
-        arena.shards.shard_cached_words(2),
-        SHARD_WORD_CAP - 3 * pair_words(18)
-    );
-    assert_eq!(
-        arena.free_words(),
-        SHARD_WORD_CAP + table_words(0) + pair_words(18)
-    );
-
-    let steal_arena = WordArena::new();
-    set_shard(3);
-    let (p3, e3) = steal_arena
-        .alloc_pair([1u64].into_iter(), [2u64].into_iter(), 8)
-        .expect("p3");
-    let t3 = steal_arena.alloc_table(2).expect("t3");
-    steal_arena.pair_release(p3, e3);
-    steal_arena.free_table(t3);
-
-    set_shard(4);
-    let (p4_wide, e4_wide) = steal_arena
-        .alloc_pair([3u64].into_iter(), [4u64].into_iter(), 16)
-        .expect("p4_wide");
-    steal_arena.pair_release(p4_wide, e4_wide);
-
-    let used_before = steal_arena.used();
-    let (got_p, _) = steal_arena
-        .alloc_pair([5u64].into_iter(), [6u64].into_iter(), 8)
-        .expect("exact steal");
-    assert_eq!(got_p, p3);
-    assert_eq!(steal_arena.alloc_table(2), Some(t3));
-    assert_eq!(steal_arena.used(), used_before);
-    assert_eq!(steal_arena.free_words(), pair_words(2));
-
-    set_shard(5);
-    let (got_wide, _) = steal_arena
-        .alloc_pair([7u64].into_iter(), [8u64].into_iter(), 8)
-        .expect("fit-span peer steal");
-    assert_eq!(got_wide, p4_wide);
-    assert_eq!(steal_arena.free_words(), 0);
-
-    let large_cap = class_capacity(SMALL_ARRAY_CLASSES);
-    let (big_p, big_e) = steal_arena
-        .alloc_pair([9u64].into_iter(), [10u64].into_iter(), large_cap)
-        .expect("class 19");
-    steal_arena.pair_release(big_p, big_e);
-    let small_edge_cap = class_capacity(SMALL_ARRAY_CLASSES - 1);
-    let (got_big, _) = steal_arena
-        .alloc_pair([11u64].into_iter(), [12u64].into_iter(), small_edge_cap)
-        .expect("span into global class 19");
-    assert_eq!(got_big, big_p);
-    assert_eq!(steal_arena.free_words(), 0);
-}
-
-#[test]
-fn run_batches_isolate_workers_to_eight_slot_lines_and_steal_fresh_at_cap() {
-    let slab = RunSlab::new(1);
-    let blank = Window {
-        block: NONE,
-        base: 0,
-        engine: NONE,
-        len: 0,
-        children: NONE,
-        partials: NONE,
-        forwards: NONE,
-    };
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
-    set_shard(0);
-    let r0 = slab.alloc(0, ROOT, blank).expect("r0");
-    set_shard(1);
-    let r1 = slab.alloc(0, ROOT, blank).expect("r1");
-    set_shard(2);
-    let r2 = slab.alloc(0, ROOT, blank).expect("r2");
-    assert_eq!((r0, r1, r2), (64, 72, 80));
-    assert_eq!(slab.allocated(), ROOT_SHARDS as usize + 3);
-    assert_eq!(
-        slab.next.load(Ordering::Relaxed),
-        ROOT_SHARDS + 3 * RUN_BATCH
-    );
-
-    set_shard(0);
-    slab.writer(r0).meta.lock().dead = true;
-    slab.free_run(r0);
-    set_shard(3);
-    let r3 = slab.alloc(0, ROOT, blank).expect("steal r0 > peer");
-    assert_eq!(r3, r0);
-    assert_eq!(slab.free_count(), 0);
-    let r3b = slab.alloc(0, ROOT, blank).expect("transferred fresh");
-    assert_eq!(r3b, r0 + 1);
-    set_shard(0);
-    let r0b = slab.alloc(0, ROOT, blank).expect("fresh new line for w0");
-    assert_ne!(r0b / RUN_BATCH, r3 / RUN_BATCH);
-    assert_eq!(r0b, 88);
-
-    set_shard(3);
-    slab.writer(r3).meta.lock().dead = true;
-    slab.free_run(r3);
-    let alloc_before = slab.allocated();
-    set_shard(0);
-    let r0_steal = slab.alloc(0, ROOT, blank).expect("steal r3 < peer");
-    assert_eq!(r0_steal, r3);
-    assert_eq!(slab.allocated(), alloc_before);
-    let r0_own_fresh = slab.alloc(0, ROOT, blank).expect("w0 kept own fresh");
-    assert_eq!(r0_own_fresh, r0b + 1);
-
-    slab.writer(r0_steal).meta.lock().dead = true;
-    slab.free_run(r0_steal);
-    set_shard(6);
-    let r6 = slab.alloc(0, ROOT, blank).expect("different-line steal");
-    assert_eq!(r6, r0_steal);
-    let r6_next = slab.alloc(0, ROOT, blank).expect("w6 bumps own line");
-    assert_ne!(r6_next / RUN_BATCH, r0b / RUN_BATCH);
-    set_shard(0);
-    let r0_still_fresh = slab.alloc(0, ROOT, blank).expect("w0 still holds fresh");
-    assert_eq!(r0_still_fresh, r0b + 2);
-
-    let cap_slab = RunSlab::new(1);
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(cap_slab.alloc_root(id), id);
-    }
-    let cap = (RUN_DIR * RUN_CHUNK) as u32;
-    cap_slab.set_next_for_test(cap - 4);
-    set_shard(0);
-    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 4));
-    assert_eq!(cap_slab.next.load(Ordering::Relaxed), cap);
-    set_shard(1);
-    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 3));
-    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 2));
-    assert_eq!(cap_slab.alloc(0, ROOT, blank), Some(cap - 1));
-    assert_eq!(cap_slab.alloc(0, ROOT, blank), None);
-    assert_eq!(cap_slab.allocated(), cap as usize);
-}
-
-#[test]
-fn chain_index_entry_points_route_each_worker_to_its_own_shard() {
-    let index = ChainIndex::with_max_workers(16);
-    let w0 = index.intern_worker("w0").expect("w0");
-    let w1 = index.intern_worker("w1").expect("w1");
-    let w2 = index.intern_worker("w2").expect("w2");
-    let (mut m0, mut m1, mut m2) = (
-        ChainBlockMap::default(),
-        ChainBlockMap::default(),
-        ChainBlockMap::default(),
-    );
-    let b0 = blocks_of(&[content(901, 0), content(901, 1)]);
-    let b1 = blocks_of(&[content(902, 0), content(902, 1)]);
-    let b2 = blocks_of(&[content(903, 0), content(903, 1)]);
-
-    index.apply_stored(w0, &b0, None, &mut m0).expect("s0");
-    index.apply_stored(w1, &b1, None, &mut m1).expect("s1");
-    index.apply_stored(w2, &b2, None, &mut m2).expect("s2");
-    let r0 = m0.get(b0[0].seq_hash).expect("r0").run;
-    let r1 = m1.get(b1[0].seq_hash).expect("r1").run;
-    let r2 = m2.get(b2[0].seq_hash).expect("r2").run;
-    assert_ne!(r0 / RUN_BATCH, r1 / RUN_BATCH);
-    assert_ne!(r1 / RUN_BATCH, r2 / RUN_BATCH);
-
-    let seq1: Vec<SequenceHash> = b1.iter().map(|b| b.seq_hash).collect();
-    index.apply_removed(w1, &seq1, &mut m1);
-    assert_eq!(index.slab.shards.shard_free_len(w1 as usize), 1);
-    assert_eq!(index.slab.shards.shard_free_len(w2 as usize), 0);
-
-    index.apply_cleared(w2, &mut m2);
-    assert_eq!(index.slab.shards.shard_free_len(w2 as usize), 1);
-    assert_eq!(index.arena.shards.shard_pair_len(w2 as usize, 0), 1);
-}
-
-#[test]
-fn nonempty_bitmask_skips_empty_peers_silences_stale_bits_and_rotates_past_wrap() {
-    let arena = WordArena::new();
-    for s in 0..FREE_SHARDS as u32 {
-        set_shard(s);
-        let _ = arena
-            .alloc_pair([u64::from(s)].into_iter(), [u64::from(s)].into_iter(), 8)
-            .expect("cold pair");
-        let _ = arena.alloc_table(2).expect("cold table");
-        assert!(!arena.shards.is_shard_init(s as usize));
-    }
-    assert_eq!(arena.shards.take_steal_probes(), 0);
-    assert_eq!(arena.shards.nonempty_mask(0), 0);
-
-    set_shard(1);
-    let (p1, e1) = arena
-        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 12)
-        .expect("p1");
-    arena.pair_release(p1, e1);
-    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 1);
-    assert_eq!(
-        arena
-            .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 12)
-            .expect("local pop")
-            .0,
-        p1
-    );
-    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 1);
-
-    set_shard(2);
-    let (p2a, e2a) = arena
-        .alloc_pair([2u64].into_iter(), [2u64].into_iter(), 12)
-        .expect("p2a clears stale bit 1");
-    assert_eq!(arena.shards.take_steal_probes(), 1);
-    assert_eq!(arena.shards.nonempty_mask(1), 0);
-    let (p2b, e2b) = arena
-        .alloc_pair([3u64].into_iter(), [3u64].into_iter(), 12)
-        .expect("p2b zero probes");
-    assert_eq!(arena.shards.take_steal_probes(), 0);
-    set_shard(62);
-    let (p62, e62) = arena
-        .alloc_pair([4u64].into_iter(), [4u64].into_iter(), 12)
-        .expect("p62");
-    set_shard(2);
-    arena.pair_release(p2a, e2a);
-    arena.pair_release(p2b, e2b);
-    set_shard(62);
-    arena.pair_release(p62, e62);
-    assert_eq!(arena.shards.nonempty_mask(1), (1u64 << 2) | (1u64 << 62));
-
-    set_shard(60);
-    let (got62, _) = arena
-        .alloc_pair([5u64].into_iter(), [5u64].into_iter(), 12)
-        .expect("rotate to 62 before 2");
-    assert_eq!(got62, p62);
-    assert_eq!(arena.shards.take_steal_probes(), 1);
-    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 2);
-
-    set_shard(63);
-    let (got2b, _) = arena
-        .alloc_pair([6u64].into_iter(), [6u64].into_iter(), 12)
-        .expect("wrap past 63 to 2");
-    assert_eq!(got2b, p2b);
-    assert_eq!(arena.shards.take_steal_probes(), 1);
-    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 2);
-    let (got2a, _) = arena
-        .alloc_pair([7u64].into_iter(), [7u64].into_iter(), 12)
-        .expect("2nd item still announced");
-    assert_eq!(got2a, p2a);
-    assert_eq!(arena.shards.nonempty_mask(1), 0);
-
-    set_shard(5);
-    let (stale_p, stale_e) = arena
-        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
-        .expect("stale");
-    set_shard(10);
-    let (live_p, live_e) = arena
-        .alloc_pair([9u64].into_iter(), [9u64].into_iter(), 12)
-        .expect("live");
-    set_shard(5);
-    arena.pair_release(stale_p, stale_e);
-    let _ = arena
-        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
-        .expect("pop stale");
-    set_shard(10);
-    arena.pair_release(live_p, live_e);
-    assert_eq!(arena.shards.nonempty_mask(1), (1u64 << 5) | (1u64 << 10));
-    set_shard(3);
-    let _ = arena.shards.take_steal_probes();
-    let (got_live, _) = arena
-        .alloc_pair([10u64].into_iter(), [10u64].into_iter(), 12)
-        .expect("skip stale 5 and take 10");
-    assert_eq!(got_live, live_p);
-    assert_eq!(arena.shards.take_steal_probes(), 2);
-    assert_eq!(arena.shards.nonempty_mask(1), 0);
-
-    set_shard(5);
-    arena.pair_release(stale_p, stale_e);
-    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 5);
-    let _ = arena
-        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
-        .expect("re-pop");
-    let _ = arena
-        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
-        .expect("local miss silences");
-    assert_eq!(arena.shards.nonempty_mask(1), 0);
-
-    let slab = RunSlab::new(1);
-    let blank = Window {
-        block: NONE,
-        base: 0,
-        engine: NONE,
-        len: 0,
-        children: NONE,
-        partials: NONE,
-        forwards: NONE,
-    };
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
-    for s in 0..FREE_SHARDS as u32 {
-        set_shard(s);
-        let _ = slab.alloc(0, ROOT, blank).expect("cold run");
-    }
-    assert_eq!(slab.shards.take_steal_probes(), 0);
-    assert_eq!(slab.shards.nonempty_mask(0), 0);
-
-    set_shard(2);
-    let r2a = slab.alloc(0, ROOT, blank).expect("r2a");
-    let r2b = slab.alloc(0, ROOT, blank).expect("r2b");
-    set_shard(62);
-    let r62 = slab.alloc(0, ROOT, blank).expect("r62");
-    for id in [r2a, r2b, r62] {
-        slab.writer(id).meta.lock().dead = true;
-    }
-    set_shard(2);
-    slab.free_run(r2a);
-    slab.free_run(r2b);
-    set_shard(62);
-    slab.free_run(r62);
-    assert_eq!(slab.shards.nonempty_mask(0), (1u64 << 2) | (1u64 << 62));
-
-    set_shard(60);
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r62));
-    assert_eq!(slab.shards.take_steal_probes(), 1);
-    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 2);
-
-    set_shard(63);
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r2b));
-    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 2);
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r2a));
-    assert_eq!(slab.shards.nonempty_mask(0), 0);
-    let _ = slab.alloc(0, ROOT, blank).expect("fresh with zero probes");
-    assert_eq!(slab.shards.take_steal_probes(), 2);
-
-    set_shard(5);
-    let r5 = slab.alloc(0, ROOT, blank).expect("r5");
-    set_shard(10);
-    let r10 = slab.alloc(0, ROOT, blank).expect("r10");
-    slab.writer(r5).meta.lock().dead = true;
-    slab.writer(r10).meta.lock().dead = true;
-    set_shard(5);
-    slab.free_run(r5);
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r5));
-    set_shard(10);
-    slab.free_run(r10);
-    assert_eq!(slab.shards.nonempty_mask(0), (1u64 << 5) | (1u64 << 10));
-    set_shard(3);
-    let _ = slab.shards.take_steal_probes();
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r10));
-    assert_eq!(slab.shards.take_steal_probes(), 2);
-    assert_eq!(slab.shards.nonempty_mask(0), 0);
-
-    set_shard(7);
-    let r7 = slab.alloc(0, ROOT, blank).expect("r7");
-    slab.writer(r7).meta.lock().dead = true;
-    slab.free_run(r7);
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r7));
-    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 7);
-    let _ = slab.alloc(0, ROOT, blank).expect("local miss silences run");
-    assert_eq!(slab.shards.nonempty_mask(0), 0);
-    slab.writer(r7).meta.lock().dead = true;
-    slab.free_run(r7);
-    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 7);
-    set_shard(8);
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r7));
-    assert_eq!(slab.shards.nonempty_mask(0), 0);
-}
-
-struct SignalOnDrop<'a>(&'a AtomicUsize);
-
-impl Drop for SignalOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(1, Ordering::Release);
-    }
-}
-
-fn wait_until(done: &AtomicUsize, mut ready: impl FnMut() -> bool) -> bool {
-    for _ in 0..500_000 {
-        if ready() {
-            return true;
-        }
-        if done.load(Ordering::Acquire) != 0 {
-            return false;
-        }
-        std::thread::yield_now();
-    }
-    false
-}
-
-#[test]
-fn failed_run_steal_rechecks_local_shard_returned_while_unlocked() {
-    let slab = RunSlab::new(1);
-    let blank = Window {
-        block: NONE,
-        base: 0,
-        engine: NONE,
-        len: 0,
-        children: NONE,
-        partials: NONE,
-        forwards: NONE,
-    };
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
-    set_shard(3);
-    let r1 = slab.alloc(0, ROOT, blank).expect("r1");
-    set_shard(2);
-    let r2 = slab.alloc(0, ROOT, blank).expect("r2");
-    slab.writer(r1).meta.lock().dead = true;
-    slab.writer(r2).meta.lock().dead = true;
-    slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
-    slab.free_run(r2);
-
-    let done = AtomicUsize::new(0);
-    let (got, parked) = std::thread::scope(|scope| {
-        let mut hold_s2 = slab.shards.lock_shard(2);
-        let t = scope.spawn(|| {
-            let _done = SignalOnDrop(&done);
-            set_shard(3);
-            slab.alloc(0, ROOT, blank)
-        });
-        let parked = wait_until(&done, || slab.shards.steal_probes() > 0);
-        if parked {
-            assert_eq!(hold_s2.free.pop(), Some(r2));
-            set_shard(67);
-            slab.free_run(r1);
-        }
-        drop(hold_s2);
-        (t.join().expect("worker 3"), parked)
-    });
-    assert!(parked, "worker 3 did not park probing shard 2");
-    assert_eq!(got, Some(r1));
-    assert_eq!(slab.free_count(), 0);
-}
-
-#[test]
-fn exhausted_slab_sweep_blocks_batch_tail_transfer_behind_sweep() {
-    let slab = RunSlab::new(1);
-    let blank = Window {
-        block: NONE,
-        base: 0,
-        engine: NONE,
-        len: 0,
-        children: NONE,
-        partials: NONE,
-        forwards: NONE,
-    };
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
-    let cap = (RUN_DIR * RUN_CHUNK) as u32;
-    slab.set_next_for_test(cap - RUN_BATCH);
-    set_shard(2);
-    let first = slab.alloc(0, ROOT, blank).expect("first of final batch");
-    assert_eq!(first, cap - RUN_BATCH);
-    drop(slab.shards.lock_shard(0));
-
-    let done = AtomicUsize::new(0);
-    let (swept, stolen, parked) = std::thread::scope(|scope| {
-        let hold_s1 = slab.shards.lock_shard(1);
-        let sweeper = scope.spawn(|| {
-            let _done = SignalOnDrop(&done);
-            set_shard(3);
-            slab.alloc(0, ROOT, blank)
-        });
-        let parked = wait_until(&done, || slab.shards.try_lock_shard(0).is_none());
-        let stealer = parked.then(|| {
-            slab.writer(first).meta.lock().dead = true;
-            set_shard(2);
-            slab.free_run(first);
-            scope.spawn(|| {
-                set_shard(0);
-                slab.alloc(0, ROOT, blank)
-            })
-        });
-        drop(hold_s1);
-        (
-            sweeper.join().expect("sweeper"),
-            stealer.and_then(|s| s.join().expect("stealer")),
-            parked,
-        )
-    });
-    assert!(parked, "sweeper did not lock shard 0 before blocking on 1");
-    assert_eq!(swept, Some(cap - RUN_BATCH + 1));
-    assert_eq!(stolen, Some(first));
-    set_shard(0);
-    for expected in (cap - RUN_BATCH + 2)..cap {
-        assert_eq!(slab.alloc(0, ROOT, blank), Some(expected));
-    }
-    assert_eq!(slab.alloc(0, ROOT, blank), None);
-    assert_eq!(slab.allocated(), cap as usize);
-}
-
-#[test]
-fn concurrent_spill_during_peer_scan_is_visible_at_cap() {
-    let arena = WordArena::new();
-    set_shard(1);
-    let t_gate = arena.alloc_table(2).expect("t_gate");
-    set_shard(2);
-    let tables: Vec<u32> = (0..9)
-        .map(|_| arena.alloc_table(2).expect("table"))
-        .collect();
-    set_shard(1);
-    arena.free_table(t_gate);
-    assert_eq!(arena.alloc_table(2), Some(t_gate));
-    set_shard(2);
-    for &t in &tables[..SHARD_CLASS_CAP] {
-        arena.free_table(t);
-    }
-    arena
-        .next
-        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
-    let _ = arena.shards.take_steal_probes();
-    let done = AtomicUsize::new(0);
-    let (got_table, parked) = std::thread::scope(|scope| {
-        let hold_s1 = arena.shards.lock_shard(1);
-        let t = scope.spawn(|| {
-            let _done = SignalOnDrop(&done);
-            set_shard(0);
-            arena.alloc_table(2)
-        });
-        let parked = wait_until(&done, || arena.shards.steal_probes() > 0);
-        if parked {
-            set_shard(2);
-            arena.free_table(tables[8]);
-            for _ in 0..5 {
-                assert!(arena.alloc_table(2).is_some());
-            }
-            assert_eq!(arena.shards.shard_table_len(2, 0), 0);
-            assert_eq!(arena.free_tables[0].len(), 4);
-        }
-        drop(hold_s1);
-        (t.join().expect("table waiter"), parked)
-    });
-    assert!(parked, "table waiter did not park probing shard 1");
-    assert!(got_table.is_some());
-    assert_eq!(arena.free_tables[0].len(), 3);
-
-    let pair_arena = WordArena::new();
-    set_shard(1);
-    let (pg, eg) = pair_arena
-        .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
-        .expect("pg");
-    set_shard(2);
-    let pairs: Vec<(u32, u32)> = (0..9)
-        .map(|i| {
-            pair_arena
-                .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
-                .expect("pair")
-        })
-        .collect();
-    set_shard(1);
-    pair_arena.pair_release(pg, eg);
-    assert_eq!(
-        pair_arena
-            .alloc_pair([0u64].into_iter(), [0u64].into_iter(), 8)
-            .expect("re-pop pg")
-            .0,
-        pg
-    );
-    set_shard(2);
-    for &(b, e) in &pairs[..SHARD_CLASS_CAP] {
-        pair_arena.pair_release(b, e);
-    }
-    pair_arena
-        .next
-        .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
-    let _ = pair_arena.shards.take_steal_probes();
-    let done = AtomicUsize::new(0);
-    let (got_pair, parked) = std::thread::scope(|scope| {
-        let hold_s1 = pair_arena.shards.lock_shard(1);
-        let t = scope.spawn(|| {
-            let _done = SignalOnDrop(&done);
-            set_shard(0);
-            pair_arena.alloc_pair([99u64].into_iter(), [99u64].into_iter(), 8)
-        });
-        let parked = wait_until(&done, || pair_arena.shards.steal_probes() > 0);
-        if parked {
-            set_shard(2);
-            pair_arena.pair_release(pairs[8].0, pairs[8].1);
-            for i in 0..5 {
-                assert!(pair_arena
-                    .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
-                    .is_some());
-            }
-            assert_eq!(pair_arena.shards.shard_pair_len(2, 0), 0);
-            assert_eq!(pair_arena.free_arrays[ARRAY_CLASSES].len(), 4);
-        }
-        drop(hold_s1);
-        (t.join().expect("pair waiter"), parked)
-    });
-    assert!(parked, "pair waiter did not park probing shard 1");
-    assert!(got_pair.is_some());
-    assert_eq!(pair_arena.free_arrays[ARRAY_CLASSES].len(), 3);
-
-    let slab = RunSlab::new(1);
-    let blank = Window {
-        block: NONE,
-        base: 0,
-        engine: NONE,
-        len: 0,
-        children: NONE,
-        partials: NONE,
-        forwards: NONE,
-    };
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
-    set_shard(1);
-    let r_gate = slab.alloc(0, ROOT, blank).expect("r_gate");
-    set_shard(2);
-    let runs: Vec<u32> = (0..9)
-        .map(|_| slab.alloc(0, ROOT, blank).expect("run"))
-        .collect();
-    slab.writer(r_gate).meta.lock().dead = true;
-    for &id in &runs {
-        slab.writer(id).meta.lock().dead = true;
-    }
-    slab.set_next_for_test((RUN_DIR * RUN_CHUNK) as u32);
-    set_shard(1);
-    slab.free_run(r_gate);
-    assert_eq!(slab.alloc(0, ROOT, blank), Some(r_gate));
-    set_shard(2);
-    for &id in &runs[..SHARD_CLASS_CAP] {
-        slab.free_run(id);
-    }
-    let _ = slab.shards.take_steal_probes();
-    let done = AtomicUsize::new(0);
-    let (got_run, parked) = std::thread::scope(|scope| {
-        let hold_s1 = slab.shards.lock_shard(1);
-        let t = scope.spawn(|| {
-            let _done = SignalOnDrop(&done);
-            set_shard(0);
-            slab.alloc(0, ROOT, blank)
-        });
-        let parked = wait_until(&done, || slab.shards.steal_probes() > 0);
-        if parked {
-            set_shard(2);
-            slab.free_run(runs[8]);
-            for _ in 0..5 {
-                assert!(slab.alloc(0, ROOT, blank).is_some());
-            }
-            assert_eq!(slab.shards.shard_free_len(2), 0);
-            assert_eq!(slab.free.len(), 4);
-        }
-        drop(hold_s1);
-        (t.join().expect("run waiter"), parked)
-    });
-    assert!(parked, "run waiter did not park probing shard 1");
-    assert!(got_run.is_some());
-    assert_eq!(slab.free.len(), 3);
-}
-
-#[test]
-fn shard_snapshots_hold_earlier_locks_and_never_double_count() {
-    let arena = WordArena::new();
-    set_shard(0);
-    let (p0, e0) = arena
-        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 8)
-        .expect("p0");
-    arena.pair_release(p0, e0);
-    let done = AtomicUsize::new(0);
-    let (fw, parked) = std::thread::scope(|scope| {
-        let hold_s1 = arena.shards.lock_shard(1);
-        let reader = scope.spawn(|| {
-            let _done = SignalOnDrop(&done);
-            arena.free_words()
-        });
-        let parked = wait_until(&done, || arena.shards.try_lock_shard(0).is_none());
-        drop(hold_s1);
-        (reader.join().expect("free_words reader"), parked)
-    });
-    assert!(parked, "free_words did not hold shard 0 across shard 1");
-    assert_eq!(fw, pair_words(0));
-
-    let pairs: Vec<(u32, u32)> = (0..10)
-        .map(|i| {
-            arena
-                .alloc_pair([i as u64].into_iter(), [i as u64].into_iter(), 8)
-                .expect("pool pair")
-        })
-        .collect();
-    let used_fixed = arena.used() as usize;
-    let done = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let w = scope.spawn(|| {
-            let _done = SignalOnDrop(&done);
-            let mut held = pairs;
-            for iter in 0..300usize {
-                set_shard((iter & 1) as u32);
-                for (b, e) in held.drain(..) {
-                    arena.pair_release(b, e);
-                }
-                set_shard(((iter + 1) & 1) as u32);
-                for i in 0..10u64 {
-                    held.push(
-                        arena
-                            .alloc_pair([i].into_iter(), [i].into_iter(), 8)
-                            .expect("reuse"),
-                    );
-                }
-            }
-            held
-        });
-        while done.load(Ordering::Acquire) == 0 {
-            assert!(arena.free_words() < used_fixed);
-        }
-        let _held = w.join().expect("churn");
-    });
-    assert_eq!(arena.used() as usize, used_fixed);
-
-    let slab = RunSlab::new(1);
-    let blank = Window {
-        block: NONE,
-        base: 0,
-        engine: NONE,
-        len: 0,
-        children: NONE,
-        partials: NONE,
-        forwards: NONE,
-    };
-    for id in 0..ROOT_SHARDS {
-        assert_eq!(slab.alloc_root(id), id);
-    }
-    set_shard(0);
-    let r0 = slab.alloc(0, ROOT, blank).expect("r0");
-    slab.writer(r0).meta.lock().dead = true;
-    slab.free_run(r0);
-    let done_free = AtomicUsize::new(0);
-    let done_alloc = AtomicUsize::new(0);
-    let (fc, fc_parked, alloc, alloc_parked) = std::thread::scope(|scope| {
-        let hold_s1 = slab.shards.lock_shard(1);
-        let r_free = scope.spawn(|| {
-            let _done = SignalOnDrop(&done_free);
-            slab.free_count()
-        });
-        let fc_parked = wait_until(&done_free, || slab.shards.try_lock_shard(0).is_none());
-        drop(hold_s1);
-        let fc = r_free.join().expect("free_count");
-
-        let hold_s1 = slab.shards.lock_shard(1);
-        let r_alloc = scope.spawn(|| {
-            let _done = SignalOnDrop(&done_alloc);
-            slab.allocated()
-        });
-        let alloc_parked = wait_until(&done_alloc, || slab.shards.try_lock_shard(0).is_none());
-        drop(hold_s1);
-        let alloc = r_alloc.join().expect("allocated");
-        (fc, fc_parked, alloc, alloc_parked)
-    });
-    assert!(fc_parked, "free_count did not hold shard 0 across shard 1");
-    assert!(
-        alloc_parked,
-        "allocated did not hold shard 0 across shard 1"
-    );
-    assert_eq!(fc, 1);
-    assert_eq!(alloc, ROOT_SHARDS as usize + 1);
-}
+mod internal_invariants;

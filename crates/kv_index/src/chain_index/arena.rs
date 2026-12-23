@@ -147,7 +147,8 @@ impl WordArena {
 
     /// Words sitting in free lists.
     pub(super) fn free_words(&self) -> usize {
-        let (cached, _guards) = self.shards.snapshot(|s| s.cached_words);
+        let g = self.shards.lock_init();
+        let cached = g.iter().flatten().fold(0, |n, s| n + s.cached_words);
         let arrays: usize = self.free_arrays[..ARRAY_CLASSES]
             .iter()
             .enumerate()
@@ -223,9 +224,9 @@ impl WordArena {
 
     pub(super) fn alloc_table(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
-        let table = match self.shards.take_table(class, &self.free_tables[class]) {
+        let table = match self.shards.take_table(class, &self.free_tables) {
             Some(table) => table,
-            None => self.bump(2 + 2 * slots)?,
+            None => self.bump_table(slots, class)?,
         };
         for word in self.words(table + 2, 2 * slots) {
             word.store(0, Ordering::Relaxed);
@@ -235,13 +236,19 @@ impl WordArena {
         Some(table)
     }
 
+    fn bump_table(&self, slots: usize, c: usize) -> Option<u32> {
+        let f = &self.free_tables;
+        self.bump(2 + 2 * slots)
+            .or_else(|| Some(self.shards.sweep(c..c + 1, f, true)?.1))
+    }
+
     pub(super) fn free_table(&self, table: u32) {
         if table == NONE {
             return;
         }
-        let class = table_class(self.table_slots(table));
-        self.shards
-            .put_table(class, table, &self.free_tables[class]);
+        let c = table_class(self.table_slots(table));
+        let b = (c < SMALL_TABLE_CLASSES).then_some(SMALL_ARRAY_CLASSES + c);
+        self.shards.put(b, table, &self.free_tables[c]);
     }
 
     #[inline]
@@ -580,9 +587,9 @@ impl WordArena {
 
     pub(super) fn alloc_forwards(&self, slots: usize) -> Option<u32> {
         let class = table_class(slots);
-        let table = match self.shards.take_table(class, &self.free_tables[class]) {
+        let table = match self.shards.take_table(class, &self.free_tables) {
             Some(table) => table,
-            None => self.bump(2 + 2 * slots)?,
+            None => self.bump_table(slots, class)?,
         };
         self.word(table + 1).store(0, Ordering::Relaxed);
         self.word(table).store(slots as u64, Ordering::Release);

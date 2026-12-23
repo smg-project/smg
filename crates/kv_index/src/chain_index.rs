@@ -399,7 +399,22 @@ impl ChainIndex {
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
         for id in 0..ROOT_SHARDS {
-            let root = slab.alloc_root(id);
+            #[expect(clippy::expect_used, reason = "a fresh slab has room for its roots")]
+            let root = slab
+                .alloc(
+                    0,
+                    id,
+                    Window {
+                        block: NONE,
+                        base: 0,
+                        engine: NONE,
+                        len: 0,
+                        children: NONE,
+                        partials: NONE,
+                        forwards: NONE,
+                    },
+                )
+                .expect("a fresh slab has room for its roots");
             debug_assert_eq!(root, id);
         }
         let child_keys = RandomState::new();
@@ -1187,29 +1202,31 @@ impl ChainIndex {
     }
 
     /// The caller holds the run's lock, and the run must be an uncovered leaf.
-    fn unlink_locked(&self, run_id: u32, meta: &mut RunMeta, freed: &mut FreedRuns) {
+    fn unlink_locked(&self, mut run_id: u32, meta: &mut RunMeta, freed: &mut FreedRuns) {
         if is_root(run_id) || meta.dead {
             return;
         }
-        let writer = self.slab.writer(run_id);
+        let mut held = None;
         loop {
+            let writer = self.slab.writer(run_id);
             let parent_id = writer.parent.load(Ordering::Acquire);
             let (parent, parent_writer, parent_coverage) =
                 self.slab.run_writer_and_coverage(parent_id);
             // Child-then-parent is the only order in which two run locks are ever held. A split
             // of the parent may have re-parented this run while we waited; check and retry.
-            let mut parent_meta = parent_writer.meta.lock();
+            let parent_meta = parent_writer.meta.lock();
             if writer.parent.load(Ordering::Acquire) != parent_id {
                 continue;
             }
             self.unlink_child(parent_id, parent, parent_writer, run_id);
-            self.kill(run_id, meta);
+            self.kill(run_id, held.as_deref_mut().unwrap_or(meta));
             freed.push(run_id);
             if !is_root(parent_id)
                 && parent.children.load(Ordering::Relaxed) == NONE
                 && !self.has_holders(parent, parent_coverage)
             {
-                self.unlink_locked(parent_id, &mut parent_meta, freed);
+                (run_id, held) = (parent_id, Some(parent_meta));
+                continue;
             }
             return;
         }
@@ -1869,33 +1886,41 @@ impl ChainIndex {
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
         let mut work: Vec<Removal> = Vec::new();
+        let mut defer: Vec<Removal> = Vec::new();
         let mut freed = FreedRuns::Empty;
         let mut forgot = false;
         for &(first, same) in groups.as_slice().iter().rev() {
             offsets.clear();
             offsets.push(first.offset);
             offsets.extend(same.iter().map(|at| at.offset));
-            forgot |=
-                self.remove_from_run(worker, first.run, None, &mut offsets, &mut work, &mut freed);
+            let (r, d) = ((first.run, None), Some(&mut defer));
+            forgot |= self.remove_from_run(worker, r, &mut offsets, &mut work, d, &mut freed);
             self.recycle(&mut freed);
             if !work.is_empty() {
-                forgot |= self.drain_forwarded(worker, &mut work, &mut freed);
+                forgot |= self.drain_forwarded(worker, &mut work, Some(&mut defer), &mut freed);
             }
         }
+        forgot |= !defer.is_empty() && self.drain_forwarded(worker, &mut defer, None, &mut freed);
         forgot
     }
 
     #[cold]
     #[inline(never)]
-    fn drain_forwarded(&self, worker: u32, work: &mut Vec<Removal>, freed: &mut FreedRuns) -> bool {
+    fn drain_forwarded(
+        &self,
+        worker: u32,
+        work: &mut Vec<Removal>,
+        mut defer: Option<&mut Vec<Removal>>,
+        freed: &mut FreedRuns,
+    ) -> bool {
         let mut forgot = false;
         while let Some(mut removal) = work.pop() {
             forgot |= self.remove_from_run(
                 worker,
-                removal.run,
-                removal.generation,
+                (removal.run, removal.generation),
                 &mut removal.offsets,
                 work,
+                defer.as_deref_mut(),
                 freed,
             );
             self.recycle(freed);
@@ -1906,10 +1931,10 @@ impl ChainIndex {
     fn remove_from_run(
         &self,
         worker: u32,
-        run_id: u32,
-        generation: Option<u32>,
+        (run_id, generation): (u32, Option<u32>),
         offsets: &mut Vec<u32>,
         work: &mut Vec<Removal>,
+        defer: Option<&mut Vec<Removal>>,
         freed: &mut FreedRuns,
     ) -> bool {
         if run_id == GONE {
@@ -1932,8 +1957,22 @@ impl ChainIndex {
         if current.held(state.len) == 0 {
             return false;
         }
-        let (forgot, has_holders) =
-            self.remove_ranges(worker, run_id, state, current, &mut meta, offsets);
+        let target = (run_id, defer.is_some());
+        let res = self.remove_ranges(worker, target, state, current, &mut meta, offsets);
+        let (forgot, has_holders) = match res {
+            Ok(done) => done,
+            Err((forgot, cut)) => {
+                if let Some(d) = defer {
+                    let (run, offsets) = (run_id, offsets[..cut].to_vec());
+                    d.push(Removal {
+                        run,
+                        generation,
+                        offsets,
+                    });
+                }
+                return forgot;
+            }
+        };
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, &mut meta, freed);
         }
@@ -1943,12 +1982,12 @@ impl ChainIndex {
     fn remove_ranges(
         &self,
         worker: u32,
-        run_id: u32,
+        (run_id, defer): (u32, bool),
         state: RunState<'_>,
         current: Holding,
         meta: &mut RunMeta,
         offsets: &mut [u32],
-    ) -> (bool, bool) {
+    ) -> Result<(bool, bool), (bool, usize)> {
         offsets.sort_unstable();
         let mut held = current.held(state.len);
         // Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits
@@ -1975,6 +2014,10 @@ impl ChainIndex {
                 if self.split_locked(run_id, meta, end).is_ok() {
                     self.count_split(SplitCause::Hole);
                     known = None;
+                } else if defer {
+                    let cut = offsets.partition_point(|&o| (o as usize) <= high);
+                    self.cap_prefix_holders(run_id, state.run, meta, live_partials);
+                    return Err((forgot, cut));
                 } else {
                     end = held;
                     forgot = true;
@@ -2005,7 +2048,7 @@ impl ChainIndex {
             }
         }
         self.cap_prefix_holders(run_id, state.run, meta, live_partials);
-        (forgot, has_holders)
+        Ok((forgot, has_holders))
     }
 
     /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
@@ -2176,13 +2219,12 @@ impl ChainIndex {
     }
 
     pub fn stats(&self) -> ChainIndexStats {
-        let (runs_free, allocated) = (self.slab.free_count(), self.slab.allocated());
-        let arena_free_bytes = self.arena.free_words() * size_of::<AtomicU64>();
+        let allocated = self.slab.allocated();
         let mut stats = ChainIndexStats {
             runs_allocated: allocated,
-            runs_free,
+            runs_free: self.slab.free_count(),
             arena_bytes: self.arena.used() as usize * size_of::<AtomicU64>(),
-            arena_free_bytes,
+            arena_free_bytes: self.arena.free_words() * size_of::<AtomicU64>(),
             arena_chunk_bytes: self.arena.chunk_bytes(),
             header_bytes: allocated
                 * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>()),
