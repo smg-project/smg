@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{atomic::AtomicBool, mpsc, Barrier},
     thread::{self, LocalKey},
     time::{Duration, Instant},
@@ -5847,6 +5847,7 @@ thread_local! {
     static BEFORE_CLONE_START_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_CLONE_CHILD_HOOK: Hook = const { Hook::new(None) };
     static AFTER_CLONE_GRAFT_HOOK: Hook<MutHook> = const { Hook::new(None) };
+    static CLONE_PARENT_PROBES: Cell<usize> = const { Cell::new(0) };
 }
 
 fn fire_hook(when: bool, cell: &'static LocalKey<Hook>) {
@@ -5912,6 +5913,10 @@ pub(super) fn on_clone_child(when: bool) {
 
 pub(super) fn on_clone_done(when: bool) {
     fire_mut_hook(when, &AFTER_CLONE_GRAFT_HOOK);
+}
+
+pub(super) fn on_clone_probe() {
+    CLONE_PARENT_PROBES.set(CLONE_PARENT_PROBES.get() + 1);
 }
 
 struct ClearExtendHookOnDrop;
@@ -7350,7 +7355,15 @@ fn merge_nodes_lazy_filter_handles_wide_merge_and_deep_static_gaps() {
             });
         }
 
+        CLONE_PARENT_PROBES.set(0);
         local.merge_tree(&remote);
+
+        let probes = CLONE_PARENT_PROBES.get();
+        assert!(
+            (64..=128).contains(&probes),
+            "wide merge must probe parent linearly (expected 64..=128, got {probes})"
+        );
+        assert_eq!(probes, 64);
 
         assert!(local_p.children.get(&'!').is_none());
         assert_eq!(local_p.children.len(), 63);
@@ -7410,6 +7423,99 @@ fn merge_nodes_lazy_filter_handles_wide_merge_and_deep_static_gaps() {
         assert_eq!(res.matched_char_count, 2);
         assert_eq!(res.tenant.as_ref(), "t2");
         assert!(local_ab.children.is_empty());
+        assert_tenant_counts_match(&local);
+        local.remove_tenant_all(&t2);
+        assert!(local.root.children.is_empty());
+        assert_eq!(local.total_char_size(), 0);
+    }
+}
+
+#[test]
+fn merge_nodes_prunes_preexisting_tenantless_chain_under_parent() {
+    let t1: TenantId = Arc::from("t1");
+    let t2: TenantId = Arc::from("t2");
+
+    // Pre-existing linked tenantless chain on remote must be rejected even when `lost` sees 0 tenants.
+    {
+        let local = Arc::new(Tree::new());
+        let remote = Tree::new();
+
+        remote.insert_text("ab", "t1");
+        remote.insert_text("abcd", "t1");
+        remote.insert_text("abcdef", "t1");
+        remote.insert_text("abcdefgh", "t1");
+        remote.insert_text("ab", "t1");
+        remote.evict_by_tenant(&t1, 4 + 2 * NODE_WEIGHT);
+        remote.evict_by_tenant(&t1, 2 + NODE_WEIGHT);
+
+        let r_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
+        let r_cd = Arc::clone(r_ab.children.get(&'c').unwrap().value());
+        let r_ef = Arc::clone(r_cd.children.get(&'e').unwrap().value());
+        let r_gh = Arc::clone(r_ef.children.get(&'g').unwrap().value());
+        assert!(r_ab.tenant_last_access_time.contains_key("t1"));
+        assert!(r_cd.tenant_last_access_time.is_empty());
+        assert!(r_ef.tenant_last_access_time.is_empty());
+        assert!(r_gh.tenant_last_access_time.is_empty());
+
+        local.insert_text("ab", "t1");
+        local.insert_text("ab", "t2");
+        let local_ab = Arc::clone(local.root.children.get(&'a').unwrap().value());
+
+        let _clear = ClearExtendHookOnDrop;
+        {
+            let local = Arc::clone(&local);
+            let local_ab = Arc::clone(&local_ab);
+            BEFORE_CLONE_START_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    local.evict_tenant_by_size(2 + NODE_WEIGHT);
+                    assert!(!local_ab.tenant_last_access_time.contains_key("t1"));
+                }));
+            });
+        }
+
+        CLONE_PARENT_PROBES.set(0);
+        local.merge_tree(&remote);
+
+        assert_eq!(CLONE_PARENT_PROBES.get(), 0);
+        let res = local.match_prefix_with_counts("abcdefgh");
+        assert_eq!(res.matched_char_count, 2);
+        assert_eq!(res.tenant.as_ref(), "t2");
+        assert!(local_ab.children.is_empty());
+        assert_tenant_counts_match(&local);
+        local.remove_tenant_all(&t2);
+        assert!(local.root.children.is_empty());
+        assert_eq!(local.total_char_size(), 0);
+    }
+
+    // Tenantless tail below a live cloned edge must also prune bottom-up when no tenant is filtered.
+    {
+        let local = Tree::new();
+        let remote = Tree::new();
+
+        remote.insert_text("ab", "t2");
+        remote.insert_text("abcd", "t2");
+        remote.insert_text("abcdef", "t1");
+        remote.insert_text("abcdefgh", "t1");
+        remote.evict_by_tenant(&t1, 0);
+
+        let r_ab = Arc::clone(remote.root.children.get(&'a').unwrap().value());
+        let r_cd = Arc::clone(r_ab.children.get(&'c').unwrap().value());
+        let r_ef = Arc::clone(r_cd.children.get(&'e').unwrap().value());
+        let r_gh = Arc::clone(r_ef.children.get(&'g').unwrap().value());
+        assert!(r_cd.tenant_last_access_time.contains_key("t2"));
+        assert!(r_ef.tenant_last_access_time.is_empty());
+        assert!(r_gh.tenant_last_access_time.is_empty());
+
+        local.insert_text("ab", "t2");
+        let local_ab = Arc::clone(local.root.children.get(&'a').unwrap().value());
+
+        local.merge_tree(&remote);
+
+        let res = local.match_prefix_with_counts("abcdefgh");
+        assert_eq!(res.matched_char_count, 4);
+        assert_eq!(res.tenant.as_ref(), "t2");
+        let local_cd = Arc::clone(local_ab.children.get(&'c').unwrap().value());
+        assert!(local_cd.children.is_empty());
         assert_tenant_counts_match(&local);
         local.remove_tenant_all(&t2);
         assert!(local.root.children.is_empty());

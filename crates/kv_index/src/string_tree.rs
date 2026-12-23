@@ -2817,9 +2817,10 @@ impl Tree {
             let mut lost = lost.borrow_mut();
             for (tenant_id, &epoch) in &node.tenants {
                 if pf.is_some()
-                    && *lost
-                        .entry(TenantKey::clone(tenant_id))
-                        .or_insert_with(|| lost_on_parent(pf, tenant_id))
+                    && *lost.entry(TenantKey::clone(tenant_id)).or_insert_with(|| {
+                        hook!(on_clone_probe);
+                        lost_on_parent(pf, tenant_id)
+                    })
                 {
                     continue;
                 }
@@ -2857,13 +2858,10 @@ impl Tree {
                 stack.push((child_idx, dst_child));
             }
         }
-        let filtered = lost.into_inner().into_values().any(|v| v);
-        if filtered {
-            for (p, k, _) in edges.into_iter().rev().filter(|(_, _, c)| c.is_empty()) {
-                p.children.remove(&k);
-            }
+        for (p, k, _) in edges.into_iter().rev().filter(|(_, _, c)| c.is_empty()) {
+            p.children.remove(&k);
         }
-        (!filtered || !root_clone.is_empty()).then_some((root_clone, deltas))
+        (pf.is_none() || !root_clone.is_empty()).then_some((root_clone, deltas))
     }
 }
 
