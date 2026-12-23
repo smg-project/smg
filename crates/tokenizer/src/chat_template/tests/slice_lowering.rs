@@ -126,6 +126,18 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         let want = render_with(tmpl, &msgs, false);
         assert_eq!(got, want, "parity mismatch on {name}");
         if did_rewrite {
+            let state = ChatTemplateState::new(Some(tmpl.to_owned())).unwrap();
+            let compiled = state
+                .env
+                .as_ref()
+                .unwrap()
+                .get_template("chat")
+                .unwrap()
+                .source();
+            assert!(
+                compiled.contains("| list)"),
+                "{name}: compiled template fell back to unlowered source: {compiled}"
+            );
             rewritten_ok += 1;
         } else {
             untouched_ok += 1;
@@ -146,10 +158,26 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         render_with(gen_overwrite, &msgs, false)
     );
 
-    // Confirm `macro` defined before `set` rewrites and compiles with `(messages[1:] | list)`.
+    // Confirm `macro` defined before `set` compiles with `(messages[1:] | list)` and renders roles.
     let pre_macro = cases[56].1;
-    let pre_macro_lowered = materialize_indexed_slices(pre_macro).expect("pre-set macro rewrites");
-    assert!(pre_macro_lowered.contains("(messages[1:] | list)"));
+    let pre_macro_state = ChatTemplateState::new(Some(pre_macro.to_owned())).unwrap();
+    let pre_macro_compiled = pre_macro_state
+        .env
+        .as_ref()
+        .unwrap()
+        .get_template("chat")
+        .unwrap()
+        .source();
+    assert!(
+        pre_macro_compiled.contains("(messages[1:] | list)"),
+        "pre-set macro must compile with rewrite: {pre_macro_compiled}"
+    );
+    assert_eq!(
+        pre_macro_state
+            .apply(&msgs, ChatTemplateParams::default())
+            .unwrap(),
+        "usertoolassistantuser"
+    );
 
     // Confirm engine scoping on cases 49 & 50: inner `set` inside `for`/`macro` does not rebind
     // outer `v`, so rendered output keeps only `messages[1:]` (omitting `system`).
@@ -647,6 +675,18 @@ fn ast_kinds_and_binding_targets_fail_closed() {
             "parity mismatch on {name}"
         );
         if did_rewrite {
+            let state = ChatTemplateState::new(Some(tmpl.clone())).unwrap();
+            let compiled = state
+                .env
+                .as_ref()
+                .unwrap()
+                .get_template("chat")
+                .unwrap()
+                .source();
+            assert!(
+                compiled.contains("| list)"),
+                "{name}: compiled template fell back to unlowered source: {compiled}"
+            );
             rewritten += 1;
         } else {
             untouched += 1;
