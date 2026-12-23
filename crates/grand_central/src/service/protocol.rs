@@ -29,6 +29,9 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// listener accepts.
 pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
+/// Most worker URLs accepted in a single `FlushWorkerCache` call.
+pub const MAX_FLUSH_WORKERS: usize = 4_096;
+
 #[cfg(any(feature = "follower", feature = "controller"))]
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "/", env!("GRAND_CENTRAL_BUILD"));
 

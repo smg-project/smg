@@ -163,3 +163,54 @@ fn a_draw_that_claims_and_sheds_gives_its_keys_room_back_under_no_ttl() {
         assert_eq!(engine.sessions().len(), held, "{site}");
     }
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn an_unfiltered_round_robin_fresh_session_claims_via_bounded_draw_and_skips_unhealthy_rows() {
+    let profile = Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = session_engine_of(profile, SESSIONS);
+    let mut fixed = pool_of(32, |_| false);
+    fixed[4].health.healthy = false;
+    let word = AtomicU64::new(3);
+    let pool = PoolFacts {
+        word: Some(&word),
+        ..PoolFacts::default()
+    };
+    let facts = RequestFacts {
+        session_key: Identity::hashed(41),
+        now_micros: 500,
+        ..request(0)
+    };
+    let drawn = engine
+        .drawn_for(&facts, &pool, fixed.len())
+        .expect("a draw that claims");
+    let mut rows = vec![Candidate::default(); fixed.len()];
+    let mut reads = 0u32;
+    let decision = engine.decide_claimed(
+        drawn,
+        &facts,
+        &pool,
+        &fixed,
+        &mut rows,
+        &mut |head: &Candidate, row: &mut Candidate| {
+            reads += 1;
+            *row = *head;
+        },
+        &Constraints::default(),
+        &mut Scratch::new(),
+    );
+    let decision =
+        decision.expect("unfiltered round-robin fresh session must stay on bounded draw");
+    assert_eq!(positions(&decision), vec![3, 5, 6, 7]);
+    assert!(
+        reads <= 5,
+        "expected bounded draw reads (<= 5 of 32), got {reads}"
+    );
+    let pick = decision.pick().expect("a pick");
+    assert_eq!(pick.session_verdict, SessionVerdict::Claimed(fixed[3].id));
+}
