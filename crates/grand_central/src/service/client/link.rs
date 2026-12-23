@@ -150,7 +150,7 @@ async fn dial_extra_stub(
     shared: &Arc<Shared>,
     deadline: Instant,
 ) -> Result<Option<Stub>, Error> {
-    if decide_streams(welcome) <= 1 {
+    if decide_streams(welcome) <= 1 || deadline <= Instant::now() {
         return Ok(None);
     }
     let left = || deadline.saturating_duration_since(Instant::now());
@@ -275,7 +275,7 @@ impl Link {
         }
         // Kept now: a first decide stream that fails to open starts no session.
         shared.welcomed(session, term, gateways, &welcome.hashing);
-        let deadline = Instant::now() + ANSWER_WAIT;
+        let deadline = shared.extra_deadline(Instant::now());
         let (request, queued) = mpsc::unbounded_channel();
         let requests = shared.decide_requests(session, queued);
         let (first, extra_stub) = tokio::try_join!(
@@ -631,11 +631,15 @@ impl Provisional {
     }
 }
 
+/// A closed session's aggregate window: until `drain_until` passes, `window_limit` keeps its floor
+/// on let-go and unfiled tickets and `turn_limit` adds `limit` as replay room over `open_window`.
 #[derive(Clone, Copy, Debug)]
 struct PrevWindow {
     limit: usize,
-    accept_until: Instant,
-    drain_until: Instant,
+    // `(accept_until, drain_until)`, `None` while negotiating so a slow dial never drops `limit`.
+    // `start` sets both to `now + DISPATCH_TTL`; turns before `accept_until` extend `drain_until`
+    // to `now + DISPATCH_TTL` (at most `start + 2 * DISPATCH_TTL`).
+    deadlines: Option<(Instant, Instant)>,
 }
 
 #[derive(Debug)]
@@ -667,7 +671,9 @@ struct State {
     paged: bool,
     unpaged: bool,
     tickets: FxHashMap<u64, Filed>,
-    unfiled: VecDeque<(u64, Instant)>,
+    unfiled: VecDeque<(u64, u64, Instant)>,
+    unfiled_ids: FxHashMap<u64, u64>,
+    unfiled_seq: u64,
     unfiled_until: Option<(usize, Instant)>,
     turned: FxHashMap<u64, Instant>,
     gone: VecDeque<(u64, u64)>,
@@ -849,29 +855,52 @@ impl State {
         lanes.saturating_mul(window.max(TURNS)).min(UNANSWERED)
     }
 
+    fn prev_limit(&self, now: Instant) -> usize {
+        self.prev_window
+            .filter(|p| p.deadlines.is_none_or(|(_, d)| d > now))
+            .map_or(0, |p| p.limit)
+    }
+
     fn window_limit(&self, now: Instant) -> usize {
-        let prev = self
-            .prev_window
-            .map_or(0, |p| if p.drain_until > now { p.limit } else { 0 });
-        self.open_window().max(prev)
+        self.open_window().max(self.prev_limit(now))
     }
 
     fn turn_limit(&self, now: Instant) -> usize {
-        let w = self.window_limit(now);
+        let (open, prev) = (self.open_window(), self.prev_limit(now));
         let unfiled = match self.unfiled_until {
-            Some((cap, end)) if end > now => cap.max(w).max(self.unfiled.len()),
-            _ => self.unfiled.len(),
+            Some((cap, end)) if end > now => cap.max(open.max(prev)).max(self.unfiled_ids.len()),
+            _ => self.unfiled_ids.len(),
         };
-        w.max(self.open_window().saturating_add(unfiled))
+        open.saturating_add(prev)
+            .saturating_add(unfiled)
             .min(UNANSWERED)
     }
 
-    fn prune_turned(&mut self, now: Instant) {
-        self.prev_window = self.prev_window.filter(|p| p.drain_until > now);
-        self.unfiled_until = self.unfiled_until.filter(|&(_, end)| end > now);
-        while self.unfiled.front().is_some_and(|(_, end)| *end <= now) {
+    fn prune_unfiled(&mut self, now: Instant) {
+        while let Some(&(seq, id, end)) = self.unfiled.front() {
+            let live = self.unfiled_ids.get(&id) == Some(&seq);
+            if live && end > now {
+                break;
+            }
             self.unfiled.pop_front();
+            if live {
+                self.unfiled_ids.remove(&id);
+            }
         }
+    }
+
+    fn drop_unfiled(&mut self, id: u64) {
+        if self.unfiled_ids.remove(&id).is_some() && self.unfiled_ids.is_empty() {
+            self.unfiled.clear();
+        }
+    }
+
+    fn prune_turned(&mut self, now: Instant) {
+        self.prev_window = self
+            .prev_window
+            .filter(|p| p.deadlines.is_none_or(|(_, d)| d > now));
+        self.unfiled_until = self.unfiled_until.filter(|&(_, end)| end > now);
+        self.prune_unfiled(now);
         self.turned
             .retain(|_, came| now.saturating_duration_since(*came) < DISPATCH_TTL);
     }
@@ -879,13 +908,11 @@ impl State {
     fn retire_obsolete_turns(&mut self, now: Instant) {
         self.prune_turned(now);
         if let Some(prev) = &mut self.prev_window {
-            let end = now + DISPATCH_TTL;
-            prev.accept_until = end;
-            prev.drain_until = prev.drain_until.max(end);
+            prev.deadlines = Some((now + DISPATCH_TTL, now + DISPATCH_TTL));
         }
         if self.unfiled_until.is_none() && !self.turned.is_empty() {
-            let keep: rustc_hash::FxHashSet<u64> = self.unfiled.iter().map(|(id, _)| *id).collect();
-            self.turned.retain(|id, _| keep.contains(id));
+            self.turned
+                .retain(|id, _| self.unfiled_ids.contains_key(id));
         }
     }
 
@@ -910,12 +937,9 @@ impl State {
             }
             self.turned.insert(id, now);
         }
-        if let Some(prev) = self.prev_window {
-            if now < prev.accept_until && self.turned.len() >= self.open_window() {
-                self.prev_window = Some(PrevWindow {
-                    drain_until: prev.drain_until.max(now + DISPATCH_TTL),
-                    ..prev
-                });
+        if let Some(prev) = self.prev_window.as_mut() {
+            if let Some((_, drain)) = prev.deadlines.as_mut().filter(|(a, _)| now < *a) {
+                *drain = (*drain).max(now + DISPATCH_TTL);
             }
         }
         true
@@ -975,29 +999,35 @@ impl State {
     /// An asker was handed a queue under the ticket `id`: until `until`, a filed waiter or its
     /// letting go, no hello says it states all, which would have the controller drop the ticket.
     fn answered(&mut self, id: u64, until: Instant, now: Instant) {
-        while self.unfiled.front().is_some_and(|(_, end)| *end <= now) {
-            self.unfiled.pop_front();
-        }
+        self.prune_unfiled(now);
         if self.tickets.contains_key(&id) {
             return;
         }
+        let before = self.unfiled_ids.len();
+        self.unfiled_ids.remove(&id);
         let limit = self.window_limit(now);
-        if self.unfiled.len() >= limit {
+        if self.unfiled_ids.len() >= limit {
             let active = self.unfiled_until.filter(|&(_, end)| end > now);
-            let cap = active
-                .map_or(0, |(cap, _)| cap)
-                .max(limit)
-                .max(self.unfiled.len());
+            let cap = active.map_or(0, |(cap, _)| cap).max(limit).max(before);
             let mut end = active.map(|(_, end)| end);
-            while self.unfiled.len() >= limit {
-                let Some((_, oldest)) = self.unfiled.pop_front() else {
+            while self.unfiled_ids.len() >= limit {
+                let Some((old_seq, old_id, oldest)) = self.unfiled.pop_front() else {
                     break;
                 };
-                end = end.max(Some(oldest));
+                if self.unfiled_ids.get(&old_id) == Some(&old_seq) {
+                    self.unfiled_ids.remove(&old_id);
+                    end = end.max(Some(oldest));
+                }
             }
             self.unfiled_until = end.filter(|&end| end > now).map(|end| (cap, end));
         }
-        self.unfiled.push_back((id, until));
+        self.unfiled_seq += 1;
+        self.unfiled_ids.insert(id, self.unfiled_seq);
+        self.unfiled.push_back((self.unfiled_seq, id, until));
+        if self.unfiled.len() > 2 * self.unfiled_ids.len() {
+            self.unfiled
+                .retain(|(s, k, _)| self.unfiled_ids.get(k) == Some(s));
+        }
     }
 
     /// Takes the open session's queues and waiters for the caller to drop outside the lock.
@@ -1007,12 +1037,10 @@ impl State {
         self.sync_current();
         #[cfg(test)]
         tests::run_at_the_close();
-        let now = Instant::now();
-        let end = now + DISPATCH_TTL;
+        let limit = prev.max(self.prev_limit(Instant::now()));
         self.prev_window = Some(PrevWindow {
-            limit: self.window_limit(now).max(prev),
-            accept_until: end,
-            drain_until: end,
+            limit,
+            deadlines: None,
         });
         self.hand_back(open.unread.as_mut(), &mut open.retired);
         self.refused(&why);
@@ -1264,9 +1292,15 @@ impl State {
             }
             keep
         });
-        self.unfiled.retain(|(_, end)| *end > now);
+        self.unfiled.retain(|(seq, id, end)| {
+            let live = self.unfiled_ids.get(id) == Some(seq);
+            if live && *end <= now {
+                self.unfiled_ids.remove(id);
+            }
+            live && *end > now
+        });
         self.unfiled_until = self.unfiled_until.filter(|&(_, end)| end > now);
-        let none_unfiled = self.unfiled.is_empty() && self.unfiled_until.is_none();
+        let none_unfiled = self.unfiled_ids.is_empty() && self.unfiled_until.is_none();
         let no_ticket = self.tickets.is_empty() && none_unfiled;
         let own = &self.leases;
         let listed = |(&lease, decode): (&u64, &Decode)| {
@@ -1324,8 +1358,7 @@ impl Open {
     }
 
     fn pick_lane(&self, print: u64) -> Option<usize> {
-        let n = self.lanes.len();
-        let home = lane_of(print, n);
+        let (n, home) = (self.lanes.len(), lane_of(print, self.lanes.len()));
         (0..n)
             .map(|o| (home + o) % n)
             .find(|&i| self.lanes[i].credit > 0)

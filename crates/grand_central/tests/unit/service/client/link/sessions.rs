@@ -643,24 +643,38 @@ fn decide_streams_clamps_advertised_cap() {
     assert_eq!(lane_of(print, 1), 0);
 }
 
-#[tokio::test]
-async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
-    let link = Link::idle();
-    let shared = &link.shared;
+struct LaneSession {
+    number: u64,
+    reports: Pin<Box<dyn Stream<Item = GatewayFrame>>>,
+    controller: mpsc::UnboundedSender<Result<ControllerFrame, Status>>,
+    answer_txs: Vec<mpsc::UnboundedSender<Result<DecideAnswer, Status>>>,
+    req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>>,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl LaneSession {
+    async fn end(self) {
+        drop((self.controller, self.answer_txs));
+        Peer::readers_end(self.readers).await;
+        drop(self.req_streams);
+    }
+}
+
+fn start_lanes(shared: &Arc<Shared>, lanes: usize, window: u32, base_term: u64) -> LaneSession {
     let (report, reports) = mpsc::channel(FRAME_QUEUE);
     let (controller, session) = mpsc::unbounded_channel();
     let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
     let number = seat.session();
     let first = shared.hello(GATEWAY, floor, 3);
-    let _reports = Box::pin(shared.session_frames(number, first, reports));
-    let mut told = welcome(16, Duration::ZERO);
-    told.max_decide_streams = 256;
-    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
-
-    let mut req_streams = Vec::new();
+    let reports = Box::pin(shared.session_frames(number, first, reports));
+    let mut told = welcome(window, Duration::ZERO);
+    told.protocol = 3;
+    told.max_decide_streams = if lanes > 1 { 256 } else { 1 };
+    shared.welcomed(number, base_term, Some(0), &[]);
+    let mut req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>> = Vec::new();
     let mut answer_txs = Vec::new();
     let mut decides = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..lanes {
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (ans_tx, ans_rx) = mpsc::unbounded_channel();
         req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
@@ -671,14 +685,39 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
         .start(
             number,
             told,
-            WELCOME_TERM,
+            base_term,
             UnboundedReceiverStream::new(session),
             decides,
             None,
         )
-        .expect("striped session starts");
-    assert_eq!(readers.len(), 5);
+        .expect("session starts");
     drop(seat);
+    LaneSession {
+        number,
+        reports,
+        controller,
+        answer_txs,
+        req_streams,
+        readers,
+    }
+}
+
+fn read_turns(shared: &Arc<Shared>, session: u64, term: u64, tickets: Vec<u64>) {
+    shared.read_session(
+        session,
+        ControllerFrame {
+            term,
+            frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
+            ..ControllerFrame::default()
+        },
+    );
+}
+
+#[tokio::test]
+async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
+    let link = Link::idle();
+    let mut s = start_lanes(&link.shared, 4, 16, WELCOME_TERM);
+    assert_eq!(s.readers.len(), 5);
 
     let mut asks = Vec::new();
     for id in [1, 5, 2, 6, 3, 7, 4, 8u8] {
@@ -689,7 +728,7 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
 
     let mut seen_per_lane = [0usize; 4];
     let mut lane_of_id = FxHashMap::default();
-    for (lane, stream) in req_streams.iter_mut().enumerate() {
+    for (lane, stream) in s.req_streams.iter_mut().enumerate() {
         while let Poll::Ready(Some(req)) = poll(pin!(stream.next())) {
             let id = req.request_id[0];
             let print = fingerprint(&[id]);
@@ -716,7 +755,7 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
         Err(DecisionUnavailable::NoCredit)
     ));
 
-    for (lane, stream) in req_streams.iter_mut().enumerate() {
+    for (lane, stream) in s.req_streams.iter_mut().enumerate() {
         while let Poll::Ready(Some(req)) = poll(pin!(stream.next())) {
             seen_per_lane[lane] += 1;
             lane_of_id.insert(req.request_id[0], lane);
@@ -725,7 +764,7 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
     assert_eq!(seen_per_lane, [16, 16, 16, 16]);
     assert_eq!(lane_of_id.len(), 64);
 
-    answer_txs[2]
+    s.answer_txs[2]
         .send(Ok(DecideAnswer {
             request_id: Vec::new(),
             term: WELCOME_TERM + 1,
@@ -745,11 +784,11 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
         .expect("an id whose home lane wraps onto lane 2");
     let mut spilled = Box::pin(link.ask(request(spill_id), WAIT));
     assert!(poll(spilled.as_mut()).is_pending());
-    let routed = within(req_streams[2].next())
+    let routed = within(s.req_streams[2].next())
         .await
         .expect("spilled onto lane 2");
     assert_eq!(routed.request_id, [spill_id]);
-    answer_txs[2]
+    s.answer_txs[2]
         .send(Ok(DecideAnswer {
             request_id: vec![spill_id],
             term: WELCOME_TERM + 1,
@@ -760,14 +799,12 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
     let (dec, _) = within(spilled).await.expect("spilled ask answered");
     assert_eq!(dec.leases[0].id, 99);
 
-    let last = answer_txs.pop().expect("lane 3 sender");
+    let last = s.answer_txs.pop().expect("lane 3 sender");
     closes(&link, || drop(last)).await;
     for fut in asks {
         assert!(matches!(within(fut).await, Err(DecisionUnavailable::Ended)));
     }
-    Peer::readers_end(readers).await;
-    drop(controller);
-    drop(answer_txs);
+    s.end().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -869,38 +906,7 @@ fn holding_engine() -> &'static InProcess {
 async fn striped_total_credit_has_room_and_file_waiter_for_credit_wake_waiters() {
     let link = Link::idle();
     let shared = &link.shared;
-    let (report, reports) = mpsc::channel(FRAME_QUEUE);
-    let (controller, session) = mpsc::unbounded_channel();
-    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
-    let number = seat.session();
-    let first = shared.hello(GATEWAY, floor, 3);
-    let _reports = Box::pin(shared.session_frames(number, first, reports));
-    let mut told = welcome(0, Duration::ZERO);
-    told.protocol = 3;
-    told.max_decide_streams = 256;
-    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
-
-    let mut req_streams = Vec::new();
-    let mut answer_txs = Vec::new();
-    let mut decides = Vec::new();
-    for _ in 0..4 {
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
-        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
-        answer_txs.push(ans_tx);
-        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
-    }
-    let readers = shared
-        .start(
-            number,
-            told,
-            WELCOME_TERM,
-            UnboundedReceiverStream::new(session),
-            decides,
-            None,
-        )
-        .expect("striped session starts");
-    drop(seat);
+    let s = start_lanes(shared, 4, 0, WELCOME_TERM);
 
     let total_credit = || shared.state().open.as_ref().expect("open").total_credit();
     assert_eq!(total_credit(), 0);
@@ -944,7 +950,7 @@ async fn striped_total_credit_has_room_and_file_waiter_for_credit_wake_waiters()
     assert_eq!(shared.state().roomless.len(), 3);
 
     let grant = |lane: usize, term: u64, window: u32| {
-        answer_txs[lane]
+        s.answer_txs[lane]
             .send(Ok(DecideAnswer {
                 request_id: Vec::new(),
                 term,
@@ -986,10 +992,7 @@ async fn striped_total_credit_has_room_and_file_waiter_for_credit_wake_waiters()
     assert_eq!(poll(pin!(engine.turn(t4))), Poll::Ready(Turn::Now));
     assert!(shared.state().roomless.is_empty());
 
-    drop(controller);
-    drop(answer_txs);
-    Peer::readers_end(readers).await;
-    drop(req_streams);
+    s.end().await;
 }
 
 #[tokio::test]
@@ -1034,38 +1037,7 @@ async fn read_session_turns_records_early_turns_and_closes_when_full() {
 async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
     let link = Link::idle();
     let shared = &link.shared;
-    let (report, reports) = mpsc::channel(FRAME_QUEUE);
-    let (controller, session) = mpsc::unbounded_channel();
-    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
-    let number = seat.session();
-    let first = shared.hello(GATEWAY, floor, 3);
-    let _reports = Box::pin(shared.session_frames(number, first, reports));
-    let mut told = welcome(1_024, Duration::ZERO);
-    told.protocol = 3;
-    told.max_decide_streams = 256;
-    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
-
-    let mut req_streams = Vec::new();
-    let mut answer_txs = Vec::new();
-    let mut decides = Vec::new();
-    for _ in 0..4 {
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
-        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
-        answer_txs.push(ans_tx);
-        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
-    }
-    let readers = shared
-        .start(
-            number,
-            told,
-            WELCOME_TERM,
-            UnboundedReceiverStream::new(session),
-            decides,
-            None,
-        )
-        .expect("striped session starts");
-    drop(seat);
+    let mut s = start_lanes(shared, 4, 1_024, WELCOME_TERM);
 
     {
         let mut state = shared.state();
@@ -1108,7 +1080,7 @@ async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
     for (lane, req) in &extra_reqs {
         let mut fut = Box::pin(engine.place_asked(&link, &objects, req, WAIT));
         assert!(poll(fut.as_mut()).is_pending());
-        let sent = within(req_streams[*lane].next())
+        let sent = within(s.req_streams[*lane].next())
             .await
             .expect("extra lane received request");
         assert_eq!(sent.request_id, req.request_id.expect("id").as_bytes());
@@ -1116,7 +1088,7 @@ async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
     }
 
     let send_turns = |term: u64, tickets: Vec<u64>| {
-        controller
+        s.controller
             .send(Ok(ControllerFrame {
                 term,
                 frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
@@ -1155,7 +1127,7 @@ async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
             outcome: Some(decision::Outcome::Queue(queue)),
             ..Decision::default()
         });
-        answer_txs[*lane]
+        s.answer_txs[*lane]
             .send(Ok(DecideAnswer {
                 request_id: request_id.clone(),
                 term: WELCOME_TERM + 2,
@@ -1193,98 +1165,37 @@ async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
         Some(Error::FrameQueueFull)
     ));
     assert!(shared.state().turned.is_empty());
-    assert!(!shared.is_current_session(number));
+    assert!(!shared.is_current_session(s.number));
 
-    drop(controller);
-    drop(answer_txs);
-    Peer::readers_end(readers).await;
-    drop(req_streams);
+    s.end().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn four_to_one_lane_reconnect_retires_obsolete_dedupes_replays_and_keeps_standing_turns() {
     let link = Link::idle();
     let shared = &link.shared;
-    let start_lanes = |lanes: usize, base_term: u64| {
-        let (report, reports) = mpsc::channel(FRAME_QUEUE);
-        let (controller, session) = mpsc::unbounded_channel();
-        let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
-        let number = seat.session();
-        let first = shared.hello(GATEWAY, floor, 3);
-        let reports = Box::pin(shared.session_frames(number, first, reports));
-        let mut told = welcome(1_024, Duration::ZERO);
-        told.protocol = 3;
-        told.max_decide_streams = if lanes > 1 { 256 } else { 1 };
-        shared.welcomed(number, base_term, Some(0), &[]);
-        let mut req_streams = Vec::new();
-        let mut answer_txs = Vec::new();
-        let mut decides = Vec::new();
-        for _ in 0..lanes {
-            let (req_tx, req_rx) = mpsc::unbounded_channel();
-            let (ans_tx, ans_rx) = mpsc::unbounded_channel();
-            req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
-            answer_txs.push(ans_tx);
-            decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
-        }
-        let readers = shared
-            .start(
-                number,
-                told,
-                base_term,
-                UnboundedReceiverStream::new(session),
-                decides,
-                None,
-            )
-            .expect("session starts");
-        drop(seat);
-        (
-            number,
-            reports,
-            controller,
-            answer_txs,
-            req_streams,
-            readers,
-        )
-    };
 
-    let (s0, _rep0, ctl0, ans0, reqs0, readers0) = start_lanes(4, WELCOME_TERM);
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
     for (i, chunk) in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
-        shared.read_session(
-            s0,
-            ControllerFrame {
-                term: WELCOME_TERM + u64::try_from(i).expect("idx"),
-                frame: Some(controller_frame::Frame::Turns(Turns {
-                    tickets: chunk.to_vec(),
-                })),
-                ..ControllerFrame::default()
-            },
+        read_turns(
+            shared,
+            s0.number,
+            WELCOME_TERM + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
         );
     }
     assert_eq!(shared.state().turned.len(), 2_048);
 
     advance(Duration::from_secs(1)).await;
-    let (s1, _rep1, ctl1, ans1, reqs1, readers1) = start_lanes(1, WELCOME_TERM + 5);
-    drop((ctl0, ans0));
-    Peer::readers_end(readers0).await;
-    drop(reqs0);
+    let s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 5);
+    s0.end().await;
     assert!(shared.state().turned.is_empty());
-    shared.read_session(
-        s1,
-        ControllerFrame {
-            term: WELCOME_TERM + 5,
-            frame: Some(controller_frame::Frame::Turns(Turns {
-                tickets: vec![4_000],
-            })),
-            ..ControllerFrame::default()
-        },
-    );
+    read_turns(shared, s1.number, WELCOME_TERM + 5, vec![4_000]);
     assert!(link.stands());
     assert_eq!(shared.state().turned.len(), 1);
 
-    let (s2, _rep2, ctl2, ans2, mut reqs2, readers2) = start_lanes(4, WELCOME_TERM + 10);
-    drop((ctl1, ans1));
-    Peer::readers_end(readers1).await;
-    drop(reqs1);
+    let mut s2 = start_lanes(shared, 4, 1_024, WELCOME_TERM + 10);
+    s1.end().await;
 
     let engine = holding_engine();
     let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
@@ -1296,10 +1207,10 @@ async fn four_to_one_lane_reconnect_retires_obsolete_dedupes_replays_and_keeps_s
     let lane_1 = lane_of(fingerprint(b"standing-1"), 4);
     let mut standing_ask = Box::pin(engine.place_asked(&link, &objects, &standing_req, WAIT));
     assert!(poll(standing_ask.as_mut()).is_pending());
-    let sent_1 = within(reqs2[lane_1].next())
+    let sent_1 = within(s2.req_streams[lane_1].next())
         .await
         .expect("standing-1 sent on home lane");
-    ans2[lane_1]
+    s2.answer_txs[lane_1]
         .send(Ok(DecideAnswer {
             request_id: sent_1.request_id,
             term: WELCOME_TERM + 10,
@@ -1324,52 +1235,33 @@ async fn four_to_one_lane_reconnect_retires_obsolete_dedupes_replays_and_keeps_s
         }
     }
     for (i, chunk) in (1..=2_560u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
-        shared.read_session(
-            s2,
-            ControllerFrame {
-                term: WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
-                frame: Some(controller_frame::Frame::Turns(Turns {
-                    tickets: chunk.to_vec(),
-                })),
-                ..ControllerFrame::default()
-            },
+        read_turns(
+            shared,
+            s2.number,
+            WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
         );
     }
     assert_eq!(shared.state().turned.len(), 2_560);
 
     advance(Duration::from_secs(1)).await;
-    let (s3, _rep3, ctl3, ans3, reqs3, readers3) = start_lanes(1, WELCOME_TERM + 20);
-    drop((ctl2, ans2));
-    Peer::readers_end(readers2).await;
-    drop(reqs2);
+    let s3 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 20);
+    s2.end().await;
 
     assert_eq!(shared.state().turned.len(), 2_048);
     assert!(!shared.state().turned.contains_key(&2_049));
 
     for chunk in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS) {
-        shared.read_session(
-            s3,
-            ControllerFrame {
-                term: WELCOME_TERM + 20,
-                frame: Some(controller_frame::Frame::Turns(Turns {
-                    tickets: chunk.to_vec(),
-                })),
-                ..ControllerFrame::default()
-            },
-        );
+        read_turns(shared, s3.number, WELCOME_TERM + 20, chunk.to_vec());
     }
     assert!(link.stands());
     assert_eq!(shared.state().turned.len(), 2_048);
 
-    shared.read_session(
-        s3,
-        ControllerFrame {
-            term: WELCOME_TERM + 21,
-            frame: Some(controller_frame::Frame::Turns(Turns {
-                tickets: (5_001..=6_024).collect(),
-            })),
-            ..ControllerFrame::default()
-        },
+    read_turns(
+        shared,
+        s3.number,
+        WELCOME_TERM + 21,
+        (5_001..=6_024).collect(),
     );
     assert!(link.stands());
     assert_eq!(shared.state().turned.len(), 3_072);
@@ -1383,118 +1275,34 @@ async fn four_to_one_lane_reconnect_retires_obsolete_dedupes_replays_and_keeps_s
         shared.lets_go(id);
     }
     assert!(shared.state().unfiled.is_empty());
+    assert!(shared.state().unfiled_ids.is_empty());
     assert_eq!(shared.state().turned.len(), 1_024);
 
     advance(DISPATCH_TTL).await;
-    shared.read_session(
-        s3,
-        ControllerFrame {
-            term: WELCOME_TERM + 22,
-            frame: Some(controller_frame::Frame::Turns(Turns {
-                tickets: (7_001..=8_024).collect(),
-            })),
-            ..ControllerFrame::default()
-        },
+    read_turns(
+        shared,
+        s3.number,
+        WELCOME_TERM + 22,
+        (7_001..=8_024).collect(),
     );
     assert!(link.stands());
     assert_eq!(shared.state().turned.len(), TURNS);
 
-    shared.read_session(
-        s3,
-        ControllerFrame {
-            term: WELCOME_TERM + 23,
-            frame: Some(controller_frame::Frame::Turns(Turns {
-                tickets: vec![9_999],
-            })),
-            ..ControllerFrame::default()
-        },
-    );
+    read_turns(shared, s3.number, WELCOME_TERM + 23, vec![9_999]);
     assert!(!link.stands());
     assert!(matches!(
         link.ended().as_deref(),
         Some(Error::FrameQueueFull)
     ));
 
-    drop((ctl3, ans3));
-    Peer::readers_end(readers3).await;
-    drop(reqs3);
-}
-
-struct LaneSession {
-    number: u64,
-    _reports: Pin<Box<dyn Stream<Item = GatewayFrame>>>,
-    controller: mpsc::UnboundedSender<Result<ControllerFrame, Status>>,
-    answer_txs: Vec<mpsc::UnboundedSender<Result<DecideAnswer, Status>>>,
-    req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>>,
-    readers: Vec<JoinHandle<()>>,
-}
-
-impl LaneSession {
-    async fn end(self) {
-        drop((self.controller, self.answer_txs));
-        Peer::readers_end(self.readers).await;
-        drop(self.req_streams);
-    }
-}
-
-fn start_lanes(shared: &Arc<Shared>, lanes: usize, base_term: u64) -> LaneSession {
-    let (report, reports) = mpsc::channel(FRAME_QUEUE);
-    let (controller, session) = mpsc::unbounded_channel();
-    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
-    let number = seat.session();
-    let first = shared.hello(GATEWAY, floor, 3);
-    let reports = Box::pin(shared.session_frames(number, first, reports));
-    let mut told = welcome(1_024, Duration::ZERO);
-    told.protocol = 3;
-    told.max_decide_streams = if lanes > 1 { 256 } else { 1 };
-    shared.welcomed(number, base_term, Some(0), &[]);
-    let mut req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>> = Vec::new();
-    let mut answer_txs = Vec::new();
-    let mut decides = Vec::new();
-    for _ in 0..lanes {
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
-        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
-        answer_txs.push(ans_tx);
-        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
-    }
-    let readers = shared
-        .start(
-            number,
-            told,
-            base_term,
-            UnboundedReceiverStream::new(session),
-            decides,
-            None,
-        )
-        .expect("session starts");
-    drop(seat);
-    LaneSession {
-        number,
-        _reports: reports,
-        controller,
-        answer_txs,
-        req_streams,
-        readers,
-    }
-}
-
-fn read_turns(shared: &Arc<Shared>, session: u64, term: u64, tickets: Vec<u64>) {
-    shared.read_session(
-        session,
-        ControllerFrame {
-            term,
-            frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
-            ..ControllerFrame::default()
-        },
-    );
+    s3.end().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn prev_window_drains_turns_accepted_or_refreshed_before_accept_until() {
     let link = Link::idle();
     let shared = &link.shared;
-    let s2 = start_lanes(shared, 4, WELCOME_TERM);
+    let s2 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
     let now = Instant::now();
     {
         let mut state = shared.state();
@@ -1513,7 +1321,7 @@ async fn prev_window_drains_turns_accepted_or_refreshed_before_accept_until() {
     assert_eq!(shared.state().turned.len(), 2_560);
 
     advance(Duration::from_secs(1)).await;
-    let s3 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    let s3 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
     s2.end().await;
     assert_eq!(shared.state().turned.len(), 2_048);
 
@@ -1534,6 +1342,7 @@ async fn prev_window_drains_turns_accepted_or_refreshed_before_accept_until() {
         shared.lets_go(id);
     }
     assert!(shared.state().unfiled.is_empty());
+    assert!(shared.state().unfiled_ids.is_empty());
     assert_eq!(shared.state().turned.len(), TURNS);
 
     advance(DISPATCH_TTL - Duration::from_millis(50)).await;
@@ -1558,7 +1367,7 @@ async fn prev_window_drains_turns_accepted_or_refreshed_before_accept_until() {
 
     let link = Link::idle();
     let shared = &link.shared;
-    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
     let now = Instant::now();
     {
         let mut state = shared.state();
@@ -1575,7 +1384,7 @@ async fn prev_window_drains_turns_accepted_or_refreshed_before_accept_until() {
         );
     }
     advance(Duration::from_secs(1)).await;
-    let s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    let s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
     s0.end().await;
     assert_eq!(shared.state().turned.len(), 2_048);
 
@@ -1597,21 +1406,24 @@ async fn prev_window_drains_turns_accepted_or_refreshed_before_accept_until() {
 
     let link = Link::idle();
     let shared = &link.shared;
-    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
     advance(Duration::from_secs(1)).await;
-    let s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    let s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
     s0.end().await;
     advance(Duration::from_millis(50)).await;
     read_turns(shared, s1.number, WELCOME_TERM + 10, vec![1]);
     advance(DISPATCH_TTL - Duration::from_millis(50)).await;
+    // Turn arriving at/after accept_until does not push drain_until further out.
+    read_turns(shared, s1.number, WELCOME_TERM + 11, vec![2]);
+    advance(Duration::from_millis(50)).await;
     assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
     s1.end().await;
 
     let link = Link::idle();
     let shared = &link.shared;
-    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
     advance(Duration::from_secs(1)).await;
-    let s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    let s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
     s0.end().await;
     advance(DISPATCH_TTL - Duration::from_millis(1)).await;
     read_turns(shared, s1.number, WELCOME_TERM + 10, (1..=1_024).collect());
@@ -1665,7 +1477,7 @@ async fn send_queue_reply(
 async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_queue_reply() {
     let link = Link::idle();
     let shared = &link.shared;
-    let mut s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let mut s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
     let now = Instant::now();
     let expiry = now + TICKET_KEPT + Duration::from_secs(30);
     {
@@ -1674,7 +1486,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
             state.answered(id, expiry, now);
         }
     }
-    assert_eq!(shared.state().unfiled.len(), 4 * TURNS);
+    assert_eq!(shared.state().unfiled_ids.len(), 4 * TURNS);
     assert!(shared.state().unfiled_until.is_none());
 
     let lane = lane_of(fingerprint(&[1]), 4);
@@ -1687,11 +1499,11 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
         4_097,
     )
     .await;
-    assert_eq!(shared.state().unfiled.len(), 4 * TURNS);
+    assert_eq!(shared.state().unfiled_ids.len(), 4 * TURNS);
     assert!(shared.state().unfiled_until.is_some());
 
     advance(Duration::from_secs(1)).await;
-    let mut s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    let mut s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
     s0.end().await;
     advance(DISPATCH_TTL).await;
     assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
@@ -1706,7 +1518,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
         4_098,
     )
     .await;
-    assert_eq!(shared.state().unfiled.len(), TURNS);
+    assert_eq!(shared.state().unfiled_ids.len(), TURNS);
     assert_eq!(shared.state().turn_limit(Instant::now()), 5 * TURNS);
 
     for (i, chunk) in (1..=u64::try_from(5 * TURNS).expect("cap fits u64"))
@@ -1734,7 +1546,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
 
     let link = Link::idle();
     let shared = &link.shared;
-    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
     let t0 = Instant::now();
     let standing_expiry = t0 + TICKET_KEPT + Duration::from_secs(30);
     {
@@ -1743,11 +1555,11 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
             state.answered(id, standing_expiry, t0);
         }
     }
-    assert_eq!(shared.state().unfiled.len(), 2_500);
+    assert_eq!(shared.state().unfiled_ids.len(), 2_500);
     assert!(shared.state().unfiled_until.is_none());
 
     advance(Duration::from_secs(1)).await;
-    let mut s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    let mut s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
     s0.end().await;
     advance(DISPATCH_TTL).await;
     assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
@@ -1773,7 +1585,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
         9_001,
     )
     .await;
-    assert_eq!(shared.state().unfiled.len(), TURNS);
+    assert_eq!(shared.state().unfiled_ids.len(), TURNS);
     assert!(shared.state().unfiled_until.is_some());
     assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_500);
 
@@ -1803,7 +1615,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
         let now = Instant::now();
         state.prune_turned(now);
         assert!(state.unfiled_until.is_none());
-        assert_eq!(state.unfiled.len(), 2);
+        assert_eq!(state.unfiled_ids.len(), 2);
         assert_eq!(state.turn_limit(now), TURNS + 2);
     }
     advance(Duration::from_secs(10)).await;
@@ -1811,6 +1623,7 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
         let mut state = shared.state();
         let now = Instant::now();
         state.prune_turned(now);
+        assert!(state.unfiled_ids.is_empty());
         assert!(state.unfiled.is_empty());
         assert_eq!(state.turn_limit(now), TURNS);
     }
@@ -1821,53 +1634,18 @@ async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_que
 async fn striped_released_ticket_history_covers_aggregate_window_of_cancellations() {
     let link = Link::idle();
     let shared = &link.shared;
-    let (report, reports) = mpsc::channel(FRAME_QUEUE);
-    let (controller, session) = mpsc::unbounded_channel();
-    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
-    let number = seat.session();
-    let first = shared.hello(GATEWAY, floor, 3);
-    let _reports = Box::pin(shared.session_frames(number, first, reports));
-    let mut told = welcome(1_024, Duration::ZERO);
-    told.protocol = 3;
-    told.max_decide_streams = 256;
-    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
-
-    let mut req_streams = Vec::new();
-    let mut answer_txs = Vec::new();
-    let mut decides = Vec::new();
-    for _ in 0..4 {
-        let (req_tx, req_rx) = mpsc::unbounded_channel();
-        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
-        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
-        answer_txs.push(ans_tx);
-        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
-    }
-    let readers = shared
-        .start(
-            number,
-            told,
-            WELCOME_TERM,
-            UnboundedReceiverStream::new(session),
-            decides,
-            None,
-        )
-        .expect("striped session starts");
-    drop(seat);
+    let s = start_lanes(shared, 4, 1_024, WELCOME_TERM);
 
     for ticket in 1..=3_072u64 {
         shared.lets_go(ticket);
     }
 
     for (i, chunk) in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
-        shared.read_session(
-            number,
-            ControllerFrame {
-                term: WELCOME_TERM + u64::try_from(i).expect("idx"),
-                frame: Some(controller_frame::Frame::Turns(Turns {
-                    tickets: chunk.to_vec(),
-                })),
-                ..ControllerFrame::default()
-            },
+        read_turns(
+            shared,
+            s.number,
+            WELCOME_TERM + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
         );
     }
     assert!(link.stands());
@@ -1878,40 +1656,235 @@ async fn striped_released_ticket_history_covers_aggregate_window_of_cancellation
         .chunks(TURNS)
         .enumerate()
     {
-        shared.read_session(
-            number,
-            ControllerFrame {
-                term: WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
-                frame: Some(controller_frame::Frame::Turns(Turns {
-                    tickets: chunk.to_vec(),
-                })),
-                ..ControllerFrame::default()
-            },
+        read_turns(
+            shared,
+            s.number,
+            WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
         );
     }
     assert!(link.stands());
     assert_eq!(shared.state().turned.len(), 4 * TURNS);
 
-    shared.read_session(
-        number,
-        ControllerFrame {
-            term: WELCOME_TERM + 20,
-            frame: Some(controller_frame::Frame::Turns(Turns {
-                tickets: vec![20_000],
-            })),
-            ..ControllerFrame::default()
-        },
-    );
+    read_turns(shared, s.number, WELCOME_TERM + 20, vec![20_000]);
     assert!(!link.stands());
     assert!(matches!(
         link.ended().as_deref(),
         Some(Error::FrameQueueFull)
     ));
 
-    drop(controller);
-    drop(answer_txs);
+    s.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_four_lane_reconnect_reserves_bounded_replay_capacity_for_lost_queue_replies() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let waiter = Waiter::for_test((Instant::now() + WAIT).into_std());
+    shared.file_waiter(999_001, &waiter);
+
+    let mut s1 = start_lanes(shared, 4, 1_024, WELCOME_TERM + 10);
+    s0.end().await;
+    let hello = within(s1.reports.next()).await.expect("hello sent");
+    let Some(gateway_frame::Frame::Hello(body)) = hello.frame else {
+        panic!("expected Hello frame, got {hello:?}");
+    };
+    assert!(!body.resume, "filed ticket keeps Hello.resume false");
+    assert!(shared.state().unfiled_ids.is_empty());
+
+    for (i, chunk) in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s1.number,
+            WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert_eq!(shared.state().turned.len(), 2_048);
+
+    for (i, chunk) in (10_001..=12_049u64)
+        .collect::<Vec<_>>()
+        .chunks(TURNS)
+        .enumerate()
+    {
+        read_turns(
+            shared,
+            s1.number,
+            WELCOME_TERM + 20 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 4_097);
+
+    // Bounded at open_window + prev_limit (8_192).
+    for (i, chunk) in (20_001..=24_095u64)
+        .collect::<Vec<_>>()
+        .chunks(TURNS)
+        .enumerate()
+    {
+        read_turns(
+            shared,
+            s1.number,
+            WELCOME_TERM + 30 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 8 * TURNS);
+
+    read_turns(shared, s1.number, WELCOME_TERM + 40, vec![99_999]);
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    s1.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn four_to_one_fallback_after_five_second_optional_dial_timeout_preserves_prev_window() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+
+    // Seat closes the 4-lane session before Welcome + stalled optional dial elapse > 5s.
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let number = seat.session();
+    let first = shared.hello(GATEWAY, floor, 3);
+    let _reports = Box::pin(shared.session_frames(number, first, reports));
+    s0.end().await;
+
+    advance(ANSWER_WAIT + Duration::from_secs(1)).await;
+
+    let mut told = welcome(1_024, Duration::ZERO);
+    told.protocol = 3;
+    told.max_decide_streams = 1;
+    shared.welcomed(number, WELCOME_TERM + 10, Some(0), &[]);
+    let (req_tx, req_rx) = mpsc::unbounded_channel();
+    let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+    let _req_stream = Box::pin(shared.decide_requests(number, req_rx));
+    let readers = shared
+        .start(
+            number,
+            told,
+            WELCOME_TERM + 10,
+            UnboundedReceiverStream::new(session),
+            vec![(req_tx, UnboundedReceiverStream::new(ans_rx))],
+            None,
+        )
+        .expect("1-lane fallback starts");
+    drop(seat);
+
+    for (i, chunk) in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            number,
+            WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 2_048);
+
+    read_turns(
+        shared,
+        number,
+        WELCOME_TERM + 20,
+        (10_001..=11_024).collect(),
+    );
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 3_072);
+
+    advance(DISPATCH_TTL).await;
+    assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS);
+
+    drop((controller, ans_tx));
     Peer::readers_end(readers).await;
-    drop(req_streams);
+}
+
+#[tokio::test(start_paused = true)]
+async fn partial_replay_keeps_allowance_until_carry_over_turns_expire() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let s1 = start_lanes(shared, 1, 1_024, WELCOME_TERM + 10);
+    s0.end().await;
+
+    advance(Duration::from_millis(4_900)).await;
+    read_turns(shared, s1.number, WELCOME_TERM + 10, (1..=1_023).collect());
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 1_023);
+
+    advance(Duration::from_millis(200)).await;
+    read_turns(shared, s1.number, WELCOME_TERM + 11, vec![2_001, 2_002]);
+    assert!(link.stands());
+    assert!(link.ended().is_none());
+    assert_eq!(shared.state().turned.len(), 1_025);
+
+    advance(Duration::from_millis(4_800)).await;
+    assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS);
+
+    read_turns(
+        shared,
+        s1.number,
+        WELCOME_TERM + 12,
+        (3_001..=4_022).collect(),
+    );
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), TURNS);
+
+    read_turns(shared, s1.number, WELCOME_TERM + 13, vec![9_999]);
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    s1.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unfiled_removes_in_o1_skips_tombstones_and_compacts_bounded() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, 1_024, WELCOME_TERM);
+    let now = Instant::now();
+    let expiry = now + Duration::from_secs(30);
+    let cap = u64::try_from(4 * TURNS).expect("window fits u64");
+    {
+        let mut state = shared.state();
+        for id in 1..=cap {
+            state.answered(id, expiry, now);
+        }
+        assert_eq!(state.unfiled_ids.len(), 4 * TURNS);
+        // Updating an existing unfiled id does not spuriously trip unfiled_until.
+        state.answered(cap, expiry, now);
+        assert_eq!(state.unfiled_ids.len(), 4 * TURNS);
+        assert!(state.unfiled_until.is_none());
+    }
+
+    // Keep id 1 at the front so 4,095 tombstones sit behind it until compaction runs.
+    for id in 2..=cap {
+        shared.lets_go(id);
+    }
+    assert_eq!(shared.state().unfiled_ids.len(), 1);
+    {
+        let mut state = shared.state();
+        state.answered(9_001, expiry, now);
+        assert_eq!(state.unfiled_ids.len(), 2);
+        assert_eq!(state.unfiled.len(), 2);
+    }
+    shared.lets_go(1);
+    let waiter = Waiter::for_test((Instant::now() + WAIT).into_std());
+    shared.file_waiter(9_001, &waiter);
+    assert!(shared.state().unfiled_ids.is_empty());
+    assert!(shared.state().unfiled.is_empty());
+    s0.end().await;
 }
 
 #[derive(Clone)]
@@ -2551,6 +2524,70 @@ async fn concurrent_primary_and_extra_decide_dial_keeps_completion_within_grace(
         .expect("dial task joined")
         .expect("dial task did not panic")
         .expect("redial degrades cleanly to one lane under one deadline");
+    assert!(link.stands());
+    assert_eq!(
+        link.shared.state().open.as_ref().expect("open").lanes.len(),
+        1
+    );
+
+    let first = within(frames_rx.recv()).await.expect("hello frame");
+    assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
+    let report = within(frames_rx.recv()).await.expect("completion frame");
+    assert_eq!(report.frame, Some(completed(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_extra_connection_preserves_six_second_old_completion_when_primary_opens_immediately(
+) {
+    let mut peer = Peer::patient(1);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    peer.end_session().await;
+    link.queue_frame(completed(1));
+    advance(Duration::from_secs(6)).await;
+    tokio::time::resume();
+
+    let primary_seen = Arc::new(Notify::new());
+    let release_primary = Arc::new(Notify::new());
+    release_primary.notify_one();
+    let extra_seen = Arc::new(Notify::new());
+    let (frames_tx, mut frames_rx) = mpsc::unbounded_channel();
+    let server = start_dial_server(
+        5,
+        "ctrl-1",
+        256,
+        |_| LeaderInfo {
+            controller_id: "ctrl-1".to_owned(),
+            is_leader: true,
+            term: WELCOME_TERM,
+            protocol_max: 3,
+            ..LeaderInfo::default()
+        },
+        DialBehavior::SlowPrimaryExtraStalls {
+            primary_seen: Arc::clone(&primary_seen),
+            release_primary: Arc::clone(&release_primary),
+            extra_seen: Arc::clone(&extra_seen),
+            frames: frames_tx,
+        },
+    )
+    .await;
+    let endpoint = Endpoint::from_shared(format!("http://{}", server.address)).expect("URI");
+    let dial_link = link.clone();
+    let mut dial = JoinSet::new();
+    dial.spawn(async move { dial_link.redial(endpoint, GATEWAY).await });
+
+    within(primary_seen.notified()).await;
+    within(extra_seen.notified()).await;
+
+    tokio::time::pause();
+    advance(Duration::from_secs(3)).await;
+    tokio::time::resume();
+
+    within(dial.join_next())
+        .await
+        .expect("dial task joined")
+        .expect("dial task did not panic")
+        .expect("redial gives up on stalled extra before completion grace expires");
     assert!(link.stands());
     assert_eq!(
         link.shared.state().open.as_ref().expect("open").lanes.len(),

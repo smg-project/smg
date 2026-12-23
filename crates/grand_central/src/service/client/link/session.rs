@@ -47,6 +47,7 @@ use crate::{
     service::{
         client::{
             fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
+            ANSWER_WAIT,
         },
         proto::{
             busy, completed, controller_frame, decide_answer, decision, gateway_frame,
@@ -233,6 +234,8 @@ impl Shared {
                 unpaged: false,
                 tickets: FxHashMap::default(),
                 unfiled: VecDeque::new(),
+                unfiled_ids: FxHashMap::default(),
+                unfiled_seq: 0,
                 unfiled_until: None,
                 turned: FxHashMap::default(),
                 gone: VecDeque::new(),
@@ -412,6 +415,23 @@ impl Shared {
         state.floor = state.floor.max(floor);
     }
 
+    pub(super) fn extra_deadline(&self, now: Instant) -> Instant {
+        let state = self.state.lock();
+        let grace = Duration::from_millis(u64::from(state.welcome.grace_period_ms));
+        if grace.is_zero() {
+            return now + ANSWER_WAIT;
+        }
+        let earliest = state.line.iter().filter_map(|(m, f, _)| {
+            matches!(f, gateway_frame::Frame::Completed(_))
+                .then(|| m.checked_add(grace)?.checked_duration_since(now))
+                .flatten()
+                .filter(|left| !left.is_zero())
+        });
+        let margin = Duration::from_secs(1).min(grace / 2);
+        let cap = earliest.min().unwrap_or(grace).saturating_sub(margin);
+        now + cap.min(ANSWER_WAIT)
+    }
+
     pub(super) fn seat(
         &self,
         stub: Stub,
@@ -569,10 +589,7 @@ impl Shared {
             }
             open.lanes = senders
                 .into_iter()
-                .map(|r| DecideLane {
-                    requests: r,
-                    credit,
-                })
+                .map(|requests| DecideLane { requests, credit })
                 .collect();
             let welcome = Arc::new(welcome);
             state.unpaged = false;
@@ -1358,7 +1375,7 @@ impl Shared {
 
     pub(super) fn file_waiter(&self, id: u64, waiter: &Arc<Waiter>) {
         let mut state = self.state.lock();
-        state.unfiled.retain(|(read, _)| *read != id);
+        state.drop_unfiled(id);
         let turned = state.files(id, waiter);
         state.roomless.remove(&id);
         drop(state);
@@ -1397,7 +1414,7 @@ impl Shared {
         let mut retired = Marks::default();
         let mut state = self.state.lock();
         state.tickets.remove(&id);
-        state.unfiled.retain(|(read, _)| *read != id);
+        state.drop_unfiled(id);
         state.turned.remove(&id);
         state.remember_gone(id);
         if let Some(frame) = frame {
