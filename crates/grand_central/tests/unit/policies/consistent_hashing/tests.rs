@@ -1670,8 +1670,8 @@ fn a_retired_worker_in_a_stale_list_is_never_returned_as_primary_or_alternate() 
 
     // Re-registering one worker makes it immediately eligible again while the other stays fenced.
     engine.on_membership(&Membership::Added(gone));
-    let readded = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
-    assert_eq!(readded, vec![gone]);
+    let re_added = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(re_added, vec![gone]);
 
     // Re-registering the second restores both workers with zero regression.
     engine.on_membership(&Membership::Added(live));
@@ -1685,7 +1685,7 @@ fn overload_and_all_overloaded_fallback_exclude_retired_workers() {
 
     // Profile without session_key_keeps_overloaded_owner so overload lift runs through vetoed::emptied.
     let no_keep = ch_engine(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}}}"#,
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy","not-overloaded","not-tried"],"score":[{"consistent-hash":{"session_key_keeps_overloaded_owner":false}}],"pick":"best"}}}"#,
     );
     for (label, engine) in [("plain-ch", no_keep), ("preset-ch", preset_ch_engine())] {
         let mut rows = vec![candidate(0, 0), candidate(1, 0)];
@@ -1766,10 +1766,20 @@ fn bounded_load_spillover_skips_retired_peers_and_keeps_live_bound() {
     }
     for seed in 1..=32u64 {
         let req = RequestFacts { seed, ..keyed(19) };
-        let ids = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+        let decision = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+        let ids = target_ids(&decision);
         assert_eq!(ids.len(), 2, "seed {seed}: {ids:?}");
         assert!(!ids.contains(&retired), "seed {seed}: retired peer picked");
         assert!(ids.contains(&owner) && ids.contains(&peer));
+        if seed == 1 {
+            let trace = decision.trace();
+            let top = &trace.top[..usize::from(trace.top_len)];
+            assert_eq!(top.len(), 2);
+            assert!(
+                top.iter().all(|&(_, score)| score == 0.0),
+                "over-bound scores must be zero, got {top:?}"
+            );
+        }
     }
 
     // Retired idle worker must not lower the live mean and falsely push owner past bound.
@@ -1784,8 +1794,15 @@ fn bounded_load_spillover_skips_retired_peers_and_keeps_live_bound() {
             0
         };
     }
-    let ids = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
-    assert_eq!(ids, vec![owner, peer]);
+    let under_bound = engine.decide(&req, &pool, &rows, &cx, &mut scratch);
+    assert_eq!(target_ids(&under_bound), vec![owner, peer]);
+    let trace = under_bound.trace();
+    assert_eq!(
+        trace.top[0],
+        (owner, 1.0),
+        "owner must keep score 1.0 under live bound, got {:?}",
+        &trace.top[..usize::from(trace.top_len)]
+    );
 }
 
 #[test]
@@ -1935,4 +1952,480 @@ fn a_kept_profile_still_fences_a_retired_worker_across_reload() {
 
     let after = target_ids(&spec2.engine().decide(&req, &pool, &rows, &cx, &mut scratch));
     assert_eq!(after, vec![live]);
+}
+
+#[test]
+fn lent_ring_snapshot_shortcut_and_fallback_exclude_retired_workers() {
+    use crate::engine::{Constraints, PoolRows, Scratch};
+
+    struct SliceRows<'a>(&'a [Candidate]);
+    impl PoolRows for SliceRows<'_> {
+        fn len(&self) -> usize {
+            self.0.len()
+        }
+        fn read(&self, place: u32) -> Option<Candidate> {
+            self.0.get(place as usize).copied()
+        }
+        fn place_of(&self, id: WorkerId) -> Option<u32> {
+            self.0.iter().position(|c| c.id == id).map(|i| i as u32)
+        }
+        fn generation(&self) -> u64 {
+            1
+        }
+    }
+
+    let engine = preset_ch_engine();
+    let rows = addressed(2);
+    let ring = reaches(&[0, 1]);
+    let facts = RequestFacts {
+        model: "m",
+        session_key: Identity::hashed(7),
+        ring: Some(&ring),
+        ring_positions: &[0],
+        ..RequestFacts::default()
+    };
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+
+    engine.on_membership(&Membership::Snapshot(&[rows[0].id, rows[1].id]));
+    let fast = engine
+        .decide_keyed(&facts, &SliceRows(&rows), &cx)
+        .expect("initial snapshot must leave keyed shortcut open");
+    assert_eq!(target_ids(&fast), vec![rows[0].id, rows[1].id]);
+
+    engine.on_membership(&Membership::Snapshot(&[rows[1].id]));
+    assert!(
+        engine
+            .decide_keyed(&facts, &SliceRows(&rows), &cx)
+            .is_none(),
+        "snapshot departure must defer lent-ring keyed shortcut"
+    );
+    let fallback = engine.decide(&facts, &pool, &rows, &cx, &mut scratch);
+    assert_eq!(target_ids(&fallback), vec![rows[1].id]);
+
+    engine.on_membership(&Membership::Snapshot(&[rows[0].id, rows[1].id]));
+    let restored = engine
+        .decide_keyed(&facts, &SliceRows(&rows), &cx)
+        .expect("snapshot re-admit must restore keyed shortcut");
+    assert_eq!(target_ids(&restored), vec![rows[0].id, rows[1].id]);
+}
+
+#[test]
+fn pair_fallback_does_not_wait_on_retired_prefill() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{framework::PairPools, view::Role, Constraints, Decision, Scratch, ShedReason},
+    };
+
+    let mut spec =
+        PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("pair presets");
+    spec.profiles
+        .get_mut("prefill")
+        .expect("prefill")
+        .filter
+        .push("has-capacity".into());
+    let engine = spec.validate().expect("pair spec validates");
+
+    let prefills = [Candidate {
+        pair_class: 1,
+        has_capacity: true,
+        key: 1_000,
+        ..Candidate::ready(0, WorkerId(1_000), Role::Prefill)
+    }];
+    let decodes = [Candidate {
+        pair_class: 1,
+        key: 2_000,
+        ..Candidate::ready(0, WorkerId(2_000), Role::Decode)
+    }];
+    let pool = PoolFacts {
+        pool_size: 1,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = keyed(41);
+
+    let init = engine.decide_pair(
+        &req,
+        &pool,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        &cx,
+        &mut scratch,
+    );
+    assert!(init.pick().is_some(), "initial pair picks: {init:?}");
+
+    engine.on_membership(&Membership::Removed(prefills[0].id));
+    let idle_wait = engine.decide_pair(
+        &req,
+        &pool,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        &cx,
+        &mut scratch,
+    );
+    match idle_wait {
+        Decision::Shed(shed) => {
+            assert_eq!(shed.reason, ShedReason::NoEndpoints);
+            assert_eq!(shed.emptied_by, "consistent-hash");
+        }
+        other => panic!("retired idle prefill must shed NoEndpoints, got {other:?}"),
+    }
+}
+
+#[test]
+fn pair_overload_lift_excludes_retired_prefill_and_decode() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            framework::PairPools, view::Role, Constraints, Decision, LiftedVeto, Scratch,
+            ShedReason,
+        },
+    };
+
+    let spec =
+        PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("pair presets");
+    let engine = spec.validate().expect("pair spec validates");
+
+    let mut prefills = vec![Candidate {
+        pair_class: 1,
+        has_capacity: true,
+        key: 1_000,
+        ..Candidate::ready(0, WorkerId(1_000), Role::Prefill)
+    }];
+    let mut decodes = vec![
+        Candidate {
+            pair_class: 1,
+            key: 2_000,
+            ..Candidate::ready(0, WorkerId(2_000), Role::Decode)
+        },
+        Candidate {
+            pair_class: 1,
+            key: 2_001,
+            ..Candidate::ready(1, WorkerId(2_001), Role::Decode)
+        },
+    ];
+    let pool = PoolFacts {
+        pool_size: 1,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = keyed(41);
+
+    let init = engine.decide_pair(
+        &req,
+        &pool,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        &cx,
+        &mut scratch,
+    );
+    assert!(init.pick().is_some(), "initial pair picks: {init:?}");
+
+    // Case 1: sole prefill retired and overloaded must not be selected when overload lifts.
+    engine.on_membership(&Membership::Removed(prefills[0].id));
+    prefills[0].health.overloaded = true;
+    decodes[0].health.overloaded = true;
+    decodes[1].health.overloaded = true;
+    let over_prefill = engine.decide_pair(
+        &req,
+        &pool,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        &cx,
+        &mut scratch,
+    );
+
+    // Case 2: prefill live & overloaded, decode has one idle retired and one overloaded live.
+    engine.on_membership(&Membership::Added(prefills[0].id));
+    let retired_decode = decodes[0].id;
+    let live_decode = decodes[1].id;
+    engine.on_membership(&Membership::Removed(retired_decode));
+    decodes[0].health.overloaded = false;
+    decodes[1].health.overloaded = true;
+    let decode_lift = engine.decide_pair(
+        &req,
+        &pool,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        &cx,
+        &mut scratch,
+    );
+
+    assert!(
+        matches!(
+            over_prefill,
+            Decision::Shed(s) if s.reason == ShedReason::NoEndpoints
+        ),
+        "retired overloaded prefill must not be picked on lift, got {over_prefill:?}; decode_lift={decode_lift:?}"
+    );
+    let pick = decode_lift
+        .pick()
+        .expect("pair default must lift overload onto live decode");
+    let first = pick.targets.first().expect("paired target");
+    assert_eq!(first.id, prefills[0].id);
+    assert_eq!(
+        first.pair.expect("decode partner").decode_id,
+        live_decode,
+        "retired idle decode must not be chosen over overloaded live decode"
+    );
+    assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn pair_kept_turn_retry_excludes_retired_decode() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            framework::{DecodeTurn, Lent, PairPools},
+            view::Role,
+            Constraints, Scratch,
+        },
+    };
+
+    let mut spec =
+        PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("pair presets");
+    let decode = spec.profiles.get_mut("decode").expect("decode");
+    decode.score = vec!["consistent-hash".into()];
+    decode.pick = "round-robin".into();
+    let engine = spec.validate().expect("pair spec validates");
+
+    let prefills = [Candidate {
+        pair_class: 1,
+        key: 1_000,
+        ..Candidate::ready(0, WorkerId(1_000), Role::Prefill)
+    }];
+    let decodes = [
+        Candidate {
+            pair_class: 1,
+            key: 2_000,
+            ..Candidate::ready(0, WorkerId(2_000), Role::Decode)
+        },
+        Candidate {
+            pair_class: 1,
+            key: 2_001,
+            ..Candidate::ready(1, WorkerId(2_001), Role::Decode)
+        },
+    ];
+    let pool = PoolFacts {
+        pool_size: 1,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let req = keyed(43);
+    let mut scratch = Scratch::new();
+    let pools = PairPools::of(&prefills, &decodes);
+
+    let init = engine.decide_pair(&req, &pool, pools, &cx, &cx, &mut scratch);
+    let first_pair = init
+        .pick()
+        .expect("initial pick")
+        .targets
+        .first()
+        .expect("target")
+        .pair
+        .expect("decode");
+    let origin = scratch.decode_turn().expect("decode turn recorded");
+    let retired = first_pair.decode_id;
+    let live = decodes
+        .iter()
+        .find(|d| d.id != retired)
+        .expect("live decode")
+        .id;
+
+    engine.on_membership(&Membership::Removed(retired));
+    let missed = [WorkerId(9_999)];
+    let again = Constraints {
+        excluded: &missed,
+        ..cx
+    };
+    let _lent = Lent::of(
+        Some(DecodeTurn {
+            place: first_pair.decode_position,
+            profile: origin.profile,
+            partners_id: 1,
+        }),
+        &missed,
+    );
+    let retry = engine.decide_pair(&req, &pool, pools, &again, &again, &mut scratch);
+    let picked = retry
+        .pick()
+        .expect("retry picks live decode")
+        .targets
+        .first()
+        .expect("target")
+        .pair
+        .expect("decode")
+        .decode_id;
+    assert_eq!(
+        picked, live,
+        "kept-turn retry must not return retired decode"
+    );
+}
+
+#[test]
+fn pair_preferred_decode_skips_retired_partner_on_initial_and_retry() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            framework::{FirstPartners, PairPools, PairTable},
+            view::Role,
+            Constraints, Scratch,
+        },
+    };
+
+    let spec =
+        PolicySpec::pair_presets("consistent_hashing", "consistent_hashing").expect("pair presets");
+    let engine = spec.validate().expect("pair spec validates");
+
+    let prefills = [Candidate {
+        pair_class: 1,
+        key: 1_000,
+        ..Candidate::ready(0, WorkerId(1_000), Role::Prefill)
+    }];
+    let decodes = [
+        Candidate {
+            pair_class: 1,
+            key: 2_000,
+            ..Candidate::ready(0, WorkerId(2_000), Role::Decode)
+        },
+        Candidate {
+            pair_class: 2,
+            key: 2_001,
+            ..Candidate::ready(1, WorkerId(2_001), Role::Decode)
+        },
+    ];
+    let ends = [2];
+    let table_classes = [1, 2];
+    let first_ends = [1];
+    let first_classes = [1];
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: PairTable::new(&ends, &table_classes),
+        first: FirstPartners::new(&first_ends, &first_classes),
+        ..PairPools::default()
+    };
+    let pool = PoolFacts {
+        pool_size: 1,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let req = keyed(53);
+    let mut scratch = Scratch::new();
+
+    // Unfenced: preferred class-1 decode is chosen.
+    let before = engine.decide_pair(&req, &pool, pools, &cx, &cx, &mut scratch);
+    let chosen = before
+        .pick()
+        .expect("initial pick")
+        .targets
+        .first()
+        .expect("target")
+        .pair
+        .expect("decode")
+        .decode_id;
+    assert_eq!(chosen, decodes[0].id);
+
+    // Retire the sole preferred decode: both initial pair and decode retry fall back to class 2.
+    engine.on_membership(&Membership::Removed(decodes[0].id));
+    let initial = engine.decide_pair(&req, &pool, pools, &cx, &cx, &mut scratch);
+    let retry = engine.decide_decode(
+        &req,
+        &pool,
+        pools,
+        (prefills[0].id, prefills[0].position),
+        None,
+        &cx,
+        &mut scratch,
+    );
+    let decode_of = |d: &crate::engine::Decision| {
+        d.pick()
+            .and_then(|p| p.targets.first())
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_id)
+    };
+    assert_eq!(
+        (decode_of(&initial), decode_of(&retry)),
+        (Some(decodes[1].id), Some(decodes[1].id)),
+        "initial={initial:?}, retry={retry:?}"
+    );
+}
+
+#[test]
+fn multi_profile_consistent_hash_fences_only_the_affected_profile() {
+    use crate::engine::{view::Role, Constraints, Scratch};
+
+    let engine = ch_engine(
+        r#"{"apiVersion":"smg.policy/v1","profiles":{"a":{"filter":["healthy","not-overloaded"],"score":["consistent-hash"],"pick":"best"},"b":{"filter":["healthy","not-overloaded"],"score":["consistent-hash"],"pick":"best"},"c":{"filter":["healthy","not-overloaded"],"score":[],"pick":"round-robin"}},"bindings":[{"match":{"model":"ma"},"profile":"a"},{"match":{"model":"mb"},"profile":"b"},{"match":{"model":"mc"},"profile":"c"}]}"#,
+    );
+    let idx = |name: &str| {
+        engine
+            .profiles()
+            .iter()
+            .position(|p| p.name == name)
+            .expect("profile exists") as u16
+    };
+    let (pa, pb, pc) = (idx("a"), idx("b"), idx("c"));
+    let row = |pos, id: u64| Candidate {
+        key: id as u32,
+        ..Candidate::ready(pos, WorkerId(id), Role::Single)
+    };
+    let rows_a = [row(0, 1_000), row(1, 1_001)];
+    let rows_b = [row(0, 2_000), row(1, 2_001)];
+    let pool = PoolFacts {
+        pool_size: 2,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req_a = RequestFacts {
+        model: "ma",
+        ..keyed(7)
+    };
+    let req_b = RequestFacts {
+        model: "mb",
+        ..keyed(7)
+    };
+
+    assert_eq!(
+        target_ids(&engine.decide(&req_a, &pool, &rows_a, &cx, &mut scratch)).len(),
+        2
+    );
+    assert_eq!(
+        target_ids(&engine.decide(&req_b, &pool, &rows_b, &cx, &mut scratch)).len(),
+        2
+    );
+    assert!(!engine.has_retired(pa));
+    assert!(!engine.has_retired(pb));
+    assert!(!engine.has_retired(pc));
+
+    // Retiring a worker from pool A must fence only profile A, leaving pool B and C unfenced.
+    engine.on_membership(&Membership::Removed(rows_a[0].id));
+    assert!(engine.has_retired(pa));
+    assert!(
+        !engine.has_retired(pb),
+        "unrelated pool B must not be fenced by pool A's retirement"
+    );
+    assert!(!engine.has_retired(pc));
+    assert_eq!(
+        target_ids(&engine.decide(&req_a, &pool, &rows_a, &cx, &mut scratch)),
+        vec![rows_a[1].id]
+    );
+    assert_eq!(
+        target_ids(&engine.decide(&req_b, &pool, &rows_b, &cx, &mut scratch)).len(),
+        2
+    );
 }

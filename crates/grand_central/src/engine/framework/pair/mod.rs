@@ -1,11 +1,13 @@
 //! A pair's decision: how the engine places a request on a prefill and a decode.
 
+#[cfg(not(feature = "in-process"))]
+use super::Planned;
 use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
     number_not_counted, places, reason_of, rows_not_written, run_pair_side, run_profile_joined,
     run_side, shed, target_missed, undecided, vetoed, written, AllVetoed, Count, Engine, Filter,
-    Half, PairPools, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
+    Half, PairPools, PairTable, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
 #[cfg(feature = "in-process")]
 use super::{
@@ -199,7 +201,7 @@ mod kept {
     pub(in crate::engine::framework) fn side_asked_again<const TOP: bool>(
         (profile, index): (Planned<'_>, u16),
         (facts, pool, cx): (&RequestFacts<'_>, &PoolFacts<'_>, &Constraints<'_>),
-        set: Set<'_>,
+        mut set: Set<'_>,
         buf: &mut Buffers,
         turns: bool,
         partners: Option<(&PairPools<'_>, u32, bool)>,
@@ -219,6 +221,9 @@ mod kept {
                 profile, index, facts, pool, set, cx, buf, None, turns, room,
             );
         };
+        if profile.has_retired() {
+            set.fold = None;
+        }
         let rows = set.candidates;
         let emptied = (!fold_survivors(facts, set, cx, buf))
             .then(|| filter(profile, facts, cx, buf, set))
@@ -249,6 +254,25 @@ pub(crate) enum FollowsBy {
     Pair(bool),
     Seed(u64),
     Request,
+}
+
+#[cold]
+#[inline(never)]
+fn partnered_fenced(
+    p: Planned<'_>,
+    decodes: &[Candidate],
+    (facts, cx, table, whole): (&RequestFacts<'_>, &Constraints<'_>, PairTable<'_>, bool),
+    s: &mut Scratch,
+) -> u32 {
+    let keep = |d: &&Candidate| {
+        d.pair_class != 0 && !p.blocks(d.id) && p.hard_filters().all(|f| f.keep(facts, d, cx))
+    };
+    let mut open = places::rows(decodes, cx).filter(keep).map(|d| d.pair_class);
+    let key = table.partnered(open.by_ref(), &mut s.classes, &mut s.marks);
+    if whole {
+        open.for_each(drop);
+    }
+    key
 }
 
 impl Engine {
@@ -364,11 +388,16 @@ impl Engine {
             })
             .map(|d| d.pair_class);
         let table = pools.table;
-        let mut key = table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks);
+        let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
+        let mut key = if decode_profile.fenced() {
+            let args = (&decode_facts, decode_cx, table, asked_whole);
+            partnered_fenced(decode_profile, decodes, args, scratch)
+        } else {
+            table.partnered(open.by_ref(), &mut scratch.classes, &mut scratch.marks)
+        };
         // A filter the engine does not hold itself is asked about every decode all the same, in the
         // pass's order: what it keeps of its asks stands.
-        let asked_whole = self.row_tests[usize::from(decode_index)].is_none();
-        if asked_whole {
+        if asked_whole && !decode_profile.fenced() {
             open.for_each(drop);
         }
         if scratch.classes.is_empty() {
@@ -386,8 +415,9 @@ impl Engine {
                     ..*decode_cx
                 };
                 let hard = || decode_profile.hard_filters();
+                let live = |d: &Candidate| d.pair_class != 0 && !decode_profile.blocks(d.id);
                 let mut kept = places::rows(decodes, decode_cx)
-                    .filter(|d| d.pair_class != 0 && hard().all(|f| f.keep(&all, d, &pass)))
+                    .filter(|d| live(d) && hard().all(|f| f.keep(&all, d, &pass)))
                     .map(|d| d.pair_class);
                 key = table.partnered(kept.by_ref(), &mut scratch.classes, &mut scratch.marks);
                 if asked_whole {
@@ -1138,7 +1168,8 @@ impl Engine {
         let firsts = !first.is_empty() && {
             let hard = || profile.hard_filters();
             let open = |among: &[u32], facts: &RequestFacts<'_>, cx: &Constraints<'_>| {
-                let kept = |d: &Candidate| hard().all(|f| f.keep(facts, d, cx));
+                let kept =
+                    |d: &Candidate| !profile.blocks(d.id) && hard().all(|f| f.keep(facts, d, cx));
                 places::rows(decodes, decode_cx).any(|d| classed(among, d.pair_class) && kept(d))
             };
             let all = RequestFacts {

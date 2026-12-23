@@ -379,8 +379,8 @@ impl<B: BoundPlugin> Scorer for PluginScorer<B> {
             .is_some_and(|fallback| fallback.reads_session_pins())
     }
 
-    fn fence(&self, rows: &[Candidate], kept: Option<&mut Vec<u32>>) -> Option<FenceFlag> {
-        self.fallback.as_deref()?.fence(rows, kept)
+    fn fence(&self) -> Option<&FenceFlag> {
+        self.fallback.as_deref()?.fence()
     }
 }
 

@@ -503,7 +503,9 @@ fn saturation(
     let hard = || profile.hard_filters();
     let taken = || {
         reached(encode, cx.places)
-            .filter(|(at, row, of)| of.class != 0 && wanted.takes(*at, row, **of))
+            .filter(|(at, row, of)| {
+                of.class != 0 && wanted.takes(*at, row, **of) && !profile.blocks(row.id)
+            })
             .map(|(_, row, _)| row)
     };
     let last = taken()
@@ -759,7 +761,7 @@ impl Engine {
         let mut held_off = false;
         let open = |cx: &Constraints<'_>, row: &Candidate| {
             let hard = profile.hard_filters();
-            hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
+            !profile.blocks(row.id) && hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
         if needs {
             let any_member = side.encoders.read(

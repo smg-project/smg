@@ -111,14 +111,15 @@ pub(crate) use request_match::{HeaderAsked, RequestMatch, Tenant};
 pub(crate) use request_sharing::{BesideAPair, CountedRings, HoldersNamed, OfOneModel, RingRead};
 #[cfg(feature = "in-process")]
 pub(crate) use series::{render_hosts, render_session_table_full, render_spec};
-#[doc(hidden)]
-pub use stage_plan::FenceFlag;
 use stage_plan::{FilterParts, Planned, StagePlan};
 use stage_run::{
     combine_stages, keep_folded_rows, retain_rows, retain_soft_stage, STAGE_BATCH,
     STAGE_BATCH_MAX_ROWS,
 };
 use vetoed::{AllVetoed, Count, Half};
+
+#[doc(hidden)]
+pub use crate::stages::retired_workers::FenceFlag;
 
 /// Drops candidates before scoring; a `soft` filter steps aside when it would leave nothing.
 pub trait Filter: Any + Send + Sync + Debug {
@@ -412,7 +413,7 @@ pub trait Scorer: Lifecycle + Debug {
     }
 
     #[doc(hidden)]
-    fn fence(&self, _rows: &[Candidate], _kept: Option<&mut Vec<u32>>) -> Option<FenceFlag> {
+    fn fence(&self) -> Option<&FenceFlag> {
         None
     }
 }
@@ -5770,6 +5771,7 @@ pub struct Engine {
     stages_hear: EventSet,
     plans: Vec<StagePlan>,
     fence: Option<FenceFlag>,
+    fences: Box<[Option<FenceFlag>]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7140,13 +7142,15 @@ impl Engine {
             let needs = shadow.and_then(|shadow| profile_needs.get(shadow));
             needs.is_some_and(|needs| needs.ring)
         });
-        let plans = profiles.iter().map(StagePlan::of).collect();
+        let plans: Vec<_> = profiles.iter().map(StagePlan::of).collect();
+        let (fence, fences) = StagePlan::engine_fences(&plans);
         Self {
             #[cfg(feature = "in-process")]
             born: vec![generation; profiles.len()],
-            fence: StagePlan::engine_fence(&profiles),
             profiles: profiles.into_iter().map(Arc::new).collect(),
             plans,
+            fence,
+            fences,
             bindings,
             by_model,
             every_model,
@@ -7427,9 +7431,10 @@ impl Engine {
         for (at, stood) in kept.into_iter().enumerate() {
             let Some(stood) = stood else { continue };
             self.profiles[at] = Arc::clone(&standing.profiles[stood]);
+            self.plans[at].4.clone_from(&standing.plans[stood].4);
             self.born[at] = standing.born[stood];
         }
-        self.fence = StagePlan::engine_fence(&self.profiles);
+        (self.fence, self.fences) = StagePlan::engine_fences(&self.plans);
     }
 
     #[cfg(feature = "in-process")]

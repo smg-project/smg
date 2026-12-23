@@ -284,6 +284,7 @@ pub(super) fn emptied(
                 if row.has_capacity
                     && row.health.overloaded
                     && classed(classes, row.pair_class)
+                    && !profile.blocks(row.id)
                     && earlier_hard_keep(profile, emptied_by, facts, row, cx)
                 {
                     return NotOverloaded.name();
@@ -584,7 +585,7 @@ impl<'a> Half<'a> {
     }
 
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        self.hard().all(|f| f.keep(self.facts, row, cx))
+        !self.profile.blocks(row.id) && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> + '_ {
@@ -633,6 +634,9 @@ impl<'a> Half<'a> {
         let veto = self.tests_overload();
         let (mut first, mut over) = (None, None);
         for row in rows {
+            if self.profile.blocks(row.id) {
+                continue;
+            }
             first = first.or(Some(row));
             if !Healthy.keep(self.facts, &with_no_doubt(row), &lifted) {
                 continue;
@@ -666,6 +670,9 @@ impl<'a> Half<'a> {
         buf.open(self.rows.len(), self.cx);
         if buf.is_empty() {
             return None;
+        }
+        if let Some(stage) = self.profile.prune(self.rows, &mut buf.kept) {
+            return Some(stage);
         }
         let aside = self.limit_aside();
         for hard in aside.hard() {
@@ -792,7 +799,7 @@ impl<'a> Half<'a> {
         let veto = overload && self.tests_overload();
         buf.keep_best_partners(retry, |at| {
             let row = self.at(at);
-            if !classed(classes, row.pair_class) {
+            if !classed(classes, row.pair_class) || self.profile.blocks(row.id) {
                 return None;
             }
             let slot = !capacity || row.has_capacity;

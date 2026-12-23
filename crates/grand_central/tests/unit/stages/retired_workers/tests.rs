@@ -33,3 +33,39 @@ fn has_live_tracks_retirements_partial_admits_and_expiry() {
     assert!(!fence.has_live(t2));
     assert!(fence.is_empty());
 }
+
+#[test]
+fn fence_snapshot_handles_small_many_and_lazy_expiry() {
+    use super::Fence;
+
+    let mut retired = RetiredWorkers::default();
+    let fence = Fence::new("consistent-hash");
+    let t0 = Instant::now();
+    assert!(!fence.is_flagged());
+
+    let blocks = |id, t| {
+        fence
+            .load_live(t)
+            .is_some_and(|g| g.as_deref().is_some_and(|f| f.blocks(id, t)))
+    };
+
+    retired.retire(WorkerId(10), t0);
+    fence.publish(&retired, t0);
+    assert!(fence.is_flagged());
+    assert!(blocks(WorkerId(10), t0));
+    assert!(!blocks(WorkerId(11), t0));
+
+    // Expiry clears `is_flagged` lazily without locking.
+    assert!(fence.load_live(t0 + RETIRED_WORKER_TTL).is_none());
+    assert!(!fence.is_flagged());
+
+    // Burst beyond linear-scan limit uses binary search on sorted entries.
+    for id in 100..112 {
+        retired.retire(WorkerId(id), t0);
+    }
+    fence.publish(&retired, t0);
+    assert!(fence.is_flagged());
+    assert!(blocks(WorkerId(100), t0));
+    assert!(blocks(WorkerId(111), t0));
+    assert!(!blocks(WorkerId(200), t0));
+}
