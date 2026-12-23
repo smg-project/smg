@@ -1471,6 +1471,7 @@ fn placed_on(rows: &[WorkerId], one: bool) -> proto::EncodePlaced {
     proto::EncodePlaced {
         encoders: rows.iter().map(encoder).collect(),
         one,
+        overload_lifted: false,
     }
 }
 

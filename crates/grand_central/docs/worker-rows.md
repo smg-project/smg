@@ -204,6 +204,9 @@ The controller probes its workers while it leads.
 
 - A row that is taken out or failed and passes a probe short of its threshold has its next probe brought forward, to one timeout later where that is sooner.
 
+- A ready row vetoed unreachable by liveness is probed at once, or one timeout behind the last such probe where that is later.
+  While the veto stands, each probe that leaves the row ready brings the next to one timeout behind its launch where that is sooner.
+
 - A probe that moves a row's status starts both counts in a row again, of passes and of failures.
 
 | Probes | What follows |

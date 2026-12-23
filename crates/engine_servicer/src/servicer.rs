@@ -29,6 +29,12 @@ use crate::{
     ServerThread, ServicerConfig, ServicerError, Shutdown, STOP_MARGIN,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_LOADS_ENGINE_FOR_TEST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) async fn serve_with_grace<E: std::fmt::Display>(
     serving: impl Future<Output = Result<(), E>>,
     shutdown: Shutdown,
@@ -140,7 +146,7 @@ impl Shared {
         })
     }
 
-    fn live_engine(&self) -> Result<&ZmqEngineClient, Status> {
+    pub(crate) fn live_engine(&self) -> Result<&ZmqEngineClient, Status> {
         let client = self.engine()?;
         if !client.is_alive() {
             return Err(Status::unavailable("engine is not alive"));
@@ -153,6 +159,10 @@ impl Shared {
         let client = self.live_engine()?;
         if self.registry.is_warming() {
             return Err(Status::unavailable("servicer is warming up"));
+        }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_LOADS_ENGINE_FOR_TEST.with(std::cell::RefCell::take) {
+            hook();
         }
         Ok(client)
     }
@@ -373,6 +383,15 @@ impl Shared {
             state: Some(self.lifecycle_state()),
         }
     }
+
+    /// Moves the cached prompt tokens by source into their counters; a scrape calls it first.
+    pub(crate) fn take_cache_hits(&self) {
+        if let Some(client) = self.engine.client.get() {
+            for (engine_index, hits) in client.take_cache_hits() {
+                self.metrics.cache_hits(engine_index, &hits);
+            }
+        }
+    }
 }
 
 /// A running servicer's server: the gRPC listener on its runtime thread and
@@ -437,7 +456,11 @@ impl Server {
                     Arc::new(move || {
                         probe
                             .upgrade()
-                            .map(|state| state.shared().snapshot())
+                            .map(|state| {
+                                let shared = state.shared();
+                                shared.take_cache_hits();
+                                shared.snapshot()
+                            })
                             .unwrap_or_default()
                     }),
                 )
