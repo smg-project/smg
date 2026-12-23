@@ -17,7 +17,7 @@ impl MemoryStore {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn holding_lease_turn(&self) -> impl Drop + '_ {
+    pub(crate) fn holding_lease_turn(&self) -> impl Sized + '_ {
         self.turn_of(0)
     }
 
