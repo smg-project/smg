@@ -35,6 +35,7 @@ use std::io::{Error as IoError, ErrorKind, Result as IoResult};
 use std::{
     fmt,
     future::{poll_fn, Future},
+    mem,
     pin::{pin, Pin},
     sync::{
         atomic::{fence, AtomicU64, Ordering},
@@ -81,6 +82,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 static GRPC_STATUS: HeaderName = HeaderName::from_static("grpc-status");
 const RESYNC_EVENTS: u8 = 1;
 const RESYNC_PREPARE: u8 = 2;
+const MAX_DRAINING_SIBLINGS: usize = 8;
 
 tokio::task_local! {
     static PROBE_END: Mutex<Option<Arc<End>>>;
@@ -512,6 +514,8 @@ pub(crate) struct Shared {
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
+    /// Displaced sibling ends still draining after GOAWAY; aborted with `live` on invalidation.
+    draining: Mutex<Vec<Arc<End>>>,
     /// Held for the length of a dial; the guard carries the failure the last dial ended in (`None`
     /// after a connection), for callers queued behind it.
     dial: tokio::sync::Mutex<Option<DialFailure>>,
@@ -1119,10 +1123,26 @@ impl Shared {
         };
         ok.then(|| p.live_peer())?
     }
+    fn retain_draining(&self, old: Arc<End>) -> Option<Arc<End>> {
+        debug_assert!(self.transport_hook.is_none(), "hooked channel draining");
+        if old.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut d = self.draining.lock().unwrap_or_else(PoisonError::into_inner);
+        d.retain(|e| !e.closed.load(Ordering::Acquire));
+        let evicted = (d.len() >= MAX_DRAINING_SIBLINGS).then(|| d.remove(0));
+        d.push(old);
+        evicted
+    }
     fn abort_stale_live(&self) {
         debug_assert!(self.transport_hook.is_none(), "hooked channel aborted");
         let c = { self.live.lock().unwrap_or_else(|e| e.into_inner()).take() };
+        let draining =
+            mem::take(&mut *self.draining.lock().unwrap_or_else(PoisonError::into_inner));
         c.inspect(|c| c.end.abort_driver());
+        for end in draining {
+            end.abort_driver();
+        }
     }
 
     fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
@@ -1238,6 +1258,7 @@ impl Shared {
         let previous = if is_sib {
             let peer = connection.end.peer_addr.get().copied();
             let mut prev = None;
+            let mut evicted = None;
             let ok = peer.is_some()
                 && self
                     .primary
@@ -1255,9 +1276,15 @@ impl Shared {
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .replace(connection.clone());
+                            if let Some(old) = &prev {
+                                evicted = self.retain_draining(Arc::clone(&old.end));
+                            }
                         }
                         allow
                     });
+            if let Some(end) = evicted {
+                end.abort_driver();
+            }
             if !ok {
                 connection.end.abort_driver();
                 return Err("primary peer changed".into());

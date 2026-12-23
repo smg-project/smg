@@ -4280,10 +4280,12 @@ async fn concurrent_loads_only_call_cannot_steal_or_mismatch_prepared_transport_
         let mut idx = 0usize;
         while let Ok((io, _)) = listener.accept().await {
             idx += 1;
-            if idx == 2 {
+            let conn_idx = idx;
+            if conn_idx == 2 {
                 drop(io);
                 continue;
             }
+            let id = if conn_idx >= 4 { "pod-b" } else { "pod-a" };
             #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
             tokio::spawn(async move {
                 let Ok(mut h2) = h2::server::handshake(io).await else {
@@ -4293,7 +4295,7 @@ async fn concurrent_loads_only_call_cannot_steal_or_mismatch_prepared_transport_
                     let reply = http::Response::builder()
                         .status(200)
                         .header("content-type", "application/grpc")
-                        .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
                         .header("grpc-status", "0")
                         .body(())
                         .expect("response");
@@ -4339,9 +4341,9 @@ async fn concurrent_loads_only_call_cannot_steal_or_mismatch_prepared_transport_
         "concurrent loads-only call must not steal caller A's shared-primary verdict and flip caller A onto sibling"
     );
 
-    // Converse: Caller C gets isolated == true, sibling drops before Caller C subscribes, and
-    // another caller runs loads-only; Caller C must fail closed with Unavailable instead of
-    // silently subscribing on primary.
+    // Converse: Caller C gets isolated == true, sibling drops before Caller C subscribes, and a
+    // competing unprepared loads-only call hits a mismatched replacement sibling and flips mode
+    // to Shared; Caller C must fail closed with Unavailable instead of subscribing on primary.
     let prep_c = primary
         .prepare_sibling()
         .await
@@ -4350,13 +4352,310 @@ async fn concurrent_loads_only_call_cannot_steal_or_mismatch_prepared_transport_
     if let Some(sib) = primary.shared.peer().sibling.clone() {
         sib.abort_stale_live();
     }
+    let (loads_fallback, _) = primary
+        .kv_channel(Some(false), None)
+        .await
+        .expect("competing loads-only call falls back to primary on mismatched replacement");
+    assert!(
+        Arc::ptr_eq(&loads_fallback.shared, &primary.shared),
+        "competing loads-only call on mismatched replacement sibling must select primary"
+    );
+    assert!(
+        primary.shared.peer().mode == super::SiblingMode::Shared,
+        "competing loads-only mismatch must flip mode to Shared"
+    );
     let err = primary
         .kv_channel(Some(true), Some(prep_c))
         .await
         .map(|_| ())
-        .expect_err("caller C with isolated prep must fail closed when sibling is lost");
+        .expect_err("caller C with isolated prep must fail closed after mode flips to Shared");
     assert_eq!(err.code(), tonic::Code::Unavailable);
 
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn draining_sibling_kv_stream_after_goaway_is_aborted_on_primary_switch() {
+    use std::{sync::PoisonError, task::Waker};
+
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (primary1_drop_tx, primary1_drop_rx) = oneshot::channel::<()>();
+    let (stream1_frame2_tx, stream1_frame2_rx) = oneshot::channel::<()>();
+    let (stream1_hold_tx, stream1_hold_rx) = oneshot::channel::<()>();
+    let (stream2_hold_tx, stream2_hold_rx) = oneshot::channel::<()>();
+    let p1_drop = Arc::new(Mutex::new(Some(primary1_drop_rx)));
+    let s1_gates = Arc::new(Mutex::new(Some((stream1_frame2_rx, stream1_hold_rx))));
+    let s2_hold = Arc::new(Mutex::new(Some(stream2_hold_rx)));
+    let p1_drop_srv = Arc::clone(&p1_drop);
+    let s1_gates_srv = Arc::clone(&s1_gates);
+    let s2_hold_srv = Arc::clone(&s2_hold);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test VIP server exercising sibling GOAWAY drain and primary failover"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let p1_rx = Arc::clone(&p1_drop_srv);
+            let s1_rx = Arc::clone(&s1_gates_srv);
+            let s2_rx = Arc::clone(&s2_hold_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                if conn_idx == 1 {
+                    let mut drop_rx = p1_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .expect("primary1 drop rx");
+                    loop {
+                        tokio::select! {
+                            _ = &mut drop_rx => break,
+                            next = h2.accept() => {
+                                let Some(Ok((_req, mut respond))) = next else { break; };
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                                    .header("grpc-status", "0")
+                                    .body(())
+                                    .expect("response");
+                                let _ = respond.send_response(reply, true);
+                            }
+                        }
+                    }
+                    return;
+                }
+                let id = if conn_idx <= 3 { "pod-a" } else { "pod-b" };
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    let path = req.uri().path();
+                    if conn_idx == 2 && path == "/s/SubscribeKvEvents" {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("stream1 headers");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(b"pod-a-batch-1"), false);
+                            h2.graceful_shutdown();
+                            if let Some((frame2_rx, hold_rx)) =
+                                s1_rx.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "draining pod-a KV stream held open across GOAWAY"
+                                )]
+                                tokio::spawn(async move {
+                                    if frame2_rx.await.is_ok() {
+                                        let _ = send
+                                            .send_data(Bytes::from_static(b"pod-a-batch-2"), false);
+                                    }
+                                    let _ = hold_rx.await;
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    if conn_idx == 3 && path == "/s/SubscribeLoads" {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("stream2 headers");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(b"pod-a-loads-1"), false);
+                            if let Some(hold_rx) =
+                                s2_rx.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "replacement sibling stream held open across switch"
+                                )]
+                                tokio::spawn(async move {
+                                    let _ = hold_rx.await;
+                                    drop(send);
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+                let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects to pod-a");
+
+    // Subscription 1 verifies sibling conn 2 (pod-a) and opens an active KV stream.
+    let prep1 = primary
+        .prepare_sibling()
+        .await
+        .expect("prepare isolated sibling on pod-a");
+    assert!(prep1.is_isolated());
+    let (mut sib1_ch, _) = primary
+        .kv_channel(Some(true), Some(prep1))
+        .await
+        .expect("select verified sibling conn 2");
+    assert!(!Arc::ptr_eq(&sib1_ch.shared, &primary.shared));
+    let conn2_end = sib1_ch.shared.live().expect("conn 2 live").end;
+    let resp1 = call(
+        &mut sib1_ch,
+        request("/s/SubscribeKvEvents", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("KV stream opens on conn 2");
+    let mut body1 = resp1.into_body();
+    let frame1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("frame 1 arrives")
+    .expect("frame 1 present")
+    .expect("frame 1 ok");
+    assert_eq!(
+        frame1.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-batch-1"))
+    );
+
+    // Wait for client h2 driver to observe conn 2's graceful GOAWAY.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dead = sib1_ch.shared.live().is_some_and(|mut c| {
+                let mut cx = Context::from_waker(Waker::noop());
+                matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))
+            });
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed GOAWAY on conn 2");
+
+    // Second subscription redials sibling conn 3 (pod-a), displacing conn 2 while stream 1 drains.
+    let (mut sib2_ch, _) = primary
+        .kv_channel(Some(false), None)
+        .await
+        .expect("second subscription redials sibling conn 3");
+    assert!(!Arc::ptr_eq(&sib2_ch.shared, &primary.shared));
+    let conn3_end = sib2_ch.shared.live().expect("conn 3 live").end;
+    assert!(
+        !Arc::ptr_eq(&conn2_end, &conn3_end),
+        "conn 3 must displace conn 2 in sibling live slot"
+    );
+    let resp2 = call(
+        &mut sib2_ch,
+        request("/s/SubscribeLoads", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("loads stream opens on conn 3");
+    let mut body2 = resp2.into_body();
+    let loads1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body2).poll_frame(cx)),
+    )
+    .await
+    .expect("loads frame 1 arrives")
+    .expect("loads frame 1 present")
+    .expect("loads frame 1 ok");
+    assert_eq!(
+        loads1.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-loads-1"))
+    );
+
+    // While primary stays on pod-a, conn 2's draining stream continues receiving frames.
+    let _ = stream1_frame2_tx.send(());
+    let frame2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("frame 2 drains cleanly while primary stays on pod-a")
+    .expect("frame 2 present")
+    .expect("frame 2 ok");
+    assert_eq!(
+        frame2.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-batch-2"))
+    );
+    assert!(!conn2_end.closed.load(Ordering::Acquire));
+
+    // Switch primary from pod-a (conn 1) to pod-b (conn 4).
+    let primary1_end = primary.shared.live().expect("primary conn 1 live").end;
+    let _ = primary1_drop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !primary1_end.closed.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("primary conn 1 closed");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary redials to pod-b");
+
+    // Both the displaced draining conn 2 stream and replacement conn 3 stream must abort now.
+    let aborted1 = tokio::time::timeout(
+        Duration::from_secs(2),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("displaced draining KV stream must be aborted when primary switches");
+    assert!(
+        matches!(aborted1, Some(Err(_))),
+        "displaced draining KV stream must terminate with error on primary switch, got {aborted1:?}"
+    );
+    assert!(
+        conn2_end.closed.load(Ordering::Acquire),
+        "displaced sibling end must be closed after primary switch"
+    );
+
+    let aborted2 = tokio::time::timeout(
+        Duration::from_secs(2),
+        poll_fn(|cx| Pin::new(&mut body2).poll_frame(cx)),
+    )
+    .await
+    .expect("replacement sibling stream must be aborted when primary switches");
+    assert!(
+        matches!(aborted2, Some(Err(_))),
+        "replacement sibling stream must terminate with error on primary switch, got {aborted2:?}"
+    );
+    assert!(
+        conn3_end.closed.load(Ordering::Acquire),
+        "replacement sibling end must be closed after primary switch"
+    );
+
+    let err = primary
+        .prepare_sibling()
+        .await
+        .expect_err("re-preparing on pod-b must report publisher change");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+
+    drop((stream1_hold_tx, stream2_hold_tx));
     accept_task.abort();
 }
 

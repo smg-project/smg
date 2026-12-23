@@ -1250,7 +1250,8 @@ impl KvChannelPrep {
         }
     }
 
-    pub const fn isolated() -> Self {
+    #[cfg(test)]
+    pub(crate) const fn isolated() -> Self {
         Self {
             isolated: true,
             use_sibling: true,
@@ -1258,7 +1259,8 @@ impl KvChannelPrep {
         }
     }
 
-    pub const fn from_isolated(isolated: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) const fn from_isolated(isolated: bool) -> Self {
         if isolated {
             Self::isolated()
         } else {
@@ -1267,6 +1269,7 @@ impl KvChannelPrep {
     }
 
     pub const fn for_transport(isolated: bool, use_sibling: bool, primary_gen: u64) -> Self {
+        debug_assert!(!isolated || use_sibling);
         Self {
             isolated,
             use_sibling,
@@ -3942,5 +3945,39 @@ mod prefill_work_tests {
         assert_eq!(rank.estimated_running_prefill_tokens, Some(16000.));
         rank.rebase_prefill_work(base + Duration::from_secs(2), base + Duration::from_secs(8));
         assert_eq!(rank.estimated_running_prefill_tokens, Some(0.));
+    }
+}
+
+#[cfg(test)]
+mod kv_channel_prep_tests {
+    use super::KvChannelPrep;
+
+    #[test]
+    fn for_transport_and_test_constructors_preserve_flags() {
+        let isolated = KvChannelPrep::for_transport(true, true, 1);
+        assert!(isolated.is_isolated());
+        assert!(isolated.use_sibling());
+        assert_eq!(isolated.primary_gen(), 1);
+
+        let hookless = KvChannelPrep::for_transport(false, true, 2);
+        assert!(!hookless.is_isolated());
+        assert!(hookless.use_sibling());
+        assert_eq!(hookless.primary_gen(), 2);
+
+        let shared = KvChannelPrep::for_transport(false, false, 3);
+        assert!(!shared.is_isolated());
+        assert!(!shared.use_sibling());
+        assert_eq!(shared.primary_gen(), 3);
+
+        assert!(KvChannelPrep::isolated().is_isolated());
+        assert!(KvChannelPrep::from_isolated(true).is_isolated());
+        assert!(!KvChannelPrep::from_isolated(false).is_isolated());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "!isolated || use_sibling")]
+    fn for_transport_rejects_isolated_without_sibling() {
+        let _ = KvChannelPrep::for_transport(true, false, 1);
     }
 }
