@@ -66,7 +66,6 @@ admissions:
         - limit: 100
           metrics: [{ name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
         - size: 4
