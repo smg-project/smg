@@ -439,12 +439,8 @@ impl<'a> Live<'a> {
     }
 
     #[inline(never)]
-    fn states_over_plain<const AGED: bool>(
-        &self,
-        rows: &mut [Candidate],
-        states: &[Arc<WorkerRuntime>],
-    ) {
-        for (row, state) in rows.iter_mut().zip(states) {
+    fn states_over_plain<const AGED: bool>(&self, r: &mut [Candidate], s: &[Arc<WorkerRuntime>]) {
+        for (row, state) in r.iter_mut().zip(s) {
             Self::state_as(state.as_ref(), row);
             if AGED {
                 self.stamp(row);
@@ -1569,12 +1565,12 @@ impl PoolRecords {
             return self.write_over::<true, false>(workers, live, rows, stands);
         }
         let held = live.loads.map(|_| self.reported.load());
-        let source = match (live.loads, held.as_ref()) {
-            (Some(loads), Some(h)) => h
-                .as_deref()
+        let rep = held.as_deref().and_then(Option::as_deref);
+        let source = match live.loads {
+            Some(loads) => rep
                 .filter(|reported| reported.is_of(loads))
                 .map(|reported| (reported.serial, reported.all)),
-            _ => Some((self.serial, self.fixed.is_empty())),
+            None => Some((self.serial, self.fixed.is_empty())),
         };
         let standing = |source| Standing {
             source: Some(source),
@@ -1593,7 +1589,6 @@ impl PoolRecords {
         // the places, and under a snapshot alone. Rows that stand under
         // none were copied from the list's fixed rows and carry no report.
         let stamps = live.loads.is_some() && live.stamps();
-        let rep = held.as_deref().and_then(Option::as_deref);
         match self.counted() {
             Some(states) => {
                 for &place in places {

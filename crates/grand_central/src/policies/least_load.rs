@@ -254,11 +254,10 @@ impl LeastLoad {
         } else {
             (mean_reqs + u64::from(r.queued), sent.tokens)
         };
+        let pre = r.running_prefill_tokens as f32;
         let running_work = match (r.running_prefill_reported, role) {
-            (true, Role::Single) => {
-                r.running as f32 * running_mean + r.running_prefill_tokens as f32
-            }
-            (true, Role::Prefill) => r.running_prefill_tokens as f32,
+            (true, Role::Single) => r.running as f32 * running_mean + pre,
+            (true, Role::Prefill) => pre,
             _ => r.running as f32 * running_mean,
         };
         exact_tokens as f32 + mean_reqs as f32 * self.mean_prefill_tokens as f32 + running_work
@@ -683,12 +682,11 @@ impl LeastLoad {
         };
         let has_sends = !sends.is_empty();
         let owed = |c: &Candidate, r, active_tokens: Option<u32>| {
-            let entry = has_sends.then(|| sends.entry_non_empty(c)).flatten();
             let running_mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
             self.owed_for(
                 facts,
                 (c, r),
-                entry,
+                has_sends.then(|| sends.entry_non_empty(c)).flatten(),
                 running_mean,
                 active_tokens.map(|tokens| (tokens, pool_mean)),
             )

@@ -15,7 +15,7 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -28,6 +28,7 @@ use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
+    time::Instant,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{
@@ -2383,7 +2384,7 @@ impl LoadRecords {
                     return batch;
                 }
             }
-            tokio::time::sleep_until(self.next_tick.into()).await;
+            tokio::time::sleep_until(self.next_tick).await;
             self.next_tick = Instant::now() + LOAD_TICK;
             self.to_visit = 0..self.ranks.len();
         }
@@ -3986,7 +3987,7 @@ mod tests {
             .expect("accepted")
             .into_inner();
         while stream.next().await.is_some() {}
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let batch = tokio::time::timeout_at(deadline, records.next())
                 .await
@@ -4109,16 +4110,16 @@ mod tests {
             .expect("accepted")
             .into_inner();
         while stream.next().await.is_some() {}
-        let batch = loop {
-            let batch = tokio::time::timeout(Duration::from_secs(5), events.next())
-                .await
-                .expect("rank 2's batch in time")
-                .expect("an item")
-                .expect("a batch");
-            if !batch.events.is_empty() {
-                break batch;
+        let batch = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let batch = events.next().await.expect("an item").expect("a batch");
+                if !batch.events.is_empty() {
+                    break batch;
+                }
             }
-        };
+        })
+        .await
+        .expect("rank 2's batch in time");
         assert_eq!(batch.dp_rank, Some(2));
         assert!(batch.load.as_ref().is_some_and(|load| !load.load_only));
         let mut last_of_rank_2 = batch.sequence_number;
@@ -5030,5 +5031,58 @@ mod tests {
             .await
             .expect("the answer is sent once the worker is resumed");
         assert_eq!(ids, [vec![], vec![7, 8, 9]]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_drives_load_records_ticks_and_heartbeats() {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let (worker, _stop) = MockScheduler::for_tests(Config::default(), 65_182);
+        let mut records = LoadRecords::new(vec![RankLoadSource::of(&worker, 0)], Some(0));
+
+        let t0 = Instant::now();
+        let first = records.next().await;
+        assert_eq!(t0.elapsed(), LOAD_TICK);
+        assert_eq!(first.load.expect("initial load").sample, 1);
+
+        let second = records.next().await;
+        assert_eq!(t0.elapsed(), LOAD_TICK + HEARTBEAT_INTERVAL);
+        assert_eq!(second.load.expect("first heartbeat").sample, 2);
+
+        let third = records.next().await;
+        assert_eq!(t0.elapsed(), LOAD_TICK + HEARTBEAT_INTERVAL * 2);
+        assert_eq!(third.load.expect("second heartbeat").sample, 3);
+
+        let fourth = records.next().await;
+        assert_eq!(
+            t0.elapsed(),
+            LOAD_TICK + HEARTBEAT_INTERVAL * 2 + HEARTBEAT_BACKOFF
+        );
+        assert_eq!(fourth.load.expect("backoff heartbeat").sample, 4);
+    }
+
+    #[test]
+    fn load_records_and_rank_clock_do_not_panic_outside_tokio_runtime() {
+        std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+            });
+        })
+        .join()
+        .expect("paused runtime thread");
+
+        let (worker, _stop) = MockScheduler::for_tests(Config::default(), 65_183);
+        let mut records = LoadRecords::new(vec![RankLoadSource::of(&worker, 0)], Some(0));
+        let mut batch = common::KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            ..Default::default()
+        };
+        records.stamp(&mut batch);
+        assert_eq!(batch.load.expect("stamped load").sample, 1);
     }
 }

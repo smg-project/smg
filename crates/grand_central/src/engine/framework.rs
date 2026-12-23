@@ -7804,6 +7804,14 @@ impl Engine {
         let object = |at: &usize| Arc::clone(&self.profiles[*at]);
         hearing.profiles = stood.iter().map(object).collect();
         hearing.born = stood.iter().map(|&at| self.born[at]).collect();
+        hearing.keepers = self
+            .keepers
+            .iter()
+            .filter_map(|&place| {
+                let pos = stood.iter().position(|&at| at == place.profile())?;
+                Some(place.in_profile(pos))
+            })
+            .collect();
         let born = |at: usize| self.sent_born.get(at).copied().unwrap_or(self.generation);
         let counts = (0..self.sent_credits.len()).filter(|&at| made(born(at)));
         let count = |at| Arc::clone(&self.sent_credits[at]);
