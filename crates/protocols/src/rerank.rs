@@ -363,22 +363,38 @@ pub(crate) mod fast_json {
         Some((stream.next()?.ok()?, start.get(stream.byte_offset()..)?))
     }
 
+    #[inline(never)]
+    pub(crate) fn scan_plain_long(b: &[u8]) -> usize {
+        let f = |s, &c: &u8| s + u8::from(c < 0x20) + u8::from(c == b'"') + u8::from(c == b'\\');
+        let (ch, _) = b.as_chunks::<32>();
+        let i = 32
+            * ch.iter()
+                .position(|k| k.iter().fold(0, f) != 0)
+                .unwrap_or(ch.len());
+        i + b[i..]
+            .iter()
+            .take_while(|&&c| c >= 0x20 && c != b'"' && c != b'\\')
+            .count()
+    }
+
+    fn unescape_json_str(start: &str) -> Option<(String, &str)> {
+        unescape_str_from(start.strip_prefix('"')?, 0)
+    }
+
     #[cold]
     #[inline(never)]
-    fn unescape_json_str(start: &str) -> Option<(String, &str)> {
+    pub(crate) fn unescape_str_from(body: &str, mut i: usize) -> Option<(String, &str)> {
         fn hex4(b: &[u8]) -> Option<u16> {
             b.iter().try_fold(0u16, |a, &c| {
                 Some((a << 4) | u16::try_from(char::from(c).to_digit(16)?).ok()?)
             })
         }
-        let body = start.strip_prefix('"')?;
         let bytes = body.as_bytes();
-        let (mut out, mut i) = (String::with_capacity(32), 0usize);
+        let mut out = String::with_capacity(i.max(32));
+        out.push_str(body.get(..i)?);
         while i < bytes.len() {
             let seg = i;
-            while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] != b'"' && bytes[i] != b'\\' {
-                i += 1;
-            }
+            i += scan_plain_long(&bytes[i..]);
             out.push_str(body.get(seg..i)?);
             match *bytes.get(i)? {
                 b'"' => return Some((out, body.get(i + 1..)?)),

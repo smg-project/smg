@@ -9913,7 +9913,7 @@ mod pool_tests {
         ) where
             T: serde::Serialize + DeserializeOwned + Validate + Normalizable + Send + 'static,
         {
-            use crate::interactions::direct_json::IN_PLACE_REPARSE_CALLS;
+            use crate::interactions::direct_json::REPARSE_CALLS;
             let bytes = Bytes::copy_from_slice(raw);
             let req = Request::builder()
                 .method("POST")
@@ -9921,7 +9921,7 @@ mod pool_tests {
                 .body(Body::from(bytes.clone()))
                 .expect("request builds");
             STOCK_FALLBACK_CALLS.with(|c| c.set(0));
-            IN_PLACE_REPARSE_CALLS.with(|c| c.set(0));
+            REPARSE_CALLS.with(|c| c.set(0));
             let direct = ValidatedJson::<T>::from_request(req, &()).await;
             assert_eq!(
                 STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
@@ -9931,7 +9931,7 @@ mod pool_tests {
             );
             if let Some(exp) = expect_reparse {
                 assert_eq!(
-                    IN_PLACE_REPARSE_CALLS.with(std::cell::Cell::get),
+                    REPARSE_CALLS.with(std::cell::Cell::get),
                     exp,
                     "single-frame in-place reparse count raw={:?}",
                     String::from_utf8_lossy(raw)
@@ -10004,7 +10004,7 @@ mod pool_tests {
                     .body(Body::new(PendingPair(steps)))
                     .expect("pending request builds");
                 STOCK_FALLBACK_CALLS.with(|c| c.set(0));
-                IN_PLACE_REPARSE_CALLS.with(|c| c.set(0));
+                REPARSE_CALLS.with(|c| c.set(0));
                 let pending = ValidatedJson::<T>::from_request(preq, &()).await;
                 assert_eq!(
                     STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
@@ -10014,7 +10014,7 @@ mod pool_tests {
                 );
                 if let Some(exp) = expect_reparse {
                     assert_eq!(
-                        IN_PLACE_REPARSE_CALLS.with(std::cell::Cell::get),
+                        REPARSE_CALLS.with(std::cell::Cell::get),
                         exp,
                         "pending-frame in-place reparse count raw={:?}",
                         String::from_utf8_lossy(raw)
@@ -10100,6 +10100,15 @@ mod pool_tests {
                 .collect::<Vec<_>>()
                 .join(",")
         );
+        let flat_10_tools = format!(
+            "[{}]",
+            (0..10)
+                .map(|i| format!(
+                    r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"a":{{"type":"string"}},"b":{{"type":"integer"}},"c":{{"type":"boolean"}},"d":{{"type":"number"}}}}}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let pad_4k = "a".repeat(4096);
         check_parity_with_reparse::<InteractionsRequest>(
             format!(
@@ -10112,10 +10121,23 @@ mod pool_tests {
         )
         .await;
         check_parity_with_reparse::<InteractionsRequest>(
-            format!(r#"{{"model":"m","input":"{pad_4k}","stream":false,"tools":{flat_20_tools}}}"#)
+            format!(r#"{{"model":"m","input":"{pad_4k}\n"}}"#).as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{pad_4k}","stream":false,"tools":{flat_10_tools}}}"#)
                 .as_bytes(),
             0,
             Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{pad_4k}","stream":false,"tools":{flat_20_tools}}}"#)
+                .as_bytes(),
+            0,
+            Some(1),
         )
         .await;
         check_parity_with_reparse::<InteractionsRequest>(
@@ -10124,7 +10146,7 @@ mod pool_tests {
             )
             .as_bytes(),
             0,
-            Some(0),
+            Some(1),
         )
         .await;
         check_parity::<InteractionsRequest>(
@@ -10219,12 +10241,43 @@ mod pool_tests {
         )
         .await;
         check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            br#"{"model":"m","type":"realtime"}"#,
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            br#"{"model":"m","type":"r\u0065altime"}"#,
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"f","parameters":{{"a":{}}}}}}}"#,
+                arr(124)
+            )
+            .as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"f","parameters":{{"a":{}}}}}}}"#,
+                arr(125)
+            )
+            .as_bytes(),
+            1,
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
             format!(
                 r#"{{"type":"realtime","model":"m","instructions":"{pad_4k}","tools":{{"type":"function","name":"fn_0","description":"tool","parameters":{{"items":{flat_130_items}}}}}}}"#
             )
             .as_bytes(),
             0,
-            Some(0),
+            Some(1),
         )
         .await;
         check_parity::<RealtimeSessionCreateRequest>(

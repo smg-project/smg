@@ -506,6 +506,12 @@ fn reading_a_realtime_session_request_through_the_entry_check() {
         r#"{"type":"realtime","model":"m"}"#,
     )
     .expect("the body is accepted");
+    entry_check_allocations::<openai_protocol::realtime_session::RealtimeSessionCreateRequest>(
+        "realtime-session-reversed",
+        3,
+        r#"{"model":"m","type":"realtime"}"#,
+    )
+    .expect("the reversed-order body is accepted");
 }
 
 #[cfg(feature = "axum")]
