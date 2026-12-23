@@ -58,7 +58,7 @@ pub(crate) fn profile() -> ProfileSpec {
 }
 
 const MIN_ABSOLUTE_MARGIN: f32 = 4.0;
-/// Tokens charged per uncounted local request, and the least backlog lead that spills a holder.
+/// Tokens charged per uncounted local request, and the floor a backlog lead must exceed to spill.
 const QUEUE_FLOOR: u32 = DEFAULT_MEAN_PREFILL_TOKENS;
 
 /// A match of at most this many blocks and under half the request is a miss for the slice.
@@ -599,16 +599,17 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let whole = self.gates.whole(facts);
         let (mut in_flight, mut most) = (0u64, 0u32);
         let mut queue = QueueGate::default();
-        let (mut sum, queued) = (0u64, self.backend_queue);
+        let (mut sum, use_queue) = (0u64, self.backend_queue);
         queue.min_kv = self.gates.kv_min(candidates, kept, &load);
+        let reads_load = use_queue || queue.min_kv.is_some();
         let mut count = |row: u32| {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
             in_flight += u64::from(local);
             most = most.max(local);
-            let rep = Option::flatten((queued || queue.min_kv.is_some()).then(|| load(candidate)));
-            sum += u64::from(queue.note(&self.gates, local, rep.filter(|_| queued), 0.0));
-            self.gates.kv_over(queue.min_kv, || rep)
+            let report = reads_load.then(|| load(candidate)).flatten();
+            sum += u64::from(queue.note(&self.gates, local, report.filter(|_| use_queue), 0.0));
+            self.gates.kv_over(queue.min_kv, || report)
         };
         let mut best = 0;
         let mut low = u32::MAX;
@@ -757,11 +758,10 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let mut best = 0;
         let mut low = u32::MAX;
         if !named.holders.is_empty() {
+            let kv_over = |i: usize| self.gates.kv_over(queue.min_kv, || load(&candidates[i]));
             for (o, &i) in out.iter_mut().zip(kept) {
                 let matched = self.matched(named.entry(i), whole);
-                let c = &candidates[i as usize];
-                let over = self.gates.kv_over(queue.min_kv, || load(c));
-                let matched = if over { 0 } else { matched };
+                let matched = if kv_over(i as usize) { 0 } else { matched };
                 *o = f32::from_bits(matched);
                 best = best.max(matched);
                 if TEMPERED && matched > 0 {
