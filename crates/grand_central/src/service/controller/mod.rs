@@ -27,6 +27,7 @@ mod settings;
 mod snapshot;
 pub(crate) use crate::document::operator::{spec_store, SpecRejected};
 pub(crate) mod tls;
+mod warm_lists;
 mod warm_up;
 pub(crate) mod wire;
 pub(crate) mod workers;
@@ -73,7 +74,7 @@ use self::{
 #[doc(inline)]
 pub use crate::service::protocol::{PRINCIPAL_ENTRY, PROTOCOL_FLOOR, PROTOCOL_VERSION};
 use crate::{
-    document::operator::spec_file::SpecFile,
+    document::{operator::spec_file::SpecFile, spec::PolicySpec},
     service::{
         elector::{Elector, Fence},
         protocol::{ANSWER_WAIT, KEEPALIVE},
@@ -247,10 +248,11 @@ impl Controller {
             .reading_no_share()
             .reading_no_holders_by_profile()
             .lending_no_rings()
-            .answering_no_refusal_blocks()
+            .answering_refusal_blocks()
             .counting_no_worker_load()
             .asking_no_controller()
             .stating_places_by_frames()
+            .judged_also_by(PolicySpec::check_gateway_refusal_headers)
     }
 
     /// Validates the configuration, installs the process crypto provider, parses TLS, binds the
@@ -581,7 +583,7 @@ impl Controller {
     }
 
     /// Takes `dir` as the store of persistent specs, waiting up to [`Config::shutdown_grace`] for
-    /// its lock; refused beside a shared lease.
+    /// its lock; refused beside a shared lease or when empty.
     pub async fn spec_store(&mut self, dir: impl Into<PathBuf>) -> Result<(), Error> {
         let path = dir.into();
         let refused = |source| Error::SpecStore {
@@ -604,6 +606,9 @@ impl Controller {
             // Keep the log and metrics with the bind in case the caller stops waiting.
             tokio::task::spawn_blocking(move || {
                 let store = SpecStore::open_within(path, wait)?;
+                if store.is_empty() {
+                    return Err(StoreRefused::Empty);
+                }
                 let held = store.dir().to_owned();
                 generations.bind_store(store)?;
                 info!(
@@ -803,6 +808,12 @@ impl Controller {
             frame_loads::tell_engine(Arc::clone(&store), workers.holder(), published, told_stop);
         tasks.spawn(async move {
             told.await;
+            Ok(())
+        });
+        let warmer = warm_lists::ListWarmer::new(Arc::clone(&store), workers.holder());
+        let warm_stop = stop.subscribe();
+        tasks.spawn(async move {
+            warmer.run(warm_stop).await;
             Ok(())
         });
         let restores = shared.replication.clone();

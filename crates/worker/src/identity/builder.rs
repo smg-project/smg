@@ -120,7 +120,16 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let default = WorkerKeyCheck::default();
         let previous = worker.as_any().downcast_ref::<BasicWorker>();
         let policy = previous.map_or(&default, |worker| &worker.key_check);
-        policy.check(&worker.metadata().spec, *worker.connection_mode(), key)
+        let supports_tls = worker
+            .engine_connector()
+            .or_else(D::default_connector)
+            .is_some_and(|connector| connector.supports_tls());
+        policy.check_with_tls(
+            &worker.metadata().spec,
+            *worker.connection_mode(),
+            key,
+            supports_tls,
+        )
     }
 
     /// A builder holding a live worker's spec, resolved settings, HTTP client and current status,
@@ -431,7 +440,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
-        self.key_check.validate(&mut self.spec);
+        let candidate_connector = self.engine_connector.or_else(D::default_connector);
+        let supports_tls = candidate_connector
+            .as_deref()
+            .is_some_and(EngineConnector::supports_tls);
+        self.key_check
+            .validate_with_tls(&mut self.spec, supports_tls);
 
         // An ipc:// ZMQ worker has no host, so bootstrap_host is not derived for it; host:port
         // parsing would warn and default to localhost.
@@ -463,7 +477,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         };
 
         let engine_connector = if self.key_check.result().is_ok() {
-            self.engine_connector.or_else(D::default_connector)
+            candidate_connector
         } else {
             self.engine_connection = None;
             self.shared_engine_connection = None;

@@ -74,10 +74,6 @@ impl Worker {
              that wire states no tokenizer path"
         );
         let unsupported = first_written([
-            (
-                self.role == Some(Some(Role::Encode)),
-                "`workers[].role` `encode`",
-            ),
             (self.ranks.is_some(), "`workers[].ranks`"),
             (self.provider.is_some(), "`workers[].provider`"),
         ]);
@@ -142,22 +138,62 @@ impl Worker {
         self.role.flatten().unwrap_or(Role::Single)
     }
 
-    pub(crate) fn is_pair_side(&self) -> bool {
-        matches!(self.role(), Role::Prefill | Role::Decode)
+    pub(crate) fn is_disaggregated(&self) -> bool {
+        self.role() != Role::Single
     }
 
     pub(crate) fn needs_bootstrap_port(&self) -> bool {
-        self.role() == Role::Prefill
+        matches!(self.role(), Role::Prefill | Role::Encode)
+    }
+
+    pub(crate) fn mock_flag_value(&self, flag: &str) -> Option<&str> {
+        let mut found = None;
+        let mut iter = self.args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--zmq-lockstep" => {}
+                "-h" | "--help" => return None,
+                other => {
+                    let value = iter.next().map(String::as_str);
+                    if other == flag {
+                        found = value;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn is_realistic(&self) -> bool {
+        self.mock_flag_value("--engine") == Some("realistic")
+    }
+
+    pub(crate) fn non_tokenspeed_wire(&self) -> bool {
+        let (mut wire, mut args) = (None, self.args.iter());
+        while let Some(arg) = args.next() {
+            if arg == "--grpc-wire" {
+                wire = args.next().map(String::as_str);
+            } else if let Some(v) = arg.strip_prefix("--grpc-wire=") {
+                wire = Some(v);
+            }
+        }
+        wire.is_some_and(|w| w != "tokenspeed")
     }
 }
 
-pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {
-    if !workers.iter().any(Worker::is_pair_side) {
+pub(super) fn check_roles(workers: &[Worker]) -> Result<()> {
+    if !workers.iter().any(Worker::is_disaggregated) {
         return Ok(());
     }
     ensure!(
         !workers.iter().any(|worker| worker.role() == Role::Single),
-        "`workers` mixes `single` with `prefill` or `decode` roles"
+        "`workers` mixes `single` with `prefill`, `decode` or `encode` roles"
+    );
+    ensure!(
+        workers
+            .iter()
+            .all(|w| w.role() != Role::Encode || w.speaks_grpc()),
+        "`encode` workers require `wire: grpc`"
     );
     let has_prefill = workers.iter().any(|worker| worker.role() == Role::Prefill);
     let has_decode = workers.iter().any(|worker| worker.role() == Role::Decode);
@@ -175,9 +211,13 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
         prefill_at_start && decode_at_start,
         "disaggregated `workers` must start with at least one `prefill` and at least one `decode` worker"
     );
-    if has_controller {
-        return Err(not_supported_yet("worker roles under `controller`"));
-    }
+    ensure!(
+        !workers.iter().any(|w| w.role() == Role::Encode)
+            || workers
+                .iter()
+                .any(|w| w.role() == Role::Encode && !w.starts_later()),
+        "disaggregated `workers` with `encode` must start with at least one `encode` worker"
+    );
     Ok(())
 }
 
@@ -202,7 +242,7 @@ pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Opti
         ),
     ])
     .or_else(|| {
-        let pair = workers.iter().any(Worker::is_pair_side);
+        let pair = workers.iter().any(Worker::is_disaggregated);
         sends()
             .filter(|send| send.open)
             .find_map(|s| unsupported_open_body(s.path.as_deref(), s.body.as_ref()?, pair))

@@ -1,6 +1,11 @@
 //! Counters of an admission's rate limits: token buckets per admission or per tenant that refill
 //! the whole budget in a minute.
 
+#[cfg(feature = "controller")]
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering::{Acquire, Release},
+};
 use std::{
     array,
     hint::cold_path,
@@ -220,6 +225,52 @@ impl Budget {
     }
 }
 
+const DIRTY: u64 = (cfg!(feature = "controller") as u64) << 63;
+const TIME: u64 = !DIRTY;
+
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+struct Superseded(AtomicBool);
+
+#[cfg(not(feature = "controller"))]
+#[derive(Debug)]
+struct Superseded;
+
+impl Superseded {
+    const fn new() -> Self {
+        #[cfg(feature = "controller")]
+        {
+            Self(AtomicBool::new(false))
+        }
+        #[cfg(not(feature = "controller"))]
+        {
+            Self
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn mark_superseded(superseded: &Superseded) {
+    superseded.0.store(true, Release);
+}
+
+#[cfg(not(feature = "controller"))]
+#[inline(always)]
+const fn mark_superseded(_: &Superseded) {}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn is_superseded(superseded: &Superseded) -> bool {
+    superseded.0.load(Acquire)
+}
+
+#[cfg(not(feature = "controller"))]
+#[inline(always)]
+const fn is_superseded(_: &Superseded) -> bool {
+    false
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Counter<const N: usize> {
     spent: [f64; N],
@@ -238,16 +289,19 @@ impl<const N: usize> Default for Counter<N> {
 impl<const N: usize> Counter<N> {
     /// A `now` at or behind the last refill leaves the stamp: moving it back would pay the same
     /// stretch out twice at the next refill.
-    fn refill(&mut self, budget: &Budget, now: u64) {
-        let since = now.saturating_sub(self.refilled_at);
+    fn refill(&mut self, budget: &Budget, now: u64) -> bool {
+        #[cfg(feature = "controller")]
+        let now = now.min(TIME);
+        let since = now.saturating_sub(self.refilled_at & TIME);
         if since == 0 {
-            return;
+            return false;
         }
         let since = since as f64;
         for (spent, amount) in self.spent.iter_mut().zip(&budget.0) {
             *spent = (*spent - since * amount.a_micro.get()).max(0.0);
         }
-        self.refilled_at = now;
+        self.refilled_at = (self.refilled_at & DIRTY) | now;
+        true
     }
 
     fn charge(&mut self, budget: &Budget, tokens: impl Size, now: u64) -> bool {
@@ -404,6 +458,10 @@ fn count_by<const N: usize>(counts: &mut [u64; N], amount: LimitAmount) {
 impl<const N: usize> Judged<N> {
     fn add(&mut self, other: &Self) {
         self.passed += other.passed;
+        self.add_refusals(other);
+    }
+
+    fn add_refusals(&mut self, other: &Self) {
         for (sum, count) in self.refused.iter_mut().zip(other.refused) {
             *sum += count;
         }
@@ -478,27 +536,31 @@ impl<const N: usize> Counters<N> {
 
     fn inspect<R>(
         &self,
-        budget: &Budget,
+        (budget, default): (&Budget, &Budget),
         ask: Ask<impl Size>,
-        read: impl FnOnce(&Counter<N>, &mut Judged<N>) -> R,
-    ) -> Option<R> {
+        superseded: &Superseded,
+        read: impl FnOnce(&Budget, &Counter<N>, &mut Judged<N>, u8) -> R,
+    ) -> R {
         match self {
             Self::Admission(whole) => {
                 let mut held = whole.lock();
                 let (counter, judged, _) = &mut *held;
                 counter.refill(budget, ask.now);
-                Some(read(counter, judged))
+                read(budget, counter, judged, 0)
             }
-            Self::Tenants(tenants) if ask.tenant != 0 => tenants.inspect(budget, ask, read),
-            Self::Tenants(_) => None,
+            Self::Tenants(tenants) => tenants.inspect((budget, default), ask, superseded, read),
         }
     }
 
-    fn can_refuse_early(&self, budget: &Budget, ask: Ask) -> bool {
-        self.inspect(budget, ask, |counter, _| {
+    fn can_refuse_early(
+        &self,
+        budgets: (&Budget, &Budget),
+        ask: Ask,
+        superseded: &Superseded,
+    ) -> bool {
+        self.inspect(budgets, ask, superseded, |budget, counter, _, _| {
             counter.wait_before_estimate(budget, ask.tokens)
         })
-        .flatten()
         .is_some_and(|wait| wait != Wait::None)
     }
 
@@ -525,7 +587,6 @@ enum Slot {
 #[repr(align(128))]
 struct State {
     counters: Slot,
-    no_tenant: AtomicU64,
 }
 
 impl State {
@@ -535,10 +596,7 @@ impl State {
         } else {
             Slot::Plain(Counters::new(by))
         };
-        Self {
-            counters,
-            no_tenant: AtomicU64::new(0),
-        }
+        Self { counters }
     }
 }
 
@@ -610,6 +668,7 @@ pub(crate) struct Limit {
     state: OnceLock<Arc<State>>,
     latched: AtomicU8,
     said: AtomicU8,
+    superseded: Superseded,
 }
 
 impl Limit {
@@ -631,6 +690,7 @@ impl Limit {
             state: OnceLock::new(),
             latched: AtomicU8::new(0),
             said: AtomicU8::new(0),
+            superseded: Superseded::new(),
         }
     }
 
@@ -772,8 +832,11 @@ impl Limit {
     /// Call ahead of this limit's first charge; the engine settles `standing` ahead of the swap so
     /// its amounts pay the time before the push.
     pub(crate) fn succeed(&self, standing: &Self) {
-        if self.by == standing.by && self.by_kind == standing.by_kind {
-            let _ = self.state.set(Arc::clone(standing.state()));
+        if self.by == standing.by
+            && self.by_kind == standing.by_kind
+            && self.state.set(Arc::clone(standing.state())).is_ok()
+        {
+            mark_superseded(&standing.superseded);
         }
     }
 
@@ -796,10 +859,9 @@ impl Limit {
         now: u64,
         lacked: impl FnOnce(LimitAmount),
     ) -> Answer {
-        let state = self.state();
-        match &state.counters {
-            Slot::Plain(counters) => self.charge_in(counters, state, tenant, tokens, now, lacked),
-            Slot::ByKind(counters) => self.charge_in(counters, state, tenant, tokens, now, lacked),
+        match &self.state().counters {
+            Slot::Plain(counters) => self.charge_in(counters, tenant, tokens, now, lacked),
+            Slot::ByKind(counters) => self.charge_in(counters, tenant, tokens, now, lacked),
         }
     }
 
@@ -807,7 +869,6 @@ impl Limit {
     fn charge_in<const N: usize>(
         &self,
         counters: &Counters<N>,
-        state: &State,
         tenant: u64,
         tokens: impl Size,
         now: u64,
@@ -827,17 +888,13 @@ impl Limit {
                 Answer::WouldRefuse
             }
             Counters::Tenants(tenants) => {
-                if tenant == 0 {
-                    state.no_tenant.fetch_add(1, Relaxed);
-                    self.latch(NO_TENANT);
-                    return Answer::NoTenant;
-                }
-                let budget = self.budget_of(tenant);
-                let (answer, lacks) = tenants.charge(tenant, budget, tokens, now);
+                let budgets = (self.budget_of(tenant), &self.budget);
+                let (answer, lacks, cause) =
+                    tenants.charge(tenant, budgets, tokens, now, &self.superseded);
                 if answer != Answer::Passed {
-                    match lacks {
-                        Some(amount) => lacked(amount),
-                        None => self.latch(PAST_BOUND),
+                    self.latch(cause);
+                    if let Some(amount) = lacks {
+                        lacked(amount);
                     }
                 }
                 answer
@@ -851,10 +908,9 @@ impl Limit {
         longest: &mut Wait,
         rest: &[Self],
     ) -> Passed<W> {
-        let state = self.state();
-        match &state.counters {
-            Slot::Plain(counters) => self.enforce_in(counters, state, ask, longest, rest),
-            Slot::ByKind(counters) => self.enforce_kinds(counters, state, ask, longest, rest),
+        match &self.state().counters {
+            Slot::Plain(counters) => self.enforce_in(counters, ask, longest, rest),
+            Slot::ByKind(counters) => self.enforce_kinds(counters, ask, longest, rest),
         }
     }
 
@@ -862,18 +918,16 @@ impl Limit {
     fn enforce_kinds<W: Marks, S: Size>(
         &self,
         counters: &Counters<EVERY>,
-        state: &State,
         ask: Ask<S>,
         longest: &mut Wait,
         rest: &[Self],
     ) -> Passed<W> {
-        self.enforce_in(counters, state, ask, longest, rest)
+        self.enforce_in(counters, ask, longest, rest)
     }
 
     fn enforce_in<W: Marks, S: Size, const N: usize>(
         &self,
         counters: &Counters<N>,
-        state: &State,
         ask: Ask<S>,
         longest: &mut Wait,
         rest: &[Self],
@@ -889,22 +943,15 @@ impl Limit {
                 let passed = judged.settle(counter, &self.budget, ask.tokens, wait, passed);
                 passed.map(|rest| rest.behind(true))
             }
-            Counters::Tenants(_) if ask.tenant == 0 => {
-                let passed = enforced::<W, S>(rest, ask, longest);
-                if passed.is_ok() {
-                    state.no_tenant.fetch_add(1, Relaxed);
-                    self.latch(NO_TENANT);
-                }
-                passed.map(|rest| rest.behind(false))
-            }
             Counters::Tenants(tenants) => {
                 let rest = |longest: &mut Wait| enforced::<W, S>(rest, ask, longest);
-                let budget = self.budget_of(ask.tenant);
-                let (passed, past_bound) = tenants.enforce::<W, S>(budget, ask, longest, rest);
-                if past_bound {
-                    self.latch(PAST_BOUND);
+                let budgets = (self.budget_of(ask.tenant), &self.budget);
+                let (passed, cause) =
+                    tenants.enforce::<W, S>(budgets, ask, longest, &self.superseded, rest);
+                if cause != 0 {
+                    self.latch(cause);
                 }
-                passed.map(|rest| rest.behind(!past_bound))
+                passed.map(|rest| rest.behind_slot(usize::from(cause == PAST_BOUND)))
             }
         }
     }
@@ -913,6 +960,15 @@ impl Limit {
         match &self.state().counters {
             Slot::Plain(counters) => self.true_up_in(counters, tenant, end, now, again),
             Slot::ByKind(counters) => self.true_up_kinds(counters, tenant, end, now, again),
+        }
+    }
+
+    #[cold]
+    fn true_up_overflow(&self, end: impl End, now: u64) {
+        match &self.state().counters {
+            Slot::Plain(Counters::Tenants(t)) => t.true_up_fallback(1, &self.budget, end, now),
+            Slot::ByKind(Counters::Tenants(t)) => t.true_up_fallback(1, &self.budget, end, now),
+            _ => {}
         }
     }
 
@@ -946,9 +1002,10 @@ impl Limit {
                 counter.true_up(&self.budget, end, now);
             }
             Counters::Tenants(tenants) if tenant != 0 => {
-                tenants.true_up(tenant, self.budget_of(tenant), end, now, again);
+                let budgets = (self.budget_of(tenant), &self.budget);
+                tenants.true_up(tenant, budgets, end, now, again);
             }
-            Counters::Tenants(_) => {}
+            Counters::Tenants(tenants) => tenants.true_up_fallback(0, &self.budget, end, now),
         }
     }
 
@@ -962,20 +1019,28 @@ impl Limit {
 
     #[inline(always)]
     fn look_in<S: Size, const N: usize>(&self, counters: &Counters<N>, ask: Ask<S>) {
-        let budget = self.budget_of(ask.tenant);
-        counters.inspect(budget, ask, |counter, judged| {
-            if let Some(amount) = counter.kept_out_by(budget, ask.tokens) {
-                count_by(&mut judged.would_refuse, amount);
-            }
-        });
+        let budgets = (self.budget_of(ask.tenant), &self.budget);
+        counters.inspect(
+            budgets,
+            ask,
+            &self.superseded,
+            |budget, counter, judged, cause| {
+                if let Some(amount) = counter.kept_out_by(budget, ask.tokens) {
+                    count_by(&mut judged.would_refuse, amount);
+                    self.latch(cause);
+                }
+            },
+        );
     }
 
     fn can_refuse_early(&self, ask: Ask) -> bool {
-        let budget = || self.budget_of(ask.tenant);
+        let budget = || (self.budget_of(ask.tenant), &self.budget);
         self.enforces
             && match &self.state().counters {
-                Slot::Plain(counters) => counters.can_refuse_early(budget(), ask),
-                Slot::ByKind(counters) => counters.can_refuse_early(budget(), ask),
+                Slot::Plain(counters) => counters.can_refuse_early(budget(), ask, &self.superseded),
+                Slot::ByKind(counters) => {
+                    counters.can_refuse_early(budget(), ask, &self.superseded)
+                }
             }
     }
 
@@ -1001,8 +1066,8 @@ impl Limit {
         mut longest: Wait,
         rest: &[Self],
     ) -> Option<NoRoom> {
-        let budget = self.budget_of(ask.tenant);
-        let check = |counter: &Counter<N>, judged: &mut Judged<N>| {
+        let budgets = (self.budget_of(ask.tenant), &self.budget);
+        let check = |budget: &Budget, counter: &Counter<N>, judged: &mut Judged<N>, cause| {
             let wait = counter.wait_before_estimate(budget, ask.tokens)?;
             if self.enforces {
                 longest = longest.max(wait);
@@ -1015,19 +1080,16 @@ impl Limit {
                 } else {
                     count_by(&mut judged.would_refuse, amount);
                 }
+                self.latch(cause);
             }
             Some(refusal)
         };
-        match counters.inspect(budget, ask, check) {
-            Some(refusal) => refusal,
-            None if ask.tenant == 0 => Self::refuse_ahead(rest, ask, longest),
-            // A sweep can free a slot as soon as inspect releases the shard.
-            None => None,
-        }
+        counters.inspect(budgets, ask, &self.superseded, check)
     }
 
+    #[cold]
     fn latch(&self, cause: u8) {
-        if self.latched.load(Relaxed) & cause == 0 {
+        if cause != 0 && self.latched.load(Relaxed) & cause == 0 {
             self.latched.fetch_or(cause, Relaxed);
         }
     }
@@ -1035,8 +1097,12 @@ impl Limit {
     pub(crate) fn sweep(&self, now: u64) {
         let budget = |tenant| self.budget_of(tenant);
         match self.state.get().map(|state| &state.counters) {
-            Some(Slot::Plain(Counters::Tenants(tenants))) => tenants.sweep(budget, now),
-            Some(Slot::ByKind(Counters::Tenants(tenants))) => tenants.sweep(budget, now),
+            Some(Slot::Plain(Counters::Tenants(tenants))) => {
+                tenants.sweep(budget, now, &self.superseded);
+            }
+            Some(Slot::ByKind(Counters::Tenants(tenants))) => {
+                tenants.sweep(budget, now, &self.superseded);
+            }
             Some(Slot::Plain(Counters::Admission(_)) | Slot::ByKind(Counters::Admission(_)))
             | None => {}
         }
@@ -1071,13 +1137,13 @@ impl Limit {
             Answer::NoTenant => warn!(
                 %admission,
                 rate_limit = limit,
-                "an admission's rate limit by tenant passes a request that states no tenant uncounted"
+                "an admission's rate limit by tenant counts requests that state no tenant against one shared fallback budget"
             ),
             Answer::PastBound => warn!(
                 %admission,
                 rate_limit = limit,
                 tenants = TENANTS,
-                "an admission's rate limit counts its most tenants: a new tenant passes it uncounted"
+                "an admission's rate limit counts its most tenants: new tenants past the bound share one fallback budget"
             ),
             Answer::Passed | Answer::Refused | Answer::WouldRefuse => {}
         });
@@ -1085,8 +1151,12 @@ impl Limit {
 
     fn settle_in<const N: usize>(&self, counters: &Counters<N>, now: u64) {
         match counters {
-            Counters::Admission(counter) => counter.lock().0.refill(&self.budget, now),
-            Counters::Tenants(tenants) => tenants.sweep(|tenant| self.budget_of(tenant), now),
+            Counters::Admission(counter) => {
+                counter.lock().0.refill(&self.budget, now);
+            }
+            Counters::Tenants(tenants) => {
+                tenants.sweep(|tenant| self.budget_of(tenant), now, &self.superseded);
+            }
         }
     }
 
@@ -1104,21 +1174,21 @@ impl Limit {
             Slot::Plain(counters) => Self::read_in(counters, &mut counts),
             Slot::ByKind(counters) => Self::read_in(counters, &mut counts),
         }
-        counts.results[Answer::NoTenant as usize] = state.no_tenant.load(Relaxed);
         counts
     }
 
     fn read_in<const N: usize>(counters: &Counters<N>, counts: &mut Counts) {
-        let (judged, past_bound, held, told) = match counters {
+        let (judged, no_tenant, past_bound, held, told) = match counters {
             Counters::Admission(counter) => {
                 let held = counter.lock();
-                (held.1, 0, 1, held.2)
+                (held.1, 0, 0, 1, held.2)
             }
             Counters::Tenants(tenants) => tenants.totals(),
         };
         counts.results[Answer::Passed as usize] = judged.passed;
         counts.results[Answer::Refused as usize] = judged.refused.iter().sum();
         counts.results[Answer::WouldRefuse as usize] = judged.would_refuse.iter().sum();
+        counts.results[Answer::NoTenant as usize] = no_tenant;
         counts.results[Answer::PastBound as usize] = past_bound;
         for (count, judged) in counts.refused.iter_mut().zip(judged.refused) {
             *count = judged;
@@ -1255,11 +1325,11 @@ fn marking<S: Size>(
     let counted = limits.iter().enumerate();
     for (place, limit) in counted.filter(|(_, limit)| !limit.enforces) {
         match &mut passed {
-            Ok(charged) => {
-                if limit.charge_sized(tenant, tokens, now, &lacked) == Answer::Passed {
-                    *charged = charged.with(place);
-                }
-            }
+            Ok(charged) => match limit.charge_sized(tenant, tokens, now, &lacked) {
+                Answer::Passed | Answer::NoTenant => *charged = charged.with(place),
+                Answer::PastBound => *charged |= bit(place) | (bit(place) << LIMIT_BITS),
+                Answer::WouldRefuse | Answer::Refused => {}
+            },
             Err(_) => limit.look(ask),
         }
     }
@@ -1300,6 +1370,10 @@ trait Marks: Copy {
     #[must_use]
     fn behind(self, charged: bool) -> Self;
 
+    fn behind_slot(self, _slot: usize) -> Self {
+        self.behind(true)
+    }
+
     #[must_use]
     fn with(self, place: usize) -> Self;
 }
@@ -1319,7 +1393,12 @@ impl Marks for u8 {
 
     #[inline(always)]
     fn behind(self, charged: bool) -> Self {
-        (self << 1) | Self::from(charged)
+        ((self & LIMITS) << 1) & LIMITS | ((self & !LIMITS) << 1) | Self::from(charged)
+    }
+
+    #[inline(always)]
+    fn behind_slot(self, slot: usize) -> Self {
+        self.behind(true) | ((slot as Self) << LIMIT_BITS)
     }
 
     #[inline(always)]
@@ -1332,10 +1411,11 @@ const LIMIT_BITS: usize = 4;
 
 const LIMITS: u8 = (1 << LIMIT_BITS) - 1;
 
-// A word names a list's limits in those bits and its admission's place in one byte; a bound raised
+// A word names a list's limits in the low `LIMIT_BITS` bits. `Charged::admission` keeps its
+// admission's place in those bits and each limit's overflow mark above them, so a bound raised
 // past either fails to build here.
 const _: () = assert!(MAX_ADMISSION_LIMITS <= LIMIT_BITS);
-const _: () = assert!(MAX_ADMISSIONS <= 1 << u8::BITS);
+const _: () = assert!(MAX_ADMISSIONS <= 1 << LIMIT_BITS);
 
 const fn bit(place: usize) -> u8 {
     if place < LIMIT_BITS {

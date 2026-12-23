@@ -58,7 +58,7 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             pd_admission::PdAdmissionGuard,
-            placement::{CountAtSend, Placed, RequestEnd, SharedEnd},
+            placement::{CountAtSend, Placed, RequestEnd, SharedEnd, Stated},
             prefill_admission::{PrefillAhead, PrefillLoadGuard},
             snapshot::WorkerRegistry,
             sse::SseSender,
@@ -213,8 +213,9 @@ pub(crate) struct ProcessingState {
 
     pub parser_names: Option<Names>,
 
-    /// The provider profile of the request's model (`ProviderProfile::for_model`), derived once
-    /// by the chat and Messages preparations and read by the later stages in place of a
+    /// The provider profile of the request's model: the one its route resolved with the model
+    /// (`RequestContext::for_resolved_chat`), else `ProviderProfile::for_model`'s, derived once
+    /// by the chat and Messages preparations; read by the later stages in place of a
     /// derivation of their own (the constraint's tool-call reading, request building, the
     /// response spec). `None` on the other endpoints; a read then derives it itself.
     pub provider: Option<ProviderProfile>,
@@ -349,6 +350,7 @@ pub(crate) struct DispatchContext {
     pub constraint_decided_on: Option<WorkerDecoding>,
     pub tokenizer: Option<Arc<dyn Tokenizer>>,
     pub workers: Option<WorkerSelection>,
+    pub pd_stated: Stated,
     pub sticky_key: Option<String>,
     pub clients: Option<ClientSelection>,
     pub encode_outputs: Option<EncodeOutputs>,
@@ -1029,17 +1031,18 @@ impl RequestContext {
         model_id: String,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(request_type, headers, model_id, components, false)
+        Self::new_inner(request_type, headers, model_id, components, None)
     }
 
+    /// `resolved` is the provider profile of a `model_id` its caller resolved already.
     fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
-        model_resolved: bool,
+        resolved: Option<ProviderProfile>,
     ) -> Self {
-        if !model_resolved {
+        if resolved.is_none() {
             if let Some(canonical_model_id) =
                 components.worker_registry.resolve_model_alias(&model_id)
             {
@@ -1063,14 +1066,17 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
-                model_resolved,
+                model_resolved: resolved.is_some(),
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
                 message_index_map: None,
             },
             components,
-            state: ProcessingState::default(),
+            state: ProcessingState {
+                provider: resolved,
+                ..ProcessingState::default()
+            },
         }
     }
 
@@ -1156,6 +1162,7 @@ impl RequestContext {
             constraint_decided_on: self.state.constraint_decided_on,
             tokenizer: self.state.tokenizer,
             workers: self.state.workers,
+            pd_stated: Stated::nothing(),
             sticky_key: self.state.sticky_key,
             clients: self.state.clients,
             encode_outputs: self.state.encode_outputs,
@@ -1184,6 +1191,7 @@ impl RequestContext {
         mut request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
     ) -> Self {
         let mut alias_wire = None;
@@ -1200,7 +1208,7 @@ impl RequestContext {
             headers,
             model_id,
             components,
-            true,
+            Some(provider),
         );
         ctx.state.alias_wire = alias_wire;
         ctx

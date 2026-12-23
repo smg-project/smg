@@ -1,5 +1,7 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
+    rc::Rc,
     sync::Mutex,
     time::Duration,
 };
@@ -51,7 +53,9 @@ use crate::{
     routers::{
         common::{
             pair_index::PdWire,
-            prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+            prefill_admission::{
+                PrefillAdmission, PrefillAdmissionAttempt, PrefillAdmissionRejection,
+            },
             retry::is_retryable_response,
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -2589,6 +2593,163 @@ impl<S: tracing::Subscriber> Layer<S> for EventLines {
     }
 }
 
+pub(super) struct RefusalLogState {
+    now: std::cell::Cell<Instant>,
+    pub(super) throttles: RefusalThrottles,
+}
+
+thread_local! {
+    static TEST_REFUSAL_LOG: RefCell<Option<Rc<RefusalLogState>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn refusal_log_scope() -> Option<Rc<RefusalLogState>> {
+    TEST_REFUSAL_LOG.with(|slot| slot.borrow().clone())
+}
+
+pub(super) fn refusal_log_now() -> Option<Instant> {
+    TEST_REFUSAL_LOG.with(|slot| slot.borrow().as_ref().map(|state| state.now.get()))
+}
+
+#[must_use = "dropping the value restores the real refusal log clock"]
+pub(crate) struct RefusalLogClock {
+    state: Rc<RefusalLogState>,
+}
+
+impl RefusalLogClock {
+    pub(crate) fn advance(&self, by: Duration) {
+        self.state.now.set(self.state.now.get() + by);
+    }
+}
+
+impl Drop for RefusalLogClock {
+    fn drop(&mut self) {
+        let _ = TEST_REFUSAL_LOG.try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(current, &self.state))
+            {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// Scopes fresh per-kind refusal throttles and a controllable clock to the current thread.
+pub(crate) fn refusal_log_clock() -> RefusalLogClock {
+    let state = Rc::new(RefusalLogState {
+        now: std::cell::Cell::new(Instant::now()),
+        throttles: RefusalThrottles::new(),
+    });
+    TEST_REFUSAL_LOG.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        assert!(
+            slot.is_none(),
+            "a refusal log scope is already installed on this thread"
+        );
+        *slot = Some(Rc::clone(&state));
+    });
+    RefusalLogClock { state }
+}
+
+#[test]
+fn overlapping_refusal_log_clock_guards_are_rejected() {
+    let first = refusal_log_clock();
+    let start = refusal_log_now().expect("first guard installed");
+    let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(refusal_log_clock));
+    assert!(
+        second.is_err(),
+        "a second active guard on one thread panics"
+    );
+    assert!(
+        refusal_log_scope().is_some(),
+        "rejected second guard leaves the active guard installed"
+    );
+    first.advance(Duration::from_millis(5));
+    assert_eq!(
+        refusal_log_now(),
+        Some(start + Duration::from_millis(5)),
+        "active guard clock still controls refusal_log_now"
+    );
+    drop(first);
+    assert!(refusal_log_scope().is_none());
+    let _next = refusal_log_clock();
+    assert!(refusal_log_scope().is_some());
+}
+
+#[test]
+fn every_refusal_kind_has_an_independent_allowance_on_the_same_key() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
+    let registry = WorkerRegistry::new();
+    let site = RefusalSite {
+        function: "Router::route_typed_request",
+        mode: "Regular",
+        pools: &[("regular", RoutingPool::HttpRegular)],
+        canonical: false,
+    };
+    let model = "unregistered-model";
+    let allowance = usize::try_from(REFUSAL_LINES_PER_SECOND).unwrap();
+    let count = || lines.lock().unwrap().len();
+    let kinds = [
+        Refusal::NoAvailableWorkers,
+        Refusal::ModelNotFound,
+        Refusal::NoMediaRefCapableWorker,
+        Refusal::NoPlanBound,
+        Refusal::OverloadShed,
+    ];
+    let report_each = |kind: Refusal| match kind {
+        Refusal::NoAvailableWorkers => {
+            report_refusal(&registry, site, None, model, no_available_workers("down"))
+        }
+        Refusal::ModelNotFound => {
+            report_refusal(&registry, site, None, model, error::model_not_found(model))
+        }
+        Refusal::NoMediaRefCapableWorker => report_refusal(
+            &registry,
+            site,
+            None,
+            model,
+            no_media_ref_capable_worker("no vision worker"),
+        ),
+        Refusal::NoPlanBound => {
+            report_refusal(&registry, site, None, model, no_plan_bound(model, "single"))
+        }
+        Refusal::OverloadShed => report_candidate_overload_shed(
+            &registry,
+            site,
+            model,
+            2,
+            overload::selection_shed(model),
+        ),
+    };
+
+    for (i, &kind) in kinds.iter().enumerate() {
+        for _ in 0..(2 * allowance) {
+            let reported = report_each(kind);
+            assert!(reported.extensions().get::<ReportedRefusal>().is_some());
+        }
+        assert_eq!(
+            count(),
+            (i + 1) * allowance,
+            "kind {i} gets its own allowance even when sharing the empty key"
+        );
+    }
+
+    clock.advance(REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+    for kind in kinds {
+        report_each(kind);
+    }
+    assert_eq!(count(), kinds.len() * allowance);
+
+    clock.advance(Duration::from_millis(1));
+    for kind in kinds {
+        report_each(kind);
+    }
+    assert_eq!(count(), kinds.len() * allowance + kinds.len());
+}
+
 #[test]
 fn the_refusal_line_writes_the_callers_model_name_quoted() {
     let lines = Arc::new(Mutex::new(Vec::new()));
@@ -2624,9 +2785,86 @@ fn the_refusal_line_writes_the_callers_model_name_quoted() {
 }
 
 #[test]
+fn early_role_logs_use_snapshot_lengths_and_the_shared_throttle() {
+    let _clock = refusal_log_clock();
+    for (wire, prefill, decode) in [
+        (
+            ConnectionMode::Http,
+            RoutingPool::HttpPrefill,
+            RoutingPool::HttpDecode,
+        ),
+        (
+            ConnectionMode::Grpc,
+            RoutingPool::GrpcPrefill,
+            RoutingPool::GrpcDecode,
+        ),
+    ] {
+        let registry = WorkerRegistry::new();
+        let model = format!("one-side-{wire:?}");
+        let mut workers = Vec::new();
+        for port in 9200..9232 {
+            let worker = BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                .model(ModelCard::new(&model))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(wire)
+                .health_config(no_health_check())
+                .build();
+            let tracked = Arc::new(VetoLiftsAfterARead {
+                worker,
+                reads_left: Mutex::new(0),
+            });
+            registry.register(tracked.clone()).expect("prefill");
+            workers.push(tracked);
+        }
+        for worker in &workers {
+            *worker.reads_left.lock().unwrap() = 1;
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+        let site = RefusalSite {
+            function: "early_chat_refusal",
+            mode: "PrefillDecode",
+            pools: &[("prefill", prefill), ("decode", decode)],
+            canonical: true,
+        };
+        for _ in 0..=REFUSAL_LINES_PER_SECOND {
+            let response = report_role_refusal(
+                &registry,
+                site,
+                None,
+                &model,
+                no_available_workers("missing decode"),
+            );
+            assert!(response.extensions().get::<ReportedRefusal>().is_some());
+        }
+        // The early replies have used up the ordinary placement log allowance too.
+        report_refusal(
+            &registry,
+            site,
+            None,
+            &model,
+            no_available_workers("missing decode"),
+        );
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), REFUSAL_LINES_PER_SECOND as usize);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("pool=prefill 32, decode 0")
+                    && !line.contains("available=")),
+            "{lines:?}"
+        );
+        assert!(workers
+            .iter()
+            .all(|worker| *worker.reads_left.lock().unwrap() == 1));
+    }
+}
+
+#[test]
 fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
     let registry = WorkerRegistry::new();
     let down = BasicWorkerBuilder::new("http://worker-down:8080")
         .model(ModelCard::new("m1"))
@@ -2717,7 +2955,7 @@ fn a_refusal_is_marked_and_written_once_at_warn_with_the_pools_state() {
     refuse("m4", error::model_not_found("m4"));
     assert_eq!(count(), 4, "a new unknown name opens no fresh allowance");
 
-    std::thread::sleep(window + Duration::from_millis(10));
+    clock.advance(window);
     refuse("m1", no_available_workers("every worker is down"));
     assert!(line(4).contains("suppressed=3"), "{:?}", line(4));
     refuse("m5", error::model_not_found("m5"));
@@ -2946,6 +3184,7 @@ fn overload_shed_omits_mismatched_overloaded_field_for_wildcard_and_mixed_transp
 fn a_503_for_a_name_without_workers_shares_one_allowance_with_the_other_unknown_names() {
     let lines = Arc::new(Mutex::new(Vec::new()));
     let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+    let clock = refusal_log_clock();
     let registry = WorkerRegistry::new();
     let down = BasicWorkerBuilder::new("http://worker-down:8080")
         .model(ModelCard::new("m1"))
@@ -3006,7 +3245,7 @@ fn a_503_for_a_name_without_workers_shares_one_allowance_with_the_other_unknown_
         line(2)
     );
 
-    std::thread::sleep(window + Duration::from_millis(10));
+    clock.advance(window);
     refuse("x4");
     assert!(line(3).contains("model_id=\"x4\""), "{:?}", line(3));
     assert!(line(3).contains("suppressed=1"), "{:?}", line(3));
@@ -3654,6 +3893,12 @@ pub(crate) fn overload_fallbacks(rendered: &str) -> u64 {
     count.map_or(0, |value| value.parse().expect("a counter"))
 }
 
+pub(crate) fn liveness_fallbacks(rendered: &str) -> u64 {
+    let series = r#"smg_worker_liveness_fallback_total{stage="selection"} "#;
+    let count = rendered.lines().find_map(|line| line.strip_prefix(series));
+    count.map_or(0, |value| value.parse().expect("a counter"))
+}
+
 #[test]
 fn a_keyed_request_takes_a_worker_only_over_the_thresholds() {
     let headers = keyed_headers();
@@ -3849,7 +4094,11 @@ pub(crate) fn engine_on(policies: &PolicyRegistry, spec: AppliedSpec) {
     policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
 }
 
-fn lending_engine_on(policies: &PolicyRegistry, document: &PolicySpec, registry: &WorkerRegistry) {
+pub(crate) fn lending_engine_on(
+    policies: &PolicyRegistry,
+    document: &PolicySpec,
+    registry: &WorkerRegistry,
+) {
     use crate::policies::EngineCaches;
 
     let spec = AppliedSpec::validate(document).expect("a valid document");
@@ -6558,6 +6807,227 @@ fn a_request_the_engine_places_observes_its_match_ratio() {
 }
 
 #[test]
+fn a_request_the_engine_places_records_selection_branch_and_outcome() {
+    use kv_index::{compute_content_hash, SequenceHash, StoredBlock};
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::{
+        config::{PowerOfTwoLoadMetric, RouterConfig, RoutingKeyOverrideConfig},
+        policies::{
+            kv_index::{
+                event_monitor::KvEventMonitor,
+                index_backend::{KvIndex, WorkerBlocks},
+            },
+            EngineCaches,
+        },
+    };
+
+    const BRANCH: &str = "smg_cache_aware_policy_branch_total";
+    const DECISION: &str = "smg_selection_decisions_total";
+
+    let lines_of = |rendered: &str, prefix: &str| -> Vec<String> {
+        let mut lines: Vec<String> = rendered
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .map(str::to_owned)
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+
+    let text = "the words of one prompt, said twice. ".repeat(8);
+    let tokens: Vec<u32> = (0..512).collect();
+    for inputs in [
+        PlacementInputs {
+            text: Some(&text),
+            ..Default::default()
+        },
+        PlacementInputs {
+            tokens: Some(&tokens),
+            ..Default::default()
+        },
+    ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3"]);
+        let settings = RouterConfig {
+            policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+            ..Default::default()
+        };
+        let policies = PolicyRegistry::for_engine(
+            settings.policy.clone(),
+            settings.routing_key_override.clone(),
+        );
+        let document = settings.policy_document().expect("the settings' document");
+        lending_engine_on(&policies, &document, &registry);
+        let went_back = metrics::with_local_recorder(&recorder, || {
+            let first = pick(&registry, &policies, inputs);
+            pick(&registry, &policies, inputs).url() == first.url()
+        });
+        assert!(went_back);
+        let rendered = handle.render();
+        assert_eq!(
+            lines_of(&rendered, BRANCH),
+            [
+                r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+                r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+            ],
+            "{rendered}"
+        );
+        assert_eq!(
+            lines_of(&rendered, DECISION),
+            [
+                r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+                r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+            ],
+            "{rendered}"
+        );
+    }
+
+    let event_recorder = PrometheusBuilder::new().build_recorder();
+    let event_handle = event_recorder.handle();
+    let registry = http_registry(&["http://ev:1", "http://ev:2"]);
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+        RoutingKeyOverrideConfig::default(),
+    );
+    let document = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let spec = AppliedSpec::validate(&document).expect("valid spec");
+    let monitor = Arc::new(KvEventMonitor::new());
+    let indexer = Arc::new(KvIndex::chain());
+    let cached: Vec<u32> = (1..=64).collect();
+    let novel: Vec<u32> = (1001..=1064).collect();
+    let worker_id = indexer.intern_worker("http://ev:1").expect("interned");
+    let blocks: Vec<StoredBlock> = cached
+        .chunks(16)
+        .enumerate()
+        .map(|(i, chunk)| StoredBlock {
+            seq_hash: SequenceHash(i as u64 + 1),
+            content_hash: compute_content_hash(chunk),
+        })
+        .collect();
+    indexer
+        .apply_stored(worker_id, &blocks, None, &mut WorkerBlocks::default())
+        .expect("applied");
+    monitor.indexers.insert(MODEL.to_owned(), indexer);
+    monitor.set_block_size(MODEL, 16);
+    let engine = InProcess::new(spec);
+    let caches = EngineCaches::of(Some(monitor), policies.lent_cell(), false).expect("caches");
+    engine.affinity().set_indexes(Arc::new(caches));
+    policies.set_engine(Box::leak(Box::new(engine)));
+    metrics::with_local_recorder(&event_recorder, || {
+        let hit = pick(
+            &registry,
+            &policies,
+            PlacementInputs {
+                tokens: Some(&cached),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit.url(), "http://ev:1");
+        let _ = pick(
+            &registry,
+            &policies,
+            PlacementInputs {
+                tokens: Some(&novel),
+                ..Default::default()
+            },
+        );
+    });
+    let event_rendered = event_handle.render();
+    assert_eq!(
+        lines_of(&event_rendered, BRANCH),
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_hit"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_miss"} 1"#,
+        ],
+        "{event_rendered}"
+    );
+    assert_eq!(
+        lines_of(&event_rendered, DECISION),
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "{event_rendered}"
+    );
+
+    let p2_recorder = PrometheusBuilder::new().build_recorder();
+    let p2_handle = p2_recorder.handle();
+    let p2_registry = http_registry(&["http://p2:1", "http://p2:2"]);
+    let p2_settings = RouterConfig {
+        policy: PolicyConfig::PowerOfTwo {
+            load_metric: PowerOfTwoLoadMetric::default(),
+        },
+        ..Default::default()
+    };
+    let p2_policies = PolicyRegistry::for_engine(
+        p2_settings.policy.clone(),
+        RoutingKeyOverrideConfig::default(),
+    );
+    let p2_doc = p2_settings.policy_document().expect("p2 document");
+    lending_engine_on(&p2_policies, &p2_doc, &p2_registry);
+    metrics::with_local_recorder(&p2_recorder, || {
+        let _ = pick(
+            &p2_registry,
+            &p2_policies,
+            PlacementInputs {
+                tokens: Some(&tokens),
+                ..Default::default()
+            },
+        );
+    });
+    let p2_rendered = p2_handle.render();
+    assert_eq!(lines_of(&p2_rendered, BRANCH), Vec::<String>::new());
+    assert_eq!(lines_of(&p2_rendered, DECISION), Vec::<String>::new());
+
+    let custom_recorder = PrometheusBuilder::new().build_recorder();
+    let custom_handle = custom_recorder.handle();
+    let custom_registry = http_registry(&["http://c:1", "http://c:2"]);
+    for custom_name in ["custom_alpha", "custom_beta"] {
+        let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware");
+        let prof = doc.profiles.remove("cache_aware").expect("profile");
+        doc.profiles.insert(custom_name.to_owned(), prof);
+        doc.bindings[0].profile = Some(custom_name.into());
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        lending_engine_on(&policies, &doc, &custom_registry);
+        metrics::with_local_recorder(&custom_recorder, || {
+            let _ = pick(
+                &custom_registry,
+                &policies,
+                PlacementInputs {
+                    tokens: Some(&tokens),
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    let custom_rendered = custom_handle.render();
+    let custom_branches = lines_of(&custom_rendered, BRANCH);
+    let custom_decisions = lines_of(&custom_rendered, DECISION);
+    assert!(
+        !custom_branches
+            .iter()
+            .chain(&custom_decisions)
+            .any(|line| line.contains("custom_")),
+        "{custom_rendered}"
+    );
+    assert_eq!(
+        custom_branches,
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 2"#
+        ]
+    );
+    assert_eq!(
+        custom_decisions,
+        [r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 2"#]
+    );
+}
+
+#[test]
 fn a_pair_the_engine_places_observes_its_prefills_match_ratio_once() {
     use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 
@@ -6947,6 +7417,65 @@ async fn a_traced_single_of_the_engine_records_its_pick_under_its_profiles_label
     }
 }
 
+#[tokio::test]
+async fn a_traced_single_pick_observes_worker_state_before_selection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let url = "http://before-selection:8000";
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    preset_on(&policies, "round_robin");
+    let pool = RoutingPool::HttpRegular;
+
+    for counted in [true, false] {
+        let registry = http_registry(&[url]);
+        let worker = registry.get_by_url(url).expect("registered");
+        let mutated_during_pick = AtomicBool::new(false);
+        let mutates = |candidate: &dyn Worker| {
+            if !mutated_during_pick.swap(true, Ordering::Relaxed) {
+                candidate.increment_load();
+            }
+            true
+        };
+        let inputs = PlacementInputs {
+            candidate_filter: Some(&mutates),
+            ..Default::default()
+        };
+        let rows = cache_trace::scope(true, async {
+            let picked = if counted {
+                select_single(
+                    &registry,
+                    &policies,
+                    MODEL,
+                    pool,
+                    None,
+                    inputs,
+                    Stated::nothing,
+                )
+            } else {
+                OwnPlacer(policies.engine())
+                    .select_single_uncounted(
+                        &registry,
+                        &policies,
+                        MODEL,
+                        pool,
+                        inputs,
+                        Stated::nothing,
+                        None,
+                    )
+                    .expect("engine places uncounted request")
+            };
+            assert!(picked.is_ok(), "worker passes candidate filter");
+            cache_trace::captured_selections()
+        })
+        .await;
+        assert!(mutated_during_pick.load(Ordering::Relaxed));
+        assert_eq!(worker.load(), 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["load_observation_phase"], "before_selection");
+        assert_eq!(rows[0]["candidates"][0]["load"], 0);
+    }
+}
+
 fn with_sides_renamed(stock: &PolicySpec) -> PolicySpec {
     let mut renamed = stock.clone();
     for (side, name) in [("prefill", "first"), ("decode", "second")] {
@@ -7033,7 +7562,7 @@ async fn a_traced_pair_of_the_engine_records_both_picks_each_under_its_sides_pol
     }
 }
 
-fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
+pub(crate) fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
     let mut counted = BTreeMap::new();
     for line in rendered.lines() {
         let Some(sample) = line.strip_prefix("smg_worker_selection_total{") else {

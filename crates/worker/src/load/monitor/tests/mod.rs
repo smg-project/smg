@@ -1,5 +1,6 @@
 mod gauges;
 mod joined;
+mod placeholder;
 mod prom_scrape;
 mod worker_load_manager;
 
@@ -1222,7 +1223,7 @@ async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_a
     assert_eq!(
         report,
         sampled(40),
-        "the report's instant is its last record's"
+        "the report's instant is its newest reported rank's"
     );
     let kept = (Some(40), Some(40));
     assert_eq!(
