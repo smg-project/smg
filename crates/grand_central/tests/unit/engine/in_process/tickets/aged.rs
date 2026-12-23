@@ -738,3 +738,32 @@ fn a_starved_turn_given_up_after_close_unbooks_without_recounting() {
         "give_up after close must not recount the ticket end"
     );
 }
+
+#[test]
+fn a_ticket_of_an_entry_with_no_threshold_goes_ahead_of_no_higher_band() {
+    let low = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
+        queue_size: 3,
+        queue_order: QueueOrder::FirstFit,
+        limit_percent: 100,
+    };
+    let spec = ageing(&[low]);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let lower = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let higher = held(tickets.admit(&asked(-10, 2), spec.pool(), &spec, now));
+
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now + Duration::from_millis(999));
+    assert_eq!(
+        stands(&tickets, higher),
+        Some(Wait::Now),
+        "higher band goes"
+    );
+    assert_eq!(
+        stands(&tickets, lower),
+        None,
+        "lower ordered queue without threshold never goes ahead of higher band"
+    );
+}

@@ -857,13 +857,15 @@ impl InProcess {
                 (true, deferred)
             }
         };
-        drop(wakes);
+        if let Some(wakes) = wakes {
+            self.word_caught(|| drop(wakes));
+        }
         // Run deferred eviction only after releasing `listed.lock_handoff()` so a victim's
         // synchronous waker dropping another guard cannot deadlock on it.
         if reopened {
-            self.tickets.reported(&*rooms, now);
-        } else {
-            self.tickets.seek_deferred(deferred, now);
+            self.word_caught(|| self.tickets.reported(&*rooms, now));
+        } else if deferred.is_some() {
+            self.word_caught(|| self.tickets.seek_deferred(deferred, now));
         }
         owes
     }
@@ -925,7 +927,7 @@ impl LoadReleased for InProcess {
                 reopened |= admitted.takes_owed();
             }
             if reopened {
-                self.tickets.reported(&*rooms, now);
+                self.word_caught(|| self.tickets.reported(&*rooms, now));
             }
         }
     }

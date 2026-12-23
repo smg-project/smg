@@ -94,8 +94,19 @@ impl Tickets {
 fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: Instant) {
     let mut file = tickets.file.lock();
     let lent = file.under;
-    let ages = room.entries().ages();
-    file.wake(admission, model, room, ages, lent, now);
+    let passes = room.entries().passes();
+    file.wake(admission, model, room, passes, lent, now);
+}
+
+pub(in crate::engine::in_process) fn take_wake(notify: &Notify) -> bool {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    pin!(notify.notified()).poll(&mut cx).is_ready()
 }
 
 thread_local! {
@@ -158,6 +169,7 @@ struct Pool {
     by_tokens: Cell<bool>,
     largest: Cell<u32>,
     looks: Cell<u32>,
+    measures: Cell<usize>,
     blind: Cell<bool>,
     loses: Cell<u32>,
     unstaffed: Cell<bool>,
@@ -171,6 +183,7 @@ struct Pool {
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
     seekers: RefCell<Vec<i32>>,
     turns: RefCell<Vec<i32>>,
+    carried: RefCell<Vec<Carried>>,
     sought: Cell<(bool, bool)>,
     /// Whether an unbook hold or stale refresh is active on this mock room.
     unbooking: Cell<bool>,
@@ -181,6 +194,7 @@ impl Pool {
         Self {
             seekers: RefCell::default(),
             turns: RefCell::default(),
+            carried: RefCell::default(),
             sought: Cell::new((true, true)),
             unbooking: Cell::new(false),
             free: Cell::new(free),
@@ -188,6 +202,7 @@ impl Pool {
             by_tokens: Cell::new(false),
             largest: Cell::new(u32::MAX),
             looks: Cell::new(0),
+            measures: Cell::new(0),
             blind: Cell::new(false),
             loses: Cell::new(0),
             unstaffed: Cell::new(false),
@@ -256,6 +271,7 @@ impl Room for Pool {
     /// The room's one load limit: its ceiling for the band less what is
     /// booked, in requests or in tokens, as the load limit counts.
     fn measure(&self, band: i32) -> Measure {
+        self.measures.set(self.measures.get() + 1);
         let level = self.entries.level_of(band);
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         let by_tokens = self.by_tokens.get();
@@ -323,8 +339,9 @@ impl Room for Pool {
         self.sought.get()
     }
 
-    fn took_turn(&self, _: Part, _: u8, band: i32, _: Carried) {
+    fn took_turn(&self, _: Part, _: u8, band: i32, carried: Carried) {
         self.turns.borrow_mut().push(band);
+        self.carried.borrow_mut().push(carried);
     }
 
     fn owing(&self) -> Option<&LoadLimits> {
