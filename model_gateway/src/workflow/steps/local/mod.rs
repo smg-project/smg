@@ -151,6 +151,7 @@ pub fn create_worker_update_workflow_data(
         config: update_config,
         asker,
         worker_url,
+        target_worker_id: None,
         app_context: Some(app_context),
         workers_to_update: None,
         updated_workers: None,

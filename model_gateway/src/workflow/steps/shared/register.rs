@@ -69,7 +69,7 @@ pub fn standing_ids(registry: &WorkerRegistry, data: &WorkerWorkflowData) -> Vec
     let mut ids = data.host_notes.registered_worker_ids.clone();
     let stands = |(worker, id): (&Arc<dyn Worker>, &String)| {
         registry
-            .get_id_by_url(worker.url())
+            .get_id_by_url_or_reservation(worker.url())
             .is_some_and(|held| held.as_str() == id)
     };
     if workers.len() != ids.len() || !workers.iter().zip(&ids).all(stands) {
@@ -80,7 +80,10 @@ pub fn standing_ids(registry: &WorkerRegistry, data: &WorkerWorkflowData) -> Vec
             .as_any()
             .downcast_ref::<BasicWorker>()
             .and_then(BasicWorker::zmq_group_id);
-        if let Some(group) = group.filter(|group| ids.iter().all(|id| id != group.as_str())) {
+        if let Some(group) = group.filter(|group| {
+            registry.get_url_by_id(group).as_deref() == Some(worker.base_url())
+                && ids.iter().all(|id| id != group.as_str())
+        }) {
             ids.push(group.as_str().to_owned());
         }
     }

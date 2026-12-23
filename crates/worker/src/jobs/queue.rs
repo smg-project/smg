@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -78,13 +78,20 @@ fn registration_retires_removal(
     registered_ids: &[String],
     registered_fresh_id: bool,
     rem_seq: u64,
-    rem_targets: Option<&[String]>,
+    rem_pins: Option<&HashSet<String>>,
 ) -> bool {
-    match rem_targets {
-        Some(targets) if !registered_ids.is_empty() => !registered_ids
-            .iter()
-            .any(|reg_id| targets.iter().any(|target| target == reg_id)),
+    match rem_pins {
+        Some(pins) if !registered_ids.is_empty() => {
+            !registered_ids.iter().any(|reg_id| pins.contains(reg_id))
+        }
         _ => registered_fresh_id && rem_seq <= reg_seq,
+    }
+}
+
+fn pins_overlap(a: Option<&HashSet<String>>, b: Option<&HashSet<String>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.iter().any(|id| b.contains(id)),
+        _ => true,
     }
 }
 
@@ -121,7 +128,8 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     fn asker(&self) -> Option<&WorkerJobAsker> {
         None
     }
-    /// Worker id this job targets (e.g. `ReplaceById`), binding its status to that worker.
+    /// Worker id this job targets (e.g. `ReplaceById` or a worker-scoped `PATCH`), binding its
+    /// status to that worker.
     fn target_worker_id(&self) -> Option<&str> {
         None
     }
@@ -131,7 +139,7 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     }
     /// Worker ids this job is pinned to: a removal's pins, the worker an update names. Its URL
     /// status shows to them alone; `None` takes the whole URL.
-    fn pinned_worker_ids(&self) -> Option<Vec<String>> {
+    fn pinned_worker_ids(&self) -> Option<HashSet<String>> {
         None
     }
 }
@@ -157,6 +165,11 @@ pub trait JobHost: Send + Sync + 'static {
     /// Called on failure before the job's status turns terminal, with [`Self::mark_id`]'s id.
     fn failed_with_id(&self, job: &Self::Job, _own_id: Option<&WorkerId>) {
         self.failed(job);
+    }
+    /// Whether a registration's recorded workers still stand in the host, checked under the
+    /// queue's status locks so a successor imported meanwhile cannot have its removal retired.
+    fn registration_stands(&self, _job: &Self::Job, _registered_ids: &[String]) -> bool {
+        true
     }
 }
 
@@ -268,11 +281,13 @@ mod slots {
         }
     }
 
+    pub type Pins = Arc<HashSet<String>>;
+
     pub struct UnownedJob {
         pub seq: u64,
         pub job_type: &'static str,
         pub is_removal: bool,
-        pub removal_targets: Option<Vec<String>>,
+        pub pins: Option<Pins>,
         pub suppressed: bool,
     }
 
@@ -281,14 +296,14 @@ mod slots {
             seq: u64,
             job_type: &'static str,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<Pins>,
             suppressed: bool,
         ) -> Self {
             Self {
                 seq,
                 job_type,
                 is_removal,
-                removal_targets,
+                pins,
                 suppressed,
             }
         }
@@ -298,7 +313,7 @@ mod slots {
         pub seq: u64,
         pub job_type: &'static str,
         pub error: String,
-        pub target_ids: Option<Vec<String>>,
+        pub pins: Option<Pins>,
     }
 
     #[derive(Default)]
@@ -306,7 +321,7 @@ mod slots {
         pub owner: Option<(u64, &'static str)>,
         pub owner_active: bool,
         pub owner_is_removal: bool,
-        pub owner_removal_targets: Option<Vec<String>>,
+        pub owner_pins: Option<Pins>,
         pub unowned: Vec<UnownedJob>,
         pub max_ok: u64,
         pub removal_max_ok: u64,
@@ -340,30 +355,26 @@ mod slots {
             job_type: &'static str,
             active: bool,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<Pins>,
         ) {
             self.owner = Some((seq, job_type));
             self.owner_active = active;
             self.owner_is_removal = is_removal;
-            // Sorted for the id lookup in `get_worker_status`.
-            self.owner_removal_targets = removal_targets.map(|mut ids| {
-                ids.sort_unstable();
-                ids
-            });
+            self.owner_pins = pins;
         }
 
         pub(super) fn clear_owner(&mut self) {
             self.owner = None;
             self.owner_active = false;
             self.owner_is_removal = false;
-            self.owner_removal_targets = None;
+            self.owner_pins = None;
         }
 
         pub(super) fn record_deferred_removal(&mut self, deferred: DeferredRemoval) {
             if let Some(existing) = self
                 .deferred_removal_errs
                 .iter_mut()
-                .find(|entry| entry.target_ids == deferred.target_ids)
+                .find(|entry| entry.pins == deferred.pins)
             {
                 if deferred.seq > existing.seq {
                     *existing = deferred;
@@ -379,6 +390,29 @@ mod slots {
                 .drain(..)
                 .filter(|entry| entry.seq > removal_max_ok)
                 .max_by_key(|entry| entry.seq)
+        }
+
+        pub(super) fn take_overlapping_deferred_removal(
+            &mut self,
+            failing_pins: Option<&HashSet<String>>,
+        ) -> Option<DeferredRemoval> {
+            let removal_max_ok = self.removal_max_ok;
+            let mut best: Option<DeferredRemoval> = None;
+            let mut kept = Vec::new();
+            for entry in self.deferred_removal_errs.drain(..) {
+                if entry.seq <= removal_max_ok {
+                    continue;
+                }
+                if pins_overlap(entry.pins.as_deref(), failing_pins) {
+                    if best.as_ref().is_none_or(|cur| entry.seq > cur.seq) {
+                        best = Some(entry);
+                    }
+                } else {
+                    kept.push(entry);
+                }
+            }
+            self.deferred_removal_errs = kept;
+            best
         }
 
         pub(super) fn remove_unowned(&mut self, seq: u64) {
@@ -461,7 +495,7 @@ mod slots {
             guard_type: &'static str,
             job_type: &'static str,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<HashSet<String>>,
         ) -> Option<u64> {
             let seq = self.next_seq();
             Self::claim_in(
@@ -471,7 +505,7 @@ mod slots {
                 guard_type,
                 job_type,
                 is_removal,
-                removal_targets,
+                pins.map(Arc::new),
                 seq,
             )
             .then_some(seq)
@@ -488,7 +522,7 @@ mod slots {
             guard_type: &'static str,
             job_type: &'static str,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<Pins>,
             seq: u64,
         ) -> bool {
             let entry = match status_map.entry(url.to_string()) {
@@ -506,18 +540,18 @@ mod slots {
             if matches!(&entry, Entry::Occupied(e) if is_active(e.get())) {
                 if let Some((prev_seq, prev_type)) = meta.owner.take() {
                     let prev_is_removal = meta.owner_is_removal;
-                    let prev_targets = meta.owner_removal_targets.take();
+                    let prev_pins = meta.owner_pins.take();
                     meta.unowned.push(UnownedJob::new(
                         prev_seq,
                         prev_type,
                         prev_is_removal,
-                        prev_targets,
+                        prev_pins,
                         false,
                     ));
                 }
             }
             let _status = entry.insert(JobStatus::pending(job_type, url));
-            meta.set_owner(seq, job_type, true, is_removal, removal_targets);
+            meta.set_owner(seq, job_type, true, is_removal, pins);
             drop(meta);
             drop(_status);
             true
@@ -528,7 +562,7 @@ mod slots {
             url: &str,
             job_type: &'static str,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<HashSet<String>>,
         ) -> Option<u64> {
             let seq = self.next_seq();
             Self::claim_unless_in_flight_in(
@@ -537,7 +571,7 @@ mod slots {
                 url,
                 job_type,
                 is_removal,
-                removal_targets,
+                pins.map(Arc::new),
                 seq,
             )
             .then_some(seq)
@@ -549,7 +583,7 @@ mod slots {
             url: &str,
             job_type: &'static str,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<Pins>,
             seq: u64,
         ) -> bool {
             let entry = match status_map.entry(url.to_string()) {
@@ -561,7 +595,7 @@ mod slots {
                 meta => meta.or_default(),
             };
             let _status = entry.insert(JobStatus::pending(job_type, url));
-            meta.set_owner(seq, job_type, true, is_removal, removal_targets);
+            meta.set_owner(seq, job_type, true, is_removal, pins);
             drop(meta);
             drop(_status);
             true
@@ -575,13 +609,7 @@ mod slots {
             if let Some(deferred) = meta.take_deferred_removal() {
                 let _status =
                     entry.insert(JobStatus::failed(deferred.job_type, url, deferred.error));
-                meta.set_owner(
-                    deferred.seq,
-                    deferred.job_type,
-                    false,
-                    true,
-                    deferred.target_ids,
-                );
+                meta.set_owner(deferred.seq, deferred.job_type, false, true, deferred.pins);
                 false
             } else {
                 meta.clear_owner();
@@ -633,9 +661,10 @@ mod slots {
             is_removal: bool,
             claimed: Option<u64>,
             target_worker_id: Option<&str>,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<HashSet<String>>,
         ) -> InFlightSlot {
             let seq = self.next_seq();
+            let pins = pins.map(Arc::new);
             let status_key = target_worker_id.map(replace_key);
             if let Some(sk) = status_key.as_deref() {
                 if claimed.is_none() {
@@ -687,7 +716,7 @@ mod slots {
                     job_type,
                     reg_type,
                     is_removal,
-                    removal_targets.clone(),
+                    pins.clone(),
                     claimed,
                     seq,
                     false,
@@ -699,7 +728,7 @@ mod slots {
                 seq,
                 status_key,
                 is_removal,
-                removal_targets,
+                pins,
                 armed: true,
             }
         }
@@ -716,24 +745,14 @@ mod slots {
             job_type: &'static str,
             reg_type: &'static str,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<Pins>,
             claimed: Option<u64>,
             seq: u64,
             scoped: bool,
         ) {
             Self::admit_key_with_index(
-                status_map,
-                urls,
-                None,
-                target,
-                url,
-                job_type,
-                reg_type,
-                is_removal,
-                removal_targets,
-                claimed,
-                seq,
-                scoped,
+                status_map, urls, None, target, url, job_type, reg_type, is_removal, pins, claimed,
+                seq, scoped,
             );
         }
 
@@ -750,7 +769,7 @@ mod slots {
             job_type: &'static str,
             reg_type: &'static str,
             is_removal: bool,
-            removal_targets: Option<Vec<String>>,
+            pins: Option<Pins>,
             claimed: Option<u64>,
             seq: u64,
             scoped: bool,
@@ -762,13 +781,8 @@ mod slots {
                     .take_unowned(claim_seq)
                     .is_some_and(|job| job.suppressed);
                 if was_suppressed {
-                    meta.unowned.push(UnownedJob::new(
-                        seq,
-                        job_type,
-                        is_removal,
-                        removal_targets,
-                        true,
-                    ));
+                    meta.unowned
+                        .push(UnownedJob::new(seq, job_type, is_removal, pins, true));
                 } else {
                     match entry {
                         Entry::Occupied(mut e)
@@ -776,21 +790,17 @@ mod slots {
                                 || !is_active(e.get()) =>
                         {
                             e.insert(JobStatus::pending(job_type, url));
-                            meta.set_owner(seq, job_type, true, is_removal, removal_targets);
+                            meta.set_owner(seq, job_type, true, is_removal, pins);
                             if let Some(index) = replace_keys {
                                 Self::record_replace_key(index, url, target);
                             }
                         }
-                        Entry::Occupied(_) => meta.unowned.push(UnownedJob::new(
-                            seq,
-                            job_type,
-                            is_removal,
-                            removal_targets,
-                            false,
-                        )),
+                        Entry::Occupied(_) => meta
+                            .unowned
+                            .push(UnownedJob::new(seq, job_type, is_removal, pins, false)),
                         Entry::Vacant(e) => {
                             let _status = e.insert(JobStatus::pending(job_type, url));
-                            meta.set_owner(seq, job_type, true, is_removal, removal_targets);
+                            meta.set_owner(seq, job_type, true, is_removal, pins);
                             if let Some(index) = replace_keys {
                                 Self::record_replace_key(index, url, target);
                             }
@@ -802,29 +812,24 @@ mod slots {
             } else if !scoped
                 && matches!(&entry, Entry::Occupied(e) if e.get().job_type == reg_type && is_active(e.get()))
             {
-                meta.unowned.push(UnownedJob::new(
-                    seq,
-                    job_type,
-                    is_removal,
-                    removal_targets,
-                    false,
-                ));
+                meta.unowned
+                    .push(UnownedJob::new(seq, job_type, is_removal, pins, false));
             } else {
                 if matches!(&entry, Entry::Occupied(e) if is_active(e.get())) {
                     if let Some((prev_seq, prev_type)) = meta.owner.take() {
                         let prev_is_removal = meta.owner_is_removal;
-                        let prev_targets = meta.owner_removal_targets.take();
+                        let prev_pins = meta.owner_pins.take();
                         meta.unowned.push(UnownedJob::new(
                             prev_seq,
                             prev_type,
                             prev_is_removal,
-                            prev_targets,
+                            prev_pins,
                             false,
                         ));
                     }
                 }
                 let _status = entry.insert(JobStatus::pending(job_type, url));
-                meta.set_owner(seq, job_type, true, is_removal, removal_targets);
+                meta.set_owner(seq, job_type, true, is_removal, pins);
                 if let Some(index) = replace_keys {
                     Self::record_replace_key(index, url, target);
                 }
@@ -849,12 +854,12 @@ mod slots {
                 Entry::Vacant(_) => None,
             };
             if can_write(cur, meta.max_ok_for(slot.is_removal), slot.seq, false) {
-                let removal_targets = meta
+                let pins = meta
                     .take_unowned(slot.seq)
-                    .and_then(|job| job.removal_targets)
-                    .or_else(|| slot.removal_targets.clone());
+                    .and_then(|job| job.pins)
+                    .or_else(|| slot.pins.clone());
                 let _status = entry.insert(JobStatus::processing(job_type, url));
-                meta.set_owner(slot.seq, job_type, true, slot.is_removal, removal_targets);
+                meta.set_owner(slot.seq, job_type, true, slot.is_removal, pins);
                 drop(meta);
                 drop(_status);
             }
@@ -875,10 +880,10 @@ mod slots {
             retire_only: bool,
             registered_fresh_id: bool,
             registered_ids: &[String],
+            registration_stands: impl FnOnce() -> bool,
         ) -> bool {
             let (seq, is_removal) = (slot.seq, slot.is_removal);
-            let is_unscoped_reg = job_type == reg_type && !retire_only;
-            let advances_removal = is_removal || (is_unscoped_reg && registered_fresh_id);
+            let is_unscoped_reg = job_type == reg_type && !retire_only && slot.status_key.is_none();
             let entry = self.status.entry(key.to_string());
             let mut meta = self.urls.entry(key.to_string()).or_default();
             if is_removal && meta.take_suppressed(seq) {
@@ -899,6 +904,10 @@ mod slots {
             }
             let status_absent = match result {
                 Some(Ok(_)) => {
+                    let stands = !is_unscoped_reg || registration_stands();
+                    let registered_ids: &[String] = if stands { registered_ids } else { &[] };
+                    let registered_fresh_id = stands && registered_fresh_id;
+                    let advances_removal = is_removal || (is_unscoped_reg && registered_fresh_id);
                     meta.max_ok = meta.max_ok.max(seq);
                     if advances_removal {
                         let removal_max_ok = meta.removal_max_ok.max(seq);
@@ -914,7 +923,7 @@ mod slots {
                                 registered_ids,
                                 registered_fresh_id,
                                 d.seq,
-                                d.target_ids.as_deref(),
+                                d.pins.as_deref(),
                             )
                         });
                         for job in &mut meta.unowned {
@@ -924,7 +933,7 @@ mod slots {
                                     registered_ids,
                                     registered_fresh_id,
                                     job.seq,
-                                    job.removal_targets.as_deref(),
+                                    job.pins.as_deref(),
                                 )
                             {
                                 job.suppressed = true;
@@ -938,14 +947,14 @@ mod slots {
                                     registered_ids,
                                     registered_fresh_id,
                                     o_seq,
-                                    meta.owner_removal_targets.as_deref(),
+                                    meta.owner_pins.as_deref(),
                                 )
                             })
                         {
                             if let Some((o_seq, o_type)) = meta.owner.take() {
-                                let o_targets = meta.owner_removal_targets.take();
+                                let o_pins = meta.owner_pins.take();
                                 meta.unowned
-                                    .push(UnownedJob::new(o_seq, o_type, true, o_targets, true));
+                                    .push(UnownedJob::new(o_seq, o_type, true, o_pins, true));
                             }
                             meta.owner_active = false;
                             meta.owner_is_removal = false;
@@ -961,7 +970,7 @@ mod slots {
                                 registered_ids,
                                 registered_fresh_id,
                                 o_seq,
-                                meta.owner_removal_targets.as_deref(),
+                                meta.owner_pins.as_deref(),
                             ),
                             None => registered_fresh_id,
                         }
@@ -997,19 +1006,36 @@ mod slots {
                         Entry::Vacant(_) => None,
                     };
                     let watermark = meta.max_ok_for(is_removal);
-                    if can_write(cur, watermark, seq, is_removal) {
-                        let removal_targets = meta
+                    let job_pins = meta
+                        .unowned
+                        .iter()
+                        .find(|job| job.seq == seq)
+                        .and_then(|job| job.pins.as_deref())
+                        .or(slot.pins.as_deref());
+                    let allow_older_removal =
+                        is_removal && pins_overlap(job_pins, meta.owner_pins.as_deref());
+                    if can_write(cur, watermark, seq, allow_older_removal) {
+                        let pins = meta
                             .take_unowned(seq)
-                            .and_then(|job| job.removal_targets)
-                            .or_else(|| slot.removal_targets.clone());
-                        // A removal's failure outranks a non-removal's, whichever ends first.
-                        let deferred = meta.take_deferred_removal().filter(|_| !is_removal);
-                        let (owner, kind, removal, message, pins) = match deferred {
-                            Some(d) => (d.seq, d.job_type, true, d.error, d.target_ids),
-                            None => (seq, job_type, is_removal, error.clone(), removal_targets),
+                            .and_then(|job| job.pins)
+                            .or_else(|| slot.pins.clone());
+                        // An overlapping removal's failure outranks a non-removal's in both orders.
+                        let deferred = if is_removal {
+                            let removal_max_ok = meta.removal_max_ok;
+                            meta.deferred_removal_errs.retain(|d| {
+                                d.seq > removal_max_ok
+                                    && !pins_overlap(d.pins.as_deref(), pins.as_deref())
+                            });
+                            None
+                        } else {
+                            meta.take_overlapping_deferred_removal(pins.as_deref())
+                        };
+                        let (owner, kind, removal, message, owner_pins) = match deferred {
+                            Some(d) => (d.seq, d.job_type, true, d.error, d.pins),
+                            None => (seq, job_type, is_removal, error.clone(), pins),
                         };
                         let _status = entry.insert(JobStatus::failed(kind, url, message));
-                        meta.set_owner(owner, kind, false, removal, pins);
+                        meta.set_owner(owner, kind, false, removal, owner_pins);
                         drop(meta);
                         drop(_status);
                         return false;
@@ -1021,15 +1047,15 @@ mod slots {
                             Entry::Occupied(e) if is_active(e.get()) && !meta.owner_is_removal
                         )
                     {
-                        let target_ids = meta
+                        let pins = meta
                             .take_unowned(seq)
-                            .and_then(|job| job.removal_targets)
-                            .or_else(|| slot.removal_targets.clone());
+                            .and_then(|job| job.pins)
+                            .or_else(|| slot.pins.clone());
                         meta.record_deferred_removal(DeferredRemoval {
                             seq,
                             job_type,
                             error: error.clone(),
-                            target_ids,
+                            pins,
                         });
                     }
                     matches!(entry, Entry::Vacant(_))
@@ -1048,11 +1074,19 @@ mod slots {
             false
         }
 
-        fn retire_replacements(&self, url: &str, seq: u64) {
+        fn retire_replacements(&self, url: &str, seq: u64, pins: Option<&HashSet<String>>) {
             let Some(keys) = self.replace_keys.get(url).map(|entry| entry.clone()) else {
                 return;
             };
             for rk in keys {
+                if let Some(pins) = pins {
+                    if !rk
+                        .strip_prefix(REPLACE_PREFIX)
+                        .is_some_and(|id| pins.contains(id))
+                    {
+                        continue;
+                    }
+                }
                 let entry = self.status.entry(rk.clone());
                 match self.urls.entry(rk.clone()) {
                     Entry::Occupied(mut meta) => {
@@ -1095,6 +1129,7 @@ mod slots {
             result: &Result<String, String>,
             registered_fresh_id: bool,
             registered_ids: &[String],
+            registration_stands: impl FnOnce() -> bool,
             slot: &mut InFlightSlot,
         ) {
             let suppressed = if let Some(sk) = &slot.status_key {
@@ -1108,6 +1143,7 @@ mod slots {
                     true,
                     false,
                     &[],
+                    || true,
                 );
                 self.finish_key(
                     sk,
@@ -1119,6 +1155,7 @@ mod slots {
                     false,
                     false,
                     &[],
+                    || true,
                 )
             } else {
                 self.finish_key(
@@ -1131,11 +1168,12 @@ mod slots {
                     false,
                     registered_fresh_id,
                     registered_ids,
+                    registration_stands,
                 )
             };
             slot.armed = false;
-            if !suppressed && slot.status_key.is_none() && result.is_ok() {
-                self.retire_replacements(url, slot.seq);
+            if slot.status_key.is_none() && result.is_ok() && (!suppressed || slot.pins.is_some()) {
+                self.retire_replacements(url, slot.seq, slot.pins.as_deref());
             }
         }
     }
@@ -1146,7 +1184,7 @@ mod slots {
         pub seq: u64,
         pub status_key: Option<String>,
         pub is_removal: bool,
-        pub removal_targets: Option<Vec<String>>,
+        pub pins: Option<Pins>,
         pub armed: bool,
     }
 
@@ -1561,7 +1599,7 @@ impl<H: JobHost> JobQueue<H> {
                     seq,
                     status_key: None,
                     is_removal: job.is_removal(),
-                    removal_targets: job.pinned_worker_ids(),
+                    pins: job.pinned_worker_ids().map(Arc::new),
                     armed: true,
                 }
             };
@@ -1607,6 +1645,7 @@ impl<H: JobHost> JobQueue<H> {
                 &result,
                 registered_fresh_id.load(Ordering::Relaxed),
                 &registered_ids,
+                || host.registration_stands(&job, &registered_ids),
                 &mut slot,
             );
             Self::log_completion(job_type, worker_url, &result);
@@ -1729,25 +1768,28 @@ impl<H: JobHost> JobQueue<H> {
         self.status_map.get(worker_url).map(|entry| entry.clone())
     }
 
-    /// Reads the status visible to a live worker, combining URL status with any replacement status
-    /// bound to `worker_id` so a stale replacement for a predecessor cannot leak onto a successor.
+    /// Reads the status visible to a live worker, combining URL status with any worker-scoped
+    /// status bound to `worker_id` so a stale job for a predecessor cannot leak onto a successor.
     /// A URL status pinned to worker ids shows only to the workers it names.
     pub fn get_worker_status(&self, worker_url: &str, worker_id: &str) -> Option<JobStatus> {
         let read = |key: &str, shown_to: Option<&str>| {
-            self.status_map.get(key).and_then(|entry| {
-                let meta = self.track.urls.get(key);
-                let pins = meta
-                    .as_deref()
-                    .and_then(|m| m.owner_removal_targets.as_deref());
-                let hidden = shown_to.zip(pins).is_some_and(|(id, pins)| {
-                    pins.binary_search_by(|pin| pin.as_str().cmp(id)).is_err()
-                });
-                if hidden {
+            let (status, seq, pins) = {
+                let entry = self.status_map.get(key)?;
+                let (seq, pins) = match self.track.urls.get(key) {
+                    Some(meta) => (
+                        meta.owner_seq().unwrap_or(0),
+                        shown_to.and_then(|_| meta.owner_pins.clone()),
+                    ),
+                    None => (0, None),
+                };
+                (entry.clone(), seq, pins)
+            };
+            if let (Some(id), Some(pins)) = (shown_to, pins) {
+                if !pins.contains(id) {
                     return None;
                 }
-                let seq = meta.and_then(|m| m.owner_seq()).unwrap_or(0);
-                Some((seq, entry.clone()))
-            })
+            }
+            Some((seq, status))
         };
         match (
             read(worker_url, Some(worker_id)),
@@ -1887,6 +1929,7 @@ impl<H: JobHost> JobQueue<H> {
                     &result,
                     registered_fresh_id.load(Ordering::Relaxed),
                     &registered_ids,
+                    || host.registration_stands(&job, &registered_ids),
                     &mut slot,
                 );
                 Self::log_completion(job_type, &worker_url, &result);
@@ -1907,6 +1950,7 @@ impl<H: JobHost> JobQueue<H> {
                     &failed,
                     false,
                     &[],
+                    || false,
                     &mut slot,
                 );
                 drop(slot);

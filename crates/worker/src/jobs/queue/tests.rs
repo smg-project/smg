@@ -311,7 +311,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
             seq: 0,
             status_key: None,
             is_removal: false,
-            removal_targets: None,
+            pins: None,
             armed: false,
         },
     });
@@ -964,16 +964,25 @@ async fn plain_submit_leaves_in_flight_registration_claim_intact_through_complet
 
 type RunningJob<J> = (J, oneshot::Sender<Result<String, String>>);
 
+type StandingCheck = Box<dyn Fn(&str, &[String]) -> bool + Send + Sync>;
+
 struct GatedHost<J: QueueJob> {
     running: mpsc::UnboundedSender<RunningJob<J>>,
     fresh_urls: DashSet<String>,
     registered_ids: DashMap<String, Vec<String>>,
+    standing_check: OnceLock<StandingCheck>,
 }
 
 #[async_trait]
 impl<J: QueueJob> JobHost for GatedHost<J> {
     type Job = J;
     const NAME: &'static str = "Gated";
+
+    fn registration_stands(&self, job: &J, registered_ids: &[String]) -> bool {
+        self.standing_check
+            .get()
+            .is_none_or(|check| check(job.key(), registered_ids))
+    }
 
     async fn execute(self: &Arc<Self>, job: &J, run: &JobRun<'_>) -> Result<String, String> {
         let (done_tx, done_rx) = oneshot::channel();
@@ -1003,6 +1012,7 @@ fn gated_queue<J: QueueJob>(config: JobQueueConfig) -> GatedQueue<J> {
         running: tx,
         fresh_urls: DashSet::new(),
         registered_ids: DashMap::new(),
+        standing_check: OnceLock::new(),
     });
     let queue = JobQueue::new(config, Arc::downgrade(&host));
     GatedQueue {
@@ -2090,6 +2100,7 @@ async fn has_in_flight_stays_true_across_unowned_health_removal_start() {
             &Err("probe failed".to_string()),
             false,
             &[],
+            || true,
             &mut upsert_slot,
         );
 
@@ -2124,6 +2135,7 @@ async fn has_in_flight_stays_true_across_unowned_health_removal_start() {
             &Ok("removed".to_string()),
             false,
             &[],
+            || true,
             &mut rem_slot,
         );
         assert!(
@@ -2750,6 +2762,7 @@ async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal
         &Err("patch failed".to_string()),
         false,
         &[],
+        || true,
         &mut patch1,
     );
 
@@ -2776,6 +2789,7 @@ async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal
         &Ok("stale revision skipped".to_string()),
         false,
         &[],
+        || true,
         &mut rem1,
     );
     let after_noop = queue
@@ -2813,6 +2827,7 @@ async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal
         &Err("patch failed".to_string()),
         false,
         &[],
+        || true,
         &mut patch2,
     );
 
@@ -2830,6 +2845,7 @@ async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal
         &Err("drain timed out".to_string()),
         false,
         &[],
+        || true,
         &mut rem2,
     );
     let after_err = queue
@@ -2875,6 +2891,7 @@ async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal
         &Ok("registered".to_string()),
         true,
         &[],
+        || true,
         &mut reg3,
     );
     queue.track.finish(
@@ -2884,6 +2901,7 @@ async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal
         &Err("older patch failed".to_string()),
         false,
         &[],
+        || true,
         &mut patch3,
     );
 
@@ -2901,6 +2919,7 @@ async fn older_health_removal_start_preserves_newer_patch_failure_unless_removal
         &Ok("removed".to_string()),
         false,
         &[],
+        || true,
         &mut rem3,
     );
     assert!(queue.get_status(url3).is_none());
@@ -3326,7 +3345,10 @@ async fn a_pinned_url_status_shows_only_to_the_workers_it_names() {
         running: _running,
     } = gated_queue::<WorkerJob>(JobQueueConfig::default());
     let url = "http://pinned-update:8000";
-    let pins = ["w-c", "w-a", "w-b"].map(String::from).to_vec();
+    let pins: HashSet<String> = ["w-c", "w-a", "w-b"]
+        .into_iter()
+        .map(String::from)
+        .collect();
     let claim = queue.track.claim(
         url,
         WorkerJob::REGISTRATION_TYPE,
@@ -3353,7 +3375,7 @@ async fn a_pinned_url_status_shows_only_to_the_workers_it_names() {
         seq: claim.expect("the claim holds the URL"),
         status_key: None,
         is_removal: false,
-        removal_targets: Some(pins),
+        pins: Some(Arc::new(pins)),
         armed: false,
     };
     queue.track.start(url, WorkerJob::UPDATE_TYPE, &slot);
@@ -3365,4 +3387,322 @@ async fn a_pinned_url_status_shows_only_to_the_workers_it_names() {
         queue.get_worker_status(url, "w-d").is_none(),
         "a started update's status must not show to a worker it does not name"
     );
+}
+
+#[tokio::test]
+async fn disjoint_deferred_removal_does_not_overwrite_failing_pinned_job() {
+    let GatedQueue {
+        _host,
+        queue,
+        running: _running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig::default());
+    let pin = |id: &str| Some(HashSet::from([id.to_string()]));
+
+    let url1 = "http://disjoint-defer-then-fail:8000";
+    let mut del1 = queue.track.admit(
+        url1,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        true,
+        None,
+        None,
+        pin("w-a"),
+    );
+    let mut upd1 = queue.track.admit(
+        url1,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        false,
+        None,
+        None,
+        pin("w-b"),
+    );
+    queue.track.start(url1, WorkerJob::UPDATE_TYPE, &upd1);
+    queue.track.finish(
+        url1,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("cleanup timed out".to_string()),
+        false,
+        &[],
+        || true,
+        &mut del1,
+    );
+    queue.track.finish(
+        url1,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("bad labels on B".to_string()),
+        false,
+        &[],
+        || true,
+        &mut upd1,
+    );
+    let status1 = queue
+        .get_worker_status(url1, "w-b")
+        .expect("disjoint deferred DELETE(A) must not erase failing job pinned to B");
+    assert_eq!(status1.job_type, WorkerJob::UPDATE_TYPE);
+    assert_eq!(status1.message.as_deref(), Some("bad labels on B"));
+
+    let url2 = "http://disjoint-fail-then-rem-fail:8000";
+    let mut del2 = queue.track.admit(
+        url2,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        true,
+        None,
+        None,
+        pin("w-a"),
+    );
+    let mut upd2 = queue.track.admit(
+        url2,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        false,
+        None,
+        None,
+        pin("w-b"),
+    );
+    queue.track.start(url2, WorkerJob::UPDATE_TYPE, &upd2);
+    queue.track.finish(
+        url2,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("bad labels on B".to_string()),
+        false,
+        &[],
+        || true,
+        &mut upd2,
+    );
+    queue.track.finish(
+        url2,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("cleanup timed out".to_string()),
+        false,
+        &[],
+        || true,
+        &mut del2,
+    );
+    let status2 = queue
+        .get_worker_status(url2, "w-b")
+        .expect("older disjoint DELETE(A) failure must not overwrite failed job pinned to B");
+    assert_eq!(status2.job_type, WorkerJob::UPDATE_TYPE);
+    assert_eq!(status2.message.as_deref(), Some("bad labels on B"));
+
+    let url3 = "http://overlap-defer-then-fail:8000";
+    let mut del3 = queue.track.admit(
+        url3,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        true,
+        None,
+        None,
+        pin("w-a"),
+    );
+    let mut upd3 = queue.track.admit(
+        url3,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        false,
+        None,
+        None,
+        pin("w-a"),
+    );
+    queue.track.start(url3, WorkerJob::UPDATE_TYPE, &upd3);
+    queue.track.finish(
+        url3,
+        WorkerJob::REMOVAL_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("drain timed out".to_string()),
+        false,
+        &[],
+        || true,
+        &mut del3,
+    );
+    queue.track.finish(
+        url3,
+        WorkerJob::UPDATE_TYPE,
+        WorkerJob::REGISTRATION_TYPE,
+        &Err("bad labels on A".to_string()),
+        false,
+        &[],
+        || true,
+        &mut upd3,
+    );
+    let status3 = queue
+        .get_worker_status(url3, "w-a")
+        .expect("overlapping deferred DELETE(A) keeps precedence over failed job pinned to A");
+    assert_eq!(status3.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(status3.message.as_deref(), Some("drain timed out"));
+}
+
+#[tokio::test]
+async fn registration_stands_runs_under_status_and_metadata_locks_and_preserves_successor_removal()
+{
+    let GatedQueue {
+        _host: host,
+        queue,
+        mut running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig {
+        queue_capacity: 16,
+        max_concurrent_jobs: 8,
+    });
+    let jobs: &dyn WorkerJobs = &*queue;
+    let saw_both_locked = Arc::new(AtomicBool::new(false));
+    let track = Arc::clone(&queue.track);
+    let locked_flag = Arc::clone(&saw_both_locked);
+    assert!(host
+        .standing_check
+        .set(Box::new(move |url, ids| {
+            let status_locked = track.status.try_entry(url.to_string()).is_none();
+            let urls_locked = track.urls.try_entry(url.to_string()).is_none();
+            assert!(
+                status_locked && urls_locked,
+                "registration_stands must run while both status and urls locks are held"
+            );
+            locked_flag.store(true, Ordering::SeqCst);
+            !ids.iter().any(|id| id == "w-departed-b")
+        }))
+        .is_ok());
+
+    let url1 = "http://stands-under-lock-unowned:8000";
+    host.fresh_urls.insert(url1.to_string());
+    host.registered_ids
+        .insert(url1.to_string(), vec!["w-departed-b".to_string()]);
+    assert_eq!(
+        jobs.add_worker(
+            WorkerSpec::new(url1),
+            WorkerRegistrationMode::Upsert,
+            WorkerJobAsker::Discovery,
+        )
+        .await,
+        Ok(true)
+    );
+    let (_, up1_done) = next(&mut running).await;
+
+    jobs.remove_workers_at(
+        url1.to_string(),
+        vec![(WorkerId::from_string("w-c".to_string()), 1)],
+        WorkerJobAsker::Health,
+    )
+    .await
+    .unwrap();
+    let (_, rem1_done) = next(&mut running).await;
+
+    up1_done.send(Ok("registered B".to_string())).unwrap();
+    wait_until(|| queue.get_status(url1).is_none(), "up1 finished").await;
+
+    rem1_done
+        .send(Err("drain timed out on C".to_string()))
+        .unwrap();
+    wait_until(|| !jobs.job_in_flight(url1), "rem1 finished").await;
+
+    let status1 = queue
+        .get_worker_status(url1, "w-c")
+        .expect("departed registration must not suppress successor's unowned removal");
+    assert_eq!(status1.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(status1.message.as_deref(), Some("drain timed out on C"));
+
+    let url2 = "http://stands-under-lock-deferred:8000";
+    host.fresh_urls.insert(url2.to_string());
+    host.registered_ids
+        .insert(url2.to_string(), vec!["w-departed-b".to_string()]);
+    assert_eq!(
+        jobs.add_worker(
+            WorkerSpec::new(url2),
+            WorkerRegistrationMode::Upsert,
+            WorkerJobAsker::Discovery,
+        )
+        .await,
+        Ok(true)
+    );
+    let (_, up2_done) = next(&mut running).await;
+
+    jobs.remove_workers_at(
+        url2.to_string(),
+        vec![(WorkerId::from_string("w-c".to_string()), 1)],
+        WorkerJobAsker::Health,
+    )
+    .await
+    .unwrap();
+    let (_, rem2_done) = next(&mut running).await;
+
+    rem2_done
+        .send(Err("deferred failure on C".to_string()))
+        .unwrap();
+    wait_until(
+        || {
+            queue
+                .track
+                .urls
+                .get(url2)
+                .is_some_and(|m| m.unowned.is_empty())
+        },
+        "rem2 deferred under up2",
+    )
+    .await;
+
+    up2_done.send(Ok("registered B".to_string())).unwrap();
+    wait_until(|| !jobs.job_in_flight(url2), "up2 finished").await;
+
+    let status2 = queue
+        .get_worker_status(url2, "w-c")
+        .expect("departed registration must not drop successor's deferred removal failure");
+    assert_eq!(status2.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(status2.message.as_deref(), Some("deferred failure on C"));
+
+    let url3 = "http://stands-under-lock-active-owner:8000";
+    host.fresh_urls.insert(url3.to_string());
+    host.registered_ids
+        .insert(url3.to_string(), vec!["w-departed-b".to_string()]);
+    queue
+        .submit(WorkerJob::Add {
+            spec: Box::new(WorkerSpec::new(url3)),
+            mode: WorkerRegistrationMode::Upsert,
+            asker: WorkerJobAsker::Startup,
+            expected_pool_tls_digest: None,
+        })
+        .await
+        .unwrap();
+    let (_, up3_done) = next(&mut running).await;
+
+    let rem3_job = WorkerJob::Remove {
+        url: url3.to_string(),
+        expected_revisions: Some(HashMap::from([("w-c".to_string(), Some(1))])),
+        asker: WorkerJobAsker::Health,
+    };
+    let claim = queue
+        .claim_if_idle(&rem3_job)
+        .expect("removal claims URL over active upsert");
+    queue.submit_claimed(rem3_job, claim).await.unwrap();
+    let (_, rem3_done) = next(&mut running).await;
+
+    up3_done.send(Ok("registered B".to_string())).unwrap();
+    wait_until(
+        || {
+            queue
+                .track
+                .urls
+                .get(url3)
+                .is_some_and(|m| m.unowned.is_empty())
+        },
+        "up3 finished while rem3 owns URL",
+    )
+    .await;
+
+    rem3_done
+        .send(Err("active removal failure on C".to_string()))
+        .unwrap();
+    wait_until(|| !jobs.job_in_flight(url3), "rem3 finished").await;
+
+    let status3 = queue
+        .get_worker_status(url3, "w-c")
+        .expect("departed registration must not suppress successor's active-owner removal");
+    assert_eq!(status3.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(
+        status3.message.as_deref(),
+        Some("active removal failure on C")
+    );
+    assert!(saw_both_locked.load(Ordering::SeqCst));
 }

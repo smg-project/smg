@@ -25,6 +25,7 @@ fn context(worker: Arc<dyn Worker>, refresh: bool) -> WorkflowContext<WorkerUpda
             health: None,
         },
         worker_url: worker.url().to_string(),
+        target_worker_id: None,
         app_context: Some(create_test_app_context()),
         workers_to_update: Some(vec![worker]),
         updated_workers: None,

@@ -933,7 +933,7 @@ impl WorkerService {
         let url = self.worker_registry.get_url_by_id(&worker_id);
         let in_flight = url
             .as_deref()
-            .and_then(|worker_url| job_queue.get_status(worker_url));
+            .and_then(|worker_url| job_queue.get_worker_status(worker_url, worker_id.as_str()));
         let failed = || {
             job_queue
                 .get_status(worker_id.as_str())
@@ -1047,7 +1047,7 @@ impl WorkerService {
             .ok_or_else(|| WorkerServiceError::NotFound {
                 worker_id: worker_id_raw.to_string(),
             })?;
-        let worker = self.worker_registry.get_by_url(&url);
+        let worker = self.worker_registry.get(&worker_id);
         // Decided before the body is validated, as for a PUT, so reserved labels sent to a
         // discovered worker are told where to make the change.
         if let (Some(_), Some(worker)) = (&update.labels, &worker) {

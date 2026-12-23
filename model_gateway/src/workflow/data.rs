@@ -124,6 +124,9 @@ pub struct WorkerUpdateWorkflowData {
     pub config: ProtocolWorkerUpdateRequest,
     pub asker: WorkerJobAsker,
     pub worker_url: String,
+    /// Worker id named by a `PATCH`; find refuses the URL if another registration replaced it.
+    #[serde(default)]
+    pub target_worker_id: Option<String>,
     #[serde(skip, default)]
     pub app_context: Option<Arc<AppContext>>,
     #[serde(skip, default)]

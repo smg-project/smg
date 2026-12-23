@@ -4584,7 +4584,11 @@ async fn a_failed_patch_shows_only_to_the_worker_it_names() {
     fail_patch_a
         .send("worker A was replaced".to_string())
         .unwrap();
-    wait_until(|| queue.get_status(url).is_some(), "the PATCH of A to fail").await;
+    wait_until(
+        || queue.get_worker_status(url, id_a.as_str()).is_some(),
+        "the PATCH of A to fail",
+    )
+    .await;
     end_removal.send(Ok(())).unwrap();
     wait_until(|| !queue.job_in_flight(url), "the removal of A to end").await;
     assert!(
@@ -4774,4 +4778,370 @@ async fn a_registration_whose_worker_left_retires_no_removal_of_the_successor() 
         assert_eq!(status.status, "failed");
         assert!(queue.get_worker_status(url, id_b.as_str()).is_none());
     }
+}
+
+#[tokio::test]
+async fn a_stale_patch_does_not_modify_a_replacement_worker() {
+    use std::{
+        future::{poll_fn, Future},
+        task::Poll,
+    };
+
+    use smg_worker::test_support::connected_zmq_group;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    let context = create_test_app_context();
+    context
+        .workflow_engines
+        .set(WorkflowEngines::new(&context.router_config))
+        .unwrap();
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 4,
+        },
+        Arc::downgrade(&context),
+    );
+    assert!(context.worker_job_queue.set(Arc::clone(&queue)).is_ok());
+    let registry = &context.worker_registry;
+    let service = &context.worker_service;
+
+    let url = "http://stale-patch-target:8000";
+    let worker_a: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).priority(1).build());
+    let id_a = registry.register(worker_a).expect("worker A registers");
+
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("single queue slot reserved");
+    let patch_a: WorkerUpdateRequest =
+        serde_json::from_value(serde_json::json!({"priority": 2})).expect("valid patch");
+    let mut parked = Box::pin(service.update_worker(id_a.as_str(), patch_a));
+    let polled = poll_fn(|cx| Poll::Ready(parked.as_mut().poll(cx))).await;
+    assert!(polled.is_pending(), "PATCH(A) parks on a full queue");
+
+    assert!(registry.remove(&id_a).is_some());
+    let worker_b: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).priority(1).build());
+    let id_b = registry.register(worker_b).expect("worker B registers");
+    assert_ne!(id_b, id_a);
+
+    drop(held);
+    parked
+        .await
+        .expect("PATCH(A) admits once queue capacity opens");
+    wait_until(|| !queue.job_in_flight(url), "PATCH(A) to finish").await;
+
+    let held_b = registry.get(&id_b).expect("worker B still stands");
+    assert_eq!(
+        held_b.priority(),
+        1,
+        "stale PATCH(A) must not modify replacement worker B"
+    );
+    assert!(
+        queue.get_worker_status(url, id_b.as_str()).is_none(),
+        "stale PATCH(A) failure must not show on B"
+    );
+    let status_a = queue
+        .get_worker_status(url, id_a.as_str())
+        .expect("stale PATCH(A) records its failure under A");
+    assert_eq!(status_a.job_type, WorkerJob::UPDATE_TYPE);
+    assert_eq!(status_a.status, "failed");
+
+    let patch_b: WorkerUpdateRequest =
+        serde_json::from_value(serde_json::json!({"priority": 3})).expect("valid patch");
+    service
+        .update_worker(id_b.as_str(), patch_b)
+        .await
+        .expect("PATCH(B) admits");
+    wait_until(
+        || !queue.job_in_flight(url) && registry.get(&id_b).is_some_and(|w| w.priority() == 3),
+        "PATCH(B) to update B",
+    )
+    .await;
+
+    let zmq_url = "ipc:///tmp/smg-stale-patch-zmq";
+    let group_p = connected_zmq_group(zmq_url, 2);
+    let id_p = registry.register(Arc::clone(&group_p)).expect("group P");
+    let ranks_p = registry
+        .expand_connected_zmq_ranks(&id_p, group_p.revision(), &group_p)
+        .expect("ranks P");
+
+    let held = QueueTest::reserve_slot(&queue)
+        .await
+        .expect("single queue slot reserved");
+    let patch_p: WorkerUpdateRequest =
+        serde_json::from_value(serde_json::json!({"priority": 7})).expect("valid patch");
+    let mut parked_p = Box::pin(service.update_worker(id_p.as_str(), patch_p));
+    let polled_p = poll_fn(|cx| Poll::Ready(parked_p.as_mut().poll(cx))).await;
+    assert!(polled_p.is_pending(), "PATCH(P) parks on a full queue");
+
+    for (rank_id, _) in ranks_p {
+        assert!(registry.remove(&rank_id).is_some());
+    }
+    let group_q = connected_zmq_group(zmq_url, 2);
+    let id_q = registry.register(Arc::clone(&group_q)).expect("group Q");
+    let ranks_q = registry
+        .expand_connected_zmq_ranks(&id_q, group_q.revision(), &group_q)
+        .expect("ranks Q");
+    let orig_q_priority = ranks_q[0].1.priority();
+
+    drop(held);
+    parked_p.await.expect("PATCH(P) admits");
+    wait_until(|| !queue.job_in_flight(zmq_url), "PATCH(P) to finish").await;
+    for (rank_id, _) in &ranks_q {
+        let held_rank = registry.get(rank_id).expect("rank Q still stands");
+        assert_eq!(
+            held_rank.priority(),
+            orig_q_priority,
+            "stale PATCH(P) must not modify replacement ZMQ rank group Q"
+        );
+    }
+
+    let patch_q: WorkerUpdateRequest =
+        serde_json::from_value(serde_json::json!({"priority": 9})).expect("valid patch");
+    service
+        .update_worker(id_q.as_str(), patch_q)
+        .await
+        .expect("PATCH(Q) admits");
+    wait_until(
+        || {
+            !queue.job_in_flight(zmq_url)
+                && ranks_q
+                    .iter()
+                    .all(|(rank_id, _)| registry.get(rank_id).is_some_and(|w| w.priority() == 9))
+        },
+        "PATCH(Q) to update every rank of Q",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_deferred_delete_failure_does_not_erase_a_disjoint_workers_failed_patch() {
+    use smg_worker::{registry::RemoteWorkerState, workflow::single_attempt};
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, WorkflowContext, WorkflowDefinition,
+        WorkflowError,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::data::WorkerUpdateWorkflowData,
+    };
+
+    let (context, queue, _reg_rx, mut rem_rx) = gated_upsert_and_removal();
+    assert!(context.worker_job_queue.set(Arc::clone(&queue)).is_ok());
+    let (upd_tx, mut upd_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<String>)>();
+    let upd_step = FunctionStep::new(move |ctx: &mut WorkflowContext<WorkerUpdateWorkflowData>| {
+        let upd_tx = upd_tx.clone();
+        let url = ctx.data.worker_url.clone();
+        Box::pin(async move {
+            let (fail, failed) = oneshot::channel();
+            upd_tx.send((url, fail)).unwrap();
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("gated_update"),
+                message: failed.await.unwrap_or_else(|_| "gate closed".to_string()),
+            })
+        })
+    });
+    let update = WorkflowDefinition::new("worker_update", "gated update").add_step(
+        StepDefinition::new("gated_update", "Gated update", Arc::new(upd_step))
+            .with_retry(single_attempt())
+            .with_failure_action(FailureAction::FailWorkflow),
+    );
+    workflow_engines(&context)
+        .unwrap()
+        .worker_update
+        .register_workflow(update)
+        .unwrap();
+    let patch = || -> WorkerUpdateRequest {
+        serde_json::from_value(serde_json::json!({"priority": 2})).unwrap()
+    };
+    let registry = &context.worker_registry;
+    let service = &context.worker_service;
+
+    for (url, delete_fails_first) in [
+        ("http://disjoint-del-first:8000", true),
+        ("http://disjoint-patch-first:8000", false),
+    ] {
+        let worker_a: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
+        let id_a = registry.register(worker_a).expect("worker A registers");
+        let id_b = WorkerId::new();
+        let delete = Job::RemoveWorker {
+            url: url.to_string(),
+            expected_revisions: Some(HashMap::from([(id_a.as_str().to_string(), None)])),
+            asker: WorkerJobAsker::Api,
+        };
+        let (deleted, held_patch) = tokio::join!(
+            queue.submit_and_wait(delete, Duration::from_secs(5)),
+            async {
+                let (_, end_delete) = recv_gate(&mut rem_rx, "DELETE(A)").await;
+
+                assert!(registry.remove(&id_a).is_some());
+                registry.on_remote_worker_state(&RemoteWorkerState {
+                    worker_id: id_b.as_str().to_string(),
+                    model_id: "m".to_string(),
+                    url: url.to_string(),
+                    health: true,
+                    version: 1,
+                    spec: Vec::new(),
+                });
+
+                service
+                    .update_worker(id_b.as_str(), patch())
+                    .await
+                    .expect("PATCH(B) admits");
+                let (_, fail_patch_b) = recv_gate(&mut upd_rx, "PATCH(B)").await;
+
+                if delete_fails_first {
+                    end_delete
+                        .send(Err("cleanup timed out".to_string()))
+                        .unwrap();
+                    return Some(fail_patch_b);
+                }
+                fail_patch_b
+                    .send("B refused the update".to_string())
+                    .unwrap();
+                wait_until(
+                    || {
+                        queue
+                            .get_worker_status(url, id_b.as_str())
+                            .is_some_and(|s| s.status == "failed")
+                    },
+                    "PATCH(B) to fail",
+                )
+                .await;
+                end_delete
+                    .send(Err("cleanup timed out".to_string()))
+                    .unwrap();
+                None
+            },
+        );
+        assert!(matches!(deleted, Err(JobOutcomeError::Failed(_))));
+        if let Some(fail_patch_b) = held_patch {
+            fail_patch_b
+                .send("B refused the update".to_string())
+                .unwrap();
+        }
+
+        wait_until(|| !queue.job_in_flight(url), "both jobs to end").await;
+
+        let status_b = queue
+            .get_worker_status(url, id_b.as_str())
+            .expect("disjoint DELETE(A) failure must not hide B's failed PATCH");
+        assert_eq!(status_b.job_type, WorkerJob::UPDATE_TYPE);
+        assert_eq!(status_b.status, "failed");
+        assert!(status_b
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("B refused the update")));
+
+        let status_a = queue
+            .get_worker_status(url, id_a.as_str())
+            .expect("DELETE(A) failure stays preserved separately for A");
+        assert_eq!(status_a.job_type, WorkerJob::REMOVAL_TYPE);
+        assert_eq!(status_a.status, "failed");
+        assert!(status_a
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("cleanup timed out")));
+    }
+
+    let url_ok = "http://disjoint-del-ok-after-patch-fail:8000";
+    let mesh_ok = WorkerId::new();
+    registry.on_remote_worker_state(&RemoteWorkerState {
+        worker_id: mesh_ok.as_str().to_string(),
+        model_id: "m".to_string(),
+        url: url_ok.to_string(),
+        health: true,
+        version: 1,
+        spec: Vec::new(),
+    });
+    service
+        .update_worker(mesh_ok.as_str(), patch())
+        .await
+        .expect("PATCH(B) admits");
+    let (_, fail_patch_ok) = recv_gate(&mut upd_rx, "PATCH(B) before del ok").await;
+    fail_patch_ok
+        .send("B refused the update".to_string())
+        .unwrap();
+    wait_until(
+        || !queue.job_in_flight(url_ok),
+        "PATCH(B) to finish before stale removal",
+    )
+    .await;
+
+    queue
+        .remove_workers_at(
+            url_ok.to_string(),
+            vec![(WorkerId::new(), 0)],
+            WorkerJobAsker::Health,
+        )
+        .await
+        .unwrap();
+    let (_, end_ok) = recv_gate(&mut rem_rx, "stale Health removal(A)").await;
+    end_ok.send(Ok(())).unwrap();
+    wait_until(|| !queue.job_in_flight(url_ok), "stale removal to end").await;
+
+    let status_ok = queue
+        .get_worker_status(url_ok, mesh_ok.as_str())
+        .expect("successful removal pinned to A must not retire B's failed PATCH");
+    assert_eq!(status_ok.job_type, WorkerJob::UPDATE_TYPE);
+    assert_eq!(status_ok.status, "failed");
+}
+
+#[tokio::test]
+async fn an_upsert_after_expanded_zmq_ranks_left_retires_their_delete_failure() {
+    use smg_worker::test_support::connected_zmq_group;
+
+    let (context, queue, mut reg_rx, mut rem_rx) =
+        gated_registration_and_removal(standing_ranks_rebuilt, false);
+    let registry = &context.worker_registry;
+
+    let url = "ipc:///tmp/smg-departed-ranks-retire-delete";
+    let source = connected_zmq_group(url, 2);
+    let group_id = registry
+        .register(Arc::clone(&source))
+        .expect("the pending group registers");
+    let ranks = registry
+        .expand_connected_zmq_ranks(&group_id, source.revision(), &source)
+        .expect("the ranks publish");
+
+    assert_eq!(
+        queue
+            .add_worker(
+                WorkerSpec::new(url),
+                WorkerRegistrationMode::Upsert,
+                WorkerJobAsker::Discovery,
+            )
+            .await,
+        Ok(true)
+    );
+    let (_, release_upsert) = recv_gate(&mut reg_rx, "upsert carrying stale Expanded(P)").await;
+
+    queue
+        .submit(Job::RemoveWorker {
+            url: url.to_string(),
+            expected_revisions: Some(HashMap::from([(group_id.as_str().to_string(), None)])),
+            asker: WorkerJobAsker::Api,
+        })
+        .await
+        .unwrap();
+    let (_, end_delete) = recv_gate(&mut rem_rx, "DELETE(P)").await;
+
+    for (rank_id, _) in ranks {
+        assert!(registry.remove(&rank_id).is_some());
+    }
+    assert!(registry.get_url_by_id(&group_id).is_none());
+
+    release_upsert.send(()).unwrap();
+    wait_until(|| queue.get_status(url).is_none(), "fresh upsert to end").await;
+
+    end_delete
+        .send(Err("policy cleanup timed out".to_string()))
+        .unwrap();
+    wait_until(|| !queue.job_in_flight(url), "DELETE(P) to end").await;
+
+    assert!(
+        queue.get_status(url).is_none(),
+        "upsert registering fresh ranks after old ZMQ group left must retire old group's DELETE failure"
+    );
 }

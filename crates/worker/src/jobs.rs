@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -220,16 +220,12 @@ impl QueueJob for WorkerJob {
         )
     }
 
-    fn pinned_worker_ids(&self) -> Option<Vec<String>> {
+    fn pinned_worker_ids(&self) -> Option<HashSet<String>> {
         match self {
             Self::Remove {
                 expected_revisions: Some(pins),
                 ..
-            } => {
-                let mut ids: Vec<String> = pins.keys().cloned().collect();
-                ids.sort();
-                Some(ids)
-            }
+            } => Some(pins.keys().cloned().collect()),
             _ => None,
         }
     }

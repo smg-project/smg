@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     pin::pin,
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -228,6 +228,7 @@ impl QueueJob for Job {
                 registration_mode: WorkerRegistrationMode::ReplaceById { worker_id, .. },
                 ..
             } => Some(worker_id.as_str()),
+            Self::UpdateWorker { worker_id, .. } => worker_id.as_deref(),
             _ => None,
         }
     }
@@ -242,17 +243,16 @@ impl QueueJob for Job {
         )
     }
 
-    fn pinned_worker_ids(&self) -> Option<Vec<String>> {
+    fn pinned_worker_ids(&self) -> Option<HashSet<String>> {
         match self {
             Self::RemoveWorker {
                 expected_revisions: Some(pins),
                 ..
-            } => {
-                let mut ids: Vec<String> = pins.keys().cloned().collect();
-                ids.sort();
-                Some(ids)
-            }
-            Self::UpdateWorker { worker_id, .. } => worker_id.clone().map(|id| vec![id]),
+            } => Some(pins.keys().cloned().collect()),
+            Self::UpdateWorker {
+                worker_id: Some(id),
+                ..
+            } => Some(HashSet::from([id.clone()])),
             _ => None,
         }
     }
@@ -581,6 +581,14 @@ impl JobHost for AppContext {
         }
     }
 
+    fn registration_stands(&self, _job: &Job, registered_ids: &[String]) -> bool {
+        registered_ids.iter().all(|id| {
+            self.worker_registry
+                .get_url_by_id(&WorkerId::from_string(id.clone()))
+                .is_some()
+        })
+    }
+
     async fn execute(self: &Arc<Self>, job: &Job, run: &JobRun<'_>) -> Result<String, String> {
         let context = self;
         match job {
@@ -702,12 +710,23 @@ impl JobHost for AppContext {
                 // is its own pass's to reconcile.
                 match outcome {
                     Ok(_) => {
-                        if state.context.data.host_notes.registered_fresh_id {
-                            run.registered_fresh_id.store(true, Ordering::Relaxed);
-                        }
                         let ids = standing_ids(&context.worker_registry, &state.context.data);
-                        if !ids.is_empty() {
-                            let _ = run.registered_worker_ids.set(ids);
+                        if ids.is_empty()
+                            && !state
+                                .context
+                                .data
+                                .host_notes
+                                .registered_worker_ids
+                                .is_empty()
+                        {
+                            run.registered_fresh_id.store(false, Ordering::Relaxed);
+                        } else {
+                            if state.context.data.host_notes.registered_fresh_id {
+                                run.registered_fresh_id.store(true, Ordering::Relaxed);
+                            }
+                            if !ids.is_empty() {
+                                let _ = run.registered_worker_ids.set(ids);
+                            }
                         }
                         outcome
                     }
@@ -753,16 +772,20 @@ impl JobHost for AppContext {
                 }
             }
             Job::UpdateWorker {
-                url, update, asker, ..
+                url,
+                update,
+                asker,
+                worker_id,
             } => {
                 let engines = workflow_engines(context)?;
 
-                let workflow_data = create_worker_update_workflow_data(
+                let mut workflow_data = create_worker_update_workflow_data(
                     url.to_string(),
                     (**update).clone(),
                     Arc::clone(context),
                     asker.clone(),
                 );
+                workflow_data.target_worker_id.clone_from(worker_id);
 
                 run_workflow(
                     &engines.worker_update,
