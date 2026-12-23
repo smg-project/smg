@@ -134,9 +134,7 @@ fn check_header_outside(
     stock: &[&str],
     denied: &[&str],
 ) -> Result<(), SpecError> {
-    let token =
-        |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
-    if name.is_empty() || !name.bytes().all(token) {
+    if !super::RefusalSpec::is_header_name(name) {
         return Err(SpecError::BadField {
             path,
             value: name.to_string(),
@@ -659,7 +657,7 @@ fn check_header_match(
     })
 }
 
-fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
+pub(super) fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
     let mut listed = view.headers.iter().zip(0..=u8::MAX);
     listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }
@@ -1661,7 +1659,7 @@ impl PolicySpec {
         // sent timing.
         let overriding = matches!(purpose, BuildFor::Override);
         for (name, profile) in &self.profiles {
-            let (built, by_key, asked) = check_profile(
+            let (built, by_key, asked, sizes_sends) = check_profile(
                 name,
                 profile,
                 &self.view,
@@ -1699,7 +1697,7 @@ impl PolicySpec {
             if within != 0 {
                 accounted.push((build.len(), within));
             }
-            build.push(built, asked);
+            build.push(built, asked, sizes_sends);
         }
         let host = Host {
             holds_requests: catalog.holds_requests(),

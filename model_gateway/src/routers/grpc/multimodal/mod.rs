@@ -418,6 +418,9 @@ pub(crate) struct PrecomputedMultimodalIntermediate {
     /// Wire key of the primary encoder tensor when the model's forward does not take
     /// `pixel_values` (DeepSeek-V4.1 takes `patches`); `None` keeps the default name.
     pub encoder_input_key: Option<String>,
+    /// Per-video temporal-group timestamps in seconds for families that carry explicit video
+    /// timestamps to the encoder/prefill pipeline; `None` for images and non-timestamped families.
+    pub video_timestamps: Option<Vec<Option<Vec<f64>>>>,
 }
 
 pub(crate) fn record_decoder_availability() -> (bool, bool) {

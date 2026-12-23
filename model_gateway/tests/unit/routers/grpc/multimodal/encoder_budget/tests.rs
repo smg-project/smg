@@ -21,6 +21,7 @@ fn sampled(frames: usize) -> MediaItemInfo {
             source_fps: 30.0,
             frame_indices: (0..frames).collect(),
         }),
+        ..MediaItemInfo::default()
     }
 }
 
