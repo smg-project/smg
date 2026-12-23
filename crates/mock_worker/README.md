@@ -295,10 +295,15 @@ states its own engine limits (`max_model_len` from `--context-length`,
 `max_num_batched_tokens` from `--max-batched-tokens`, `kv_cache_size_tokens`
 from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
 `num_gpu_blocks` from the engine's block pool, or `0` when KV capacity is `0`),
-in both canned and realistic modes. `--zmq-step-ms <ms>` has the ranks send an
-engine's steps: one message per period carrying the next token of every
-running request (a request that produced faster than the period waits its
-turn, one output per step), instead of one message per token;
+in both canned and realistic modes. In realistic mode, the first output of each
+request served by the engine carries `prefill_stats` (`num_prompt_tokens`,
+`num_cached_tokens`, and `num_computed_tokens` as the uncached prompt tokens
+when prefill completed, or `0` on a pre-token abort or error); subsequent
+outputs omit it, and a canned rank sends none outside a scripted answer.
+`--zmq-step-ms <ms>` has the ranks send an engine's steps: one message per
+period carrying the next token of every running request (a request that
+produced faster than the period waits its turn, one output per step), instead
+of one message per token;
 `GET /admin/zmq/zmq:<index>` reads what the rank pushed since it connected,
 the messages that carried request outputs and the outputs in them
 (cumulative; a reset does not clear them). A rank waits for the frontend to
@@ -385,7 +390,8 @@ experiments against it transfer to engines:
   decode `base + per-request · batch` ms.
 - **cached tokens** — a request sharing a prefix with cached blocks pays less
   prefill and reports `cached_tokens` (gRPC chunks, HTTP
-  `usage.prompt_tokens_details.cached_tokens`).
+  `usage.prompt_tokens_details.cached_tokens`, ZMQ
+  `prefill_stats.num_cached_tokens`).
 - **shared KV tier** — `--global-l3-blocks <n>` gives the process one LRU
   store of `n` blocks that every engine writes its completed blocks to, as
   engines do behind a 3FS- or Mooncake-style pool; a pass's blocks become
