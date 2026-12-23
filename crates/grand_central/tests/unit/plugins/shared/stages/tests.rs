@@ -5197,3 +5197,361 @@ fn per_build_plugin_filter_preserves_profile_overrides_and_rebuilds_on_reload() 
         "unchanged shared filter keeps all override variants"
     );
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resident_work_fallback() {
+    use crate::{
+        document::AppliedSpec,
+        engine::{framework::Scratch, view::Constraints},
+        stages::ResidentWork,
+    };
+
+    #[derive(Debug)]
+    struct WideningWrapper {
+        inner: PluginScorer<Quiet>,
+        forwarded: EventSet,
+    }
+
+    impl Lifecycle for WideningWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            if self.forwarded.contains(EventKind::Issued) {
+                self.inner.on_decision_issued(lease, decision);
+            }
+        }
+
+        fn on_dispatched(
+            &self,
+            lease: &Lease,
+            target: &Target,
+            side: Side,
+            since_decision_micros: u32,
+        ) {
+            if self.forwarded.contains(EventKind::Dispatched) {
+                self.inner
+                    .on_dispatched(lease, target, side, since_decision_micros);
+            }
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Dispatched])
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.inner, self.forwarded);
+        }
+    }
+
+    impl Scorer for WideningWrapper {
+        fn name(&self) -> &'static str {
+            "widening-wrapper"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+    }
+
+    let quiet = Arc::new(Quiet::default());
+    let widened = Arc::new(AtomicBool::new(false));
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer_with("widening-wrapper", {
+            let quiet = Arc::clone(&quiet);
+            let widened = Arc::clone(&widened);
+            move |_| {
+                let forwarded = if widened.load(Ordering::Relaxed) {
+                    EventSet::LEASE
+                } else {
+                    EventSet::of([EventKind::Issued])
+                };
+                Ok(Box::new(WideningWrapper {
+                    inner: PluginScorer::new(
+                        Arc::clone(&quiet),
+                        Some(Box::new(ResidentWork::new(1_000))),
+                    ),
+                    forwarded,
+                }))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{"p":{{"filter":["healthy"],"score":["widening-wrapper"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let candidate_of = |pos: u32, id: u64, resident_tokens: u32| -> Candidate {
+        Candidate {
+            position: pos,
+            id: WorkerId(id),
+            health: Health {
+                healthy: true,
+                ..Health::default()
+            },
+            load_sampled_at_micros: 1_000,
+            load: Some(LoadRow {
+                running: 1,
+                resident_tokens,
+                resident_counted: true,
+                ..LoadRow::default()
+            }),
+            ..Candidate::default()
+        }
+    };
+    let candidates = [candidate_of(0, 100, 2_000), candidate_of(1, 101, 4_000)];
+    let pool_facts = PoolFacts {
+        pool_size: candidates.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let facts = RequestFacts {
+        model: "m",
+        seed: 1,
+        ..RequestFacts::default()
+    };
+    let pick_first = |engine: &Engine| -> Option<WorkerId> {
+        let decision = engine.decide(
+            &facts,
+            &pool_facts,
+            &candidates,
+            &Constraints::default(),
+            &mut Scratch::new(),
+        );
+        decision
+            .pick()
+            .and_then(|p| p.targets.first().map(|t| t.id))
+    };
+    let profile_of = |spec: &AppliedSpec| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+    let dispatch = Lease {
+        issued_micros: 2_000,
+        tokens: 1_500,
+        ..Lease::default()
+    };
+    let target0 = Target {
+        id: WorkerId(100),
+        ..Target::default()
+    };
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1 validates");
+    assert_eq!(pick_first(gen1.engine()), Some(WorkerId(100)));
+    gen1.engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(
+        pick_first(gen1.engine()),
+        Some(WorkerId(100)),
+        "gen 1 wrapper suppresses Dispatched to ResidentWork fallback"
+    );
+
+    widened.store(true, Ordering::Relaxed);
+    let mut gen2 = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2 validates");
+    gen2.keep_from(&gen1);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&gen2), &profile_of(&gen1)),
+        "widening forwarding from Issued to LEASE under Dispatched hears() must rebuild profile"
+    );
+    assert_eq!(pick_first(gen2.engine()), Some(WorkerId(100)));
+    gen2.engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(
+        pick_first(gen2.engine()),
+        Some(WorkerId(101)),
+        "rebuilt gen 2 wrapper must forward Dispatched so ResidentWork records dispatch credits"
+    );
+
+    let mut gen3 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 3 validates");
+    gen3.keep_from(&gen2);
+    assert!(
+        Arc::ptr_eq(&profile_of(&gen3), &profile_of(&gen2)),
+        "unchanged widened forwarding must keep profile on subsequent reload"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_reuses_profile_across_split_mask_diamond_visit_orders() {
+    use crate::document::AppliedSpec;
+
+    #[derive(Debug)]
+    struct OrderedDiamond {
+        inner: PluginScorer<Told>,
+        hears: EventSet,
+        first: EventSet,
+        second: EventSet,
+    }
+
+    impl Lifecycle for OrderedDiamond {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.inner.on_decision_issued(lease, decision);
+        }
+
+        fn on_dispatched(
+            &self,
+            lease: &Lease,
+            target: &Target,
+            side: Side,
+            since_decision_micros: u32,
+        ) {
+            self.inner
+                .on_dispatched(lease, target, side, since_decision_micros);
+        }
+
+        fn hears(&self) -> EventSet {
+            self.hears
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.inner, self.first);
+            visit(&self.inner, self.second);
+        }
+    }
+
+    impl Scorer for OrderedDiamond {
+        fn name(&self) -> &'static str {
+            "ordered-diamond"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+    }
+
+    let issued = EventSet::of([EventKind::Issued]);
+    let dispatched = EventSet::of([EventKind::Dispatched]);
+    let both = EventSet::of([EventKind::Issued, EventKind::Dispatched]);
+
+    let profile_of = |spec: &AppliedSpec| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{"p":{{"filter":["healthy"],"score":["ordered-diamond","bucket"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    for parent_hears in [issued, both] {
+        let shared = Told::listing(both);
+        let reverse = Arc::new(AtomicBool::new(false));
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .scorer_with("ordered-diamond", {
+                let shared = Arc::clone(&shared);
+                let reverse = Arc::clone(&reverse);
+                move |_| {
+                    let (first, second) = if reverse.load(Ordering::Relaxed) {
+                        (issued, dispatched)
+                    } else {
+                        (dispatched, issued)
+                    };
+                    Ok(Box::new(OrderedDiamond {
+                        inner: PluginScorer::new(Arc::clone(&shared), None),
+                        hears: parent_hears,
+                        first,
+                        second,
+                    }))
+                }
+            })
+            .expect("a free name");
+
+        shared.observer_taken.store(false, Ordering::Relaxed);
+        let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1 validates");
+        reverse.store(true, Ordering::Relaxed);
+        shared.observer_taken.store(false, Ordering::Relaxed);
+        let mut gen2 =
+            AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2 validates");
+        gen2.keep_from(&gen1);
+        assert!(
+            Arc::ptr_eq(&profile_of(&gen2), &profile_of(&gen1)),
+            "hears={parent_hears:?}: split-mask diamond visiting Issued then Dispatched must reuse Dispatched-then-Issued profile"
+        );
+
+        reverse.store(false, Ordering::Relaxed);
+        shared.observer_taken.store(false, Ordering::Relaxed);
+        let mut gen3 =
+            AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 3 validates");
+        gen3.keep_from(&gen2);
+        assert!(
+            Arc::ptr_eq(&profile_of(&gen3), &profile_of(&gen2)),
+            "hears={parent_hears:?}: split-mask diamond visiting Dispatched then Issued must reuse Issued-then-Dispatched profile"
+        );
+    }
+
+    let plugin_b = Told::listing(EventSet::NONE);
+    let plugin_c = Told::listing(EventSet::NONE);
+    let use_c = Arc::new(AtomicBool::new(false));
+    let mut empty_catalog = StageRegistry::builtin();
+    empty_catalog
+        .scorer_with("ordered-diamond", {
+            let plugin_b = Arc::clone(&plugin_b);
+            let plugin_c = Arc::clone(&plugin_c);
+            let use_c = Arc::clone(&use_c);
+            move |_| {
+                let target = if use_c.load(Ordering::Relaxed) {
+                    Arc::clone(&plugin_c)
+                } else {
+                    Arc::clone(&plugin_b)
+                };
+                Ok(Box::new(OrderedDiamond {
+                    inner: PluginScorer::new(target, None),
+                    hears: issued,
+                    first: dispatched,
+                    second: dispatched,
+                }))
+            }
+        })
+        .expect("a free name");
+
+    let e1 = AppliedSpec::validate_in(&doc_of(1), &empty_catalog, &[]).expect("e1 validates");
+    let mut e2 = AppliedSpec::validate_in(&doc_of(2), &empty_catalog, &[]).expect("e2 validates");
+    e2.keep_from(&e1);
+    assert!(
+        Arc::ptr_eq(&profile_of(&e2), &profile_of(&e1)),
+        "genuinely empty binding with same plugin must reuse profile"
+    );
+    use_c.store(true, Ordering::Relaxed);
+    let mut e3 = AppliedSpec::validate_in(&doc_of(3), &empty_catalog, &[]).expect("e3 validates");
+    e3.keep_from(&e2);
+    assert!(
+        !Arc::ptr_eq(&profile_of(&e3), &profile_of(&e2)),
+        "genuinely empty binding swapping plugin B -> C must still rebuild profile"
+    );
+}

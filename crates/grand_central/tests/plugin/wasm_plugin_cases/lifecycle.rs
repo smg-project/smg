@@ -2153,3 +2153,187 @@ fn wasm_per_build_filter_load_preserves_profile_overrides_and_rebuilds_on_reload
         "cross-generation reload must rebuild and share gen 2 base filter plugin"
     );
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn wasm_reload_rebuilds_when_wrapper_widens_forwarding_to_quiet_scorer_with_resident_work_fallback()
+{
+    use std::sync::atomic::AtomicBool;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, Needs, PolicySpec},
+        engine::{Candidate, InProcess, LoadRow, Scorer, TieBand},
+        plugins::wasm::WasmScorer,
+        stages::{ResidentWork, StageRegistry},
+    };
+
+    #[derive(Debug)]
+    struct WideningWrapper {
+        inner: WasmScorer,
+        forwarded: EventSet,
+    }
+
+    impl Lifecycle for WideningWrapper {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            if self.forwarded.contains(EventKind::Issued) {
+                self.inner.on_decision_issued(lease, decision);
+            }
+        }
+
+        fn on_dispatched(
+            &self,
+            lease: &Lease,
+            target: &Target,
+            side: Side,
+            since_decision_micros: u32,
+        ) {
+            if self.forwarded.contains(EventKind::Dispatched) {
+                self.inner
+                    .on_dispatched(lease, target, side, since_decision_micros);
+            }
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Dispatched])
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.inner, self.forwarded);
+        }
+    }
+
+    impl Scorer for WideningWrapper {
+        fn name(&self) -> &'static str {
+            "wrapped-quiet-resident"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.inner.needs()
+        }
+    }
+
+    let runtime = runtime();
+    let mut cfg = spec("quiet", guest::record_guest(), mode::DECLINE_SCORE);
+    cfg.observes = EventSet::NONE;
+    let quiet = loaded(&runtime, cfg);
+
+    let widened = Arc::new(AtomicBool::new(false));
+    let mut stages = StageRegistry::builtin();
+    stages
+        .scorer_with("wrapped-quiet-resident", {
+            let quiet = Arc::clone(&quiet);
+            let widened = Arc::clone(&widened);
+            move |_| {
+                let forwarded = if widened.load(Ordering::Relaxed) {
+                    EventSet::LEASE
+                } else {
+                    EventSet::of([EventKind::Issued])
+                };
+                Ok(Box::new(WideningWrapper {
+                    inner: WasmScorer::new(quiet.bind(), Some(Box::new(ResidentWork::new(1_000)))),
+                    forwarded,
+                }))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{"p":{{"filter":["healthy"],"score":["wrapped-quiet-resident"],"pick":"best"}}}},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let candidate_of = |pos: u32, id: u64, resident_tokens: u32| -> Candidate {
+        let mut c = Candidate::default();
+        c.position = pos;
+        c.id = WorkerId(id);
+        c.health.healthy = true;
+        c.load_sampled_at_micros = 1_000;
+        let mut load = LoadRow::default();
+        load.running = 1;
+        load.resident_tokens = resident_tokens;
+        load.resident_counted = true;
+        c.load = Some(load);
+        c
+    };
+    let candidates = [candidate_of(0, 100, 2_000), candidate_of(1, 101, 4_000)];
+    let profile_of = |engine: &Engine| {
+        engine
+            .profiles()
+            .iter()
+            .find(|p| p.name == "p")
+            .cloned()
+            .expect("profile p")
+    };
+    let mut dispatch = Lease::default();
+    dispatch.issued_micros = 2_000;
+    dispatch.tokens = 1_500;
+    let mut target0 = Target::default();
+    target0.id = WorkerId(100);
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &stages, &[]).expect("gen 1 validates");
+    let host = InProcess::new(gen1);
+    let gen1_profile = profile_of(host.spec().engine());
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(100)
+    );
+    host.spec()
+        .engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(100),
+        "gen 1 wrapper suppresses Dispatched to ResidentWork fallback"
+    );
+
+    widened.store(true, Ordering::Relaxed);
+    let gen2 = AppliedSpec::validate_in(&doc_of(2), &stages, &[]).expect("gen 2 validates");
+    host.apply(gen2).expect("gen 2 applies");
+    let gen2_profile = profile_of(host.spec().engine());
+    assert!(
+        !Arc::ptr_eq(&gen2_profile, &gen1_profile),
+        "widening forwarding from Issued to LEASE on quiet WasmScorer with ResidentWork fallback must rebuild profile"
+    );
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(100)
+    );
+    host.spec()
+        .engine()
+        .on_dispatched(&dispatch, &target0, Side::Single, 0);
+    assert_eq!(
+        pick_ids(&decide(host.spec().engine(), &candidates, 1))
+            .first()
+            .copied(),
+        Some(101),
+        "rebuilt gen 2 wrapper must deliver Dispatched so ResidentWork records dispatch credits"
+    );
+
+    let gen3 = AppliedSpec::validate_in(&doc_of(3), &stages, &[]).expect("gen 3 validates");
+    host.apply(gen3).expect("gen 3 applies");
+    let gen3_profile = profile_of(host.spec().engine());
+    assert!(
+        Arc::ptr_eq(&gen3_profile, &gen2_profile),
+        "unchanged widened forwarding must keep profile on subsequent reload"
+    );
+}

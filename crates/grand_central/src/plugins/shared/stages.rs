@@ -227,14 +227,14 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
         self.observes
     }
 
-    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk<'_>) {
-        if let Some(fresh) = walk.take(self, mask) {
-            let heard = fresh.intersection(self.observes);
-            if !heard.is_empty() || walk.2 {
-                let sized = heard.intersects(self.bound.sized_lease_events());
-                (walk.1)(self.bound.plugin_id(), heard, sized);
-            }
-        }
+    fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk) {
+        walk.record(
+            self,
+            mask,
+            self.bound.plugin_id(),
+            self.observes,
+            self.bound.sized_lease_events(),
+        );
     }
 }
 

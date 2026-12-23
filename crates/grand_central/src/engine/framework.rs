@@ -823,15 +823,19 @@ impl Profile {
         }
     }
 
-    pub(super) fn plugins_of(&self, all: bool, f: &mut dyn FnMut(usize, usize, EventSet, bool)) {
+    pub(super) fn plugins_of(
+        &self,
+        all: bool,
+        f: &mut dyn FnMut(usize, usize, [EventSet; 2], bool),
+    ) {
         let n = self.filters.len();
         for (i, flt) in self.filters.iter().enumerate().filter(|_| all) {
-            flt.plugins_of(&mut |id, _| f(i, id, EventSet::NONE, false));
+            flt.plugins_of(&mut |id, _| f(i, id, [EventSet::NONE; 2], false));
         }
         for (i, w) in self.scorers.iter().enumerate() {
-            plugins_of(&*w.scorer, all, &mut |id, h, s| f(n + i, id, h, s));
+            plugins_of(&*w.scorer, all, &mut |id, m, s| f(n + i, id, m, s));
         }
-        plugins_of(&*self.picker, all, &mut |id, h, s| f(usize::MAX, id, h, s));
+        plugins_of(&*self.picker, all, &mut |id, m, s| f(usize::MAX, id, m, s));
     }
 
     /// Whether any stage holds a [`DecisionScope`].
@@ -7394,7 +7398,7 @@ impl Engine {
         };
         let forwarded = |of: &Profile| {
             let mut ids = Vec::new();
-            of.plugins_of(true, &mut |i, id, h, _| ids.push((i, id, h)));
+            of.plugins_of(true, &mut |i, id, m, _| ids.push((i, id, m)));
             ids
         };
         let check_ids = ids && self.stage_table != Some(0);
