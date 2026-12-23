@@ -9,7 +9,10 @@ use super::{
     order::{Asks, Chooses, Key, Look, Order, REACH},
     Room, Ticket,
 };
-use crate::engine::framework::admission::{Part, RequestScales, RequestTerms};
+use crate::engine::framework::admission::{BandEntries, Part, RequestScales, RequestTerms};
+
+/// Smallest-first turns allowed between consecutive aged turns in one band.
+pub(super) const INTERLEAVE_TURNS: u8 = 3;
 
 /// Read off the part alone, so a ticket kept across a pushed document keeps the size of its filing.
 #[inline]
@@ -31,34 +34,107 @@ fn size_key(t: Option<RequestTerms>, p: Part) -> u64 {
 type SizeSet = BTreeSet<(Reverse<i32>, u64, u64)>;
 
 #[derive(Debug, Default)]
-pub(super) struct BySize(SizeSet, Option<RequestTerms>, Vec<(RequestTerms, SizeSet)>);
+struct Interleave {
+    /// Only the first `live` slots count; at most one slot per band.
+    left: [(i32, u8); BandEntries::MOST],
+    live: u8,
+}
+
+impl Interleave {
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.live = 0;
+    }
+
+    #[inline(always)]
+    fn left(&self, band: i32) -> u8 {
+        let slice = self.left.get(..usize::from(self.live)).unwrap_or_default();
+        slice
+            .iter()
+            .find(|&&(b, _)| b == band)
+            .map_or(0, |&(_, n)| n)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, band: i32, left: u8) {
+        let len = usize::from(self.live);
+        let slice = self.left.get(..len).unwrap_or_default();
+        if let Some(at) = slice.iter().position(|&(b, _)| b == band) {
+            if left > 0 {
+                if let Some(slot) = self.left.get_mut(at) {
+                    slot.1 = left;
+                }
+            } else {
+                self.left.swap(at, len - 1);
+                self.live -= 1;
+            }
+        } else if left > 0 {
+            if let Some(slot) = self.left.get_mut(len) {
+                *slot = (band, left);
+                self.live += 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn spend(&mut self, band: i32) {
+        let len = usize::from(self.live);
+        let slice = self.left.get(..len).unwrap_or_default();
+        if let Some(at) = slice.iter().position(|&(b, _)| b == band) {
+            if let Some(slot) = self.left.get_mut(at) {
+                if slot.1 > 1 {
+                    slot.1 -= 1;
+                    return;
+                }
+            }
+            self.left.swap(at, len - 1);
+            self.live -= 1;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct BySize {
+    tickets: SizeSet,
+    primary: Option<RequestTerms>,
+    extra: Vec<(RequestTerms, SizeSet)>,
+    interleave: Interleave,
+}
 
 impl BySize {
     fn reset(&mut self, scales: RequestScales) {
         let s = scales.as_slice();
-        self.1 = s.first().copied();
-        self.2 = s.iter().skip(1).map(|&t| (t, BTreeSet::new())).collect();
+        self.primary = s.first().copied();
+        self.extra = s.iter().skip(1).map(|&t| (t, BTreeSet::new())).collect();
     }
 
     fn insert(&mut self, band: i32, part: Part, id: u64) {
-        self.0.insert((Reverse(band), size_key(self.1, part), id));
-        for (t, set) in &mut self.2 {
+        self.tickets
+            .insert((Reverse(band), size_key(self.primary, part), id));
+        for (t, set) in &mut self.extra {
             set.insert((Reverse(band), size_key(Some(*t), part), id));
         }
     }
 
     pub(super) fn joins(&mut self, band: i32, part: Part, id: u64, scales: RequestScales) {
-        if self.0.is_empty() {
+        if self.tickets.is_empty() {
             self.reset(scales);
         }
         self.insert(band, part, id);
     }
 
+    fn has_band(&self, band: Reverse<i32>) -> bool {
+        self.tickets
+            .range((band, 0, 0)..)
+            .next()
+            .is_some_and(|&(of, ..)| of == band)
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn taken_out(&mut self, band: Reverse<i32>, id: u64, ticket: Option<&Ticket>) {
-        let extra = self.2.iter_mut().map(|(t, s)| (Some(*t), s));
-        for (terms, set) in std::iter::once((self.1, &mut self.0)).chain(extra) {
+        let extra = self.extra.iter_mut().map(|(t, s)| (Some(*t), s));
+        for (terms, set) in std::iter::once((self.primary, &mut self.tickets)).chain(extra) {
             let key = match ticket {
                 Some(ticket) => Some((band, size_key(terms, ticket.part), id)),
                 None => {
@@ -71,20 +147,58 @@ impl BySize {
                 set.remove(&key);
             }
         }
+        if self.tickets.is_empty() {
+            self.interleave.clear();
+        } else if self.interleave.live != 0
+            && self.interleave.left(band.0) > 0
+            && !self.has_band(band)
+        {
+            self.interleave.set(band.0, 0);
+        }
     }
 
     #[inline(always)]
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.tickets.is_empty()
     }
 
     #[inline(always)]
     pub(super) fn len(&self) -> usize {
-        self.0.len()
+        self.tickets.len()
+    }
+
+    #[inline(always)]
+    pub(super) fn has_terms(&self) -> bool {
+        self.primary.is_some()
     }
 
     pub(super) fn holds(&self, band: Reverse<i32>, part: Part, id: u64) -> bool {
-        self.0.contains(&(band, size_key(self.1, part), id))
+        self.tickets
+            .contains(&(band, size_key(self.primary, part), id))
+    }
+
+    pub(super) fn credit_interleave(&mut self, band: i32) {
+        let next = if self.has_band(Reverse(band)) {
+            INTERLEAVE_TURNS
+        } else {
+            0
+        };
+        self.interleave.set(band, next);
+    }
+
+    #[inline(always)]
+    pub(super) fn interleave_left(&self, band: i32) -> u8 {
+        self.interleave.left(band)
+    }
+
+    #[inline(always)]
+    pub(super) fn set_interleave(&mut self, band: i32, left: u8) {
+        self.interleave.set(band, left);
+    }
+
+    #[inline(always)]
+    pub(super) fn spend_interleave(&mut self, band: i32) {
+        self.interleave.spend(band);
     }
 
     /// A ticket that stands ahead of one that waited longer is not filed here, so the band's
@@ -96,7 +210,8 @@ impl BySize {
         record: impl Fn(u64) -> Option<(Part, Instant)>,
         scales: RequestScales,
     ) {
-        self.0.clear();
+        self.tickets.clear();
+        self.interleave.clear();
         self.reset(scales);
         let mut behind: Option<(i32, Instant)> = None;
         for (band, id) in waiting {
@@ -111,12 +226,15 @@ impl BySize {
         }
     }
 
-    fn read(&self, band: i32, terms: Option<RequestTerms>, reach: &mut [u64; REACH]) -> usize {
-        let set = self
-            .2
+    fn set_for(&self, terms: Option<RequestTerms>) -> (Option<RequestTerms>, &SizeSet) {
+        self.extra
             .iter()
             .find(|(t, _)| Some(*t) == terms)
-            .map_or(&self.0, |(_, s)| s);
+            .map_or((self.primary, &self.tickets), |(t, s)| (Some(*t), s))
+    }
+
+    fn read(&self, band: i32, terms: Option<RequestTerms>, reach: &mut [u64; REACH]) -> usize {
+        let (_, set) = self.set_for(terms);
         let smallest = (Reverse(band), u64::MIN, u64::MIN);
         let mut held = 0;
         for (kept, &(of, _, id)) in reach.iter_mut().zip(set.range(smallest..)) {
@@ -125,6 +243,23 @@ impl BySize {
             }
             *kept = id;
             held += 1;
+        }
+        held
+    }
+
+    pub(super) fn read_smaller(
+        &self,
+        band: i32,
+        head: Part,
+        terms: Option<RequestTerms>,
+        reach: &mut [u64; REACH],
+    ) -> usize {
+        let (terms, set) = self.set_for(terms);
+        let head = size_key(terms, head);
+        let run = (Reverse(band), 0, 0)..(Reverse(band), head, 0);
+        let mut held = 0;
+        for (kept, &(_, _, id)) in reach.iter_mut().zip(set.range(run)) {
+            (*kept, held) = (id, held + 1);
         }
         held
     }
@@ -149,7 +284,7 @@ impl Chooses for SmallestFirst {
         let mut reach = [0; REACH];
         let (held, terms) = order
             .by_size()
-            .map_or((0, None), |b| (b.read(band, None, &mut reach), b.1));
+            .map_or((0, None), |b| (b.read(band, None, &mut reach), b.primary));
         Self {
             reach,
             held,

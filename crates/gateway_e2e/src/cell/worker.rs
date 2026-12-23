@@ -146,6 +146,28 @@ impl Worker {
         matches!(self.role(), Role::Prefill | Role::Encode)
     }
 
+    pub(crate) fn mock_flag_value(&self, flag: &str) -> Option<&str> {
+        let mut found = None;
+        let mut iter = self.args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--zmq-lockstep" => {}
+                "-h" | "--help" => return None,
+                other => {
+                    let value = iter.next().map(String::as_str);
+                    if other == flag {
+                        found = value;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn is_realistic(&self) -> bool {
+        self.mock_flag_value("--engine") == Some("realistic")
+    }
+
     pub(crate) fn non_tokenspeed_wire(&self) -> bool {
         let (mut wire, mut args) = (None, self.args.iter());
         while let Some(arg) = args.next() {
@@ -159,7 +181,7 @@ impl Worker {
     }
 }
 
-pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {
+pub(super) fn check_roles(workers: &[Worker]) -> Result<()> {
     if !workers.iter().any(Worker::is_disaggregated) {
         return Ok(());
     }
@@ -196,9 +218,6 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
                 .any(|w| w.role() == Role::Encode && !w.starts_later()),
         "disaggregated `workers` with `encode` must start with at least one `encode` worker"
     );
-    if has_controller {
-        return Err(not_supported_yet("worker roles under `controller`"));
-    }
     Ok(())
 }
 

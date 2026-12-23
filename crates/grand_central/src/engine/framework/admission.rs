@@ -1924,12 +1924,15 @@ impl Held {
         let newest = caught(
             || {
                 let snapshots = [given, published].into_iter().flatten();
-                let updates = snapshots.filter_map(|loads| loads.update_for(&self.worker));
-                updates.max_by_key(|update| update.publication())
+                let updates =
+                    snapshots.filter_map(|loads| loads.update_with_revision_for(&self.worker));
+                updates.max_by_key(|(update, _, _)| update.publication())
             },
             payloads,
         )?;
-        let Some(update) = newest.filter(|u| u.publication() > self.publication) else {
+        let Some((update, revision, rank_fresh_at)) =
+            newest.filter(|(u, _, _)| u.publication() > self.publication)
+        else {
             return Some(false);
         };
         self.publication = update.publication();
@@ -1942,7 +1945,9 @@ impl Held {
         let same_window = self
             .report
             .is_some_and(|(kept, _)| kept.running_window == running_window);
-        if !sample.starting && !report_samples(report, sampled_at, &mut self.samples) && same_window
+        if !sample.starting
+            && !report_samples(report, sampled_at, revision, &mut self.samples)
+            && same_window
         {
             return Some(false);
         }
@@ -1960,7 +1965,14 @@ impl Held {
         ));
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
-            stated_signals(report, sampled_at, ranks, columns, clock, cells);
+            stated_signals(
+                report,
+                (sampled_at, rank_fresh_at),
+                ranks,
+                columns,
+                clock,
+                cells,
+            );
         }
         Some(true)
     }
