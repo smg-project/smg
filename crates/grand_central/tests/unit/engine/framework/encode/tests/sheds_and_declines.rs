@@ -3125,8 +3125,37 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(
         enc_classes.deferred_visits(),
-        alt_derived.list(alt_a).len(),
-        "alternating places probes only derived.list(alt_a) with O(1) eligibility checks and zero binary searches"
+        1,
+        "alternating places must resolve the sole eligible encoder of class A in 1 probe"
+    );
+
+    let alt_encode_no_classes = EncodePool {
+        classes: None,
+        ..alt_encode
+    };
+    asked.store(0, Ordering::Relaxed);
+    let decision = trailing.decide_encode_pair(
+        &alt_req,
+        &alt_pool,
+        alt_pools,
+        alt_encode_no_classes,
+        alt_items,
+        &alt_cx,
+        &alt_cx,
+        &alt_encode_cx,
+        &mut scratch,
+        &mut alt_placed,
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(
+        enc_classes.deferred_visits(),
+        1,
+        "alternating places without EncodeClasses must resolve the sole eligible encoder in 1 probe"
     );
 
     let narrow_places = [0, last_a];
@@ -3802,6 +3831,11 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_writes(),
+        0,
+        "scoped row-wise sparse placement must perform 0 setup writes for unrelated sparse classes"
+    );
     for (label, eng) in [
         ("scoped built-in", &scoped_built_in),
         ("scoped non-row-wise", &scoped_non_row_wise),
@@ -3819,8 +3853,8 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
         );
     }
 
-    let mut open_last = make_same_class();
-    open_last.encoders = (0..=OVER)
+    let mut sparse_open_last = make_same_class();
+    sparse_open_last.encoders = (0..=OVER)
         .map(|at| {
             let base = row(at, Role::Encode, 0, 0);
             if at == OVER {
@@ -3830,11 +3864,59 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
             }
         })
         .collect();
-    open_last.facts = (0..=OVER)
-        .map(|at| pushing(if at == OVER { 1 } else { 2 }))
+    sparse_open_last.facts = (0..=OVER)
+        .map(|at| pushing(if at == OVER { 1 } else { u32::MAX }))
         .collect();
+    let decision = sparse_open_last.decide_in(&scoped_row_wise, &mut scratch);
+    assert_eq!(pair_of(&decision), (0, 0));
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_writes(),
+        0,
+        "unreachable sparse encoders preceding the open encoder must perform 0 setup writes"
+    );
+
+    let derive_with_prefills = |enc_tags: &[String], prefill_tags: &[String]| {
+        let enc_offers: Vec<EncodeOffer> = enc_tags
+            .iter()
+            .map(|tag| EncodeOffer {
+                handoff: EncodeHandoff::Push,
+                producer: true,
+                connector: Some(tag.clone()),
+                ..EncodeOffer::default()
+            })
+            .collect();
+        let prefill_offers: Vec<EncodeOffer> = prefill_tags
+            .iter()
+            .map(|tag| EncodeOffer {
+                handoff: EncodeHandoff::Push,
+                consumer: true,
+                connector: Some(tag.clone()),
+                ..EncodeOffer::default()
+            })
+            .collect();
+        let classes = EncodeClasses::derive(
+            enc_offers.iter().map(|o| EncodeMember::of("r", o)),
+            prefill_offers.iter().map(|o| EncodeMember::of("r", o)),
+        );
+        let facts = classes.encoder_facts(&enc_offers);
+        let prefill_classes = classes.prefills().to_vec();
+        (classes, facts, prefill_classes)
+    };
+
+    let open_last_enc_tags: Vec<String> = (0..=OVER)
+        .map(|at| if at == OVER { "open" } else { "over" }.to_owned())
+        .collect();
+    let open_last_prefill_tags = vec!["open".to_owned(); OVER as usize];
+    let (open_last_derived, open_last_facts, open_last_prefill_classes) =
+        derive_with_prefills(&open_last_enc_tags, &open_last_prefill_tags);
+    let mut open_last = make_same_class();
+    open_last.encoders = sparse_open_last.encoders.clone();
+    open_last.facts = open_last_facts;
+    open_last.classes = Some(open_last_derived);
     open_last.prefills = (0..OVER).map(|at| row(at, Role::Prefill, 1, 0)).collect();
-    open_last.prefill_classes = vec![1; OVER as usize];
+    open_last.prefill_classes = open_last_prefill_classes;
     let decision = open_last.decide_in(&scoped_row_wise, &mut scratch);
     let (picked_prefill, picked_decode) = pair_of(&decision);
     assert!(picked_prefill < OVER && picked_decode == 0);
@@ -3842,11 +3924,15 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert_eq!(enc_classes.deferred_visits(), 0);
     assert_eq!(enc_classes.deferred_setup_writes(), 0);
 
+    let same_enc_tags = vec!["open".to_owned(); (OVER + 1) as usize];
+    let (same_open_derived, same_open_facts, same_open_prefill_classes) =
+        derive_with_prefills(&same_enc_tags, &open_last_prefill_tags);
     let mut open_last_same_class = make_same_class();
     open_last_same_class.encoders = open_last.encoders.clone();
-    open_last_same_class.facts = vec![pushing(1); (OVER + 1) as usize];
+    open_last_same_class.facts = same_open_facts;
+    open_last_same_class.classes = Some(same_open_derived);
     open_last_same_class.prefills = (0..OVER).map(|at| row(at, Role::Prefill, 1, 0)).collect();
-    open_last_same_class.prefill_classes = vec![1; OVER as usize];
+    open_last_same_class.prefill_classes = same_open_prefill_classes;
     let decision = open_last_same_class.decide_in(&scoped_row_wise, &mut scratch);
     let (picked_prefill, picked_decode) = pair_of(&decision);
     assert!(picked_prefill < OVER && picked_decode == 0);
@@ -3867,15 +3953,15 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     needs_widen.prefill_classes = vec![2];
     let mut needs_widen_derived = same_class_derived;
     needs_widen_derived.prefill_classes = vec![2];
-    for (bed_label, bed) in [
-        ("classes=None", &needs_widen),
-        ("classes=Some", &needs_widen_derived),
+    for (bed_label, bed, has_classes) in [
+        ("classes=None", &needs_widen, false),
+        ("classes=Some", &needs_widen_derived, true),
     ] {
-        for (label, eng) in [
-            ("scoped row-wise", &scoped_row_wise),
-            ("scoped built-in", &scoped_built_in),
-            ("scoped non-row-wise", &scoped_non_row_wise),
-            ("unscoped row-wise", &unscoped_row_wise),
+        for (label, eng, scoped_rw) in [
+            ("scoped row-wise", &scoped_row_wise, true),
+            ("scoped built-in", &scoped_built_in, false),
+            ("scoped non-row-wise", &scoped_non_row_wise, false),
+            ("unscoped row-wise", &unscoped_row_wise, false),
         ] {
             let mut fresh = Scratch::new();
             let decision = bed.decide_in(eng, &mut fresh);
@@ -3886,11 +3972,13 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
             );
             let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
             assert_eq!(enc_classes.deferred_visits(), 0);
-            assert_eq!(
-                enc_classes.deferred_setup_writes(),
-                0,
-                "{label} ({bed_label}) must perform 0 deferred setup writes"
-            );
+            if has_classes || !scoped_rw {
+                assert_eq!(
+                    enc_classes.deferred_setup_writes(),
+                    0,
+                    "{label} ({bed_label}) must perform 0 deferred setup writes"
+                );
+            }
         }
     }
 

@@ -6,7 +6,8 @@ use std::{any::Any, ops::Range};
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
     encode_classes::{
-        number, DecodeClasses, EncodeClasses, EncoderClasses, EncoderFacts, EncoderOpen,
+        number, DecodeClasses, DeferredPlan, EncodeClasses, EncoderClasses, EncoderFacts,
+        EncoderOpen,
     },
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
     PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
@@ -868,11 +869,21 @@ impl Engine {
             && scoped_pair()
             && profile.hard_filters().all(|f| f.row_wise());
         if needs {
+            let deferred = if row_wise_deferred {
+                DeferredPlan::for_pass(
+                    encode.classes,
+                    encode.prefill_classes,
+                    cx.places,
+                    encode.encoders.len(),
+                )
+            } else {
+                DeferredPlan::none()
+            };
             let any_member = side.encoders.read(
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
-                row_wise_deferred,
+                deferred,
                 |at, row, of| wanted.takes(at, row, of),
                 classify,
             );

@@ -79,6 +79,7 @@ pub struct EncodeClasses {
     ends: Box<[u32]>,
     listed: Box<[u32]>,
     forms: Box<[EncodeHandoff]>,
+    prefill_bits: Box<[u64]>,
 }
 
 impl EncodeClasses {
@@ -107,11 +108,19 @@ impl EncodeClasses {
         if forms.is_empty() {
             return Self::default();
         }
+        let mut prefill_bits = Vec::new();
         let naming = prefills
             .into_iter()
             .map(|member| {
                 let named = end(&member, Part::Prefill).and_then(|end| numbers.get(&end));
-                named.copied().unwrap_or(0)
+                let class = named.copied().unwrap_or(0);
+                if class != 0 {
+                    if prefill_bits.is_empty() {
+                        prefill_bits.resize((forms.len() + 1).div_ceil(64), 0u64);
+                    }
+                    prefill_bits[class as usize / 64] |= 1u64 << (class % 64);
+                }
+                class
             })
             .collect();
         let mut ends = vec![0u32; forms.len()];
@@ -140,6 +149,7 @@ impl EncodeClasses {
             ends: ends.into_boxed_slice(),
             listed: listed.into_boxed_slice(),
             forms: forms.into_boxed_slice(),
+            prefill_bits: prefill_bits.into_boxed_slice(),
         }
     }
 
@@ -202,6 +212,11 @@ impl EncodeClasses {
         form.copied().unwrap_or_default()
     }
 
+    /// Dense bitset of classes named by at least one prefill in this derivation; empty when none.
+    pub(super) fn prefill_bits(&self) -> &[u64] {
+        &self.prefill_bits
+    }
+
     /// The bytes the classes hold.
     pub fn bytes(&self) -> usize {
         size_of_val(&*self.encoders)
@@ -209,6 +224,7 @@ impl EncodeClasses {
             + size_of_val(&*self.ends)
             + size_of_val(&*self.listed)
             + size_of_val(&*self.forms)
+            + size_of_val(&*self.prefill_bits)
     }
 }
 
@@ -235,6 +251,197 @@ pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
 
 const VERIFIED: u32 = u32::MAX;
 const NO_NEXT: u32 = u32::MAX;
+const INLINE_DENSE_HEADS: usize = 64;
+
+#[derive(Clone, Copy)]
+pub(super) enum PrefillReach<'a> {
+    None,
+    Bits(&'a [u64]),
+    One(u32),
+    Two(u32, u32),
+    All,
+}
+
+impl PrefillReach<'_> {
+    fn from_slice(prefill_classes: &[u32]) -> Self {
+        match *prefill_classes {
+            [] | [0] | [0, 0] => Self::None,
+            [only] | [0, only] | [only, 0] => Self::One(only),
+            [a, b] if a == b => Self::One(a),
+            [a, b] => Self::Two(a, b),
+            _ => Self::All,
+        }
+    }
+
+    #[inline(always)]
+    fn tracks(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline(always)]
+    fn holds(self, class: u32) -> bool {
+        match self {
+            Self::None => false,
+            Self::Bits(words) => ClassBits::has_in(words, class),
+            Self::One(only) => class == only,
+            Self::Two(a, b) => class == a || class == b,
+            Self::All => true,
+        }
+    }
+
+    /// True only when `class` is known to be named by at least one prefill in the generation.
+    #[inline(always)]
+    fn holds_exact(self, class: u32) -> bool {
+        match self {
+            Self::None | Self::All => false,
+            Self::Bits(words) => ClassBits::has_in(words, class),
+            Self::One(only) => class == only,
+            Self::Two(a, b) => class == a || class == b,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DeferredPlan<'a> {
+    derived: Option<&'a EncodeClasses>,
+    reach: PrefillReach<'a>,
+    open_stops: bool,
+}
+
+impl<'a> DeferredPlan<'a> {
+    pub(super) const fn none() -> Self {
+        Self {
+            derived: None,
+            reach: PrefillReach::None,
+            open_stops: false,
+        }
+    }
+
+    pub(super) fn for_pass(
+        classes: Option<&'a EncodeClasses>,
+        prefill_classes: &[u32],
+        prefill_places: Option<&[u32]>,
+        encoders_len: usize,
+    ) -> Self {
+        let derived = classes.filter(|c| c.classes() > 0 && c.encoders().len() == encoders_len);
+        let reach = if let Some(c) = derived.filter(|c| c.prefills().len() == prefill_classes.len())
+        {
+            debug_assert_eq!(c.prefills(), prefill_classes);
+            if c.prefill_bits().is_empty() {
+                PrefillReach::None
+            } else {
+                PrefillReach::Bits(c.prefill_bits())
+            }
+        } else {
+            PrefillReach::from_slice(prefill_classes)
+        };
+        Self {
+            derived,
+            reach,
+            open_stops: prefill_places.is_none(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn all(classes: Option<&'a EncodeClasses>) -> Self {
+        Self {
+            derived: classes.filter(|c| c.classes() > 0),
+            reach: PrefillReach::All,
+            open_stops: false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DenseHeads {
+    bits_inline: u64,
+    inline: [(u32, u32); INLINE_DENSE_HEADS],
+    bits_spill: Vec<u64>,
+    spill: Vec<(u32, u32)>,
+}
+
+impl Default for DenseHeads {
+    fn default() -> Self {
+        Self {
+            bits_inline: 0,
+            inline: [(NO_NEXT, NO_NEXT); INLINE_DENSE_HEADS],
+            bits_spill: Vec::new(),
+            spill: Vec::new(),
+        }
+    }
+}
+
+impl DenseHeads {
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.bits_inline = 0;
+        if !self.bits_spill.is_empty() {
+            self.bits_spill.fill(0);
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, class: u32, idx: u32, over_classes: &mut [(u32, u32, u32)]) {
+        let c = class as usize;
+        if c < INLINE_DENSE_HEADS {
+            let bit = 1u64 << c;
+            if self.bits_inline & bit == 0 {
+                self.bits_inline |= bit;
+                self.inline[c] = (idx, idx);
+            } else {
+                let (_, tail) = &mut self.inline[c];
+                over_classes[*tail as usize].2 = idx;
+                *tail = idx;
+            }
+        } else {
+            self.push_spill(c - INLINE_DENSE_HEADS, idx, over_classes);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_spill(&mut self, slot: usize, idx: u32, over_classes: &mut [(u32, u32, u32)]) {
+        let word = slot / 64;
+        if self.bits_spill.len() <= word {
+            self.bits_spill.resize(word + 1, 0);
+        }
+        if self.spill.len() <= slot {
+            self.spill.resize((word + 1) * 64, (NO_NEXT, NO_NEXT));
+        }
+        let bit = 1u64 << (slot % 64);
+        if self.bits_spill[word] & bit == 0 {
+            self.bits_spill[word] |= bit;
+            self.spill[slot] = (idx, idx);
+        } else {
+            let (_, tail) = &mut self.spill[slot];
+            over_classes[*tail as usize].2 = idx;
+            *tail = idx;
+        }
+    }
+
+    #[inline(always)]
+    fn head(&self, class: u32) -> u32 {
+        let c = class as usize;
+        if c < INLINE_DENSE_HEADS {
+            if self.bits_inline & (1u64 << c) != 0 {
+                self.inline[c].0
+            } else {
+                NO_NEXT
+            }
+        } else {
+            let slot = c - INLINE_DENSE_HEADS;
+            let has = self
+                .bits_spill
+                .get(slot / 64)
+                .is_some_and(|&w| w & (1u64 << (slot % 64)) != 0);
+            if has {
+                self.spill[slot].0
+            } else {
+                NO_NEXT
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EncoderOpen {
@@ -255,6 +462,7 @@ pub(super) struct EncoderClasses {
     open: ClassBits,
     member: ClassBits,
     over: ClassBits,
+    dense_heads: DenseHeads,
     far_open: Vec<u32>,
     far_member: Vec<u32>,
     far_over: Vec<u32>,
@@ -265,8 +473,12 @@ pub(super) struct EncoderClasses {
     widens: bool,
     over_dense: bool,
     has_deferred: bool,
+    dense_direct: bool,
+    dense_heads_valid: bool,
     #[cfg(debug_assertions)]
-    sparse_linked: bool,
+    row_wise_tracked: bool,
+    #[cfg(debug_assertions)]
+    open_stopped: bool,
     #[cfg(test)]
     deferred_visits: usize,
     #[cfg(test)]
@@ -282,7 +494,7 @@ impl EncoderClasses {
         encoders: &[Candidate],
         facts: &[EncoderFacts],
         places: Option<&[u32]>,
-        track_row_wise_deferred: bool,
+        deferred: DeferredPlan<'_>,
         takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
         classify: impl Fn(&Candidate, bool) -> EncoderOpen,
     ) -> bool {
@@ -297,9 +509,18 @@ impl EncoderClasses {
         self.opened.clear();
         self.overloaded.clear();
         self.over_classes.clear();
+        self.dense_direct = false;
+        self.dense_heads_valid = false;
+        let mut reach = deferred.reach;
+        let derived = deferred
+            .derived
+            .filter(|c| c.encoders().len() == encoders.len());
+        let mut dense_need_direct = reach.tracks() && derived.is_none();
+        let mut dense_direct = false;
         #[cfg(debug_assertions)]
         {
-            self.sparse_linked = track_row_wise_deferred;
+            self.row_wise_tracked = reach.tracks();
+            self.open_stopped = false;
         }
         #[cfg(test)]
         {
@@ -316,15 +537,43 @@ impl EncoderClasses {
                 }
                 rest.first() == Some(&at)
             });
+            if reach.tracks() && !dense_need_direct {
+                if let Some(d) = derived {
+                    let dc = d.encoders()[at as usize];
+                    if dc != of.class
+                        && ((dc != 0 && (dc as usize / 64) < word_cap && reach.holds(dc))
+                            || (of.class != 0
+                                && (of.class as usize / 64) < word_cap
+                                && reach.holds(of.class)))
+                    {
+                        dense_need_direct = true;
+                        if has_deferred {
+                            dense_direct = true;
+                            self.backfill_dense_heads(word_cap, reach);
+                        }
+                    }
+                }
+            }
             if of.class != 0 && takes(at as usize, row, *of) {
                 any_member = true;
                 if !self.member.insert(of.class) {
                     self.far_member.push(of.class);
                 }
+                let dense = (of.class as usize / 64) < word_cap;
                 if !reached {
+                    if !dense_need_direct
+                        && dense
+                        && reach.holds(of.class)
+                        && !self.open.has(of.class)
+                    {
+                        dense_need_direct = true;
+                        if has_deferred {
+                            dense_direct = true;
+                            self.backfill_dense_heads(word_cap, reach);
+                        }
+                    }
                     continue;
                 }
-                let dense = (of.class as usize / 64) < word_cap;
                 let was_open = if dense {
                     self.open.has(of.class)
                 } else {
@@ -350,6 +599,15 @@ impl EncoderClasses {
                                 over_only -= 1;
                             }
                         }
+                        if deferred.open_stops && reach.holds_exact(of.class) {
+                            reach = PrefillReach::None;
+                            dense_need_direct = false;
+                            dense_direct = false;
+                            #[cfg(debug_assertions)]
+                            {
+                                self.open_stopped = true;
+                            }
+                        }
                     }
                 } else if !was_open {
                     let skip = match state {
@@ -358,10 +616,34 @@ impl EncoderClasses {
                             debug_assert!(skip < VERIFIED);
                             skip
                         }
-                        EncoderOpen::Open | EncoderOpen::Rejected => continue,
+                        EncoderOpen::Open | EncoderOpen::Rejected => {
+                            if !dense_need_direct && dense && reach.holds(of.class) {
+                                dense_need_direct = true;
+                                if has_deferred {
+                                    dense_direct = true;
+                                    self.backfill_dense_heads(word_cap, reach);
+                                }
+                            }
+                            continue;
+                        }
                     };
                     debug_assert!(self.overloaded.len() < NO_NEXT as usize);
                     let idx = self.overloaded.len() as u32;
+                    let gapped = self.overloaded.last().is_some_and(|&prev| prev + 1 != at);
+                    if !dense_need_direct && reach.tracks() && gapped {
+                        dense_need_direct = true;
+                        if has_deferred {
+                            dense_direct = true;
+                            self.backfill_dense_heads(word_cap, reach);
+                        }
+                    }
+                    if !has_deferred && skip != VERIFIED {
+                        has_deferred = true;
+                        if reach.tracks() {
+                            dense_direct = dense_need_direct;
+                            self.backfill_deferred(word_cap, reach, dense_direct);
+                        }
+                    }
                     if dense {
                         if !over_reset {
                             self.over.reset(width);
@@ -370,6 +652,17 @@ impl EncoderClasses {
                         if !self.over.has(of.class) {
                             over_only += 1;
                             self.over.insert(of.class);
+                        }
+                        if dense_direct && reach.holds(of.class) {
+                            if !self.dense_heads_valid {
+                                self.dense_heads.reset();
+                                self.dense_heads_valid = true;
+                            }
+                            self.dense_heads.push(of.class, idx, &mut self.over_classes);
+                            #[cfg(test)]
+                            {
+                                self.deferred_setup_writes += 1;
+                            }
                         }
                     } else {
                         match self.far_states.entry(of.class) {
@@ -381,7 +674,7 @@ impl EncoderClasses {
                                 });
                                 over_only += 1;
                             }
-                            Entry::Occupied(mut entry) if track_row_wise_deferred => {
+                            Entry::Occupied(mut entry) if has_deferred && reach.holds(of.class) => {
                                 if let SparseState::Over { tail, .. } = entry.get_mut() {
                                     self.over_classes[*tail as usize].2 = idx;
                                     *tail = idx;
@@ -394,9 +687,19 @@ impl EncoderClasses {
                             Entry::Occupied(_) => {}
                         }
                     }
-                    has_deferred |= skip != VERIFIED;
                     self.overloaded.push(at);
                     self.over_classes.push((of.class, skip, NO_NEXT));
+                }
+            } else if of.class != 0
+                && !dense_need_direct
+                && (of.class as usize / 64) < word_cap
+                && reach.holds(of.class)
+                && !self.open.has(of.class)
+            {
+                dense_need_direct = true;
+                if has_deferred {
+                    dense_direct = true;
+                    self.backfill_dense_heads(word_cap, reach);
                 }
             }
         }
@@ -404,8 +707,73 @@ impl EncoderClasses {
         self.far_member.sort_unstable();
         self.over_dense = over_reset;
         self.has_deferred = has_deferred && over_only > 0;
+        self.dense_direct = dense_direct;
         self.widens = over_only > 0;
         any_member
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn backfill_dense_heads(&mut self, word_cap: usize, reach: PrefillReach<'_>) {
+        self.dense_heads_valid = false;
+        for prev_idx in 0..self.over_classes.len() {
+            let prev_class = self.over_classes[prev_idx].0;
+            if (prev_class as usize / 64) < word_cap
+                && !self.open.has(prev_class)
+                && reach.holds(prev_class)
+            {
+                if !self.dense_heads_valid {
+                    self.dense_heads.reset();
+                    self.dense_heads_valid = true;
+                }
+                self.dense_heads
+                    .push(prev_class, prev_idx as u32, &mut self.over_classes);
+                #[cfg(test)]
+                {
+                    self.deferred_setup_writes += 1;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn backfill_deferred(&mut self, word_cap: usize, reach: PrefillReach<'_>, link_dense: bool) {
+        if self.over_classes.is_empty() {
+            return;
+        }
+        for prev_idx in 0..self.over_classes.len() {
+            let prev_class = self.over_classes[prev_idx].0;
+            if !reach.holds(prev_class) {
+                continue;
+            }
+            if (prev_class as usize / 64) < word_cap {
+                if link_dense && !self.open.has(prev_class) {
+                    if !self.dense_heads_valid {
+                        self.dense_heads.reset();
+                        self.dense_heads_valid = true;
+                    }
+                    self.dense_heads
+                        .push(prev_class, prev_idx as u32, &mut self.over_classes);
+                    #[cfg(test)]
+                    {
+                        self.deferred_setup_writes += 1;
+                    }
+                }
+            } else if let Some(SparseState::Over { head, tail, .. }) =
+                self.far_states.get_mut(&prev_class)
+            {
+                let prev = prev_idx as u32;
+                if prev != *head {
+                    self.over_classes[*tail as usize].2 = prev;
+                    *tail = prev;
+                    #[cfg(test)]
+                    {
+                        self.deferred_setup_writes += 1;
+                    }
+                }
+            }
+        }
     }
 
     /// `open_tail` runs deferred lifted hard-filter checks on recorded encoders.
@@ -419,6 +787,8 @@ impl EncoderClasses {
         self.widens = false;
         self.over_dense = false;
         self.has_deferred = false;
+        self.dense_direct = false;
+        self.dense_heads_valid = false;
         self.far_over.clear();
         for (at, (class, skip, _)) in self.overloaded.drain(..).zip(self.over_classes.drain(..)) {
             let kept = encoders
@@ -448,6 +818,8 @@ impl EncoderClasses {
         self.widens = false;
         self.over_dense = false;
         self.has_deferred = false;
+        self.dense_direct = false;
+        self.dense_heads_valid = false;
         self.far_over.clear();
         let (open_words, far_open) = (self.open.words(), &self.far_open);
         let (over, far_over, over_dense) =
@@ -546,56 +918,66 @@ impl EncoderClasses {
         };
         let word_cap = self.open.words().len();
         if row_wise {
-            let use_lists = classes.is_some_and(|derived| {
-                let mut total = 0usize;
-                for &class in &self.far_over {
-                    if (class as usize / 64) < word_cap {
-                        let listed = derived.list(class);
-                        if listed.is_empty() {
-                            return false;
-                        }
-                        total = total.saturating_add(listed.len());
-                        if total > self.overloaded.len() {
-                            return false;
-                        }
-                    }
-                }
-                true
-            });
-            let mut has_dense = false;
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(
+                    self.row_wise_tracked,
+                    "row-wise diagnosis requires row-wise tracking in read"
+                );
+                debug_assert!(
+                    !self.open_stopped,
+                    "row-wise diagnosis cannot run when an allowed prefill class opened"
+                );
+                debug_assert!(
+                    self.dense_direct || classes.is_some(),
+                    "derived dense lookup requires EncodeClasses"
+                );
+            }
             for &class in &self.far_over {
                 if (class as usize / 64) < word_cap {
-                    has_dense = true;
-                    if !use_lists {
-                        continue;
-                    }
-                    let listed = classes.map_or(&[][..], |derived| derived.list(class));
-                    let Some(mut cursor) = OverloadedCursor::new(&self.overloaded) else {
-                        continue;
-                    };
-                    for &pos in listed {
-                        let hit = cursor.find(pos);
-                        #[cfg(test)]
-                        {
-                            self.deferred_visits += cursor.visits;
-                        }
-                        match hit {
-                            CursorHit::Found(idx) => {
-                                let (recorded, skip, _) = self.over_classes[idx];
-                                if recorded == class && admits(pos, skip) {
-                                    return true;
-                                }
+                    if self.dense_direct {
+                        let mut cur = if self.dense_heads_valid {
+                            self.dense_heads.head(class)
+                        } else {
+                            NO_NEXT
+                        };
+                        while cur != NO_NEXT {
+                            #[cfg(test)]
+                            {
+                                self.deferred_visits += 1;
                             }
-                            CursorHit::Missing => {}
-                            CursorHit::PastEnd => break,
+                            let idx = cur as usize;
+                            let (recorded, skip, next) = self.over_classes[idx];
+                            debug_assert_eq!(recorded, class);
+                            if admits(self.overloaded[idx], skip) {
+                                return true;
+                            }
+                            cur = next;
+                        }
+                    } else if let Some(derived) = classes {
+                        let listed = derived.list(class);
+                        let Some(mut cursor) = OverloadedCursor::new(&self.overloaded) else {
+                            continue;
+                        };
+                        for &pos in listed {
+                            let hit = cursor.find(pos);
+                            #[cfg(test)]
+                            {
+                                self.deferred_visits += cursor.visits;
+                            }
+                            match hit {
+                                CursorHit::Found(idx) => {
+                                    let (recorded, skip, _) = self.over_classes[idx];
+                                    if recorded == class && admits(pos, skip) {
+                                        return true;
+                                    }
+                                }
+                                CursorHit::Missing => {}
+                                CursorHit::PastEnd => break,
+                            }
                         }
                     }
                 } else if let Some(&SparseState::Over { head, .. }) = self.far_states.get(&class) {
-                    #[cfg(debug_assertions)]
-                    debug_assert!(
-                        self.sparse_linked,
-                        "row-wise sparse diagnosis requires sparse linking in read"
-                    );
                     let mut cur = head;
                     while cur != NO_NEXT {
                         #[cfg(test)]
@@ -610,29 +992,6 @@ impl EncoderClasses {
                         }
                         cur = next;
                     }
-                }
-            }
-            if !has_dense || use_lists {
-                return false;
-            }
-            let single = match *self.far_over.as_slice() {
-                [only] => Some(only),
-                _ => None,
-            };
-            for (&at, &(class, skip, _)) in self.overloaded.iter().zip(&self.over_classes) {
-                #[cfg(test)]
-                {
-                    self.deferred_visits += 1;
-                }
-                let matched = match single {
-                    Some(only) => class == only,
-                    None if (class as usize / 64) < word_cap => {
-                        !self.open.has(class) && !self.over.has(class)
-                    }
-                    None => false,
-                };
-                if matched && admits(at, skip) {
-                    return true;
                 }
             }
             return false;
@@ -791,12 +1150,15 @@ enum CursorHit {
 
 /// Strictly ascending `overloaded` bounds `idx` to `[max_idx - (last - target), target - first]`,
 /// collapsing dense pools to one probe and alternating pools to linear galloping.
+/// Successive `find` targets must not descend; a target below an earlier one reports `Missing`.
 struct OverloadedCursor<'a> {
     overloaded: &'a [u32],
     first: u32,
     last: u32,
     at: usize,
     cur: u32,
+    #[cfg(debug_assertions)]
+    floor: u32,
     #[cfg(test)]
     visits: usize,
 }
@@ -811,12 +1173,24 @@ impl<'a> OverloadedCursor<'a> {
             last,
             at: 0,
             cur: first,
+            #[cfg(debug_assertions)]
+            floor: 0,
             #[cfg(test)]
             visits: 0,
         })
     }
 
+    /// Requires monotonically non-decreasing `target` across calls on the same cursor.
     fn find(&mut self, target: u32) -> CursorHit {
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(
+                target >= self.floor,
+                "OverloadedCursor::find requires non-decreasing targets: {target} < {}",
+                self.floor
+            );
+            self.floor = target;
+        }
         macro_rules! bump {
             ($s:expr) => {
                 #[cfg(test)]
