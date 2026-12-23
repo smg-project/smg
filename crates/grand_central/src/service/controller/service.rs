@@ -11,7 +11,7 @@ use std::{
 
 use prost::Message as _;
 use smg_worker::load::state::LoadReceiver;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tonic::{
     codegen::http,
     metadata::AsciiMetadataValue,
@@ -69,7 +69,7 @@ use crate::{
         replication::{Log, NotLeading},
     },
     stages::registry::StageRegistry,
-    store::{GatewayId, Hand, MemoryStore},
+    store::{membership::blank, GatewayId, Hand, MemoryStore, WorkerFacts},
     tracking::lease::ReleaseReason,
     worker_host::{Members, Objects},
 };
@@ -97,6 +97,8 @@ pub(super) const STEP_DOWN_WAIT: Duration = Duration::from_secs(30);
 const SUCCESSOR_FORM: &str = "successor: a standby's controller id holds letters, digits, '.', '_' and '-' alone, in 253 bytes at most";
 
 const DECIDE_PATH: &str = "/smg.policy.v1.GrandCentral/Decide";
+
+const FLUSHES_WAITING: usize = 32;
 
 #[derive(Clone)]
 struct ByCall<S> {
@@ -159,6 +161,7 @@ pub(crate) struct Shared {
     pub(crate) regimes: Seats,
     follows: Arc<Follows>,
     election: OnceLock<ElectionNotifier>,
+    flushes: Arc<Semaphore>,
 }
 
 impl Shared {
@@ -267,6 +270,7 @@ impl Shared {
             loads,
             regimes: Seats::new(session::PRESENT_MAX),
             election: OnceLock::new(),
+            flushes: Arc::new(Semaphore::new(FLUSHES_WAITING)),
         })
     }
 
@@ -351,6 +355,9 @@ impl Shared {
         self.feed.start(self.role.clone(), Arc::clone(&self.store));
         let documents = Arc::clone(&self.generations);
         elector.at_take(move || documents.at_take());
+        if let Some(trees) = self.objects.sent_trees() {
+            elector.before_stamp(move || trees.reset());
+        }
         let (store, log) = (Arc::clone(&self.store), Some(Arc::clone(&self.log)));
         let election = election::start(elector, store, log, standing)?;
         let door = election.door();
@@ -686,6 +693,7 @@ pub(crate) enum Call {
     RegisterWorker,
     PatchWorker,
     DeregisterWorker,
+    FlushWorkerCache,
     GetSnapshot,
     Explain,
     ApplyPolicySpec,
@@ -705,6 +713,7 @@ impl Call {
             Call::RegisterWorker => "RegisterWorker",
             Call::PatchWorker => "PatchWorker",
             Call::DeregisterWorker => "DeregisterWorker",
+            Call::FlushWorkerCache => "FlushWorkerCache",
             Call::GetSnapshot => "GetSnapshot",
             Call::Explain => "Explain",
             Call::ApplyPolicySpec => "ApplyPolicySpec",
@@ -719,6 +728,7 @@ impl Call {
     pub(crate) const fn scopes(self) -> &'static [Scope] {
         match self {
             Call::Session | Call::Decide | Call::WatchWorkers => &[Scope::Gateway],
+            Call::FlushWorkerCache => &[Scope::Gateway, Scope::Control],
             Call::GetSnapshot
             | Call::RegisterWorker
             | Call::PatchWorker
@@ -1132,6 +1142,66 @@ impl GrandCentral for Service {
         let by = self.admit(Call::DeregisterWorker, &request)?;
         let removed = self.shared.deregister_worker(by, request.get_ref());
         removed.map(Response::new)
+    }
+
+    async fn flush_worker_cache(
+        &self,
+        request: Request<proto::FlushWorkerCacheRequest>,
+    ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
+        use crate::service::protocol::MAX_FLUSH_WORKERS;
+        let admitted = self.admit(Call::FlushWorkerCache, &request)?;
+        let by = admitted.subject.clone();
+        let term = self.leading(Instant::now())?;
+        let asked = request.into_inner();
+        let (urls, model) = (asked.worker_urls, asked.model);
+        let bad = |s: &str, max| s.is_empty() || s.len() > max || blank(s);
+        let (max_url, max_name) = (WorkerFacts::URL_BYTES, WorkerFacts::NAME_BYTES);
+        let bad_arg = |m| Err(Status::invalid_argument(m));
+        if urls.len() > MAX_FLUSH_WORKERS {
+            return bad_arg(format!(
+                "worker_urls: at most {MAX_FLUSH_WORKERS} worker URLs per call"
+            ));
+        }
+        if urls.iter().any(|u| bad(u, max_url)) {
+            return bad_arg(format!(
+                "worker_urls: each URL is 1 to {max_url} bytes with no blank or control character"
+            ));
+        }
+        if !model.is_empty() && bad(&model, max_name) {
+            return bad_arg(format!(
+                "model: a model id is 1 to {max_name} bytes with no blank or control character"
+            ));
+        }
+        let permit = Arc::clone(&self.shared.flushes)
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("too many cache flushes waiting"))?;
+        let (shared, logged) = (Arc::clone(&self.shared), model.clone());
+        let workers_flushed = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let m = (!model.is_empty()).then_some(model.as_str());
+            let (target_urls, ids) = shared.objects.flush_targets(&urls, m);
+            if !ids.is_empty() {
+                shared
+                    .store
+                    .with_snapshot(|w| w.front().affinity().forget_prefixes_for_model(m, &ids));
+            }
+            if let Some(trees) = shared.objects.sent_trees() {
+                if urls.is_empty() {
+                    trees.forget_all(m);
+                } else {
+                    trees.forget_workers(&target_urls, m);
+                }
+            }
+            u32::try_from(ids.len()).unwrap_or(u32::MAX)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("the cache flush did not end: {e}")))?;
+        if self.leading(Instant::now())? != term {
+            return Err(Status::unavailable(TAKE_OVER));
+        }
+        info!(call = Call::FlushWorkerCache.name(), %by, term, model = %logged, workers_flushed, "controller worker cache flushed");
+        let resp = proto::FlushWorkerCacheResponse { workers_flushed };
+        Ok(Response::new(resp))
     }
 
     async fn get_snapshot(
