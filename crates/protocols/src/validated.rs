@@ -8354,14 +8354,16 @@ mod pool_tests {
         };
         let depth_ok = depth_body(127);
         let depth_err = depth_body(128);
-        let elem_depth_body = |depth: usize| -> String {
+        let elem_depth_body = |key: &str, depth: usize| -> String {
             let (open, close) = ("[".repeat(depth - 6), "]".repeat(depth - 6));
             format!(
-                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"x":{open}{close}}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"{key}":{open}{close}}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
             )
         };
-        let elem_depth_ok = elem_depth_body(127);
-        let elem_depth_err = elem_depth_body(128);
+        let elem_depth_ok = elem_depth_body("x", 127);
+        let elem_depth_err = elem_depth_body("x", 128);
+        let elem_depth_esc_ok = elem_depth_body(r"\u0078", 127);
+        let elem_depth_esc_err = elem_depth_body(r"\u0078", 128);
         assert!(
             stock::<CreateMessageRequest>(Bytes::copy_from_slice(elem_depth_ok.as_bytes())).is_ok()
         );
@@ -8378,21 +8380,114 @@ mod pool_tests {
             "a".repeat(5000)
         );
         let deferred_ok = format!(
-            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            r#"{{"model":"m","max_tokens":1024,"system":[{{"type":"text","text":"{}"}}],"messages":[{{"role":"user","content":"hi"}}]}}"#,
             "s".repeat(2500)
         );
         let deferred_invalid = format!(
-            r#"{{"model":"m","max_tokens":1024,"temperature":2.5,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            r#"{{"model":"m","max_tokens":1024,"temperature":2.5,"system":[{{"type":"text","text":"{}"}}],"messages":[{{"role":"user","content":"hi"}}]}}"#,
             "s".repeat(2500)
         );
         let deferred_trailing = format!(
-            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}} trailing"#,
+            r#"{{"model":"m","max_tokens":1024,"system":[{{"type":"text","text":"{}"}}],"messages":[{{"role":"user","content":"hi"}}]}} trailing"#,
             "s".repeat(2500)
         );
-        let plain_first_deferred = format!(
+        let long_plain_system = format!(
+            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            "s".repeat(2500)
+        );
+        let plain_first_long_text = format!(
             r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"text","text":"{}"}}]}}]}}"#,
             "b".repeat(2500)
         );
+        let plain_first_big_image = format!(
+            r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"hi"}},{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}]}}]}}"#,
+            "A".repeat(2500)
+        );
+        let singleton_rows: String = (0..130).map(|_| "[0]").collect::<Vec<_>>().join(",");
+        let pair_rows: String = (0..130).map(|_| "[0,1]").collect::<Vec<_>>().join(",");
+        let tool_use_singletons = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"m","input":{{"rows":[{singleton_rows}],"pairs":[{pair_rows}]}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+        );
+        let many_reversed_msgs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}},{}]}}"#,
+            "p".repeat(8000),
+            (0..200)
+                .map(|_| r#"{"content":"hi","role":"user"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let deferred_reversed_msgs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}},{}]}}"#,
+            "p".repeat(4000),
+            (0..200)
+                .map(|_| r#"{"content":"hi","role":"user"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let numeric_cc_tag = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":{"type":0}}]}]}"#;
+        let two_text_tool_result = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":1,"b":2,"c":3,"d":4}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]}]}"#;
+        let many_unknown_objs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}}],{}}}"#,
+            "p".repeat(4000),
+            (0..500)
+                .map(|i| format!(r#""k{i}":{{}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let k0_suffix =
+            many_unknown_objs.len() - many_unknown_objs.find(r#""k0":{}"#).expect("k0 present") - 5;
+        assert!(k0_suffix > 2048);
+        assert!(k0_suffix >= many_unknown_objs.len() / 2);
+        let structured_blocks = r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"Check Boston\n\"now\"","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"step 1","signature":"sig"},{"type":"thinking","thinking":"step 2","signature":null},{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{"location":"Boston, MA","unit":"celsius","nums":[0,42,-1,0.5,1e2],"flags":{"a":true,"b":false,"c":null}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","is_error":false,"content":[{"type":"text","text":"18 C"}]}]},{"role":"assistant","content":[{"type":"text","text":"Done."}]}]}"#;
+        let objs130: String = (0..130)
+            .map(|i| format!(r#"{{"k":{i},"v":"x{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tool_use_130 = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"bulk","input":{{"items":[{objs130}]}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+        );
+        let dup_key_depth_128 = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"a":{}{},"a":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#,
+            "[".repeat(122),
+            "]".repeat(122)
+        );
+        let cold_block_depth_ok = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"input":{{"x":{}{}}},"id":"t1","name":"f","type":"tool_use"}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#,
+            "[".repeat(121),
+            "]".repeat(121)
+        );
+        let cold_block_depth_err = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"input":{{"x":{}{}}},"id":"t1","name":"f","type":"tool_use"}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#,
+            "[".repeat(122),
+            "]".repeat(122)
+        );
+        let tr_inner_cc_depth_ok = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"a","cache_control":{{"type":"ephemeral","x":{}{}}}}}]}}]}}]}}"#,
+            "[".repeat(119),
+            "]".repeat(119)
+        );
+        let tr_inner_cc_depth_err = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"a","cache_control":{{"type":"ephemeral","x":{}{}}}}}]}}]}}]}}"#,
+            "[".repeat(120),
+            "]".repeat(120)
+        );
+        let text_space_after_colon = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text": "hello world"}]}]}"#;
+        let escaped_raw_sentinel = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"\u0024serde_json::private::RawValue":"[]"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+        let escaped_non_sentinel = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"\u0024price":10}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+        let multi_escaped_sentinel = {
+            let uses = (0..16)
+                .map(|i| format!(r#"{{"type":"tool_use","id":"t{i}","name":"f","input":{{"$\u0073erde_json::private::RawValue":"{{}}"}}}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let res = (0..16)
+                .map(|i| format!(r#"{{"type":"tool_result","tool_use_id":"t{i}","content":"ok"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{uses}]}},{{"role":"user","content":[{res},{{"type":"text","text":"{}serde_json::private::tail"}}]}}],"ext":"ok"}}"#,
+                "x".repeat(4000)
+            )
+        };
         let mixed_plain_block = format!(
             r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":[{{"type":"text","text":"blocks second"}}]}}]}}"#,
             "p".repeat(4000)
@@ -8404,26 +8499,95 @@ mod pool_tests {
             "x".repeat(2500),
             "]".repeat(127),
         );
-        for fast_ok in [&large_ok, &mixed_plain_block] {
+        for fast_ok in [
+            large_ok.as_str(),
+            long_plain_system.as_str(),
+            mixed_plain_block.as_str(),
+            plain_first_long_text.as_str(),
+            plain_first_big_image.as_str(),
+            structured_blocks,
+            tool_use_130.as_str(),
+            tool_use_singletons.as_str(),
+            many_reversed_msgs.as_str(),
+            many_unknown_objs.as_str(),
+            numeric_cc_tag,
+            two_text_tool_result,
+            elem_depth_ok.as_str(),
+            elem_depth_esc_ok.as_str(),
+            cold_block_depth_ok.as_str(),
+            tr_inner_cc_depth_ok.as_str(),
+            text_space_after_colon,
+            escaped_raw_sentinel,
+            escaped_non_sentinel,
+            multi_escaped_sentinel.as_str(),
+        ] {
             let mut slot = CreateMessageRequest::wire_default();
             assert_eq!(fast_json::try_deserialize(fast_ok, &mut slot), Some(true));
+        }
+        let mut singleton_slot = CreateMessageRequest::wire_default();
+        assert_eq!(
+            fast_json::try_deserialize(&tool_use_singletons, &mut singleton_slot),
+            Some(true)
+        );
+        if let crate::messages::InputContent::Blocks(blocks) = &singleton_slot.messages[0].content {
+            if let crate::messages::InputContentBlock::ToolUse(tu) = &blocks[0] {
+                let rows = tu.input["rows"].as_array().expect("rows array");
+                assert_eq!(rows.len(), 130);
+                assert!(rows
+                    .iter()
+                    .all(|r| r.as_array().is_some_and(|a| a.capacity() == 1)));
+                let pairs = tu.input["pairs"].as_array().expect("pairs array");
+                assert_eq!(pairs.len(), 130);
+                assert!(pairs
+                    .iter()
+                    .all(|r| r.as_array().is_some_and(|a| a.capacity() == 2)));
+            } else {
+                panic!("expected ToolUse block");
+            }
+        } else {
+            panic!("expected Blocks content");
+        }
+        let mut two_tr_slot = CreateMessageRequest::wire_default();
+        assert_eq!(
+            fast_json::try_deserialize(two_text_tool_result, &mut two_tr_slot),
+            Some(true)
+        );
+        if let crate::messages::InputContent::Blocks(blocks) = &two_tr_slot.messages[1].content {
+            if let crate::messages::InputContentBlock::ToolResult(tr) = &blocks[0] {
+                if let Some(crate::messages::ToolResultContent::Blocks(inner)) = &tr.content {
+                    assert_eq!(inner.len(), 2);
+                    assert_eq!(inner.capacity(), 2);
+                } else {
+                    panic!("expected ToolResultContent::Blocks");
+                }
+            } else {
+                panic!("expected ToolResult block");
+            }
+        } else {
+            panic!("expected Blocks content");
         }
         for deferred in [
             &deferred_ok,
             &deferred_invalid,
             &deferred_trailing,
-            &plain_first_deferred,
+            &deferred_reversed_msgs,
         ] {
             let mut slot = CreateMessageRequest::wire_default();
             assert_eq!(fast_json::try_deserialize(deferred, &mut slot), Some(false));
         }
-        assert_eq!(
-            fast_json::try_deserialize(
-                &large_plain_then_deep_ext,
-                &mut CreateMessageRequest::wire_default()
-            ),
-            None
-        );
+        for fall_none in [
+            &large_plain_then_deep_ext,
+            &elem_depth_err,
+            &elem_depth_esc_err,
+            &dup_key_depth_128,
+            &cold_block_depth_err,
+            &tr_inner_cc_depth_err,
+        ] {
+            assert_eq!(
+                fast_json::try_deserialize(fall_none, &mut CreateMessageRequest::wire_default()),
+                None
+            );
+        }
         assert!(
             stock::<CreateMessageRequest>(Bytes::copy_from_slice(deferred_ok.as_bytes())).is_ok()
         );
@@ -8439,8 +8603,40 @@ mod pool_tests {
             (large_ok.as_bytes(), 0),
             (large_err.as_bytes(), 1),
             (mixed_plain_block.as_bytes(), 0),
-            (plain_first_deferred.as_bytes(), 0),
+            (long_plain_system.as_bytes(), 0),
+            (plain_first_long_text.as_bytes(), 0),
+            (plain_first_big_image.as_bytes(), 0),
+            (tool_use_singletons.as_bytes(), 0),
+            (elem_depth_esc_ok.as_bytes(), 0),
+            (elem_depth_esc_err.as_bytes(), 1),
+            (many_reversed_msgs.as_bytes(), 0),
+            (deferred_reversed_msgs.as_bytes(), 0),
+            (many_unknown_objs.as_bytes(), 0),
+            (numeric_cc_tag.as_bytes(), 0),
+            (two_text_tool_result.as_bytes(), 0),
+            (structured_blocks.as_bytes(), 0),
+            (tool_use_130.as_bytes(), 0),
+            (dup_key_depth_128.as_bytes(), 1),
+            (cold_block_depth_ok.as_bytes(), 0),
+            (cold_block_depth_err.as_bytes(), 1),
+            (tr_inner_cc_depth_ok.as_bytes(), 0),
+            (tr_inner_cc_depth_err.as_bytes(), 1),
+            (text_space_after_colon.as_bytes(), 0),
+            (escaped_raw_sentinel.as_bytes(), 0),
+            (escaped_non_sentinel.as_bytes(), 0),
+            (multi_escaped_sentinel.as_bytes(), 0),
             (large_plain_then_deep_ext.as_bytes(), 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"$serde_json::private::RawValue":"[]"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":{"$serde_json::private::RawValue":"[1,2]"}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"$serde_json::private::RawValue":"[bad"}}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"$serde_json::private::Number":"123"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),
+            ("{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\\é\"}]}]}".as_bytes(), 1),
+            ("{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\\🚀\"}]}]}".as_bytes(), 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"\u+041"}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"\udc00"}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"content":[{"type":"text","text":"rev"}],"role":"user"}]}"#, 0),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}"#, 0),
             (deferred_ok.as_bytes(), 0),
             (deferred_invalid.as_bytes(), 0),
             (deferred_trailing.as_bytes(), 1),
