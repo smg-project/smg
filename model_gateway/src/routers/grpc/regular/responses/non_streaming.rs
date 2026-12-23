@@ -84,19 +84,7 @@ async fn execute_without_mcp(
     original_request: &ResponsesRequest,
     params: ResponsesCallContext,
 ) -> Result<(ResponsesResponse, Option<IssuedHeader>), Response> {
-    let converted = conversions::responses_to_chat_mapped(
-        &loaded.request,
-        &loaded.input_item_indices,
-        params.profile,
-    );
-    let (chat_request, input_indices) = converted.map_err(|e| {
-        warn!(
-            function = "execute_without_mcp",
-            error = %e,
-            "Failed to convert ResponsesRequest to ChatCompletionRequest"
-        );
-        utils::reported(error::bad_request(e.code(), e.to_string()))
-    })?;
+    let (chat_request, input_indices) = params.to_chat(ctx, loaded)?;
 
     let (chat_response, issued) = ctx
         .pipeline

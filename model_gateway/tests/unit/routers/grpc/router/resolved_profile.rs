@@ -494,6 +494,26 @@ async fn an_inactive_glm53_alias_chain_does_not_reject_glm52_chat_with_thinking_
     );
 }
 
+async fn tool_reference_chat(model: &str) -> ChatCompletionRequest {
+    validated(json!({
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "Find a weather tool"},
+            {"role": "assistant", "tool_calls": [
+                {"id": "call_search", "type": "function", "function": {"name": "search", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_search", "content": [
+                {"type": "tool_reference", "name": "weather"}
+            ]}
+        ],
+        "tools": [
+            {"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}
+        ]
+    }))
+    .await
+}
+
 #[tokio::test]
 async fn a_shadowed_flash_alias_chain_does_not_allow_tool_reference_on_glm52() {
     const CARD_GLM52: &str = "shadowed-flash/glm-5.2";
@@ -511,23 +531,7 @@ async fn a_shadowed_flash_alias_chain_does_not_allow_tool_reference_on_glm52() {
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
 
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let chat: ChatCompletionRequest = validated(json!({
-        "model": CARD_GLM52,
-        "messages": [
-            {"role": "user", "content": "Find a weather tool"},
-            {"role": "assistant", "tool_calls": [
-                {"id": "call_search", "type": "function", "function": {"name": "search", "arguments": "{}"}}
-            ]},
-            {"role": "tool", "tool_call_id": "call_search", "content": [
-                {"type": "tool_reference", "name": "weather"}
-            ]}
-        ],
-        "tools": [
-            {"type": "function", "function": {"name": "search", "parameters": {"type": "object"}}},
-            {"type": "function", "function": {"name": "weather", "parameters": {"type": "object"}}}
-        ]
-    }))
-    .await;
+    let chat = tool_reference_chat(CARD_GLM52).await;
     let response = router
         .route_chat(None, &tenant, Arc::new(chat), CARD_GLM52)
         .await;
@@ -1154,6 +1158,42 @@ async fn a_grpc_alias_outside_the_requested_pool_does_not_apply_k3_rules() {
 }
 
 #[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn an_out_of_pool_alias_cannot_reject_a_tool_reference_during_chat_preparation() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::InferencePoolScope;
+
+    const FAST: &str = "scoped-tool/fast";
+    const PROD: &str = "scoped-tool/prod";
+    const FLASH: &str = "scoped-tool/glm-5.3-flash";
+    ProviderProfile::register_model_aliases([(FAST, FLASH), (PROD, FLASH)]);
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(PROD).with_alias(FAST)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let scoped = tenant.clone().with_extension(Arc::new(scope));
+
+    let chat = tool_reference_chat(FAST).await;
+    let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+    assert_refused_before_dispatch(response, &seen, "unsupported_content_part").await;
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let chat = tool_reference_chat(FAST).await;
+    let response = router.route_chat(None, &scoped, Arc::new(chat), FAST).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "inference_pool_unavailable"
+    );
+    assert!(prompt_sent(&seen).is_none());
+    assert_early_refusal(&recorder.handle().render(), PROD, "chat");
+}
+
+#[cfg(feature = "gateway-api")]
 fn assert_early_refusal(rendered: &str, model: &str, endpoint: &str) {
     let labels = [
         format!("model=\"{model}\""),
@@ -1169,7 +1209,7 @@ fn assert_early_refusal(rendered: &str, model: &str, endpoint: &str) {
 
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
-async fn responses_checks_the_pool_before_converting_an_orphan_tool_result() {
+async fn an_empty_pool_takes_precedence_over_an_orphan_tool_result() {
     use smg_worker::inference_pool::InferencePoolKey;
 
     use crate::routers::inference_pool::InferencePoolScope;
@@ -1783,7 +1823,7 @@ async fn explicit_lora_path_keeps_the_ingress_kimi_message_tools() {
 
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
-async fn a_valid_direct_grpc_chat_keeps_the_empty_pool_decision() {
+async fn valid_chat_and_responses_leave_the_empty_pool_decision_to_grand_central() {
     use smg_grand_central::document::PolicySpec;
     use smg_worker::inference_pool::InferencePoolKey;
 
@@ -1792,9 +1832,10 @@ async fn a_valid_direct_grpc_chat_keeps_the_empty_pool_decision() {
     };
 
     const MODEL: &str = "scoped-decision/direct";
+    const FAST: &str = "scoped-decision/fast";
     let ctx = grpc_ctx(regular_routing_mode()).await;
     let seen = Seen::default();
-    serve(&ctx, &seen, ModelCard::new(MODEL)).await;
+    serve(&ctx, &seen, ModelCard::new(MODEL).with_alias(FAST)).await;
     let policy = PolicySpec::preset("round_robin").expect("policy");
     let engine = engine_under(&ctx.worker_registry, &policy);
     ctx.policy_registry.set_engine(engine);
@@ -1803,25 +1844,73 @@ async fn a_valid_direct_grpc_chat_keeps_the_empty_pool_decision() {
     let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
     let tenant =
         TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
-    let chat: ChatCompletionRequest =
-        validated(json!({"model":MODEL,"messages":[{"role":"user","content":"hi"}]})).await;
-    let response = router
-        .route_chat(None, &tenant, Arc::new(chat), MODEL)
+    let mut requests = 0;
+    let mut assert_placed = |response: Response| {
+        requests += 1;
+        let expected = format!(" {requests}");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "inference_pool_unavailable"
+        );
+        assert!(prompt_sent(&seen).is_none());
+        let mut page = String::new();
+        engine.render_series(&mut page);
+        assert!(
+            page.lines()
+                .any(|line| line.starts_with("smg_policy_sheds_total{")
+                    && line.contains(r#"reason="no-endpoints""#)
+                    && line.contains(r#"name="admits""#)
+                    && line.ends_with(&expected)),
+            "{page}"
+        );
+    };
+    for model in [MODEL, FAST] {
+        let chat: ChatCompletionRequest = validated(json!({
+            "model":model, "messages":[{"role":"user","content":"hi"}]
+        }))
         .await;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        error::extract_error_code_from_response(&response),
-        "inference_pool_unavailable"
-    );
-    assert!(prompt_sent(&seen).is_none());
-    let mut page = String::new();
-    engine.render_series(&mut page);
-    assert!(
-        page.lines()
-            .any(|line| line.starts_with("smg_policy_sheds_total{")
-                && line.contains(r#"reason="no-endpoints""#)
-                && line.contains(r#"name="admits""#)
-                && line.ends_with(" 1")),
-        "{page}"
-    );
+        assert_placed(
+            router
+                .route_chat(None, &tenant, Arc::new(chat), model)
+                .await,
+        );
+        for stream in [false, true] {
+            let body: ResponsesRequest = validated(json!({
+                "model":model, "input":"hi", "stream":stream
+            }))
+            .await;
+            assert_placed(router.route_responses(None, &tenant, body, model).await);
+        }
+    }
+}
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test]
+async fn responses_refuses_an_empty_pool_before_queueing_or_connecting_to_mcp() {
+    use smg_worker::inference_pool::InferencePoolKey;
+
+    use crate::routers::inference_pool::InferencePoolScope;
+
+    const MODEL: &str = "scoped-side-effects/direct";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let seen = Seen::default();
+    serve(&ctx, &seen, ModelCard::new(MODEL)).await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let tenant =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    for request in [
+        json!({"model":MODEL, "input":"hi", "background":true}),
+        json!({"model":MODEL, "input":"hi", "tools":[{"type":"mcp", "server_label":"unconfigured"}]}),
+    ] {
+        let body: ResponsesRequest = validated(request).await;
+        let response = router.route_responses(None, &tenant, body, MODEL).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            error::extract_error_code_from_response(&response),
+            "inference_pool_unavailable"
+        );
+        assert!(prompt_sent(&seen).is_none());
+    }
 }

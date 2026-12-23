@@ -7,13 +7,12 @@ use uuid::Uuid;
 
 use super::{
     common::{ResponsesCallContext, ResponsesProfile},
-    conversions, non_streaming, streaming,
+    non_streaming, streaming,
 };
 use crate::{
     middleware::TenantRequestMeta,
     routers::{
         common::json_response,
-        error,
         grpc::common::responses::{
             ensure_mcp_connection, load_history_mapped, streaming::with_issued_session,
             BackgroundStream, ResponsesContext,
@@ -146,16 +145,9 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let converted = conversions::responses_to_chat_mapped(
-        &loaded.request,
-        &loaded.input_item_indices,
-        params.profile,
-    );
-    let (chat_request, input_indices) = match converted {
+    let (chat_request, input_indices) = match params.to_chat(ctx, &loaded) {
         Ok((req, indices)) => (Arc::new(req), Arc::new(indices)),
-        Err(e) => {
-            return error::bad_request(e.code(), e.to_string());
-        }
+        Err(response) => return response,
     };
 
     streaming::convert_chat_stream_to_responses_stream(

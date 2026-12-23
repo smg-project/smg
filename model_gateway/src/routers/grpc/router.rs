@@ -20,7 +20,7 @@ use openai_protocol::{
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
     },
     profile::ProviderProfile,
-    responses::ResponsesRequest,
+    responses::{ResponseTool, ResponsesRequest},
     transcription::{AudioFile, TranscriptionRequest},
     UNKNOWN_MODEL_ID,
 };
@@ -59,14 +59,12 @@ use crate::{
     observability::metrics::metrics_labels,
     routers::{
         common::{
-            json_response, lora, placement,
+            json_response, lora, openai_bridge, placement,
             snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
         grpc::regular::symphony::template::Templates,
-        inference_pool::{
-            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
-        },
+        inference_pool::scope_of_meta,
         RouterTrait,
     },
     tenant::storage_tenant,
@@ -276,7 +274,10 @@ impl GrpcRouter {
         {
             // Scope outranks a new validation refusal. A valid request must still reach
             // placement so Grand Central can account for an empty pool.
-            if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, served) {
+            if let Err(refusal) = self
+                .pipeline
+                .check_inference_pool_scope(Some(tenant_meta), served)
+            {
                 const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
                 self.pipeline.record_request(ENDPOINT, served, body.stream);
                 self.pipeline.record_error(Some(ENDPOINT), served, &refusal);
@@ -409,13 +410,20 @@ impl GrpcRouter {
             if !served {
                 return error::model_not_found(model_id);
             }
-            if let Err(response) = self.check_inference_pool_scope(tenant_meta, model_id) {
-                return response;
-            }
-            if let Some(error_response) =
-                refuse_tools_without_a_direct_caller(body.tools.as_deref())
+            let refused = refuse_tools_without_a_direct_caller(body.tools.as_deref());
+            // A foreground request without a gateway-managed tool can go to placement.
+            if scope_of_meta(Some(tenant_meta)).is_some()
+                && (refused.is_some() || needs_responses_preflight(responses_context, &body))
             {
-                return error_response;
+                if let Err(response) = self
+                    .pipeline
+                    .check_inference_pool_scope(Some(tenant_meta), model_id)
+                {
+                    return response;
+                }
+            }
+            if let Some(response) = refused {
+                return response;
             }
 
             clear_unapplied_reasoning_keys(&mut body);
@@ -603,39 +611,6 @@ impl GrpcRouter {
         (body, model_id_cloned, tools)
     }
 
-    /// Check scope before applying an alias contract or skipping `WorkerSelectionStage`
-    /// (`max_tokens: 0`, `count_tokens`).
-    fn check_inference_pool_scope(
-        &self,
-        tenant_meta: &TenantRequestMeta,
-        canonical_model_id: &str,
-    ) -> Result<(), Response> {
-        let Some(scope) = scope_of_meta(Some(tenant_meta)) else {
-            return Ok(());
-        };
-        if self.mode != Mode::Regular {
-            return Err(pool_unsupported_mode(format!(
-                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
-                self.mode.router_type()
-            )));
-        }
-        if scope.has_tls() {
-            return Err(backend_tls_unsupported(format!(
-                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
-            )));
-        }
-        let snapshot = self
-            .worker_registry
-            .get_routing_snapshot(canonical_model_id);
-        let counts = snapshot.routing().inference_pool(scope.key());
-        if counts.is_none_or(|pool| pool.grpc() == 0) {
-            return Err(pool_unavailable(format!(
-                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
-            )));
-        }
-        Ok(())
-    }
-
     async fn route_messages_impl(
         &self,
         headers: Option<&HeaderMap>,
@@ -651,7 +626,10 @@ impl GrpcRouter {
                 &model_id_cloned,
                 canonical_body.stream.unwrap_or(false),
             );
-            let response = match self.check_inference_pool_scope(tenant_meta, &model_id_cloned) {
+            let response = match self
+                .pipeline
+                .check_inference_pool_scope(Some(tenant_meta), &model_id_cloned)
+            {
                 Ok(()) => {
                     self.empty_message_response(
                         tenant_meta,
@@ -1167,7 +1145,10 @@ impl RouterTrait for GrpcRouter {
         model_id: &str,
     ) -> Response {
         body.model = self.resolve_canonical_model_id(model_id);
-        if let Err(refusal) = self.check_inference_pool_scope(tenant_meta, &body.model) {
+        if let Err(refusal) = self
+            .pipeline
+            .check_inference_pool_scope(Some(tenant_meta), &body.model)
+        {
             return refusal;
         }
         self.route_messages_count_tokens_impl(&body).await
@@ -1176,6 +1157,23 @@ impl RouterTrait for GrpcRouter {
     fn router_type(&self) -> &'static str {
         self.mode.router_type()
     }
+}
+
+/// Queueing and MCP setup can precede the first worker selection. A built-in with no
+/// configured server passes through to the model and needs no early check.
+fn needs_responses_preflight(ctx: &ResponsesContext, request: &ResponsesRequest) -> bool {
+    (request.background == Some(true) && ctx.background.enabled())
+        || request
+            .tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|tool| {
+                matches!(tool, ResponseTool::Mcp(_))
+                    || openai_bridge::builtin_type_for_response_tool(tool).is_some_and(|kind| {
+                        ctx.mcp_orchestrator.find_builtin_server(kind).is_some()
+                    })
+            })
 }
 
 /// Resolve a Responses request's model alias, for both the routing decisions

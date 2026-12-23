@@ -77,10 +77,12 @@ use crate::{
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
-            snapshot::{RoutingPool, WorkerRegistry},
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
-        inference_pool::scope_of_meta,
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+        },
     },
 };
 
@@ -358,6 +360,38 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
+    /// Check the admitted model only when a refusal or early reply would skip placement.
+    pub(super) fn check_inference_pool_scope(
+        &self,
+        tenant_meta: Option<&TenantRequestMeta>,
+        canonical_model_id: &str,
+    ) -> Result<(), Response> {
+        let Some(scope) = scope_of_meta(tenant_meta) else {
+            return Ok(());
+        };
+        if self.mode != Mode::Regular {
+            return Err(pool_unsupported_mode(format!(
+                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
+                self.mode.router_type()
+            )));
+        }
+        if scope.has_tls() {
+            return Err(backend_tls_unsupported(format!(
+                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+            )));
+        }
+        let snapshot = self
+            .worker_registry
+            .get_canonical_routing_snapshot(canonical_model_id);
+        let counts = snapshot.routing().inference_pool(scope.key());
+        if counts.is_none_or(|pool| pool.grpc() == 0) {
+            return Err(pool_unavailable(format!(
+                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
+            )));
+        }
+        Ok(())
+    }
+
     fn stage_refusal(response: &Response) -> bool {
         let code = error::extract_error_code_from_response(response);
         response.extensions().get::<ReportedRefusal>().is_some()
@@ -403,10 +437,20 @@ impl RequestPipeline {
             "CachePartition",
             cache_partition::refuse_unforwarded(&ctx.input.request_type)
         )?;
-        step!(
-            stages.preparation.name(),
-            stages.preparation.execute(ctx).await
-        )?;
+        // Chat content validation sees the resolved profile here, after route validation.
+        // Do not let a model outside the requested pool supply the client's error.
+        let prepared = stages.preparation.execute(ctx).await.or_else(|response| {
+            if response.status() == http::StatusCode::BAD_REQUEST
+                && matches!(ctx.input.request_type, RequestType::Chat(_))
+            {
+                self.check_inference_pool_scope(
+                    ctx.input.tenant_request_meta.as_ref(),
+                    &ctx.input.model_id,
+                )?;
+            }
+            Err(response)
+        });
+        step!(stages.preparation.name(), prepared)?;
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
         step!(
             "WorkerSelection",

@@ -1,4 +1,4 @@
-use axum::http;
+use axum::{http, response::Response};
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatCompletionResponse},
     common::{Tool, ToolChoice, ToolChoiceValue, ToolReference, Usage},
@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use smg_mcp::{McpToolSession, ToolExecutionOutput};
 use tracing::{trace, warn};
 
+use super::conversions;
 pub(super) use crate::routers::grpc::common::responses::utils::McpToolCallLimit;
 use crate::{
     middleware::TenantRequestMeta,
@@ -21,15 +22,18 @@ use crate::{
             mcp_utils::prepare_hosted_dispatch_args,
             openai_bridge::{self, ResponseFormat},
         },
+        error,
         grpc::{
             common::responses::{
                 history::current_input_items,
                 streaming::OutputItemKind,
                 tool_call_limit,
                 utils::{add_model_call_usage, resolve_function_identity, tool_call_overflow},
+                LoadedHistory, ResponsesContext,
             },
             context::SharedComponents,
             regular::stages::reading,
+            utils,
         },
     },
 };
@@ -62,6 +66,33 @@ pub(super) struct ResponsesCallContext {
     pub profile: ResponsesProfile,
     pub response_id: Option<String>,
     pub tenant_request_meta: TenantRequestMeta,
+}
+
+impl ResponsesCallContext {
+    pub(super) fn to_chat(
+        &self,
+        ctx: &ResponsesContext,
+        loaded: &LoadedHistory,
+    ) -> Result<(ChatCompletionRequest, Vec<Option<usize>>), Response> {
+        match conversions::responses_to_chat_mapped(
+            &loaded.request,
+            &loaded.input_item_indices,
+            self.profile,
+        ) {
+            Ok(converted) => Ok(converted),
+            Err(e) => {
+                // Only a failed conversion needs a substitute for worker selection.
+                ctx.pipeline
+                    .check_inference_pool_scope(Some(&self.tenant_request_meta), &self.model_id)?;
+                warn!(
+                    function = "to_chat",
+                    error = %e,
+                    "Failed to convert ResponsesRequest to ChatCompletionRequest"
+                );
+                Err(utils::reported(error::bad_request(e.code(), e.to_string())))
+            }
+        }
+    }
 }
 
 impl ToolLoopState {
