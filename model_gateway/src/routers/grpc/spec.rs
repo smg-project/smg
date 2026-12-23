@@ -67,6 +67,7 @@ pub(crate) struct TranscriptionResponseSpec {
 
 #[derive(Clone)]
 pub(crate) struct ChatResponseSpec {
+    pub from_responses: bool,
     /// The selected profile and requested model determine the stream shape and timing.
     pub wire: Wire,
     pub tool_choice: Option<ToolChoice>,
@@ -141,6 +142,7 @@ impl ChatResponseSpec {
     ) -> Self {
         let table_reads = assignment.format.reads_calls_without_tools();
         Self {
+            from_responses: false,
             wire: alias_wire
                 .filter(|_| provider == ProviderProfile::Minimax)
                 .unwrap_or_else(|| Wire::of(provider, &request.model)),

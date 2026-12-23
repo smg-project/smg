@@ -697,6 +697,7 @@ fn a_whole_pass_over_an_encode_items_set_is_asked_a_stage_at_a_time() {
         partnered: None,
         fold: None,
         encode: true,
+        healthy: false,
         vetoed: entry.vetoed,
     };
     let whole = |set: Set<'_>| {
@@ -754,6 +755,7 @@ fn a_whole_pass_over_an_encode_items_set_is_asked_a_stage_at_a_time() {
             partnered: None,
             fold: None,
             encode,
+            healthy: false,
             vetoed: entry.vetoed,
         };
         let (shown, cx) = (PoolFacts::default(), Constraints::default());

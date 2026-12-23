@@ -233,7 +233,8 @@ async fn masked_epd_batches_encoder_and_pair_staffing_with_overlapping_empty_dec
             ),
         ])
     };
-    engine.admitted_loads(&snap(9), Instant::now());
+    let now = || tokio::time::Instant::now().into_std();
+    engine.admitted_loads(&snap(9), now());
 
     let empty_decode = PublishedList::new(Arc::from([]));
     let prefill1 = PublishedList::new(Arc::from([Arc::clone(&prefill)]));
@@ -286,11 +287,12 @@ async fn masked_epd_batches_encoder_and_pair_staffing_with_overlapping_empty_dec
         },
     };
     let mut placed = EncodePlaced::new();
+    tokio::time::advance(Duration::from_millis(1)).await;
     let clear = snap(0);
     let _ = lists2.decide(
         engine,
         Some(&clear),
-        Instant::now(),
+        now(),
         &mut masked,
         EncodeItems {
             keys: &KEYS,
@@ -331,7 +333,7 @@ async fn masked_epd_batches_encoder_and_pair_staffing_with_overlapping_empty_dec
     let _ = lists3.decide(
         engine,
         Some(&clear),
-        Instant::now(),
+        now(),
         &mut masked2,
         EncodeItems::default(),
         &mut placed,
@@ -1258,7 +1260,8 @@ async fn panic_in_later_pool_rebind_still_flushes_earlier_pool_wake() {
             (e_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
         ])
     };
-    engine.admitted_loads(&snap(9), Instant::now());
+    let now = || tokio::time::Instant::now().into_std();
+    engine.admitted_loads(&snap(9), now());
 
     let p1 = PublishedList::new(Arc::from([Arc::clone(&p1_w)]));
     let d1 = PublishedList::new(Arc::from([Arc::clone(&d1_w)]));
@@ -1291,6 +1294,7 @@ async fn panic_in_later_pool_rebind_still_flushes_earlier_pool_wake() {
     let p2 = PublishedList::new(Arc::from([Arc::clone(&p1_w)]));
     let d2 = PublishedList::new(Arc::from([make_worker(d_url, WorkerType::Decode)]));
     let e2 = PublishedList::new(Arc::from([Arc::clone(&e_w)]));
+    tokio::time::advance(Duration::from_millis(1)).await;
     let asks = EncodeAsks {
         model: MODEL,
         priority: 0,
@@ -1300,7 +1304,7 @@ async fn panic_in_later_pool_rebind_still_flushes_earlier_pool_wake() {
     };
     let decode_panicked = arm_rebind_panic_on(d_url.to_owned());
     let mut placed = EncodePlaced::new();
-    let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, Instant::now);
+    let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, now);
     admission::on_rebind(|_| {});
     assert!(
         decode_panicked.load(SeqCst),
@@ -1353,7 +1357,8 @@ async fn panic_in_restate_still_flushes_other_worker_reopen_wake() {
             (e0_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
         ])
     };
-    engine.admitted_loads(&snap(9), Instant::now());
+    let now = || tokio::time::Instant::now().into_std();
+    engine.admitted_loads(&snap(9), now());
 
     let p_list1 = PublishedList::new(Arc::from([Arc::clone(&p0), Arc::clone(&p1_w)]));
     let d_list1 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
@@ -1386,6 +1391,7 @@ async fn panic_in_restate_still_flushes_other_worker_reopen_wake() {
     let p_list2 = PublishedList::new(Arc::from([Arc::clone(&p0), Arc::clone(&p1_w)]));
     let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
     let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
+    tokio::time::advance(Duration::from_millis(1)).await;
     let asks = EncodeAsks {
         model: MODEL,
         priority: 0,
@@ -1395,7 +1401,7 @@ async fn panic_in_restate_still_flushes_other_worker_reopen_wake() {
     };
     admission::at_the_put_out_look(|| panic!("simulated routing_state panic"));
     let mut placed = EncodePlaced::new();
-    let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, Instant::now);
+    let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, now);
     admission::at_the_put_out_look(|| {});
     assert!(
         matches!(res, Err(DecisionRefused::Faulted)),
@@ -1450,7 +1456,8 @@ async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep
                 (e0_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
             ])
         };
-        engine.admitted_loads(&snap(9, 9), Instant::now());
+        let now = || tokio::time::Instant::now().into_std();
+        engine.admitted_loads(&snap(9, 9), now());
 
         let p_list1 = PublishedList::new(Arc::from([
             Arc::clone(&prefills[0]),
@@ -1486,6 +1493,7 @@ async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep
         let p_list2 = PublishedList::new(Arc::from([Arc::clone(&prefills[other])]));
         let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
         let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
+        tokio::time::advance(Duration::from_millis(1)).await;
         let idle = if other == 0 { snap(0, 9) } else { snap(9, 0) };
         let asks = EncodeAsks {
             model: MODEL,
@@ -1494,18 +1502,18 @@ async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep
             lists: epd_lists(&p_list2, &d_list2, &e_list2, &classes1),
             loads: Some(idle),
         };
-        let now = Instant::now();
+        let decided_at = now();
         masks[panicker].store(PANIC_ROUTING_STATE, SeqCst);
         let mut placed = EncodePlaced::new();
         let (decided, later) = engine
-            .decide_encode_at(&asks, EncodeItems::default(), &mut placed, || now)
+            .decide_encode_at(&asks, EncodeItems::default(), &mut placed, || decided_at)
             .expect("fresh EPD join isolates routing_state panic on other registered worker");
         assert!(
             matches!(decided.decision, Decision::Pick(_)),
             "panicker={panicker}: fresh EPD join must pick: {:?}",
             decided.decision
         );
-        let guard = DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, now);
+        let guard = DecisionGuard::holding(engine, GatewayId::LOCAL, decided, later, decided_at);
         assert_eq!(
             engine.upkeep_faults(),
             1,
@@ -1766,7 +1774,8 @@ async fn panic_in_later_pool_rebind_contains_retired_prefill_drop_panic_without_
             (e_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
         ])
     };
-    engine.admitted_loads(&snap(9), Instant::now());
+    let now = || tokio::time::Instant::now().into_std();
+    engine.admitted_loads(&snap(9), now());
 
     let p1 = PublishedList::new(Arc::from([Arc::clone(&p1_w)]));
     let d1 = PublishedList::new(Arc::from([Arc::clone(&d1_w)]));
@@ -1803,6 +1812,7 @@ async fn panic_in_later_pool_rebind_contains_retired_prefill_drop_panic_without_
     let p2 = PublishedList::new(Arc::from([make_worker(p_url, WorkerType::Prefill)]));
     let d2 = PublishedList::new(Arc::from([make_worker(d_url, WorkerType::Decode)]));
     let e2 = PublishedList::new(Arc::from([Arc::clone(&e_w)]));
+    tokio::time::advance(Duration::from_millis(1)).await;
     let asks = EncodeAsks {
         model: MODEL,
         priority: 0,
@@ -1812,7 +1822,7 @@ async fn panic_in_later_pool_rebind_contains_retired_prefill_drop_panic_without_
     };
     let decode_panicked = arm_rebind_panic_on(d_url.to_owned());
     let mut placed = EncodePlaced::new();
-    let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, Instant::now);
+    let res = engine.decide_encode_at(&asks, EncodeItems::default(), &mut placed, now);
     admission::on_rebind(|_| {});
     armed.store(false, SeqCst);
 
@@ -3222,9 +3232,10 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
                 (eb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
             ])
         };
+        let now = || tokio::time::Instant::now().into_std();
         let busy = snap(9);
         if has_older_latest {
-            engine.admitted_loads(&busy, Instant::now());
+            engine.admitted_loads(&busy, now());
         }
 
         let pa_list = PublishedList::new(Arc::from([Arc::clone(&pa)]));
@@ -3239,7 +3250,7 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
             loads: Some(busy),
         };
         let (dec_a, _) = engine
-            .decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, Instant::now)
+            .decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, now)
             .expect("model-a queues behind overloaded pa");
         let Decision::Queue(queue_a) = dec_a.decision else {
             panic!(
@@ -3271,7 +3282,7 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
             lists: epd_lists(&pb_list, &db_list, &eb_list, &classes),
             loads: Some(idle),
         };
-        let now_b = Instant::now();
+        let now_b = now();
         pa_mask.store(PANIC_URL, SeqCst);
         let (dec_b, later_b) = engine
             .decide_encode_at(&asks_b, EncodeItems::default(), &mut placed, || now_b)
@@ -3294,7 +3305,7 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
         assert!(pool_asked(engine, &db_list, 1));
         assert!(pool_asked(engine, &eb_list, LoadLimits::ENCODERS));
 
-        engine.sweep(Instant::now());
+        engine.sweep(now());
         tokio::select! {
             biased;
             turn = &mut turn_a => panic!("ticket woke while pa.url() still panicked: {turn:?}"),
@@ -3302,7 +3313,7 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
         }
 
         pa_mask.store(0, SeqCst);
-        engine.sweep(Instant::now());
+        engine.sweep(now());
         assert_eq!(engine.faults(), 0);
         tokio::select! {
             biased;
@@ -3519,6 +3530,7 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
             (eb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
         ])
     };
+    let now = || tokio::time::Instant::now().into_std();
     let pa_list = PublishedList::new(Arc::from([Arc::clone(&pa)]));
     let da_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
     let ea_list = PublishedList::new(Arc::from([Arc::clone(&ea)]));
@@ -3531,7 +3543,7 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
         loads: Some(snap(9)),
     };
     let (dec_a, _) = engine
-        .decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, Instant::now)
+        .decide_encode_at(&asks_a, EncodeItems::default(), &mut placed, now)
         .expect("model-a queues behind overloaded pa");
     let Decision::Queue(queue_a) = dec_a.decision else {
         panic!(
@@ -3559,7 +3571,7 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
         lists: epd_lists(&pb_list, &db_list, &eb_list, &classes),
         loads: Some(idle),
     };
-    let now_b = Instant::now();
+    let now_b = now();
     pa_mask.store(PANIC_URL, SeqCst);
     let (dec_b, later_b) = engine
         .decide_encode_at(&asks_b, EncodeItems::default(), &mut placed, || now_b)
@@ -3580,7 +3592,7 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
     );
 
     pa_mask.store(PANIC_ROUTING_STATE, SeqCst);
-    engine.sweep(Instant::now());
+    engine.sweep(now());
     assert_eq!(
         idle_weak.strong_count(),
         0,
@@ -3598,7 +3610,7 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
         pb_url.to_owned(),
         one_rank_load_reqs_only(0, 0.0, 0.0),
     )]);
-    engine.admitted_loads(&b_only, Instant::now());
+    engine.admitted_loads(&b_only, now());
     tokio::select! {
         biased;
         turn = &mut turn_a => assert_eq!(turn, Turn::Now),

@@ -77,7 +77,7 @@ fn run_bounded(what: &'static str, body: impl FnOnce() + Send + 'static) {
     }
 }
 
-fn block_in_thread<F>(what: &'static str, make: impl FnOnce() -> F + Send + 'static)
+pub(super) fn block_in_thread<F>(what: &'static str, make: impl FnOnce() -> F + Send + 'static)
 where
     F: Future<Output = ()>,
 {

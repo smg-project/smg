@@ -378,3 +378,27 @@ fn reached_profiles_covers_direct_shadow_canary_override_and_empty_bindings() {
     .expect("spec parses");
     assert!(with_override.reached_profiles()("alt"));
 }
+
+#[test]
+fn gateway_reserved_headers_match_named_and_prefixed_entries() {
+    for reserved in [
+        "x-request-id",
+        "request-id",
+        "traceparent",
+        "tracestate",
+        "x-smg-error-code",
+        "X-SMG-Custom",
+        "access-control-allow-origin",
+    ] {
+        assert!(RefusalSpec::is_gateway_reserved(reserved), "{reserved}");
+    }
+    for allowed in [
+        "x-busy",
+        "x-request-id-extra",
+        "request-id-extra",
+        "x-smg",
+        "access-control",
+    ] {
+        assert!(!RefusalSpec::is_gateway_reserved(allowed), "{allowed}");
+    }
+}
