@@ -267,7 +267,10 @@ fn extract_buffered_usage_and_multi(route: &str, body: &[u8]) -> (Option<Reporte
         let Some((counts, choices)) = chat_body_usage_and_choices(body) else {
             return (None, false);
         };
-        return (parse_route_usage(route, &counts), choices.is_multi());
+        return (
+            parse_route_usage(route, &counts),
+            choices.is_multi() || choices.invalid,
+        );
     }
     let Some(counts) = body_usage(body) else {
         return (None, false);
@@ -1294,7 +1297,7 @@ impl SseUsageTracker {
             self.event_data.clear();
             if let Some(scan) = self.frame.take() {
                 self.multi_sequence |= scan.placed;
-                if scan.broken && self.route == GENERATE_ROUTE {
+                if (scan.broken || !scan.closed) && self.route == GENERATE_ROUTE {
                     self.ambiguous_multi = true;
                 }
                 if let Some((placed, prompt, completion, cached)) = scan.end() {
@@ -1344,7 +1347,10 @@ impl SseUsageTracker {
             CHAT_COMPLETIONS_ROUTE | COMPLETIONS_ROUTE => {
                 if !*multi_sequence && !has_usage && has_nonfirst_choice_hint(data) {
                     match serde_json::from_slice::<ChoiceCheck>(data) {
-                        Ok(chunk) => *multi_sequence |= chunk.choices.is_multi(),
+                        Ok(chunk) => {
+                            *multi_sequence |= chunk.choices.is_multi();
+                            *ambiguous_multi |= chunk.choices.invalid;
+                        }
                         Err(_) => *ambiguous_multi = true,
                     }
                 }
@@ -1356,6 +1362,7 @@ impl SseUsageTracker {
                     return false;
                 };
                 *multi_sequence |= frame.choices.is_multi();
+                *ambiguous_multi |= frame.choices.invalid;
                 if let Some(Usage(Some(usage))) = frame.usage {
                     if let Some(parsed) = parse_route_usage(CHAT_COMPLETIONS_ROUTE, &usage) {
                         *latest = Some(parsed);
@@ -1543,6 +1550,7 @@ struct FrameScan {
     cached: Option<u64>,
     /// A frame holding `"finish_reason":null` is a running one.
     tail: usize,
+    running: bool,
     broken: bool,
     closed: bool,
 }
@@ -1628,7 +1636,10 @@ impl FrameScan {
                 Some(&next) if next == byte => self.tail + 1,
                 _ => 0,
             };
-            self.broken |= self.tail > b":null".len();
+            if self.tail > b":null".len() {
+                self.running = true;
+                self.tail = 0;
+            }
         }
         if let Some(count) = self.count {
             if byte.is_ascii_digit() {
@@ -1730,7 +1741,7 @@ impl FrameScan {
     }
 
     fn end(&self) -> Option<(bool, u64, u64, Option<u64>)> {
-        if self.broken || !self.closed || !self.finished {
+        if self.broken || self.running || !self.closed || !self.finished {
             return None;
         }
         Some((self.placed, self.prompt?, self.completion?, self.cached))

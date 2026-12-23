@@ -2201,3 +2201,327 @@ fn deeply_nested_choice_extension_preserves_usage_while_usage_stays_strict() {
         None
     );
 }
+
+fn latency_feedback_policy() -> PolicyRegistry {
+    use smg_grand_central::document::{AppliedSpec, PolicySpec};
+
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{"apiVersion":"smg.policy/v1","generation":1,
+            "profiles":{"p":{"score":["latency-feedback"],"pick":"best"}},
+            "bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
+    )
+    .expect("valid spec");
+    let spec = AppliedSpec::validate(&doc).expect("valid spec");
+    let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    registry.callers().read_spec(&spec);
+    registry
+}
+
+#[test]
+fn oversized_generate_running_frame_preserves_feedback_and_tracks_index() {
+    let feedback = latency_feedback_policy();
+    let limited = limiting_tokens();
+    let text = "x".repeat(MAX_SSE_USAGE_EVENT_BYTES + 64);
+    let expected = ReportedUsage {
+        input_tokens: 7,
+        output_tokens: 9,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    let compact_running = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+    );
+    let spaced_running = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+    );
+    for (label, running) in [("compact", &compact_running), ("spaced", &spaced_running)] {
+        let stream = generate_stream(&[running, GENERATE_LAST]);
+        let bytes = stream.as_bytes();
+        for cut in [bytes.len(), bytes.len() / 2] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                GENERATE_ROUTE,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                false,
+            )
+            .expect("feedback observer");
+            observer.feed(&bytes[..cut]);
+            observer.feed(&bytes[cut..]);
+            assert_eq!(
+                observer.tracker.reported(),
+                Some(expected),
+                "{label} cut={cut}"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 7 out 9",
+                "{label} cut={cut}: valid oversized running frame must preserve feedback"
+            );
+            assert!(
+                !observer.tracker.multi_sequence,
+                "{label} cut={cut}: single-sequence running frame must not set multi_sequence"
+            );
+            assert!(
+                !observer.tracker.ambiguous_multi,
+                "{label} cut={cut}: valid running frame must not set ambiguous_multi"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{label} cut={cut}: tenant billing must keep counts"
+            );
+        }
+    }
+
+    let indexed_after_compact = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}},"index":1}}"#
+    );
+    let indexed_after_spaced = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason": null,"prompt_tokens":7,"completion_tokens":1}},"index":1}}"#
+    );
+    let indexed_before_compact = format!(
+        r#"{{"index":1,"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":7,"completion_tokens":1}}}}"#
+    );
+    for (label, running) in [
+        ("indexed_after_compact", &indexed_after_compact),
+        ("indexed_after_spaced", &indexed_after_spaced),
+        ("indexed_before_compact", &indexed_before_compact),
+    ] {
+        let stream = generate_stream(&[running, GENERATE_LAST]);
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            feedback.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("feedback observer");
+        observer.feed(stream.as_bytes());
+        assert!(
+            observer.tracker.multi_sequence,
+            "{label}: oversized running frame with index must mark multi_sequence"
+        );
+        assert!(
+            !observer.tracker.ambiguous_multi,
+            "{label}: valid indexed running frame must not mark ambiguous_multi"
+        );
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200",
+            "{label}: indexed running frame must withhold feedback"
+        );
+        assert_eq!(
+            observer.tracker.finish_clean(),
+            UsageOutcome::Reported(expected),
+            "{label}: tenant billing must keep counts"
+        );
+    }
+
+    let truncated = format!(r#"{{"text":"{text}","meta_info":{{"finish_reason":null"#);
+    let bad_count = format!(
+        r#"{{"text":"{text}","meta_info":{{"finish_reason":null,"prompt_tokens":"bad","completion_tokens":1}}}}"#
+    );
+    for (label, malformed) in [("truncated", &truncated), ("bad_count", &bad_count)] {
+        let stream = generate_stream(&[malformed, GENERATE_LAST]);
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            feedback.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("feedback observer");
+        observer.feed(stream.as_bytes());
+        assert!(
+            observer.tracker.ambiguous_multi,
+            "{label}: malformed oversized frame must mark ambiguous_multi"
+        );
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200",
+            "{label}: malformed oversized frame must withhold feedback"
+        );
+
+        let (heard, guard, end) = heard_request();
+        let mut observer = StreamUsageObserver::for_stream(
+            None,
+            GENERATE_ROUTE,
+            &end,
+            limited.callers(),
+            CachedPart::Stated,
+            false,
+        )
+        .expect("limited observer");
+        observer.feed(stream.as_bytes());
+        observer.state(&end);
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200 in 7 out 9",
+            "{label}: token-limit accounting must still receive valid later frame"
+        );
+    }
+}
+
+#[test]
+fn invalid_choices_metadata_withholds_feedback_but_preserves_accounting() {
+    let feedback = latency_feedback_policy();
+    let limited = limiting_tokens();
+    let expected = ReportedUsage {
+        input_tokens: 256,
+        output_tokens: 128,
+        cached_tokens: None,
+        cache_write_tokens: None,
+    };
+
+    let usage_path_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":{\"index\":1},\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":128}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let hint_path_sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n",
+        "data: {\"choices\":{\"index\":1,\"delta\":{\"content\":\"b\"}}}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":128}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let buffered_body =
+        br#"{"choices":{"index":1},"usage":{"prompt_tokens":256,"completion_tokens":128}}"#;
+
+    for route in [CHAT_COMPLETIONS_ROUTE, COMPLETIONS_ROUTE] {
+        for (label, sse, asked) in [
+            ("usage_path_unasked", usage_path_sse, false),
+            ("usage_path_asked", usage_path_sse, true),
+            ("hint_path_unasked", hint_path_sse, false),
+        ] {
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                feedback.callers(),
+                CachedPart::Stated,
+                asked,
+            )
+            .expect("feedback observer");
+            let read = read_through(&mut observer, [sse]);
+            assert_eq!(
+                String::from_utf8_lossy(&read),
+                sse,
+                "{route} {label}: non-array choices event must pass through"
+            );
+            assert_eq!(
+                observer.tracker.reported(),
+                Some(expected),
+                "{route} {label}: reported usage must be preserved"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200",
+                "{route} {label}: invalid choices must withhold latency feedback"
+            );
+            assert!(
+                observer.tracker.ambiguous_multi,
+                "{route} {label}: invalid choices must set ambiguous_multi"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{route} {label}: tenant billing must keep usage"
+            );
+
+            let (heard, guard, end) = heard_request();
+            let mut observer = StreamUsageObserver::for_stream(
+                None,
+                route,
+                &end,
+                limited.callers(),
+                CachedPart::Stated,
+                asked,
+            )
+            .expect("limited observer");
+            let read = read_through(&mut observer, [sse]);
+            assert_eq!(
+                String::from_utf8_lossy(&read),
+                sse,
+                "{route} {label} limited: passthrough must be preserved"
+            );
+            observer.state(&end);
+            end.report(200, || true);
+            drop((end, guard));
+            assert_eq!(
+                last_heard(&heard),
+                "completed Ok 200 in 256 out 128",
+                "{route} {label}: token-limit accounting must keep usage"
+            );
+            assert_eq!(
+                observer.tracker.finish_clean(),
+                UsageOutcome::Reported(expected),
+                "{route} {label} limited: tenant billing must keep usage"
+            );
+        }
+
+        assert_eq!(
+            extract_buffered_usage(route, buffered_body),
+            Some(expected),
+            "{route} buffered: usage extraction must be preserved"
+        );
+
+        let (heard, guard, end) = heard_request();
+        read_whole(
+            route,
+            buffered_body,
+            None,
+            &end,
+            feedback.callers(),
+            None,
+            CachedPart::Stated,
+        );
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200",
+            "{route} buffered: invalid choices must withhold latency feedback"
+        );
+
+        let (heard, guard, end) = heard_request();
+        read_whole(
+            route,
+            buffered_body,
+            None,
+            &end,
+            limited.callers(),
+            None,
+            CachedPart::Stated,
+        );
+        end.report(200, || true);
+        drop((end, guard));
+        assert_eq!(
+            last_heard(&heard),
+            "completed Ok 200 in 256 out 128",
+            "{route} buffered: token-limit accounting must keep usage"
+        );
+    }
+}
