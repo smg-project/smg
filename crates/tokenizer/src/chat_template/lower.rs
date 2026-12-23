@@ -1,12 +1,11 @@
-//! AST-verified, fail-closed load-time materialization of loop-indexed
-//! slices of `messages`.
+//! AST-verified, fail-closed load-time materialization of loop-indexed slices
+//! of `messages`.
 //!
-//! Binding rule: once a slice `set v = messages[a:b]` is bound, `v` keeps it
-//! for the rest of the render — `v` has one top-level slice binding, every
-//! other binding of `v` is a top-level `set v = messages` either before it or
-//! in the false arm of an `if` whose true arm holds it, every read of `v` is a
-//! whitelisted slice use, and `v` is loop-indexed after its slice binding or
-//! inside a macro body (macros defined and called before the binding still count).
+//! Binding rule: once `set v = messages[a:b]` is bound, `v` keeps it for the
+//! render — one top-level slice binding per name; every other binding is a
+//! top-level `set v = messages` before it or in the false arm of an `if` whose
+//! true arm holds it; all reads are whitelisted; `v` is loop-indexed after its
+//! slice binding or in a macro body (pre-binding macro calls still count).
 
 use std::collections::{HashMap, HashSet};
 
