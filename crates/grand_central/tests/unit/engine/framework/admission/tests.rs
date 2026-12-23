@@ -24,7 +24,7 @@ use smg_worker::{
 
 use super::{
     booked::Key, percent_of, AdmissionCount, AdmissionResult, Admitted, BandEntries, Hold, Judged,
-    LoadLimitRule, LoadLimits, OwnLimit, Part, TicketEnd, DECODES, ENDS, FIRST,
+    LoadLimitRule, LoadLimits, OwnLimit, Part, TicketEnd, DECODES, ENDS, FIRST, SHARE_ISOLATED,
 };
 use crate::{
     engine::{
@@ -3741,6 +3741,7 @@ type JoinStep = Box<dyn Fn(&dyn Worker)>;
 thread_local! {
     static AT_THE_JOIN: RefCell<Option<JoinStep>> = const { RefCell::new(None) };
     static SENDER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REBIND_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
@@ -3755,6 +3756,10 @@ pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
 
 pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+pub(super) fn count_rebind_scan() {
+    REBIND_SCANS.with(|count| count.set(count.get() + 1));
 }
 
 struct JoinHookGuard;
@@ -3774,6 +3779,12 @@ fn sender_probes(f: impl FnOnce()) -> usize {
     SENDER_PROBES.with(|count| count.set(0));
     f();
     SENDER_PROBES.with(std::cell::Cell::get)
+}
+
+fn rebind_scans(f: impl FnOnce()) -> usize {
+    REBIND_SCANS.with(|count| count.set(0));
+    f();
+    REBIND_SCANS.with(std::cell::Cell::get)
 }
 
 #[test]

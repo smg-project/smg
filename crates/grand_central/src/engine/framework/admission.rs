@@ -2948,10 +2948,14 @@ fn commit_rebind(
     }
     update_expiry(expiries, key, old_valid, 0);
     let old = std::mem::replace(held, incoming);
+    debug_assert_eq!(old.of.len(), held.of.len());
     let mut reopened = false;
-    for member in old.of {
-        reopened |=
-            member.since.load.over.load(SeqCst) & (NOT_READY | SHARE_ISOLATED | OVER_MASK) != 0;
+    for (member, next) in old.of.into_iter().zip(&held.of) {
+        let over = member.since.load.over.load(SeqCst);
+        if old.rebind_failed || over & SHARE_ISOLATED != 0 {
+            next.since.load.over.fetch_or(SHARE_ISOLATED, SeqCst);
+        }
+        reopened |= over & (NOT_READY | SHARE_ISOLATED | OVER_MASK) != 0;
         member.since.gone();
     }
     (old.worker, reopened)
@@ -4128,9 +4132,14 @@ impl Admitted {
                         }
                     }
                 }
+                if !held.in_a_pool() {
+                    continue;
+                }
                 if !named.contains(&(*key, held.object())) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
+                        #[cfg(test)]
+                        tests::count_rebind_scan();
                         let (at, _) = keys.iter().find(|(_, named)| named == key)?;
                         list.get(*at as usize)
                     });
