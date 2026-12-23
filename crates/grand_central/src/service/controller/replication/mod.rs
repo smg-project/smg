@@ -69,6 +69,7 @@ const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
 const RATE_LIMIT_DELTAS: &str = "x-smg-rate-limit-deltas";
 const RATE_LIMIT_FALLBACKS: &str = "x-smg-rate-limit-fallbacks";
+const SNAPSHOT_GENERATION: &str = "x-smg-snapshot-generation";
 const TAKE_VERIFIED: &str = "x-smg-take-verified";
 
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
@@ -262,6 +263,7 @@ impl Replication {
         )?;
         feed.deltas = deltas.then_some((0, Vec::new()));
         feed.rate_limit_fallbacks = hello.rate_limit_copies && fallbacks;
+        feed.snapshot_generation = headers.get(SNAPSHOT_GENERATION).is_some_and(|v| v == "1");
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
@@ -383,10 +385,7 @@ impl Replication {
                 // The number is read before the document, as an apply holds the door's lock
                 // across the store's entry and the swap.
                 let number = self.store.snapshot().spec().generation();
-                let document = self
-                    .documents
-                    .as_ref()
-                    .and_then(|door| door.standing_sent());
+                let document = self.documents.as_deref().map(Generations::standing_sent);
                 let full = set
                     .map(|s| self.full_for(&s, term, &clock))
                     .transpose()?
@@ -862,6 +861,7 @@ struct Feed {
     rate_limit_copies: bool,
     deltas: Option<Installed>,
     rate_limit_fallbacks: bool,
+    snapshot_generation: bool,
     copying: Option<Reservation>,
     source: Replication,
     standby: String,
@@ -917,6 +917,7 @@ impl Feed {
             rate_limit_copies: false,
             deltas: None,
             rate_limit_fallbacks: false,
+            snapshot_generation: false,
             copying: None,
             source: source.clone(),
             standby: standby.to_owned(),
@@ -1181,14 +1182,14 @@ impl Feed {
             )));
         };
         batch.head_seq = self.head();
-        let first = batch
-            .snapshot
-            .as_mut()
-            .filter(|part| part.part == 0 && !self.rate_limit_copies);
-        if let (Some(part), Some(documents)) = (first, &self.source.documents) {
-            part.generation = documents.standing_sent().map(Box::new);
-        }
-        if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
+        if let Some(part) = batch.snapshot.as_mut().filter(|part| part.part == 0) {
+            if !self.rate_limit_copies {
+                if let Some(documents) = &self.source.documents {
+                    part.generation = Some(Box::new(documents.standing_sent()));
+                }
+            }
+            part.generation
+                .take_if(|event| !self.snapshot_generation && event.document.is_none());
             self.restoring_spec = part
                 .generation
                 .as_ref()

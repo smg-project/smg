@@ -1173,16 +1173,31 @@ pub(crate) fn clear_retired_engine_stall(worker: &Arc<dyn Worker>, cause: &'stat
 }
 
 pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
+    retire_engine_stall_if(worker, None, true, cause);
+}
+
+pub(crate) fn retire_engine_stall_if(
+    worker: &Arc<dyn Worker>,
+    expected_seq: Option<u64>,
+    clear_pushed: bool,
+    cause: &'static str,
+) -> bool {
     let Some(state) = worker.runtime_state() else {
-        return;
+        return expected_seq.is_none_or(|seq| seq == 0);
     };
     let liveness = state.liveness_lock();
     if is_superseded(worker) {
-        return;
+        return false;
     }
-    state.forget_load_records();
+    if expected_seq.is_some_and(|seq| state.load_record_seq() != seq) {
+        return false;
+    }
+    if clear_pushed {
+        state.forget_load_records();
+    }
     state.set_engine_stall_reported(false, &liveness);
     clear_engine_stall_locked(worker, &state, cause);
+    true
 }
 
 pub(crate) fn retire_stream_stalls(workers: &[Arc<dyn Worker>]) {
@@ -1290,12 +1305,14 @@ fn on_load_report_on(
         ),
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
-    if let Some((state, liveness)) = state
-        .zip(liveness.as_ref())
-        .filter(|_| pushed && stall_reason_of(worker, state) != Some(StallReason::Unreachable))
-    {
-        state.note_engine_stall(engine_stalled);
-        state.set_engine_stall_reported(true, liveness);
+    if pushed {
+        if let Some((state, liveness)) = state.zip(liveness.as_ref()) {
+            state.note_pushed_load_report();
+            if stall_reason_of(worker, Some(state)) != Some(StallReason::Unreachable) {
+                state.note_engine_stall(engine_stalled);
+                state.set_engine_stall_reported(true, liveness);
+            }
+        }
     }
     match stall_reason_of(worker, state) {
         Some(StallReason::Wedged) => {

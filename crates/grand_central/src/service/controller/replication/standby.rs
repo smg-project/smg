@@ -33,7 +33,7 @@ use super::{
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
     stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_DELTAS, RATE_LIMIT_FALLBACKS,
-    RATE_LIMIT_THROUGH, TAKE_VERIFIED,
+    RATE_LIMIT_THROUGH, SNAPSHOT_GENERATION, TAKE_VERIFIED,
 };
 use crate::{
     document::spec::AppliedSpec,
@@ -47,7 +47,7 @@ use crate::{
         replication::{Log, LogPositionLost},
         with_sources,
     },
-    store::{MemoryStore, Position, StoreCheckpoint, WorkerRow},
+    store::{MemoryStore, Position, RestoredSpec, StoreCheckpoint, WorkerRow},
     worker_host::{Members, Objects},
 };
 
@@ -144,6 +144,7 @@ impl Follower {
 
     pub(super) fn report_spending(&self, place: Position, headers: &mut MetadataMap) {
         headers.insert(RATE_LIMIT_FALLBACKS, AsciiMetadataValue::from_static("1"));
+        headers.insert(SNAPSHOT_GENERATION, AsciiMetadataValue::from_static("1"));
         let spending = self.spending.lock();
         if let Some(installed) = spending
             .as_ref()
@@ -189,8 +190,8 @@ impl Follower {
         incoming: Incoming,
     ) -> Result<bool, Refused> {
         let mut spending = self.spending.lock();
-        let following = match (told, &self.generations) {
-            (Some(told), Some(generations)) => Some(generations.following(told)?),
+        let mut following = match (told, &self.generations) {
+            (Some(told), Some(generations)) => Some(generations.following_snapshot(told)?),
             _ => None,
         };
         let at = cut.at;
@@ -198,34 +199,50 @@ impl Follower {
             path: "batch.snapshot.rate_limits",
             why: "a copy without the policy it counts",
         };
+        let has_document = told.is_some_and(|event| event.document.is_some());
         let prepared = {
             let world = self.store.snapshot();
             let standing = world.spec();
             let spec = following
                 .as_ref()
                 .map_or(standing, |next| next.spec(standing));
-            let owed = spending.is_some() && (told.is_some() || !incoming.is_empty());
+            let owed = spending.is_some() && (has_document || !incoming.is_empty());
             incoming.prepare(spec, &world, owed)?
         };
-        if prepared.is_some()
-            && told.is_some_and(|event| following.is_none() || event.document.is_none())
-        {
+        if prepared.is_some() && told.is_some() && following.is_none() {
             return Err(without_policy);
         }
         let retired = self.fence.as_ref().is_some_and(|f| {
             self.log
                 .retire_lead(at.term, || f.state(Instant::now()) == (None, at.term, true))
         });
-        if !self.objects.restore_from(&self.store, cut) {
+        let restored =
+            self.objects
+                .restore_from_with(&self.store, cut, |store, cut, dropped| {
+                    if let Some(following) = &mut following {
+                        following.restore_handed(store, cut, dropped)
+                    } else {
+                        Ok(store
+                            .restore_handed(cut, dropped, RestoredSpec::None, || {
+                                if let Some(generations) = &self.generations {
+                                    generations.restored_without_generation(at.term);
+                                }
+                            })
+                            .unwrap_or(false))
+                    }
+                })?;
+        if !restored {
             return Ok(false);
         }
         if let Some(generations) = self.generations.as_deref().filter(|_| retired) {
             generations.lead_replaced(at.term);
         }
-        match (following, &self.generations) {
-            (Some(following), _) => following.land(None)?,
-            (None, Some(generations)) => generations.restored_without_generation(at.term),
-            (None, None) => {}
+        if let Some(following) = following {
+            following.finish_restored(|needs_ring| {
+                if needs_ring {
+                    self.objects.warm_rings();
+                }
+            });
         }
         let Some(progress) = spending.as_mut() else {
             return Ok(true);
@@ -1294,7 +1311,11 @@ impl Standby {
                         return self.lost(leader, at, landed, Some(why));
                     }
                     Ok(false) => return Ended::unfollowed(at, landed),
-                    Err(refused) => return sync.unread(refused, landed),
+                    Err(refused) => {
+                        self.asks.store(true, Ordering::Relaxed);
+                        self.lag.asked();
+                        return sync.unread(refused, landed);
+                    }
                 }
                 info!(
                     controller_id = %self.shared.controller_id,
