@@ -94,6 +94,7 @@ use super::{
     explain::shadow::Shadowed,
     framework::{
         admission::{booked, Admitted, AheadState, FirstPass},
+        limits::Charged,
         release, AloneAsks, AloneProfile, Apart, Canary, Engine, Issuing, ModelTakers, NotAlone,
         OwnPicker, Picker, Place, PoolWord, ShadowRows, SingleTakers,
     },
@@ -288,6 +289,7 @@ fn singles_read_holders(spec: &AppliedSpec) -> bool {
 
 #[derive(Debug)]
 pub(crate) struct PoolMembers {
+    pub(super) live: OnceLock<Arc<()>>,
     workers: Arc<[Arc<dyn Worker>]>,
     rotation: OwnWord,
     ruled_draws: OwnWord,
@@ -336,6 +338,10 @@ impl PoolMembers {
     #[must_use]
     pub fn workers(&self) -> &Arc<[Arc<dyn Worker>]> {
         &self.workers
+    }
+
+    pub(super) fn live(&self) -> &Arc<()> {
+        self.live.get_or_init(|| Arc::new(()))
     }
 
     fn ruled_draw_word(&self) -> u64 {
@@ -1333,6 +1339,7 @@ impl InProcess {
     pub(crate) fn pool_members(&self, pool: &Arc<[Arc<dyn Worker>]>) -> PoolMembers {
         let epoch = self.epochs.fetch_add(1, Ordering::Relaxed) + 1;
         PoolMembers {
+            live: OnceLock::new(),
             workers: Arc::clone(pool),
             rotation: OwnWord(AtomicU64::new(mixed(epoch) >> 32)),
             ruled_draws: OwnWord(AtomicU64::new(0)),
@@ -1868,7 +1875,8 @@ impl Loaded<'_, '_> {
                 }
                 (
                     Phase::Prefill,
-                    WorkerLists::Pair(lists) | WorkerLists::Encode(EncodeLists { pair: lists, .. }),
+                    workers @ (WorkerLists::Pair(lists)
+                    | WorkerLists::Encode(EncodeLists { pair: lists, .. })),
                 ) => {
                     let read = own.loads_read(maker);
                     let loads = read.snapshot();
@@ -1878,12 +1886,25 @@ impl Loaded<'_, '_> {
                         own.document.pair_beside,
                         PairBeside::Judges | PairBeside::Holds
                     );
-                    if let Some(limits) = (admits && own.document.sizes)
+                    let pairs = matches!(workers, WorkerLists::Pair(_));
+                    let (pair_sides, word) = match admits
                         .then(|| admitted::pair_sides(own, &lists, request.constraints.wire_modes))
                         .flatten()
-                        .and_then(|s| hold::pair_inside(own, &request.facts, s, None, loads, now))
                     {
-                        let at = (matches!(maker.workers(), WorkerLists::Pair(_)), asker);
+                        Some(s) => {
+                            match admitted::charge_unleased(own, &request.facts, pairs, asker, now)
+                            {
+                                Ok(word) => (Some(s), word),
+                                Err(answer) => return Ok((answer, None)),
+                            }
+                        }
+                        None => (None, None),
+                    };
+                    if let Some(limits) = pair_sides.filter(|_| own.document.sizes).and_then(|s| {
+                        let enc = own.pair_encoders(&workers);
+                        hold::pair_inside(own, &request.facts, (&s[..], enc), None, loads, now)
+                    }) {
+                        let at = (pairs, asker, word);
                         let by = (own, limits, hold::PAIR, now);
                         let d = hold::sized_unleased(by, &mut request, at, |o, r, f| {
                             let l: super::records::with_shadow::Lends<'_> =
@@ -1903,10 +1924,9 @@ impl Loaded<'_, '_> {
                         return Ok((d, None));
                     }
                     let unfiled = if admits {
-                        let (facts, wires) = (&request.facts, request.constraints.wire_modes);
-                        let pairs = matches!(maker.workers(), WorkerLists::Pair(_));
-                        let lent = (&lists, pairs);
-                        match own.pair_asked_first(facts, lent, wires, asker, loads, now) {
+                        let facts = &request.facts;
+                        let lent = (&lists, pair_sides, own.pair_encoders(&workers), pairs);
+                        match own.pair_asked_first(facts, lent, asker, word, loads, now) {
                             Ok(unfiled) => unfiled,
                             Err(answer) => return Ok((answer, None)),
                         }
@@ -1949,6 +1969,13 @@ impl Loaded<'_, '_> {
         })
     }
 
+    fn pair_encoders<'m>(self, lists: &WorkerLists<'m>) -> Option<LentList<'m>> {
+        let (WorkerLists::Encode(e), true) = (lists, self.document.load_limits_encoders) else {
+            return None;
+        };
+        Some(e.encoders)
+    }
+
     #[cold]
     #[inline(never)]
     #[expect(
@@ -1958,32 +1985,30 @@ impl Loaded<'_, '_> {
     fn pair_asked_first<'m>(
         self,
         facts: &super::view::RequestFacts<'_>,
-        (lists, pairs): (&pair::PairLists<'m>, bool),
-        wires: WireModes,
+        (lists, sides, encoders, pairs): (
+            &pair::PairLists<'m>,
+            Option<[&'m PoolMembers; 2]>,
+            Option<LentList<'m>>,
+            bool,
+        ),
         asker: Option<&Asker>,
+        word: Option<Charged>,
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision> {
-        let keeps = pairs && self.document.settles;
-        let word = match asker.filter(|_| keeps) {
-            Some(asker) => Some(admitted::pair_unleased_keeping(
-                self, facts, lists, wires, asker, loads, now,
-            )?),
-            None => {
-                let refused = admitted::pair_unleased(self, facts, lists, wires, asker, loads, now);
-                if let Some(refused) = refused {
-                    return Err(refused);
-                }
-                None
-            }
-        };
+        if let Some(sides) = sides {
+            let road = ((&sides[..], encoders), hold::PAIR);
+            let _ = admitted::unleased(self, facts, road, (None, true), asker, loads, now);
+        }
         let holds = pairs && self.document.pair_beside == PairBeside::Holds;
         let booking = match asker.filter(|_| holds && self.document.holds_band(facts.priority)) {
             Some(asker) => {
-                let sides = [
-                    self.members_of(lists.prefill),
-                    self.members_of(lists.decode),
-                ];
+                let sides = sides.unwrap_or_else(|| {
+                    [
+                        self.members_of(lists.prefill),
+                        self.members_of(lists.decode),
+                    ]
+                });
                 match hold::pair(self, facts, sides, None, Some(asker), loads, now) {
                     hold::Step::Go => None,
                     hold::Step::Answer(decision) => return Err(decision),
@@ -2506,6 +2531,7 @@ impl Loaded<'_, '_> {
                 &own
             }
         };
+        let encoders = self.pair_encoders(lists);
         let decided = match (request.facts.phase, lists) {
             (
                 Phase::Prefill,
@@ -2522,6 +2548,7 @@ impl Loaded<'_, '_> {
                 pair::decided(
                     self,
                     lists,
+                    encoders,
                     &mut request,
                     loads,
                     now,

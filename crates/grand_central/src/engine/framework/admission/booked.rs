@@ -925,6 +925,10 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct KeptOffer(Weak<LoadLimits>, Part, u8, i32);
+
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
@@ -1057,6 +1061,21 @@ impl Slots {
             slot.generation.store(of, SeqCst);
         } else if of < slot.generation.load(SeqCst) {
             since.load_limits.owes.1.fetch_add(1, SeqCst);
+        }
+    }
+
+    pub(super) fn reinstall(&self, slot: &Arc<BookedSlot>, of: u64, since: &Arc<Since>) {
+        let mut guard = self.map.lock();
+        let mut owner = slot.owner.lock();
+        if slot.generation.load(SeqCst) == of {
+            *owner = Some((
+                Arc::downgrade(since),
+                Arc::downgrade(&since.load_limits.owes),
+            ));
+            let live = guard.0.get(&slot.key).and_then(Weak::upgrade);
+            if !live.is_some_and(|l| l.generation.load(SeqCst) > of) {
+                guard.0.insert(slot.key.clone(), Arc::downgrade(slot));
+            }
         }
     }
 
@@ -1239,6 +1258,39 @@ impl Admitted {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn kept_offer(&self, lease: u64) -> Option<KeptOffer> {
+        let s = self.bookings.of(Key::Lease(lease)).lock();
+        let OfLease::Offered {
+            room,
+            part,
+            pools,
+            band,
+            ..
+        } = s.outs.get(&lease)?
+        else {
+            return None;
+        };
+        Some(KeptOffer(Arc::downgrade(room), *part, *pools, *band))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_offer(&self, lease: u64, offer: KeptOffer, ended: Option<Side>) {
+        let KeptOffer(room, part, pools, band) = offer;
+        if let Some(room) = room.upgrade() {
+            self.keep_out(
+                lease,
+                OfLease::Offered {
+                    room,
+                    part,
+                    pools,
+                    band,
+                    ended,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         if standing.outs.is_empty() {
@@ -1250,10 +1302,24 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn ended_side(&self, lease: u64, side: Side) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        match standing.outs.get_mut(&lease) {
-            Some(OfLease::Listed { room, listed }) => room.sent_listed(listed, side, None),
-            Some(OfLease::Offered { ended, .. }) => *ended = Some(side),
-            None => {}
+        if standing.outs.is_empty() {
+            return;
+        }
+        let Entry::Occupied(mut entry) = standing.outs.entry(lease) else {
+            return;
+        };
+        match entry.get_mut() {
+            OfLease::Listed { room, listed } => {
+                room.sent_listed(listed, side, None);
+            }
+            OfLease::Offered { ended, .. } if matches!(side, Side::Prefill | Side::Decode) => {
+                if ended.is_some_and(|first| first != side) {
+                    entry.remove();
+                } else {
+                    *ended = Some(side);
+                }
+            }
+            OfLease::Offered { .. } => {}
         }
     }
 

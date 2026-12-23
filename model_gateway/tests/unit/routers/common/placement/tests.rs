@@ -4016,7 +4016,11 @@ pub(crate) fn engine_on(policies: &PolicyRegistry, spec: AppliedSpec) {
     policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
 }
 
-fn lending_engine_on(policies: &PolicyRegistry, document: &PolicySpec, registry: &WorkerRegistry) {
+pub(crate) fn lending_engine_on(
+    policies: &PolicyRegistry,
+    document: &PolicySpec,
+    registry: &WorkerRegistry,
+) {
     use crate::policies::EngineCaches;
 
     let spec = AppliedSpec::validate(document).expect("a valid document");
@@ -6725,6 +6729,227 @@ fn a_request_the_engine_places_observes_its_match_ratio() {
 }
 
 #[test]
+fn a_request_the_engine_places_records_selection_branch_and_outcome() {
+    use kv_index::{compute_content_hash, SequenceHash, StoredBlock};
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::{
+        config::{PowerOfTwoLoadMetric, RouterConfig, RoutingKeyOverrideConfig},
+        policies::{
+            kv_index::{
+                event_monitor::KvEventMonitor,
+                index_backend::{KvIndex, WorkerBlocks},
+            },
+            EngineCaches,
+        },
+    };
+
+    const BRANCH: &str = "smg_cache_aware_policy_branch_total";
+    const DECISION: &str = "smg_selection_decisions_total";
+
+    let lines_of = |rendered: &str, prefix: &str| -> Vec<String> {
+        let mut lines: Vec<String> = rendered
+            .lines()
+            .filter(|line| line.starts_with(prefix))
+            .map(str::to_owned)
+            .collect();
+        lines.sort_unstable();
+        lines
+    };
+
+    let text = "the words of one prompt, said twice. ".repeat(8);
+    let tokens: Vec<u32> = (0..512).collect();
+    for inputs in [
+        PlacementInputs {
+            text: Some(&text),
+            ..Default::default()
+        },
+        PlacementInputs {
+            tokens: Some(&tokens),
+            ..Default::default()
+        },
+    ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let registry = http_registry(&["http://h:1", "http://h:2", "http://h:3"]);
+        let settings = RouterConfig {
+            policy: PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+            ..Default::default()
+        };
+        let policies = PolicyRegistry::for_engine(
+            settings.policy.clone(),
+            settings.routing_key_override.clone(),
+        );
+        let document = settings.policy_document().expect("the settings' document");
+        lending_engine_on(&policies, &document, &registry);
+        let went_back = metrics::with_local_recorder(&recorder, || {
+            let first = pick(&registry, &policies, inputs);
+            pick(&registry, &policies, inputs).url() == first.url()
+        });
+        assert!(went_back);
+        let rendered = handle.render();
+        assert_eq!(
+            lines_of(&rendered, BRANCH),
+            [
+                r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 1"#,
+                r#"smg_cache_aware_policy_branch_total{selection="engine",branch="tree_match"} 1"#,
+            ],
+            "{rendered}"
+        );
+        assert_eq!(
+            lines_of(&rendered, DECISION),
+            [
+                r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+                r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+            ],
+            "{rendered}"
+        );
+    }
+
+    let event_recorder = PrometheusBuilder::new().build_recorder();
+    let event_handle = event_recorder.handle();
+    let registry = http_registry(&["http://ev:1", "http://ev:2"]);
+    let policies = PolicyRegistry::for_engine(
+        PolicyConfig::cache_aware(0.5, 32, 1.1, 0, 4096),
+        RoutingKeyOverrideConfig::default(),
+    );
+    let document = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    let spec = AppliedSpec::validate(&document).expect("valid spec");
+    let monitor = Arc::new(KvEventMonitor::new());
+    let indexer = Arc::new(KvIndex::chain());
+    let cached: Vec<u32> = (1..=64).collect();
+    let novel: Vec<u32> = (1001..=1064).collect();
+    let worker_id = indexer.intern_worker("http://ev:1").expect("interned");
+    let blocks: Vec<StoredBlock> = cached
+        .chunks(16)
+        .enumerate()
+        .map(|(i, chunk)| StoredBlock {
+            seq_hash: SequenceHash(i as u64 + 1),
+            content_hash: compute_content_hash(chunk),
+        })
+        .collect();
+    indexer
+        .apply_stored(worker_id, &blocks, None, &mut WorkerBlocks::default())
+        .expect("applied");
+    monitor.indexers.insert(MODEL.to_owned(), indexer);
+    monitor.set_block_size(MODEL, 16);
+    let engine = InProcess::new(spec);
+    let caches = EngineCaches::of(Some(monitor), policies.lent_cell(), false).expect("caches");
+    engine.affinity().set_indexes(Arc::new(caches));
+    policies.set_engine(Box::leak(Box::new(engine)));
+    metrics::with_local_recorder(&event_recorder, || {
+        let hit = pick(
+            &registry,
+            &policies,
+            PlacementInputs {
+                tokens: Some(&cached),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hit.url(), "http://ev:1");
+        let _ = pick(
+            &registry,
+            &policies,
+            PlacementInputs {
+                tokens: Some(&novel),
+                ..Default::default()
+            },
+        );
+    });
+    let event_rendered = event_handle.render();
+    assert_eq!(
+        lines_of(&event_rendered, BRANCH),
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_hit"} 1"#,
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="event_miss"} 1"#,
+        ],
+        "{event_rendered}"
+    );
+    assert_eq!(
+        lines_of(&event_rendered, DECISION),
+        [
+            r#"smg_selection_decisions_total{selection="engine",outcome="deepest_holder"} 1"#,
+            r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 1"#,
+        ],
+        "{event_rendered}"
+    );
+
+    let p2_recorder = PrometheusBuilder::new().build_recorder();
+    let p2_handle = p2_recorder.handle();
+    let p2_registry = http_registry(&["http://p2:1", "http://p2:2"]);
+    let p2_settings = RouterConfig {
+        policy: PolicyConfig::PowerOfTwo {
+            load_metric: PowerOfTwoLoadMetric::default(),
+        },
+        ..Default::default()
+    };
+    let p2_policies = PolicyRegistry::for_engine(
+        p2_settings.policy.clone(),
+        RoutingKeyOverrideConfig::default(),
+    );
+    let p2_doc = p2_settings.policy_document().expect("p2 document");
+    lending_engine_on(&p2_policies, &p2_doc, &p2_registry);
+    metrics::with_local_recorder(&p2_recorder, || {
+        let _ = pick(
+            &p2_registry,
+            &p2_policies,
+            PlacementInputs {
+                tokens: Some(&tokens),
+                ..Default::default()
+            },
+        );
+    });
+    let p2_rendered = p2_handle.render();
+    assert_eq!(lines_of(&p2_rendered, BRANCH), Vec::<String>::new());
+    assert_eq!(lines_of(&p2_rendered, DECISION), Vec::<String>::new());
+
+    let custom_recorder = PrometheusBuilder::new().build_recorder();
+    let custom_handle = custom_recorder.handle();
+    let custom_registry = http_registry(&["http://c:1", "http://c:2"]);
+    for custom_name in ["custom_alpha", "custom_beta"] {
+        let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware");
+        let prof = doc.profiles.remove("cache_aware").expect("profile");
+        doc.profiles.insert(custom_name.to_owned(), prof);
+        doc.bindings[0].profile = Some(custom_name.into());
+        let policies = PolicyRegistry::for_engine(
+            PolicyConfig::RoundRobin,
+            RoutingKeyOverrideConfig::default(),
+        );
+        lending_engine_on(&policies, &doc, &custom_registry);
+        metrics::with_local_recorder(&custom_recorder, || {
+            let _ = pick(
+                &custom_registry,
+                &policies,
+                PlacementInputs {
+                    tokens: Some(&tokens),
+                    ..Default::default()
+                },
+            );
+        });
+    }
+    let custom_rendered = custom_handle.render();
+    let custom_branches = lines_of(&custom_rendered, BRANCH);
+    let custom_decisions = lines_of(&custom_rendered, DECISION);
+    assert!(
+        !custom_branches
+            .iter()
+            .chain(&custom_decisions)
+            .any(|line| line.contains("custom_")),
+        "{custom_rendered}"
+    );
+    assert_eq!(
+        custom_branches,
+        [
+            r#"smg_cache_aware_policy_branch_total{selection="engine",branch="expected_wait_fallback"} 2"#
+        ]
+    );
+    assert_eq!(
+        custom_decisions,
+        [r#"smg_selection_decisions_total{selection="engine",outcome="miss"} 2"#]
+    );
+}
+
+#[test]
 fn a_pair_the_engine_places_observes_its_prefills_match_ratio_once() {
     use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 
@@ -7111,6 +7336,65 @@ async fn a_traced_single_of_the_engine_records_its_pick_under_its_profiles_label
             let nothing = serde_json::json!([]);
             assert_eq!(stated, (&serde_json::Value::Null, &nothing, &nothing));
         }
+    }
+}
+
+#[tokio::test]
+async fn a_traced_single_pick_observes_worker_state_before_selection() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let url = "http://before-selection:8000";
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    preset_on(&policies, "round_robin");
+    let pool = RoutingPool::HttpRegular;
+
+    for counted in [true, false] {
+        let registry = http_registry(&[url]);
+        let worker = registry.get_by_url(url).expect("registered");
+        let mutated_during_pick = AtomicBool::new(false);
+        let mutates = |candidate: &dyn Worker| {
+            if !mutated_during_pick.swap(true, Ordering::Relaxed) {
+                candidate.increment_load();
+            }
+            true
+        };
+        let inputs = PlacementInputs {
+            candidate_filter: Some(&mutates),
+            ..Default::default()
+        };
+        let rows = cache_trace::scope(true, async {
+            let picked = if counted {
+                select_single(
+                    &registry,
+                    &policies,
+                    MODEL,
+                    pool,
+                    None,
+                    inputs,
+                    Stated::nothing,
+                )
+            } else {
+                OwnPlacer(policies.engine())
+                    .select_single_uncounted(
+                        &registry,
+                        &policies,
+                        MODEL,
+                        pool,
+                        inputs,
+                        Stated::nothing,
+                        None,
+                    )
+                    .expect("engine places uncounted request")
+            };
+            assert!(picked.is_ok(), "worker passes candidate filter");
+            cache_trace::captured_selections()
+        })
+        .await;
+        assert!(mutated_during_pick.load(Ordering::Relaxed));
+        assert_eq!(worker.load(), 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["load_observation_phase"], "before_selection");
+        assert_eq!(rows[0]["candidates"][0]["load"], 0);
     }
 }
 
