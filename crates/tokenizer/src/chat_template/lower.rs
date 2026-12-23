@@ -566,6 +566,8 @@ mod tests {
             "((messages) ) [1:]",
             "(messages)(1)",
             "(messages) [0]",
+            "messages([1:])",
+            "messages ( [0] : x )",
             "messages[messages[messages[]:]:]",
         ] {
             assert_eq!(
@@ -575,7 +577,7 @@ mod tests {
             );
         }
 
-        let alphabet = ["messages", "[", "]", ":", ")", " ", "\n", "a"];
+        let alphabet = ["messages", "[", "]", ":", "(", ")", " ", "\n", "a"];
         let mut buf = String::with_capacity(256);
         for seed in 0..200_000u64 {
             let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA24B_AED4_963E_E407;
@@ -688,6 +690,8 @@ mod tests {
         for non_slice in [
             "{%- set x = (messages)(1) -%}{{ {'k': 1} }}",
             "{%- set x = (messages) [0] -%}{{ {'k': 1} }}",
+            "{%- set x = messages([1:]) -%}",
+            "{%- set x = messages ( [0] : x ) -%}",
         ] {
             PARSE_CALLS.with(|c| c.set(0));
             AST_WALKS.with(|c| c.set(0));
