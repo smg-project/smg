@@ -555,13 +555,14 @@ fn reading_structured_requests_through_the_entry_check() {
             content: MessageContent::Parts(parts),
             ..
         } if matches!(parts.as_slice(), [ContentPart::Text { .. }, ContentPart::ImageUrl { .. }])
+            && parts.capacity() == parts.len()
     ));
     assert!(matches!(
         &chat_req.messages[1],
         ChatMessage::Assistant {
             tool_calls: Some(calls),
             ..
-        } if calls.len() == 1
+        } if calls.len() == 1 && calls.capacity() == calls.len()
     ));
     assert!(matches!(&chat_req.messages[2], ChatMessage::Tool { .. }));
     assert!(matches!(
@@ -634,7 +635,7 @@ fn reading_structured_requests_through_the_entry_check() {
         } if matches!(parts.as_slice(), [ResponseContentPart::InputText { .. }])
     ));
 
-    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
+    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 16);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
     assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 45);
 }
