@@ -1700,9 +1700,9 @@ pub enum AdmissionMode {
 #[non_exhaustive]
 pub struct LoadLimitMetric {
     /// The value's name: a field of a worker's load report (`load.`), a
-    /// count of the engine's own sends (`sent.`), or a signal the document
-    /// declares, written `signal.<name>`. A load limit names a value once.
-    /// A load limit of the `single` or `prefill` role takes `sent.in_flight`
+    /// count of the engine's own sends (`sent.`), a signal the document
+    /// declares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.
+    /// A load limit of the `single` or `prefill` role takes `candidate.in_flight`
     /// (every worker load guard the host holds on that worker, under a host
     /// that says `counting_worker_load`). `single` also takes
     /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
@@ -1817,8 +1817,10 @@ pub struct AdmissionLoadLimit {
     #[schemars(with = "CapacityOrWindow")]
     pub limit: Option<Capacity>,
     /// What is measured against the limit: one metric or more, summed as
-    /// `has-room` sums its values, whatever the order of the list. No value
-    /// of a request or of a candidate is read, and no value is named twice.
+    /// `has-room` sums its values, whatever the order of the list. Only
+    /// `candidate.in_flight` of a candidate and `request.prompt_tokens` or
+    /// `request.max_output_tokens` of a request are read, and no value is
+    /// named twice.
     #[serde(default = "AdmissionLoadLimit::no_metrics")]
     #[schemars(extend("minItems" = 1))]
     pub metrics: Vec<LoadLimitMetric>,
@@ -1828,7 +1830,7 @@ pub struct AdmissionLoadLimit {
         default = "AdmissionLoadLimit::default_reopen",
         skip_serializing_if = "AdmissionLoadLimit::reopens_by_default"
     )]
-    #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1))]
+    #[schemars(extend("minimum" = 1, "maximum" = 100, "multipleOf" = 1, "default" = 90))]
     pub reopen_at_percent: f64,
     /// The percentage kept free on each worker, a whole number from 0 to 99.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -1871,7 +1873,7 @@ impl AdmissionLoadLimit {
     /// capacity again where the document writes none.
     const REOPEN_AT_PERCENT: f64 = 90.0;
 
-    /// A flag's threshold has no headroom or reopen band.
+    /// A flag's threshold keeps no headroom and uses the default reopen mark.
     pub(crate) fn for_threshold(name: &str, limit: f64) -> Self {
         Self {
             limit: Some(Capacity::Fixed(limit)),
@@ -1879,7 +1881,7 @@ impl AdmissionLoadLimit {
                 name: name.to_owned(),
                 multiplier: LoadLimitMetric::one(),
             }],
-            reopen_at_percent: 100.0,
+            reopen_at_percent: Self::REOPEN_AT_PERCENT,
             headroom_percent: 0.0,
             pool: None,
             used: None,
@@ -1905,10 +1907,14 @@ impl AdmissionLoadLimit {
     /// worker load (`StageRegistry::counting_worker_load`). Unlike
     /// `sent.requests`, a load report does not clear it: each request
     /// counts from its guard's creation until that guard drops.
-    pub(crate) const IN_FLIGHT: &'static str = "sent.in_flight";
+    pub(crate) const IN_FLIGHT: &'static str = "candidate.in_flight";
 
     /// The worker's own running window, as a load limit's `limit`.
     pub(crate) const RUNNING_WINDOW: &'static str = "load.max_running";
+
+    pub(crate) const REQUEST_PROMPT_TOKENS: &'static str = "request.prompt_tokens";
+
+    pub(crate) const REQUEST_MAX_OUTPUT_TOKENS: &'static str = "request.max_output_tokens";
 
     const fn default_reopen() -> f64 {
         Self::REOPEN_AT_PERCENT
@@ -2064,8 +2070,9 @@ impl AdmissionRateLimit {
     }
 }
 
-/// Higher queues go first unless a ticket has starved. Within a queue, `first-fit`
-/// and `best-fit` require a ticket to fit one worker in each required role.
+/// Higher queues go first unless a ticket has starved. Under every order but `fifo`, a ticket
+/// stops being passed once it waited half of `timeout_ms`, rounded up to a whole millisecond.
+/// Within a queue, `first-fit` and `best-fit` require a ticket to fit one worker in each required role.
 /// That worker must have room under each limit that counts sends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -2075,17 +2082,15 @@ pub enum QueueOrder {
     #[default]
     Fifo,
     /// The earliest of the queue's first 32 tickets whose part fits goes.
-    /// No ticket passes a starved one.
     FirstFit,
     /// Of the candidates in the first 32 tickets, choose the one leaving the least room on
-    /// the tightest load limit. Ties go to the earliest. No ticket passes a starved one.
+    /// the tightest load limit. Ties go to the earliest.
     BestFit,
     /// Take the smallest of the queue's 32 smallest tickets, by tokens left to prefill
-    /// where a load limit counts them, otherwise by prompt tokens. Ties go to the
-    /// earliest. No ticket passes a starved one.
+    /// where a load limit counts them, otherwise by prompt tokens. Ties go to the earliest.
     SmallestFirst,
     /// Take the next tenant's earliest ticket. Requests without a tenant share a turn
-    /// in the ring. No ticket passes a starved one.
+    /// in the ring.
     TenantFair,
 }
 
@@ -2155,14 +2160,12 @@ pub struct AdmissionQueue {
     pub limit_percent: u8,
     /// After this many milliseconds, the first waiting ticket goes ahead of higher
     /// bands when a worker has room. It can use the worker's whole ceiling,
-    /// ignoring `limit_percent`. From 1 to under the queue's `timeout_ms`.
+    /// ignoring `limit_percent`. From 1 to under the queue's `timeout_ms`; optional on every order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = 1, "maximum" = MAX_ADMISSION_WAIT_MS - 1))]
     pub starvation_threshold_ms: Option<u32>,
-    /// The order of the queue's waiting tickets:
-    /// `fifo`, or `first-fit`, `best-fit`, `smallest-first` or
-    /// `tenant-fair`, each of which needs the queue's
-    /// `starvation_threshold_ms`. Left out, it is `fifo`.
+    /// The order of the queue's waiting tickets: `fifo`, `first-fit`, `best-fit`,
+    /// `smallest-first` or `tenant-fair`. Left out, it is `fifo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<QueueOrder>,
     /// Whether a request of the queue's bands that would wait may evict one
@@ -2376,7 +2379,8 @@ pub struct Admission {
     ))]
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
     /// Optional queues for an admission with load limits; when written, each
-    /// non-`encode` role under `load_limits` needs a `sent.` metric.
+    /// non-`encode` role under `load_limits` needs a `sent.` metric, or
+    /// `candidate.in_flight` on `single` or `prefill`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

@@ -532,10 +532,11 @@ impl WordArena {
         self.free_partials[table_class(slots)].push(table);
     }
 
+    /// Pairs with `partial_put`'s release so lock-free readers see slots written before `used`.
     #[inline]
     pub(super) fn partials_shape(&self, table: u32) -> (usize, usize) {
         debug_assert!(!is_inline_partial(table));
-        let header = self.word(table).load(Ordering::Relaxed);
+        let header = self.word(table).load(Ordering::Acquire);
         (header as u32 as usize, (header >> 32) as usize)
     }
 

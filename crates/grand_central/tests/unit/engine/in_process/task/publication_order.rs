@@ -57,7 +57,9 @@ fn join(own: Loaded<'_, '_>, list: &PublishedList, loads: Option<&Arc<LoadSnapsh
         ..RequestFacts::default()
     };
     let now = Instant::now().into_std();
-    assert!(own.holding_limits(&facts, &[members], loads, now).is_some());
+    assert!(own
+        .holding_limits(&facts, (&[members], None), loads, now)
+        .is_some());
 }
 
 fn capacity(engine: &InProcess) -> Vec<(u32, f64)> {
