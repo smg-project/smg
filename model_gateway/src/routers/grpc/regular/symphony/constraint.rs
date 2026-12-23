@@ -1102,8 +1102,9 @@ pub(crate) struct AutoTag {
 
 /// The request an [`AutoTag`] derives for, and the tools its tag is over.
 pub(crate) enum AutoRequest {
-    /// A chat request's, over the tools its `tool_choice` leaves callable.
-    Chat(Arc<ChatCompletionRequest>),
+    /// A chat request's, over the tools its `tool_choice` leaves callable
+    /// under the model's provider profile.
+    Chat(Arc<ChatCompletionRequest>, ProviderProfile),
     /// A Messages request's, over `tools` as the template declares them.
     Messages {
         request: Arc<CreateMessageRequest>,
@@ -1120,7 +1121,9 @@ impl AutoTag {
         vocabulary: TagVocabulary,
     ) -> Result<Option<ToolConstraint>, SymphonyError> {
         let (asks, tools) = match &self.request {
-            AutoRequest::Chat(request) => (Asks::Chat(request), request.callable_tools()),
+            AutoRequest::Chat(request, provider) => {
+                (Asks::Chat(request), request.callable_tools_for(*provider))
+            }
             AutoRequest::Messages {
                 request,
                 tools,
@@ -1154,7 +1157,7 @@ impl AutoTag {
 
     fn model(&self) -> &str {
         match &self.request {
-            AutoRequest::Chat(request) => &request.model,
+            AutoRequest::Chat(request, _) => &request.model,
             AutoRequest::Messages { request, .. } => &request.model,
         }
     }

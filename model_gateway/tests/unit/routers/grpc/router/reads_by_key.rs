@@ -61,10 +61,12 @@ async fn an_inference_pool_check_reads_no_worker_at_any_fleet_size() {
         let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
         reads.store(0, Ordering::Relaxed);
         assert!(router
-            .check_inference_pool_scope(&scoped("pool-a"), "m")
+            .pipeline
+            .check_inference_pool_scope(Some(&scoped("pool-a")), "m")
             .is_ok());
         assert!(router
-            .check_inference_pool_scope(&scoped("pool-empty"), "m")
+            .pipeline
+            .check_inference_pool_scope(Some(&scoped("pool-empty")), "m")
             .is_err());
         assert_eq!(reads.load(Ordering::Relaxed), 0, "{unscoped} unscoped");
     }
