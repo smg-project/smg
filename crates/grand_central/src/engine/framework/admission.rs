@@ -633,9 +633,12 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
 
 #[derive(Debug, Default)]
 struct Owed {
-    /// Inline wake consumed by `wake_owed` (`tickets.woken`, skipping unobservable refresh).
+    /// Wake owed to waiting tickets. Passes and placements take it too; `wake_owed` wakes
+    /// through `tickets.woken`, which skips the unobservable refresh.
     wake: AtomicBool,
-    /// Count of limits currently tracking request ends while tickets wait.
+    /// Nonzero while a request end can reopen room, which `ended_on` checks before it rejudges:
+    /// one per sized `LoadLimits` or request-term admission that takes ends, and one per
+    /// member that holds an overload mark (`moved_over`).
     ends: AtomicI32,
     /// Worker keys queued for off-path readiness restate (`Admitted::restated_readiness`).
     restate: Mutex<FxHashSet<Key>>,
