@@ -22,12 +22,16 @@ fn a_spec_counts_an_overload_fallback_once_at_selection() {
         let handle = recorder.handle();
         let select = || pick(&registry, &policies, PlacementInputs::default());
         let wedged = Some(StallReason::Wedged);
-        for (overloaded, stall) in [(true, None), (true, wedged), (false, None)] {
+        for (overloaded, stall, want_liveness) in
+            [(true, None, 0), (true, wedged, 1), (false, None, 1)]
+        {
             registry.set_worker_overloaded(worker, overloaded);
             worker.set_stall(stall);
             let selected = metrics::with_local_recorder(&recorder, select);
             assert_eq!(selected.url(), worker.url(), "{preset}");
-            assert_eq!(overload_fallbacks(&handle.render()), 1, "{preset}");
+            let rendered = handle.render();
+            assert_eq!(overload_fallbacks(&rendered), 1, "{preset}");
+            assert_eq!(liveness_fallbacks(&rendered), want_liveness, "{preset}");
         }
         assert_eq!(selections_by_policy(&handle.render()).get(preset), Some(&3));
     }
@@ -35,21 +39,38 @@ fn a_spec_counts_an_overload_fallback_once_at_selection() {
 
 #[test]
 fn a_decode_after_prefill_counts_only_the_first_accepted_overload_fallback() {
-    for (initial, accept) in [(false, true), (true, true), (false, false)] {
+    let wedged = Some(StallReason::Wedged);
+    let cases = [
+        (false, None, true, None, true, (0, 0), (1, 0)),
+        (true, None, true, None, true, (1, 0), (1, 0)),
+        (false, None, true, None, false, (0, 0), (0, 0)),
+        (false, wedged, false, wedged, true, (0, 1), (0, 1)),
+        (false, wedged, true, None, true, (0, 1), (1, 1)),
+        (false, None, false, wedged, true, (0, 0), (0, 1)),
+        (false, None, false, wedged, false, (0, 0), (0, 0)),
+    ];
+    for (first_over, first_stall, second_over, second_stall, accept, want_first, want_after) in
+        cases
+    {
         let registry = one_pair();
         let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
         let heard = hearing_pairs_on(&policies, true);
         let decode = registry.get_by_url("grpc://d:1").expect("registered");
-        registry.set_worker_overloaded(&decode, initial);
+        registry.set_worker_overloaded(&decode, first_over);
+        decode.set_stall(first_stall);
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let _guard = metrics::set_default_local_recorder(&recorder);
-        let count = || overload_fallbacks(&recorder.handle().render());
+        let counts = || {
+            let rendered = recorder.handle().render();
+            (overload_fallbacks(&rendered), liveness_fallbacks(&rendered))
+        };
         let pair = pair_from(&registry, &policies).expect("the pair");
         assert!(pair.decode.owed_behind_prefill());
-        assert_eq!(count(), u64::from(initial));
+        assert_eq!(counts(), want_first);
         drop(pair.prefill.guard(None));
         let ahead = pair.decode.ahead(None);
-        registry.set_worker_overloaded(&decode, true);
+        registry.set_worker_overloaded(&decode, second_over);
+        decode.set_stall(second_stall);
         let rule = |_: &dyn Worker| accept;
         let (moved, guard) = asked_again(&registry, &policies, Some(&rule), &pair, ahead);
         assert!(moved.is_none());
@@ -57,7 +78,7 @@ fn a_decode_after_prefill_counts_only_the_first_accepted_overload_fallback() {
         let words = heard.lock().expect("events").clone();
         let let_go = words.iter().any(|word| word.starts_with("released"));
         assert_eq!(let_go, !accept, "a declined decode is let go: {words:?}");
-        assert_eq!(count(), u64::from(initial || accept));
+        assert_eq!(counts(), want_after);
     }
 }
 
