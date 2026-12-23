@@ -1,8 +1,8 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use smg_grpc_client::common_proto::{KvEventBatch, KvSnapshotChunk};
 use smg_worker::{
-    identity::endpoint::Endpoint,
+    identity::{basic::Worker, endpoint::Endpoint},
     kv_events::apply::{apply_cleared, apply_counted, WorkerIndexState},
     metrics::writers::Metrics,
 };
@@ -20,6 +20,9 @@ use crate::policies::kv_index::{
 pub(super) struct RankTarget {
     pub(super) worker_id: u32,
     pub(super) worker_url: String,
+    /// Kept alive, never read for data: while it lives a retired URL stays retired, so the purge's
+    /// zero gauge writes do not recreate the URL's series.
+    pub(super) worker: Arc<dyn Worker>,
     pub(super) index: WorkerIndexState<WorkerBlocks>,
 }
 
@@ -33,6 +36,10 @@ pub(super) struct WorkerStreamState {
     pub(super) rank: Option<i32>,
     pub(super) saw_unranked: bool,
     pub(super) targets: Option<HashMap<i32, RankTarget>>,
+    pub(super) resync_applied: u64,
+    /// Same lifetime guard as `RankTarget::worker` for standalone rows.
+    pub(super) worker: Option<Arc<dyn Worker>>,
+    pub(super) removed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +437,25 @@ impl KvEventMonitor {
         worker_url: &str,
         reason: ResyncReason,
     ) {
+        Self::reset_worker_inner(indexer, worker_id, state, worker_url, reason.as_str());
+    }
+
+    pub(super) fn reset_worker_in_place(
+        indexer: &KvIndex,
+        worker_id: u32,
+        state: &mut WorkerStreamState,
+        worker_url: &str,
+    ) {
+        Self::reset_worker_inner(indexer, worker_id, state, worker_url, "member_joined");
+    }
+
+    fn reset_worker_inner(
+        indexer: &KvIndex,
+        worker_id: u32,
+        state: &mut WorkerStreamState,
+        worker_url: &str,
+        reason: &'static str,
+    ) {
         if let Some(targets) = &mut state.targets {
             for (&r, cursor) in &mut state.ranks {
                 let pending = cursor.pending_gap();
@@ -441,7 +467,7 @@ impl KvEventMonitor {
             state.snapshot = None;
             for t in targets.values_mut() {
                 apply_cleared(t.worker_id, indexer, &mut t.index);
-                Metrics::record_kv_event_resync(&t.worker_url, reason.as_str());
+                Metrics::record_kv_event_resync(&t.worker_url, reason);
                 Metrics::set_kv_event_degraded_ranks(&t.worker_url, 0);
                 Metrics::set_kv_index_blocks(&t.worker_url, 0);
             }
@@ -454,7 +480,7 @@ impl KvEventMonitor {
         }
         state.snapshot = None;
         Metrics::record_kv_event_missed_batches(worker_url, pending);
-        Metrics::record_kv_event_resync(worker_url, reason.as_str());
+        Metrics::record_kv_event_resync(worker_url, reason);
         Metrics::set_kv_event_degraded_ranks(worker_url, 0);
         Metrics::set_kv_index_blocks(worker_url, indexer.worker_block_count(worker_id));
     }

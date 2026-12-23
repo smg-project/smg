@@ -127,6 +127,8 @@ A spec source adds the four spec series.
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
 | `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
 | `smg_cache_aware_match_ratio` | Histogram of the chosen worker's cached prefix overlap ratio (0..1) on decile buckets under `selection="engine"`. Absent until a decision states an overlap; pairs count once for prefill. |
+| `smg_cache_aware_policy_branch_total` | Cache-aware execution branch of single named-holder picks under `selection="engine"`, by `branch`. Absent until a pick is classified. |
+| `smg_selection_decisions_total` | Cache-aware single named-holder picks under `selection="engine"`, by prefix `outcome`. Absent until a pick is classified. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
@@ -144,16 +146,16 @@ A spec source adds the four spec series.
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
-| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the five core reasons at zero. |
+| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the six core reasons at zero. |
 | `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). Active event streams seed all three at zero. |
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |
 | `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after a kept unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
 | `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
-After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
-If any rank reported work, they keep their last values.
-The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
+While that report stands, the gauges keep their last values.
+The controller drops it when the worker answers again or leaves, or on the first poll finding either the report or that work 30 seconds old.
 A rank the load report excludes (omitted by a newer poll with no push since) shows no engine load gauges and adds nothing to a gateway rollup.
 
 The `worker` label masks URL user information and drops the query and fragment.
@@ -233,7 +235,7 @@ Both kinds of `Busy` increase `smg_grand_central_decide_busy_total` without incr
 **`smg_grand_central_decide_no_decision_total`.**
 Its `document_awaited` counts the requests of a controller that holds no spec.
 
-- Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
+- Such a controller has no spec source or a first spec still awaited by its new leader.
 
 - It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
   A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
@@ -260,7 +262,7 @@ This is the family an embedded gateway publishes.
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
 
-- `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep, or the engine's read of a load report that panicked.
+- `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
 **`smg_policy_shadow_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -324,11 +326,13 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | Classic gateway | Embedded gateway | Class and plan |
 | --- | --- | --- |
 | `smg_worker_selection_total{policy}` | Same | Kept. Under the engine `policy` holds the name a single request's or a pair side's entry states in the routing evidence, or would state. See [The selection's policy label](#the-selections-policy-label). |
-| `smg_worker_overload_fallback_total` | Same | Kept. At `stage="selection"`, the gateway counts each accepted local or controller decision that names overload as the fallback reason. A prefill/decode pair counts once. |
-| `smg_worker_overload_shed_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
+| `smg_worker_overload_fallback_total` | Same | Kept (`stage="selection"`): accepted overload-lifted decisions, including encoders on liveness-lifted pairs. A pair counts at most once: its encoders and a decode picked again after its prefill add no second count. |
+| `smg_worker_liveness_fallback_total` | Same | Kept (`stage="selection"`): accepted local or controller decisions that lift liveness. A pair counts at most once: a decode picked again after its prefill adds no second count. |
+| `smg_worker_overload_shed_total` | Same | Kept. The embedded writer will use the decision's outcome. |
 | `smg_pd_admission_queued`, `smg_pd_admission_wait_seconds`, `smg_pd_admission_waits_total`, `smg_pd_admission_sheds_total`, `smg_pd_admission_window`, `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued`, `smg_pd_prefill_admission_rejections_total`, `smg_pd_prefill_admission_wait_seconds` | Same | Kept. The gateway owns admission. |
 | `smg_routing_key_source_total{source}` | Same | Kept. Under the engine a placed request counts once for each side whose sessions rule read its key as an override. Silent where a controller decides. |
-| `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
+| `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}` | Same | Kept (`selection="engine"`) for single named-holder picks. Gateway emits all three in process; controller emits the two counters. See [Selection decisions](#selection-decisions). |
+| `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
 | `smg_policy_inflight_reconciled_total{policy}` | — | Planned rename to `smg_policy_lease_expired_total{kind}`. No code writes the new name yet. |
 | `smg_cache_aware_match_ratio{selection}` | Same | Kept (`selection="engine"`). With a controller, the gateway observes its own placements and the controller observes its picks on its page. [The match ratio](#the-match-ratio) has the rules. |
 | `smg_kv_index_lookup_seconds` | — | Written by the classic `cache_aware` policy alone, at its index lookup. |
@@ -492,6 +496,24 @@ These still differ there, among others:
 - Past 65,535 tokens or bytes both counts are halved together, as often as it takes the request's to fit 16 bits.
   A count past 4,294,967,295 is cut to that number first.
 
+### Selection decisions
+
+Under the engine single named-holder cache-aware picks emit `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, and on gRPC streams `smg_selection_time_to_first_token_seconds{model,selection,outcome}`.
+
+- All three series carry `selection="engine"`, keeping cardinality bounded across presets and custom profile names.
+
+- In process the gateway records branch, outcome, and streamed time to first token from the placement's class (`InProcess::with_selection`).
+
+- Under a remote controller the controller exports `smg_cache_aware_policy_branch_total` and `smg_selection_decisions_total` on its `/metrics`.
+  The gateway records only the requests it places itself.
+
+- The controller counts at the decider's answer, so a pick the gateway gives up still counts there: late, past its dispatch deadline, dropped, or `no-target-held`.
+  Such a request, counted in `smg_policy_placed_without_controller_total`, can count on both pages.
+
+- Profiles that read no prefix affinity, such as `power_of_two` and `round_robin`, emit none of the three series.
+
+- Pair and encode prefill picks, warm-up branches, and remote-mode first-token attribution are not classified yet.
+
 ### The tree sizes
 
 `smg_cache_tree_tokens`, `smg_cache_tree_chars` and `smg_cache_tree_tenants` are kept for the trees the gateway lends the engine.
@@ -571,7 +593,7 @@ It is read from the engine at each scrape.
 
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
-- `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
+- `upkeep` is a step of the engine's upkeep that panicked, or a worker read isolated during an admission restate across upkeep, decisions, request ends, and send events (`InProcess::upkeep_faults`).
 
 - A classic gateway publishes no such family.
 
@@ -775,7 +797,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   An end that trues a request up counts no answer.
 
 - A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+  A `no-tenant` or `past-bound` count marks a request that passed on its shared fallback budget.
+  Requests that exceed either fallback budget count under `refused` or `would-refuse` with their `amount`.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
   It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
@@ -787,9 +810,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
   A limit starts at zero if it changes scope, gains its first token kind or loses its last.
 
-- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
+- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the tracked counters the limit holds now.
   A limit with `shared: true` holds one counter.
-  A per-tenant limit holds one counter per tracked tenant.
+  A per-tenant limit holds one counter per tracked tenant (up to 65,536, excluding its two fixed fallback buckets).
   Upkeep drops counters whose budgets have refilled.
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
@@ -833,7 +856,8 @@ A gateway under a controller writes none of these lines for a load limit that re
 
 It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 
-It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
+It warns once a spec for each fallback cause on a limit by tenant.
+One covers requests with no tenant, and the other covers new tenants past 65,536 tracked tenants.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
