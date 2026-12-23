@@ -14,3 +14,13 @@ decisions:
     - count: 3
       status: 503
       error_code: worker_overload_protection_shed
+    - loads:
+        busy-a: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.75 }
+      count: 2
+      status: 503
+      error_code: worker_overload_protection_shed
+    - loads:
+        busy-a: { num_running_reqs: 1, num_waiting_reqs: 0, token_usage: 0.72 }
+      count: 2
+      status: 200
+      worker: busy-a

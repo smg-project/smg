@@ -5,9 +5,12 @@ use serde_json::json;
 use tokio::{process::Command, time::sleep};
 
 use super::{
-    gateway::LOAD_READ_MS, topology::ControllerPlace, Bed, HOST, REAP_POLL, START_TIMEOUT,
+    gateway::LOAD_READ_MS, topology::ControllerPlace, Bed, Worker, HOST, REAP_POLL, START_TIMEOUT,
 };
-use crate::{cell::SPEC_FILE, files};
+use crate::{
+    cell::{Role, SPEC_FILE},
+    files,
+};
 
 const WORKERS_FILE: &str = "workers.json";
 
@@ -24,12 +27,8 @@ impl Bed {
         place: &ControllerPlace,
         deadline: Instant,
     ) -> Result<()> {
-        let urls: Vec<String> = self
-            .workers
-            .iter()
-            .map(|worker| worker.url.clone())
-            .collect();
-        self.publish_controller_workers(&urls)?;
+        let workers: Vec<&Worker> = self.workers.iter().collect();
+        self.publish_controller_workers(&workers)?;
         self.controller_place = Some(place.clone());
         self.spawn_controller(place, deadline).await
     }
@@ -38,7 +37,7 @@ impl Bed {
         let (dir, client) = (self.dir.clone(), self.client.clone());
         let program =
             (self.paths.controller.as_deref()).context("no controller program is named")?;
-        let command = controller_command(program, &dir, place);
+        let command = controller_command(program, &dir, place, self.controller_role_flag());
         self.spawn(place.name.clone(), command, &dir).await?;
         self.controller = Some(Controller {
             name: place.name.clone(),
@@ -111,9 +110,46 @@ impl Bed {
         Ok(pid)
     }
 
-    pub(super) fn publish_controller_workers(&self, urls: &[String]) -> Result<()> {
-        let workers: Vec<_> = urls.iter().map(|url| json!({ "url": url })).collect();
-        let manifest = json!({ "version": 1, "workers": workers }).to_string();
+    fn controller_role_flag(&self) -> Option<&'static str> {
+        let mut has_encode = false;
+        let mut disaggregated = false;
+        for role in self
+            .workers
+            .iter()
+            .map(Worker::role)
+            .chain(self.later.iter().map(|place| place.spec.role()))
+        {
+            if role == Role::Encode {
+                has_encode = true;
+            }
+            if role != Role::Single {
+                disaggregated = true;
+            }
+        }
+        if has_encode {
+            Some("--epd-disaggregation")
+        } else if disaggregated {
+            Some("--pd-disaggregation")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn publish_controller_workers(&self, workers: &[&Worker]) -> Result<()> {
+        let entries: Vec<_> = workers
+            .iter()
+            .map(|worker| {
+                let mut entry = json!({ "url": worker.url });
+                if worker.role() != Role::Single {
+                    entry["worker_type"] = json!(worker.role().as_str());
+                }
+                if let Some(port) = worker.place.bootstrap_port {
+                    entry["bootstrap_port"] = json!(port);
+                }
+                entry
+            })
+            .collect();
+        let manifest = json!({ "version": 1, "workers": entries }).to_string();
         files::publish(&self.dir.join(WORKERS_FILE), manifest.as_bytes())
     }
 }
@@ -137,7 +173,12 @@ fn readiness(place: &ControllerPlace) -> String {
     format!("http://{HOST}:{}/readiness", place.admin_port)
 }
 
-fn controller_command(program: &Path, dir: &Path, place: &ControllerPlace) -> Command {
+fn controller_command(
+    program: &Path,
+    dir: &Path,
+    place: &ControllerPlace,
+    role_flag: Option<&str>,
+) -> Command {
     let listen = |port: u16| format!("{HOST}:{port}");
     let mut command = Command::new(program);
     command
@@ -158,6 +199,9 @@ fn controller_command(program: &Path, dir: &Path, place: &ControllerPlace) -> Co
             "--discovery-file",
         ])
         .arg(dir.join(WORKERS_FILE));
+    if let Some(flag) = role_flag {
+        command.arg(flag);
+    }
     command
 }
 
