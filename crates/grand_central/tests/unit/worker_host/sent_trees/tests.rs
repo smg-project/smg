@@ -184,9 +184,12 @@ fn forget_workers_and_forget_all_purge_synchronously_with_optional_model_scope()
 #[test]
 fn reset_swaps_generation_and_reclaims_old_trees_off_thread() {
     let trees = SentTrees::default();
+    let spec = sized(1 << 20, u32::MAX);
     let before = trees.token_tree("m");
     filled(&before);
+    assert_eq!(trees.generation(), 0);
     trees.reset();
+    assert_eq!(trees.generation(), 1);
 
     let after = trees.token_tree("m");
     assert!(!Arc::ptr_eq(&before, &after));
@@ -195,12 +198,65 @@ fn reset_swaps_generation_and_reclaims_old_trees_off_thread() {
 
     let weak = Arc::downgrade(&before);
     drop(before);
-    let begun = Instant::now();
-    while weak.strong_count() > 0 {
-        assert!(
-            begun.elapsed() < Duration::from_secs(5),
-            "old generation was not reclaimed off-thread"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert_eq!(
+        weak.strong_count(),
+        1,
+        "detached tree stays pinned in retired until the sweep pass runs"
+    );
+    let pass = trees
+        .due(&spec, Instant::now())
+        .expect("retired tree schedules a sweep pass");
+    std::thread::spawn(move || pass.run())
+        .join()
+        .expect("sweep pass finishes");
+    assert_eq!(weak.strong_count(), 0);
+}
+
+#[test]
+fn reset_retires_trees_for_sweep_pass_and_reclaims_cached_contents_off_thread() {
+    let trees = SentTrees::default();
+    let spec = sized(1 << 20, u32::MAX);
+    let now = Instant::now();
+
+    let sole = trees.token_tree("sole");
+    filled(&sole);
+    let sole_weak = Arc::downgrade(&sole);
+    drop(sole);
+
+    let cached = trees.token_tree("cached");
+    filled(&cached);
+
+    trees.reset();
+    assert_eq!(
+        sole_weak.strong_count(),
+        1,
+        "reset must retain detached trees for the sweep worker instead of spawning or dropping inline"
+    );
+    assert_eq!(
+        cached.total_token_size(),
+        8,
+        "reset must not synchronously walk detached trees on the caller thread"
+    );
+
+    let pass = trees
+        .due(&spec, now)
+        .expect("retired trees must schedule a sweep pass even when no model is live");
+    std::thread::spawn(move || pass.run())
+        .join()
+        .expect("sweep pass finishes");
+
+    assert_eq!(
+        sole_weak.strong_count(),
+        0,
+        "sweep pass must free exclusively owned detached trees off-thread"
+    );
+    assert_eq!(
+        cached.total_token_size(),
+        0,
+        "sweep pass must evict detached tree contents even while an idle table still holds an Arc"
+    );
+    assert!(
+        trees.due(&spec, now).is_none(),
+        "retired trees are drained once"
+    );
 }

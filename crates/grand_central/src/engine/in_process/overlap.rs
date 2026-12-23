@@ -271,6 +271,11 @@ pub trait CacheIndexes: Send + Sync {
         None
     }
 
+    /// Generation of the host's lent token trees; advances when fresh trees replace earlier ones.
+    fn tree_generation(&self) -> u64 {
+        0
+    }
+
     /// The host's string tree of the prompts sent as text to `model`'s workers at `phase`, or
     /// `None` (the default) where it keeps none.
     fn string_tree(&self, model: &str, phase: Phase) -> Option<Arc<StringTree>> {
@@ -1042,6 +1047,7 @@ struct Table {
     boundaries: Option<Box<[u32]>>,
     names: bool,
     sent: [Option<Arc<TokenTree>>; 2],
+    tree_generation: u64,
     sent_text: Option<Arc<StringTree>>,
     placed: Option<Placed>,
     /// The spec's block size, in tokens: what a tree's match is counted by
@@ -1181,6 +1187,7 @@ impl Table {
             hashes: false,
             boundaries: None,
             sent: [None, None],
+            tree_generation: 0,
             sent_text: None,
             placed: None,
             block: spec.block_size(),
@@ -1322,6 +1329,7 @@ impl Table {
                     |by| by.tree_alone,
                 );
             }
+            table.tree_generation = lent.map_or(0, |indexes| indexes.tree_generation());
             let lends = single || table.side_lent || table.column_lent;
             if lends && (!table.holds || table.tree_alone) {
                 let tree = lent.and_then(|indexes| indexes.token_tree(named, phase));
@@ -1405,6 +1413,14 @@ impl Table {
         self.record
             .as_deref()
             .is_none_or(|record| !record.retired())
+    }
+
+    fn stands_by_trees(&self, affinity: &Affinity) -> bool {
+        (self.sent[0].is_none() && self.sent[1].is_none())
+            || affinity
+                .indexes
+                .get()
+                .is_none_or(|indexes| indexes.tree_generation() == self.tree_generation)
     }
 
     fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
@@ -3553,9 +3569,11 @@ impl PoolAffinity {
     fn with_table<T>(&self, asked: &Asked<'_>, with: impl FnOnce(&Table) -> T) -> T {
         let standing = self.table.load();
         let table = standing.as_deref();
-        if let Some(table) =
-            table.filter(|t| t.is_of(asked.model, asked.phase) && t.stands_by_record())
-        {
+        if let Some(table) = table.filter(|t| {
+            t.is_of(asked.model, asked.phase)
+                && t.stands_by_record()
+                && t.stands_by_trees(asked.affinity)
+        }) {
             let stands = asked.now.saturating_sub(table.read_at) < TABLE_STANDS_MICROS
                 && table.stands_by_index();
             // One decision reads a new table; meanwhile the others use the current one.

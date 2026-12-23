@@ -6,6 +6,10 @@ use std::{mem, sync::Arc, time::Instant};
 use rustc_hash::FxHashMap;
 #[cfg(feature = "controller")]
 use rustc_hash::FxHashSet;
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+use smg_worker::UNKNOWN_MODEL_ID;
+#[cfg(not(any(feature = "in-process", feature = "worker-host")))]
+const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
@@ -478,12 +482,19 @@ pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<Strin
     let moved = old.role != new.role;
     let left = |model: &mut String| moved || !new.models.contains(model);
     if old.models.is_empty() {
-        let Some(m) = old.labels.remove("model_id").filter(|m| !m.is_empty()) else {
-            return Vec::new();
-        };
-        let same = new.models.contains(&m)
-            || (new.models.is_empty() && new.labels.get("model_id") == Some(&m));
-        return (!moved && same).then(Vec::new).unwrap_or_else(|| vec![m]);
+        let old_m = old
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let new_m = new
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let same =
+            new.models.iter().any(|m| m == old_m) || (new.models.is_empty() && new_m == old_m);
+        return (!moved && same)
+            .then(Vec::new)
+            .unwrap_or_else(|| vec![old_m.to_owned()]);
     }
     old.models.extract_if(.., left).collect()
 }
