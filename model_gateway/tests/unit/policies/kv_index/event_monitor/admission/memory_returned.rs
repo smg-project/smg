@@ -264,7 +264,7 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
             Some(KvCursor {
                 applied: gap_seq,
                 replay_pending: false,
-                degraded: false,
+                degraded: true,
             })
         );
 
@@ -275,6 +275,14 @@ fn large_unrecovered_gap_reclaims_pre_gap_memory_and_reuses_arena() {
                 &batch(gap_seq + 1, None, vec![kv_cache_cleared()])
             ),
             SinkOutcome::Applied
+        );
+        assert_eq!(
+            feed.cursor(id, 0),
+            Some(KvCursor {
+                applied: gap_seq + 1,
+                replay_pending: false,
+                degraded: false,
+            })
         );
         assert_empty_reclaimed(&index, &empty, &format!("large_gap {cycle}"));
         seq = gap_seq + 2;
@@ -672,4 +680,131 @@ fn single_rank_restart_reclaims_rank_memory_while_keeping_sibling_intact() {
             Some(rank0_full_depth)
         );
     }
+}
+
+#[test]
+fn a_large_unrecovered_gap_clears_blocks_and_marks_degraded_until_resync() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = "worker=\"grpc://w1:9000\"";
+    let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+    let gaps = |outcome: &str| {
+        series_value(
+            &handle,
+            "smg_kv_event_gaps_total",
+            &[worker, &format!("outcome=\"{outcome}\"")],
+        )
+    };
+    let resyncs = |reason: &str| {
+        series_value(
+            &handle,
+            "smg_kv_event_resyncs_total",
+            &[worker, &format!("reason=\"{reason}\"")],
+        )
+    };
+
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let mut sim = Sim::new();
+        assert_eq!(
+            sim.feed(&batch(1, None, vec![stored(None, &[1, 2, 3])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
+        assert_eq!(gauge(), Some(0.0));
+
+        let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+        let post_gap = batch(far, None, vec![stored(None, &[9])]);
+        assert_eq!(
+            sim.feed(&post_gap),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: far,
+            }
+        );
+        assert_eq!(sim.feed(&post_gap), BatchOutcome::Applied);
+        assert_eq!(
+            sim.indexer.worker_block_count(sim.worker),
+            1,
+            "pre-gap blocks must be cleared, keeping only post-gap block"
+        );
+        let pre_gap_hash = convert_kv_block(&kv_block(1), namespace_seed(None, None)).content_hash;
+        assert!(
+            sim.indexer
+                .find_matches(&[pre_gap_hash], false)
+                .scores
+                .is_empty(),
+            "no phantom pre-gap block may stay credited"
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(gaps("unrecovered_cleared"), Some(1.0));
+        assert_eq!(resyncs("gap_cleared"), Some(1.0));
+
+        assert_eq!(
+            sim.feed(&batch(far + 1, None, vec![stored(Some(9), &[10])])),
+            BatchOutcome::Applied
+        );
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+
+        let mut partial = snapshot_chunks(far + 5, None, &[vec![stored(None, &[20])]], 1);
+        partial[0].snapshot.as_mut().unwrap().unknown_before = 12;
+        assert_eq!(sim.feed(&partial[0]), BatchOutcome::Applied);
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(sim.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        let whole = snapshot_chunks(far + 10, None, &[vec![stored(None, &[21])]], 1);
+        assert_eq!(sim.feed(&whole[0]), BatchOutcome::Applied);
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(sim.state.degraded_ranks(), 0);
+        assert_eq!(gauge(), Some(0.0));
+
+        let far2 = far + 11 + GAP_CLEAR_THRESHOLD + 1;
+        let post_gap2 = batch(far2, None, vec![stored(None, &[30])]);
+        assert_eq!(
+            sim.feed(&post_gap2),
+            BatchOutcome::Gap {
+                expected: far + 11,
+                received: far2,
+            }
+        );
+        assert_eq!(sim.feed(&post_gap2), BatchOutcome::Applied);
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        assert_eq!(
+            sim.feed(&batch(far2 + 1, None, vec![kv_cache_cleared()])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 0);
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(sim.state.degraded_ranks(), 0);
+        assert_eq!(gauge(), Some(0.0));
+
+        let far3 = far2 + 2 + GAP_CLEAR_THRESHOLD + 1;
+        let post_gap3 = batch(far3, None, vec![stored(None, &[40])]);
+        assert_eq!(
+            sim.feed(&post_gap3),
+            BatchOutcome::Gap {
+                expected: far2 + 2,
+                received: far3,
+            }
+        );
+        assert_eq!(sim.feed(&post_gap3), BatchOutcome::Applied);
+        assert!(sim.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
+        sim.state.reconnected();
+        assert_eq!(
+            sim.feed(&batch(1, None, vec![stored(None, &[41])])),
+            BatchOutcome::Applied
+        );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+        assert!(!sim.state.ranks[&0].is_degraded());
+        assert_eq!(sim.state.degraded_ranks(), 0);
+        assert_eq!(gauge(), Some(0.0));
+    });
 }

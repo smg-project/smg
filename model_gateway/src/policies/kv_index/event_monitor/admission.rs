@@ -188,7 +188,11 @@ impl KvEventMonitor {
         // Read before `admit` can drop a pending replay: a restart noticed here loses the
         // replay's batches as a refused resume does.
         let pending = cursor.pending_gap();
+        let was_degraded = cursor.is_degraded();
         let admission = cursor.admit(seq, clears);
+        if cursor.is_degraded() != was_degraded {
+            *degraded_changed = true;
+        }
         match admission {
             Admission::Apply => {}
             Admission::Stale => {

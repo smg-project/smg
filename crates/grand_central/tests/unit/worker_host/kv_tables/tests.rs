@@ -15,7 +15,7 @@ use super::{
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Signals, WorkerFacts},
-    worker_host::kv_cursor::{RankCursor, GAP_CLEAR_THRESHOLD},
+    worker_host::kv_cursor::{BatchAdmission, RankCursor, GAP_CLEAR_THRESHOLD},
 };
 
 mod concurrent_recovery;
@@ -799,6 +799,10 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
     assert_eq!(held(&store, MODEL, &[7, 8]), BTreeMap::new());
     assert_eq!(held(&store, MODEL, &[1]), BTreeMap::from([(a, 1)]));
     assert_eq!(store.resyncs(ResyncReason::GapCleared), 1);
+    assert!(
+        store.cursor(a, 0).expect("heard").degraded,
+        "a large unrecovered gap clears pre-gap blocks and leaves the rank degraded"
+    );
     let restarted = vec![
         Event::Cleared,
         Event::Stored {
@@ -813,7 +817,8 @@ fn a_snapshots_start_a_long_gap_and_a_clear_among_the_events_each_empty_the_rank
     assert_eq!(held(&store, MODEL, &[1]), BTreeMap::new());
     assert_eq!(held(&store, MODEL, &[7, 8]), BTreeMap::from([(a, 2)]));
     assert_eq!(store.resyncs(ResyncReason::PublisherRestart), 1);
-    assert_eq!(store.cursor(a, 0).expect("heard").applied, far - 5);
+    let cursor = store.cursor(a, 0).expect("heard");
+    assert_eq!((cursor.applied, cursor.degraded), (far - 5, false));
 }
 
 #[test]
@@ -1576,6 +1581,85 @@ fn a_publisher_restart_and_a_resync_clear_the_rank_and_a_removal_forgets_it() {
     assert_eq!(sink.block_size("m"), Some(16), "only ever raised");
     sink.set_block_size("m", 32);
     assert_eq!(sink.block_size("m"), Some(32));
+}
+
+#[test]
+fn rank_cursor_large_unrecovered_gap_clears_and_marks_degraded_until_clear_restart_or_snapshot() {
+    let mut cursor = RankCursor::default();
+    assert_eq!(cursor.admit(1, false), BatchAdmission::Apply);
+    let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        cursor.admit(far, false),
+        BatchAdmission::Replay { expected: 2 }
+    );
+    assert_eq!(
+        cursor.admit(far, false),
+        BatchAdmission::Unrecovered {
+            missed: far - 2,
+            cleared: true,
+        }
+    );
+    assert_eq!(
+        cursor.view(),
+        KvCursor {
+            applied: far,
+            replay_pending: false,
+            degraded: true,
+        }
+    );
+    assert_eq!(cursor.admit(far + 1, false), BatchAdmission::Apply);
+    assert!(cursor.view().degraded);
+    assert_eq!(cursor.admit(far + 2, true), BatchAdmission::Apply);
+    assert!(!cursor.view().degraded);
+
+    assert_eq!(
+        cursor.admit(far + 6, true),
+        BatchAdmission::Replay { expected: far + 3 }
+    );
+    assert_eq!(
+        cursor.admit(far + 6, true),
+        BatchAdmission::Unrecovered {
+            missed: 3,
+            cleared: false,
+        }
+    );
+    assert!(!cursor.view().degraded);
+
+    let far2 = far + 7 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        cursor.admit(far2, true),
+        BatchAdmission::Replay { expected: far + 7 }
+    );
+    assert_eq!(
+        cursor.admit(far2, true),
+        BatchAdmission::Unrecovered {
+            missed: far2 - (far + 7),
+            cleared: true,
+        }
+    );
+    assert!(!cursor.view().degraded);
+
+    cursor.resync_to(far2 + 5, true);
+    assert!(cursor.view().degraded);
+    cursor.resync_to(far2 + 6, false);
+    assert!(!cursor.view().degraded);
+
+    let far3 = far2 + 7 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        cursor.admit(far3, false),
+        BatchAdmission::Replay { expected: far2 + 7 }
+    );
+    assert_eq!(
+        cursor.admit(far3, false),
+        BatchAdmission::Unrecovered {
+            missed: far3 - (far2 + 7),
+            cleared: true,
+        }
+    );
+    assert!(cursor.view().degraded);
+    cursor.reconnected();
+    assert_eq!(cursor.admit(1, false), BatchAdmission::Restart);
+    assert!(!cursor.view().degraded);
 }
 
 #[cfg(feature = "controller")]

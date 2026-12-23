@@ -21,8 +21,7 @@ pub enum BatchAdmission {
     Restart,
     /// On the first gap, reconnect from `expected`. Leave this batch for replay.
     Replay { expected: u64 },
-    /// A gap while replay is pending loses `missed` batches. Clear the rank if `cleared`,
-    /// otherwise retain its state as degraded. Then apply the batch.
+    /// Unrecovered gap losing `missed` batches; clears if `cleared`, degrades unless `clears`.
     Unrecovered { missed: u64, cleared: bool },
 }
 
@@ -48,6 +47,9 @@ impl RankCursor {
         if seq == last + 1 {
             self.applied = Some(seq);
             self.replay = None;
+            if clears {
+                self.degraded = false;
+            }
             return BatchAdmission::Apply;
         }
         if seq <= last {
@@ -72,7 +74,7 @@ impl RankCursor {
         let missed = seq - expected;
         let cleared = missed > GAP_CLEAR_THRESHOLD;
         self.replay = None;
-        self.degraded = !cleared;
+        self.degraded = !clears;
         self.applied = Some(seq);
         BatchAdmission::Unrecovered { missed, cleared }
     }

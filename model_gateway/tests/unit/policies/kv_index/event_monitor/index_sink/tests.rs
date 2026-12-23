@@ -2718,3 +2718,105 @@ fn in_progress_removed_count_does_not_block_enroll_and_same_url_replaces_worker_
     assert_eq!(host.sink.engine_rows.lock().len(), 0);
     assert_eq!(index.current_size(), 0);
 }
+
+#[test]
+fn removing_a_worker_degraded_by_a_large_gap_resets_degraded_ranks() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    use crate::policies::kv_index::event_monitor::recovery::GAP_CLEAR_THRESHOLD;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+
+    metrics::with_local_recorder(&recorder, || {
+        let standalone_label = "worker=\"grpc://w1:9000\"";
+        Metrics::init_kv_event_series("grpc://w1:9000");
+        let (index, sink, _row, id) = opened(None);
+        assert_eq!(
+            admit(&sink, id, &stored(1, 1_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&sink, id, &stored(far, 2_000, Some(0))),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: far,
+            }
+        );
+        sink.reconnected(id);
+        assert_eq!(
+            admit(&sink, id, &stored(far, 2_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert!(sink.cursor(id, 0).expect("rank 0 cursor").degraded);
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[standalone_label]),
+            Some(1.0)
+        );
+        sink.removed(id);
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[standalone_label]),
+            Some(0.0)
+        );
+        assert_eq!(index.worker_id("grpc://w1:9000"), None);
+
+        let engine = "grpc://dp-large-gap:9000";
+        let rank0 = format!("{engine}@0");
+        let rank1 = format!("{engine}@1");
+        let rank0_label = format!("worker=\"{rank0}\"");
+        let rank1_label = format!("worker=\"{rank1}\"");
+        Metrics::init_kv_event_series(&rank0);
+        Metrics::init_kv_event_series(&rank1);
+        let shared_index = Arc::new(KvIndex::chain());
+        let shared_sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+        let pending = shared_sink.prepare_engine(engine);
+        let _shared_row = shared_sink
+            .open(
+                Arc::clone(&shared_index),
+                "m",
+                &rank0,
+                Some(0),
+                Some(pending),
+            )
+            .expect("intern rank 0");
+        let shared_id = _shared_row.id;
+        assert_eq!(
+            shared_sink.enroll_member_checked(engine, &rank1, Some(1)),
+            MemberEnroll::Attached
+        );
+
+        assert_eq!(
+            admit(&shared_sink, shared_id, &stored(1, 3_000, Some(0))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&shared_sink, shared_id, &stored(1, 4_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            admit(&shared_sink, shared_id, &stored(far, 5_000, Some(1))),
+            BatchOutcome::Gap {
+                expected: 2,
+                received: far,
+            }
+        );
+        assert_eq!(
+            admit(&shared_sink, shared_id, &stored(far, 5_000, Some(1))),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank0_label]),
+            Some(0.0)
+        );
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank1_label]),
+            Some(1.0)
+        );
+        shared_sink.remove_member(engine, &rank1);
+        assert_eq!(
+            series_value(&handle, "smg_kv_event_degraded_ranks", &[&rank1_label]),
+            Some(0.0)
+        );
+    });
+}

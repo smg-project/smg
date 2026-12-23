@@ -93,6 +93,9 @@ impl RankState {
             Cursor::Live(last) if seq == last + 1 => {
                 self.cursor = Cursor::Live(seq);
                 self.replay = None;
+                if clears {
+                    self.degraded = false;
+                }
                 Admission::Apply
             }
             Cursor::Live(last) if seq <= last => {
@@ -126,7 +129,7 @@ impl RankState {
                         let missed = seq - expected;
                         let cleared = missed > GAP_CLEAR_THRESHOLD;
                         self.replay = None;
-                        self.degraded = !cleared;
+                        self.degraded = !clears;
                         self.cursor = Cursor::Live(seq);
                         Admission::Unrecovered { missed, cleared }
                     }

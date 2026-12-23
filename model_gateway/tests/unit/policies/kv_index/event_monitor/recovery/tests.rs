@@ -76,7 +76,7 @@ fn a_gap_the_server_does_not_fill_keeps_state_and_marks_the_rank_degraded() {
 }
 
 #[test]
-fn a_large_unfilled_gap_clears_the_rank() {
+fn a_large_unfilled_gap_clears_the_rank_and_marks_it_degraded() {
     let mut rank = RankState::default();
     rank.admit(1, false);
     let far = 2 + GAP_CLEAR_THRESHOLD + 1;
@@ -88,8 +88,64 @@ fn a_large_unfilled_gap_clears_the_rank() {
             cleared: true
         }
     );
+    assert!(rank.is_degraded());
+    assert_eq!(rank.cursor(), Cursor::Live(far));
+    assert_eq!(rank.admit(far + 1, false), Admission::Apply);
+    assert!(rank.is_degraded());
+    assert_eq!(rank.admit(far + 2, true), Admission::Apply);
+    assert!(!rank.is_degraded());
+}
+
+#[test]
+fn an_unfilled_gap_carrying_a_cache_clear_leaves_the_rank_healthy() {
+    let mut rank = RankState::default();
+    rank.admit(1, false);
+    assert_eq!(rank.admit(5, true), Admission::Replay { expected: 2 });
+    assert_eq!(
+        rank.admit(5, true),
+        Admission::Unrecovered {
+            missed: 3,
+            cleared: false
+        }
+    );
+    assert!(!rank.is_degraded());
+
+    let far = 6 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(rank.admit(far, true), Admission::Replay { expected: 6 });
+    assert_eq!(
+        rank.admit(far, true),
+        Admission::Unrecovered {
+            missed: far - 6,
+            cleared: true
+        }
+    );
     assert!(!rank.is_degraded());
     assert_eq!(rank.cursor(), Cursor::Live(far));
+
+    assert_eq!(
+        rank.admit(far + 5, false),
+        Admission::Replay { expected: far + 1 }
+    );
+    assert_eq!(
+        rank.admit(far + 5, false),
+        Admission::Unrecovered {
+            missed: 4,
+            cleared: false
+        }
+    );
+    assert!(rank.is_degraded());
+    assert_eq!(
+        rank.admit(far + 9, true),
+        Admission::Replay { expected: far + 6 }
+    );
+    assert_eq!(
+        rank.admit(far + 9, true),
+        Admission::Unrecovered {
+            missed: 3,
+            cleared: false
+        }
+    );
+    assert!(!rank.is_degraded());
 }
 
 #[test]

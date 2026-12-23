@@ -394,7 +394,7 @@ fn publisher_restart_and_large_gap_clear_reclaim_blocks_and_reuse_arena_memory()
         seq = far;
 
         assert_eq!(store.resyncs(ResyncReason::GapCleared), cycle);
-        assert!(!store.cursor(id, 0).expect("heard").degraded);
+        assert!(store.cursor(id, 0).expect("heard").degraded);
         assert_eq!(store.indexed_blocks(id, 0), 0);
         assert!(held(&store, MODEL, &wave_b.branch_contents[0]).is_empty());
 
@@ -637,4 +637,167 @@ fn single_dp_rank_restart_reclaims_only_restarted_rank_and_keeps_sibling_live() 
 
     store.resync(r1, Some(1), ResyncReason::DataLoss);
     assert_fully_reclaimed(&store, baseline, "final sibling clear");
+}
+
+#[test]
+fn a_large_unrecovered_gap_clears_blocks_and_marks_lane_degraded_until_resync_or_removal() {
+    let store = Kept::new();
+    let a = admitted(&store, "a");
+    let pre_gap = chain(&[1, 2, 3]);
+    let post_gap = chain(&[7, 8]);
+    assert_eq!(
+        store.drive(a, 0, batch(1), &stored(None, &pre_gap)),
+        BatchOutcome::Applied
+    );
+    assert_eq!(held(&store, MODEL, &[1, 2, 3]), BTreeMap::from([(a, 3)]));
+
+    let far = 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: 2,
+            received: far,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        held(&store, MODEL, &[1, 2, 3]),
+        BTreeMap::new(),
+        "no phantom pre-gap blocks stay credited"
+    );
+    assert_eq!(held(&store, MODEL, &[7]), BTreeMap::from([(a, 1)]));
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    assert_eq!(store.resyncs(ResyncReason::GapCleared), 1);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(1, true)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (0, 1));
+    }
+
+    assert_eq!(
+        store.drive(
+            a,
+            0,
+            batch(far + 1),
+            &stored(Some(post_gap[0].seq_hash), &post_gap[1..])
+        ),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+
+    let partial = BatchFacts {
+        sequence: far + 5,
+        clears: false,
+        snapshot: Some(SnapshotChunk {
+            unknown_before: true,
+        }),
+    };
+    store.resync(a, None, ResyncReason::Snapshot);
+    assert_eq!(
+        store.drive(a, 0, partial, &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(1, true)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (0, 1));
+    }
+
+    let whole = BatchFacts {
+        sequence: far + 10,
+        clears: false,
+        snapshot: Some(SnapshotChunk {
+            unknown_before: false,
+        }),
+    };
+    store.resync(a, None, ResyncReason::Snapshot);
+    assert_eq!(
+        store.drive(a, 0, whole, &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(!store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(1, false)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (1, 0));
+    }
+
+    let far2 = far + 11 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far2), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: far + 11,
+            received: far2,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far2), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    assert_eq!(
+        store.drive(a, 0, batch(far2 + 1), &[Event::Cleared]),
+        BatchOutcome::Applied
+    );
+    assert_eq!(store.indexed_blocks(a, 0), 0);
+    assert!(!store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    {
+        assert_eq!(store.kv().lane_metrics().get(&a), Some(&(0, false)));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.live, summary.resyncing), (1, 0));
+    }
+
+    let far3 = far2 + 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far3), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: far2 + 2,
+            received: far3,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far3), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    store.reconnected(a);
+    assert_eq!(
+        store.drive(a, 0, batch(1), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(!store.cursor(a, 0).expect("heard").degraded);
+
+    let far4 = 2 + GAP_CLEAR_THRESHOLD + 1;
+    assert_eq!(
+        store.drive(a, 0, batch(far4), &stored(None, &post_gap[..1])),
+        BatchOutcome::Gap {
+            expected: 2,
+            received: far4,
+        }
+    );
+    assert_eq!(
+        store.drive(a, 0, batch(far4), &stored(None, &post_gap[..1])),
+        BatchOutcome::Applied
+    );
+    assert!(store.cursor(a, 0).expect("heard").degraded);
+    #[cfg(feature = "controller")]
+    assert_eq!(store.kv().summary(&[]).resyncing, 1);
+
+    let revision = store.row(a).expect("row").revision;
+    store.remove(a, revision).expect("removed");
+    assert_eq!(store.cursor(a, 0), None);
+    #[cfg(feature = "controller")]
+    {
+        assert!(!store.kv().lane_metrics().contains_key(&a));
+        let summary = store.kv().summary(&[]);
+        assert_eq!((summary.lanes, summary.live, summary.resyncing), (0, 0, 0));
+    }
 }
