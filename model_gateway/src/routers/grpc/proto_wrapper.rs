@@ -750,6 +750,7 @@ struct FrameCounts {
     is_delta: bool,
 }
 
+/// Clean delta ends count chunks (`CompletionTokenTracker` parity); error `Complete` takes max.
 #[derive(Clone, Copy, Default)]
 struct ChoiceTokens {
     chunk_tokens: Option<u32>,

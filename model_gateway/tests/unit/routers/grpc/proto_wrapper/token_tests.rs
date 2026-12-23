@@ -1654,6 +1654,21 @@ async fn an_empty_delta_chunk_before_an_error_complete_charges_the_completes_tok
             "complete_tokens={complete_tokens}"
         );
     }
+
+    let (heard, guard, end) = heard_request();
+    read_through(
+        end,
+        vec![chunk_of_ids(0, Vec::new()), frame(&completed(0, 7, 3))],
+        "0",
+    )
+    .await;
+    drop(guard);
+    assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 0"]);
+
+    let (heard, guard, end) = heard_request();
+    read_through(end, vec![frame(&completed(0, 7, 3))], "0").await;
+    drop(guard);
+    assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 3"]);
 }
 
 #[tokio::test]
