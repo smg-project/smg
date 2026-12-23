@@ -23,8 +23,8 @@ pub(crate) struct IdleWake {
 
 /// A lease retains its booking handle until it ends, so it frees the same count even after removal;
 /// a replacement that inherits the running state shares that count.
-struct ObjectCount(
-    Arc<dyn Worker>,
+pub(super) struct ObjectCount(
+    pub(super) Arc<dyn Worker>,
     #[cfg(feature = "controller")] Arc<IdleWake>,
 );
 
@@ -57,7 +57,7 @@ impl<G: Generation> Objects<G> {
         not(feature = "controller"),
         expect(clippy::unused_self, reason = "controller passes its idle wake")
     )]
-    pub(super) fn host_count(&self, object: &Arc<dyn Worker>) -> Arc<dyn HostCount> {
+    pub(super) fn host_count(&self, object: &Arc<dyn Worker>) -> Arc<ObjectCount> {
         Arc::new(ObjectCount(
             Arc::clone(object),
             #[cfg(feature = "controller")]
@@ -70,7 +70,16 @@ impl<G: Generation> Objects<G> {
     pub fn count_of(&self, row: WorkerId) -> Option<Arc<dyn HostCount>> {
         let held = self.held.read();
         let laid = held.objects.get(&row);
-        laid.map(|(_, laid)| Arc::clone(&laid.count))
+        laid.map(|(_, laid)| Arc::clone(&laid.count) as Arc<dyn HostCount>)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn load_of(&self, row: WorkerId) -> usize {
+        self.held
+            .read()
+            .objects
+            .get(&row)
+            .map_or(0, |(_, l)| l.count.0.load())
     }
 
     #[cfg(feature = "controller")]

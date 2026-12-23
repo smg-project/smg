@@ -11,7 +11,6 @@ fn a_drain_whose_call_lost_its_term_writes_nothing_and_is_refused_as_not_leading
             .expect("registered"),
     );
     let id = WorkerId(row.id);
-    issue_lease(&store, id, 1, TERM);
     let drain = proto::DeregisterWorkerRequest {
         worker_id: row.id,
         revision: row.revision,

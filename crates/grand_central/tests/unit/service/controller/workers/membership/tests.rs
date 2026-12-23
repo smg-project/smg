@@ -516,7 +516,6 @@ fn a_drain_replies_at_its_own_position_even_if_a_later_verdict_evicts_it() {
         door.register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
             .expect("registered");
         let id = numbered(URL, 0);
-        issue_lease(&store, id, 1, TERM);
         let report = move |value| {
             assert!(store.overload_told(id, 1, Some(value), LeadWord::FREE, || {
                 Arc::from(["model-a".to_owned()])
@@ -1060,7 +1059,6 @@ fn a_drain_whose_term_ends_at_its_telling(ends: usize) {
             .expect("registered"),
     );
     let id = WorkerId(row.id);
-    issue_lease(&store, id, 1, TERM);
     let drain = proto::DeregisterWorkerRequest {
         worker_id: row.id,
         revision: row.revision,

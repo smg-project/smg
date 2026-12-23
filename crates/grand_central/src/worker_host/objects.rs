@@ -86,7 +86,6 @@ use crate::{
         GatewayId, HttpVersion, MemoryStore, Overload, Reachability, Registrant, WorkerFacts,
         WorkerRow,
     },
-    tracking::HostCount,
 };
 
 mod host_count;
@@ -116,7 +115,7 @@ fn say_no_host_client(cause: &str) {
 struct Laid {
     remainder: Arc<RowRemainder>,
     object: Arc<dyn Worker>,
-    count: Arc<dyn HostCount>,
+    count: Arc<host_count::ObjectCount>,
     since: Arc<Since>,
     #[cfg(feature = "in-process")]
     stated: Stated,

@@ -378,10 +378,28 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
         deregister_worker_request.drain = true;
         deregister_worker_request
     };
-    let removed = operator
+    let draining = operator
         .deregister_worker(stated(drain))
         .await
-        .expect("removed immediately with zero active leases")
+        .expect("draining")
+        .into_inner();
+    assert_eq!(
+        draining.event,
+        Some(Event::Status({
+            let mut status_changed = proto::StatusChanged::default();
+            status_changed.worker_id = rows[2].id;
+            status_changed.old = proto::WorkerStatus::Pending as i32;
+            status_changed.new = proto::WorkerStatus::Draining as i32;
+            status_changed.health = proto::HealthFlag::Draining as u32;
+            status_changed
+        }))
+    );
+    let mut removal = drain;
+    removal.drain = false;
+    let removed = operator
+        .deregister_worker(stated(removal))
+        .await
+        .expect("removed")
         .into_inner();
     assert_eq!(
         removed.event,
@@ -390,17 +408,10 @@ async fn the_leader_takes_a_fleet_through_the_door_and_reads_the_load_of_the_eng
             removed.worker_id = rows[2].id;
             removed.registration_key = phantom(3);
             removed.revision = 2;
-            removed.draining = false;
+            removed.draining = true;
             removed
         }))
     );
-    let mut second = drain;
-    second.drain = false;
-    let gone = operator
-        .deregister_worker(stated(second))
-        .await
-        .expect_err("already removed");
-    assert_eq!(gone.code(), Code::NotFound);
 
     // Simulate a lost removal reply. Retrying after the URL is reused must spare the
     // new registration even when the revisions match.

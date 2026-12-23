@@ -11,6 +11,8 @@ use smg_worker::registry::Generation;
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
 
 use super::{Laid, Objects};
+#[cfg(feature = "controller")]
+use crate::store::Registrant;
 use crate::{
     engine::view::WorkerId,
     store::{memory::Told, MemoryStore, StoreCheckpoint, WorkerRow},
@@ -122,6 +124,20 @@ impl<G: Generation> Objects<G> {
         for (&id, (_, laid)) in &self.held.read().objects {
             each(id, laid.object.as_ref());
         }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn draining_control_rows(&self) -> Vec<(WorkerId, Option<u32>, usize)> {
+        let _turn = self.turn.lock();
+        let held = self.held.read();
+        held.objects
+            .iter()
+            .filter(|(_, (_, l))| {
+                l.object.status() == ObjectStatus::Draining
+                    && l.remainder.maker == Registrant::Control
+            })
+            .map(|(&id, (_, l))| (id, l.remainder.drain_settle_secs, l.count.0.load()))
+            .collect()
     }
 
     /// Runs `after` under the holder's turn with `acc` populated from standing discovery rows

@@ -11,13 +11,16 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::EndpointKey;
-use smg_worker::identity::{
-    basic::{ConnectionMode, Worker},
-    builder::rank_url,
+use smg_worker::{
+    identity::{
+        basic::{ConnectionMode, Worker},
+        builder::rank_url,
+    },
+    worker::HealthCheckConfig,
 };
 use tokio::sync::watch;
 use tonic::{Code, Status};
-use tracing::info;
+use tracing::{info, warn};
 
 use super::{
     super::principal::Principal,
@@ -48,15 +51,21 @@ const INCARNATION_LIMIT: FactPastBound = FactPastBound {
     why: "the worker incarnation count is exhausted",
 };
 
-pub(crate) const DEFAULT_DRAIN_DEADLINE: Duration = Duration::from_secs(30);
-const MAX_DRAIN_DEADLINE_SECS: u64 = 86_400;
+pub(crate) const DEFAULT_DRAIN_DEADLINE: Duration =
+    Duration::from_secs(HealthCheckConfig::DEFAULT.drain_settle_secs);
+const MAX_DRAIN_SLEEP: Duration = Duration::from_secs(86_400);
 const DRAIN_RETRY: Duration = Duration::from_millis(100);
 
-type PendingDrain = (u64, Instant);
+#[derive(Clone, Copy)]
+struct PendingDrain {
+    term: u64,
+    deadline: Option<Instant>,
+    counted: bool,
+}
 
-fn drain_window(facts: &WorkerFacts) -> Duration {
-    facts.drain_settle_secs.map_or(DEFAULT_DRAIN_DEADLINE, |s| {
-        Duration::from_secs(u64::from(s).min(MAX_DRAIN_DEADLINE_SECS))
+fn drain_window(settle_secs: Option<u32>) -> Duration {
+    settle_secs.map_or(DEFAULT_DRAIN_DEADLINE, |s| {
+        Duration::from_secs(u64::from(s))
     })
 }
 
@@ -161,23 +170,24 @@ impl MembershipCalls {
     }
 
     fn active_leases(&self, id: WorkerId) -> usize {
-        self.objects.object_of(id).map_or(0, |worker| worker.load())
+        self.objects.load_of(id)
     }
 
-    fn set_armed(&self, count: usize) {
+    fn set_armed(&self, drains: &FxHashMap<WorkerId, PendingDrain>) {
+        let counted = drains.values().filter(|d| d.counted).count();
         self.objects
             .idle_wake()
             .armed
-            .store(count, Ordering::SeqCst);
+            .store(counted, Ordering::SeqCst);
     }
 
-    fn arm_drain(&self, id: WorkerId, term: u64, deadline: Instant) {
+    fn arm_drain(&self, id: WorkerId, drain: PendingDrain) {
         let mut drains = self.drains.lock();
-        let entry = drains.entry(id).or_insert((term, deadline));
-        if entry.0 != term || deadline < entry.1 {
-            *entry = (term, deadline);
+        let entry = drains.entry(id).or_insert(drain);
+        if entry.term != drain.term {
+            *entry = drain;
         }
-        self.set_armed(drains.len());
+        self.set_armed(&drains);
         drop(drains);
         self.objects.idle_wake().wake.notify_one();
     }
@@ -186,11 +196,27 @@ impl MembershipCalls {
         let mut drains = self.drains.lock();
         if drains
             .get(&id)
-            .is_some_and(|&(t, _)| term.is_none_or(|x| t == x))
+            .is_some_and(|d| term.is_none_or(|x| d.term == x))
         {
             drains.remove(&id);
-            self.set_armed(drains.len());
+            self.set_armed(&drains);
         }
+    }
+
+    fn rearm_drains(&self, term: u64, at: Instant) {
+        self.in_turn(|| {
+            let rows = self.objects.draining_control_rows();
+            let mut drains = self.drains.lock();
+            drains.retain(|_, d| d.term == term);
+            for (id, settle_secs, leases) in rows {
+                drains.entry(id).or_insert_with(|| PendingDrain {
+                    term,
+                    deadline: at.checked_add(drain_window(settle_secs)),
+                    counted: leases > 0,
+                });
+            }
+            self.set_armed(&drains);
+        });
     }
 
     fn connect_row(&self, id: WorkerId, revision: u64, term: u64) {
@@ -549,8 +575,8 @@ impl MembershipCalls {
     ) -> Result<proto::WorkerEvent, Status> {
         let standing = self.guarded(maker, request.worker_id, request.revision)?;
         let (id, rev) = (standing.id, standing.revision);
-        let window = drain_window(&standing.facts);
-        if !request.drain || window.is_zero() || self.active_leases(id) == 0 {
+        let window = drain_window(standing.facts.drain_settle_secs);
+        if !request.drain || window.is_zero() {
             return self.changed(DEREGISTER, by, admitted, || {
                 self.take_row(id, rev, admitted).is_some()
             });
@@ -563,7 +589,14 @@ impl MembershipCalls {
                 self.drain_row(id, rev, admitted)
             })?
         };
-        self.arm_drain(id, admitted, at.checked_add(window).unwrap_or(at));
+        self.arm_drain(
+            id,
+            PendingDrain {
+                term: admitted,
+                deadline: at.checked_add(window),
+                counted: self.active_leases(id) > 0,
+            },
+        );
         Ok(event)
     }
 
@@ -578,76 +611,128 @@ impl MembershipCalls {
             if drains.is_empty() {
                 return None;
             }
+            let is_ready = |id, d: PendingDrain| {
+                d.deadline.is_some_and(|due| at >= due)
+                    || (d.counted && self.active_leases(id) == 0)
+            };
+            let mut candidates: Vec<_> = drains
+                .iter()
+                .filter(|&(&id, &d)| is_ready(id, d))
+                .map(|(&id, &d)| (id, d))
+                .collect();
+            if candidates.is_empty() {
+                return drains.values().filter_map(|d| d.deadline).min();
+            }
             let Ok(term) = leading() else {
-                drains.retain(|_, &mut (t, _)| self.log.leads(t).is_ok());
-                self.set_armed(drains.len());
+                drains.retain(|_, d| self.log.leads(d.term).is_ok());
+                self.set_armed(&drains);
                 return (!drains.is_empty()).then(|| at + DRAIN_RETRY);
             };
-            drains.retain(|_, &mut (t, _)| t == term);
-            self.set_armed(drains.len());
-            drains
-                .iter()
-                .filter(|&(&id, &(_, due))| at >= due || self.active_leases(id) == 0)
-                .map(|(&id, &p)| (id, p))
-                .collect()
+            drains.retain(|_, d| d.term == term);
+            self.set_armed(&drains);
+            candidates.retain(|&(_, d)| d.term == term);
+            candidates
         };
         let mut retry = false;
-        for (id, (term, due)) in ready {
+        for (id, drain) in ready {
             retry |= self.in_turn(|| {
                 let live = leading();
-                if live.as_ref().ok().copied() != Some(term) {
-                    let dead = live.is_ok() || self.log.leads(term).is_err();
+                if live.as_ref().ok().copied() != Some(drain.term) {
+                    let dead = live.is_ok() || self.log.leads(drain.term).is_err();
                     if dead {
-                        self.disarm_drain(id, Some(term));
+                        self.disarm_drain(id, Some(drain.term));
                     }
                     return !dead;
                 }
-                let Some(row) = self.row(id).filter(|r| r.status == WorkerStatus::Draining) else {
+                let Some(row) = self.row(id).filter(|r| {
+                    r.status == WorkerStatus::Draining && r.maker == Registrant::Control
+                }) else {
                     self.disarm_drain(id, None);
                     return false;
                 };
-                if at < due && self.active_leases(id) > 0 {
+                let active = self.active_leases(id);
+                let expired = drain.deadline.is_some_and(|due| at >= due);
+                if !expired && (!drain.counted || active > 0) {
                     return false;
                 }
-                let wrote = self.changed(DEREGISTER, by, term, || {
-                    self.take_row(row.id, row.revision, term).is_some()
+                let wrote = self.changed(DEREGISTER, by, drain.term, || {
+                    self.take_row(row.id, row.revision, drain.term).is_some()
                 });
                 if wrote.is_ok() {
+                    if expired && active > 0 {
+                        warn!(
+                            worker = %format_args!("{:016x}", row.id.0),
+                            active_leases = active,
+                            drain_window_secs = drain_window(row.facts.drain_settle_secs).as_secs(),
+                            "drain deadline elapsed with active leases still held; removing worker"
+                        );
+                    }
                     return false;
                 }
-                let gone = self.log.leads(term).is_err() || self.row(id).is_none();
+                let gone = self.log.leads(drain.term).is_err() || self.row(id).is_none();
                 if gone {
-                    self.disarm_drain(id, Some(term));
+                    self.disarm_drain(id, Some(drain.term));
                 }
                 !gone
             });
         }
         retry
             .then(|| at + DRAIN_RETRY)
-            .or_else(|| self.drains.lock().values().map(|&(_, due)| due).min())
+            .or_else(|| self.drains.lock().values().filter_map(|d| d.deadline).min())
     }
 
     pub(crate) async fn run_drains(
         self: Arc<Self>,
         by: Principal,
         leading: impl Fn() -> Result<u64, Status>,
+        mut led: watch::Receiver<Option<u64>>,
         mut stop: watch::Receiver<bool>,
     ) {
         let wake = Arc::clone(self.objects.idle_wake());
+        let (mut seen_term, mut led_open) = (None, true);
         while !*stop.borrow() {
             let notified = wake.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let next = self.sweep_drains(&by, &leading, tokio::time::Instant::now().into_std());
+            let now = tokio::time::Instant::now().into_std();
+            let mut wait_lead = false;
+            match *led.borrow_and_update() {
+                Some(term) if seen_term != Some(term) => {
+                    if leading().ok() == Some(term) {
+                        seen_term = Some(term);
+                        self.rearm_drains(term, now);
+                    } else {
+                        wait_lead = true;
+                    }
+                }
+                None => {
+                    if let Some(old) = seen_term.take() {
+                        let mut drains = self.drains.lock();
+                        drains.retain(|_, d| d.term != old);
+                        self.set_armed(&drains);
+                    }
+                }
+                _ => {}
+            }
+            let retry_at = wait_lead.then(|| now + DRAIN_RETRY);
+            let next = self
+                .sweep_drains(&by, &leading, now)
+                .into_iter()
+                .chain(retry_at)
+                .min();
             let timeout = async {
                 match next {
-                    Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+                    Some(d) => {
+                        let wake = now.checked_add(MAX_DRAIN_SLEEP).map_or(d, |c| d.min(c));
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+                    }
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
                 () = &mut notified => {}
                 () = timeout => {}
+                res = led.changed(), if led_open => led_open = res.is_ok(),
                 _ = stop.wait_for(|stop| *stop) => break,
             }
         }
