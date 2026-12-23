@@ -1354,7 +1354,7 @@ pub(super) fn single_estimated<'a>(
     now: Instant,
     said: &mut Option<Beside>,
 ) -> Decision {
-    let load_limits = own.holding_limits(&request.facts, &[members], loads, now);
+    let load_limits = own.holding_limits(&request.facts, (&[members], None), loads, now);
     let owing = Owing {
         owed,
         word: Cell::new(Charged::NONE),
@@ -1384,7 +1384,7 @@ pub(super) fn pair<'m>(
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Step<'m> {
-    match own.holding_limits(facts, &sides, loads, now) {
+    match own.holding_limits(facts, (&sides, None), loads, now) {
         Some(load_limits) if load_limits.hold().keeps() => step(
             own,
             load_limits,
@@ -1400,10 +1400,10 @@ pub(super) fn pair<'m>(
 }
 
 #[inline]
-pub(super) fn pair_inside<'m, const N: usize>(
+pub(super) fn pair_inside<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: admitted::Pools<'m, '_>,
     late: Option<&Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
@@ -1416,10 +1416,10 @@ pub(super) fn pair_inside<'m, const N: usize>(
 
 #[cold]
 #[inline(never)]
-fn pair_reads_holders<'m, const N: usize>(
+fn pair_reads_holders<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    sides: [&'m PoolMembers; N],
+    sides: admitted::Pools<'m, '_>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<&'m Arc<LoadLimits>> {
@@ -1429,7 +1429,7 @@ fn pair_reads_holders<'m, const N: usize>(
     if !reads {
         return None;
     }
-    own.holding_limits(facts, &sides, loads, now)
+    own.holding_limits(facts, sides, loads, now)
         .filter(|load_limits| load_limits.sized())
 }
 
@@ -1543,7 +1543,7 @@ pub(super) fn sized_step<'m>(
 pub(super) fn sized_unleased(
     (mut own, limits, road, now): (Loaded<'_, '_>, &Arc<LoadLimits>, u8, Instant),
     request: &mut Request<'_>,
-    (holds, asker): (bool, Option<&Asker>),
+    (holds, asker, word): (bool, Option<&Asker>, Option<Charged>),
     run: impl FnOnce(
         Loaded<'_, '_>,
         &mut Request<'_>,
@@ -1551,16 +1551,6 @@ pub(super) fn sized_unleased(
     ) -> Decision,
 ) -> Decision {
     let f = &request.facts;
-    let word = if let Some(a) = asker.filter(|_| holds && own.document.settles) {
-        match admitted::charge_keeping(own, f, a.body_tokens, PAIR, None, Some(a), now) {
-            Ok(w) => Some(w),
-            Err(r) => return r,
-        }
-    } else if let Some(r) = admitted::charged_first(own, f, None, asker, now) {
-        return r;
-    } else {
-        None
-    };
     let (enforces, holds) = (limits.hold().enforce, holds && asker.is_some());
     if enforces && holds {
         match prepare_ticket(own, limits, f, road, None, asker, now) {

@@ -725,9 +725,10 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn mark_sizing_dirty(&self) {
-        if self.sizing_slot != super::sizing::NO_SLOT {
+        let slot = self.sizing_slot.load(Acquire);
+        if slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
-                sizing.mark_dirty(self.sizing_slot);
+                sizing.mark_dirty(slot);
             }
         }
     }
@@ -1294,11 +1295,36 @@ impl Since {
         cleared
     }
 
-    /// A booking can outlive the worker. A retired member never counts again.
+    pub(super) fn reactivate(&self) {
+        let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
+        for stated in &self.load.stated {
+            stated.load.store(0.0_f64.to_bits(), SeqCst);
+            stated.sends.store(0.0_f64.to_bits(), SeqCst);
+            stated.reported.store(0.0_f64.to_bits(), SeqCst);
+            stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+            if let Some(room) = stated.room.as_deref() {
+                for slot in room {
+                    slot.store(f64::INFINITY.to_bits(), Release);
+                }
+            }
+        }
+        self.load.report_at.store(0, SeqCst);
+        self.load.load_panicked.store(false, SeqCst);
+        self.readiness_panicked.store(false, SeqCst);
+        self.last_unobservable_in_flight.store(0, SeqCst);
+        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        self.memberships.store(2, SeqCst);
+    }
+
+    /// A booking can outlive the worker. A retired member does not count unless reactivated.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
-        if let Some(sizing) = self.load_limits.sizing(self.pool) {
-            sizing.unregister(self.sizing_slot, &self.load);
+        let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);
+        if slot != super::sizing::NO_SLOT {
+            if let Some(sizing) = self.load_limits.sizing(self.pool) {
+                sizing.unregister(slot, &self.load);
+            }
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
