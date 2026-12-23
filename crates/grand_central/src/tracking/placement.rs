@@ -226,7 +226,7 @@ impl SendOwed {
     }
 
     #[inline]
-    fn ended_credit(&mut self, w: &dyn Worker, o: &Outcome, at: impl FnOnce() -> Instant) {
+    fn ended_credit(&mut self, w: &Arc<dyn Worker>, o: &Outcome, at: impl FnOnce() -> Instant) {
         let Err(sent) = self.at else {
             return;
         };
@@ -481,7 +481,7 @@ impl Encoders {
         &mut self,
         side: Side,
         told: Option<&Outcome>,
-        credit: Option<(&dyn Worker, &Outcome)>,
+        credit: Option<(&Arc<dyn Worker>, &Outcome)>,
         at: impl FnOnce() -> Instant + Copy,
     ) {
         let Some(named) = self.0.as_deref_mut() else {
@@ -1232,12 +1232,8 @@ impl Placement<'_> {
 
     pub(super) fn reported(&mut self, side: Side, outcome: Outcome, at: Instant) {
         let Some(held) = self.held.guard() else {
-            self.encoders.riders_end(
-                side,
-                Some(&outcome),
-                Some((self.worker.as_ref(), &outcome)),
-                || at,
-            );
+            self.encoders
+                .riders_end(side, Some(&outcome), Some((&self.worker, &outcome)), || at);
             return;
         };
         let outcome = Outcome {
@@ -1257,12 +1253,8 @@ impl Placement<'_> {
             });
             #[cfg(not(feature = "follower"))]
             let told: Option<Outcome> = None;
-            self.encoders.riders_end(
-                side,
-                told.as_ref(),
-                Some((self.worker.as_ref(), &outcome)),
-                at,
-            );
+            self.encoders
+                .riders_end(side, told.as_ref(), Some((&self.worker, &outcome)), at);
             return;
         };
         // The tell reads a copy with no served worker: it names the controller's row.
@@ -1287,8 +1279,8 @@ impl Placement<'_> {
             ..outcome
         };
         let worker = match (side, target.pair) {
-            (Side::Decode, Some(_)) => self.decode.as_deref(),
-            _ => Some(self.worker.as_ref()),
+            (Side::Decode, Some(_)) => self.decode.as_ref(),
+            _ => Some(&self.worker),
         };
         held.completed_on(worker, &outcome, at());
     }

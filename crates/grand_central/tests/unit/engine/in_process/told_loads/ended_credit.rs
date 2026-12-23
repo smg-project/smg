@@ -1321,7 +1321,7 @@ async fn partially_indexed_reload_retains_delta_reports_for_unindexed_worker() {
     engine.follow_registry(&mut members);
     let mut cells = SignalCells::default();
 
-    // Reload to least_load without running read_whole yet, then register b so only b is indexed.
+    // Reload to least_load without running read_whole yet, then register b so only b has a told entry.
     engine
         .apply(least_load_doc(2, None, 0))
         .expect("reload to least_load");
@@ -1334,14 +1334,14 @@ async fn partially_indexed_reload_retains_delta_reports_for_unindexed_worker() {
     monitor.apply_pushed_load(&b, 0, &WaitingSample(128), t0);
     monitor.flush_pushed_for_test();
     let snap0 = monitor.load_snapshot();
-    // Generation change triggers one full credit refresh, leaving a unindexed in by_address.
+    // Generation change triggers one full credit refresh while a still has no told entry.
     engine.tell_loads(&mut members, &mut cells, &snap0);
 
     let req_a = || PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
     let mut first = engine.place(&req_a()).expect("first on a");
     first.sent(Side::Single);
 
-    // Push an a-only delta while a is still unindexed.
+    // Push an a-only delta while a still has no told entry.
     let t1 = wait_next_micro(engine, engine.clock.micros(Instant::now())) + margin;
     monitor.apply_pushed_load(&a, 0, &WaitingSample(1), t1);
     monitor.flush_pushed_for_test();
@@ -1372,14 +1372,18 @@ async fn partially_indexed_reload_retains_delta_reports_for_unindexed_worker() {
         .map_or(0, |row| row.release_counting(0, pub_a1, delay));
     assert_eq!(
         done_a1, 1,
-        "a-only delta after reload must not be skipped while a is not yet in by_address"
+        "a-only delta after reload must not be skipped while a has no told entry"
     );
 
-    // Once read_whole runs, every held worker is indexed and subsequent deltas use the index.
+    // Once read_whole runs, every held worker has a told entry and subsequent deltas keep working.
     engine.follow_registry(&mut members);
     assert!(
-        !members.as_ref().expect("follow").needs_index(),
-        "index must be complete after read_whole"
+        members
+            .as_ref()
+            .expect("follow")
+            .joined()
+            .any(|id| id == rank_a.0),
+        "a must have a told entry after read_whole"
     );
     let mut second = engine.place(&req_a()).expect("second on a");
     second.sent(Side::Single);
@@ -1397,7 +1401,10 @@ async fn partially_indexed_reload_retains_delta_reports_for_unindexed_worker() {
         .load()
         .get(&rank_a)
         .map_or(0, |row| row.release_counting(0, pub_a2, delay));
-    assert_eq!(done_a2, 1, "indexed a-only delta must credit completion");
+    assert_eq!(
+        done_a2, 1,
+        "a-only delta after read_whole must credit completion"
+    );
 }
 
 #[tokio::test]
@@ -2423,5 +2430,503 @@ fn alternating_manual_host_lists_above_slot_63_reset_remembered_words_in_o1() {
         assert!(active_slots.contains(after, TARGET_SLOT));
         assert!(!active_slots.contains(after, 0));
         assert!(!other_slots.contains(after, TARGET_SLOT));
+    }
+}
+
+#[tokio::test]
+async fn stale_lease_after_same_id_replacement_does_not_discount_replacement_report_with_upkeep() {
+    use std::time::Duration;
+
+    use smg_worker::test_support::WorkerMonitor;
+
+    use super::{IncrementalSink, WaitingSample};
+    use crate::{
+        engine::in_process::{membership::Members, task::tests::asks},
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+
+    let a_old = ready_worker("http://ended-sameid-replace-a:8000", MODEL);
+    let a_new = ready_worker("http://ended-sameid-replace-a:8000", MODEL);
+    let b = ready_worker("http://ended-sameid-replace-b:8000", MODEL);
+    let id = worker_id(a_new.as_ref());
+    assert_eq!(id, worker_id(a_old.as_ref()));
+
+    let old_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_old), Arc::clone(&b)]));
+    let old_only = PublishedList::new(Arc::from(vec![Arc::clone(&a_old)]));
+    let new_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_new), Arc::clone(&b)]));
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let a_obj = registry.register(Arc::clone(&a_old)).expect("reg a_old");
+    registry.register(Arc::clone(&b)).expect("reg b");
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    engine.set_loads(monitor.subscribe());
+    let task = run_static(engine).await;
+
+    let margin = Duration::from_millis(20);
+    let t0 = Instant::now() + margin;
+    monitor.apply_pushed_load(&a_old, 0, &WaitingSample(0), t0);
+    monitor.apply_pushed_load(&b, 0, &WaitingSample(10_000), t0);
+    monitor.flush_pushed_for_test();
+    settle().await;
+
+    assert!(registry.replace(&a_obj, Arc::clone(&a_new)));
+    settle().await;
+
+    let only_a = [worker_id(b.as_ref())];
+    let mut old_maker = asks(31, &old_list, None);
+    old_maker.request.facts.tried = &only_a;
+    let d_old = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    let mut guard_old = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &old_maker, d_old)
+        .expect("stale direct lease");
+    let picked_old = guard_old.take(0).expect("picked a_old");
+    assert_eq!(picked_old.id, id);
+    guard_old.dispatched(d_old);
+
+    let mut stale_placed = engine
+        .place(&PlaceRequest::of(
+            MODEL,
+            WorkerLists::Single(old_only.lent()),
+        ))
+        .expect("stale placement");
+    stale_placed.sent(Side::Single);
+
+    let mut new_maker = asks(32, &new_list, None);
+    new_maker.request.facts.tried = &only_a;
+    let d_new = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    let mut guard_new = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &new_maker, d_new)
+        .expect("live replacement direct lease");
+    let picked_new = guard_new.take(0).expect("picked a_new");
+    assert_eq!(picked_new.id, id);
+    guard_new.dispatched(d_new);
+
+    // Upkeep tells a_new's complete post-send report to the shared (id, 0) credit row.
+    let t1 = wait_next_micro(engine, engine.clock.micros(d_new)) + margin;
+    monitor.apply_pushed_load(&a_new, 0, &WaitingSample(256), t1);
+    monitor.flush_pushed_for_test();
+    settle().await;
+
+    let snap = monitor.load_snapshot();
+    let (pub_new, pub_new_at, _) = snap
+        .scored_coverage_for(a_new.as_ref())
+        .expect("a_new source-bound coverage");
+    assert!(snap.scored_coverage_for(a_old.as_ref()).is_none());
+    let t_end = wait_next_micro(engine, engine.clock.micros(pub_new_at));
+
+    guard_old.completed(
+        &Outcome {
+            served: picked_old.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        t_end,
+    );
+    drop(guard_old);
+    stale_placed.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(stale_placed);
+
+    let (credit_map, delay) = engine
+        .standing_spec()
+        .engine()
+        .counting_ended()
+        .next()
+        .expect("least_load counts ended");
+    let done_stale = credit_map
+        .credits()
+        .tally
+        .load()
+        .get(&(id, 0))
+        .map_or(0, |row| row.release_counting(0, pub_new, delay));
+    assert_eq!(
+        done_stale, 0,
+        "stale handles from replaced worker must not discount replacement report after upkeep"
+    );
+
+    guard_new.completed(
+        &Outcome {
+            served: picked_new.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        t_end,
+    );
+    drop(guard_new);
+    let done_live = credit_map
+        .credits()
+        .tally
+        .load()
+        .get(&(id, 0))
+        .map_or(0, |row| row.release_counting(0, pub_new, delay));
+    assert_eq!(
+        done_live, 1,
+        "live lease on replacement worker must still credit its own report"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn load_source_wrapping_host_catches_up_before_upkeep_tells_report() {
+    use std::{
+        ptr,
+        sync::{atomic::AtomicUsize, Weak},
+        time::Duration,
+    };
+
+    use parking_lot::Mutex;
+    use smg_worker::{
+        registry::{event::WorkerEvent, WorkerId as ObjectId},
+        test_support::{counting_url_reads, WorkerMonitor},
+    };
+    use tokio::sync::broadcast::Receiver;
+
+    use super::{IncrementalSink, WaitingSample};
+    use crate::{
+        engine::in_process::{membership::Members, task::tests::asks},
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+
+    type LentPair = (Weak<dyn Worker>, Weak<dyn Worker>);
+
+    struct LendsHost {
+        registry: Arc<WorkerRegistry>,
+        lent: Mutex<Vec<LentPair>>,
+    }
+
+    impl LendsHost {
+        fn lend(&self, worker: &Arc<dyn Worker>) -> Arc<dyn Worker> {
+            let lent = counting_url_reads(Arc::clone(worker), Arc::new(AtomicUsize::new(0)));
+            self.lent
+                .lock()
+                .push((Arc::downgrade(&lent), Arc::downgrade(worker)));
+            lent
+        }
+    }
+
+    impl Members for LendsHost {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            Members::events(&*self.registry)
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+                .into_iter()
+                .map(|(id, worker)| (id, self.lend(&worker)))
+                .collect()
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            Some(self.registry.get(id).map(|worker| self.lend(&worker)))
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            self.lent
+                .lock()
+                .iter()
+                .rev()
+                .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
+                .map(|(_, canonical)| canonical.upgrade())
+        }
+    }
+
+    let a_canon = ready_worker("http://ended-lends-catchup-a:8000", MODEL);
+    let id = worker_id(a_canon.as_ref());
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(Arc::clone(&a_canon)).expect("reg a");
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let host = Arc::new(LendsHost {
+        registry: Arc::clone(&registry),
+        lent: Mutex::default(),
+    });
+
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    engine.set_loads(monitor.subscribe());
+    let task = run_static(engine).await;
+
+    let margin = Duration::from_millis(20);
+    let t0 = Instant::now() + margin;
+    monitor.apply_pushed_load(&a_canon, 0, &WaitingSample(0), t0);
+    monitor.flush_pushed_for_test();
+    settle().await;
+
+    let w_a = host.lend(&a_canon);
+    let wrapped_list = PublishedList::new(Arc::from(vec![Arc::clone(&w_a)]));
+
+    let mut placed = engine
+        .place(&PlaceRequest::of(
+            MODEL,
+            WorkerLists::Single(wrapped_list.lent()),
+        ))
+        .expect("placed on wrapped");
+    placed.sent(Side::Single);
+
+    let maker = asks(41, &wrapped_list, None);
+    let d_at = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    let mut guard = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &maker, d_at)
+        .expect("leased on wrapped");
+    let picked = guard.take(0).expect("picked wrapped");
+    assert_eq!(picked.id, id);
+    guard.dispatched(d_at);
+
+    // Stop upkeep before publishing so completion-time catch-up must resolve load_source.
+    task.abort();
+    let t1 = wait_next_micro(engine, engine.clock.micros(d_at)) + margin;
+    monitor.apply_pushed_load(&a_canon, 0, &WaitingSample(256), t1);
+    monitor.flush_pushed_for_test();
+
+    let snap = monitor.load_snapshot();
+    let (pub1, pub1_at, _) = snap
+        .scored_coverage_for(a_canon.as_ref())
+        .expect("canonical coverage");
+    assert!(snap.scored_coverage_for(w_a.as_ref()).is_none());
+    let t_end = wait_next_micro(engine, engine.clock.micros(pub1_at));
+
+    let (credit_map, delay) = engine
+        .standing_spec()
+        .engine()
+        .counting_ended()
+        .next()
+        .expect("least_load counts ended");
+    let done_now = || {
+        credit_map
+            .credits()
+            .tally
+            .load()
+            .get(&(id, 0))
+            .map_or(0, |row| row.release_counting(0, pub1, delay))
+    };
+
+    placed.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(placed);
+    assert_eq!(
+        done_now(),
+        1,
+        "load_source wrapping host must catch up before upkeep on unleased completion"
+    );
+
+    guard.completed(
+        &Outcome {
+            served: picked.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        t_end,
+    );
+    drop(guard);
+    assert_eq!(
+        done_now(),
+        2,
+        "load_source wrapping host must catch up before upkeep on leased completion"
+    );
+}
+
+#[tokio::test]
+async fn panicking_reacquired_worker_drop_in_tell_loads_is_contained_on_delta_and_full_paths() {
+    use std::{
+        ptr,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Weak,
+        },
+        time::Duration,
+    };
+
+    use parking_lot::Mutex;
+    use smg_worker::{
+        identity::basic::RequestCompletionSink,
+        registry::{event::WorkerEvent, WorkerId as ObjectId},
+        test_support::WorkerMonitor,
+    };
+    use tokio::sync::broadcast::Receiver;
+
+    use super::{IncrementalSink, WaitingSample};
+    use crate::engine::in_process::membership::Members;
+
+    #[derive(Debug)]
+    struct DropsLoudly {
+        armed: Arc<AtomicBool>,
+        fired: Arc<AtomicUsize>,
+    }
+
+    impl RequestCompletionSink for DropsLoudly {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for DropsLoudly {
+        fn drop(&mut self) {
+            if self.armed.load(Ordering::SeqCst) {
+                self.fired.fetch_add(1, Ordering::SeqCst);
+                panic!("temporary wrapper destructor panic");
+            }
+        }
+    }
+
+    type LentPair = (Weak<dyn Worker>, Weak<dyn Worker>);
+
+    struct PanickingDropHost {
+        registry: Arc<WorkerRegistry>,
+        lent: Mutex<Vec<LentPair>>,
+        indexed: bool,
+        url_indexed: bool,
+        panic_url: String,
+        armed: Arc<AtomicBool>,
+        fired: Arc<AtomicUsize>,
+    }
+
+    impl PanickingDropHost {
+        fn lend(&self, canonical: &Arc<dyn Worker>) -> Arc<dyn Worker> {
+            let temp = ready_worker(canonical.url(), MODEL);
+            if canonical.url() == self.panic_url {
+                temp.set_completion_sink(Some(Arc::new(DropsLoudly {
+                    armed: Arc::clone(&self.armed),
+                    fired: Arc::clone(&self.fired),
+                })));
+            }
+            self.lent
+                .lock()
+                .push((Arc::downgrade(&temp), Arc::downgrade(canonical)));
+            temp
+        }
+    }
+
+    impl Members for PanickingDropHost {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            Members::events(&*self.registry)
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+                .into_iter()
+                .map(|(id, worker)| (id, self.lend(&worker)))
+                .collect()
+        }
+
+        fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+            self.url_indexed.then(|| self.registry.get_id_by_url(url))
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            self.indexed
+                .then(|| self.registry.get(id).map(|worker| self.lend(&worker)))
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            self.lent
+                .lock()
+                .iter()
+                .rev()
+                .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
+                .map(|(_, canonical)| canonical.upgrade())
+        }
+    }
+
+    for (delta_path, indexed) in [(true, true), (true, false), (false, true), (false, false)] {
+        let a = ready_worker(
+            &format!("http://ended-drop-panic-{delta_path}-{indexed}-a:8000"),
+            MODEL,
+        );
+        let b = ready_worker(
+            &format!("http://ended-drop-panic-{delta_path}-{indexed}-b:8000"),
+            MODEL,
+        );
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&a)).expect("reg a");
+        registry.register(Arc::clone(&b)).expect("reg b");
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            Arc::clone(&registry),
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+        let armed = Arc::new(AtomicBool::new(false));
+        let fired = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(PanickingDropHost {
+            registry: Arc::clone(&registry),
+            lent: Mutex::default(),
+            indexed,
+            url_indexed: delta_path,
+            panic_url: a.url().to_owned(),
+            armed: Arc::clone(&armed),
+            fired: Arc::clone(&fired),
+        });
+
+        let engine: &'static InProcess =
+            Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+        engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+        engine.set_loads(monitor.subscribe());
+        let task = run_static(engine).await;
+
+        let margin = Duration::from_millis(20);
+        let t0 = Instant::now() + margin;
+        monitor.apply_pushed_load(&a, 0, &WaitingSample(0), t0);
+        monitor.apply_pushed_load(&b, 0, &WaitingSample(100), t0);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        assert_eq!(engine.upkeep_faults(), 0);
+
+        armed.store(true, Ordering::SeqCst);
+        let t1 = wait_next_micro(engine, engine.clock.micros(t0)) + margin;
+        monitor.apply_pushed_load(&a, 0, &WaitingSample(1), t1);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        armed.store(false, Ordering::SeqCst);
+
+        assert!(
+            fired.load(Ordering::SeqCst) >= 1,
+            "temporary wrapper drop must panic (delta={delta_path}, indexed={indexed})"
+        );
+        assert!(
+            !task.is_finished(),
+            "panicking wrapper destructor must not terminate run_with (delta={delta_path}, indexed={indexed})"
+        );
+        assert!(
+            engine.upkeep_faults() >= 1,
+            "panicking wrapper destructor must count as upkeep fault (delta={delta_path}, indexed={indexed})"
+        );
+
+        let t2 = wait_next_micro(engine, engine.clock.micros(t1)) + margin;
+        monitor.apply_pushed_load(&a, 0, &WaitingSample(2), t2);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        let snap2 = monitor.load_snapshot();
+        let kept = engine.loads.newest();
+        assert!(
+            kept.as_ref().is_some_and(|s| Arc::ptr_eq(s, &snap2)),
+            "run_with must keep subsequent snapshots after contained drop panic (delta={delta_path}, indexed={indexed})"
+        );
+        let expected_sample = engine.clock.micros(
+            snap2
+                .latest_complete_at()
+                .expect("snap2 complete sample timestamp"),
+        );
+        assert!(
+            engine.loads.latest_sample.load(Ordering::Acquire) >= expected_sample,
+            "run_with must advance latest_sample for subsequent snapshot (delta={delta_path}, indexed={indexed})"
+        );
+        task.abort();
     }
 }

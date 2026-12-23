@@ -322,7 +322,7 @@ impl Drop for UnleasedCredit {
         if *self.state.get_mut() == Self::OK && self.door.may_count_ended(self.sent_micros) {
             let ended = *self.ended_micros.get_mut();
             self.door
-                .record_ended(Some(&*self.worker), (self.rank, self.sent_micros, ended));
+                .record_ended(Some(&self.worker), (self.rank, self.sent_micros, ended));
         }
     }
 }

@@ -3,14 +3,15 @@
 //! says [`ReleaseReason::Abandoned`], so a host whose client left releases with
 //! [`ReleaseReason::ClientGone`] before it lets the handle go.
 
-#[cfg(feature = "in-process")]
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-#[cfg(feature = "follower")]
-use std::sync::Arc;
 use std::{
     fmt,
     ops::Deref,
     time::{Duration, Instant},
+};
+#[cfg(feature = "in-process")]
+use std::{
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    sync::Arc,
 };
 
 #[cfg(feature = "in-process")]
@@ -1250,7 +1251,12 @@ impl<D: Deref<Target: DecisionEngine>> Drop for DecisionGuard<D> {
 
 #[cfg(feature = "in-process")]
 impl DecisionGuard<&'static InProcess> {
-    pub(super) fn completed_on(&mut self, w: Option<&dyn Worker>, outcome: &Outcome, now: Instant) {
+    pub(super) fn completed_on(
+        &mut self,
+        w: Option<&Arc<dyn Worker>>,
+        outcome: &Outcome,
+        now: Instant,
+    ) {
         self.finish_completed(outcome, now, |d, g, h, o, t| {
             d.say_completed_on(w, g, h, o, t);
         });

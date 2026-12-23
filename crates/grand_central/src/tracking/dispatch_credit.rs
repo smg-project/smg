@@ -139,7 +139,7 @@ impl DispatchCredit {
         self.counts_ended.get().is_some()
     }
 
-    #[cfg(feature = "in-process")]
+    #[cfg(any(all(test, feature = "in-process"), feature = "controller"))]
     pub(crate) fn reported(
         &self,
         rank: (WorkerId, u16),
@@ -148,12 +148,24 @@ impl DispatchCredit {
         delay: (u64, u64),
         told_micros: u64,
     ) {
-        if let Some(row) = self.credits().tally.load().get(&rank) {
-            row.count_behind(publication, sampled, delay, told_micros);
-        }
+        self.reported_by(rank, (publication, 0), sampled, delay, told_micros);
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn reported_by(
+        &self,
+        rank: (WorkerId, u16),
+        (publication, publisher): (u64, u64),
+        sampled: impl FnOnce() -> u64,
+        delay: (u64, u64),
+        told_micros: u64,
+    ) {
+        if let Some(row) = self.credits().tally.load().get(&rank) {
+            row.count_behind_by(publication, sampled, delay, told_micros, publisher);
+        }
+    }
+
+    #[cfg(any(all(test, feature = "in-process"), feature = "controller"))]
     pub(crate) fn completed(
         &self,
         rank: (WorkerId, u16),
@@ -162,11 +174,24 @@ impl DispatchCredit {
         latest: Option<(u64, u64)>,
         sampled: impl FnOnce() -> u64,
     ) {
+        self.completed_by(rank, (sent, ended), delay, latest, sampled, 0);
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) fn completed_by(
+        &self,
+        rank: (WorkerId, u16),
+        (sent, ended): (u64, u64),
+        delay: (u64, u64),
+        latest: Option<(u64, u64)>,
+        sampled: impl FnOnce() -> u64,
+        publisher: u64,
+    ) {
         if let Some(row) = self.credits().tally.load().get(&rank) {
             if let Some((publication, told)) = latest {
-                row.count_behind(publication, sampled, delay, told);
+                row.count_behind_by(publication, sampled, delay, told, publisher);
             }
-            row.completed(sent, ended);
+            row.completed_by(sent, ended, publisher);
         }
     }
 

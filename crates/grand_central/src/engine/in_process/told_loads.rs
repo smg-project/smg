@@ -2,7 +2,7 @@
 //! snapshot taken between, the earlier is told to no stage.
 
 use std::{
-    mem,
+    mem, ptr,
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
@@ -11,7 +11,7 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot};
 
 use super::{
     document::InForce,
-    membership::{Follow, Joined},
+    membership::{Follow, Joined, Samples, StandingCache},
     InProcess,
 };
 use crate::{
@@ -29,6 +29,11 @@ use crate::{
 };
 
 type RankEnd = ((WorkerId, u16), u64, u64);
+
+#[inline(always)]
+fn publisher_key(worker: &dyn Worker) -> u64 {
+    ptr::from_ref(worker).cast::<()>().addr() as u64
+}
 
 impl InProcess {
     /// Tells the stages each joined worker's new report before keeping `newest`.
@@ -57,10 +62,9 @@ impl InProcess {
             }
             return;
         };
-        let mut standing = None;
+        let mut standing = StandingCache::new(self);
         let (cursor, generation) = (newest.cursor(), document.spec.generation());
-        let full =
-            follow.tell_all || (counts && follow.told_gen != generation) || follow.needs_index();
+        let full = follow.tell_all || (counts && follow.told_gen != generation);
         if !full {
             let delta = newest.changed_since(follow.told_cursor);
             if let Some(urls) = delta.and_then(|c| self.delta_objects(follow, c)) {
@@ -70,20 +74,7 @@ impl InProcess {
                         if let Some((id, w)) =
                             self.joined_object(follow, object, &mut standing, !counts)
                         {
-                            if counts {
-                                let _ = self.held(|| {
-                                    self.tell_ended_one(
-                                        &document,
-                                        id,
-                                        w.0.as_ref(),
-                                        w.1.as_ref(),
-                                        newest,
-                                    );
-                                });
-                            }
-                            if keeps {
-                                self.tell_one(&document, id, w, newest, cells);
-                            }
+                            self.tell_joined(&document, id, w, newest, cells, (counts, keeps));
                         }
                     }
                 }
@@ -97,39 +88,44 @@ impl InProcess {
         follow.tell_all = false;
         follow.untold.clear();
         self.for_each_joined(follow, &mut standing, !counts, |id, worker| {
-            if counts {
-                let _ = self.held(|| {
-                    self.tell_ended_one(
-                        &document,
-                        id,
-                        worker.0.as_ref(),
-                        worker.1.as_ref(),
-                        newest,
-                    );
-                });
-            }
-            if keeps {
-                self.tell_one(&document, id, worker, newest, cells);
-            }
+            self.tell_joined(&document, id, worker, newest, cells, (counts, keeps));
         });
         follow.told_cursor = cursor;
         follow.told_gen = generation;
     }
 
-    fn tell_one(
+    fn tell_joined(
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: Joined<'_>,
+        (worker, source, told): Joined<'_>,
         newest: &LoadSnapshot,
         cells: &mut SignalCells,
+        (counts, keeps): (bool, bool),
     ) {
-        let Some(report) = self.new_report(document, id, worker, newest, cells) else {
-            return;
-        };
-        document.spec.engine().tell_loads(|tell| {
-            self.held(|| tell(&report));
-        });
+        if counts {
+            let _ = self.held(|| {
+                self.tell_ended_one(document, id, worker.as_ref(), source.as_ref(), newest);
+            });
+        }
+        let report = keeps
+            .then(|| {
+                self.new_report(
+                    document,
+                    id,
+                    (worker.as_ref(), &source, told),
+                    newest,
+                    cells,
+                )
+            })
+            .flatten();
+        self.drop_worker(worker);
+        self.drop_worker(source);
+        if let Some(report) = report {
+            document.spec.engine().tell_loads(|tell| {
+                self.held(|| tell(&report));
+            });
+        }
     }
 
     /// A panic in conversion counts as a fault and the report counts as told, though no stage hears
@@ -138,20 +134,20 @@ impl InProcess {
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: Joined<'_>,
+        (worker, source, told): (&dyn Worker, &Arc<dyn Worker>, Option<&Samples>),
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let told = worker.2?;
+        let told = told?;
         let (report, sampled_at, revision, rank_fresh_at) = self.held(|| {
-            let (r, at, _, fresh) = newest.report_fresh_for_worker(&worker.1)?;
-            Some((r, at, newest.update_with_revision_for(&worker.1)?.1, fresh))
+            let (r, at, _, fresh) = newest.report_fresh_for_worker(source)?;
+            Some((r, at, newest.update_with_revision_for(source)?.1, fresh))
         })??;
         if !report_samples(report, sampled_at, revision, &mut told.borrow_mut()) {
             return None;
         }
-        self.held(move || {
-            let spec = &worker.0.metadata().spec;
+        self.held(|| {
+            let spec = &worker.metadata().spec;
             let clock = &self.clock;
             let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock);
             let signals = if document.keepers_read_signals {
@@ -196,8 +192,15 @@ impl InProcess {
         if let Some((p, at, c)) = snap.scored_coverage_for(source) {
             let (sp, g) = (&w.metadata().spec, doc.spec.generation());
             let (s, told) = (self.sample_at(stated_ranks(sp), c), self.clock.micros(at));
+            let publisher = publisher_key(source);
             for (count, delay) in doc.spec.engine().counting_ended() {
-                count.reported((id, stated_rank(sp)), p, || s, (g, delay), told);
+                count.reported_by(
+                    (id, stated_rank(sp)),
+                    (p, publisher),
+                    || s,
+                    (g, delay),
+                    told,
+                );
             }
         }
     }
@@ -206,9 +209,13 @@ impl InProcess {
         if let Some(reg) = self.members.get() {
             for (obj, w) in reg.standing() {
                 let id = reg.facts_of(&w).id_or(worker_id(w.as_ref()));
-                let src = reg
-                    .load_source(&obj, &w)
-                    .unwrap_or_else(|| Some(Arc::clone(&w)));
+                let src = match reg.load_source(&obj, &w) {
+                    Some(src) => {
+                        self.members.note_load_source();
+                        src
+                    }
+                    None => Some(Arc::clone(&w)),
+                };
                 if let Some(src) = src {
                     self.tell_ended_one(doc, id, w.as_ref(), src.as_ref(), snap);
                 }
@@ -221,7 +228,7 @@ impl InProcess {
     pub(super) fn leased_completed(
         &self,
         doc: &InForce,
-        worker: Option<&dyn Worker>,
+        worker: Option<&Arc<dyn Worker>>,
         fallback: bool,
         h: &HeldDecision<'_>,
         o: &Outcome,
@@ -244,16 +251,31 @@ impl InProcess {
     }
 
     #[cold]
-    pub(crate) fn record_ended(&self, w: Option<&dyn Worker>, end: RankEnd) {
+    pub(crate) fn record_ended(&self, w: Option<&Arc<dyn Worker>>, end: RankEnd) {
         let doc = self.in_force();
         self.record_ended_under(&doc, w, true, end);
+    }
+
+    fn load_source_for(
+        &self,
+        id: WorkerId,
+        w: &Arc<dyn Worker>,
+    ) -> Option<Option<Arc<dyn Worker>>> {
+        let reg = self.members.get()?;
+        let obj = self
+            .members
+            .object_id_of(id)
+            .or_else(|| reg.id_by_url(w.url()).flatten())?;
+        let src = reg.load_source(&obj, w)?;
+        self.members.note_load_source();
+        Some(src)
     }
 
     #[cold]
     fn record_ended_under(
         &self,
         doc: &InForce,
-        w: Option<&dyn Worker>,
+        w: Option<&Arc<dyn Worker>>,
         fallback: bool,
         (rank, sent, ended): RankEnd,
     ) {
@@ -261,22 +283,69 @@ impl InProcess {
             return;
         }
         self.word_caught(|| {
-            let owned = (w.is_none() && fallback)
-                .then(|| self.members.object_of(rank.0))
-                .flatten();
-            let worker = w.or(owned.as_deref());
-            let row = worker.and_then(|w| {
-                self.loads.with_latest(|snap| {
-                    let (p, t, c) = snap.scored_coverage_for(w)?;
-                    let sp = &w.metadata().spec;
-                    let s = self.sample_at(stated_ranks(sp), c);
-                    (stated_rank(sp) == rank.1).then(|| ((p, self.clock.micros(t)), s))
-                })
+            let owned = if let Some(worker) = w {
+                if self.members.has_load_source() {
+                    match self.load_source_for(rank.0, worker) {
+                        Some(Some(src)) => Some(src),
+                        Some(None) => return,
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            } else if fallback {
+                let Some(src) = self.members.object_of(rank.0) else {
+                    return;
+                };
+                Some(src)
+            } else {
+                return;
+            };
+            let mut late_source: Option<Arc<dyn Worker>> = None;
+            let mut dead_source = false;
+            let row = self.loads.with_latest(|snap| {
+                let source = owned.as_deref().or_else(|| w.map(Arc::as_ref))?;
+                let cov = match snap.scored_coverage_for(source) {
+                    Some(cov) => Some(cov),
+                    None if !self.members.has_load_source() => {
+                        match w.and_then(|worker| self.load_source_for(rank.0, worker)) {
+                            Some(Some(src)) => {
+                                let cov = snap.scored_coverage_for(src.as_ref());
+                                late_source = Some(src);
+                                cov
+                            }
+                            Some(None) => {
+                                dead_source = true;
+                                None
+                            }
+                            None => None,
+                        }
+                    }
+                    None => None,
+                }?;
+                let spec_worker = w
+                    .map(Arc::as_ref)
+                    .or(late_source.as_deref())
+                    .unwrap_or(source);
+                let sp = &spec_worker.metadata().spec;
+                let s = self.sample_at(stated_ranks(sp), cov.2);
+                (stated_rank(sp) == rank.1).then(|| ((cov.0, self.clock.micros(cov.1)), s))
             });
+            if dead_source {
+                return;
+            }
+            let Some(source) = late_source
+                .as_deref()
+                .or(owned.as_deref())
+                .or_else(|| w.map(Arc::as_ref))
+            else {
+                return;
+            };
+            let publisher = publisher_key(source);
             let g = doc.spec.generation();
             let (latest, s) = row.map_or((None, 0), |(l, s)| (Some(l), s));
             for (count, delay) in doc.spec.engine().counting_ended() {
-                count.completed(rank, (sent, ended), (g, delay), latest, || s);
+                count.completed_by(rank, (sent, ended), (g, delay), latest, || s, publisher);
             }
         });
     }

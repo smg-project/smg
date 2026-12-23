@@ -152,11 +152,10 @@ impl Dispatches {
     }
 }
 
-/// One lane of a row's dispatches, on a cache line of its own, so its traffic never invalidates
-/// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..7: ended sends ([`Ended`]), what the
-/// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
-/// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
-/// delay (`RankCredit::told_delay`) and generation. A send/end reads `copied` after `copy_told`.
+/// One lane of a row's dispatches on its own cache line. Spare 24 bytes (`ended`) hold, in lanes
+/// 0..8: ended sends ([`Ended`]), [`RankCredit::gone`], `RankCredit::copied`,
+/// [`RankCredit::released_through`], `RankCredit::told`, `RankCredit::told_delay`, generation, and
+/// `RankCredit::told_publisher`. A send/end reads `copied` after `copy_told`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -725,17 +724,35 @@ impl RankCredit {
         &self.lanes[5].ended.since
     }
 
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn told_publisher(&self) -> &AtomicU64 {
+        &self.lanes[7].ended.since
+    }
+
+    #[cfg(all(test, feature = "in-process"))]
+    pub(crate) fn count_behind(
+        &self,
+        publication: u64,
+        sampled: impl FnOnce() -> u64,
+        delay: (u64, u64),
+        told_micros: u64,
+    ) {
+        self.count_behind_by(publication, sampled, delay, told_micros, 0);
+    }
+
     /// Starts or refreshes the ended-request count behind `publication`, evaluating `sampled`
     /// before taking any lane lock and re-checking under all lane locks. A reload changing
     /// `delay_micros` refreshes the cutoff for the same publication (shrinking it resets count).
     /// An older generation keeps `told_delay` and `told_gen`, advancing only newer publications.
     #[cfg(feature = "in-process")]
-    pub(crate) fn count_behind(
+    pub(crate) fn count_behind_by(
         &self,
         publication: u64,
         sampled: impl FnOnce() -> u64,
         (generation, delay_micros): (u64, u64),
         told_micros: u64,
+        publisher: u64,
     ) {
         // Seventh lane's spare room: newest told generation; older callers never replace it or delay.
         let told_gen = &self.lanes[6].ended.since;
@@ -769,6 +786,7 @@ impl RankCredit {
         let prev_through = told.since.swap(through, Ordering::Relaxed);
         if current < publication {
             told.sends[0].store(told_micros as i64, Ordering::Relaxed);
+            self.told_publisher().store(publisher, Ordering::Relaxed);
             self.done.store(publication << DONE_BITS, Ordering::Release);
             let oldest = self.release_from.load(Ordering::Relaxed);
             self.oldest_micros.store(oldest, Ordering::Release);
@@ -783,15 +801,21 @@ impl RankCredit {
         }
     }
 
-    /// Counts a completed request when the newest report reflects its send and was told ahead of
-    /// its end, after the instant the row stands behind (`told().sends[1]`).
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn completed(&self, sent_micros: u64, ended_micros: u64) {
+        self.completed_by(sent_micros, ended_micros, 0);
+    }
+
+    /// Counts a completed request when the newest report reflects its send, matches `publisher`,
+    /// and was told ahead of its end, after the instant the row stands behind (`told().sends[1]`).
+    #[cfg(feature = "in-process")]
+    pub(crate) fn completed_by(&self, sent_micros: u64, ended_micros: u64, publisher: u64) {
         let _first = self.lanes[0].dispatches.lock();
         let told = self.told();
         let through = told.since.load(Ordering::Relaxed);
         let [at, note] = [0, 1].map(|sum| told.sends[sum].load(Ordering::Relaxed) as u64);
-        let counts = note < sent_micros && sent_micros <= through && at < ended_micros;
+        let same = self.told_publisher().load(Ordering::Relaxed) == publisher;
+        let counts = same && note < sent_micros && sent_micros <= through && at < ended_micros;
         if counts && self.done.load(Ordering::Relaxed) & DONE_MASK != DONE_MASK {
             self.done.fetch_add(1, Ordering::Release);
             self.oldest_micros

@@ -978,7 +978,7 @@ impl InProcess {
 
     pub(crate) fn say_completed_on(
         &self,
-        w: Option<&dyn Worker>,
+        w: Option<&Arc<dyn Worker>>,
         _: GatewayId,
         h: &HeldDecision<'_>,
         o: Outcome,
@@ -996,7 +996,7 @@ impl InProcess {
             if self.may_count_ended(sent) {
                 let (worker, fallback) = match &retained {
                     membership::LeaseWorker::Unknown => (w, true),
-                    membership::LeaseWorker::Bound(arc) => (arc.as_deref(), false),
+                    membership::LeaseWorker::Bound(arc) => (arc.as_ref(), false),
                 };
                 self.leased_completed(&document, worker, fallback, h, &o, (sent, now));
             }
