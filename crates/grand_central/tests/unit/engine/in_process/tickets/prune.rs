@@ -8,7 +8,9 @@ use smg_worker::{
 use super::*;
 use crate::{
     engine::{
-        decision::ShedReason, decision_engine::DecisionEngine, framework::admission::BandTerms,
+        decision::ShedReason,
+        decision_engine::DecisionEngine,
+        framework::admission::{edges::tests::logged, BandTerms},
         FixedFacts, LentList, ListCell, PublishedList, Unplaced,
     },
     stages::StageRegistry,
@@ -1013,4 +1015,83 @@ fn unserved_model_churn_with_shared_empty_list_retires_quiescent_rooms() {
         "dropping empty cell must retire room while shared empty Arc lives"
     );
     assert_eq!(Arc::strong_count(&shared_empty), 1);
+}
+
+#[test]
+fn unserved_wildcard_model_retires_quietly_while_served_model_loss_warns_and_closes() {
+    let engine = leaked_engine(adm_spec(1, "wildcard_edges"));
+    let admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    let shared_empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let now = Instant::now();
+
+    let unserved_logs = logged(|| {
+        for attempt in 0..5_u64 {
+            let cell = ListCell::default();
+            let req = PlaceRequest::of(
+                "unserved_typo",
+                WorkerLists::Single(LentList::of(&shared_empty, &cell)),
+            );
+            assert!(matches!(
+                engine.place(&req),
+                Err(Unplaced::Shed {
+                    reason: ShedReason::NoEndpoints,
+                    ..
+                })
+            ));
+            drop(cell);
+            engine.sweep(now + Duration::from_secs(attempt + 1));
+            assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+        }
+    });
+    assert!(
+        unserved_logs.is_empty(),
+        "unserved model with per-cell empty list must emit no WARN or retirement INFO:\n{unserved_logs}"
+    );
+
+    let worker = ready_worker("http://edge-served-w0:8000");
+    let served_list = PublishedList::with_facts(Arc::from([worker]), |_| FixedFacts::default());
+    let healthy_logs = logged(|| {
+        let req = PlaceRequest::of("served_model", WorkerLists::Single(served_list.lent()));
+        let placed = engine.place(&req).expect("served model must place");
+        drop(placed);
+    });
+    assert!(
+        healthy_logs.is_empty(),
+        "healthy served model must stay quiet:\n{healthy_logs}"
+    );
+
+    drop(served_list);
+    let served_loss_logs = logged(|| {
+        engine.sweep(now + Duration::from_secs(10));
+    });
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    let lines: Vec<_> = served_loss_logs.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "served model losing its last worker must emit WARN and closing INFO:\n{served_loss_logs}"
+    );
+    for word in [
+        "WARN",
+        "counts no worker",
+        "admission=wildcard_edges",
+        "model=served_model",
+    ] {
+        assert!(lines[0].contains(word), "{word}: {}", lines[0]);
+    }
+    for word in [
+        "INFO",
+        "an admission's load limit is retired: no list names the model",
+        "admission=wildcard_edges",
+        "model=served_model",
+    ] {
+        assert!(lines[1].contains(word), "{word}: {}", lines[1]);
+    }
 }

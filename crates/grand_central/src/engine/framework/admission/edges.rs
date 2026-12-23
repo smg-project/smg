@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use tracing::{info, warn};
 
-use super::{LoadLimitRule, LoadLimits};
+use super::{LoadLimitRule, LoadLimits, UNLISTED};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Said {
@@ -36,6 +36,9 @@ impl LoadLimits {
             }
             let stale = counted.load(Relaxed) == 0;
             let idle = stale && rule.pool == Self::ENCODERS && self.encoders_absent();
+            if stale && !idle && self.members[rule.pool].load(Relaxed) & !UNLISTED < 2 {
+                continue;
+            }
             if (stale, idle) != (said.stale, said.idle) {
                 (said.stale, said.idle) = (stale, idle);
                 let edge = match (stale, idle) {

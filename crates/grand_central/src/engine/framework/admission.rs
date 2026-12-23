@@ -2681,9 +2681,7 @@ impl DeferredDrops {
 impl Drop for DeferredDrops {
     #[inline]
     fn drop(&mut self) {
-        if !self.workers.is_empty()
-            || !self.payloads.payloads.is_empty()
-            || !self.rooms.is_empty()
+        if !self.workers.is_empty() || !self.payloads.payloads.is_empty() || !self.rooms.is_empty()
         {
             self.drain_drop();
         }

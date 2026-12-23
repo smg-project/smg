@@ -7,7 +7,9 @@ use std::{
 use parking_lot::Mutex;
 
 use super::{
-    super::{over_bit, Admitted, BandEntries, Hold, LoadLimitRule, LoadLimits, UNCOUNTED},
+    super::{
+        over_bit, Admitted, BandEntries, Hold, LoadLimitRule, LoadLimits, UNCOUNTED, UNLISTED,
+    },
     Edge, Said,
 };
 use crate::{
@@ -83,6 +85,7 @@ fn a_load_limit_over_a_counted_pool_tells_nothing() {
 fn a_load_limit_that_counts_no_worker_is_told_once_and_so_is_its_return() {
     let (_, load_limits) = admitted();
     let mut said = [Said::default()];
+    load_limits.members[0].store(2, Relaxed);
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
     assert_eq!(told(&load_limits, &mut said), []);
@@ -164,7 +167,8 @@ pub(crate) fn logged(run: impl FnOnce()) -> String {
 
 #[test]
 fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
-    let (admitted, _lines) = admitted();
+    let (admitted, lines) = admitted();
+    lines.members[0].store(2, Relaxed);
     let text = logged(|| {
         let clock = DecisionClock::new();
         admitted.swept(&clock, Instant::now());
@@ -187,6 +191,7 @@ fn the_upkeeps_pass_writes_one_line_for_a_turn_by_its_names() {
 fn each_turn_is_written_at_its_level_in_its_own_words() {
     let (_, lines) = admitted();
     let mut said = [Said::default()];
+    lines.members[0].store(2, Relaxed);
     let text = logged(|| {
         lines.latched();
         lines.say(&mut said, "batch", MODEL);
@@ -232,4 +237,33 @@ fn an_encoders_line_that_closes_nothing_is_written_in_its_own_words() {
     ] {
         assert!(text.contains(word), "{word}: {text}");
     }
+}
+
+#[test]
+fn a_pool_with_no_listed_worker_skips_stale_without_clearing_prior_warning() {
+    let (_, load_limits) = admitted();
+    let mut said = [Said::default()];
+    for members in [0, UNLISTED, 1, 1 | UNLISTED] {
+        load_limits.members[0].store(members, Relaxed);
+        load_limits.latched();
+        assert_eq!(told(&load_limits, &mut said), []);
+        assert!(!said[0].is_stale());
+    }
+
+    load_limits.members[0].store(2, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
+    assert!(said[0].is_stale());
+
+    // An empty list or label cut after warning must not emit a spurious Fresh edge.
+    load_limits.members[0].store(1, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), []);
+    assert!(said[0].is_stale());
+
+    // A previously staffed pool losing its list retains `2` under `UNLISTED` and still warns.
+    let mut fresh = [Said::default()];
+    load_limits.members[0].store(2 | UNLISTED, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut fresh), [(0, Edge::Stale)]);
 }
