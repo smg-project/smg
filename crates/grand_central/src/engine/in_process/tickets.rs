@@ -4223,6 +4223,7 @@ impl InProcess {
     pub(crate) fn lead_taken(&self, led: u64) {
         let now = Instant::now();
         until_taken(|| self.tickets.lead_taken(&*self.in_force(), led, now));
+        self.affinity.keep(&[]);
     }
 
     /// Drops held tickets on leadership loss while keeping charges and blocking late

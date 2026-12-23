@@ -164,6 +164,9 @@ pub struct SglangCompactBatch {
     pub grid_thw: Vec<[i64; 3]>,
     pub placeholder_lengths: Vec<u32>,
     pub second_per_grid_ts: Option<(Vec<f32>, Vec<u32>)>,
+    /// Per-video temporal-group timestamps in seconds (`None` for a clip whose prefill lays it
+    /// out without stamps); mutually exclusive with `second_per_grid_ts`.
+    pub video_timestamps: Option<Vec<Option<Vec<f64>>>>,
     pub item_hashes: Vec<String>,
 }
 
@@ -243,6 +246,41 @@ fn extract_second_per_grid(
     }
 }
 
+/// Validates that `video_timestamps` matches `grid_thw` clip count, positive `grid_t`, and finite
+/// floating-point values before handing the compact artifact to the encoder bridge.
+fn validate_video_timestamps(
+    video_timestamps: &[Option<Vec<f64>>],
+    grid_thw: &[[i64; 3]],
+) -> Result<()> {
+    anyhow::ensure!(
+        video_timestamps.len() == grid_thw.len(),
+        "managed encoder video_timestamps count {} does not match video_grid_thw count {}",
+        video_timestamps.len(),
+        grid_thw.len()
+    );
+    for (item_idx, (clip_timestamps, row)) in video_timestamps.iter().zip(grid_thw).enumerate() {
+        let grid_t = usize::try_from(row[0]).ok().filter(|&t| t > 0);
+        let Some(grid_t) = grid_t else {
+            anyhow::bail!(
+                "invalid video_grid_thw temporal size {} for video item {item_idx}",
+                row[0]
+            );
+        };
+        if let Some(clip_timestamps) = clip_timestamps {
+            anyhow::ensure!(
+                clip_timestamps.len() == grid_t,
+                "managed encoder video_timestamps[{item_idx}] length {} does not match grid_t {grid_t}",
+                clip_timestamps.len()
+            );
+            anyhow::ensure!(
+                clip_timestamps.iter().all(|ts| ts.is_finite()),
+                "managed encoder video_timestamps[{item_idx}] contains a non-finite value"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn assemble_sglang_compact_batches(
     intermediate: MultimodalIntermediate,
     dtype: &str,
@@ -288,10 +326,24 @@ pub(super) fn assemble_sglang_compact_batches(
             "image_grid_thw"
         };
         let grid_thw = extract_grid_thw(&batch.preprocessed.model_specific, grid_key)?;
-        let second_per_grid_ts = if is_video {
-            extract_second_per_grid(&batch.preprocessed.model_specific)
+        // SGLang's timestamped families split `video_grid_thw` per frame for M-RoPE, so a
+        // per-video `second_per_grid_ts` beside `video_timestamps` indexes out of bounds.
+        let (video_timestamps, second_per_grid_ts) = if is_video {
+            if let Some(timestamps) = batch.video_timestamps {
+                validate_video_timestamps(&timestamps, &grid_thw)?;
+                (Some(timestamps), None)
+            } else {
+                (
+                    None,
+                    extract_second_per_grid(&batch.preprocessed.model_specific),
+                )
+            }
         } else {
-            None
+            anyhow::ensure!(
+                batch.video_timestamps.is_none(),
+                "managed encoder non-video batch cannot carry video_timestamps"
+            );
+            (None, None)
         };
         let placeholder_lengths: Vec<u32> = placeholders_for_bindings(&batch.bindings, true)?
             .into_iter()
@@ -348,6 +400,7 @@ pub(super) fn assemble_sglang_compact_batches(
                 grid_thw,
                 placeholder_lengths,
                 second_per_grid_ts,
+                video_timestamps,
                 item_hashes,
             },
         ));
