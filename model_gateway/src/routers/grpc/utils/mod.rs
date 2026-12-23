@@ -19,9 +19,10 @@ pub(crate) mod tonic_ext;
 pub(crate) use chat_utils::{
     completion_finish_reason, decode_blocking_in_batch, decode_ids_blocking, encode_blocking,
     encode_blocking_in_batch, encode_prompt_blocking, encode_texts_blocking,
-    missing_tokenizer_response, parse_finish_reason, render_chat_blocking, request_as_rendered_for,
-    resolve_tokenizer, send_error_sse, validate_chat_template_content_parts, CallIdFamily,
-    CallTurns, InPlaceBudget, MediaListing, PromptError,
+    lookup_tokenizer_for_media, missing_tokenizer_response, parse_finish_reason,
+    render_chat_blocking, request_as_rendered_for, resolve_tokenizer, resolve_tokenizer_for_media,
+    send_error_sse, validate_chat_template_content_parts, CallIdFamily, CallTurns, InPlaceBudget,
+    MediaListing, PromptError,
 };
 pub use chat_utils::{
     create_stop_decoder, process_chat_messages, process_chat_messages_with_encoding,

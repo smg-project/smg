@@ -409,3 +409,70 @@ fn the_stage_keeps_a_forced_calls_constraint_with_the_tools_its_template_rendere
     );
     assert_eq!(first, second, "both are given the same constraint");
 }
+
+#[tokio::test]
+async fn messages_preparation_carries_one_tokenizer_snapshot_into_resolve_media() {
+    use std::sync::{atomic::Ordering, Arc};
+
+    use openai_protocol::messages::CreateMessageRequest;
+    use serde_json::json;
+
+    use crate::routers::{
+        error,
+        grpc::{
+            common::stages::PipelineStage,
+            context::{PreparationOutput, RequestContext},
+            regular::stages::{
+                messages::MessagePreparationStage,
+                testing::{multimodal_swap_fixture, tiny_png_base64},
+            },
+        },
+    };
+
+    const MODEL: &str = "org/multimodal-swap";
+    let fixture = multimodal_swap_fixture(MODEL).await;
+
+    let request: CreateMessageRequest = serde_json::from_value(json!({
+        "model": MODEL,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image", "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": tiny_png_base64()
+            }}
+        ]}]
+    }))
+    .unwrap();
+    let mut ctx = RequestContext::for_messages_carrying_its_tools(
+        Arc::new(request),
+        None,
+        MODEL.into(),
+        Arc::clone(&fixture.components),
+    );
+    MessagePreparationStage::new(&[])
+        .execute(&mut ctx)
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "messages preparation must keep v1 snapshot across re-registration: {} ({})",
+                err.status(),
+                error::extract_error_code_from_response(&err)
+            )
+        });
+
+    assert!(fixture.swapped.load(Ordering::SeqCst));
+    assert!(ctx
+        .state
+        .tokenizer
+        .as_ref()
+        .is_some_and(|tok| Arc::ptr_eq(tok, &fixture.tokenizer_v1)));
+    assert!(ctx.state.multimodal_intermediate.is_some());
+    let Some(PreparationOutput::Messages { token_ids, .. }) = ctx.state.preparation else {
+        panic!("expected messages preparation output");
+    };
+    assert!(token_ids.contains(&151655), "{token_ids:?}");
+    assert!(fixture.config_registry.get("tok-v1").is_none());
+    assert!(fixture.config_registry.get("tok-v2").is_none());
+}

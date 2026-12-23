@@ -12,6 +12,28 @@ use serde_json::{Map, Value};
 use super::plan::MediaPlan;
 use crate::routers::grpc::utils::message_utils::tool_result_image_blocks;
 
+pub(crate) fn chat_has_media(messages: &[ChatMessage]) -> bool {
+    messages.iter().any(|msg| {
+        let content = match msg {
+            ChatMessage::User { content, .. }
+            | ChatMessage::System { content, .. }
+            | ChatMessage::Developer { content, .. }
+            | ChatMessage::Tool { content, .. }
+            | ChatMessage::Root { content, .. } => Some(content),
+            ChatMessage::Assistant { .. } | ChatMessage::Function { .. } => None,
+        };
+        matches!(content, Some(MessageContent::Parts(parts)) if parts.iter().any(|part| match part {
+            ContentPart::ImageUrl { .. }
+            | ContentPart::AudioUrl { .. }
+            | ContentPart::InputAudio { .. }
+            | ContentPart::VideoUrl { .. } => true,
+            ContentPart::Text { .. } | ContentPart::Refusal { .. } | ContentPart::Unknown(_) => {
+                false
+            }
+        }))
+    })
+}
+
 fn extract_media_parts<'a>(
     messages: impl IntoIterator<Item = &'a ChatMessage>,
 ) -> Vec<MediaContentPart> {
@@ -222,6 +244,23 @@ fn tool_result_order(messages: &[ChatMessage], tokenizer: &dyn Tokenizer) -> Opt
 
 fn parse_detail(detail: &str) -> Option<ImageDetail> {
     ImageDetail::parse(detail)
+}
+
+pub(crate) fn messages_has_media(messages: &[InputMessage]) -> bool {
+    let supported = |image: &ImageBlock| match &image.source {
+        ImageSource::Base64 { .. } | ImageSource::Url { .. } => true,
+        ImageSource::File { .. } => false,
+    };
+    messages.iter().any(|msg| {
+        msg.role == Role::User
+            && matches!(&msg.content, InputContent::Blocks(blocks) if blocks.iter().any(|block| {
+                match block {
+                    InputContentBlock::Image(image) => supported(image),
+                    InputContentBlock::ToolResult(tr) => tool_result_image_blocks(tr).any(supported),
+                    _ => false,
+                }
+            }))
+    })
 }
 
 fn extract_media_parts_messages(messages: &[InputMessage]) -> Vec<MediaContentPart> {

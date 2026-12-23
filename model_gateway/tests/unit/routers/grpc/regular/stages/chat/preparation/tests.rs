@@ -681,3 +681,54 @@ async fn resolved_chat_preparation_rejects_repointed_alias_even_with_cached_toke
         "model_not_found"
     );
 }
+
+#[tokio::test]
+async fn chat_preparation_carries_one_tokenizer_snapshot_into_resolve_media() {
+    use std::sync::atomic::Ordering;
+
+    use crate::routers::grpc::regular::stages::testing::{
+        multimodal_swap_fixture, tiny_png_base64,
+    };
+
+    const MODEL: &str = "org/multimodal-swap";
+    let fixture = multimodal_swap_fixture(MODEL).await;
+    let png_url = format!("data:image/png;base64,{}", tiny_png_base64());
+
+    let body = request(json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image_url", "image_url": {"url": png_url}}
+        ]}]
+    }));
+    let mut ctx = RequestContext::for_chat(
+        Arc::new(body),
+        None,
+        MODEL.into(),
+        Arc::clone(&fixture.components),
+    );
+    ChatPreparationStage::new(&[])
+        .prepare(&mut ctx)
+        .await
+        .unwrap_or_else(|err| {
+            panic!(
+                "chat preparation must keep v1 snapshot across re-registration: {} ({})",
+                err.status(),
+                error::extract_error_code_from_response(&err)
+            )
+        });
+
+    assert!(fixture.swapped.load(Ordering::SeqCst));
+    assert!(ctx
+        .state
+        .tokenizer
+        .as_ref()
+        .is_some_and(|tok| Arc::ptr_eq(tok, &fixture.tokenizer_v1)));
+    assert!(ctx.state.multimodal_intermediate.is_some());
+    let Some(PreparationOutput::Chat { token_ids, .. }) = ctx.state.preparation else {
+        panic!("expected chat preparation output");
+    };
+    assert!(token_ids.contains(&151655), "{token_ids:?}");
+    assert!(fixture.config_registry.get("tok-v1").is_none());
+    assert!(fixture.config_registry.get("tok-v2").is_none());
+}

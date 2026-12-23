@@ -92,8 +92,12 @@ pub(crate) async fn prepare_chat_like(
         .map_err(|e| error::bad_request("unsupported_content_part", e))?;
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
-        let tokenizer =
-            utils::resolve_tokenizer(ctx, "ChatPreparationStage::prepare_chat").map_err(|e| *e)?;
+        let (tokenizer, tokenizer_entry) = utils::resolve_tokenizer_for_media(
+            ctx,
+            "ChatPreparationStage::prepare_chat",
+            multimodal::chat_has_media(&request.messages),
+        )
+        .map_err(|e| *e)?;
         token_ids::validate_logit_bias_token_ids(
             request.logit_bias.as_ref(),
             tokenizer.as_ref(),
@@ -117,30 +121,34 @@ pub(crate) async fn prepare_chat_like(
         )
         .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
-        let plan = match media_listing {
-            utils::MediaListing::AsRendered => multimodal::media_plan_chat_as_rendered(
-                &request.messages,
-                &request.other,
-                &*tokenizer,
-                body_ref.tools.as_deref().map(<[_]>::len),
-            )
-            .map_err(|e| error::bad_request("unsupported_content_part", e))?,
-            utils::MediaListing::RequestOrder => {
-                multimodal::media_plan_chat(&request.messages, &request.other)
-            }
-        };
-
         let model_id = ctx.input.model_id.as_str();
-        let media = multimodal::resolve_media(
-            &ctx.components,
-            model_id,
-            &*tokenizer,
-            "ChatPreparationStage::execute",
-            || plan,
-            true,
-            body_ref.tools.is_some(),
-        )
-        .await?;
+        let media = match tokenizer_entry {
+            Some(entry) => {
+                let plan = match media_listing {
+                    utils::MediaListing::AsRendered => multimodal::media_plan_chat_as_rendered(
+                        &request.messages,
+                        &request.other,
+                        &*tokenizer,
+                        body_ref.tools.as_deref().map(<[_]>::len),
+                    )
+                    .map_err(|e| error::bad_request("unsupported_content_part", e))?,
+                    utils::MediaListing::RequestOrder => {
+                        multimodal::media_plan_chat(&request.messages, &request.other)
+                    }
+                };
+                multimodal::resolve_media(
+                    &ctx.components,
+                    model_id,
+                    entry,
+                    "ChatPreparationStage::execute",
+                    || plan,
+                    true,
+                    body_ref.tools.is_some(),
+                )
+                .await?
+            }
+            None => multimodal::resolve_empty_media(model_id, &*tokenizer, true),
+        };
         let media_order = media.media_order;
 
         // Step 1: Process messages and apply chat template (a render long

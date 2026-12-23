@@ -12,6 +12,7 @@ use crate::routers::{
     grpc::{
         common::stages::PipelineStage,
         context::{PreparationOutput, RequestContext},
+        multimodal,
         regular::{
             stages::{
                 reading,
@@ -53,8 +54,12 @@ impl MessagePreparationStage {
         ctx: &mut RequestContext,
         request: &CreateMessageRequest,
     ) -> Result<(), Response> {
-        let tokenizer = utils::resolve_tokenizer(ctx, "MessagePreparationStage::prepare_messages")
-            .map_err(|e| *e)?;
+        let (tokenizer, tokenizer_entry) = utils::resolve_tokenizer_for_media(
+            ctx,
+            "MessagePreparationStage::prepare_messages",
+            multimodal::messages_has_media(&request.messages),
+        )
+        .map_err(|e| *e)?;
 
         // Derived once, before the tool listing and the render (its thinking) read it.
         let provider = ProviderProfile::for_model(&request.model);
@@ -74,15 +79,20 @@ impl MessagePreparationStage {
         let tools_for_template = (!listed_tools.is_empty()).then_some(&*listed_tools);
 
         let model_id = ctx.input.model_id.as_str();
-        let media = message_utils::resolve_messages_media(
-            &ctx.components,
-            model_id,
-            &*tokenizer,
-            &request.messages,
-            true,
-            tools_for_template.is_some(),
-        )
-        .await?;
+        let media = match tokenizer_entry {
+            Some(entry) => {
+                message_utils::resolve_messages_media(
+                    &ctx.components,
+                    model_id,
+                    entry,
+                    &request.messages,
+                    true,
+                    tools_for_template.is_some(),
+                )
+                .await?
+            }
+            None => multimodal::resolve_empty_media(model_id, &*tokenizer, true),
+        };
         let media_order = media.media_order;
 
         let (mut processed_messages, prompt_encoding, forced_calls) =

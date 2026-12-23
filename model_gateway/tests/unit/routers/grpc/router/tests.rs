@@ -3281,3 +3281,55 @@ async fn retry_reselection_refuses_repointed_alias_after_attempt_one_fails() {
         "attempt 1 must reach prod, whose generate hook swaps the registry"
     );
 }
+
+#[tokio::test]
+async fn count_tokens_carries_one_tokenizer_snapshot_into_resolve_media() {
+    use std::sync::atomic::Ordering;
+
+    use crate::routers::grpc::regular::stages::testing::{
+        register_swapping_multimodal_model, tiny_png_base64,
+    };
+
+    const MODEL: &str = "org/multimodal-swap";
+    let ctx = grpc_ctx(regular_routing_mode()).await;
+    let (_dir_v1, _dir_v2, _tok_v1, swapped) = register_swapping_multimodal_model(
+        &ctx.tokenizer_registry,
+        &ctx.multimodal_config_registry,
+        &ctx.worker_registry,
+        MODEL,
+    )
+    .await;
+    let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+    let tenant_meta = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body: CountMessageTokensRequest = serde_json::from_value(serde_json::json!({
+        "model": MODEL,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "describe"},
+            {"type": "image", "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": tiny_png_base64()
+            }}
+        ]}]
+    }))
+    .unwrap();
+
+    let response = router
+        .route_messages_count_tokens(None, &tenant_meta, body, MODEL)
+        .await;
+    let status = response.status();
+    let code = error::extract_error_code_from_response(&response).to_owned();
+    let raw = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "count_tokens must keep v1 snapshot across re-registration: {code} ({parsed})"
+    );
+    assert!(swapped.load(Ordering::SeqCst));
+    assert_eq!(parsed["input_tokens"], 1, "{parsed}");
+    assert!(ctx.multimodal_config_registry.get("tok-v1").is_none());
+    assert!(ctx.multimodal_config_registry.get("tok-v2").is_none());
+}

@@ -7,6 +7,7 @@ use axum::response::Response;
 use llm_multimodal::{MediaPartOrder, Modality};
 use llm_tokenizer::{
     chat_template::ChatTemplateContentFormat,
+    registry::TokenizerEntry,
     traits::{MediaHandling, Tokenizer},
 };
 use openai_protocol::worker::MmProcessingMode;
@@ -50,17 +51,44 @@ pub(crate) struct MediaContext {
     pub(crate) model_config: Option<Arc<MultimodalModelConfig>>,
 }
 
+pub(crate) fn resolve_empty_media(
+    model_id: &str,
+    tokenizer: &dyn Tokenizer,
+    record_media: bool,
+) -> ResolvedMedia {
+    if record_media {
+        Metrics::record_mm_request_images(model_id, "none", 0);
+    }
+    let media_order =
+        if tokenizer.renderer_capabilities().media_handling == MediaHandling::TemplateText {
+            MediaPartOrder::Authored
+        } else {
+            MediaPartOrder::MediaFirst
+        };
+    ResolvedMedia {
+        media_order,
+        media: None,
+    }
+}
+
 /// Set `record_media` for chat and Messages (including `max_tokens: 0`); clear it for
-/// `count_tokens`.
+/// `count_tokens`. Uses the caller's single [`TokenizerEntry`] snapshot without re-reading
+/// `tokenizer_registry`.
 pub(crate) async fn resolve_media(
     components: &SharedComponents,
     model_id: &str,
-    tokenizer: &dyn Tokenizer,
+    tokenizer_entry: TokenizerEntry,
     stage: &'static str,
     plan: impl FnOnce() -> MediaPlan,
     record_media: bool,
     has_tools: bool,
 ) -> Result<ResolvedMedia, Response> {
+    let TokenizerEntry {
+        id: tokenizer_id,
+        source: tokenizer_source,
+        tokenizer,
+        ..
+    } = tokenizer_entry;
     let record = |plan: &MediaPlan| {
         for &modality in plan.modalities() {
             Metrics::record_mm_request_media(
@@ -129,23 +157,6 @@ pub(crate) async fn resolve_media(
             "Multimodal content detected but multimodal processing is not available",
         ));
     };
-    // Bound straight from the lookup: a named `Option` moved from here would
-    // keep its slot in this future beside `entry` across the await below.
-    let Some(entry) = components
-        .tokenizer_registry
-        .get_by_name(model_id)
-        .or_else(|| components.tokenizer_registry.get_by_id(model_id))
-    else {
-        error!(
-            function = stage,
-            model = %model_id,
-            "Tokenizer entry not found for multimodal processing"
-        );
-        return Err(error::bad_request(
-            "multimodal_config_missing",
-            format!("Tokenizer not found for model: {model_id}"),
-        ));
-    };
 
     // Drop the limits before the order lookup. This future is inlined into the boxed route and
     // stage futures per request, and its largest state already holds the prepared placeholders.
@@ -154,10 +165,10 @@ pub(crate) async fn resolve_media(
         multimodal::prepare_placeholder_tokens(
             &plan,
             model_id,
-            tokenizer,
+            tokenizer.as_ref(),
             mm_components,
-            &entry.id,
-            &entry.source,
+            &tokenizer_id,
+            &tokenizer_source,
             &engine_limits,
             |format| multimodal::fleet_reads_format(&components.worker_registry, model_id, format),
         )
@@ -208,8 +219,12 @@ pub(crate) async fn resolve_media(
             ),
         ));
     }
-    let media_order =
-        multimodal::resolve_media_part_order(model_id, tokenizer, mm_components, &model_config);
+    let media_order = multimodal::resolve_media_part_order(
+        model_id,
+        tokenizer.as_ref(),
+        mm_components,
+        &model_config,
+    );
 
     Ok(ResolvedMedia {
         media_order,
@@ -217,8 +232,8 @@ pub(crate) async fn resolve_media(
             plan,
             placeholders,
             components: Arc::clone(mm_components),
-            tokenizer_id: entry.id,
-            tokenizer_source: entry.source,
+            tokenizer_id,
+            tokenizer_source,
             model_config: Some(model_config),
         }),
     })

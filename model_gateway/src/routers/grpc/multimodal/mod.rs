@@ -75,7 +75,10 @@ pub(crate) use config::{
     load_image_preprocessor_config, load_video_preprocessor_config, multimodal_config_from_tekken,
     MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig,
 };
-pub(crate) use detect::{media_plan_chat, media_plan_chat_as_rendered, media_plan_messages};
+pub(crate) use detect::{
+    chat_has_media, media_plan_chat, media_plan_chat_as_rendered, media_plan_messages,
+    messages_has_media,
+};
 pub(crate) use encoder_budget::engine_encoder_budget;
 pub(crate) use inflight::{
     reserve_multimodal_inflight, InflightPermit, UNIT_BYTES as INFLIGHT_UNIT_BYTES,
@@ -97,7 +100,7 @@ pub(crate) use refs::{
 };
 #[cfg(test)]
 pub(crate) use refs::{MM_ITEM_DETAIL_LABEL, MM_ITEM_HINTS_LABEL, MM_PROCESSOR_LABEL};
-pub(crate) use resolve::{resolve_media, MediaContext, ResolvedMedia};
+pub(crate) use resolve::{resolve_empty_media, resolve_media, MediaContext, ResolvedMedia};
 pub(crate) use serialize::WireMismatch;
 pub(crate) use settings::{init_mm_settings, mm_settings, MultimodalSettings};
 pub(crate) use transport::{

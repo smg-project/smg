@@ -1029,3 +1029,137 @@ fn a_clip_in_a_system_message_takes_the_requests_frame_count() {
         assert_eq!(clips, ["https://example.com/a.mp4"]);
     }
 }
+
+#[test]
+fn has_media_predicates_match_empty_plans() {
+    let chat_cases: Vec<(&str, Vec<ChatMessage>, bool)> = vec![
+        (
+            "plain text",
+            vec![ChatMessage::User {
+                content: MessageContent::Text("hi".to_string()),
+                name: None,
+                ext: Default::default(),
+            }],
+            false,
+        ),
+        (
+            "assistant image is ignored",
+            vec![ChatMessage::Assistant {
+                content: Some(MessageContent::Parts(vec![ContentPart::ImageUrl {
+                    image_url: ImageUrl {
+                        url: "https://a/1.png".to_string().into(),
+                        detail: None,
+                        max_long_side_pixel: None,
+                    },
+                }])),
+                name: None,
+                refusal: None,
+                audio: None,
+                function_call: None,
+                tool_calls: None,
+                reasoning: Default::default(),
+                ext: Default::default(),
+            }],
+            false,
+        ),
+        (
+            "user image",
+            vec![ChatMessage::User {
+                content: MessageContent::Parts(vec![ContentPart::ImageUrl {
+                    image_url: ImageUrl {
+                        url: "https://a/1.png".to_string().into(),
+                        detail: None,
+                        max_long_side_pixel: None,
+                    },
+                }]),
+                name: None,
+                ext: Default::default(),
+            }],
+            true,
+        ),
+        (
+            "tool audio",
+            vec![ChatMessage::Tool {
+                content: MessageContent::Parts(vec![ContentPart::InputAudio {
+                    input_audio: InputAudio {
+                        data: "AA==".to_string().into(),
+                        format: "wav".to_string(),
+                    },
+                }]),
+                tool_call_id: "call_1".to_string(),
+            }],
+            true,
+        ),
+        (
+            "system video",
+            vec![ChatMessage::System {
+                content: MessageContent::Parts(vec![ContentPart::VideoUrl {
+                    video_url: VideoUrl {
+                        url: "https://a/1.mp4".to_string().into(),
+                        detail: None,
+                        fps: None,
+                        max_long_side_pixel: None,
+                    },
+                }]),
+                name: None,
+                ext: Default::default(),
+            }],
+            true,
+        ),
+    ];
+    for (label, messages, expected) in chat_cases {
+        assert_eq!(chat_has_media(&messages), expected, "{label}");
+        assert_eq!(
+            !media_plan_chat(&messages, &Map::new()).is_empty(),
+            expected,
+            "{label}"
+        );
+    }
+
+    let message_cases: Vec<(&str, Value, bool)> = vec![
+        (
+            "plain text",
+            serde_json::json!([{"role": "user", "content": "hi"}]),
+            false,
+        ),
+        (
+            "file image source",
+            serde_json::json!([{"role": "user", "content": [
+                {"type": "image", "source": {"type": "file", "file_id": "file_1"}}
+            ]}]),
+            false,
+        ),
+        (
+            "assistant image ignored",
+            serde_json::json!([{"role": "assistant", "content": [
+                {"type": "image", "source": {"type": "url", "url": "https://a/1.png"}}
+            ]}]),
+            false,
+        ),
+        (
+            "user base64 image",
+            serde_json::json!([{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+            ]}]),
+            true,
+        ),
+        (
+            "tool result image",
+            serde_json::json!([{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tu_1", "content": [
+                    {"type": "image", "source": {"type": "url", "url": "https://a/1.png"}}
+                ]}
+            ]}]),
+            true,
+        ),
+    ];
+    for (label, value, expected) in message_cases {
+        let messages: Vec<InputMessage> = serde_json::from_value(value).unwrap();
+        assert_eq!(messages_has_media(&messages), expected, "{label}");
+        assert_eq!(
+            !media_plan_messages(&messages).is_empty(),
+            expected,
+            "{label}"
+        );
+    }
+}
