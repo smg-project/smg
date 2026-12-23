@@ -2377,8 +2377,12 @@ mod tests {
         );
     }
 
+    /// Pins deinterleave/channel/block wiring vs `f32_words`; arithmetic is gated by `WireWriter`.
     #[test]
     fn pixtral_f32_fused_loop_matches_f32_words_bits_across_shipped_norms() {
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        use crate::pixel_convert::tests::avx2_f32_words_for_test;
+
         let mut no_norm_cfg = checkpoint_config();
         no_norm_cfg.do_normalize = Some(false);
         let mut half_rescale_cfg = checkpoint_config();
@@ -2428,8 +2432,8 @@ mod tests {
             "non_unit_scale_nonzero_offset",
             PixelNorm {
                 scale: 0.3_f32,
-                offset: [10.1_f32, 20.2_f32, 30.3_f32],
-                divisor: [0.26862954_f32, 0.26130258_f32, 0.27577711_f32],
+                offset: DEFAULT_IMAGE_MEAN.map(|v| (v * 255.0) as f32),
+                divisor: DEFAULT_IMAGE_STD.map(|v| v as f32),
                 channel_block: 1,
             },
         ));
@@ -2456,9 +2460,8 @@ mod tests {
                         .zip(ch_bytes[c].as_chunks::<16>().0)
                         .enumerate()
                     {
-                        let want_blk = crate::pixel_convert::tests::avx2_f32_words_for_test(
-                            *src_blk, scale, offset[c], divisor[c],
-                        );
+                        let want_blk =
+                            avx2_f32_words_for_test(*src_blk, scale, offset[c], divisor[c]);
                         assert_eq!(
                             got_blk, &want_blk,
                             "{label}: channel {c} block {blk} fused loop diverged from f32_words"
