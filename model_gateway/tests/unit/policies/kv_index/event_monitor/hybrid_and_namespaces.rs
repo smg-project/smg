@@ -176,6 +176,7 @@ fn live_batch(seq: u64, events: Vec<KvCacheEvent>) -> KvEventBatch {
         dp_rank: None,
         snapshot: None,
         load: None,
+        publisher_incarnation: 0,
     }
 }
 
@@ -201,6 +202,7 @@ fn snapshot_batch(
             unknown_before: 0,
         }),
         load: None,
+        publisher_incarnation: 0,
     }
 }
 
@@ -453,6 +455,7 @@ fn namespace_gap_replay_and_eviction_preserve_per_namespace_isolation() {
             applied: 4,
             replay_pending: true,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -467,6 +470,7 @@ fn namespace_gap_replay_and_eviction_preserve_per_namespace_isolation() {
             applied: 6,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -557,6 +561,7 @@ fn namespace_duplicate_batches_do_not_resurrect_or_double_count_blocks() {
             applied: 12,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_ns_parity(
@@ -641,6 +646,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 1,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_ns_parity(
@@ -693,6 +699,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 20,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(index.worker_block_count(w1), 6);
@@ -730,6 +737,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 25,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(admit(&feed, id, &post_live), BatchOutcome::Applied);
@@ -743,6 +751,7 @@ fn namespace_restart_out_of_range_and_snapshot_recovery_leave_no_phantoms() {
             applied: 26,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     for phantom in [&pre_prompt, &pre_only, &post_restart, &abandoned_prompt] {
@@ -856,6 +865,7 @@ fn hybrid_publisher_restart_wipes_window_views_and_caps_depth_to_post_restart_wi
             applied: 2,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 
@@ -956,6 +966,7 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
             applied: 9,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     let view = index.groups().get(w1).expect("hybrid worker group view");
@@ -1004,6 +1015,7 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
             applied: 12,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert_eq!(admit(&feed1, id1, &post_live), BatchOutcome::Applied);
@@ -1014,6 +1026,7 @@ fn hybrid_abandoned_snapshot_replaced_by_complete_snapshot_reflects_replacement_
             applied: 13,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(view.is_complete());
@@ -1141,6 +1154,7 @@ fn hybrid_namespaced_restart_caps_owning_namespace_without_leaking_to_peers() {
             applied: 2,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
 

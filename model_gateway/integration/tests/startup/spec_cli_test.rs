@@ -38,11 +38,7 @@ async fn serve(
 ) -> Result<()> {
     let mut controller = Controller::bind(config).await?;
     controller.identity_as_told("control")?;
-    if source.is_dir() {
-        controller.spec_store(source).await?;
-    } else {
-        controller.spec_file(source).await?;
-    }
+    controller.spec_file(source).await?;
     let addresses = controller.addresses();
     let control = addresses.of(Scope::Control).context("control listener")?;
     let gateway = addresses.of(Scope::Gateway).context("gateway listener")?;
