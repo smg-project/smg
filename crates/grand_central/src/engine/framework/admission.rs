@@ -2064,17 +2064,14 @@ impl Held {
         &mut self,
         (id, first): Key,
         now_micros: u64,
-        (wake_sized, mut url_faulted): (bool, bool),
+        (wake_sized, mut url_faulted, known_ready): (bool, bool, Option<bool>),
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
-        let worker = &self.worker;
-        for m in &mut self.of {
-            m.ready_gen = m.since.readiness_gen.load(SeqCst);
-        }
-        let Some(ready) = worker_ready(&**worker, payloads) else {
-            self.mark_restate_failed();
-            return None;
+        let ready = match known_ready {
+            Some(ready) => ready,
+            None => self.read_ready(payloads)?,
         };
+        let worker = &self.worker;
         let (ranks, report) = ((first, self.ranks), self.report);
         let needs_window = self.of.iter().any(|m| {
             m.load_limits.limits().any(|(r, _)| {
@@ -2365,6 +2362,26 @@ impl Held {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
         }
+    }
+
+    fn read_ready(&mut self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        for m in &mut self.of {
+            m.ready_gen = m.since.readiness_gen.load(SeqCst);
+        }
+        let Some(ready) = worker_ready(&*self.worker, payloads) else {
+            self.mark_restate_failed();
+            return None;
+        };
+        Some(ready)
+    }
+
+    fn readiness_transition(&mut self, payloads: &mut DeferredPayloads) -> Option<Option<bool>> {
+        let ready = self.read_ready(payloads)?;
+        let changed = self
+            .of
+            .iter()
+            .any(|m| (m.since.load.over.load(SeqCst) & NOT_READY == 0) != ready);
+        Some(changed.then_some(ready))
     }
 
     fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
@@ -2946,6 +2963,12 @@ enum Update<'a> {
     /// A named value aged out: restate those workers alone.
     Refresh,
     Sweep,
+}
+
+enum ReadyScope<'a> {
+    All,
+    Url(&'a str),
+    Keys(FxHashSet<Key>),
 }
 
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
@@ -4287,7 +4310,7 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
+                    match held.restate(key, now_micros, (wake_sized, false, None), defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
                             retry.entry(key).or_insert(None);
@@ -4308,6 +4331,7 @@ impl Admitted {
         key: Key,
         held: &mut Held,
         now_micros: u64,
+        recoveries: Option<&mut Vec<Key>>,
         (expiries, retry, payloads): (
             &mut BTreeSet<(u64, Key)>,
             &mut RetryMap,
@@ -4316,10 +4340,19 @@ impl Admitted {
     ) -> bool {
         let old = held.valid_through;
         let step = (|| {
-            if !held.readiness_changed(payloads)? {
-                return Some(None);
-            }
-            held.restate_until(key, now_micros, &self.columns, (false, false), payloads)
+            let known_ready = match recoveries {
+                Some(deferred) => match held.readiness_transition(payloads)? {
+                    Some(true) => {
+                        deferred.push(key);
+                        return Some(None);
+                    }
+                    Some(false) => Some(false),
+                    None => return Some(None),
+                },
+                None => None,
+            };
+            let flags = (false, false, known_ready);
+            held.restate_until(key, now_micros, &self.columns, flags, payloads)
                 .map(Some)
         })();
         match step {
@@ -4337,13 +4370,7 @@ impl Admitted {
         }
     }
 
-    /// Reconciles readiness for workers lacking a `WorkerRuntime` observer (`StatusChanged` or lag).
-    #[cold]
-    #[must_use]
-    pub(crate) fn restated_status(&self, url: Option<&str>, now_micros: u64) -> (bool, u64) {
-        if !self.has_load_limits() {
-            return (false, 0);
-        }
+    fn reconcile_readiness(&self, now_micros: u64, scope: ReadyScope<'_>) -> (bool, u64) {
         let mut payloads = DeferredPayloads::default();
         let mut defer = LoadDefer::enter(&mut payloads);
         let mut guard = self.kept.lock();
@@ -4356,19 +4383,42 @@ impl Admitted {
             ..
         } = &mut *guard;
         let mut reopened = false;
-        if let Some(url) = url {
-            if let Some(keys) = by_url.get(url) {
-                for &key in keys {
-                    if let Some(held) = workers.get_mut(&key) {
-                        let out = (&mut *expiries, &mut *retry, defer.sink());
-                        reopened |= self.restate_ready_key(key, held, now_micros, out);
+        let mut recoveries = Vec::new();
+        {
+            let mut visit = |key: Key, held: &mut Held| {
+                let out = (&mut *expiries, &mut *retry, defer.sink());
+                reopened |=
+                    self.restate_ready_key(key, held, now_micros, Some(&mut recoveries), out);
+            };
+            match scope {
+                ReadyScope::Url(url) => {
+                    if let Some(keys) = by_url.get(url) {
+                        for &key in keys {
+                            if let Some(held) = workers.get_mut(&key) {
+                                visit(key, held);
+                            }
+                        }
+                    }
+                }
+                ReadyScope::All => {
+                    for (&key, held) in workers.iter_mut() {
+                        visit(key, held);
+                    }
+                }
+                ReadyScope::Keys(keys) => {
+                    for key in keys {
+                        if let Some(held) = workers.get_mut(&key) {
+                            visit(key, held);
+                        }
                     }
                 }
             }
-        } else {
-            for (&key, held) in workers.iter_mut() {
+        }
+        // Apply deferred readiness recoveries only after all readiness losses remove capacity.
+        for key in recoveries {
+            if let Some(held) = workers.get_mut(&key) {
                 let out = (&mut *expiries, &mut *retry, defer.sink());
-                reopened |= self.restate_ready_key(key, held, now_micros, out);
+                reopened |= self.restate_ready_key(key, held, now_micros, None, out);
             }
         }
         self.latched(known);
@@ -4378,6 +4428,20 @@ impl Admitted {
         drop(guard);
         drop(defer);
         (reopened | self.takes_owed(), faults)
+    }
+
+    /// Reconciles readiness for workers lacking a `WorkerRuntime` observer (`StatusChanged` or lag).
+    #[cold]
+    #[must_use]
+    pub(crate) fn restated_status(&self, url: Option<&str>, now_micros: u64) -> (bool, u64) {
+        if !self.has_load_limits() {
+            return (false, 0);
+        }
+        let scope = match url {
+            Some(url) => ReadyScope::Url(url),
+            None => ReadyScope::All,
+        };
+        self.reconcile_readiness(now_micros, scope)
     }
 
     #[cold]
@@ -4390,30 +4454,7 @@ impl Admitted {
         if keys.is_empty() {
             return (false, 0);
         }
-        let mut payloads = DeferredPayloads::default();
-        let mut defer = LoadDefer::enter(&mut payloads);
-        let mut guard = self.kept.lock();
-        let Kept {
-            known,
-            workers,
-            expiries,
-            retry,
-            ..
-        } = &mut *guard;
-        let mut reopened = false;
-        for key in keys {
-            if let Some(held) = workers.get_mut(&key) {
-                let out = (&mut *expiries, &mut *retry, defer.sink());
-                reopened |= self.restate_ready_key(key, held, now_micros, out);
-            }
-        }
-        self.latched(known);
-        let through = next_live_expiry(workers, expiries);
-        self.valid_through.store(through, Release);
-        let faults = defer.sink().faults;
-        drop(guard);
-        drop(defer);
-        (reopened | self.takes_owed(), faults)
+        self.reconcile_readiness(now_micros, ReadyScope::Keys(keys))
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

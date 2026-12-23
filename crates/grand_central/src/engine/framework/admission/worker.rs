@@ -136,7 +136,7 @@ impl Held {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
             return Some((self.valid_through, false));
         }
-        self.restate_until(key, now, columns, (true, url_faulted), payloads)
+        self.restate_until(key, now, columns, (true, url_faulted, None), payloads)
     }
 
     pub(super) fn restate_until(
@@ -144,7 +144,7 @@ impl Held {
         key: Key,
         now: u64,
         columns: &[SignalColumn],
-        flags: (bool, bool),
+        flags: (bool, bool, Option<bool>),
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
         let reopened = self.restate(key, now, flags, payloads)?;

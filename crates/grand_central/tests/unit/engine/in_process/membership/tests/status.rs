@@ -1677,3 +1677,263 @@ async fn manual_turn_poll_dispatches_readiness_off_request_path_without_inline_s
     drop(placed_a);
     drop(placed_b);
 }
+
+#[tokio::test]
+async fn lag_readiness_scan_applies_losses_before_recoveries_for_concurrent_pair_wake() {
+    use std::{sync::mpsc, thread};
+
+    use smg_worker::{identity::basic::WorkerType, test_support::count_worker_reads};
+    use tokio::runtime::Handle;
+
+    use crate::{
+        engine::{
+            framework::admission::{clear_set_step, on_set_step},
+            PairAdmission, PairLists, PartnerClasses,
+        },
+        tracking::lease::ReleaseReason,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    struct ClearSetStep;
+    impl Drop for ClearSetStep {
+        fn drop(&mut self) {
+            clear_set_step();
+        }
+    }
+
+    let typed_worker = |url: &str, model: &str, worker_type: WorkerType| -> Arc<dyn Worker> {
+        let worker = <BasicWorkerBuilder>::new(url)
+            .worker_type(worker_type)
+            .model(ModelCard::new(model))
+            .health_config(no_health_check())
+            .build();
+        worker.set_status(WorkerStatus::Ready);
+        Arc::new(worker)
+    };
+
+    let other_model = "model-b";
+    let prefill_b = typed_worker("http://lag-pair-b-p:8000", other_model, WorkerType::Prefill);
+    let decode_b = typed_worker("http://lag-pair-b-d:8000", other_model, WorkerType::Decode);
+    let pb_key = (worker_id(&*prefill_b), 0_u16);
+    let db_key = (worker_id(&*decode_b), 0_u16);
+
+    // Pick model-a URLs whose FxHashMap iteration order visits decode_a before prefill_a.
+    let (raw_prefill_a, raw_decode_a) = (0_u32..1_000)
+        .find_map(|suffix| {
+            let p = typed_worker(
+                &format!("http://lag-pair-a-p-{suffix}:8000"),
+                MODEL,
+                WorkerType::Prefill,
+            );
+            let d = typed_worker(
+                &format!("http://lag-pair-a-d-{suffix}:8000"),
+                MODEL,
+                WorkerType::Decode,
+            );
+            let pa_key = (worker_id(&*p), 0_u16);
+            let da_key = (worker_id(&*d), 0_u16);
+            let mut probe = FxHashMap::default();
+            for key in [pa_key, da_key, pb_key, db_key] {
+                probe.insert(key, ());
+            }
+            let pos = |target| probe.keys().position(|&k| k == target).expect("present");
+            (pos(da_key) < pos(pa_key)).then_some((p, d))
+        })
+        .expect("found URLs with decode_a ordered before prefill_a");
+
+    let decode_reads = Arc::new(AtomicUsize::new(0));
+    let prefill_a = without_runtime_state(raw_prefill_a);
+    let decode_a = count_worker_reads(
+        without_runtime_state(raw_decode_a),
+        Arc::clone(&decode_reads),
+    );
+
+    let reg = Arc::new(Registry::new());
+    let prefill_a_id = reg.register(Arc::clone(&prefill_a)).expect("free url");
+    let decode_a_id = reg.register(Arc::clone(&decode_a)).expect("free url");
+    reg.register(Arc::clone(&prefill_b)).expect("free url");
+    reg.register(Arc::clone(&decode_b)).expect("free url");
+
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "prefill": [{
+                "limit": 1,
+                "metrics": [{ "name": "sent.requests" }],
+                "reopen_at_percent": 100
+            }],
+            "decode": [{
+                "limit": 1,
+                "metrics": [{ "name": "sent.requests" }],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 60_000 }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    engine.set_registry(handed(&reg));
+    let mut follow = started(engine).expect("follows registry");
+
+    let prefills_a = PublishedList::new(Arc::from([Arc::clone(&prefill_a)]));
+    let decodes_a = PublishedList::new(Arc::from([Arc::clone(&decode_a)]));
+    let prefills_b = PublishedList::new(Arc::from([Arc::clone(&prefill_b)]));
+    let decodes_b = PublishedList::new(Arc::from([Arc::clone(&decode_b)]));
+    let classes = PartnerClasses::number(1, [[0_u32].as_slice()]);
+    let req_a = || {
+        let mut req = PlaceRequest::of(
+            MODEL,
+            WorkerLists::Pair(PairLists::of(
+                prefills_a.lent(),
+                decodes_a.lent(),
+                &classes,
+                &Open,
+            )),
+        );
+        req.priority = -100;
+        req
+    };
+    let req_b = || {
+        let mut req = PlaceRequest::of(
+            other_model,
+            WorkerLists::Pair(PairLists::of(
+                prefills_b.lent(),
+                decodes_b.lent(),
+                &classes,
+                &Open,
+            )),
+        );
+        req.priority = -100;
+        req
+    };
+
+    drop(engine.place(&req_a()).expect("staffs model-a pair"));
+    let placed_b = engine.place(&req_b()).expect("saturates model-b pair");
+    let ticket_b = match engine.place(&req_b()) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on saturated model-b, got {other:?}"),
+    };
+    let mut wait_b = pin!(engine.turn(ticket_b));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(wait_b.as_mut().poll(&mut cx), Poll::Pending);
+
+    assert!(reg
+        .transition_status(&decode_a_id, WorkerStatus::Draining)
+        .is_some());
+    drain(engine, &mut follow);
+    let ticket_a = match engine.place(&req_a()) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-a while decode drains, got {other:?}"),
+    };
+    let mut wait_a = pin!(engine.turn(ticket_a));
+    assert_eq!(wait_a.as_mut().poll(&mut cx), Poll::Pending);
+
+    assert!(reg
+        .transition_status(&prefill_a_id, WorkerStatus::Draining)
+        .is_some());
+    for turn in 0..1_100 {
+        let status = if turn % 2 == 0 {
+            WorkerStatus::NotReady
+        } else {
+            WorkerStatus::Ready
+        };
+        assert!(reg.transition_status(&decode_a_id, status).is_some());
+    }
+    let lagged = match follow.events.as_mut().expect("a subscription").try_recv() {
+        Err(TryRecvError::Lagged(skipped)) => Err(RecvError::Lagged(skipped)),
+        other => panic!("expected Lagged after flooding status events, got {other:?}"),
+    };
+
+    decode_reads.store(0, Ordering::SeqCst);
+
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let rt_handle = Handle::current();
+
+    let steps = Arc::new(AtomicUsize::new(0));
+    let first_decode_reads = Arc::new(AtomicUsize::new(0));
+    let wake_triggered = Arc::new(AtomicBool::new(false));
+    let steps_cb = Arc::clone(&steps);
+    let first_decode_cb = Arc::clone(&first_decode_reads);
+    let decode_reads_cb = Arc::clone(&decode_reads);
+    let wake_triggered_cb = Arc::clone(&wake_triggered);
+
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let _entered = rt_handle.enter();
+            if go_rx.recv().is_ok() {
+                drop(placed_b);
+                let _ = done_tx.send(());
+            }
+        });
+
+        let _clear = ClearSetStep;
+        on_set_step(move || {
+            let step = steps_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            if step == 1 {
+                first_decode_cb.store(decode_reads_cb.load(Ordering::SeqCst), Ordering::SeqCst);
+            } else if step == 2 {
+                wake_triggered_cb.store(true, Ordering::SeqCst);
+                go_tx.send(()).expect("signal concurrent release");
+                done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("concurrent model-b release must not block on Admitted::kept");
+            }
+        });
+
+        assert!(engine.tells(&mut follow, lagged));
+    });
+
+    assert!(
+        wake_triggered.load(Ordering::SeqCst),
+        "lag scan must restate both changed workers and trigger the concurrent wake"
+    );
+    assert!(
+        first_decode_reads.load(Ordering::SeqCst) >= 1,
+        "FxHashMap scan must visit decode_a before prefill_a"
+    );
+    assert_eq!(
+        wait_b.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "concurrent model-b release must run tickets.woken during the lag scan"
+    );
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "concurrent FIFO pair wake during lag scan must not book both pools against drained prefill"
+    );
+
+    assert!(reg
+        .transition_status(&prefill_a_id, WorkerStatus::Ready)
+        .is_some());
+    drain(engine, &mut follow);
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "model-a pair ticket must wake once prefill recovers Ready"
+    );
+
+    engine.give_up(ticket_a, ReleaseReason::ClientGone);
+    engine.give_up(ticket_b, ReleaseReason::ClientGone);
+}
