@@ -700,14 +700,20 @@ impl Since {
                 return;
             }
         }
-        self.sync_refused_slow(force);
+        self.sync_refused_slow(force, false);
     }
 
     /// Serializes per-worker bitmap updates, looping until observed `over` and
     /// `memberships` stabilize.
     #[cold]
     #[inline(never)]
-    fn sync_refused_slow(&self, mut force: bool) {
+    fn sync_refused_slow(&self, mut force: bool, drain: bool) {
+        if !force && !drain && self.refused_levels.load(SeqCst) == 0 {
+            fence(SeqCst);
+            if self.refused.load().is_empty() {
+                return;
+            }
+        }
         #[cfg(test)]
         super::tests::refused_step(0, self);
         let mut synced = self.refused_state.lock();
@@ -1355,7 +1361,7 @@ impl Since {
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
         if self.pool == 0 {
-            self.sync_refused_slow(false);
+            self.sync_refused_slow(false, true);
         }
         self.set_refused(Box::default());
     }

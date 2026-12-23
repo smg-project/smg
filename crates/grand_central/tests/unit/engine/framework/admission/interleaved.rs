@@ -20,8 +20,8 @@ use smg_worker::{
 
 use super::{
     between, list, load_limit, look, on_join_runtime_state, room, worker_id, Admitted,
-    DecisionClock, DispatchCredit, Hold, Key, LoadLimitRule, Part, Room, SentSettings, Target,
-    BETWEEN, FIRST, MODEL, QUEUED,
+    DecisionClock, DispatchCredit, Hold, Key, LoadLimitRule, Part, Role, Room, SentSettings,
+    Target, WorkerVerdict, BETWEEN, FIRST, MODEL, QUEUED,
 };
 use crate::{
     engine::{
@@ -525,7 +525,15 @@ fn crossing_closes_the_latch_before_waiting_for_refused_sync() {
     let room = Arc::new(room(vec![rule], 1));
     let start = Instant::now();
     let loads = room.loads(&[(0, 0)], start);
-    room.staffed(&loads, start);
+    let (_, list_refused) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let _list_refused = list_refused.expect("pool-0 list refused");
     let named = (room.ids[0], 0);
     let member = room
         .admitted
@@ -633,7 +641,16 @@ fn restate_does_not_expose_provisional_capacity_while_waiting_on_refused_sync() 
     let reported = load_limit(&[(QUEUED, 1.0)], 12.0, None);
     let room = Arc::new(room(vec![sent, reported], 1));
     let start = Instant::now();
-    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let loads = room.loads(&[(0, 0)], start);
+    let (_, list_refused) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let _list_refused = list_refused.expect("pool-0 list refused");
     room.send(&tally, 0, 0, start);
     assert!(!room.load_limits.open());
     room.end(&tally, 0, 0, start);
@@ -1345,4 +1362,228 @@ fn replacement_runtime_state_panic_keeps_surviving_refused_bitmap_connected() {
     assert_eq!(list_good.level_set(0).expect("level 0").refused_count(), 1);
     room.admitted.unbook(Key::Seed(501), FIRST);
     assert_eq!(list_old.level_set(0).expect("level 0").refused_count(), 0);
+}
+
+#[test]
+fn replacement_first_restate_panic_syncs_refused_bitmap_to_match_verdicts() {
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0)], start);
+    let (_, list_old) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let list_old = list_old.expect("surviving list refused");
+
+    // Sweep rebind path: dropping a same-URL replacement restores the old worker and unwinds on first restate.
+    let list_rep: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(room.workers[0].url(), MODEL)]);
+    let _ = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&list_rep, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    assert!(room.pick(700, 0, Part::default()));
+    assert_eq!(list_old.level_set(0).expect("level 0").refused_count(), 1);
+    drop(list_rep);
+
+    at_the_in_flight_read(|| {
+        panic!("simulated Worker::load panic during sweep replacement first restate")
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+    }));
+    assert_injected_panic(
+        unwound,
+        "simulated Worker::load panic during sweep replacement first restate",
+    );
+
+    let verdicts = room.admitted.verdicts(&room.load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (room.ids[0], 0)),
+        Some(true),
+        "published replacement stays UNCOUNTED and refused by Verdicts after sweep first-restate panic"
+    );
+    assert_eq!(
+        list_old.level_set(0).expect("level 0").refused_count(),
+        1,
+        "surviving list refused bitmap must match Verdicts after sweep replacement first-restate panic"
+    );
+
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    let verdicts = room.admitted.verdicts(&room.load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+    assert_eq!(list_old.level_set(0).expect("level 0").refused_count(), 0);
+
+    // Join rebind path: same-URL replacement via staffed_with_refused whose first restate panics.
+    assert!(room.pick(701, 0, Part::default()));
+    assert_eq!(list_old.level_set(0).expect("level 0").refused_count(), 1);
+
+    let replacement: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker(room.workers[0].url(), MODEL)]);
+    at_the_in_flight_read(|| {
+        panic!("simulated Worker::load panic during replacement first restate")
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = room.admitted.staffed_with_refused(
+            &room.load_limits,
+            0,
+            (&replacement, &*room.ids, None),
+            Some(&loads),
+            &room.clock,
+            start + Duration::from_secs(3),
+        );
+    }));
+    assert_injected_panic(
+        unwound,
+        "simulated Worker::load panic during replacement first restate",
+    );
+
+    let verdicts = room.admitted.verdicts(&room.load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (room.ids[0], 0)),
+        Some(true),
+        "published replacement stays UNCOUNTED and refused by Verdicts after join first-restate panic"
+    );
+    assert_eq!(
+        list_old.level_set(0).expect("level 0").refused_count(),
+        1,
+        "surviving list refused bitmap must match Verdicts after join replacement first-restate panic"
+    );
+
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(4));
+    let verdicts = room.admitted.verdicts(&room.load_limits, Some(-100));
+    assert_eq!(
+        verdicts.overloaded(Role::Single, (room.ids[0], 0)),
+        Some(false)
+    );
+    assert_eq!(list_old.level_set(0).expect("level 0").refused_count(), 0);
+}
+
+#[test]
+fn sweep_rebind_panic_does_not_leak_dropped_list_refused_link() {
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0)], start);
+
+    let list_keep: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&room.workers[0])]);
+    let (_, refused_keep) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&list_keep, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let refused_keep = refused_keep.expect("surviving list refused");
+
+    let list_drop: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&room.workers[0])]);
+    let (_, refused_drop) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&list_drop, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let refused_drop = refused_drop.expect("dropped list refused");
+
+    let list_rep: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(room.workers[0].url(), MODEL)]);
+    let (_, _refused_rep) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&list_rep, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    drop(list_drop);
+    drop(list_rep);
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _hook =
+            on_join_runtime_state(|_| panic!("simulated runtime_state panic during sweep rebind"));
+        room.admitted
+            .swept(&room.clock, start + Duration::from_secs(1));
+    }));
+    assert_injected_panic(unwound, "simulated runtime_state panic during sweep rebind");
+
+    room.admitted
+        .swept(&room.clock, start + Duration::from_secs(2));
+    assert!(room.pick(702, 0, Part::default()));
+    assert_eq!(
+        refused_keep.level_set(0).expect("level 0").refused_count(),
+        1,
+        "surviving list bitmap must update after sweep retry"
+    );
+    assert_eq!(
+        refused_drop.level_set(0).expect("level 0").refused_count(),
+        0,
+        "dropped list bitmap must be pruned before fallible sweep rebind"
+    );
+}
+
+#[test]
+fn overload_crossing_without_refused_links_skips_refused_state_lock() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let room = room(vec![rule], 1);
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0)], start);
+    room.staffed(&loads, start);
+
+    let locks = Arc::new(AtomicUsize::new(0));
+    let locks_hook = Arc::clone(&locks);
+    on_refused_sync(move |point, _| {
+        if point == RefusedSyncPoint::BeforeLock {
+            locks_hook.fetch_add(1, SeqCst);
+        }
+    });
+    assert!(room.pick(703, 0, Part::default()));
+    assert!(!room.load_limits.open());
+    room.admitted.unbook(Key::Seed(703), FIRST);
+    assert!(room.load_limits.open());
+    clear_refused_sync();
+
+    assert_eq!(
+        locks.load(SeqCst),
+        0,
+        "pool-0 member with no refused links must skip refused_state lock on overload crossing and clear"
+    );
+
+    assert!(room.pick(704, 0, Part::default()));
+    assert!(!room.load_limits.open());
+    let (_, list_refused) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start + Duration::from_secs(1),
+    );
+    let list_refused = list_refused.expect("joined list refused");
+    assert_eq!(
+        list_refused.level_set(0).expect("level 0").refused_count(),
+        1,
+        "forced join sync must still refuse a newly attached list on an overloaded member"
+    );
+    room.admitted.unbook(Key::Seed(704), FIRST);
+    assert_eq!(
+        list_refused.level_set(0).expect("level 0").refused_count(),
+        0
+    );
 }

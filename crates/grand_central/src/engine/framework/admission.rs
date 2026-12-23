@@ -2850,6 +2850,16 @@ enum Update<'a> {
     Sweep,
 }
 
+struct DrainSync(Vec<Arc<Since>>);
+
+impl Drop for DrainSync {
+    fn drop(&mut self) {
+        for since in self.0.drain(..) {
+            since.sync_refused(true);
+        }
+    }
+}
+
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
 type ListedSet = table::PersistentMap<WorkerId, ()>;
 
@@ -3977,6 +3987,14 @@ impl Admitted {
                     **deferred_reopened = true;
                 }
             }
+            for (at, key) in prune_members {
+                if let Some(since) = workers
+                    .get(&key)
+                    .and_then(|h| h.single_member(&known[at].load_limits))
+                {
+                    since.prune_refused(&dropped_refused);
+                }
+            }
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
             let lists = known.iter().flat_map(|known| known.lists.iter().flatten());
             let alive: Vec<_> = lists
@@ -4054,14 +4072,6 @@ impl Admitted {
                 expiries
                     .retain(|&(at, key)| workers.get(&key).is_some_and(|h| h.valid_through == at));
             }
-            for (at, key) in prune_members {
-                if let Some(since) = workers
-                    .get(&key)
-                    .and_then(|h| h.single_member(&known[at].load_limits))
-                {
-                    since.prune_refused(&dropped_refused);
-                }
-            }
             // Publish before reading credit: a send writes credit before reading this table, and
             // sequential consistency lets a send missed by the first restate see the joining
             // member.
@@ -4073,6 +4083,7 @@ impl Admitted {
                 parked.retain(|_, entry| entry.live());
             }
         }
+        let sync = DrainSync(to_sync);
         let no_report = self.hears_no_report.load(Relaxed);
         let (given, published) = if no_report {
             (None, None)
@@ -4209,9 +4220,7 @@ impl Admitted {
             }
         }
         self.latched(known);
-        for since in to_sync {
-            since.sync_refused(true);
-        }
+        drop(sync);
         self.valid_through.store(through, Release);
         for key in cleared {
             retry.remove(&key);
