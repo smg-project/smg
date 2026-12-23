@@ -1469,10 +1469,18 @@ a stream in a few large bursts yields a coarse estimate (a single burst yields
 none). For each batch size `b`, `calibrate` runs up to `--repeats` waves of `b`
 concurrent streaming requests with unique 16-word prompts (no prefix hit) and
 `max_tokens` set to `--decode-tokens`, adding up to `repeats *
-sum(decode_batches)` requests in total. For each decode stream, chunks that
-become ready within 1 ms of a burst's first visible-event chunk join into one
-timed burst `(time, visible_events)` (the prefill sweep reads chunk by chunk
-with a fresh timestamp per chunk and no burst draining). Within each repeat, the
+sum(decode_batches)` requests in total. For each decode stream, a chunk carrying
+a visible event opens a timed burst `(time, visible_events)`. Later chunks that
+are ready at once join it without waiting, and a chunk that becomes ready after
+one scheduler yield joins it if less than 1 ms has passed since the burst's
+stamp. Grouping is best effort: chunked frames from one server write can still
+split into bursts microseconds apart, which shifts the estimate only when the
+first burst inside the window splits (the prefill sweep reads chunk by chunk
+with a fresh timestamp per chunk and no burst draining). Because the reader
+stamps when it can take a chunk rather than when the chunk reached the socket,
+time the client spends elsewhere (other streams of a large batch or a busy host)
+counts as arrival time; over a window this shifts only the two ends. Within each
+repeat, the
 overlap window is `[max(first_burst), min(last_burst)]`; each stream requires at
 least two bursts inside that window (and known `completion_tokens >= 2`) and
 computes its window mean `(last_inside - first_inside) / (later_inside_events *

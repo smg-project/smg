@@ -714,6 +714,15 @@ where
     B: AsRef<[u8]>,
     E: std::error::Error + Send + Sync + 'static,
 {
+    read_decode_sse_with_window(stream, BURST_JOIN_WINDOW).await
+}
+
+async fn read_decode_sse_with_window<S, B, E>(stream: S, join_window: Duration) -> Result<SseStream>
+where
+    S: futures::Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+    E: std::error::Error + Send + Sync + 'static,
+{
     let stream = stream.fuse();
     tokio::pin!(stream);
     let mut sse = SseStream::default();
@@ -724,12 +733,12 @@ where
             continue;
         }
         let mut eof = false;
-        while at.elapsed() < BURST_JOIN_WINDOW {
+        loop {
             let next_item = match stream.next().now_or_never() {
                 Some(item) => Some(item),
                 None => {
                     tokio::task::yield_now().await;
-                    if at.elapsed() >= BURST_JOIN_WINDOW {
+                    if at.elapsed() >= join_window {
                         break;
                     }
                     stream.next().now_or_never()
@@ -1554,6 +1563,57 @@ mod tests {
         );
 
         let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        for chunk in [tok_a, tok_b, done] {
+            tx.unbounded_send(Ok(chunk.as_bytes())).unwrap();
+        }
+        drop(tx);
+        let queued_zero = read_decode_sse_with_window(rx, Duration::ZERO)
+            .await
+            .expect("queued with zero window")
+            .finish_decode(Instant::now())
+            .expect("sample");
+        assert_eq!(queued_zero.bursts.len(), 1, "{:?}", queued_zero.bursts);
+        assert_eq!(queued_zero.bursts[0].visible_events, 2);
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let (sse, ()) = tokio::join!(
+            read_decode_sse_with_window(rx, Duration::ZERO),
+            async move {
+                tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+                tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+                drop(tx);
+            }
+        );
+        let yielded_zero = sse
+            .expect("yielded with zero window")
+            .finish_decode(Instant::now())
+            .expect("sample");
+        assert_eq!(
+            yielded_zero.bursts.len(),
+            2,
+            "chunk sent during yield with zero window must open a new burst: {:?}",
+            yielded_zero.bursts
+        );
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
+        tx.unbounded_send(Ok(tok_a.as_bytes())).unwrap();
+        let (sse, ()) = tokio::join!(
+            read_decode_sse_with_window(rx, Duration::from_secs(5)),
+            async move {
+                tx.unbounded_send(Ok(tok_b.as_bytes())).unwrap();
+                tx.unbounded_send(Ok(done.as_bytes())).unwrap();
+                drop(tx);
+            }
+        );
+        let yielded_long = sse
+            .expect("yielded with long window")
+            .finish_decode(Instant::now())
+            .expect("sample");
+        assert_eq!(yielded_long.bursts.len(), 1, "{:?}", yielded_long.bursts);
+        assert_eq!(yielded_long.bursts[0].visible_events, 2);
+
+        let (tx, rx) = mpsc::unbounded::<std::io::Result<&'static [u8]>>();
         for chunk in [tok_a, tok_b, tok_c, done] {
             tx.unbounded_send(Ok(chunk.as_bytes())).unwrap();
         }
@@ -2356,9 +2416,13 @@ mod tests {
             )
             .await;
             if !chunked_encoding {
-                assert_eq!(sample.bursts.len(), 3, "{label}: {:?}", sample.bursts);
+                let total: u64 = sample.bursts.iter().map(|b| b.visible_events).sum();
+                assert_eq!(total, 9, "{label}: {:?}", sample.bursts);
                 assert!(
-                    sample.bursts.iter().all(|b| b.visible_events == 3),
+                    sample
+                        .bursts
+                        .iter()
+                        .all(|b| b.visible_events >= 3 && b.visible_events % 3 == 0),
                     "{label}: {:?}",
                     sample.bursts
                 );
