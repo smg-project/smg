@@ -2,8 +2,8 @@
 //! crate's tokenizer (`Decoder::token_bytes`, else the token string), against what xgrammar's
 //! Hugging Face integration takes from the checkpoint's own tokenizer: equal digests mean every
 //! id agrees. `scripts/oracle/grammar_vocabulary.py` prints each pinned row. The files come from
-//! the public repositories at the pinned commits, once, into `.tokenizer_cache/grammar_vocabulary/`;
-//! the `tokenizer.json` checkpoints are some 700 MB of them, so that test is `#[ignore]`d.
+//! the public repositories at the pinned commits, once, into
+//! `.tokenizer_cache/grammar_vocabulary/`.
 
 use std::path::PathBuf;
 
@@ -316,23 +316,32 @@ const TOKENIZER_JSON: &[Checkpoint] = &[
     ),
 ];
 
-fn cached(repo: &str, revision: &str, files: &[(&str, usize)]) -> PathBuf {
+/// The checkpoint's files, or the error of a hub that gave no answer.
+fn cached(repo: &str, revision: &str, files: &[(&str, usize)]) -> reqwest::Result<PathBuf> {
     let dir = PathBuf::from(CACHE_DIR).join(format!("{}@{revision}", repo.replace('/', "--")));
     let client = common::http_client();
     for &(file, min_bytes) in files {
         let url = format!("https://huggingface.co/{repo}/resolve/{revision}/{file}");
-        hub_fetch::cached_download(&client, &url, &dir.join(file), min_bytes);
+        hub_fetch::cached_download_if_answered(&client, &url, &dir.join(file), min_bytes)?;
     }
-    dir
+    Ok(dir)
 }
 
-/// The checkpoints whose vocabulary differs from the reference, each with what was read instead.
+/// Fails on a checkpoint whose vocabulary differs from the reference; skips, saying so, when the
+/// hub gives no answer for files the cache lacks.
 #[expect(clippy::expect_used, reason = "test helper — panics are intentional")]
 #[expect(clippy::panic, reason = "test helper — panics are intentional")]
-fn differing(checkpoints: &[Checkpoint], files: &[(&str, usize)]) -> Vec<String> {
+#[expect(clippy::print_stdout, reason = "test diagnostic output")]
+fn assert_parity(checkpoints: &[Checkpoint], files: &[(&str, usize)]) {
     let mut differing = Vec::new();
     for &(repo, revision, vocab_size, reference) in checkpoints {
-        let dir = cached(repo, revision, files);
+        let dir = match cached(repo, revision, files) {
+            Ok(dir) => dir,
+            Err(error) => {
+                println!("grammar vocabulary parity skipped (transport error): {error}");
+                return;
+            }
+        };
         let tokenizer = create_tokenizer(dir.to_str().expect("a UTF-8 path"))
             .unwrap_or_else(|e| panic!("{repo}: {e}"));
         let mut digest = blake3::Hasher::new();
@@ -360,30 +369,28 @@ fn differing(checkpoints: &[Checkpoint], files: &[(&str, usize)]) -> Vec<String>
             ));
         }
     }
-    differing
+    assert!(differing.is_empty(), "{differing:#?}");
 }
 
 #[test]
 fn tiktoken_vocabularies_match_the_checkpoints_own_tokenizers() {
-    let differing = differing(
+    assert_parity(
         TIKTOKEN,
         &[
             ("tiktoken.model", 1_000_000),
             ("tokenizer_config.json", 500),
         ],
     );
-    assert!(differing.is_empty(), "{differing:#?}");
 }
 
 #[test]
 #[ignore = "downloads the tokenizer.json of 40 checkpoints (some 700 MB)"]
 fn tokenizer_json_vocabularies_match_the_checkpoints_own_tokenizers() {
-    let differing = differing(
+    assert_parity(
         TOKENIZER_JSON,
         &[
             ("tokenizer.json", 1_000_000),
             ("tokenizer_config.json", 500),
         ],
     );
-    assert!(differing.is_empty(), "{differing:#?}");
 }

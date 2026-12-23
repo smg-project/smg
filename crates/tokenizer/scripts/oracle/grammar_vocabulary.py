@@ -38,9 +38,10 @@ for checkpoint in sys.argv[1:]:
         tokenizer = AutoTokenizer.from_pretrained(
             repo, revision=revision, trust_remote_code=True
         )
-    except AttributeError:
+    except AttributeError as error:
         # A model config this transformers release cannot validate: the
         # tokenizer.json loads without it.
+        print(f"{repo}: tokenizer.json loaded directly ({error})", file=sys.stderr)
         tokenizer = PreTrainedTokenizerFast.from_pretrained(repo, revision=revision)
     if tokenizer.is_fast:
         vocabulary = [b""] * vocab_size

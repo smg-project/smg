@@ -639,11 +639,11 @@ impl TiktokenTokenizer {
         // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
-            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
+            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, &ranks);
             Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
-            // `tokenization_qwen4.py` names every slot after the ranks, so the
-            // vocabulary reaches the model's `vocab_size`.
+            // `tokenization_qwen4.py` names its 276 reserved slots after the
+            // ranks, so the vocabulary reaches the model's `vocab_size`.
             let qwen4 = tokenizer_config_value
                 .as_ref()
                 .and_then(|config| config.get("tokenizer_class"))
@@ -652,7 +652,7 @@ impl TiktokenTokenizer {
             if qwen4 {
                 kimi_k2_tokenizer::fill_reserved_special_tokens(
                     &mut config.added_tokens,
-                    ranks.len(),
+                    &ranks,
                     QWEN4_RESERVED_SPECIAL_TOKENS,
                 );
             }

@@ -3,6 +3,7 @@ use std::{
     path::Path,
 };
 
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::traits::TokenIdType;
@@ -19,26 +20,32 @@ pub(crate) fn matches(tokenizer_config: Option<&Value>, dir: &Path) -> bool {
     read_json(&dir.join("config.json")).is_some_and(|config| model_config_is_kimi(&config))
 }
 
-/// Fill the 256-slot reserved range from `base_vocab_size` (`len(mergeable_ranks)`, as upstream)
-/// with `<|reserved_token_{id}|>`, keeping explicit entries already there.
+/// Fill the 256-slot reserved range after the ranks (`len(mergeable_ranks)`, as upstream) with
+/// `<|reserved_token_{id}|>`, keeping explicit entries already there.
 pub(crate) fn apply_reserved_special_tokens(
     added_tokens: &mut HashMap<String, TokenIdType>,
-    base_vocab_size: usize,
+    ranks: &FxHashMap<&[u8], TokenIdType>,
 ) {
-    fill_reserved_special_tokens(added_tokens, base_vocab_size, NUM_RESERVED_SPECIAL_TOKENS);
+    fill_reserved_special_tokens(added_tokens, ranks, NUM_RESERVED_SPECIAL_TOKENS);
 }
 
-/// Name the `count` slots from `base_vocab_size` that hold no token `<|reserved_token_{id}|>`.
+/// Name `<|reserved_token_{id}|>` each of the `count` ids from `ranks.len()` that neither an
+/// added token nor a rank (in a file whose ids skip some) holds.
 pub(crate) fn fill_reserved_special_tokens(
     added_tokens: &mut HashMap<String, TokenIdType>,
-    base_vocab_size: usize,
+    ranks: &FxHashMap<&[u8], TokenIdType>,
     count: usize,
 ) {
-    let Ok(start) = TokenIdType::try_from(base_vocab_size) else {
+    let Ok(start) = TokenIdType::try_from(ranks.len()) else {
         return;
     };
 
-    let occupied_ids: HashSet<TokenIdType> = added_tokens.values().copied().collect();
+    let occupied_ids: HashSet<TokenIdType> = added_tokens
+        .values()
+        .chain(ranks.values())
+        .copied()
+        .filter(|&id| id >= start)
+        .collect();
     for offset in 0..count {
         let id = start + offset as TokenIdType;
         if occupied_ids.contains(&id) {
@@ -174,6 +181,24 @@ mod tests {
         assert_eq!(
             tokenizer.decode(&[277], false).unwrap(),
             "<|reserved_token_277|>"
+        );
+    }
+
+    /// A rank past a gap in the file's ids keeps its id: no reserved name takes it.
+    #[test]
+    fn a_reserved_slot_a_rank_holds_keeps_the_rank() {
+        let dir = write_kimi_dir(
+            "YQ== 0\nYg== 1\nYWI= 3\n",
+            r#"{ "tokenizer_class": "Qwen4Tokenizer" }"#,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+
+        assert_eq!(tokenizer.token_bytes(3).as_deref(), Some(&b"ab"[..]));
+        assert_eq!(tokenizer.id_to_token(3).as_deref(), Some("ab"));
+        assert_eq!(tokenizer.decode(&[3], false).unwrap(), "ab");
+        assert_eq!(
+            tokenizer.id_to_token(4).as_deref(),
+            Some("<|reserved_token_4|>")
         );
     }
 

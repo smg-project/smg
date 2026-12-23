@@ -130,27 +130,42 @@ pub fn rate_limit_wait(headers: &reqwest::header::HeaderMap) -> Duration {
 
 /// Downloads `url` to `path` unless the file is there, panicking on a failure or fewer than
 /// `min_bytes`; a failed download leaves no file at `path`.
-#[expect(
-    clippy::panic,
-    clippy::print_stdout,
-    reason = "test helper — diagnostics and loud failures are intentional"
-)]
+#[expect(clippy::panic, reason = "test helper — loud failures are intentional")]
 pub fn cached_download(
     client: &reqwest::blocking::Client,
     url: &str,
     path: &Path,
     min_bytes: usize,
 ) {
+    cached_download_if_answered(client, url, path, min_bytes)
+        .unwrap_or_else(|error| panic!("GET {url}: {error}"));
+}
+
+/// [`cached_download`], handing back the error when the hub gave no answer ([`answered`]).
+#[expect(
+    clippy::panic,
+    clippy::print_stdout,
+    reason = "test helper — diagnostics and loud failures are intentional"
+)]
+pub fn cached_download_if_answered(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    path: &Path,
+    min_bytes: usize,
+) -> reqwest::Result<()> {
     let _guard = download_lock();
     if path.is_file() {
-        return;
+        return Ok(());
     }
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)
             .unwrap_or_else(|error| panic!("cannot create {}: {error}", dir.display()));
     }
     println!("Downloading {url}...");
-    let answer = fetch(client, url).unwrap_or_else(|error| panic!("GET {url}: {error}"));
+    let answer = match fetch(client, url) {
+        Err(error) if !answered(&error) => return Err(error),
+        answer => answer.unwrap_or_else(|error| panic!("GET {url}: {error}")),
+    };
     assert!(
         answer.status.is_success(),
         "GET {url}: HTTP {}",
@@ -171,4 +186,5 @@ pub fn cached_download(
     fs::rename(part, path)
         .unwrap_or_else(|error| panic!("cannot rename {} into place: {error}", part.display()));
     println!("Cached {} ({} bytes)", path.display(), content.len());
+    Ok(())
 }
