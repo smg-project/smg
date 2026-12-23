@@ -88,11 +88,8 @@ impl Fields {
             }
             "active_token_usage" => self.active_token_usage = Some(read(key, value)?),
             "estimated_running_prefill_tokens" => {
-                self.estimated_running_prefill_tokens = Some(if value.is_null() {
-                    None
-                } else {
-                    Some(count(key, value)?)
-                });
+                self.estimated_running_prefill_tokens =
+                    Some((!value.is_null()).then(|| count(key, value)).transpose()?);
             }
             "values" => {
                 let items = value.as_array().ok_or("values: expected an array")?;

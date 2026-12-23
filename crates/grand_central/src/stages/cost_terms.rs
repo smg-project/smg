@@ -175,12 +175,11 @@ impl Coefficients {
     #[cfg(feature = "in-process")]
     pub(crate) fn report_sum(&self, row: &LoadRow) -> Option<f64> {
         let lacks_resident = self.resident_tokens != 0.0 && !row.resident_counted;
-        let lacks_running_prefill =
-            self.running_prefill_tokens != 0.0 && !row.running_prefill_reported;
+        let lacks_prefill = self.running_prefill_tokens != 0.0 && !row.running_prefill_reported;
         let lacks_waiting = self.waiting_uncached_tokens != 0.0
             && row.waiting_uncached_tokens == 0
             && row.queued != 0;
-        if lacks_resident || lacks_running_prefill || lacks_waiting {
+        if lacks_resident || lacks_prefill || lacks_waiting {
             return None;
         }
         self.add_report::<true, true, true>(0.0, row, false)

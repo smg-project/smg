@@ -669,7 +669,6 @@ pub(crate) trait ReportedSends {
     fn is_empty(&self) -> bool {
         false
     }
-
     #[inline(always)]
     fn entry_non_empty(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
         self.entry(row)
@@ -724,7 +723,6 @@ impl<T: Fn(u64) -> u64> ReportedSends for RowReads<'_, T> {
     fn is_empty(&self) -> bool {
         self.ranks.is_empty()
     }
-
     #[inline(always)]
     fn entry_non_empty(&self, row: &Candidate) -> Option<(&RankCredit, u64)> {
         let since = self.ranks.get_non_empty(&(row.id, row.dp_rank))?;

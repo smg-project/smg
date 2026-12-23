@@ -2329,3 +2329,135 @@ async fn untold_stays_bounded_by_live_workers_under_registry_churn_without_publi
         "departed workers must not accumulate in untold without load publishes"
     );
 }
+
+#[tokio::test]
+async fn two_rank_receipt_freshness_agrees_across_scored_admission_and_told_loads() {
+    use smg_worker::worker::{ConnectionMode, RuntimeType};
+
+    use crate::{
+        engine::{
+            framework::admission::{Admitted, Hold, LoadLimitRule, RequestTerms},
+            records::{DecisionClock, PoolRecords},
+        },
+        stages::cost_terms::{Coefficients, CostTerm, LoadField},
+    };
+
+    let (engine, heard) = keeping("random", false);
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::new("zmq://fresh-two-rank:5555")
+            .model(ModelCard::new(MODEL))
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("registered");
+    engine.set_registry(Arc::clone(&registry) as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut members = None;
+    engine.follow_registry(&mut members);
+    let mut cells = SignalCells::default();
+
+    let t0 = Instant::now();
+    let r0 = EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(10_000.0),
+        estimated_prefill_token_rate: Some(10_000.0),
+        dp_rank_count: Some(2),
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    let r1 = EngineLoad {
+        running_requests: 1,
+        estimated_running_prefill_tokens: Some(5_000.0),
+        estimated_prefill_token_rate: Some(2_000.0),
+        dp_rank_count: Some(2),
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&worker, 0, &r0, t0 + Duration::from_millis(800), t0);
+    monitor.apply_pushed_load_sent_by(
+        &worker,
+        1,
+        &r1,
+        t0 + Duration::from_secs(1),
+        t0 + Duration::from_secs(1),
+    );
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    let sample = snap.sample_for(&worker).expect("two-rank sample");
+    let sampled_at = sample.sampled_at;
+    assert_eq!(sampled_at, t0 + Duration::from_secs(1));
+    // Rank 0 is fresh at t0 + 800ms (200ms decay -> 8,000); rank 1 at t0 + 1s (5,000) -> 13,000.
+    assert_eq!(
+        sample
+            .running_prefill
+            .expect("precomputed running prefill")
+            .tokens_at(sampled_at),
+        13_000,
+    );
+
+    let spec = AppliedSpec::validate_in(
+        &PolicySpec::preset("least_load").expect("preset"),
+        &StageRegistry::builtin(),
+        &[],
+    )
+    .expect("applied");
+    let clock = DecisionClock::new();
+    let workers: Arc<[Arc<dyn Worker>]> = [Arc::clone(&worker)].into();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let live = Live::at(spec.engine(), &clock, sampled_at, Some(&snap), None);
+    let (scored, _) = pool.write(&workers, &live, &mut rows);
+    let scored_load = scored[0].load.expect("scored load");
+    assert!(scored_load.running_prefill_reported);
+    assert_eq!(scored_load.running_prefill_tokens, 13_000);
+
+    let mut admitted = Admitted::new(1);
+    let rule = LoadLimitRule {
+        role: "single",
+        index: 0,
+        pool: 0,
+        terms: Coefficients::of(&[(CostTerm::Load(LoadField::RunningPrefillTokens), 1.0)]),
+        loads: true,
+        bound: 20_000.0,
+        rest: 100,
+        reopen: 50,
+        sent: None,
+        untold: None,
+        uncached: 0.0,
+        left: None,
+        signals: Box::default(),
+        capacity: None,
+        request_terms: RequestTerms::default(),
+    };
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], Hold::NONE, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("load limits");
+    let ids = [worker_id(worker.as_ref())];
+    admitted.staffed(
+        &limits,
+        0,
+        (&workers, &ids, None),
+        Some(&snap),
+        &clock,
+        sampled_at,
+    );
+    let mut admission_used = None;
+    admitted.uses(|u| admission_used = admission_used.or(Some(u.used)));
+    assert_eq!(admission_used, Some(13_000.0));
+
+    engine.tell_loads(&mut members, &mut cells, &snap);
+    let told = heard.told.lock();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].row.running_prefill_reported);
+    assert_eq!(told[0].row.running_prefill_tokens, 13_000);
+}

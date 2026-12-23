@@ -3,7 +3,7 @@
 
 use std::{mem, sync::Arc};
 
-use smg_worker::load::state::{LoadSnapshot, RunningPrefill};
+use smg_worker::load::state::LoadSnapshot;
 
 use super::{
     document::InForce,
@@ -96,9 +96,10 @@ impl InProcess {
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at, revision, rank_fresh_at) = self.held(|| {
+        let (report, sampled_at, revision, rank_fresh_at, prefill) = self.held(|| {
             let (r, at, _, fresh) = newest.report_fresh_for_worker(&worker.1)?;
-            Some((r, at, newest.update_with_revision_for(&worker.1)?.1, fresh))
+            let (u, rev, _) = newest.update_with_revision_for(&worker.1)?;
+            Some((r, at, rev, fresh, u.sample()?.running_prefill))
         })??;
         if !report_samples(report, sampled_at, revision, &mut worker.2.borrow_mut()) {
             return None;
@@ -106,7 +107,7 @@ impl InProcess {
         self.held(move || {
             let spec = &worker.0.metadata().spec;
             let clock = &self.clock;
-            let p = RunningPrefill::tokens_of(report, sampled_at, sampled_at);
+            let p = prefill.map(|p| p.tokens_at(sampled_at));
             let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock, p);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();

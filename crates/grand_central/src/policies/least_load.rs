@@ -414,16 +414,12 @@ impl LeastLoad {
         } else {
             (u64::from(ended.saturating_sub(r.queued)).min(cap) as u32, 0)
         };
-        let running_left = r.running.saturating_sub(drop_run);
-        let running_prefill_tokens = if drop_run > 0 && running_left == 0 {
-            0
-        } else {
-            r.running_prefill_tokens
-        };
+        let running = r.running.saturating_sub(drop_run);
+        let keep = u32::from(drop_run == 0 || running > 0);
         let less = LoadRow {
-            running: running_left,
+            running,
             queued: r.queued - drop_q,
-            running_prefill_tokens,
+            running_prefill_tokens: r.running_prefill_tokens * keep,
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);

@@ -513,14 +513,13 @@ fn report_into(
     row: &mut Candidate,
     decay: Option<&mut (DecaySlots, Vec<u32>, usize)>,
 ) -> bool {
-    let Some(scored) = loads.scored_with_baseline_for(worker.as_ref()) else {
+    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
         return false;
     };
-    let (sample, slot) = (scored.sample, scored.decode_slot);
     if row.role == Role::Decode {
         row.decode_slot = slot;
     }
-    let prefill = scored.running_prefill.map(|p| {
+    let prefill = sample.running_prefill.map(|p| {
         if let (Some((out, at, len)), Some(d)) = (decay, p.decay()) {
             if out.is_empty() {
                 *out = vec![None; *len].into();

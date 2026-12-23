@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
-    load::state::{LoadCursor, LoadSnapshot, RunningPrefill},
+    load::state::{LoadCursor, LoadSnapshot},
     runtime::{LoadObserverGuard, WorkerLoadObserver},
 };
 
@@ -1859,7 +1859,7 @@ impl Held {
         {
             return Some(false);
         }
-        let tokens = RunningPrefill::tokens_of(report, sampled_at, sampled_at);
+        let tokens = sample.running_prefill.map(|p| p.tokens_at(sampled_at));
         let (mut row, at) = stated_report(report, sampled_at, self.role, clock, tokens);
         if sample.starting {
             self.samples.clear();

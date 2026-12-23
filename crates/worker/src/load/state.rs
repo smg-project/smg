@@ -274,6 +274,8 @@ struct DecodeMeanSample {
     member_tag: u64,
 }
 
+/// `(end, tokens at end, drain rate)`: seconds since the base, tokens, tokens per second. Sorted
+/// by `end` and never empty; each segment runs from the previous `end` (the first from 0).
 type DecaySeg = (f64, f64, f64);
 type ReadingExtra = (Option<Box<[OverlapRank]>>, Option<RunningPrefillDecay>);
 
@@ -306,9 +308,6 @@ impl RunningPrefillDecay {
 pub struct RunningPrefill<'a>(u32, Option<&'a RunningPrefillDecay>);
 
 impl<'a> RunningPrefill<'a> {
-    pub fn tokens_of(load: &WorkerLoadResponse, at: Instant, now: Instant) -> Option<u32> {
-        prefill_parts(load, at, &[]).map(|(t, d)| d.map_or(t, |d| d.tokens_at(now)))
-    }
     #[inline]
     pub fn decay(self) -> Option<&'a RunningPrefillDecay> {
         self.1
@@ -708,6 +707,7 @@ impl LoadEntry {
             starting: sample.state == SampleState::Starting,
             running_window: sample.running_window.map(NonZeroU32::get),
             overlap: sample.overlap(),
+            running_prefill: sample.running_prefill(),
         })
     }
 
@@ -775,6 +775,8 @@ pub struct LoadSample<'a> {
     /// Current-rank overlap metadata when the sample mixes a placeholder with waiting work.
     /// Kept on `AdmissionOnly` samples too; scoring gates on [`LoadSnapshot::overlap_ranks_for`].
     pub overlap: Option<&'a [OverlapRank]>,
+    /// Precomputed running-prefill sum and optional decay projection when every rank reported it.
+    pub running_prefill: Option<RunningPrefill<'a>>,
 }
 
 /// Current-rank overlap metadata for a report mixing a placeholder with waiting work
@@ -1017,8 +1019,6 @@ pub struct ScoredLoad<'a> {
     /// [`LoadSnapshot::local_baseline`]; valid in later snapshots only while
     /// [`LoadSnapshot::changed_since`] does not report this worker.
     pub baseline_slot: Option<NonZeroU32>,
-    /// Precomputed running-prefill aggregate and per-rank decay projection when every rank reported it.
-    pub running_prefill: Option<RunningPrefill<'a>>,
 }
 
 /// Vacant positions link to the next vacant position in `local_pages` (zero ends the list)
@@ -1509,7 +1509,6 @@ impl LoadSnapshot {
             sample: entry.update().sample()?,
             decode_slot: scored.decode_slot,
             baseline_slot: scored.baseline_slot,
-            running_prefill: scored.running_prefill(),
         })
     }
 
@@ -6394,7 +6393,7 @@ mod tests {
         let scored = one_snap
             .scored_with_baseline_for(worker.as_ref())
             .expect("scored");
-        let prefill = scored.running_prefill.expect("reported");
+        let prefill = scored.sample.running_prefill.expect("reported");
         assert!(prefill.decay().is_some());
         assert_eq!(prefill.tokens_at(t0), 10_000);
         assert_eq!(prefill.tokens_at(t0 + Duration::from_millis(400)), 6_000);
@@ -6438,6 +6437,7 @@ mod tests {
         let multi = snap
             .scored_with_baseline_for(worker.as_ref())
             .expect("multi scored")
+            .sample
             .running_prefill
             .expect("multi prefill");
         // At t0 + 1s: rank 0 decayed 500ms from fresh_r0 -> 5,000; rank 1 decayed 1s from t0 -> 3,000.
@@ -6457,6 +6457,7 @@ mod tests {
             .snapshot()
             .scored_with_baseline_for(worker.as_ref())
             .expect("partial scored")
+            .sample
             .running_prefill
             .is_none());
     }
