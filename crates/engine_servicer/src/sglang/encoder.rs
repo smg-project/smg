@@ -344,6 +344,10 @@ pub struct NativeBatchMeta {
     pub second_per_grid_ts: Option<Vec<f32>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub second_per_grid_shape: Vec<u32>,
+    /// Per-video temporal-group timestamps in seconds (`None` for a clip whose prefill lays it
+    /// out without stamps); mutually exclusive with `second_per_grid_ts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_timestamps: Option<Vec<Option<Vec<f64>>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub item_hashes: Vec<String>,
 }

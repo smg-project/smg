@@ -90,16 +90,24 @@ jobs:
       # controller (deploy/helm/smg/values.yaml): a read-only root
       # filesystem, no capability, no privilege escalation, UID 65532. The
       # controller's id is the container's host name, as under Kubernetes.
-      # A start names the source of its spec: here a store, an empty
-      # directory of that user's on a memory file system, since the root is
-      # read-only.
+      # A start names its policy spec file: a minimal built-in document
+      # mounted read-only at the chart's path, since the root is read-only.
       - name: Start the controller, read its probes and stop it
         run: |
+          cat > "${RUNNER_TEMP}/spec.yaml" <<'EOF'
+          apiVersion: smg.policy/v1
+          profiles:
+            default:
+              filter: [healthy]
+              score: [least-load]
+              pick: best
+          EOF
+          chmod 0644 "${RUNNER_TEMP}/spec.yaml"
           docker run --detach --name controller \
             --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /var/lib/smg/spec:rw,uid=65532,gid=65532,mode=0700 \
+            --volume "${RUNNER_TEMP}/spec.yaml:/etc/smg/policy-spec/spec.yaml:ro" \
             --publish 127.0.0.1:30103:30103 "$IMAGE" \
-            --spec-store /var/lib/smg/spec
+            --spec-file /etc/smg/policy-spec/spec.yaml
           # The admin listener answers within a second of the start. Readiness
           # follows within one more: a lone controller takes its lease, numbered
           # by the current second, once that second has ended. A controller
