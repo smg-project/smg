@@ -2,22 +2,26 @@
 
 use std::{
     any::Any,
+    hint,
     panic::{catch_unwind, AssertUnwindSafe},
+    ptr,
     sync::{
         atomic::{
             fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
-        Arc,
+        Arc, Weak,
     },
+    thread,
     time::Instant,
 };
 
 use arc_swap::Guard;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, runtime::WorkerRuntime};
 use tracing::warn;
 
 use super::{
+    booked::{Key as BookedKey, DECODE_POOL},
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, NOT_READY,
@@ -32,18 +36,64 @@ use crate::{
 };
 
 #[derive(Debug)]
+enum AheadDiscount<'a> {
+    Worker {
+        worker: &'a Arc<dyn Worker>,
+        runtime: Option<Arc<WorkerRuntime>>,
+    },
+    Key((WorkerId, u16)),
+}
+
+#[derive(Debug)]
+pub(crate) struct DecodeDiscount<'a> {
+    booked: Option<Arc<Since>>,
+    ahead: Option<AheadDiscount<'a>>,
+}
+
+impl DecodeDiscount<'_> {
+    fn matches(&self, member: &Arc<Since>, key: (WorkerId, u16)) -> bool {
+        if self
+            .booked
+            .as_ref()
+            .is_some_and(|booked| Arc::ptr_eq(booked, member))
+        {
+            return true;
+        }
+        match &self.ahead {
+            Some(AheadDiscount::Worker { worker, runtime }) => {
+                member
+                    .load
+                    .live_worker
+                    .as_ref()
+                    .is_some_and(|live| ptr::addr_eq(Weak::as_ptr(live), Arc::as_ptr(*worker)))
+                    || runtime
+                        .as_ref()
+                        .zip(member.load.live_runtime.as_ref())
+                        .is_some_and(|(ahead, live)| {
+                            ptr::addr_eq(Weak::as_ptr(live), Arc::as_ptr(ahead))
+                        })
+            }
+            Some(AheadDiscount::Key(target)) => *target == key,
+            None => false,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct Verdicts<'a> {
     senders: Guard<Arc<Senders>>,
     limits: &'a Arc<LoadLimits>,
     level: usize,
     pools: u8,
     shut: bool,
+    discount: Option<&'a DecodeDiscount<'a>>,
 }
 
 #[derive(Debug)]
 pub(crate) struct RequestVerdicts<'a>(Verdicts<'a>, u32, u32);
 
 type Rooms = [[f64; BandEntries::LEVELS]; super::put_out::RULES];
+type MemberWord<'a> = (&'a Arc<Since>, usize, u64);
 
 #[derive(Debug)]
 pub(crate) enum WorkerVerdicts<'a> {
@@ -51,12 +101,27 @@ pub(crate) enum WorkerVerdicts<'a> {
     Sized(RequestVerdicts<'a>),
 }
 
-impl WorkerVerdicts<'_> {
+impl<'a> WorkerVerdicts<'a> {
     #[inline(always)]
     pub(crate) fn as_dyn(&self) -> &dyn WorkerVerdict {
         match self {
             Self::Plain(v) => v,
             Self::Sized(v) => v,
+        }
+    }
+
+    pub(crate) fn discount_decode<'d>(
+        self,
+        discount: Option<&'d DecodeDiscount<'d>>,
+    ) -> WorkerVerdicts<'d>
+    where
+        'a: 'd,
+    {
+        match self {
+            Self::Plain(v) => WorkerVerdicts::Plain(Verdicts { discount, ..v }),
+            Self::Sized(RequestVerdicts(v, prompt, output)) => {
+                WorkerVerdicts::Sized(RequestVerdicts(Verdicts { discount, ..v }, prompt, output))
+            }
         }
     }
 }
@@ -91,7 +156,29 @@ impl Admitted {
             level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
             pools,
             shut: false,
+            discount: None,
         }
+    }
+
+    pub(crate) fn decode_discount<'a>(
+        &self,
+        booking: Option<BookedKey>,
+        ahead_worker: Option<&'a Arc<dyn Worker>>,
+        ahead_key: Option<(WorkerId, u16)>,
+    ) -> Option<DecodeDiscount<'a>> {
+        if self.in_flight_pools & DECODE_POOL == 0 {
+            return None;
+        }
+        let booked = booking.and_then(|key| self.booked_decode_in_flight(key));
+        let ahead = match (ahead_worker, ahead_key) {
+            (Some(worker), _) => Some(AheadDiscount::Worker {
+                worker,
+                runtime: worker.runtime_state(),
+            }),
+            (None, Some(key)) => Some(AheadDiscount::Key(key)),
+            (None, None) => None,
+        };
+        (booked.is_some() || ahead.is_some()).then_some(DecodeDiscount { booked, ahead })
     }
 
     #[inline]
@@ -152,7 +239,7 @@ impl Held {
 
 impl Verdicts<'_> {
     #[inline(always)]
-    fn standing(&self, role: Role, key: (WorkerId, u16)) -> Option<Result<(&Since, usize), ()>> {
+    fn member_word(&self, role: Role, key: (WorkerId, u16)) -> Option<Result<MemberWord<'_>, ()>> {
         let pool = match role {
             Role::Single | Role::Prefill => 0,
             Role::Decode => 1,
@@ -172,25 +259,146 @@ impl Verdicts<'_> {
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
-        Some(
-            has_room(word, self.level)
-                .then_some((&**member, pool))
-                .ok_or(()),
-        )
+        Some(Ok((member, pool, word)))
+    }
+
+    #[inline(always)]
+    fn discounts_decode(&self, pool: usize, key: (WorkerId, u16), member: &Arc<Since>) -> bool {
+        pool == 1
+            && self.limits.in_flight_pools & (1 << 1) != 0
+            && self.discount.is_some_and(|d| d.matches(member, key))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn discounted_overloaded(&self, member: &Since, word: u64, asked: Option<(u32, u32)>) -> bool {
+        if word & UNCOUNTED != 0 {
+            return true;
+        }
+        let lim = self.limits;
+        let level = self.level;
+        for (at, (rule, stated)) in lim.readings(&member.load).enumerate() {
+            if rule.pool != 1
+                || lim.counts_nothing(rule)
+                || (word & UNREPORTED != 0 && rule.reads_report())
+            {
+                continue;
+            }
+            if rule.terms.in_flight == 0.0 {
+                if word & over_bit(at, level) != 0
+                    || asked
+                        .is_some_and(|a| rule.reads_request() && !rule.room_for(level, stated, a))
+                {
+                    return true;
+                }
+                continue;
+            }
+            if self.rule_overloaded_discounted(member, (at, rule, stated), asked) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rule_overloaded_discounted(
+        &self,
+        member: &Since,
+        (at, rule, stated): (usize, &LoadLimitRule, &Stated),
+        asked: Option<(u32, u32)>,
+    ) -> bool {
+        let (lim, entries, level) = (self.limits, &self.limits.hold.entries, self.level);
+        let mut spins = 0_u32;
+        loop {
+            let turn = member.load.restating.load(SeqCst);
+            if turn & 1 == 0 {
+                let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+                if word & UNREPORTED != 0 {
+                    word &= !lim.report_rules;
+                }
+                if word & uncounted_bit(at) != 0 {
+                    if member.load.restating.load(SeqCst) == turn {
+                        return true;
+                    }
+                    continue;
+                }
+                if word & UNREPORTED != 0 && rule.reads_report() {
+                    if member.load.restating.load(SeqCst) == turn {
+                        return false;
+                    }
+                    continue;
+                }
+                let (held, cap) = stated.read();
+                if cap.is_infinite() {
+                    if member.load.restating.load(SeqCst) == turn {
+                        return false;
+                    }
+                    continue;
+                }
+                #[cfg(test)]
+                super::run_the_discounted_read_step();
+                let (held_use, added) = rule.live_with(&member.load, turn, held, stated, None, 1);
+                if added == f64::INFINITY && member.load.load_panicked.load(SeqCst) {
+                    member.stabilize(false);
+                    return true;
+                }
+                if member.load.restating.load(SeqCst) == turn {
+                    let (over, back) = rule.marks(entries, level, cap);
+                    let overloaded = if word & over_bit(at, level) != 0 {
+                        !lim.is_back((over, back), held_use, added, 0.0)
+                    } else {
+                        lim.reaches(over, held_use, added)
+                    };
+                    if overloaded {
+                        return true;
+                    }
+                    if let Some((prompt, output)) = asked {
+                        if rule.reads_request() {
+                            let fits = rule.request_terms.load_of(prompt, output)
+                                < lim.room_of(over, held_use, added);
+                            if !fits {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+            }
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                thread::yield_now();
+            } else {
+                hint::spin_loop();
+            }
+        }
     }
 }
 
 impl WorkerVerdict for Verdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        self.standing(role, key).map(|s| s.is_err())
+        let Ok((member, pool, word)) = self.member_word(role, key)? else {
+            return Some(true);
+        };
+        if self.discounts_decode(pool, key, member) {
+            return Some(self.discounted_overloaded(member, word, None));
+        }
+        Some(!has_room(word, self.level))
     }
 }
 
 impl WorkerVerdict for RequestVerdicts<'_> {
     fn overloaded(&self, role: Role, key: (WorkerId, u16)) -> Option<bool> {
-        let Ok((member, pool)) = self.0.standing(role, key)? else {
+        let Ok((member, pool, word)) = self.0.member_word(role, key)? else {
             return Some(true);
         };
+        if self.0.discounts_decode(pool, key, member) {
+            return Some(
+                self.0
+                    .discounted_overloaded(member, word, Some((self.1, self.2))),
+            );
+        }
+        if !has_room(word, self.0.level) {
+            return Some(true);
+        }
         let lim = self.0.limits;
         Some(
             lim.request_pools & (1 << pool) != 0
@@ -578,29 +786,50 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn picked(&self, part: Part, left: i64) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         self.load.on.add(part, left);
         if self.load.live_worker.is_some() {
             self.load.add_unsent(1);
         }
         if self.unobservable {
-            self.judged_unobservable(part, left);
+            self.judged_unobservable(part, left, false);
         } else {
             self.judged();
         }
     }
 
+    #[inline(always)]
+    pub(super) fn picked_in_flight(&self) {
+        if self.load.live_worker.is_some() {
+            if self.is_retired() {
+                self.flush_parked_runtime();
+            }
+            self.load.add_unsent(1);
+            if self.unobservable {
+                self.judged_unobservable(Part::default(), 0, true);
+            } else {
+                self.judged();
+            }
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn judged_unobservable(&self, part: Part, left: i64) {
+    fn judged_unobservable(&self, part: Part, left: i64, in_flight_only: bool) {
         struct UndoOnUnwind<'a> {
             since: &'a Since,
             part: Part,
             left: i64,
+            in_flight_only: bool,
             armed: bool,
         }
         impl Drop for UndoOnUnwind<'_> {
             fn drop(&mut self) {
-                if self.armed {
+                if self.armed && self.in_flight_only {
+                    self.since.unpicked_in_flight(true, false);
+                } else if self.armed {
                     self.since
                         .unpicked_without_rejudge(self.part, self.left, true);
                 }
@@ -610,6 +839,7 @@ impl Since {
             since: self,
             part,
             left,
+            in_flight_only,
             armed: true,
         };
         self.judged();
@@ -618,6 +848,9 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn sent(&self, part: Part, left: i64) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         self.load.on.add(part, left);
         self.load.sent.add(part, left);
         self.judged();
@@ -651,6 +884,9 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn moved_by(&self, booked: (Part, i64), sent: (Part, i64)) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
         self.load.on.shift(tokens, sent.1 - booked.1);
         self.load.sent.add(sent.0, sent.1);
@@ -668,6 +904,9 @@ impl Since {
     }
 
     pub(super) fn unpicked(&self, part: Part, left: i64, release_in_flight: bool) {
+        if self.is_retired() {
+            self.flush_parked_runtime();
+        }
         self.load.on.less(one(part, left));
         if release_in_flight && self.load.live_worker.is_some() {
             self.load.add_unsent(-1);
@@ -684,6 +923,22 @@ impl Since {
         }
         self.load_limits.mark_unobservable_stale();
         self.mark_sizing_dirty();
+    }
+
+    pub(super) fn unpicked_in_flight(&self, release_in_flight: bool, rejudge: bool) {
+        if !release_in_flight || self.load.live_worker.is_none() {
+            return;
+        }
+        if rejudge && self.is_retired() {
+            self.flush_parked_runtime();
+        }
+        self.load.add_unsent(-1);
+        if rejudge {
+            self.rejudged();
+        } else {
+            self.load_limits.mark_unobservable_stale();
+            self.mark_sizing_dirty();
+        }
     }
 
     #[inline(always)]
@@ -714,6 +969,12 @@ impl Since {
 
     #[inline(always)]
     fn judged_with(&self, publish: bool) -> bool {
+        if self.is_retired() {
+            self.rejudge_retired();
+            if self.is_retired() {
+                return false;
+            }
+        }
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
             let newly_set = self.crossed();
             if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
@@ -763,7 +1024,6 @@ impl Since {
                 }
                 continue;
             }
-            let panicked_before = self.load.load_panicked.load(SeqCst);
             let over = self.load.over.load(SeqCst);
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
@@ -779,7 +1039,7 @@ impl Since {
                     continue;
                 }
                 let live = if rule.reads_sends() {
-                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred))
+                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred), 0)
                 } else {
                     (held, 0.0)
                 };
@@ -793,7 +1053,7 @@ impl Since {
             if self.load.restating.load(SeqCst) != turn {
                 continue;
             }
-            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+            if self.load.load_panicked.load(SeqCst) {
                 drop(guard);
                 return self.stabilize(false);
             }
@@ -917,12 +1177,181 @@ impl Since {
         false
     }
 
+    pub(super) fn is_retired(&self) -> bool {
+        self.load.over.load(SeqCst) & RETIRED != 0
+    }
+
+    pub(super) fn flush_parked_runtime(&self) {
+        if let Some(obs) = &self.runtime_observer {
+            obs.flush_parked();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejudge_retired_with_samples(&self, runtime_loads: &[usize]) {
+        if runtime_loads.is_empty() {
+            return;
+        }
+        let load_limits = &*self.load_limits;
+        let entries = &load_limits.hold.entries;
+        loop {
+            let turn = self.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.load.leave_to_restate(turn) {
+                    return;
+                }
+                continue;
+            }
+            let was = self.load.over.load(SeqCst);
+            if was & RETIRED == 0 {
+                return;
+            }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
+            let unsent = self.load.unsent_in_flight.load(SeqCst).max(0);
+            let mut next = was;
+            for &runtime_load in runtime_loads {
+                let in_flight = if panicked_before {
+                    i64::MAX
+                } else {
+                    i64::try_from(runtime_load)
+                        .unwrap_or(i64::MAX)
+                        .saturating_add(unsent)
+                };
+                for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+                    if rule.pool != self.pool || !rule.reads_sends() {
+                        continue;
+                    }
+                    let (held, cap) = stated.read();
+                    if cap.is_infinite() {
+                        continue;
+                    }
+                    let (held, added) =
+                        rule.live_with_in_flight(&self.load, turn, held, stated, in_flight);
+                    for level in 0..entries.levels() {
+                        let (over, back) = rule.marks(entries, level, cap);
+                        let bit = over_bit(at, level);
+                        let overloaded = if next & bit != 0 {
+                            !load_limits.is_back((over, back), held, added, 0.0)
+                        } else {
+                            load_limits.reaches(over, held, added)
+                        };
+                        if overloaded {
+                            next |= bit;
+                        } else {
+                            next &= !bit;
+                        }
+                    }
+                }
+            }
+            if self.load.restating.load(SeqCst) != turn
+                || (!panicked_before && self.load.load_panicked.load(SeqCst))
+            {
+                continue;
+            }
+            if next == was {
+                if self.load.load_panicked.load(SeqCst) && self.load.over.load(SeqCst) != was {
+                    continue;
+                }
+                return;
+            }
+            if self
+                .load
+                .over
+                .compare_exchange(was, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                fence(SeqCst);
+                return;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn rejudge_retired(&self) {
+        if let Some(rt) = self
+            .runtime_observer
+            .as_ref()
+            .and_then(|obs| obs.runtime.upgrade())
+        {
+            self.rejudge_retired_with_samples(&[rt.load()]);
+            return;
+        }
+        let load_limits = &*self.load_limits;
+        let entries = &load_limits.hold.entries;
+        loop {
+            let turn = self.load.restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.load.leave_to_restate(turn) {
+                    return;
+                }
+                continue;
+            }
+            let was = self.load.over.load(SeqCst);
+            if was & RETIRED == 0 {
+                return;
+            }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
+            let mut next = was;
+            for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+                if rule.pool != self.pool || !rule.reads_sends() {
+                    continue;
+                }
+                let (held, cap) = stated.read();
+                if cap.is_infinite() {
+                    continue;
+                }
+                let (held, added) = rule.live_with(&self.load, turn, held, stated, None, 0);
+                for level in 0..entries.levels() {
+                    let (over, back) = rule.marks(entries, level, cap);
+                    let bit = over_bit(at, level);
+                    let overloaded = if was & bit != 0 {
+                        !load_limits.is_back((over, back), held, added, 0.0)
+                    } else {
+                        load_limits.reaches(over, held, added)
+                    };
+                    if overloaded {
+                        next |= bit;
+                    } else {
+                        next &= !bit;
+                    }
+                }
+            }
+            if self.load.restating.load(SeqCst) != turn
+                || (!panicked_before && self.load.load_panicked.load(SeqCst))
+            {
+                continue;
+            }
+            if next == was {
+                if self.load.load_panicked.load(SeqCst) && self.load.over.load(SeqCst) != was {
+                    continue;
+                }
+                return;
+            }
+            if self
+                .load
+                .over
+                .compare_exchange(was, next, SeqCst, SeqCst)
+                .is_ok()
+            {
+                fence(SeqCst);
+            }
+        }
+    }
+
     /// Reconciles overload marks on this member until both clearing CAS
     /// transitions (re-crossed before publishing `+free`) and newly added CAS
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+        if self.is_retired() {
+            self.rejudge_retired();
+            if self.is_retired() {
+                return false;
+            }
+        }
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
@@ -986,6 +1415,18 @@ impl Since {
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
+            if was & RETIRED != 0 {
+                drop(room_guard);
+                self.rejudge_retired();
+                if self.is_retired() {
+                    return RecheckStep {
+                        cleared: 0,
+                        added: 0,
+                        deferred: true,
+                    };
+                }
+                continue;
+            }
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
@@ -1004,6 +1445,7 @@ impl Since {
                         held,
                         stated,
                         room_guard.is_some().then_some(&mut *deferred),
+                        0,
                     )
                 } else {
                     (held, 0.0)
@@ -1127,7 +1569,19 @@ impl Since {
     }
 
     pub(super) fn reactivate(&self) {
+        let _turn = Turn::begin(&self.load.restating);
         let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = (was & OVER_MASK) | UNCOUNTED | UNREPORTED;
+            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.load_limits.moved_over(was, next);
+                    break;
+                }
+                Err(now) => was = now,
+            }
+        }
         self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
         for stated in &self.load.stated {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
@@ -1143,7 +1597,6 @@ impl Since {
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
-        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
         self.memberships.store(2, SeqCst);
     }
 

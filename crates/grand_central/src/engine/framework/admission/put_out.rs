@@ -4,6 +4,7 @@
 use std::{
     cell::Cell,
     cmp::Reverse,
+    ptr,
     sync::{
         atomic::{
             AtomicI32, AtomicU32, AtomicU64, AtomicU8,
@@ -16,11 +17,12 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+use smg_worker::{identity::basic::Worker, runtime::WorkerRuntime};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
-    WAITS,
+    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, Since,
+    WorkerLoad, WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -183,9 +185,115 @@ pub(crate) enum Handoff {
     Done,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GuardOwner {
+    worker: Weak<dyn Worker>,
+    runtime: Option<Weak<WorkerRuntime>>,
+}
+
+impl GuardOwner {
+    pub(crate) fn of(worker: &Arc<dyn Worker>) -> Self {
+        Self {
+            worker: Arc::downgrade(worker),
+            runtime: worker.runtime_state().map(|rt| Arc::downgrade(&rt)),
+        }
+    }
+
+    fn same_worker(&self, other: &Self) -> bool {
+        ptr::addr_eq(Weak::as_ptr(&self.worker), Weak::as_ptr(&other.worker))
+    }
+
+    fn matches_load(&self, load: &WorkerLoad) -> bool {
+        let same_worker = load
+            .live_worker
+            .as_ref()
+            .is_some_and(|live| ptr::addr_eq(Weak::as_ptr(live), Weak::as_ptr(&self.worker)));
+        let same_runtime = self
+            .runtime
+            .as_ref()
+            .zip(load.live_runtime.as_ref())
+            .is_some_and(|(owner, live)| ptr::addr_eq(Weak::as_ptr(live), Weak::as_ptr(owner)));
+        same_worker || same_runtime
+    }
+
+    fn matches_since(&self, since: &Since) -> bool {
+        since.load.live_worker.is_none() || self.matches_load(&since.load)
+    }
+}
+
+#[derive(Debug, Default)]
+struct GuardCounts {
+    inline: [Option<(GuardOwner, u32)>; 2],
+    extra: Vec<(GuardOwner, u32)>,
+}
+
+impl GuardCounts {
+    fn add(&mut self, owner: GuardOwner) {
+        for (existing, count) in self.inline.iter_mut().flatten().chain(&mut self.extra) {
+            if existing.same_worker(&owner) {
+                *count += 1;
+                return;
+            }
+        }
+        if let Some(slot) = self.inline.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some((owner, 1));
+        } else {
+            self.extra.push((owner, 1));
+        }
+    }
+
+    fn remove(&mut self, owner: &GuardOwner) {
+        for slot in &mut self.inline {
+            if let Some((existing, count)) = slot {
+                if existing.same_worker(owner) {
+                    *count -= 1;
+                    if *count == 0 {
+                        *slot = None;
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(pos) = self.extra.iter().position(|(o, _)| o.same_worker(owner)) {
+            self.extra[pos].1 -= 1;
+            if self.extra[pos].1 == 0 {
+                self.extra.swap_remove(pos);
+            }
+        }
+    }
+
+    fn count_for(&self, load: &WorkerLoad) -> u32 {
+        self.inline
+            .iter()
+            .flatten()
+            .chain(&self.extra)
+            .filter(|(owner, _)| owner.matches_load(load))
+            .map(|(_, count)| *count)
+            .sum()
+    }
+
+    fn has_match(&self, load: &WorkerLoad) -> bool {
+        self.inline
+            .iter()
+            .flatten()
+            .chain(&self.extra)
+            .any(|(owner, count)| *count > 0 && owner.matches_load(load))
+    }
+}
+
+#[derive(Debug, Default)]
+struct FirstGuards {
+    pin: Option<Arc<Since>>,
+    guards: GuardCounts,
+}
+
 #[derive(Debug)]
 struct DecodeState {
-    on: Option<Weak<WorkerLoad>>,
+    on: Option<Weak<Since>>,
+    reserved: Option<Weak<Since>>,
+    owner: Option<GuardOwner>,
+    pin: Option<Arc<Since>>,
+    guards: GuardCounts,
     tokens: Option<u32>,
 }
 
@@ -200,11 +308,16 @@ pub(crate) struct Listed {
     pools: u8,
     holding: AtomicU8,
     sent: AtomicU8,
-    live_guards: AtomicU32,
+    in_flight_sent: AtomicU8,
+    live_guards: [AtomicU32; 2],
+    #[cfg(test)]
+    peak_live_guards: [AtomicU32; 2],
     handoff: Mutex<Handoff>,
-    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
-    on: Option<Weak<WorkerLoad>>,
-    /// Active decode membership and token credit (`None` when not holding) under one lock.
+    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive once its guards drop.
+    on: Option<Weak<Since>>,
+    /// Strong hold and per-worker guard counts on pool 0 while matching `GuardHold`s are live.
+    first: Mutex<FirstGuards>,
+    /// Active decode membership, placed worker owner, live-guard pin, and token credit under one lock.
     decode: Mutex<DecodeState>,
     class: u8,
     shard: u8,
@@ -247,6 +360,7 @@ impl Listed {
         let pool = self.pool_sent_by(side);
         if pool != 0 {
             self.sent.fetch_or(pool, AcqRel);
+            self.in_flight_sent.fetch_or(pool, AcqRel);
         }
     }
 
@@ -254,16 +368,105 @@ impl Listed {
         self.sent.load(Acquire) & (1 << pool) != 0
     }
 
-    pub(crate) fn guard_added(&self) {
-        self.live_guards.fetch_add(1, SeqCst);
+    fn in_flight_sent_on(&self, pool: usize) -> bool {
+        self.in_flight_sent.load(Acquire) & (1 << pool) != 0
     }
 
-    pub(crate) fn guard_removed(&self) {
-        self.live_guards.fetch_sub(1, SeqCst);
+    pub(crate) fn guard_added(&self, pool: usize, owner: GuardOwner) {
+        match pool {
+            0 => {
+                let mut first = self.first.lock();
+                first.guards.add(owner);
+                let prev = self.live_guards[0].fetch_add(1, SeqCst);
+                #[cfg(test)]
+                self.peak_live_guards[0].fetch_max(prev + 1, SeqCst);
+                let _ = prev;
+                if first.pin.is_none() {
+                    first.pin = self
+                        .on
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .filter(|since| first.guards.has_match(&since.load));
+                }
+            }
+            1 => {
+                let mut decode = self.decode.lock();
+                decode.guards.add(owner);
+                let prev = self.live_guards[1].fetch_add(1, SeqCst);
+                #[cfg(test)]
+                self.peak_live_guards[1].fetch_max(prev + 1, SeqCst);
+                let _ = prev;
+                if decode.pin.is_none() {
+                    decode.pin = decode
+                        .on
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .filter(|since| decode.guards.has_match(&since.load));
+                }
+            }
+            _ => {}
+        }
     }
 
-    pub(crate) fn live_guards(&self) -> u32 {
-        self.live_guards.load(SeqCst)
+    pub(crate) fn guard_removed(&self, pool: usize, owner: &GuardOwner) {
+        let released = match pool {
+            0 => {
+                let mut first = self.first.lock();
+                first.guards.remove(owner);
+                self.live_guards[0].fetch_sub(1, SeqCst);
+                if first
+                    .pin
+                    .as_ref()
+                    .is_some_and(|since| !first.guards.has_match(&since.load))
+                {
+                    first.pin.take()
+                } else {
+                    None
+                }
+            }
+            1 => {
+                let mut decode = self.decode.lock();
+                decode.guards.remove(owner);
+                self.live_guards[1].fetch_sub(1, SeqCst);
+                if decode
+                    .pin
+                    .as_ref()
+                    .is_some_and(|since| !decode.guards.has_match(&since.load))
+                {
+                    decode.pin.take()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        drop(released);
+    }
+
+    fn live_guards_for(&self, pool: usize, load: &WorkerLoad) -> u32 {
+        if self.live_guards_on(pool) == 0 {
+            return 0;
+        }
+        match pool {
+            0 => self.first.lock().guards.count_for(load),
+            1 => self.decode.lock().guards.count_for(load),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn live_guards_on(&self, pool: usize) -> u32 {
+        self.live_guards.get(pool).map_or(0, |g| g.load(SeqCst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_live_guards_on(&self, pool: usize) -> u32 {
+        self.peak_live_guards
+            .get(pool)
+            .map_or(0, |g| g.load(SeqCst))
+    }
+
+    pub(crate) fn total_live_guards(&self) -> u32 {
+        self.live_guards[0].load(SeqCst) + self.live_guards[1].load(SeqCst)
     }
 
     pub(crate) fn lock_handoff(&self) -> MutexGuard<'_, Handoff> {
@@ -339,15 +542,26 @@ impl Listed {
         }
     }
 
-    fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+    fn decode_frees(&self) -> ([i64; 3], Option<Arc<WorkerLoad>>, Option<Arc<WorkerLoad>>) {
         let decode = self.decode.lock();
         let Some(tokens) = decode.tokens else {
-            return ([0; 3], None);
+            return ([0; 3], None, None);
         };
-        (
-            [1, tokens.into(), 0],
-            decode.on.as_ref().and_then(Weak::upgrade),
-        )
+        let on = decode
+            .on
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|since| Arc::clone(&since.load));
+        let reserved = (!self.in_flight_sent_on(1))
+            .then(|| {
+                decode
+                    .reserved
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .map(|since| Arc::clone(&since.load))
+            })
+            .flatten();
+        ([1, tokens.into(), 0], on, reserved)
     }
 
     fn clear_holding(&self) {
@@ -371,20 +585,163 @@ impl Listed {
         self.mark.stands()
     }
 
+    pub(crate) fn clear_decode_reserved(&self) {
+        if self.pools & DECODES != 0 {
+            self.decode.lock().reserved = None;
+        }
+    }
+
+    pub(crate) fn set_decode_issued(
+        &self,
+        admitted: Option<&Admitted>,
+        room: &Arc<LoadLimits>,
+        (reserved_target, guard_target): (&Target, &Target),
+        (tokens, owner, booked_key): (Option<u32>, Option<GuardOwner>, Option<super::booked::Key>),
+    ) {
+        if self.pools & DECODES == 0 {
+            return;
+        }
+        let booked_member = admitted
+            .zip(booked_key)
+            .and_then(|(admitted, key)| admitted.booked_decode_member(key))
+            .map(|since| Arc::downgrade(&since));
+        let reserved_candidate = if tokens.is_some() {
+            booked_member.or_else(|| {
+                admitted.and_then(|admitted| {
+                    let [_, on] = admitted.members_of(room, DECODES, reserved_target);
+                    on
+                })
+            })
+        } else {
+            booked_member
+        };
+        let guard_candidate = admitted.and_then(|admitted| {
+            let [_, on] = admitted.members_of(room, DECODES, guard_target);
+            on
+        });
+        let stated_tokens = tokens.map(|tokens| SendSize::stated(tokens).tokens());
+        let old_pin = {
+            let mut decode = self.decode.lock();
+            let prev_on = decode.on.clone();
+            let prev_reserved = decode.reserved.clone();
+            if let Some(owner) = owner {
+                decode.owner = Some(owner);
+            }
+            let (on, reserved) = if let Some(owner) = decode.owner.as_ref() {
+                let matches_owner = |since: &Since| owner.matches_since(since);
+                let on = guard_candidate
+                    .filter(|cand| cand.upgrade().is_some_and(|since| matches_owner(&since)))
+                    .or_else(|| {
+                        admitted?;
+                        let pair = guard_target.pair?;
+                        prev_on
+                            .as_ref()
+                            .filter(|prev| {
+                                prev.upgrade().is_some_and(|since| {
+                                    let (id, first, ranks) = since.worker;
+                                    id == pair.decode_id
+                                        && pair.decode_dp_rank >= first
+                                        && pair.decode_dp_rank - first < ranks
+                                        && matches_owner(&since)
+                                })
+                            })
+                            .cloned()
+                    });
+                let reserved = reserved_candidate
+                    .or_else(|| {
+                        tokens
+                            .is_none()
+                            .then(|| prev_reserved.or(prev_on))
+                            .flatten()
+                    })
+                    .filter(|res| !on.as_ref().is_some_and(|on| Weak::ptr_eq(on, res)));
+                (on, reserved)
+            } else {
+                let on = if tokens.is_some() {
+                    reserved_candidate.or_else(|| {
+                        admitted?;
+                        let pair = reserved_target.pair?;
+                        prev_on
+                            .as_ref()
+                            .filter(|prev| {
+                                prev.upgrade().is_some_and(|since| {
+                                    let (id, first, ranks) = since.worker;
+                                    id == pair.decode_id
+                                        && pair.decode_dp_rank >= first
+                                        && pair.decode_dp_rank - first < ranks
+                                })
+                            })
+                            .cloned()
+                    })
+                } else {
+                    prev_on
+                };
+                (on, None)
+            };
+            let pin = on
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .filter(|since| decode.guards.has_match(&since.load));
+            decode.on = on;
+            decode.reserved = reserved;
+            if let Some(tokens) = stated_tokens {
+                decode.tokens = Some(tokens);
+            }
+            std::mem::replace(&mut decode.pin, pin)
+        };
+        drop(old_pin);
+    }
+
     pub(crate) fn set_decode(
         &self,
         admitted: Option<&Admitted>,
         room: &Arc<LoadLimits>,
         placed: &Target,
         tokens: u32,
+        owner: Option<GuardOwner>,
     ) {
         if self.pools & DECODES != 0 {
-            let on = admitted.and_then(|admitted| {
+            let candidate = admitted.and_then(|admitted| {
                 let [_, on] = admitted.members_of(room, DECODES, placed);
                 on
             });
             let tokens = Some(SendSize::stated(tokens).tokens());
-            *self.decode.lock() = DecodeState { on, tokens };
+            let old_pin = {
+                let mut decode = self.decode.lock();
+                if let Some(owner) = owner {
+                    decode.owner = Some(owner);
+                }
+                let matches_owner =
+                    |since: &Since| decode.owner.as_ref().is_none_or(|o| o.matches_since(since));
+                let on = candidate
+                    .filter(|cand| cand.upgrade().is_some_and(|since| matches_owner(&since)))
+                    .or_else(|| {
+                        admitted?;
+                        let pair = placed.pair?;
+                        decode
+                            .on
+                            .as_ref()
+                            .filter(|prev| {
+                                prev.upgrade().is_some_and(|since| {
+                                    let (id, first, ranks) = since.worker;
+                                    id == pair.decode_id
+                                        && pair.decode_dp_rank >= first
+                                        && pair.decode_dp_rank - first < ranks
+                                        && matches_owner(&since)
+                                })
+                            })
+                            .cloned()
+                    });
+                let pin = on
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .filter(|since| decode.guards.has_match(&since.load));
+                decode.on = on;
+                decode.reserved = None;
+                decode.tokens = tokens;
+                std::mem::replace(&mut decode.pin, pin)
+            };
+            drop(old_pin);
         }
     }
 
@@ -486,7 +843,8 @@ impl List {
     fn list_as(
         &self,
         (part, pools, band): (Part, u8, i32),
-        on: [Option<Weak<WorkerLoad>>; 2],
+        on: [Option<Weak<Since>>; 2],
+        decode_owner: Option<GuardOwner>,
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -511,10 +869,18 @@ impl List {
             pools,
             holding: AtomicU8::new(pools & FIRST),
             sent: AtomicU8::new(pools & DECODES),
-            live_guards: AtomicU32::new(0),
+            in_flight_sent: AtomicU8::new(0),
+            live_guards: [AtomicU32::new(0), AtomicU32::new(0)],
+            #[cfg(test)]
+            peak_live_guards: [AtomicU32::new(0), AtomicU32::new(0)],
             handoff: Mutex::new(Handoff::Pending),
+            first: Mutex::new(FirstGuards::default()),
             decode: Mutex::new(DecodeState {
                 on: decode,
+                reserved: None,
+                owner: decode_owner,
+                pin: None,
+                guards: GuardCounts::default(),
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
             on: first,
@@ -762,7 +1128,7 @@ impl LoadLimits {
         level: usize,
         listed: &Listed,
         off: (i64, i64, i64),
-        (pool, asked, lacks): (usize, Option<Part>, bool),
+        (pool, asked, lacks, booking_held): (usize, Option<Part>, bool, bool),
     ) -> bool {
         let word = load.over.load(SeqCst) & self.queue_rules;
         let turn = load.restating.load(SeqCst);
@@ -772,14 +1138,16 @@ impl LoadLimits {
         // Read `sent_on` and `live_guards` after `turn` so a guard release that
         // already lowered `worker.load()` before this restate is reflected here.
         let dispatched = listed.sent_on(pool);
-        let live_guards = if pool == 0 {
-            i64::from(listed.live_guards())
+        let dispatched_if = listed.in_flight_sent_on(pool);
+        let reads_live = load.live_worker.is_some();
+        let live_guards = if reads_live {
+            i64::from(listed.live_guards_for(pool, load))
         } else {
             0
         };
-        let off_if = if pool != 0 {
+        let off_if = if !reads_live {
             0
-        } else if dispatched {
+        } else if dispatched_if || !booking_held {
             live_guards
         } else {
             // An unsent placement may already hold several `ahead` / `guard_ahead` guards; evicting
@@ -787,20 +1155,33 @@ impl LoadLimits {
             off.0.max(live_guards)
         };
         let entries = &self.hold.entries;
-        let on = load.on.read();
-        let taken = (off.0.min(on.0), off.1.min(on.1), off.2.min(on.2));
-        let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
-        let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
-        let on_if = if pool == 0 && load.live_worker.is_some() {
-            let live = load.in_flight();
-            if live == i64::MAX {
-                return false;
+        if reads_live && load.load_panicked.load(SeqCst) {
+            return false;
+        }
+        let mixed_fallback = reads_live && self.readings(load).any(|(r, _)| r.is_mixed());
+        let mut fallback: Option<((i64, i64, i64), i64)> = None;
+        let mut read_fallback = || -> Option<((i64, i64, i64), i64)> {
+            if let Some(pair) = fallback {
+                return Some(pair);
             }
-            live
-        } else {
-            0
+            let pair = if !reads_live {
+                (load.on.read(), 0)
+            } else if mixed_fallback {
+                let (on, live) = load.on_and_in_flight(super::ReadMode::Admit, Some(turn));
+                if live == i64::MAX {
+                    return None;
+                }
+                (on, live)
+            } else {
+                let live = load.in_flight();
+                if live == i64::MAX {
+                    return None;
+                }
+                (load.on.read(), live)
+            };
+            fallback = Some(pair);
+            Some(pair)
         };
-        let stays_if = (on_if - off_if).max(0);
         let rules = self.readings(load);
         let frees = rules.enumerate().all(|(at, (rule, stated))| {
             let over = word & over_bit(at, level) != 0;
@@ -814,10 +1195,30 @@ impl LoadLimits {
             let (whole, cap) = stated.read();
             let marks = rule.marks(entries, level, cap);
             let counts_free = rule.reads_dispatch_credits() && rule.counts_take_ends();
+            let ((on, on_if), live_units) = if counts_free && reads_live && rule.is_mixed() {
+                let (snap, live_if) = rule.sample_live(load, turn, whole.1, super::ReadMode::Admit);
+                if live_if == i64::MAX {
+                    return false;
+                }
+                ((snap.on, live_if), snap.live.map(|(u, _)| u))
+            } else {
+                let Some(pair) = read_fallback() else {
+                    return false;
+                };
+                let live = counts_free
+                    .then(|| rule.live_units(load, turn, whole.1))
+                    .flatten();
+                (pair, live)
+            };
+            let taken = (off.0.min(on.0), off.1.min(on.1), off.2.min(on.2));
+            let stays = (on.0 - taken.0, on.1 - taken.1, on.2 - taken.2);
+            let rest = (off.0 - taken.0, off.1 - taken.1, off.2 - taken.2);
+            let stays_if = (on_if - off_if).max(0);
             let frees_in_flight = rule.terms.in_flight != 0.0 && off_if > 0;
             // Under a finite `sent_ttl_ms`, an unsent booking has no issued TTL credit yet:
             // cancelling it removes the entire booking from `load.on`.
-            let booking_free = counts_free || (frees_in_flight && !dispatched);
+            let booking_free =
+                (counts_free && booking_held) || (frees_in_flight && booking_held && !dispatched);
             let ends_free = booking_free || frees_in_flight;
             let drop = [
                 if counts_free { rest.0 } else { 0 },
@@ -848,10 +1249,7 @@ impl LoadLimits {
             } else {
                 rule.weighed_units([on.0 as f64, on.1 as f64, on.2 as f64, on_if as f64])
             };
-            if let Some(live) = counts_free
-                .then(|| rule.live_units(load, turn, whole.1))
-                .flatten()
-            {
+            if let Some(live) = live_units {
                 let rep = stated.reported();
                 let l = [
                     live[0] - off.0 as f64,
@@ -889,14 +1287,11 @@ impl LoadLimits {
         // Reject the snapshot if a restate ran or the listing's guard/dispatch
         // state moved between the reads.
         let unchanged = load.restating.load(SeqCst) == turn
-            && (pool != 0
+            && (!reads_live
                 || (listed.sent_on(pool) == dispatched
-                    && i64::from(listed.live_guards()) == live_guards));
+                    && listed.in_flight_sent_on(pool) == dispatched_if
+                    && i64::from(listed.live_guards_for(pool, load)) == live_guards));
         frees && unchanged
-    }
-
-    pub(crate) fn reads_in_flight(&self) -> bool {
-        self.rules.iter().any(|rule| rule.terms.in_flight != 0.0)
     }
 
     pub(crate) fn put_out_list(&self) -> Option<&List> {
@@ -933,17 +1328,26 @@ impl LoadLimits {
         });
         listed.parts.store(part, Relaxed);
         listed.sent.fetch_or(pool, AcqRel);
+        listed.in_flight_sent.fetch_or(pool, AcqRel);
         listed.holding.fetch_or(pool, AcqRel);
     }
 
-    fn frees_on(&self, listed: &Listed, pool: usize) -> ([i64; 3], Option<Arc<WorkerLoad>>) {
+    fn frees_on(
+        &self,
+        listed: &Listed,
+        pool: usize,
+    ) -> ([i64; 3], Option<Arc<WorkerLoad>>, Option<Arc<WorkerLoad>>) {
         if pool != 0 {
             return listed.decode_frees();
         }
         if listed.holding.load(Acquire) & FIRST == 0 {
-            return ([0; 3], None);
+            return ([0; 3], None, None);
         }
-        let on = listed.on.as_ref().and_then(Weak::upgrade);
+        let on = listed
+            .on
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|since| Arc::clone(&since.load));
         let part = listed.first_part();
         let frees = if self.sized() {
             let whole = Left(part).whole();
@@ -951,7 +1355,7 @@ impl LoadLimits {
         } else {
             [1, part.tokens.into(), 0]
         };
-        (frees, on)
+        (frees, on, None)
     }
 
     #[cfg(test)]
@@ -971,11 +1375,24 @@ impl LoadLimits {
             if !lacks && untaken & (1 << pool) == 0 {
                 return true;
             }
-            let ([requests, tokens, left], on) = self.frees_on(listed, pool);
+            let ([requests, tokens, left], on, reserved) = self.frees_on(listed, pool);
             let books = |&(_, pools): &(Part, u8)| pools & (1 << pool) != 0;
-            let asked = (pool, arrival.filter(books).map(|(part, _)| part), lacks);
+            let part = arrival.filter(books).map(|(part, _)| part);
             let off = (requests, tokens, left);
-            requests != 0 && on.is_some_and(|on| self.reopens(&on, level, listed, off, asked))
+            if requests == 0 {
+                return false;
+            }
+            match reserved {
+                Some(res) => {
+                    self.reopens(&res, level, listed, off, (pool, part, lacks, true))
+                        || on.is_some_and(|on| {
+                            self.reopens(&on, level, listed, (0, 0, 0), (pool, part, lacks, false))
+                        })
+                }
+                None => on.is_some_and(|on| {
+                    self.reopens(&on, level, listed, off, (pool, part, lacks, true))
+                }),
+            }
         })
     }
 
@@ -1069,6 +1486,7 @@ impl LoadLimits {
 }
 
 impl Admitted {
+    #[cfg(test)]
     pub(crate) fn list_placed(
         &self,
         room: &Arc<LoadLimits>,
@@ -1076,9 +1494,37 @@ impl Admitted {
         placed: &Target,
         carried: Carried,
     ) -> Option<Arc<Listed>> {
+        self.list_placed_for(room, (part, pools, band), placed, carried, [None, None])
+    }
+
+    pub(crate) fn list_placed_for(
+        &self,
+        room: &Arc<LoadLimits>,
+        (part, pools, band): (Part, u8, i32),
+        placed: &Target,
+        carried: Carried,
+        owners: [Option<GuardOwner>; 2],
+    ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
-        let on = self.members_of(room, pools, placed);
-        list.list_as((part, pools, band), on, Mark::new(), Some(carried), |_| {})
+        let [first, decode] = self.members_of(room, pools, placed);
+        let [first_owner, decode_owner] = owners;
+        let filter_owner = |member: Option<Weak<Since>>, owner: Option<&GuardOwner>| {
+            member.filter(|weak| {
+                owner.is_none_or(|o| weak.upgrade().is_some_and(|since| o.matches_since(&since)))
+            })
+        };
+        let on = [
+            filter_owner(first, first_owner.as_ref()),
+            filter_owner(decode, decode_owner.as_ref()),
+        ];
+        list.list_as(
+            (part, pools, band),
+            on,
+            decode_owner,
+            Mark::new(),
+            Some(carried),
+            |_| {},
+        )
     }
 
     #[cfg(feature = "controller")]
@@ -1092,7 +1538,14 @@ impl Admitted {
     ) -> Option<Arc<Listed>> {
         let list = room.put_out_list()?;
         let on = self.members_of(room, pools, placed);
-        list.list_as((part, pools, band), on, Mark::waking(waker), None, sent)
+        list.list_as(
+            (part, pools, band),
+            on,
+            None,
+            Mark::waking(waker),
+            None,
+            sent,
+        )
     }
 }
 

@@ -288,6 +288,12 @@ pub(crate) fn decode_target(decision: &Decision) -> Option<Target> {
     })
 }
 
+pub(crate) fn booked_decode_in_flight(decision: &Decision) -> bool {
+    decision
+        .pick()
+        .is_some_and(|pick| pick.targets.booked_decode_in_flight())
+}
+
 pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) -> bool>(
     hearers: &Hearers<'_, I, L, D>,
     held: &HeldDecision<'_>,
@@ -390,6 +396,9 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
             let Some(engine) = hearers.issuing else {
                 return;
             };
+            if counted && I::BOOKS && booked_decode_in_flight(held.decision) {
+                engine.unbooked(held, DECODE_POOL);
+            }
             engine.dispatched_table(&lease, &target, dispatch.side);
             if dispatch.side == Side::Decode && chosen {
                 // No call issued the side: this dispatch books it, so the
@@ -428,6 +437,15 @@ pub(crate) fn pair<I: Issuing, L: Fn(WorkerId, u16) -> bool + Copy, D: Fn(Side) 
                 if I::BOOKS && outcome.side == Side::Prefill {
                     if let Some(engine) = hearers.issuing {
                         engine.left(held);
+                    }
+                }
+                if I::BOOKS
+                    && outcome.side == Side::Decode
+                    && !chosen
+                    && booked_decode_in_flight(held.decision)
+                {
+                    if let Some(engine) = hearers.issuing {
+                        engine.unbooked(held, DECODE_POOL);
                     }
                 }
             }
@@ -549,8 +567,8 @@ pub(crate) fn unbooked_behind(
     (key, pools, leaves): (Key, u8, bool),
 ) {
     match said {
-        Said::Dispatched(..) => bookings.unbook(key, pools),
-        Said::Completed(_) => {}
+        Said::Dispatched(..) | Said::Completed(..) if pools != 0 => bookings.unbook(key, pools),
+        Said::Dispatched(..) | Said::Completed(..) => {}
         Said::Released(..) => bookings.ended(held, pools),
     }
     if leaves {

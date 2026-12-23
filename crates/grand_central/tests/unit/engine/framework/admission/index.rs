@@ -17,7 +17,7 @@ use std::{
 };
 
 use smg_worker::{
-    identity::basic::{RequestCompletionSink, Worker},
+    identity::basic::{RequestCompletionSink, Worker, WorkerLoadGuard},
     load::state::{one_rank_load_reqs_only, LoadCursor, LoadSnapshot},
     test_support::{
         counting_url_reads, ready_worker, without_runtime_state, WorkerMonitor, WorkerRegistry,
@@ -1357,6 +1357,125 @@ fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
         );
         drop((pub_a2, pub_b1, d_pub));
     }
+}
+
+#[test]
+fn reactivated_overloaded_member_balances_owes_and_preserves_hysteresis() {
+    let mut admitted = Admitted::new(1);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut rule = load_limit(
+        &[(CostTerm::SentRequests, 1.0), (CostTerm::InFlight, 1.0)],
+        4.0,
+        Some(&tally),
+    );
+    rule.reopen = 25;
+    admitted.admit("hyst", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("hyst");
+    let (clock, now) = (DecisionClock::new(), Instant::now());
+
+    let id = WorkerId(77);
+    let worker = ready_worker("http://react-hyst-0:8000", MODEL);
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let pub1 = Arc::new(());
+    admitted.staffed_published(
+        &limits,
+        0,
+        (&list, Some(&pub1), &[id], None, 0),
+        None,
+        &clock,
+        now,
+    );
+    let since = admitted.member_of(&limits, 0, (id, 0)).expect("staffed");
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let picked = Target {
+        id,
+        ..Target::default()
+    };
+    assert!(admitted.record(Key::Seed(1), &limits, part, FIRST, &picked));
+    let g1 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    let g2 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    let g3 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    assert_eq!(admitted.owes.1.load(SeqCst), 1);
+    drop((g2, g3));
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true)
+    );
+    assert_eq!(admitted.owes.1.load(SeqCst), 1);
+
+    drop(pub1);
+    admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(since.memberships((id, 0)), 0);
+    assert_eq!(
+        admitted.owes.1.load(SeqCst),
+        0,
+        "retiring an overloaded member clears its owes count"
+    );
+
+    let pub2 = Arc::new(());
+    admitted.staffed_published(
+        &limits,
+        0,
+        (&list, Some(&pub2), &[id], None, 0),
+        None,
+        &clock,
+        now + Duration::from_secs(2),
+    );
+    let rejoined = admitted.member_of(&limits, 0, (id, 0)).expect("rejoined");
+    assert!(Arc::ptr_eq(&since, &rejoined));
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "reactivated member must preserve overload bit through first restate at load 3"
+    );
+    assert_eq!(
+        admitted.owes.1.load(SeqCst),
+        1,
+        "reactivating an overloaded member must restore its owes count once"
+    );
+
+    drop(pub2);
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(
+        admitted.owes.1.load(SeqCst),
+        0,
+        "re-retiring a reactivated overloaded member must balance owes back to 0"
+    );
+
+    let pub3 = Arc::new(());
+    admitted.staffed_published(
+        &limits,
+        0,
+        (&list, Some(&pub3), &[id], None, 0),
+        None,
+        &clock,
+        now + Duration::from_secs(4),
+    );
+    assert_eq!(admitted.owes.1.load(SeqCst), 1);
+
+    drop(g1);
+    admitted.unbook(Key::Seed(1), FIRST);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(false),
+        "clearing load to 0 reopens reactivated member"
+    );
+    assert_eq!(
+        admitted.owes.1.load(SeqCst),
+        0,
+        "reopening reactivated member must balance owes back to 0"
+    );
+    drop(pub3);
 }
 
 #[test]

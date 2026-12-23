@@ -30,8 +30,9 @@ use crate::{
         decision_engine::{DecideOutcome, Request, RequestMaker},
         framework::{
             admission::{
-                booked::Key, put_out::Carried, Admitted, Judged, LoadLimits, Part, DECODES,
-                ENCODERS, FIRST,
+                booked::{Key, DECODE_IN_FLIGHT},
+                put_out::Carried,
+                Admitted, Judged, LoadLimits, Part, DECODES, ENCODERS, FIRST,
             },
             limits::Charged,
         },
@@ -244,6 +245,18 @@ impl Booking<'_> {
         self.finish_paid(false);
     }
 
+    fn decode_in_flight(&self, later: u8, decision: &Decision) -> u8 {
+        let on = self.pools & DECODES != 0
+            && later & DECODES == 0
+            && lease_events::stages_hear(decision, Side::Decode)
+            && self.load_limits.reads_in_flight_on(1);
+        if on {
+            DECODES | DECODE_IN_FLIGHT
+        } else {
+            0
+        }
+    }
+
     fn keep(self, own: Loaded<'_, '_>, later: u8, key: Key, decision: &mut Decision) {
         let pools = self.pools;
         let later = if pools == 0 { 0 } else { later };
@@ -262,16 +275,22 @@ impl Booking<'_> {
         } else {
             Side::Prefill
         };
-        let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
+        let recorded = hears(side, FIRST)
+            | hears(Side::Decode, DECODES)
+            | self.decode_in_flight(later, decision);
+        let heard = recorded & (FIRST | DECODES);
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
         if let (Decision::Pick(pick), Some(admitted)) = (decision, admitted) {
             let picked = pick.targets.first().filter(|_| heard != 0);
             let kept = picked
-                .is_some_and(|on| admitted.record(key, self.load_limits, self.part, heard, on));
+                .is_some_and(|on| admitted.record(key, self.load_limits, self.part, recorded, on));
             if kept {
                 if pick.targets.book() {
+                    if heard & DECODES != 0 && self.load_limits.reads_in_flight_on(1) {
+                        pick.targets.book_decode_in_flight();
+                    }
                     if to_send {
                         admitted.books_to_send(key);
                     }
@@ -322,7 +341,10 @@ impl Booking<'_> {
         } else {
             Side::Prefill
         };
-        let heard = hears(side, FIRST) | hears(Side::Decode, DECODES);
+        let recorded = hears(side, FIRST)
+            | hears(Side::Decode, DECODES)
+            | self.decode_in_flight(later, decision);
+        let heard = recorded & (FIRST | DECODES);
         let to_send = heard & DECODES & !later != 0;
         let admitted = own.document.spec.engine().admitted();
         let mut rollback = None;
@@ -354,7 +376,7 @@ impl Booking<'_> {
                 return;
             };
             let (booked, stored) =
-                admitted.record_charged(key, (self.load_limits, self.part, heard, &on), charged);
+                admitted.record_charged(key, (self.load_limits, self.part, recorded, &on), charged);
             if stored {
                 if let Some(rollback) = rollback.as_mut() {
                     rollback.charged_stored = true;
@@ -363,6 +385,9 @@ impl Booking<'_> {
             }
             if booked {
                 if pick.targets.book() {
+                    if heard & DECODES != 0 && self.load_limits.reads_in_flight_on(1) {
+                        pick.targets.book_decode_in_flight();
+                    }
                     if to_send {
                         admitted.books_to_send(key);
                     }

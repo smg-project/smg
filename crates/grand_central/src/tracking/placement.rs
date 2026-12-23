@@ -893,6 +893,14 @@ impl Placement<'_> {
         self.encoders.in_flight_target(self.worker.as_ref())
     }
 
+    pub(super) fn decode_in_flight_target(
+        &self,
+    ) -> Option<(&'static InProcess, (WorkerId, u16), Option<u64>)> {
+        let held = self.held.guard()?;
+        let (door, target, lease) = held.decode_in_flight_target()?;
+        Some((*door, target, lease))
+    }
+
     pub(super) fn in_flight_unreported_target(
         &self,
     ) -> Option<(&'static InProcess, (WorkerId, u16))> {
@@ -999,8 +1007,15 @@ impl Placement<'_> {
         let first = held.decode_session();
         let prefill = &self.worker;
         let encode_overload = self.encoders.overload_lifted();
-        let (decode, key) =
-            InProcess::decode_placed(held, request, prefill, self.named, counted, encode_overload)?;
+        let (decode, key) = InProcess::decode_placed(
+            held,
+            request,
+            prefill,
+            self.decode.as_ref(),
+            self.named,
+            counted,
+            encode_overload,
+        )?;
         let key = key.filter(|_| held.decode_session() != first);
         // The tell read the first decode's row: the taken decode's end is told nobody unless the
         // call's holder reads its row (`Self::tells_decode`).
@@ -1095,6 +1110,7 @@ impl Placement<'_> {
             {
                 Some(door) => door.pair_primary_guard(
                     booking.map(|(_, key)| key),
+                    booked::FIRST_POOL,
                     target.map(|(_, wr, _)| wr),
                     false,
                     || WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
@@ -1105,7 +1121,14 @@ impl Placement<'_> {
                 ),
             };
             let hold = target.and_then(|(door, (worker, rank), lease)| {
-                InProcess::primary_guard_added(door, worker, rank, lease)
+                InProcess::primary_guard_added(
+                    door,
+                    worker,
+                    rank,
+                    lease,
+                    booked::FIRST_POOL,
+                    Some(&self.worker),
+                )
             });
             self.sent(self.decode.as_ref().map_or(Side::Single, |_| Side::Prefill));
             if let Some(hold) = hold {
@@ -1118,7 +1141,14 @@ impl Placement<'_> {
         }
         let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
         if let Some((door, (worker, rank), lease)) = target {
-            if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+            if let Some(hold) = InProcess::in_flight_guard_added(
+                door,
+                worker,
+                rank,
+                lease,
+                booked::FIRST_POOL,
+                Some(&self.worker),
+            ) {
                 return guard.keeping_with_release(Box::new(hold));
             }
             return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
@@ -1138,7 +1168,14 @@ impl Placement<'_> {
         if !unsent {
             let guard = WorkerLoadGuard::with_key(Arc::clone(&self.worker), key);
             if let Some((door, (worker, rank), lease)) = target {
-                if let Some(hold) = InProcess::in_flight_guard_added(door, worker, rank, lease) {
+                if let Some(hold) = InProcess::in_flight_guard_added(
+                    door,
+                    worker,
+                    rank,
+                    lease,
+                    booked::FIRST_POOL,
+                    Some(&self.worker),
+                ) {
                     return guard.keeping_with_release(Box::new(hold));
                 }
                 return guard.keeping_with_release(Box::new(InFlightDrop::new(door, worker, rank)));
@@ -1152,6 +1189,7 @@ impl Placement<'_> {
         let (guard, paired) = match door {
             Some(door) => door.pair_primary_guard(
                 booking.map(|(_, key)| key),
+                booked::FIRST_POOL,
                 target.map(|(_, wr, _)| wr),
                 true,
                 || WorkerLoadGuard::with_key(Arc::clone(&self.worker), key),
@@ -1162,7 +1200,14 @@ impl Placement<'_> {
             ),
         };
         let hold = target.and_then(|(door, (worker, rank), lease)| {
-            InProcess::primary_guard_added(door, worker, rank, lease)
+            InProcess::primary_guard_added(
+                door,
+                worker,
+                rank,
+                lease,
+                booked::FIRST_POOL,
+                Some(&self.worker),
+            )
         });
         let has_hold = hold.is_some();
         let guard = match paired {

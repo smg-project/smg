@@ -18,6 +18,7 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         near: Tally::default(),
         restating: AtomicU32::new(0),
         live_worker: None,
+        live_runtime: None,
         unsent_in_flight: AtomicI64::new(0),
         tx_active: AtomicU32::new(0),
         tx_epoch: AtomicU64::new(0),

@@ -28,7 +28,7 @@ const IN_FLIGHT_WITHOUT_WORKER_LOAD: &str =
     "`candidate.in_flight`, under a host that does not count worker load";
 
 const IN_FLIGHT_ELSEWHERE: &str =
-    "a name this load limit takes: a load limit of the `single` or `prefill` role reads it";
+    "a name this load limit takes: a load limit of the `single`, `prefill` or `decode` role reads it";
 
 const OLD_IN_FLIGHT: &str = "sent.in_flight";
 
@@ -466,24 +466,17 @@ fn check_hold(
         return Ok(());
     };
     if let Some(role) = missing_send_role {
-        let (value, reason) = if SIDES[..2].contains(&role) {
-            (
-                "no `sent.` or `candidate.in_flight` metric",
-                "valid with a scheduler: a `single` or `prefill` role needs a `sent.` metric or `candidate.in_flight`",
-            )
-        } else {
-            (
-                "no `sent.` metric",
-                "valid with a scheduler: a `decode` role needs a `sent.` metric",
-            )
-        };
-        return Err(at.sub("load_limits").bad(role, value, reason));
+        return Err(at.sub("load_limits").bad(
+            role,
+            "no `sent.` or `candidate.in_flight` metric",
+            "valid with a scheduler: a `single`, `prefill` or `decode` role needs a `sent.` metric or `candidate.in_flight`",
+        ));
     }
     if !any_counts_sends {
         return Err(at.bad(
             "load_limits",
             "no `sent.` or `candidate.in_flight` metric",
-            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`",
+            "a scheduler needs a load limit with a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode`",
         ));
     }
     let at = at.sub("scheduler");
@@ -502,12 +495,19 @@ fn check_hold(
         return Err(at.bad("size", 0, "a whole number from 1 to 65535"));
     }
     check_refusal(&scheduler.refusal, &at)?;
-    if admission.load_limits.get(SIDES[1]).is_some_and(|limits| {
-        limits
-            .iter()
-            .flat_map(|limit| &limit.metrics)
-            .any(|metric| metric.name == AdmissionLoadLimit::IN_FLIGHT)
+    if let Some(role) = SIDES[1..3].iter().copied().find(|&role| {
+        admission.load_limits.get(role).is_some_and(|limits| {
+            limits
+                .iter()
+                .flat_map(|limit| &limit.metrics)
+                .any(|metric| metric.name == AdmissionLoadLimit::IN_FLIGHT)
+        })
     }) {
+        let reason = if role == SIDES[1] {
+            "an order supported with `prefill` `candidate.in_flight` (not `first-fit` or `best-fit`)"
+        } else {
+            "an order supported with `decode` `candidate.in_flight` (not `first-fit` or `best-fit`)"
+        };
         for (index, queue) in scheduler.queues.iter().enumerate() {
             let name = match queue.order {
                 Some(QueueOrder::FirstFit) => "first-fit",
@@ -515,11 +515,7 @@ fn check_hold(
                 _ => continue,
             };
             let path = at.sub(&format!("queues[{index}]"));
-            return Err(path.bad(
-                "order",
-                name,
-                "an order supported with `prefill` `candidate.in_flight` (not `first-fit` or `best-fit`)",
-            ));
+            return Err(path.bad("order", name, reason));
         }
     }
     check_queues(scheduler, &at)
@@ -716,7 +712,7 @@ fn check_load_limit(
                 return Err(at.bad("name", name, UNCACHED_ELSEWHERE));
             }
         } else if name == AdmissionLoadLimit::IN_FLIGHT {
-            if SIDES[..2].contains(&role) {
+            if SIDES[..3].contains(&role) {
                 None
             } else {
                 return Err(at.bad("name", name, IN_FLIGHT_ELSEWHERE));

@@ -1702,14 +1702,14 @@ pub struct LoadLimitMetric {
     /// The value's name: a field of a worker's load report (`load.`), a
     /// count of the engine's own sends (`sent.`), a signal the document
     /// declares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.
-    /// A load limit of the `single` or `prefill` role takes `candidate.in_flight`
-    /// (every worker load guard the host holds on that worker, under a host
-    /// that says `counting_worker_load`). `single` also takes
-    /// `sent.uncached_tokens` (a send counts at the prompt left to prefill,
-    /// and a request at its estimate of that). `prefill` and `decode` take
-    /// `sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name
-    /// its admission. A decode worker prefills nothing, so
-    /// `sent.uncached_tokens` reads whole tokens in that role.
+    /// A load limit of the `single`, `prefill` or `decode` role takes
+    /// `candidate.in_flight` (every worker load guard the host holds on that
+    /// worker, under a host that says `counting_worker_load`). `single` also
+    /// takes `sent.uncached_tokens` (a send counts at the prompt left to
+    /// prefill, and a request at its estimate of that). `prefill` and
+    /// `decode` take `sent.uncached_tokens` where `pd-pair` and `epd`
+    /// bindings alone name its admission. A decode worker prefills nothing,
+    /// so `sent.uncached_tokens` reads whole tokens in that role.
     pub name: String,
     /// What one unit of the value counts: a number above zero, at most
     /// 1e15 (default 1).
@@ -2380,7 +2380,7 @@ pub struct Admission {
     pub load_limits: BTreeMap<String, Vec<AdmissionLoadLimit>>,
     /// Optional queues for an admission with load limits; when written, each
     /// non-`encode` role under `load_limits` needs a `sent.` metric, or
-    /// `candidate.in_flight` on `single` or `prefill`.
+    /// `candidate.in_flight` on `single`, `prefill` or `decode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler: Option<AdmissionScheduler>,
     /// The word left the layout: it is written `scheduler.mode`. An

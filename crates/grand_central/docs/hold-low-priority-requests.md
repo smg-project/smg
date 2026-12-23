@@ -469,7 +469,7 @@ The roles are `single`, `prefill`, `decode` and, under the `epd` plan, `encode`.
 |---|---|---|
 | `limit` | The most for one worker, in `metrics` units: from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running`, its running window ([The load limits](admission.md#the-load-limits)). | Required |
 | `metrics` | A list of one or more metrics measured against the limit. | Required |
-| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name, and no name twice. | Required |
+| `metrics[].name` | A `load.` or `sent.` value, `candidate.in_flight` (`single`, `prefill` or `decode`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name, and no name twice. | Required |
 | `metrics[].multiplier` | What one unit of the value counts. A number above zero, at most 1e15. | `1` |
 | `headroom_percent` | The percent of the limit kept free: a whole number from 0 to 99. | `0` |
 | `reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again: a whole number from 1 to 100. | `90` |
@@ -515,12 +515,12 @@ With another size no block of a prompt matches the controller's index of cache e
 
 Some rules of a load limit:
 
-- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`.
+- Under a scheduler, each non-`encode` role under `load_limits` requires a limit with a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode`.
   Such a load limit counts a request from the moment it is sent, ahead of the next report.
 - A load limit that reads `sent.` names alone bounds what is sent between two load reports, not the work in flight.
   A worker's report ends the count of the sends before it, so a request that runs on past the report is counted no more.
 - To bound the work in flight, read a `load.` name beside the `sent.` name: the report's own figure then counts that work.
-  On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
+  On `single`, `prefill` or `decode`, `candidate.in_flight` counts that work, and no report clears it.
 - An SMG gateway is a host that tells a request's end: it does so for each request of a binding whose admission has load limits.
 - A load report counts at any age.
   A load limit that reads a signal needs that signal's `max_age_ms`.

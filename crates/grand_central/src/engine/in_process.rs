@@ -914,6 +914,7 @@ impl InProcess {
     pub(crate) fn pair_primary_guard<R>(
         &self,
         key: Option<booked::Key>,
+        pool: u8,
         target: Option<(WorkerId, u16)>,
         is_ahead: bool,
         make_guard: impl FnOnce() -> R,
@@ -931,24 +932,69 @@ impl InProcess {
             return (make_guard(), None);
         };
         let (guard, state, reopened) =
-            admitted.pair_primary_guard(key, target, is_ahead, make_guard);
+            admitted.pair_primary_guard(key, pool, target, is_ahead, make_guard);
         if reopened {
             self.word_caught(|| self.wake_owed(&document));
         }
         (guard, state)
     }
 
-    /// Call before dispatch notification for a single or prefill placement, or from
+    pub(crate) fn transfer_ahead_guard<R>(
+        &self,
+        key: Option<booked::Key>,
+        pool: u8,
+        target: Option<(WorkerId, u16)>,
+        existing: Option<&AheadState>,
+        make_guard: impl FnOnce(bool) -> R,
+    ) -> (R, Option<AheadState>) {
+        if !self.reads_in_flight.load(Ordering::Acquire) {
+            return (
+                make_guard(existing.is_none_or(|state| !state.carries_unit())),
+                None,
+            );
+        }
+        let document = self.in_force();
+        let Some(admitted) = document
+            .spec
+            .engine()
+            .admitted()
+            .filter(|admitted| admitted.reads_in_flight())
+        else {
+            return (
+                make_guard(existing.is_none_or(|state| !state.carries_unit())),
+                None,
+            );
+        };
+        let (guard, state, reopened) =
+            admitted.transfer_ahead_guard(key, pool, target, existing, make_guard);
+        if reopened {
+            self.word_caught(|| self.wake_owed(&document));
+        }
+        (guard, state)
+    }
+
+    /// Call before dispatch notification for a single, prefill or decode placement, or from
     /// [`Self::replica_guard_added`] for a live replica.
     pub(crate) fn primary_guard_added(
         door: &'static Self,
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        pool: u8,
+        guard_worker: Option<&Arc<dyn Worker>>,
     ) -> Option<GuardHold> {
         let lease = lease?;
-        let (room, listed) = door.listings.guard_added(lease)?;
-        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+        let guard_worker = guard_worker?;
+        let pool = usize::from(pool == booked::DECODE_POOL);
+        let (room, listed, owner) = door.listings.guard_added(lease, pool, guard_worker)?;
+        Some(GuardHold::new(
+            door,
+            room,
+            listed,
+            (worker, rank),
+            (lease, pool),
+            owner,
+        ))
     }
 
     /// For a guard that has already raised `worker.load()` (a replica of a live primary guard, or
@@ -959,6 +1005,8 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        pool: u8,
+        guard_worker: Option<&Arc<dyn Worker>>,
     ) -> Option<GuardHold> {
         if door.reads_in_flight.load(Ordering::Acquire) {
             let document = door.in_force();
@@ -975,7 +1023,7 @@ impl InProcess {
                 });
             }
         }
-        Self::primary_guard_added(door, worker, rank, lease)
+        Self::primary_guard_added(door, worker, rank, lease, pool, guard_worker)
     }
 
     pub(crate) fn in_flight_guard_added(
@@ -983,6 +1031,8 @@ impl InProcess {
         worker: WorkerId,
         rank: u16,
         lease: Option<u64>,
+        pool: u8,
+        guard_worker: Option<&Arc<dyn Worker>>,
     ) -> Option<GuardHold> {
         let document = door.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
@@ -1003,8 +1053,17 @@ impl InProcess {
             }
         }
         let lease = lease?;
-        let (room, listed) = door.listings.guard_added(lease)?;
-        Some(GuardHold::new(door, room, listed, worker, rank, lease))
+        let guard_worker = guard_worker?;
+        let pool = usize::from(pool == booked::DECODE_POOL);
+        let (room, listed, owner) = door.listings.guard_added(lease, pool, guard_worker)?;
+        Some(GuardHold::new(
+            door,
+            room,
+            listed,
+            (worker, rank),
+            (lease, pool),
+            owner,
+        ))
     }
 
     pub(crate) fn in_flight_wake_id(&self) -> usize {
@@ -1057,11 +1116,24 @@ impl InProcess {
                 }
             }
             let sends = document.spec.engine();
+            let decode_if = lease_events::booked_decode_in_flight(held.decision)
+                && held.lease.side == Side::Prefill
+                && !held.decode.chosen;
             // Under a send-reading document the counts' `sent_booked` ends the earlier booking
             // through `ActiveBookings`; the fallback ends it only where no count asks.
+            let counted_decode = decode_if
+                && matches!(said, Said::Dispatched(d, _) if d.side == Side::Decode && d.target_index == 0)
+                && lease_events::stages_hear(held.decision, Side::Decode);
             let converts = matches!(said, Said::Dispatched(..))
+                && !counted_decode
                 && sends.admitted().is_some_and(|a| a.reads_sends());
-            if let Some(end) = lease_events::ends_behind(held, said).filter(|_| !converts) {
+            let end = lease_events::ends_behind(held, said).or_else(|| {
+                (decode_if && matches!(said, Said::Completed(o) if o.side == Side::Decode))
+                    .then(|| lease_events::booked(held.decision, held.lease))
+                    .flatten()
+                    .map(|k| (k, lease_events::DECODE_POOL, false))
+            });
+            if let Some(end) = end.filter(|_| !converts) {
                 if let Some(table) = self.bookings_of(held.lease.generation) {
                     self.word_caught(|| lease_events::unbooked_behind(&table, held, said, end));
                 }
@@ -1968,7 +2040,7 @@ impl Loaded<'_, '_> {
                                 &|s| maker.shadow_ring(&o.document.spec, s);
                             let room = sides.filter(|_| o.document.any_shadow).map(|s| (s, l));
                             let (mut d, no) = (pair::undecided(), overlap::no_list);
-                            let (send, held) = (|t: &_| maker.sends_to(t), (None, None));
+                            let (send, held) = (|t: &_| maker.sends_to(t), (None, None, None));
                             let tok = overlap::MakerKeys(maker);
                             let cnt = || maker.session_counted_under();
                             let (none, step) = (made::AskFlags::NONE, pair::StepBy(f));
@@ -2754,7 +2826,7 @@ impl<M: LendsLists> Decides<M> for InProcess {
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         let doc = self.in_force_for(held.lease.generation);
-        self.decode_decided::<false>(&doc, maker, (held, None), now)
+        self.decode_decided::<false>(&doc, maker, (held, None, None), now)
     }
 }
 
@@ -2765,7 +2837,7 @@ impl InProcess {
         document: &InForce,
         #[cfg(not(test))] maker: &impl LendsLists,
         #[cfg(test)] maker: &dyn LendsLists,
-        held: (&HeldDecision<'_>, Option<u64>),
+        held: (&HeldDecision<'_>, Option<u64>, Option<&Arc<dyn Worker>>),
         now: Instant,
     ) -> Result<DecideOutcome, DecisionRefused> {
         #[cfg(test)]
@@ -2781,7 +2853,7 @@ impl InProcess {
                     let counted = || maker.session_counted_under();
                     let spec = &own.document.spec;
                     let lends = |shadow| maker.shadow_ring(spec, shadow);
-                    let (first, key) = held;
+                    let (first, key, decode_worker) = held;
                     let keyed;
                     let lent = match key {
                         Some(hash) => {
@@ -2794,7 +2866,7 @@ impl InProcess {
                         own,
                         &lists,
                         &mut request,
-                        (first, lent),
+                        (first, lent, decode_worker),
                         loads,
                         now,
                         |page| maker.token_key(page),
@@ -2833,7 +2905,21 @@ impl DecisionEngine for InProcess {
             && !matches!(said, Said::Dispatched(..))
             && self.reads_in_flight.load(Ordering::Acquire)
         {
-            self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
+            let decode_end = matches!(said, Said::Completed(o) if o.side == Side::Decode)
+                || matches!(said, Said::Released(Some(Side::Decode), _));
+            if !decode_end {
+                self.in_flight_released_at(&document, held.target.id, held.target.dp_rank);
+            }
+            if held.lease.side == Side::Prefill
+                && (decode_end
+                    || matches!(said, Said::Released(None, _))
+                    || (held.decode.chosen
+                        && matches!(said, Said::Released(Some(Side::Prefill), _))))
+            {
+                if let Some(pair) = held.target.pair {
+                    self.in_flight_released_at(&document, pair.decode_id, pair.decode_dp_rank);
+                }
+            }
         }
     }
 

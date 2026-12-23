@@ -23,7 +23,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -396,6 +396,7 @@ impl LoadLimitRule {
         self.weighed_units([requests as f64, tokens as f64, left as f64, requests as f64])
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn added_on(&self, load: &WorkerLoad) -> f64 {
         self.added_live(load, ReadMode::Admit)
@@ -406,14 +407,26 @@ impl LoadLimitRule {
     }
 
     #[inline(always)]
+    fn is_mixed(&self) -> bool {
+        self.terms.in_flight != 0.0 && self.reads_dispatch_credits()
+    }
+
+    #[inline(always)]
     fn added_live(&self, load: &WorkerLoad, mode: ReadMode<'_>) -> f64 {
-        let (requests, tokens, left) = load.on.read();
-        let in_flight = if self.terms.in_flight == 0.0 {
-            0.0
-        } else {
-            live_count(load.read_in_flight(mode))
-        };
-        self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight])
+        if self.terms.in_flight == 0.0 {
+            let (requests, tokens, left) = load.on.read();
+            return self.weighed_units([requests as f64, tokens as f64, left as f64, 0.0]);
+        }
+        if !self.reads_dispatch_credits() {
+            return live_count(load.read_in_flight(mode)) * self.terms.in_flight;
+        }
+        let ((requests, tokens, left), in_flight) = load.on_and_in_flight(mode, None);
+        self.weighed_units([
+            requests as f64,
+            tokens as f64,
+            left as f64,
+            live_count(in_flight),
+        ])
     }
 
     fn live_units(&self, load: &WorkerLoad, turn: u32, sends: f64) -> Option<[f64; 3]> {
@@ -421,12 +434,27 @@ impl LoadLimitRule {
             return None;
         }
         let (sent, on) = (load.sent.read(), load.on.read());
+        self.live_units_from(load, turn, sends, sent, on)
+            .map(|(units, _)| units)
+    }
+
+    fn live_units_from(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+        sent: (i64, i64, i64),
+        on: (i64, i64, i64),
+    ) -> Option<([f64; 3], [[u64; 3]; 3])> {
+        if turn & 1 != 0 || (self.sent.is_none() && self.left.is_none() && self.untold.is_none()) {
+            return None;
+        }
         if sends == 0.0 && sent == (0, 0, 0) {
             return None;
         }
         let at = self.loads.then(|| load.report_at.load(SeqCst));
         let read = |c: &Option<Arc<DispatchCredit>>| match c {
-            None => Some((0.0, 0.0, false)),
+            None => Some((0.0, 0.0, false, [0; 3])),
             Some(c) => c.takes_ends().then(|| c.flying_live(load.worker, at))?,
         };
         let (s, l, u) = (read(&self.sent)?, read(&self.left)?, read(&self.untold)?);
@@ -434,11 +462,40 @@ impl LoadLimitRule {
             return None;
         }
         let rem = l.1 + if self.uncached == 0.0 { 0.0 } else { u.1 };
-        Some([
+        let units = [
             s.0 + u.0 + (on.0 - sent.0).max(0) as f64,
             s.1 + u.1 + (on.1 - sent.1).max(0) as f64,
             rem + (on.2 - sent.2).max(0) as f64,
-        ])
+        ];
+        Some((units, [s.3, l.3, u.3]))
+    }
+
+    fn send_snap(&self, load: &WorkerLoad, turn: u32, sends: f64) -> (u32, SendSnap) {
+        let restating = load.restating.load(SeqCst);
+        let epoch = load.tx_epoch.load(SeqCst);
+        let (sent, on) = (load.sent.read(), load.on.read());
+        let live = self.live_units_from(load, turn, sends, sent, on);
+        (
+            restating,
+            SendSnap {
+                epoch,
+                sent,
+                on,
+                live,
+            },
+        )
+    }
+
+    fn sample_live(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        sends: f64,
+        mode: ReadMode<'_>,
+    ) -> (SendSnap, i64) {
+        load.sample_with_in_flight(mode, (turn & 1 == 0).then_some(turn), || {
+            self.send_snap(load, turn, sends)
+        })
     }
 
     fn live(
@@ -448,7 +505,7 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
     ) -> ((f64, f64), f64) {
-        self.live_with(load, turn, held, stated, None)
+        self.live_with(load, turn, held, stated, None, 0)
     }
 
     fn live_with(
@@ -458,22 +515,65 @@ impl LoadLimitRule {
         held: (f64, f64),
         stated: &Stated,
         deferred: Option<&mut worker::DeferredPanics>,
+        in_flight_offset: i64,
     ) -> ((f64, f64), f64) {
-        let Some([r, t, l]) = self.live_units(load, turn, held.1) else {
-            let added = match deferred {
-                Some(deferred) => self.added_live(load, ReadMode::AdmitDeferred(deferred)),
-                None => self.added_on(load),
-            };
-            return (held, added);
-        };
-        let in_f = if self.terms.in_flight == 0.0 {
+        let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
+        if self.terms.in_flight == 0.0 {
+            if let Some([r, t, l]) = self.live_units(load, turn, held.1) {
+                return ((stated.reported(), 0.0), self.weighed_units([r, t, l, 0.0]));
+            }
+            let (requests, tokens, left) = load.on.read();
+            return (
+                held,
+                self.weighed_units([requests as f64, tokens as f64, left as f64, 0.0]),
+            );
+        }
+        if !self.reads_dispatch_credits() {
+            let in_flight = live_count_offset(load.read_in_flight(mode), in_flight_offset);
+            return (held, in_flight * self.terms.in_flight);
+        }
+        let (snap, live_if) = self.sample_live(load, turn, held.1, mode);
+        let in_flight = live_count_offset(live_if, in_flight_offset);
+        if let Some(([r, t, l], _)) = snap.live {
+            return (
+                (stated.reported(), 0.0),
+                self.weighed_units([r, t, l, in_flight]),
+            );
+        }
+        let (requests, tokens, left) = snap.on;
+        (
+            held,
+            self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight]),
+        )
+    }
+
+    fn live_with_in_flight(
+        &self,
+        load: &WorkerLoad,
+        turn: u32,
+        held: (f64, f64),
+        stated: &Stated,
+        in_flight: i64,
+    ) -> ((f64, f64), f64) {
+        let in_flight = if self.terms.in_flight == 0.0 {
             0.0
         } else {
-            let mode = deferred.map_or(ReadMode::Admit, ReadMode::AdmitDeferred);
-            live_count(load.read_in_flight(mode))
+            live_count(in_flight)
         };
-        let added = self.weighed_units([r, t, l, in_f]);
-        ((stated.reported(), 0.0), added)
+        if self.terms.in_flight != 0.0 && !self.reads_dispatch_credits() {
+            return (held, in_flight * self.terms.in_flight);
+        }
+        if let Some([r, t, l]) = self.live_units(load, turn, held.1) {
+            return (
+                (stated.reported(), 0.0),
+                self.weighed_units([r, t, l, in_flight]),
+            );
+        }
+        let (requests, tokens, left) = load.on.read();
+        (
+            held,
+            self.weighed_units([requests as f64, tokens as f64, left as f64, in_flight]),
+        )
     }
 
     /// Eviction lookahead weighs in-flight requests separately from sent requests.
@@ -632,6 +732,7 @@ pub(crate) struct LoadLimits {
     filtered_pools: u8,
     local_pools: u8,
     queue_pools: u8,
+    in_flight_pools: u8,
     request_pools: u8,
     queue_rules: u64,
     report_rules: u64,
@@ -675,7 +776,7 @@ impl LoadLimits {
         let waiting = if hold.follows() { BEFORE_COUNT } else { 0 };
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
-        let (mut request_pools, mut report_rules) = (0, 0);
+        let (mut in_flight_pools, mut request_pools, mut report_rules) = (0, 0, 0);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
             filtered_pools |= pool;
@@ -687,6 +788,9 @@ impl LoadLimits {
             }
             if !rule.reads_sends() {
                 continue;
+            }
+            if rule.terms.in_flight != 0.0 {
+                in_flight_pools |= pool;
             }
             if !rule.reads_report() {
                 local_pools |= pool;
@@ -716,6 +820,7 @@ impl LoadLimits {
             filtered_pools,
             local_pools,
             queue_pools,
+            in_flight_pools,
             request_pools,
             queue_rules,
             report_rules,
@@ -835,6 +940,14 @@ impl LoadLimits {
 
     pub(crate) const fn holds(&self, priority: i32) -> bool {
         self.bands.0 <= priority && priority <= self.bands.1
+    }
+
+    pub(crate) const fn reads_in_flight(&self) -> bool {
+        self.in_flight_pools != 0
+    }
+
+    pub(crate) const fn reads_in_flight_on(&self, pool: usize) -> bool {
+        pool < POOLS && self.in_flight_pools & (1 << pool) != 0
     }
 
     pub(crate) fn reads_encoders(&self) -> bool {
@@ -1077,6 +1190,7 @@ pub(super) struct Since {
     /// Last unobservable count under `Admitted::kept`. Sized rechecks can skip a wake
     /// pass if load did not fall.
     last_unobservable_in_flight: AtomicI64,
+    runtime_observer: Option<Arc<RuntimeObserver>>,
 }
 
 /// One membership's counters. A waiting ticket and a listing may observe
@@ -1097,8 +1211,9 @@ struct WorkerLoad {
     near: Tally,
     /// Odd while a restate holds sends in neither [`Self::on`] nor what it states.
     restating: AtomicU32,
-    /// First-pool `candidate.in_flight` only. A booking can outlive the worker without retaining it.
+    /// Live worker for pools reading `candidate.in_flight`. A booking can outlive it without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
+    live_runtime: Option<Weak<WorkerRuntime>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
@@ -1113,7 +1228,7 @@ struct WorkerLoad {
     room_lock: Option<Box<Mutex<()>>>,
 }
 
-type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
+type DeferredObserverEvent = (Weak<RuntimeObserver>, bool, bool);
 
 thread_local! {
     static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -1176,9 +1291,10 @@ fn observer_deferred() -> bool {
 
 #[cold]
 #[inline(never)]
-fn defer_in_flight_observer(since: Weak<Since>, wake: Option<InFlightWake>, incremented: bool) {
+fn defer_in_flight_observer(observer: Weak<RuntimeObserver>, incremented: bool, suppressed: bool) {
     OBSERVER_HAS_DEFERRED.with(|has| has.set(true));
-    DEFERRED_IN_FLIGHT_OBSERVERS.with(|queue| queue.borrow_mut().push((since, wake, incremented)));
+    DEFERRED_IN_FLIGHT_OBSERVERS
+        .with(|queue| queue.borrow_mut().push((observer, incremented, suppressed)));
 }
 
 #[cold]
@@ -1197,32 +1313,11 @@ fn drain_deferred_in_flight_observers() {
         if pending.is_empty() {
             return;
         }
-        for (since, wake, incremented) in pending {
-            run_observer_event(&since, wake.as_ref(), incremented);
+        for (observer, incremented, suppressed) in pending {
+            if let Some(observer) = observer.upgrade() {
+                observer.handle_event(incremented, suppressed);
+            }
         }
-    }
-}
-
-fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, incremented: bool) {
-    let Some(since) = since.upgrade() else {
-        return;
-    };
-    if incremented {
-        if since.judged() {
-            let Some(w) = wake else {
-                return;
-            };
-            (w.wake)();
-        }
-        return;
-    }
-    if wake.is_some_and(|w| in_flight_decrement_suppressed(w.id)) {
-        since.mark_sizing_dirty();
-        return;
-    }
-    let _ = since.rejudged();
-    if let Some(w) = wake {
-        (w.wake)();
     }
 }
 
@@ -1247,6 +1342,15 @@ fn live_count(count: i64) -> f64 {
     }
 }
 
+#[inline(always)]
+fn live_count_offset(count: i64, offset: i64) -> f64 {
+    if count == i64::MAX {
+        f64::INFINITY
+    } else {
+        count.saturating_sub(offset).max(0) as f64
+    }
+}
+
 /// `Held::usage_panic_state` bits. `USAGE_WARNED` (bit 0) lasts one scrape failure episode;
 /// `USAGE_FAILED` (a read panicked) and `USAGE_READ` (a read succeeded while warned) last one
 /// `uses_told` pass, which ends the episode only if it read the worker and none panicked.
@@ -1254,11 +1358,31 @@ const USAGE_WARNED: u8 = 1;
 const USAGE_FAILED: u8 = 2;
 const USAGE_READ: u8 = 4;
 
+#[derive(Clone, Copy, PartialEq)]
+struct SendSnap {
+    epoch: u64,
+    sent: (i64, i64, i64),
+    on: (i64, i64, i64),
+    live: Option<([f64; 3], [[u64; 3]; 3])>,
+}
+
 enum ReadMode<'a> {
     Admit,
     AdmitDeferred(&'a mut worker::DeferredPanics),
     Restate,
     Usage(&'a AtomicU8),
+}
+
+impl ReadMode<'_> {
+    #[inline(always)]
+    fn reborrow(&mut self) -> ReadMode<'_> {
+        match self {
+            ReadMode::Admit => ReadMode::Admit,
+            ReadMode::AdmitDeferred(deferred) => ReadMode::AdmitDeferred(deferred),
+            ReadMode::Restate => ReadMode::Restate,
+            ReadMode::Usage(state) => ReadMode::Usage(state),
+        }
+    }
 }
 
 #[inline(never)]
@@ -1303,6 +1427,57 @@ impl WorkerLoad {
     #[inline(always)]
     pub(super) fn in_flight(&self) -> i64 {
         self.read_in_flight(ReadMode::Admit)
+    }
+
+    #[inline(always)]
+    fn on_stamp(&self) -> (u32, SendSnap) {
+        (
+            self.restating.load(SeqCst),
+            SendSnap {
+                epoch: self.tx_epoch.load(SeqCst),
+                sent: self.sent.read(),
+                on: self.on.read(),
+                live: None,
+            },
+        )
+    }
+
+    /// Revalidates send state across `read_in_flight` so neither dispatch+guard-drop
+    /// nor guard-start+send-end/unpick can pair stale values across both counters.
+    fn sample_with_in_flight(
+        &self,
+        mut mode: ReadMode<'_>,
+        expected_turn: Option<u32>,
+        read_snap: impl Fn() -> (u32, SendSnap),
+    ) -> (SendSnap, i64) {
+        let mut before = read_snap();
+        let mut spins = 0_u32;
+        loop {
+            let in_flight = self.read_in_flight(mode.reborrow());
+            if in_flight == i64::MAX {
+                return (before.1, i64::MAX);
+            }
+            let after = read_snap();
+            if after == before || expected_turn.is_some_and(|t| after.0 != t) {
+                return (before.1, in_flight);
+            }
+            before = after;
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) {
+                thread::yield_now();
+            } else {
+                hint::spin_loop();
+            }
+        }
+    }
+
+    fn on_and_in_flight(
+        &self,
+        mode: ReadMode<'_>,
+        expected_turn: Option<u32>,
+    ) -> ((i64, i64, i64), i64) {
+        let (snap, in_flight) = self.sample_with_in_flight(mode, expected_turn, || self.on_stamp());
+        (snap.on, in_flight)
     }
 
     #[inline(always)]
@@ -1383,6 +1558,7 @@ type UnobservableRecheckStep = Box<dyn FnOnce(bool)>;
 #[cfg(test)]
 thread_local! {
     static IN_FLIGHT_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static DISCOUNTED_READ_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AHEAD_JOIN_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AHEAD_RELEASE_STEP: RefCell<Option<AheadReleaseStep>> = const { RefCell::new(None) };
     static UNOBSERVABLE_RECHECK_STEP: RefCell<Option<UnobservableRecheckStep>> = const { RefCell::new(None) };
@@ -1396,6 +1572,22 @@ pub(crate) fn at_the_in_flight_read(step: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn run_the_in_flight_step() {
     if let Some(step) = IN_FLIGHT_STEP
+        .try_with(|slot| slot.borrow_mut().take())
+        .ok()
+        .flatten()
+    {
+        step();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn at_the_discounted_read(step: impl FnOnce() + 'static) {
+    DISCOUNTED_READ_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(step)));
+}
+
+#[cfg(test)]
+pub(super) fn run_the_discounted_read_step() {
+    if let Some(step) = DISCOUNTED_READ_STEP
         .try_with(|slot| slot.borrow_mut().take())
         .ok()
         .flatten()
@@ -1451,6 +1643,8 @@ const AHEAD_GUARD_RELEASED: u8 = 2;
 const AHEAD_BOOKING_SENT: u8 = 3;
 const AHEAD_BOOKING_CANCELLED: u8 = 4;
 const AHEAD_BOOKING_ENDING_DURING_RELEASE: u8 = 5;
+const AHEAD_REBINDING: u8 = 6;
+const AHEAD_GUARD_DECREMENTING: u8 = 7;
 
 #[derive(Debug)]
 pub(super) enum UnsentInFlight {
@@ -1463,7 +1657,7 @@ pub(crate) struct AheadState(Arc<AheadInner>);
 
 #[derive(Debug)]
 struct AheadInner {
-    member: Arc<Since>,
+    member: ArcSwap<Since>,
     state: AtomicU8,
     outstanding: AtomicU32,
 }
@@ -1471,10 +1665,14 @@ struct AheadInner {
 impl AheadState {
     pub(super) fn new(member: Arc<Since>) -> Self {
         Self(Arc::new(AheadInner {
-            member,
+            member: ArcSwap::new(member),
             state: AtomicU8::new(AHEAD_ACTIVE),
             outstanding: AtomicU32::new(1),
         }))
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Join only while a guard still carries the booking's unit.
@@ -1483,6 +1681,37 @@ impl AheadState {
             .outstanding
             .try_update(SeqCst, SeqCst, |guards| (guards > 0).then_some(guards + 1))
             .is_ok()
+    }
+
+    pub(crate) fn carries_unit(&self) -> bool {
+        matches!(
+            self.0.state.load(SeqCst),
+            AHEAD_ACTIVE
+                | AHEAD_REBINDING
+                | AHEAD_GUARD_DECREMENTING
+                | AHEAD_GUARD_RELEASING
+                | AHEAD_GUARD_RELEASED
+        )
+    }
+
+    /// Retargets an active ahead guard onto a relabelled replacement sharing the same
+    /// `WorkerRuntime`. Returns `false` if the last guard has already decremented or ended.
+    pub(super) fn rebind(&self, next: Arc<Since>) -> bool {
+        loop {
+            match self
+                .0
+                .state
+                .compare_exchange(AHEAD_ACTIVE, AHEAD_REBINDING, SeqCst, SeqCst)
+            {
+                Ok(_) => {
+                    self.0.member.store(next);
+                    self.0.state.store(AHEAD_ACTIVE, SeqCst);
+                    return true;
+                }
+                Err(AHEAD_GUARD_DECREMENTING) => hint::spin_loop(),
+                Err(_) => return false,
+            }
+        }
     }
 
     /// Pass `false` for send or guard takeover, `true` for unsent cancellation. Remove the
@@ -1502,6 +1731,10 @@ impl AheadState {
                     AHEAD_BOOKING_ENDING_DURING_RELEASE,
                     false,
                 ),
+                AHEAD_REBINDING | AHEAD_GUARD_DECREMENTING => {
+                    hint::spin_loop();
+                    continue;
+                }
                 _ => return false,
             };
             if self
@@ -1518,19 +1751,45 @@ impl AheadState {
     /// Decrement before any completion sink. Restore the unit, due only from the last guard while
     /// the booking stays unsent and active, in the same transfer so readers cannot miss it.
     pub(crate) fn release_guard(&self, decrement: &mut dyn FnMut()) {
-        let load = &self.0.member.load;
-        let ended = {
+        struct CancelOnUnwind<'a>(&'a AtomicU8, bool);
+        impl Drop for CancelOnUnwind<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.store(AHEAD_BOOKING_CANCELLED, SeqCst);
+                }
+            }
+        }
+        let mut rejudge = None;
+        {
             let _defer = defer_in_flight_observers();
-            let _tx = load.begin_in_flight_tx();
             let last = self.0.outstanding.fetch_sub(1, SeqCst) == 1;
-            if last
-                && self
-                    .0
-                    .state
-                    .compare_exchange(AHEAD_ACTIVE, AHEAD_GUARD_RELEASING, SeqCst, SeqCst)
-                    .is_ok()
-            {
+            let claimed = if last {
+                loop {
+                    match self.0.state.compare_exchange(
+                        AHEAD_ACTIVE,
+                        AHEAD_GUARD_DECREMENTING,
+                        SeqCst,
+                        SeqCst,
+                    ) {
+                        Ok(_) => break true,
+                        Err(AHEAD_REBINDING) => hint::spin_loop(),
+                        Err(_) => break false,
+                    }
+                }
+            } else {
+                false
+            };
+            if claimed {
+                let mut unwind = CancelOnUnwind(&self.0.state, true);
+                let member = self.0.member.load_full();
+                if member.is_retired() {
+                    member.flush_parked_runtime();
+                }
+                let load = &member.load;
+                let _tx = load.begin_in_flight_tx();
                 decrement();
+                unwind.1 = false;
+                self.0.state.store(AHEAD_GUARD_RELEASING, SeqCst);
                 #[cfg(test)]
                 run_the_ahead_release_step(&|| {
                     self.0.state.load(SeqCst) == AHEAD_BOOKING_ENDING_DURING_RELEASE
@@ -1542,14 +1801,18 @@ impl AheadState {
                     // The booking ended inside the release: its unit leaves.
                     load.unsent_in_flight.fetch_sub(1, SeqCst);
                 }
-                ended
+                drop(_tx);
+                if ended {
+                    rejudge = Some(member);
+                }
             } else {
+                let member = self.0.member.load_full();
+                let _tx = member.load.begin_in_flight_tx();
                 decrement();
-                false
             }
-        };
-        if ended {
-            self.0.member.rejudged();
+        }
+        if let Some(member) = rejudge {
+            member.rejudged();
         }
     }
 }
@@ -1568,37 +1831,312 @@ impl fmt::Debug for InFlightWake {
     }
 }
 
-#[derive(Debug)]
-struct InFlightMemberObserver {
-    since: Weak<Since>,
-    wake: Option<InFlightWake>,
+#[derive(Clone, Copy, Debug, Default)]
+struct LoadSample {
+    load: usize,
+    seq: u64,
 }
 
-impl WorkerLoadObserver for InFlightMemberObserver {
-    fn on_load_incremented(&self) {
-        if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), true);
-            return;
+#[derive(Clone, Copy, Debug, Default)]
+struct ParkedLoadWindow {
+    seq: u64,
+    min: Option<LoadSample>,
+    max_after_min: Option<LoadSample>,
+    min_after_max_after_min: Option<LoadSample>,
+    max: Option<LoadSample>,
+    min_after_max: Option<LoadSample>,
+    max_after_min_after_max: Option<LoadSample>,
+    last: Option<LoadSample>,
+}
+
+impl ParkedLoadWindow {
+    fn observe(&mut self, load: usize) {
+        self.seq = self.seq.wrapping_add(1);
+        let sample = LoadSample {
+            load,
+            seq: self.seq,
+        };
+        self.last = Some(sample);
+        match self.min {
+            None => {
+                self.min = Some(sample);
+                self.max_after_min = Some(sample);
+                self.min_after_max_after_min = Some(sample);
+            }
+            Some(min) if load <= min.load => {
+                self.min = Some(sample);
+                self.max_after_min = Some(sample);
+                self.min_after_max_after_min = Some(sample);
+            }
+            Some(_) => {
+                if self.max_after_min.is_none_or(|m| load >= m.load) {
+                    self.max_after_min = Some(sample);
+                    self.min_after_max_after_min = Some(sample);
+                } else if self.min_after_max_after_min.is_none_or(|m| load <= m.load) {
+                    self.min_after_max_after_min = Some(sample);
+                }
+            }
         }
-        run_observer_event(&self.since, self.wake.as_ref(), true);
+        match self.max {
+            None => {
+                self.max = Some(sample);
+                self.min_after_max = Some(sample);
+                self.max_after_min_after_max = Some(sample);
+            }
+            Some(max) if load >= max.load => {
+                self.max = Some(sample);
+                self.min_after_max = Some(sample);
+                self.max_after_min_after_max = Some(sample);
+            }
+            Some(_) => {
+                if self.min_after_max.is_none_or(|m| load <= m.load) {
+                    self.min_after_max = Some(sample);
+                    self.max_after_min_after_max = Some(sample);
+                } else if self.max_after_min_after_max.is_none_or(|m| load >= m.load) {
+                    self.max_after_min_after_max = Some(sample);
+                }
+            }
+        }
     }
 
-    fn on_load_decremented(&self) {
-        if self
-            .wake
+    fn take_samples(&mut self) -> ([usize; 7], usize) {
+        let raw = [
+            self.min,
+            self.max_after_min,
+            self.min_after_max_after_min,
+            self.max,
+            self.min_after_max,
+            self.max_after_min_after_max,
+            self.last,
+        ];
+        self.min = None;
+        self.max_after_min = None;
+        self.min_after_max_after_min = None;
+        self.max = None;
+        self.min_after_max = None;
+        self.max_after_min_after_max = None;
+        self.last = None;
+
+        let mut pts = [LoadSample::default(); 7];
+        let mut count = 0;
+        for sample in raw.into_iter().flatten() {
+            pts[count] = sample;
+            count += 1;
+        }
+        pts[..count].sort_unstable_by_key(|s| s.seq);
+        let mut loads = [0usize; 7];
+        let mut out = 0;
+        let mut prev_seq = None;
+        for sample in &pts[..count] {
+            if prev_seq == Some(sample.seq) {
+                continue;
+            }
+            prev_seq = Some(sample.seq);
+            loads[out] = sample.load;
+            out += 1;
+        }
+        (loads, out)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct RuntimeObserver {
+    pub(super) runtime: Weak<WorkerRuntime>,
+    wake: Option<InFlightWake>,
+    live: ArcSwap<Box<[Weak<Since>]>>,
+    live_write: Mutex<()>,
+    has_parked: AtomicBool,
+    parked: Mutex<ParkedLoadWindow>,
+    parked_members: Mutex<Vec<Weak<Since>>>,
+    flush_lock: Mutex<()>,
+}
+
+impl RuntimeObserver {
+    fn new(runtime: &Arc<WorkerRuntime>, wake: Option<&InFlightWake>) -> Self {
+        Self {
+            runtime: Arc::downgrade(runtime),
+            wake: wake.cloned(),
+            live: ArcSwap::from_pointee(Box::default()),
+            live_write: Mutex::new(()),
+            has_parked: AtomicBool::new(false),
+            parked: Mutex::new(ParkedLoadWindow::default()),
+            parked_members: Mutex::new(Vec::new()),
+            flush_lock: Mutex::new(()),
+        }
+    }
+
+    fn is_suppressed(&self) -> bool {
+        self.wake
             .as_ref()
             .is_some_and(|w| in_flight_decrement_suppressed(w.id))
+    }
+
+    fn add_live(&self, since: &Arc<Since>) {
+        let _write = self.live_write.lock();
+        let current = self.live.load();
+        let mut next: Vec<Weak<Since>> = current
+            .iter()
+            .filter(|w| w.strong_count() != 0)
+            .cloned()
+            .collect();
+        if !next
+            .iter()
+            .any(|w| std::ptr::addr_eq(Weak::as_ptr(w), Arc::as_ptr(since)))
         {
-            if let Some(since) = self.since.upgrade() {
-                since.mark_sizing_dirty();
+            next.push(Arc::downgrade(since));
+        }
+        self.live.store(Arc::new(next.into_boxed_slice()));
+    }
+
+    fn remove_live(&self, since: &Arc<Since>) {
+        let _write = self.live_write.lock();
+        let current = self.live.load();
+        let next: Vec<Weak<Since>> = current
+            .iter()
+            .filter(|w| {
+                w.strong_count() != 0 && !std::ptr::addr_eq(Weak::as_ptr(w), Arc::as_ptr(since))
+            })
+            .cloned()
+            .collect();
+        self.live.store(Arc::new(next.into_boxed_slice()));
+    }
+
+    fn has_live(&self) -> bool {
+        self.live.load().iter().any(|w| w.strong_count() != 0)
+    }
+
+    fn add_parked(&self, since: &Arc<Since>, runtime: &WorkerRuntime) {
+        let _flush = self.flush_lock.lock();
+        self.flush_parked_locked();
+        {
+            let mut members = self.parked_members.lock();
+            members.retain(|w| w.upgrade().is_some_and(|s| s.is_retired()));
+            if !members
+                .iter()
+                .any(|w| std::ptr::addr_eq(Weak::as_ptr(w), Arc::as_ptr(since)))
+            {
+                members.push(Arc::downgrade(since));
+            }
+        }
+        self.has_parked.store(true, SeqCst);
+        self.parked.lock().observe(runtime.load());
+    }
+
+    pub(super) fn flush_parked(&self) {
+        if !self.has_parked.load(Acquire) {
+            return;
+        }
+        let _flush = self.flush_lock.lock();
+        self.flush_parked_locked();
+    }
+
+    fn flush_parked_locked(&self) {
+        let (samples, len) = self.parked.lock().take_samples();
+        if len == 0 {
+            return;
+        }
+        let targets: Vec<Arc<Since>> = {
+            let mut members = self.parked_members.lock();
+            let mut out = Vec::new();
+            members.retain(|w| match w.upgrade() {
+                Some(since) if since.is_retired() => {
+                    out.push(since);
+                    true
+                }
+                _ => false,
+            });
+            out
+        };
+        for since in targets {
+            since.rejudge_retired_with_samples(&samples[..len]);
+        }
+    }
+
+    fn prune_parked(&self) {
+        let _flush = self.flush_lock.lock();
+        let empty = {
+            let mut members = self.parked_members.lock();
+            members.retain(|w| w.upgrade().is_some_and(|s| s.is_retired()));
+            members.is_empty()
+        };
+        if empty {
+            self.has_parked.store(false, SeqCst);
+            let mut window = self.parked.lock();
+            if !self.has_parked.load(Relaxed) {
+                *window = ParkedLoadWindow::default();
+            }
+        }
+    }
+
+    fn is_needed(&self) -> bool {
+        self.has_live() || self.has_parked.load(Acquire)
+    }
+
+    fn handle_event(&self, incremented: bool, suppressed: bool) {
+        if self.has_parked.load(Acquire) {
+            if let Some(runtime) = self.runtime.upgrade() {
+                let mut window = self.parked.lock();
+                if self.has_parked.load(Relaxed) {
+                    window.observe(runtime.load());
+                }
+            }
+        }
+        let live = self.live.load();
+        if live.is_empty() {
+            return;
+        }
+        if !incremented && (suppressed || self.is_suppressed()) {
+            for weak in live.iter() {
+                if let Some(since) = weak.upgrade() {
+                    since.mark_sizing_dirty();
+                }
             }
             return;
         }
+        let mut should_wake = false;
+        for weak in live.iter() {
+            let Some(since) = weak.upgrade() else {
+                continue;
+            };
+            if since.is_retired() {
+                continue;
+            }
+            if incremented {
+                should_wake |= since.judged();
+            } else {
+                let woke = since.rejudged();
+                if woke || !since.is_retired() {
+                    should_wake = true;
+                }
+            }
+        }
+        if should_wake {
+            if let Some(w) = &self.wake {
+                (w.wake)();
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SharedRuntimeObserver(Arc<RuntimeObserver>);
+
+impl WorkerLoadObserver for SharedRuntimeObserver {
+    fn on_load_incremented(&self) {
         if observer_deferred() {
-            defer_in_flight_observer(self.since.clone(), self.wake.clone(), false);
+            defer_in_flight_observer(Arc::downgrade(&self.0), true, false);
             return;
         }
-        run_observer_event(&self.since, self.wake.as_ref(), false);
+        self.0.handle_event(true, false);
+    }
+
+    fn on_load_decremented(&self) {
+        let suppressed = self.0.is_suppressed();
+        if observer_deferred() {
+            defer_in_flight_observer(Arc::downgrade(&self.0), false, suppressed);
+            return;
+        }
+        self.0.handle_event(false, suppressed);
     }
 }
 
@@ -1611,11 +2149,14 @@ struct Member {
     last_in_flight: i64,
     warned: u8,
     unobservable: bool,
-    _observer: Option<LoadObserverGuard>,
+    runtime_observer: Option<Arc<RuntimeObserver>>,
 }
 
 impl Drop for Member {
     fn drop(&mut self) {
+        if let Some(obs) = self.runtime_observer.take() {
+            obs.remove_live(&self.since);
+        }
         let slot = self.since.sizing_slot.swap(sizing::NO_SLOT, SeqCst);
         if slot != sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
@@ -2050,16 +2591,19 @@ impl Held {
                 #[cfg(test)]
                 tests::run_the_set_step();
                 // Read after publication to catch picks and sends that saw the old values.
-                let on = load.on.read();
-                let in_flight = if rule.terms.in_flight == 0.0 {
-                    0
+                let (on, in_flight) = if rule.terms.in_flight == 0.0 {
+                    (load.on.read(), 0)
                 } else {
                     let mode = if try_live {
                         ReadMode::Restate
                     } else {
                         ReadMode::Admit
                     };
-                    let live = load.read_in_flight(mode);
+                    let (on, live) = if rule.reads_dispatch_credits() {
+                        load.on_and_in_flight(mode, None)
+                    } else {
+                        (load.on.read(), load.read_in_flight(mode))
+                    };
                     if live == i64::MAX {
                         try_live = false;
                     }
@@ -2067,7 +2611,7 @@ impl Held {
                     if since.unobservable {
                         since.last_unobservable_in_flight.store(live, SeqCst);
                     }
-                    live
+                    (on, live)
                 };
                 let added = rule.weighed_units([
                     on.0 as f64,
@@ -2244,13 +2788,22 @@ impl Held {
         new: Self,
         key: Key,
         wake: Option<&InFlightWake>,
+        state: &mut ParkedState<'_>,
     ) -> (Arc<dyn Worker>, bool) {
         let old = std::mem::replace(self, new);
         let mut reopened = false;
         for member in old.of {
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
             member.since.gone();
-            let _ = self.join(&member.load_limits, member.pool, key, wake, None);
+            park_since(
+                state.parked,
+                state.runtimes,
+                wake,
+                (member.load_limits.number(), member.pool, key),
+                &old.worker,
+                &member.since,
+            );
+            let _ = self.join(&member.load_limits, member.pool, key, wake, state);
         }
         (old.worker, reopened)
     }
@@ -2261,28 +2814,23 @@ impl Held {
         pool: usize,
         key: Key,
         unobservable: bool,
-        rejoin: Option<(&Workers, &ParkedMap)>,
-    ) -> Option<(Arc<Since>, ParkedKey)> {
-        let (workers, parked) = rejoin?;
-        let pk = (
-            load_limits.number(),
-            pool,
-            key,
-            list_addr(Arc::as_ptr(workers)),
-        );
-        let entry = parked.get(&pk)?;
-        let same_list = entry
-            .list
-            .upgrade()
-            .is_some_and(|l| Arc::ptr_eq(&l, workers));
-        let same_worker = entry
-            .worker
-            .upgrade()
-            .is_some_and(|w| Arc::ptr_eq(&w, &self.worker));
-        let since = entry.since.upgrade()?;
-        let retired = since.load.over.load(SeqCst) & RETIRED != 0;
-        (same_list && same_worker && retired && since.unobservable == unobservable)
-            .then_some((since, pk))
+        parked: &ParkedMap,
+    ) -> Option<(ParkedKey, Arc<Since>)> {
+        let pk = (load_limits.number(), pool, key, self.object().addr());
+        let since = parked.get(&pk).and_then(|entry| {
+            let same_worker = entry
+                .worker
+                .upgrade()
+                .is_some_and(|w| Arc::ptr_eq(&w, &self.worker));
+            let since = entry.since.upgrade()?;
+            let retired = since.load.over.load(SeqCst) & RETIRED != 0;
+            (same_worker
+                && retired
+                && since.worker.2 == self.ranks
+                && since.unobservable == unobservable)
+                .then_some(since)
+        })?;
+        Some((pk, since))
     }
 
     fn join(
@@ -2291,20 +2839,41 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-        rejoin: Option<(&Workers, &ParkedMap)>,
-    ) -> Option<Option<ParkedKey>> {
+        state: &mut ParkedState<'_>,
+    ) -> bool {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
-            let reads_if = pool == 0 && load_limits.reads_in_flight();
+            let reads_if = load_limits.reads_in_flight_on(pool);
             #[cfg(test)]
             tests::run_the_join_step(reads_if, &*self.worker);
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
-            let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
-            let (since, resumed_key) = match resumed {
-                Some((since, pk)) => (since, Some(pk)),
+            let recheck = pool == 0 && unobservable;
+            let runtime_observer = runtime
+                .as_ref()
+                .map(|rt| ensure_runtime_observer(state.runtimes, rt, wake));
+            let resumed =
+                self.resumed_parked(load_limits, pool, (id, first), unobservable, state.parked);
+            let since = match resumed {
+                Some((pk, since)) => {
+                    if since.runtime_observer.is_some() {
+                        since.flush_parked_runtime();
+                    } else if since.unobservable {
+                        since.rejudge_retired();
+                    }
+                    since.reactivate();
+                    state.resumed.push(ResumedParked {
+                        pk,
+                        key: (id, first),
+                        number: load_limits.number(),
+                        pool,
+                        since: Arc::clone(&since),
+                    });
+                    since
+                }
                 None => {
+                    let live_runtime = runtime.as_ref().map(Arc::downgrade);
                     let load = Arc::new(WorkerLoad {
                         on: Tally::default(),
                         sent: Tally::default(),
@@ -2313,6 +2882,7 @@ impl Held {
                         near: Tally::default(),
                         restating: AtomicU32::new(0),
                         live_worker: reads_if.then(|| Arc::downgrade(&self.worker)),
+                        live_runtime,
                         unsent_in_flight: AtomicI64::new(0),
                         tx_active: AtomicU32::new(0),
                         tx_epoch: AtomicU64::new(0),
@@ -2323,7 +2893,7 @@ impl Held {
                         room_lock: load_limits.reads_request().then(Box::default),
                     });
                     load.near.state((i64::MAX, i64::MAX, i64::MAX));
-                    let since = Arc::new(Since {
+                    Arc::new(Since {
                         load_limits: Arc::clone(load_limits),
                         pool,
                         worker: (id, first, self.ranks),
@@ -2332,25 +2902,18 @@ impl Held {
                         unobservable,
                         sizing_slot: AtomicU32::new(sizing::NO_SLOT),
                         last_unobservable_in_flight: AtomicI64::new(0),
-                    });
-                    (since, None)
+                        runtime_observer: runtime_observer.clone(),
+                    })
                 }
             };
-            let observer = runtime.map(|runtime| {
-                let obs: Arc<dyn WorkerLoadObserver> = Arc::new(InFlightMemberObserver {
-                    since: Arc::downgrade(&since),
-                    wake: wake.cloned(),
-                });
-                runtime.register_load_observer(obs)
-            });
-            if resumed_key.is_some() {
-                since.reactivate();
+            if let Some(obs) = &runtime_observer {
+                obs.add_live(&since);
             }
             if let Some(sizing) = load_limits.sizing(pool) {
-                let slot = sizing.register(&since.load, unobservable);
+                let slot = sizing.register(&since.load, recheck);
                 since.sizing_slot.store(slot, SeqCst);
             }
-            if unobservable {
+            if recheck {
                 load_limits.unobservable_joined();
             }
             self.of.push(Member {
@@ -2360,12 +2923,12 @@ impl Held {
                 parts: load_limits.no_parts(),
                 last_in_flight: 0,
                 warned: 0,
-                unobservable,
-                _observer: observer,
+                unobservable: recheck,
+                runtime_observer,
             });
-            return Some(resumed_key);
+            return true;
         }
-        None
+        false
     }
 
     fn leaving(&mut self, stands: impl FnMut(&Member) -> bool) -> Vec<Member> {
@@ -2444,25 +3007,17 @@ fn listed_upgrade((workers, token, ..): &Listed) -> Option<Workers> {
     workers.upgrade()
 }
 
-type WeakWorkers = Weak<[Arc<dyn Worker>]>;
-
-fn list_addr(ptr: *const [Arc<dyn Worker>]) -> usize {
-    ptr.cast::<()>() as usize
-}
-
 type ParkedKey = (u64, usize, Key, usize);
 
 #[derive(Debug)]
 struct ParkedSince {
-    list: WeakWorkers,
     worker: Weak<dyn Worker>,
     since: Weak<Since>,
 }
 
 impl ParkedSince {
     fn live(&self) -> bool {
-        self.list.strong_count() != 0
-            && self.worker.strong_count() != 0
+        self.worker.strong_count() != 0
             && self
                 .since
                 .upgrade()
@@ -2471,6 +3026,159 @@ impl ParkedSince {
 }
 
 type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
+
+#[derive(Debug)]
+struct RuntimeSlot {
+    runtime: Weak<WorkerRuntime>,
+    observer: Arc<RuntimeObserver>,
+    _guard: LoadObserverGuard,
+}
+
+type RuntimeMap = FxHashMap<usize, RuntimeSlot>;
+
+struct ResumedParked {
+    pk: ParkedKey,
+    key: Key,
+    number: u64,
+    pool: usize,
+    since: Arc<Since>,
+}
+
+struct ParkedState<'a> {
+    parked: &'a mut ParkedMap,
+    runtimes: &'a mut RuntimeMap,
+    resumed: &'a mut Vec<ResumedParked>,
+}
+
+fn ensure_runtime_observer(
+    runtimes: &mut RuntimeMap,
+    runtime: &Arc<WorkerRuntime>,
+    wake: Option<&InFlightWake>,
+) -> Arc<RuntimeObserver> {
+    let addr = Arc::as_ptr(runtime).addr();
+    if let Some(slot) = runtimes.get(&addr) {
+        if slot
+            .runtime
+            .upgrade()
+            .is_some_and(|kept| Arc::ptr_eq(&kept, runtime))
+        {
+            return Arc::clone(&slot.observer);
+        }
+    }
+    let observer = Arc::new(RuntimeObserver::new(runtime, wake));
+    let guard =
+        runtime.register_load_observer(Arc::new(SharedRuntimeObserver(Arc::clone(&observer))));
+    runtimes.insert(
+        addr,
+        RuntimeSlot {
+            runtime: Arc::downgrade(runtime),
+            observer: Arc::clone(&observer),
+            _guard: guard,
+        },
+    );
+    observer
+}
+
+fn park_since(
+    parked: &mut ParkedMap,
+    runtimes: &mut RuntimeMap,
+    wake: Option<&InFlightWake>,
+    (number, pool, key): (u64, usize, Key),
+    worker: &Arc<dyn Worker>,
+    since: &Arc<Since>,
+) {
+    let pk = (number, pool, key, object(worker).addr());
+    if parked.get(&pk).is_some_and(ParkedSince::live) {
+        return;
+    }
+    parked.insert(
+        pk,
+        ParkedSince {
+            worker: Arc::downgrade(worker),
+            since: Arc::downgrade(since),
+        },
+    );
+    if let Some(obs) = &since.runtime_observer {
+        if let Some(rt) = obs.runtime.upgrade() {
+            let slot_obs = ensure_runtime_observer(runtimes, &rt, wake);
+            slot_obs.add_parked(since, &rt);
+        }
+    }
+}
+
+fn standing_for_key(
+    known: &[Known],
+    known_by_number: &FxHashMap<u64, usize>,
+    r: &ResumedParked,
+    held_obj: *const (),
+) -> (bool, bool) {
+    let Some(&idx) = known_by_number.get(&r.number) else {
+        return (false, false);
+    };
+    let mut names_key = false;
+    let mut names_object = false;
+    for entry in &known[idx].lists[r.pool] {
+        let Some(list) = listed_upgrade(entry) else {
+            continue;
+        };
+        for &(place, key) in &entry.3 {
+            if key == r.key {
+                names_key = true;
+                if list
+                    .get(place as usize)
+                    .is_some_and(|w| object(w) == held_obj)
+                {
+                    names_object = true;
+                }
+            }
+        }
+    }
+    (names_key, names_object)
+}
+
+fn rollback_resumed_parked(
+    kept: &mut Kept,
+    resumed: &[ResumedParked],
+    out_workers: &mut Vec<Arc<dyn Worker>>,
+) {
+    for r in resumed {
+        let Some(held_obj) = kept.workers.get(&r.key).map(Held::object) else {
+            continue;
+        };
+        let (names_key, names_object) =
+            standing_for_key(&kept.known, &kept.known_by_number, r, held_obj);
+        if names_object {
+            kept.parked.remove(&r.pk);
+            if let Some(obs) = &r.since.runtime_observer {
+                obs.prune_parked();
+            }
+            continue;
+        }
+        if names_key {
+            continue;
+        }
+        let mut drop_held = false;
+        if let Some(held) = kept.workers.get_mut(&r.key) {
+            if let Some(pos) = held.of.iter().position(|m| Arc::ptr_eq(&m.since, &r.since)) {
+                let member = held.of.remove(pos);
+                mark_dirty(&mut kept.dirty, r.key, held.ranks);
+                if member.unobservable {
+                    unindex_unobservable(&mut kept.unobservable, r.number, r.key);
+                }
+                member.since.gone();
+                drop(member);
+            }
+            drop_held = !held.in_a_pool();
+        }
+        if drop_held {
+            if let Some(held) = kept.workers.remove(&r.key) {
+                unindex_url(&mut kept.by_url, &held.filed, r.key);
+                kept.retry.remove(&r.key);
+                out_workers.push(held.worker);
+            }
+        }
+    }
+}
 type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
 
 fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
@@ -2527,6 +3235,7 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: ParkedMap,
+    runtimes: RuntimeMap,
     /// Keys whose last report read or restate failed, with any unread request snapshot;
     /// publications and sweeps force them, never `Update::Refresh`. A continuing key leaves only
     /// when a pass that reread and restated it ends, so an unwind keeps it (rebind/retire remove it).
@@ -2669,6 +3378,7 @@ fn rebind_held(
     wake: Option<&InFlightWake>,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
+    state: &mut ParkedState<'_>,
 ) -> (Arc<dyn Worker>, bool) {
     let old_valid = held.valid_through;
     // Build incoming before touching the index so a panicking read leaves both unchanged.
@@ -2681,7 +3391,7 @@ fn rebind_held(
         index_url(by_url, &incoming.filed, key);
     }
     update_expiry(expiries, key, old_valid, 0);
-    held.stand_as(incoming, key, wake)
+    held.stand_as(incoming, key, wake, state)
 }
 
 fn mark_dirty(dirty: &mut FxHashMap<Key, u16>, key: Key, ranks: u16) {
@@ -2899,7 +3609,7 @@ pub(crate) struct Admitted {
     sized: bool,
     reads_sends: bool,
     takes_ends: bool,
-    reads_in_flight: bool,
+    in_flight_pools: u8,
     reads_window: bool,
     listed: ArcSwap<ListedSet>,
     /// Publish additions before advancing this generation and both before reading send counts.
@@ -2946,7 +3656,7 @@ impl Admitted {
             sized: false,
             reads_sends: false,
             takes_ends: false,
-            reads_in_flight: false,
+            in_flight_pools: 0,
             reads_window: false,
             listed: ArcSwap::default(),
             listed_born: AtomicU64::new(0),
@@ -2992,7 +3702,7 @@ impl Admitted {
     }
 
     pub(crate) const fn reads_in_flight(&self) -> bool {
-        self.reads_in_flight
+        self.in_flight_pools != 0
     }
 
     /// A cached negative [`Self::lists_one`] needs the same generation. A cached positive
@@ -3192,7 +3902,11 @@ impl Admitted {
         self.takes_ends |= rules
             .iter()
             .any(|r| r.reads_dispatch_credits() && r.counts_take_ends());
-        self.reads_in_flight |= rules.iter().any(|rule| rule.terms.in_flight != 0.0);
+        for rule in &rules {
+            if rule.terms.in_flight != 0.0 {
+                self.in_flight_pools |= 1 << rule.pool;
+            }
+        }
         self.reads_window |= rules
             .iter()
             .any(|rule| matches!(rule.capacity, Some(OwnLimit::RunningWindow)));
@@ -3377,6 +4091,7 @@ impl Admitted {
             if !should_join(pool) {
                 continue;
             }
+            let mut resumed = Vec::new();
             let step = || {
                 self.join_pool(
                     &mut kept,
@@ -3384,16 +4099,23 @@ impl Admitted {
                     load_limits,
                     pool,
                     list,
-                    (workers, reopened),
+                    (workers, reopened, &mut resumed),
                 );
             };
             match catch_unwind(AssertUnwindSafe(step)) {
                 Ok(()) => {
+                    for r in resumed {
+                        kept.parked.remove(&r.pk);
+                        if let Some(obs) = &r.since.runtime_observer {
+                            obs.prune_parked();
+                        }
+                    }
                     joined |= 1 << pool;
                     #[cfg(test)]
                     tests::index::run_the_between_pools_step(pool);
                 }
                 Err(panic) => {
+                    rollback_resumed_parked(&mut kept, &resumed, workers);
                     join_panic = Some(panic);
                     break;
                 }
@@ -3444,7 +4166,11 @@ impl Admitted {
         load_limits: &Arc<LoadLimits>,
         pool: usize,
         (workers, live, ids, cut, labels): JoinList<'_>,
-        (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
+        (out_workers, reopened, resumed): (
+            &mut Vec<Arc<dyn Worker>>,
+            &mut bool,
+            &mut Vec<ResumedParked>,
+        ),
     ) {
         let Kept {
             known,
@@ -3454,6 +4180,7 @@ impl Admitted {
             unobservable,
             expiries,
             parked,
+            runtimes,
             retry,
             ..
         } = kept;
@@ -3466,7 +4193,11 @@ impl Admitted {
         let members: Vec<_> = listed.filter(|((place, _), _)| of_the_cut(place)).collect();
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
-        let mut resumed_parked = Vec::new();
+        let mut state = ParkedState {
+            parked,
+            runtimes,
+            resumed,
+        };
         for ((_, key), worker) in members {
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -3476,7 +4207,8 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
-                        let (old, woke) = rebind_held(held, worker, key, wake, by_url, expiries);
+                        let (old, woke) =
+                            rebind_held(held, worker, key, wake, by_url, expiries, &mut state);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -3492,12 +4224,8 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
-            {
+            if held.join(load_limits, pool, key, wake, &mut state) {
                 mark_dirty(dirty, key, held.ranks);
-                if let Some(pk) = resumed {
-                    resumed_parked.push(pk);
-                }
             }
             if held.of.last().is_some_and(|m| m.unobservable) {
                 sync_unobservable(unobservable, key, held);
@@ -3518,9 +4246,6 @@ impl Admitted {
         let standing = &mut known[known_idx].lists[pool];
         if !standing.iter().any(same) {
             standing.push((listed, token, labels, keys));
-        }
-        for pk in resumed_parked {
-            parked.remove(&pk);
         }
     }
 
@@ -3736,6 +4461,7 @@ impl Admitted {
             unobservable,
             expiries,
             parked,
+            runtimes,
             retry,
             share_changed,
         } = kept;
@@ -3751,8 +4477,7 @@ impl Admitted {
         };
         if let Some((deferred_workers, deferred_reopened)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
-            let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
-                FxHashMap::default();
+            let mut park_expired = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
@@ -3764,12 +4489,9 @@ impl Admitted {
                         if listed_live(entry) {
                             return true;
                         }
-                        if entry.0.strong_count() != 0 {
+                        if entry.1.is_some() {
                             for &(_, key) in &entry.3 {
-                                expired_lists
-                                    .entry((number, pool, key))
-                                    .or_default()
-                                    .push(Weak::clone(&entry.0));
+                                park_expired.insert((number, pool, key));
                             }
                         }
                         false
@@ -3809,17 +4531,15 @@ impl Admitted {
                         unindex_unobservable(unobservable, number, *key);
                     }
                     member.since.gone();
-                    if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
-                        for list in lists {
-                            parked.insert(
-                                (number, member.pool, *key, list_addr(list.as_ptr())),
-                                ParkedSince {
-                                    list: Weak::clone(list),
-                                    worker: Arc::downgrade(&held.worker),
-                                    since: Arc::downgrade(&member.since),
-                                },
-                            );
-                        }
+                    if park_expired.contains(&(number, member.pool, *key)) {
+                        park_since(
+                            parked,
+                            runtimes,
+                            self.in_flight_wake.get(),
+                            (number, member.pool, *key),
+                            &held.worker,
+                            &member.since,
+                        );
                     }
                 }
                 if !named.contains(&held.object()) {
@@ -3830,6 +4550,12 @@ impl Admitted {
                     });
                     if let Some(stands) = stands {
                         mark_dirty(dirty, *key, held.ranks);
+                        let mut rebind_resumed = Vec::new();
+                        let mut state = ParkedState {
+                            parked,
+                            runtimes,
+                            resumed: &mut rebind_resumed,
+                        };
                         let (old, woke) = rebind_held(
                             held,
                             stands,
@@ -3837,7 +4563,11 @@ impl Admitted {
                             self.in_flight_wake.get(),
                             by_url,
                             expiries,
+                            &mut state,
                         );
+                        for r in rebind_resumed {
+                            parked.remove(&r.pk);
+                        }
                         retry.remove(key);
                         if woke {
                             **deferred_reopened = true;
@@ -3869,6 +4599,17 @@ impl Admitted {
             }
             if !parked.is_empty() {
                 parked.retain(|_, entry| entry.live());
+            }
+            if !runtimes.is_empty() {
+                if is_sweep {
+                    for slot in runtimes.values() {
+                        slot.observer.flush_parked();
+                    }
+                }
+                runtimes.retain(|_, slot| {
+                    slot.observer.prune_parked();
+                    slot.runtime.strong_count() != 0 && slot.observer.is_needed()
+                });
             }
         }
         let no_report = self.hears_no_report.load(Relaxed);
@@ -4738,7 +5479,7 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_room_step, clear_set_step,
+    at_the_crossing, at_the_room_step, clear_set_step,
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
     on_set_step,

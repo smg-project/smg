@@ -208,7 +208,7 @@ A binding that names a sessions rule while the spec omits `view.routing_key` is 
 | Field | Type | Bounds | Default | Meaning |
 |---|---|---|---|---|
 | `load_limits` | map from role to list of load limits | At least one per listed role, at most six in all | Unset | Each role (`single`, `prefill`, `decode` or `encode`) must belong to every plan that uses the admission. |
-| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill` | Unset | Queues for limits that count sends or requests in flight. |
+| `scheduler` | map | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single`, `prefill` or `decode` | Unset | Queues for limits that count sends or requests in flight. |
 | `share` | number or `auto` | Above 0, at most 1; `auto` is one part of as many as the host counts, and the whole in a host that states no count | `auto` | The part of each worker's ceiling and a rate limit's budget one host may use. |
 | `rate_limits` | list of rate limits | At most 4 | `[]` | The rate limits, each a budget for a minute. |
 
@@ -222,7 +222,7 @@ Limits that read only reports or signals steer placement without holding request
 |---|---|---|---|---|
 | `limit` | number, `signal.<name>` or `load.max_running` | A number from 1e-12 to 1e12 | Required | The most for one worker, in the units of `metrics`. A signal's value above 0 reads from 1e-12 to 1e12. `load.max_running` reads each worker's own running window. |
 | `metrics` | list of metrics | At least one | Required | A worker's load, measured against the limit. A `sent.` metric leaves out each send whose request ended, where its host tells that end and no `sent_ttl_ms` is set. |
-| `metrics[].name` | string | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name. No name twice in one load limit | Required | The worker or request value this metric reads. |
+| `metrics[].name` | string | A `load.` or `sent.` name, `candidate.in_flight` (`single`, `prefill` or `decode`), `signal.<name>`, `request.prompt_tokens` or `request.max_output_tokens`. No other `request.` or `candidate.` name. No name twice in one load limit | Required | The worker or request value this metric reads. |
 | `metrics[].multiplier` | number | Above 0, at most 1e15 | `1` | What one unit of the value counts. |
 | `headroom_percent` | number | A whole number, 0 to 99 | `0` | The percent of the limit kept free: what is left is the worker's ceiling. |
 | `reopen_at_percent` | number | A whole number, 1 to 100 | `90` | The percent of its ceiling at which an overloaded worker has capacity again. |
@@ -238,12 +238,12 @@ Two names in `metrics` have role or host limits of their own.
 It also works for `prefill` and `decode` in both modes when `pd-pair` and `epd` bindings alone name the admission.
 Every other load limit refuses it.
 
-`candidate.in_flight` works for the `single` and `prefill` roles under a host that says `counting_worker_load`.
+`candidate.in_flight` works for the `single`, `prefill` and `decode` roles under a host that says `counting_worker_load`.
 Every other load limit refuses it.
-On `prefill`, `candidate.in_flight` is refused beside `order: first-fit` or `order: best-fit`.
+On `prefill` or `decode`, `candidate.in_flight` is refused beside `order: first-fit` or `order: best-fit`.
 It counts every load guard this host holds on the worker, across routes, models, bindings and classic placements, rather than only this admission's requests.
 
-A request counts from its pick until its load guard drops: for a pair, the guard of its prefill.
+A request counts from its pick until its load guard drops: for a pair, the guard of its prefill or decode.
 No load report clears it, and the guard's drop frees its place at once.
 A batch of N sub-requests is admitted as one request and can push the count up to N-1 past the limit.
 Requests that arrive at the same instant are each checked before any of them is placed, so together they can pass the limit.

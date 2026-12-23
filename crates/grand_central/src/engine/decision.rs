@@ -227,14 +227,28 @@ impl Targets {
         free
     }
 
+    const DECODE_IN_FLIGHT: u8 = 0x80;
+    const LEN_MASK: u8 = !Self::DECODE_IN_FLIGHT;
+
     #[cfg(feature = "in-process")]
     pub(crate) const fn booked(&self) -> bool {
         self.placing & Placing::BOOKED != 0
     }
 
+    #[cfg(feature = "in-process")]
+    pub(crate) fn book_decode_in_flight(&mut self) {
+        self.len |= Self::DECODE_IN_FLIGHT;
+    }
+
+    #[cfg(feature = "in-process")]
+    pub(crate) const fn booked_decode_in_flight(&self) -> bool {
+        self.len & Self::DECODE_IN_FLIGHT != 0
+    }
+
     #[cfg(any(test, feature = "in-process"))]
     pub(crate) fn placed_as(&mut self, held: &Self) {
         self.placing = held.placing;
+        self.len = (self.len & Self::LEN_MASK) | (held.len & Self::DECODE_IN_FLIGHT);
     }
 
     #[cfg(any(test, feature = "in-process"))]
@@ -245,7 +259,8 @@ impl Targets {
             return;
         }
         let word = held.decode_placing.0 & !DecodePlacing::CANARY;
-        for target in &mut self.items[..usize::from(self.len)] {
+        let len = self.len();
+        for target in &mut self.items[..len] {
             if let Some(pair) = &mut target.pair {
                 let own = pair.decode_placing.0 & DecodePlacing::CANARY;
                 pair.decode_placing.0 = word | own;
@@ -255,8 +270,9 @@ impl Targets {
 
     /// Append a target; a list already full keeps what it has.
     pub fn push(&mut self, target: Target) {
-        if usize::from(self.len) < MAX_TARGETS {
-            self.items[usize::from(self.len)] = target;
+        let len = self.len();
+        if len < MAX_TARGETS {
+            self.items[len] = target;
             self.len += 1;
         }
     }
@@ -274,7 +290,8 @@ impl Targets {
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
         let placing = DecodePlacing(self.placing | bit);
-        for target in &mut self.items[..usize::from(self.len)] {
+        let len = self.len();
+        for target in &mut self.items[..len] {
             *target = Target {
                 position: prefill.position,
                 id: prefill.id,
@@ -294,7 +311,7 @@ impl Targets {
 
     /// Clears targets, overlap and selection class, retaining placement and booking.
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.len &= Self::DECODE_IN_FLIGHT;
         self.placing &= Placing::MASK;
         self.overlap = Overlap::NONE;
     }
@@ -303,6 +320,7 @@ impl Targets {
     pub fn lead(&mut self, target: Target) {
         let mut led = Self::new();
         led.placing = self.placing & Placing::MASK;
+        led.len = self.len & Self::DECODE_IN_FLIGHT;
         led.push(target);
         for t in self.as_slice() {
             if *t != target {
@@ -313,11 +331,11 @@ impl Targets {
     }
 
     pub fn len(&self) -> usize {
-        usize::from(self.len)
+        usize::from(self.len & Self::LEN_MASK)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len & Self::LEN_MASK == 0
     }
 
     pub fn first(&self) -> Option<&Target> {
@@ -325,7 +343,7 @@ impl Targets {
     }
 
     pub fn as_slice(&self) -> &[Target] {
-        &self.items[..usize::from(self.len)]
+        &self.items[..self.len()]
     }
 
     pub fn iter(&self) -> std::slice::Iter<'_, Target> {

@@ -36,6 +36,25 @@ impl<D: InFlightDoor> AheadGuard<D> {
         }
     }
 
+    pub(super) fn state(&self) -> AheadState {
+        self.state.clone()
+    }
+
+    pub(super) const fn has_hold(&self) -> bool {
+        self.has_hold
+    }
+
+    pub(super) fn matches_target(
+        &self,
+        target: Option<(&'static D, (WorkerId, u16), Option<u64>)>,
+    ) -> bool {
+        match (self.target, target) {
+            (Some((d1, wr1, l1)), Some((d2, wr2, l2))) => ptr::eq(d1, d2) && wr1 == wr2 && l1 == l2,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn matches(&self, door: &'static D, worker: WorkerId, rank: u16) -> bool {
         self.target
             .is_some_and(|(d, (w, r), _)| ptr::eq(d, door) && w == worker && r == rank)

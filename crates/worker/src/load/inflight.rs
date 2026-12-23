@@ -322,6 +322,37 @@ impl WorkerLoadGuard {
         Self::with_owned_key(worker, self.routing_key.clone())
     }
 
+    /// Whether this guard and `worker` share the same live [`crate::runtime::WorkerRuntime`].
+    #[must_use]
+    pub fn shares_runtime(&self, worker: &Arc<dyn Worker>) -> bool {
+        self.worker
+            .runtime_state()
+            .zip(worker.runtime_state())
+            .is_some_and(|(held, next)| Arc::ptr_eq(&held, &next))
+    }
+
+    /// Transfers this guard's single live load unit onto `worker` without changing the shared
+    /// counter when both share a live [`crate::runtime::WorkerRuntime`], returning the transferred
+    /// guard and any kept payloads from `self`, or `Err(self)` otherwise.
+    pub fn transfer_shared_runtime(
+        mut self,
+        worker: Arc<dyn Worker>,
+    ) -> Result<(Self, Option<Box<dyn GuardKept>>), Self> {
+        if !self.shares_runtime(&worker) {
+            return Err(self);
+        }
+        if let (Some(held), Some(next)) = (self.worker.engine_activity(), worker.engine_activity())
+        {
+            if !Arc::ptr_eq(&held, &next) {
+                next.note_request_started();
+                held.note_request_ended();
+            }
+        }
+        let kept = self.kept.take();
+        self.worker = worker;
+        Ok((self, kept))
+    }
+
     /// The new key's count is raised before the held key's is lowered, so the request is at no
     /// instant counted under no key.
     #[must_use]
@@ -418,6 +449,13 @@ impl WorkerLoadGuard {
     #[must_use]
     pub fn counts(&self, worker: &Arc<dyn Worker>) -> bool {
         Arc::ptr_eq(&self.worker, worker)
+    }
+
+    /// The worker whose in-flight load this guard holds.
+    #[inline]
+    #[must_use]
+    pub fn worker(&self) -> &Arc<dyn Worker> {
+        &self.worker
     }
 
     /// The routing key this guard's count stands under on its worker, as the guard holds it now
@@ -927,5 +965,50 @@ mod tests {
         assert_eq!(counts("engine"), (1, 1));
         drop(plain);
         assert_eq!((counts("engine"), worker.routing_key_load()), ((0, 0), 0));
+    }
+
+    #[test]
+    fn transfer_shared_runtime_moves_single_unit_without_spike() {
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        let relabelled: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::carrying(&old)
+                .label("pool", "relabelled")
+                .build(),
+        );
+        assert!(relabelled.inherit_shared_state_from(old.as_ref()));
+        let fresh: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+
+        let guard = WorkerLoadGuard::with_key(Arc::clone(&old), Some("sticky"));
+        assert!(guard.shares_runtime(&relabelled));
+        assert!(!guard.shares_runtime(&fresh));
+
+        let Err(guard) = guard.transfer_shared_runtime(Arc::clone(&fresh)) else {
+            panic!("distinct runtime must not transfer in place");
+        };
+        assert!(guard.counts(&old));
+        assert_eq!((old.load(), fresh.load()), (1, 0));
+
+        let Ok((moved, old_kept)) = guard.transfer_shared_runtime(Arc::clone(&relabelled)) else {
+            panic!("shared runtime transfers single unit in place");
+        };
+        assert!(old_kept.is_none());
+        assert!(moved.counts(&relabelled));
+        assert_eq!(
+            (relabelled.load(), relabelled.routing_key_inflight("sticky")),
+            (1, 1)
+        );
+        drop(moved);
+        assert_eq!(
+            (relabelled.load(), relabelled.routing_key_inflight("sticky")),
+            (0, 0)
+        );
     }
 }
