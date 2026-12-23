@@ -4075,4 +4075,61 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn select_worker_tied_load_is_stable_across_provider_groups_and_yields_to_lower_load() {
+        let registry = WorkerRegistry::new();
+        let direct: Arc<dyn Worker> = Arc::new({
+            let mut spec = WorkerSpec::new("http://group-direct:8000");
+            spec.runtime_type = RuntimeType::External;
+            spec.provider = Some(ProviderType::OpenAI);
+            BasicWorkerBuilder::from_spec(spec)
+                .model(ModelCard::new("shared").with_provider(ProviderType::OpenAI))
+                .health_config(no_health_check())
+                .build()
+        });
+        let proxy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://group-proxy:8000")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("shared").with_provider(ProviderType::Anthropic))
+                .health_config(no_health_check())
+                .build(),
+        );
+        registry.register_or_replace(Arc::clone(&direct));
+        registry.register_or_replace(Arc::clone(&proxy));
+
+        let selector = WorkerSelector::new(&registry);
+        let req = SelectWorkerRequest {
+            model_id: "shared",
+            router: Some(known::OPENAI),
+            ..Default::default()
+        };
+        let first = selector
+            .select_worker(&req)
+            .await
+            .expect("first pick succeeds");
+        for _ in 0..8 {
+            let again = selector
+                .select_worker(&req)
+                .await
+                .expect("repeated pick on stable snapshot succeeds");
+            assert_eq!(
+                again.url(),
+                first.url(),
+                "tied-load selection must stay deterministic over a stable snapshot"
+            );
+        }
+
+        first.increment_load();
+        let less_loaded = selector
+            .select_worker(&req)
+            .await
+            .expect("lower-loaded worker in another provider group is chosen");
+        assert_ne!(
+            less_loaded.url(),
+            first.url(),
+            "group order must never override a strictly lower load"
+        );
+        first.decrement_load();
+    }
 }

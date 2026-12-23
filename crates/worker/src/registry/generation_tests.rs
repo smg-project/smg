@@ -2400,6 +2400,61 @@ fn concurrent_identical_refresh_models_publishes_pending_fleet_cards() {
 }
 
 #[test]
+fn an_unchanged_refresh_leaves_an_atomic_batch_to_publish_at_its_end() {
+    use std::{thread, time::Duration};
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let worker = ready_worker("http://batch-refresh:8000", "old-model");
+    registry.register(Arc::clone(&worker)).expect("registered");
+    let cards = vec![ModelCard::new("old-model"), ModelCard::new("new-model")];
+    let serving_new = || {
+        registry
+            .global_generation()
+            .eligible_for_model(
+                "new-model",
+                (None, None, None),
+                None::<fn(Option<&ProviderType>) -> bool>,
+            )
+            .expect("fleet snapshot carries provider index")
+            .count()
+    };
+
+    let (started, at_start) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::scope(|scope| {
+        let before = registry.global_generation();
+        let other = registry.batch_membership_atomic(2, || {
+            assert!(registry.refresh_models(&worker, cards.clone()));
+            assert!(!registry.refresh_models(&worker, cards.clone()));
+            let other = scope.spawn(|| {
+                started.send(()).expect("the batch's thread listens");
+                assert!(!registry.refresh_models(&worker, cards.clone()));
+                let count = serving_new();
+                let _ = done_tx.send(count);
+                count
+            });
+            at_start
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the other thread starts");
+            assert!(
+                done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+                "an unchanged refresh on another thread must wait for the atomic batch"
+            );
+            assert!(
+                Arc::ptr_eq(&registry.global_generation(), &before),
+                "an unchanged refresh must not publish inside an atomic batch"
+            );
+            other
+        });
+        assert_eq!(
+            other.join().expect("the other refresh finishes"),
+            1,
+            "an unchanged refresh returns only after the batch has published its cards"
+        );
+    });
+}
+
+#[test]
 fn atomic_batch_publishes_replacements_and_model_moves_once_at_end() {
     let registry = WorkerRegistry::<Counted>::new();
     let old_a = ready_worker("http://a:8000", "m");

@@ -2613,8 +2613,10 @@ impl<G: Generation> WorkerRegistry<G> {
     /// or the cards are unchanged.
     pub fn refresh_models(&self, worker: &Arc<dyn Worker>, models: Vec<ModelCard>) -> bool {
         if worker.models() == models {
+            let _drain = DrainPromotionsGuard::new(self);
+            let _write = self.atomic_gate.enter_write();
             let publication = self.global_routing_update.lock();
-            if publication.cards_changed {
+            if publication.cards_changed && !publication.atomic_batch {
                 self.publish_global(publication);
             }
             return false;
