@@ -92,7 +92,7 @@ fn probe_report(path: &Path) -> ProbedVideoInfo {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,duration,duration_ts,time_base,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
+            "stream=codec_name,width,height,duration,duration_ts,time_base,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
             "-of",
             "json",
         ])
@@ -417,6 +417,7 @@ fn ffprobe_metadata_keeps_a_zero_size_as_unsized() {
         source_fps: Some(30.0),
         total_frames: Some(30),
         container_frames: Some(30),
+        is_h264: false,
     };
     for (width, height) in [(0, 48), (64, 0), (0, 0)] {
         let metadata =
@@ -461,6 +462,7 @@ fn ffprobe_metadata_prefers_short_video_stream_over_long_container() {
         total_frames: info.total_frames,
         container_frames: info.container_frames,
         from_container: false,
+        is_h264: info.is_h264,
     };
     assert_eq!(expected_sampled_frame_count(metadata, cfg), Some(4));
     assert_eq!(fps_filter_for_metadata(metadata, cfg), "fps=4.000000");
@@ -1432,18 +1434,18 @@ fn ffmpeg_decodes_carry_the_thread_budget_ahead_of_the_input() {
 
 #[test]
 fn decoder_threads_share_cpu_budget_across_active_decodes() {
-    assert_eq!(super::adaptive_decoder_threads(224, 1), 16);
-    assert_eq!(super::adaptive_decoder_threads(2, 1), 4);
-    assert_eq!(super::adaptive_decoder_threads(4, 2), 4);
-    assert_eq!(super::adaptive_decoder_threads(8, 4), 4);
-    assert_eq!(super::adaptive_decoder_threads(8, 8), 1);
-    assert_eq!(super::adaptive_decoder_threads(8, 9), 1);
-    assert_eq!(super::adaptive_decoder_threads(16, 8), 4);
-    assert_eq!(super::adaptive_decoder_threads(16, 16), 1);
-    assert_eq!(super::adaptive_decoder_threads(224, 8), 8);
-    assert_eq!(super::adaptive_decoder_threads(224, 32), 6);
-    assert_eq!(super::adaptive_decoder_threads(8, 32), 1);
-    assert_eq!(super::adaptive_decoder_threads(1, 0), 2);
+    assert_eq!(super::adaptive_decoder_threads(224, 1, None), 16);
+    assert_eq!(super::adaptive_decoder_threads(2, 1, None), 4);
+    assert_eq!(super::adaptive_decoder_threads(4, 2, None), 4);
+    assert_eq!(super::adaptive_decoder_threads(8, 4, None), 4);
+    assert_eq!(super::adaptive_decoder_threads(8, 8, None), 1);
+    assert_eq!(super::adaptive_decoder_threads(8, 9, None), 1);
+    assert_eq!(super::adaptive_decoder_threads(16, 8, None), 4);
+    assert_eq!(super::adaptive_decoder_threads(16, 16, None), 1);
+    assert_eq!(super::adaptive_decoder_threads(224, 8, None), 8);
+    assert_eq!(super::adaptive_decoder_threads(224, 32, None), 6);
+    assert_eq!(super::adaptive_decoder_threads(8, 32, None), 1);
+    assert_eq!(super::adaptive_decoder_threads(1, 0, None), 2);
 }
 
 #[tokio::test]

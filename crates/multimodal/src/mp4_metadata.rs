@@ -20,6 +20,7 @@ pub(crate) struct ContainerVideoInfo {
     pub(crate) frame_count: u64,
     pub(crate) movie_duration_ts: u64,
     pub(crate) movie_timescale: u32,
+    pub(crate) is_h264: bool,
 }
 
 impl ContainerVideoInfo {
@@ -195,7 +196,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
             return None;
         }
         let stbl = boxes(child(&boxes(child(&mdia, *b"minf")?)?, *b"stbl")?)?;
-        let (width, height) = sample_entry_size(child(&stbl, *b"stsd")?)?;
+        let (width, height, is_h264) = sample_entry_info(child(&stbl, *b"stsd")?)?;
         let stts = child(&stbl, *b"stts")?;
         if be_u32(stts, 4)? != 1 {
             return None;
@@ -236,6 +237,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
             frame_count: count,
             movie_duration_ts,
             movie_timescale,
+            is_h264,
         });
     }
     None
@@ -297,8 +299,9 @@ fn edit_list_is_whole_track(
             == u128::from(duration_ts) * u128::from(movie_timescale)
 }
 
-fn sample_entry_size(stsd: &[u8]) -> Option<(u32, u32)> {
-    if be_u32(stsd, 4)? == 0 {
+fn sample_entry_info(stsd: &[u8]) -> Option<(u32, u32, bool)> {
+    let entry_count = be_u32(stsd, 4)?;
+    if entry_count == 0 {
         return None;
     }
     let entry = &stsd[8..];
@@ -306,10 +309,11 @@ fn sample_entry_size(stsd: &[u8]) -> Option<(u32, u32)> {
     if size < 8 + 28 || size > entry.len() {
         return None;
     }
+    let is_h264 = entry_count == 1 && matches!(&entry[4..8], b"avc1" | b"avc3");
     let payload = &entry[8..size];
     let width = u32::from(be_u16(payload, 24)?);
     let height = u32::from(be_u16(payload, 26)?);
-    (width > 0 && height > 0).then_some((width, height))
+    (width > 0 && height > 0).then_some((width, height, is_h264))
 }
 
 fn gcd(mut a: u64, mut b: u64) -> u64 {

@@ -22,6 +22,7 @@ fn long_clip_metadata() -> VideoMetadata {
         total_frames: Some(1_080_000),
         container_frames: Some(1_080_000),
         from_container: false,
+        is_h264: false,
     }
 }
 
@@ -352,6 +353,7 @@ async fn an_overstated_container_size_is_judged_again_on_the_probes_size() {
         source_fps: metadata.source_fps,
         total_frames: metadata.total_frames,
         container_frames: metadata.container_frames,
+        is_h264: false,
     };
     probe_switch::ANSWER.with(|answer| answer.set(Some(decoders)));
     let judged = decode_work_limit_on_the_decoders_size(frames, &selection, overstated, path)
@@ -418,6 +420,7 @@ async fn an_overstated_container_size_is_judged_again_for_the_interval_picks_bud
         source_fps: metadata.source_fps,
         total_frames: metadata.total_frames,
         container_frames: metadata.container_frames,
+        is_h264: false,
     };
     probe_switch::ANSWER.with(|answer| answer.set(Some(decoders)));
     let judged = video_picks_fit_on_the_decoders_size(overstated, interval, path, None)
