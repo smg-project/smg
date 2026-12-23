@@ -1,5 +1,3 @@
-//! SGLang day-0 aligns video frames to the nearest grid with Pillow bicubic resizing.
-
 use super::MiniMaxM3VisionProcessor;
 use crate::{
     encoder_inputs::PreprocessedEncoderInputs,
@@ -11,7 +9,6 @@ use crate::{
     },
 };
 
-/// Planned staged and final output dimensions for SGLang video preprocessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SglangVideoDimensions {
     stage: (usize, usize),
@@ -19,8 +16,6 @@ struct SglangVideoDimensions {
 }
 
 impl MiniMaxM3VisionProcessor {
-    /// Plan staged and final output dimensions for SGLang video preprocessing
-    /// and enforce MiniMax's temporal-merged pixel budget on the final grid.
     fn plan_sglang_video_dimensions(
         &self,
         width: u32,
@@ -60,7 +55,6 @@ impl MiniMaxM3VisionProcessor {
         })
     }
 
-    /// Mirror SGLang `get_video_tensor` followed by the builtin day-0 processor.
     pub(super) fn preprocess_sglang_video(
         &self,
         frames: &[RgbFrameRef<'_>],
@@ -97,9 +91,6 @@ impl MiniMaxM3VisionProcessor {
         reserve_video_buffer(VideoBuffer::ScratchBytes(
             output_frames.saturating_add(intermediate).saturating_mul(3),
         ))?;
-        // The kernels of both resizes are built once for the frames of a clip
-        // of two or more; a clip of one frame, and a frame the kernels do not
-        // take, go through the one-off call, as before.
         let (stage, grid) = (
             (stage_w as u32, stage_h as u32),
             (out_w as u32, out_h as u32),
@@ -159,7 +150,6 @@ mod tests {
         vision::{PreProcessorConfig, VisionPreProcessor},
     };
 
-    /// Compare frame alignment, patch order and Pillow pixels with SGLang/HF output.
     #[test]
     fn sglang_video_matches_independent_torch_reference() {
         let golden: serde_json::Value = serde_json::from_str(include_str!(
@@ -229,8 +219,6 @@ mod tests {
         assert_eq!(fast.encoder_input.flat_f32(), flat);
     }
 
-    /// Frames whose containers are longer than their pixels are resized as
-    /// the exact frames are.
     #[test]
     fn frames_in_longer_containers_resize_as_their_images() {
         let mut config = PreProcessorConfig {
@@ -259,7 +247,6 @@ mod tests {
         );
     }
 
-    /// An explicit loader cap survives byte patchification without an area resize.
     #[test]
     fn sglang_explicit_video_cap_keeps_source_size_and_loader_grid() {
         let mut config = PreProcessorConfig {
@@ -302,8 +289,6 @@ mod tests {
         assert_eq!(output.feature_token_counts, [16]);
     }
 
-    /// SGLang video preprocessing enforces the temporal-merged pixel budget
-    /// `scaled_w * scaled_h * ceil(frames / 2) <= 301,056,000`.
     #[test]
     fn sglang_video_enforces_temporal_pixel_budget() {
         let mut config = PreProcessorConfig {
@@ -335,10 +320,6 @@ mod tests {
             "expected video pixel budget refusal, got: {err}"
         );
 
-        // When `do_resize = true` and `min_pixels` enlarges staged frames beyond
-        // the temporal-merged budget (504x504 -> 672x672 over 1340 frames =
-        // 302,561,280 > 301,056,000), the final dimensions are rejected before
-        // buffer allocation.
         let mut enlarging_config = PreProcessorConfig {
             do_resize: Some(true),
             min_pixels: Some(451_584),
@@ -371,10 +352,6 @@ mod tests {
             "expected enlarged video pixel budget refusal, got: {enlarged_err}"
         );
 
-        // When `do_resize = true` and an explicit `max_pixels` override
-        // downscales staged frames that would otherwise exceed the budget
-        // (1288x1288 over 364 frames -> 56x56), the planned output fits and
-        // is admitted instead of rejected on staged dimensions.
         let mut downscaling_config = PreProcessorConfig {
             do_resize: Some(true),
             max_pixels: Some(3_136),

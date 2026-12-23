@@ -22,10 +22,10 @@ A gateway can also run Grand Central by itself, with no controller: [With no con
 | A gateway's stream of decisions ends | On such a stream the gateway asks, and the controller answers. The gateway decides each unanswered request by itself; a held request asks again. | Nothing: a worker that the controller chose in an answer the gateway never read is freed after 5 seconds. |
 | A gateway stops | After 5 seconds the controller frees workers chosen for unsent requests; a crashed gateway's requests in flight stay counted 10 to 20 seconds, or until it restarts under its name. | Shut gateways down gracefully, so that requests in flight finish first. |
 | A gateway's host goes silent: it loses power or its network, and closes nothing | Within 10 seconds the controller's ping goes unanswered, and it ends the gateway's session. From there the gateway counts as [stopped](#a-gateway-stops). | Nothing. |
-| A worker fails | After five failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 30 seconds. |
+| A worker fails | After ten failures in a row, the controller's *circuit breaker* for that worker opens. The spec's `healthy` filter, a *stage* of a decision that removes workers, then keeps it out. | Fix the worker; the controller tries it again after 60 seconds. |
 | Every worker is filtered out | The decision tries again: first it also lets in overloaded workers, then also workers that seem unreachable or stuck. | To keep overloaded workers out, set `overload.shed_when_all_vetoed` on the *binding*, the spec's rule for those requests: a request with no other worker is then refused. |
-| The load reports stop | With `view.max_report_age_ms` set, each stage that reads a worker's load treats an older report as none ([Old reports](route-by-load.md#old-reports)); without it, a report counts at any age. | Set `view.max_report_age_ms`. |
-| The load reports stop, under an admission | A limit that needs an expired report vetoes that worker. Only limits that also count sends can hold requests for queue capacity. | Watch `smg_policy_admission_load_limit_workers` alongside `smg_policy_admission_load_limit_use_ratio` on the controller, or on the gateway when it runs alone. |
+| The load reports stop | Each stage that reads a worker's load reads the latest report the worker holds, at any age ([Old reports](route-by-load.md#old-reports)). | Watch `smg_grand_central_load_poll_failures_total` and `smg_grand_central_load_scrape_failures_total` on the controller. |
+| The load reports stop, under an admission | A load limit keeps reading the worker's last record at any age. Only limits that also count sends can hold requests for queue capacity. | Watch `smg_policy_admission_load_limit_workers` alongside `smg_policy_admission_load_limit_use_ratio` on the controller, or on the gateway when it runs alone. |
 | A plugin fails | Only a program that embeds Grand Central loads a plugin: no gateway or controller does yet. The plugin's stage keeps its workers or refuses the request, by its `failure` setting. | Choose `open` or `closed` for each plugin. |
 | A new spec is refused | The old spec keeps running; a gateway that is starting does not start. | Read the refusal's field path, and fix it. |
 
@@ -57,17 +57,26 @@ This table says what each section of this page means for such a gateway:
 - It also happens where an answer gives only workers that the gateway cannot send to: ones its own [circuit breaker](#a-worker-fails) shuts out, or ones it does not know yet.
 - It decides under the spec the controller last sent it.
 - Before the first one arrives, it runs the spec that its own flags imply.
+- A gateway is not ready until its first worker list arrives from the controller, so a gateway started during an outage adds no capacity.
 - A gateway under a controller polls no worker's load, so its own engine decides with no load report.
 - The stages that read a worker's load then do what they do with no report: [The load reports stop](#the-load-reports-stop) names them.
-- Such a gateway judges no worker overloaded, and runs no health check.
+- Such a gateway polls no load and runs no health check.
 - A worker's status there is the one that the controller's list last told.
+- While the link stands (timeout, `Busy`, no credit or an unheld target), local fallback also uses the controller's published overload verdicts, subject to the pushed spec's `overload.enabled` switch.
+- When the link ends, the gateway clears those copied overload flags so workers are not left shed through a controller outage.
+  It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
 - So while the gateway has no link to the controller, only its own [circuit breaker](#a-worker-fails) can shut out a worker that starts to fail.
 - A request it decides by itself still tells the controller how it ended, while the link is open.
 - A spec can set rate limits: each allows a *budget* of requests or tokens, for each *tenant* (the caller that a request belongs to) or for all together.
 - A budget refills evenly, the whole amount in a minute.
 - For the requests it decides by itself, each gateway counts those limits by itself, and may hand out only its `share` of each budget.
-- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: in this build each gateway then hands out a whole budget.
-- So set it to one over the number of gateways: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
+- `share` is a field of the spec's admission, `admissions.NAME.share`, and `auto` by default: under a controller each gateway divides each budget by the controller's count of gateways.
+- Until a gateway's first count is in force, `auto` in a spec the controller sent reads as a share of 0.
+  The gateway then reads not ready, and a rate limit has room for no request: where it refuses one, the retry hint is one second.
+- While the controller is unreachable, the gateway keeps the last count.
+- A controller whose build states no count leaves the gateway the whole of each budget, as one gateway alone.
+  So does one that left ahead of its first count, once the gateway has had no link to a controller for 10 seconds.
+- Set `share` to a number to fix the part: [Several gateways](rate-limit-tenants.md#several-gateways) has the rule.
 - An answer `Busy` means the same: decide this one yourself.
 - `smg_grand_central_decide_busy_total` counts the controller's `Busy` answers, and `smg_grand_central_decide_budget_outlasted_total` the decisions it dropped because too little time was left.
 - A controller that is down raises neither counter: its `/readiness` no longer answers 200.
@@ -107,7 +116,9 @@ This table says what each section of this page means for such a gateway:
 - Its gateway then decides it by itself, and a [held request](#a-held-request) keeps waiting, as above.
 - With a worker registered for its model and none ready yet, the controller still refuses that request, as under a proven list.
 - A request for a model that still has no worker once the list is proven is refused then, at most 120 seconds after the controller becomes the leader.
-- The gateway answers it 503 with the code `no_available_workers` and a `Retry-After` header.
+- Where a gateway held workers for that model, a request held across the restart or arriving before reading the new list answers 503 with `no_available_workers` and `Retry-After`.
+- Under an `InferencePool` scope, it answers 503 `inference_pool_unavailable` with no `Retry-After` instead.
+- Where a gateway holds no worker for that model (never served, or after reading the new list), a request answers 404 `model_not_found` on most routes.
 - A request refused in this way was sent to no worker: a client that retries it does not run it twice.
 - A standby that copies the worker list avoids that wait: [The leader changes](#the-leader-changes) has its rules.
 - Without such a standby no setting shortens it.
@@ -115,7 +126,7 @@ This table says what each section of this page means for such a gateway:
 - It must also have gone 5 seconds with no change to a worker or a status.
 - It also counts as proven 120 seconds after the controller becomes the leader.
 - Once the list is proven, the controller decides again, and tells each held watch to start again: its gateway must then read the whole new list.
-- The controller's log says so in one line, and no series does: `the list of workers is proven: a held watch is told to start again`.
+- The controller's log says so in one line, `the list of workers is proven: a held watch is told to start again`, and `smg_grand_central_worker_list_unproven` falls from 1 to 0.
 - `smg_grand_central_state` reads `leader` before that, and `smg_grand_central_decide_busy_total` rises under `reason="unspecified"` while the controller decides nothing.
 - Other causes raise that reason too, and a second counter splits them by `cause`: `smg_grand_central_decide_no_decision_total`.
 - An unproven list is not among that counter's causes.
@@ -158,6 +169,7 @@ This table says what each section of this page means for such a gateway:
   [What to alert on](watch-it.md#what-to-alert-on) covers a standby that stays at 0.
 - [Run more than one controller](run-as-a-service.md#6-run-more-than-one-controller) has the setup.
 - Such a standby keeps the worker list and each worker's status: its list counts as proven at once, and a worker that a `RegisterWorker` call registered stays.
+- A standby that was not synced at its take starts with an unproven list, as an empty one does.
 - When both replicas support rate-limit copies, the standby keeps the spending it last received for each limit.
   A charge or refund after that sample can be lost.
 - A standby that copied nothing takes over with no worker, as a restarted controller does.
@@ -170,7 +182,7 @@ This table says what each section of this page means for such a gateway:
 - The new leader restores the listed requests and session pins whose workers it knows; it restores a pin only under a spec whose bindings name a sessions rule.
 - A listed request whose worker it does not know is not restored, as [after a restart](#the-controller-restarts).
 - For each gateway, the new leader writes one log line, `a gateway is welcomed`: its fields `leases_restored` and `pins_restored` count what it restored.
-- Its fields `leases` and `pins` count what the gateway listed, and no series counts either.
+- Its fields `leases` and `pins` count what the gateway listed, and `smg_grand_central_hello_leases_total` and `smg_grand_central_hello_pins_total` count both by `result`.
 - Each gateway also asks the new leader once for each [held request](#a-held-request), with its ticket.
 - The new leader keeps the number of a ticket that an older leader issued, so that request keeps its place among the held requests that have asked.
 - Under a new leader that copied no worker list, a held request can still lose its place, as [after a restart](#the-controller-restarts).
@@ -180,7 +192,7 @@ What a new leader does not keep:
 | What | What happens |
 |---|---|
 | Rate-limit spending without a matching copy | The limit starts full or keeps its earlier spending on that replica, with the usual refill. |
-| Circuit breakers | Each starts closed; a worker the old leader held back is tried again. |
+| Circuit breakers | Each starts closed on a replica that has not led before. A replica that led before keeps its own breakers. |
 | Failed-probe counts | They start from nothing. |
 | Kept decision records | They can no longer be read. |
 | The place of a [held request](#a-held-request) whose gateway has not asked yet | Until its gateway asks, another request can go ahead of it when the workers are no longer too busy: a new arrival, or a held request that asked first. |
@@ -222,12 +234,12 @@ A client's retry carries no mark, and counts as a second request.
 - A gateway that crashes reports no ends, so the controller still counts its requests in flight on their workers.
 - The controller notices a gateway whose host goes silent, closing no socket, within 10 seconds.
 - The controller pings a gateway after 5 seconds with no frame from it, and ends its session when no answer comes within 5 more.
-- A gateway gives its controller a name: the value of the environment variable `HOSTNAME`, a dash and the gateway's own port (`--port`).
+- A gateway gives its controller a name: under mutual TLS, its client certificate subject; otherwise the value of the environment variable `HOSTNAME`, a dash and the gateway's own port (`--port`).
 - The controller stops counting those requests 10 seconds after that stream of reports ended, unless a gateway connects again under that name within that time.
 - A gateway process that starts again under that name within that time has none of the old process's requests: at its first connection the controller stops counting those at once.
 - That time can run to 20 seconds where the controller has not yet closed an earlier stream of reports from that gateway.
 - A change of leader starts that time anew.
-- With no `HOSTNAME`, a gateway gets a new random name at each start, so the controller keeps counting the crashed process's requests for all of that time.
+- Without mutual TLS, with no `HOSTNAME`, a gateway gets a new random name at each start, so the controller keeps counting the crashed process's requests for all of that time.
   [Watch it](watch-it.md#under-a-controller) lists the other cases of a random name, and the log line that shows a gateway's name.
 - When the controller stops counting a gateway's requests, it also drops that gateway's held requests, and forgets which workers the gateway's own breakers shut out.
 
@@ -276,17 +288,17 @@ The controller keeps a *circuit breaker* for each worker, a switch that repeated
 
 | Event | What happens |
 |---|---|
-| Five failures in a row, each within 60 seconds of the one before | The breaker opens for 30 seconds. |
-| After the 30 seconds | The breaker is on trial: every request passes. |
-| Two successes in a row while it is on trial | The breaker closes. |
+| Ten failures in a row, each within 120 seconds of the one before | The breaker opens for 60 seconds. |
+| After the 60 seconds | The breaker is on trial: every request passes. |
+| Three successes in a row while it is on trial | The breaker closes. |
 | One failure while it is on trial | It opens again. |
 
 - A failure is a status that the worker's retry settings list: 408, 500, 502, 503 or 504 by default.
 - A 429, a failed connect and a cancel record nothing.
 - The breaker counts the failed ends of the requests that the controller placed, and of those that a gateway decided by itself.
-- Of a gateway's own decisions it counts four failures in a row at most for one worker, on one connection of that gateway.
+- Of a gateway's own decisions it counts nine failures in a row at most for one worker, on one connection of that gateway.
 - That is one fewer than opens the breaker.
-- So at least one of the five must come from elsewhere: a request the controller placed, another gateway, or an earlier connection of that gateway.
+- So at least one of the ten must come from elsewhere: a request the controller placed, another gateway, or an earlier connection of that gateway.
 - A gateway's own failures are counted for each connection: one that connects again counts from nothing, and so can open a breaker by itself.
 - An open breaker keeps a worker out only under a filter that reads it, such as `healthy`.
 - Each gateway keeps a separate breaker of its own for each worker, set by its `--cb-failure-threshold` and `--cb-timeout-duration-secs` flags.
@@ -315,23 +327,18 @@ A refusal says which stage or check removed the last worker.
 ## The load reports stop
 
 - A worker's *load report* gives the numbers of its load, such as its running and queued requests.
-- A report older than `view.max_report_age_ms` no longer counts.
-- The stages that read a worker's load then do what they do with no report, such as counting requests in flight.
+- A stage and a load limit read the latest report a worker holds, at any age.
+- Where a worker holds none, the stages that read a worker's load do what they do with no report, such as counting requests in flight.
 - They are `least-load`, `resident-work`, `least-cost`, `has-room` where the spec gives it a rule, and the load gates of `prefix-affinity` and `warmup-slice`.
 - An admission watches *load limits*: each compares the load of every worker of one *pool* with that worker's *ceiling*.
 - A pool is the workers that serve one model, or one side of them: the prefill, the decode or the encode workers.
 - A worker at its ceiling is *overloaded*.
-  A limit that needs a `load.` metric also vetoes a worker whose record exceeds the specified age.
 - A failed HTTP poll leaves the record and its sample time intact.
   A withdrawn record adds no measured capacity, and no limit that reads a record vetoes the worker until it reports again.
 - A load limit that reads `sent.` terms alone counts every worker, with or without a report.
 - Under `enforce`, only limits that count sends can make low-priority requests wait for capacity, up to the queue timeout.
 - A pool can still serve requests when `smg_policy_admission_load_limit_workers` reads 0 and `smg_policy_admission_load_limit_use_ratio` reads 1.
 - A gateway under a controller hears no load report at all: such a load limit of its own engine makes no request wait there, and shows no gauge.
-- The age bound applies to load limits.
-  A standalone controller's worker thresholds can still use older reports.
-
-Without `view.max_report_age_ms`, a report counts at any age.
 
 ## A plugin fails
 

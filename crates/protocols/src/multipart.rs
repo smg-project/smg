@@ -1,10 +1,3 @@
-//! Axum extractors for multipart/form-data inference endpoints.
-//!
-//! JSON endpoints get `validated::ValidatedJson`; the
-//! `/v1/audio/transcriptions` endpoint uses multipart/form-data and gets
-//! `AudioTranscriptionMultipart`, which parses the form into a typed
-//! `(TranscriptionRequest, AudioFile)` pair before the handler runs.
-
 #[cfg(feature = "axum")]
 use axum::{
     extract::{multipart::MultipartError, FromRequest, Multipart, Request},
@@ -17,12 +10,6 @@ use crate::transcription::{AudioFile, TranscriptionRequest};
 #[cfg(feature = "axum")]
 use crate::validated::rejection;
 
-/// Extractor for `/v1/audio/transcriptions` requests.
-///
-/// Parses `multipart/form-data` into a [`TranscriptionRequest`] (text fields)
-/// plus an [`AudioFile`] (the `file` part). Returns `400 Bad Request` on
-/// malformed parts, missing/empty `file`, missing/blank `model`, or
-/// out-of-range `temperature`.
 #[cfg(feature = "axum")]
 pub struct AudioTranscriptionMultipart {
     pub request: TranscriptionRequest,
@@ -134,8 +121,6 @@ impl<S: Send + Sync> FromRequest<S> for AudioTranscriptionMultipart {
                     }
                 }
                 _ if name.is_empty() || field.file_name().is_some() => {
-                    // A part without a name, or a file under another name:
-                    // drained one chunk at a time, but otherwise ignored.
                     while let Ok(Some(_)) = field.chunk().await {}
                 }
                 _ => {
@@ -190,9 +175,6 @@ impl<S: Send + Sync> FromRequest<S> for AudioTranscriptionMultipart {
     }
 }
 
-/// The refusal of a form the parser cannot take: the gateway's JSON error
-/// object, written as a JSON body's rejection is, with `param` the field the
-/// refusal is about when there is one.
 #[cfg(feature = "axum")]
 fn bad_request(code: &str, param: Option<&str>, message: String) -> Response {
     rejection(
@@ -222,8 +204,6 @@ mod tests {
 
     use super::*;
 
-    /// The parser's refusal of `form` (CRLF line ends, boundary `cut`): its
-    /// status and JSON body.
     async fn refusal(form: &str) -> (StatusCode, serde_json::Value) {
         let request = Request::builder()
             .method("POST")
@@ -233,7 +213,6 @@ mod tests {
         refusal_of(request).await
     }
 
-    /// The parser's refusal of `request`: its status and JSON body.
     async fn refusal_of(request: Request) -> (StatusCode, serde_json::Value) {
         let response = match AudioTranscriptionMultipart::from_request(request, &()).await {
             Ok(_) => panic!("the form was taken"),
@@ -249,9 +228,6 @@ mod tests {
         )
     }
 
-    /// A request that is no multipart form at all (a JSON body here) is
-    /// refused by the extractor before any part is read, with the same JSON
-    /// error object and code as a part the parser cannot read.
     #[tokio::test]
     async fn a_request_that_is_not_a_form_is_refused_with_the_json_error_object() {
         let request = Request::builder()
@@ -320,9 +296,6 @@ mod tests {
         );
     }
 
-    /// The text parts the type does not model are kept in order, under the
-    /// names they came with, a repeated one each time; a file under another
-    /// name is drained.
     #[tokio::test]
     async fn the_text_parts_the_type_does_not_model_are_kept_in_order() {
         let part = |name: &str, value: &str| {

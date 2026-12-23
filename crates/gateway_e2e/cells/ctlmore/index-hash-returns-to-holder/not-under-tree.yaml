@@ -1,0 +1,18 @@
+# As spec.yaml, but the index is a tree: it matches a prompt by every
+# block it shares, and reads no boundary.
+apiVersion: smg.policy/v1
+view:
+  boundaries: [32]
+index:
+  mock-model: { kind: tree }
+profiles:
+  cache:
+    filter: [healthy]
+    score:
+      # Weighed four times least-load, as the cache_aware preset weighs it.
+      - prefix-affinity: { weight: 4 }
+      - least-load
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: cache

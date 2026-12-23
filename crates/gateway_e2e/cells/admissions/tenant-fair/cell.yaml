@@ -67,45 +67,44 @@ script:
         name: smg_policy_admission_requests_total
         labels: { admission: gate, band: "0", result: held }
         is: 3
-  # After each turn its request's profile is read at once. Had another
-  # request taken the turn, that profile would be read 6 seconds later.
+  # Each turn counts before its request selects a worker: checking the turn
+  # count after each profile's selection pins the exact turn order without a
+  # tight wall-clock wait.
   # `ahead` ends: the first turn is `a-first`'s, the earliest ticket.
-  - until:
-      metric:
-        name: smg_policy_admission_tickets_total
-        labels: { admission: gate, band: "0", end: turn }
-        is: 1
   - until:
       metric:
         name: smg_worker_selection_total
         labels: { policy: a-first }
         is: 1
-      within_ms: 2000
-  # The second turn is `b-first`'s, though `a-second` was sent before it.
+      within_ms: 15000
   - until:
       metric:
         name: smg_policy_admission_tickets_total
         labels: { admission: gate, band: "0", end: turn }
-        is: 2
-      within_ms: 15000
+        is: 1
+  # The second turn is `b-first`'s, though `a-second` was sent before it.
   - until:
       metric:
         name: smg_worker_selection_total
         labels: { policy: b-first }
         is: 1
-      within_ms: 2000
+      within_ms: 15000
   - until:
       metric:
         name: smg_policy_admission_tickets_total
         labels: { admission: gate, band: "0", end: turn }
-        is: 3
-      within_ms: 15000
+        is: 2
   - until:
       metric:
         name: smg_worker_selection_total
         labels: { policy: a-second }
         is: 1
-      within_ms: 2000
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 3
   # Open requests turn the retries off: the gateway streams the bodies
   # unread. A request's path is counted after its turn, so the script waits
   # for the total itself.

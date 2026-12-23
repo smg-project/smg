@@ -1,11 +1,3 @@
-//! The configuration a command line assembles, as a policy document:
-//! Grand Central's corpus through the command-line parser.
-//!
-//! The corpus (`crates/grand_central/tests/corpus`) holds one item a
-//! routing configuration of the gateway: its input, and under `## Expected
-//! spec` the document that says the same. An item is read as the binary
-//! reads a command line, assembled into a `RouterConfig` and converted.
-
 use std::{borrow::Cow, fs, path::Path};
 
 use clap::Parser;
@@ -22,11 +14,8 @@ use crate::config::{
     RouterConfig, RoutingMode,
 };
 
-/// The urls of a side that the binary reads ahead of clap, each with its
-/// bootstrap port.
 type Urls = Vec<(String, Option<u16>)>;
 
-/// Parse a gateway launch after splitting out the prefill and encode URLs.
 fn parsed(argv: &[String]) -> Result<(CliArgs, Urls, Urls), String> {
     let line = CommandLine::split(argv);
     let cli = Cli::try_parse_from(line.clap_args).map_err(|err| err.to_string())?;
@@ -34,15 +23,12 @@ fn parsed(argv: &[String]) -> Result<(CliArgs, Urls, Urls), String> {
     Ok((args, line.prefill_urls, line.encode_urls))
 }
 
-/// The router configuration of a command line: parsed, then assembled.
 fn router_config(argv: &[String]) -> Result<RouterConfig, String> {
     let (args, prefill_urls, encode_urls) = parsed(argv)?;
     args.to_router_config(prefill_urls, encode_urls)
         .map_err(|err| err.to_string())
 }
 
-/// The document of a command line's routing part alone, as
-/// `--print-policy-spec` reads it.
 fn routed(argv: &[String]) -> Result<Converted, String> {
     let (args, prefill_urls, encode_urls) = parsed(argv)?;
     let config = args
@@ -182,6 +168,207 @@ fn the_controllers_address_reaches_the_router_configuration() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_controllers_address_refuses_zmq_flags_and_urls() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    for (flags, expected) in [
+        (
+            &["--worker-urls", "ipc:///tmp/smg-zmq/engine.ipc"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &["--worker-urls", "tcp://127.0.0.1:5555"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &[
+                "--worker-urls",
+                "grpc://worker:50051",
+                "ipc:///tmp/smg-zmq/engine.ipc",
+            ][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &[
+                "--pd-disaggregation",
+                "--prefill",
+                "ipc:///tmp/smg-zmq/prefill.ipc",
+                "--decode",
+                "http://decode:8000",
+            ][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (&["--zmq-engine-count", "2"][..], "--zmq-engine-count"),
+        (
+            &["--decode-zmq-engine-count", "2"][..],
+            "--decode-zmq-engine-count",
+        ),
+        (
+            &["--zmq-startup-timeout-secs", "600"][..],
+            "--zmq-startup-timeout-secs",
+        ),
+    ] {
+        let argv = line(&[&under[..], flags].concat());
+        let refused = router_config(&argv).expect_err("ZMQ settings beside controller address");
+        assert!(
+            refused.contains("grand_central_address")
+                && refused.contains("ZMQ")
+                && refused.contains(expected),
+            "{flags:?}: {refused}"
+        );
+    }
+
+    let in_process = router_config(&line(&[
+        "--grand-central",
+        "on",
+        "--worker-urls",
+        "ipc:///tmp/smg-zmq/engine.ipc",
+        "--zmq-engine-count",
+        "2",
+        "--zmq-startup-timeout-secs",
+        "600",
+    ]))
+    .expect("in-process Grand Central accepts ZMQ flags");
+    assert_eq!(in_process.grand_central_address, None);
+    assert_eq!(in_process.zmq_engine_count, Some(2));
+    assert_eq!(in_process.zmq_startup_timeout_secs, 600);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_default_zmq_startup_timeout_is_refused_beside_controller_address() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let omitted = router_config(&line(&under)).expect("omitted ZMQ timeout passes");
+    assert_eq!(omitted.zmq_startup_timeout_secs, 3600);
+
+    let explicit = router_config(&line(
+        &[&under[..], &["--zmq-startup-timeout-secs", "3600"]].concat(),
+    ))
+    .expect_err("explicit 3600 beside controller address must be refused");
+    assert!(
+        explicit.contains("grand_central_address")
+            && explicit.contains("ZMQ")
+            && explicit.contains("--zmq-startup-timeout-secs"),
+        "{explicit}"
+    );
+
+    let off = router_config(&line(&[
+        "--grand-central-address",
+        "controller:30100",
+        "--zmq-startup-timeout-secs",
+        "3600",
+    ]))
+    .expect_err("controller without --grand-central on still reports the switch");
+    assert!(
+        off.contains("grand_central_address") && off.contains("--grand-central on"),
+        "{off}"
+    );
+
+    let in_process = router_config(&line(&[
+        "--grand-central",
+        "on",
+        "--worker-urls",
+        "ipc:///tmp/smg-zmq/engine.ipc",
+        "--zmq-startup-timeout-secs",
+        "3600",
+    ]))
+    .expect("in-process Grand Central accepts explicit 3600");
+    assert_eq!(in_process.zmq_startup_timeout_secs, 3600);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn controller_address_refuses_worker_urls_discarded_by_routing_mode() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    for flags in [
+        &[
+            "--pd-disaggregation",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--epd-disaggregation",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--epd-disaggregation",
+            "--backend",
+            "sglang",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--pd-disaggregation",
+            "--prefill",
+            "http://prefill:8000",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &["--prefill", "ipc:///tmp/smg-zmq/prefill.ipc"][..],
+        &["--encode", "tcp://127.0.0.1:5555"][..],
+        &["--decode", "ipc:///tmp/smg-zmq/decode.ipc"][..],
+    ] {
+        let refused = router_config(&line(&[&under[..], flags].concat()))
+            .expect_err("discarded ZMQ worker URL beside controller address must be refused");
+        assert!(
+            refused.contains("grand_central_address")
+                && refused.contains("ZMQ")
+                && refused.contains("ipc:// or tcp:// worker URL"),
+            "{flags:?}: {refused}"
+        );
+    }
+
+    let http_discarded = router_config(&line(
+        &[
+            &under[..],
+            &["--pd-disaggregation", "--worker-urls", "http://worker:8000"],
+        ]
+        .concat(),
+    ))
+    .expect_err("discarded HTTP worker URL beside controller address must be refused");
+    assert!(
+        http_discarded.contains("grand_central_address")
+            && http_discarded.contains("--worker-urls")
+            && !http_discarded.contains("ZMQ"),
+        "{http_discarded}"
+    );
+}
+
 #[test]
 fn the_controller_answer_wait_reaches_both_configurations() {
     let flag = "--grand-central-answer-wait-ms";
@@ -210,11 +397,6 @@ fn the_controller_answer_wait_refusal_names_the_range() {
     }
 }
 
-/// `--grand-central-ca-cert-path` reaches the router configuration as it
-/// was typed, and a line without it names no root: the dial to the
-/// controller stays plain. The binary reads no file here: the gateway's
-/// start does. It refuses the root on a line that names no controller,
-/// under the root's own field.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
@@ -246,14 +428,32 @@ fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
         alone.contains("grand_central_ca_cert_path") && alone.contains("--grand-central-address"),
         "{alone}"
     );
+
+    let mtls = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+        "--grand-central-ca-cert-path",
+        "/etc/smg/controller/ca.crt",
+        "--grand-central-client-cert-path",
+        "/etc/smg/controller/client.crt",
+        "--grand-central-client-key-path",
+        "/etc/smg/controller/client.key",
+    ];
+    let config = router_config(&line(&mtls)).expect("mTLS flags parse and validate");
+    assert_eq!(
+        config.grand_central_client_cert_path.as_deref(),
+        Some("/etc/smg/controller/client.crt")
+    );
+    assert_eq!(
+        config.grand_central_client_key_path.as_deref(),
+        Some("/etc/smg/controller/client.key")
+    );
 }
 
-/// A line that states the address and none of the settings the address's
-/// warning watches is warned of nothing: the command line's own default of
-/// each watched setting is the configuration's. The warning compares with
-/// the configuration's defaults, so a flag whose default moved away from
-/// them would be named at every start under an address, though nobody
-/// typed it.
+/// The warning compares with the configuration's defaults, so a flag whose default moved away from
+/// them would be named at every start under an address, though nobody typed it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
@@ -271,9 +471,6 @@ fn a_line_that_states_the_address_alone_is_warned_of_no_setting() {
     );
 }
 
-/// Holds the routing part of a command line to the document its whole
-/// configuration means. A field the document reads and the routing part
-/// does not carry fails here.
 fn one_routing_part(argv: &[String], whole: &Converted) -> Result<(), String> {
     if routed(argv)? == *whole {
         Ok(())
@@ -284,7 +481,6 @@ fn one_routing_part(argv: &[String], whole: &Converted) -> Result<(), String> {
     }
 }
 
-/// The corpus's items by file name, in order.
 fn corpus() -> Vec<(String, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/grand_central/tests/corpus");
     let mut items: Vec<(String, String)> = fs::read_dir(&dir)
@@ -307,7 +503,6 @@ fn corpus() -> Vec<(String, String)> {
     items
 }
 
-/// The first fenced block under `heading`, with the word on its fence.
 fn fenced<'a>(item: &'a str, heading: &str) -> (&'a str, &'a str) {
     let section = &item[item.find(heading).expect("the item's heading")..];
     let fence = &section[section.find("```").expect("a fenced block") + 3..];
@@ -318,9 +513,6 @@ fn fenced<'a>(item: &'a str, heading: &str) -> (&'a str, &'a str) {
     )
 }
 
-/// The item's input as the binary's argument list, or `None` for an input
-/// that is no command line (the Python binding's keywords). A launcher's
-/// line and a container's argument list are read under the binary's name.
 fn argv(item: &str) -> Option<Vec<String>> {
     let (word, input) = fenced(item, "## Input");
     if word == "json" {
@@ -339,9 +531,6 @@ fn argv(item: &str) -> Option<Vec<String>> {
             .map(str::to_string)
             .collect()
     };
-    // The program's own words give way to the binary's name: `smg`, the
-    // launcher's `python -m smg.launch_router`, or none in a container's
-    // argument list.
     let program = match words.first().map(String::as_str) {
         Some("smg") => 1,
         Some("python") => 3,
@@ -354,45 +543,27 @@ fn argv(item: &str) -> Option<Vec<String>> {
     )
 }
 
-/// What an item comes to.
 #[derive(Debug, PartialEq)]
 enum Verdict {
-    /// Its configuration converts to its expected document.
     Converts,
-    /// Its input is the Python binding's keywords, which no command line
-    /// parser reads.
     Keywords,
-    /// Its line is the launcher's and holds this spelling, which the binary
-    /// does not take.
     LauncherSpelling(Cow<'static, str>),
-    /// Its configuration is refused, this setting named.
     Refused(&'static str),
-    /// Its configuration converts to a document the controller takes, and
-    /// the item's block says another one.
     AnotherDocument,
 }
 
-/// The items that do not convert to their document, each with why.
 const OTHERS: &[(&str, Verdict)] = &[
     ("20-python-keywords-cache-aware-tuned.md", Verdict::Keywords),
     (
         "21-launcher-second-spellings-sticky.md",
         Verdict::LauncherSpelling(Cow::Borrowed("--eviction-interval-secs")),
     ),
-    // The conversion writes the sticky override's rule in another form than
-    // this item's block. The corpus is the Grand Central crate's. Where the block
-    // comes to say the conversion's document this entry fails, and leaves.
     (
         "22-cli-least-load-sticky-custom-headers.md",
         Verdict::AnotherDocument,
     ),
 ];
 
-/// The items whose document names a stage this build of the controller does
-/// not run yet, with the controller's word for it: the list of its own
-/// corpus test. The list is empty: every item's document validates. A served
-/// controller still refuses the one that writes the uncached credit, by its
-/// own pass.
 const NOT_IN_BUILD: &[(&str, &str)] = &[];
 
 fn verdict(name: &str, item: &str) -> Result<Verdict, String> {
@@ -497,9 +668,8 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
         };
         let mut preset = PolicySpec::preset(name).expect("a preset of this build");
         if name == "manual" {
-            // The command line has one eviction interval, 120 seconds, and
-            // it is the manual policy's sweep. The preset stands for the
-            // configuration's own default of 60.
+            // The command line has one eviction interval, 120 seconds, and it is the manual
+            // policy's sweep. The preset stands for the configuration's own default of 60.
             let rule = preset.sessions.get_mut("manual");
             rule.expect("the manual preset's session rule").sweep_s = 120;
         }
@@ -511,21 +681,16 @@ fn each_policy_name_on_a_bare_command_line_is_its_preset() {
     }
 }
 
-/// What the document makes of a flag under a heading of [`HEADINGS`].
 enum Fate {
-    /// Its value lands in the document, and the controller runs it.
     Lands,
-    /// It is refused, this setting named.
     Refused(&'static str),
-    /// The document is the same with it and without, and why.
     Kept(&'static str),
 }
 
-/// A flag, the command line it is given on, a value off its default, and
-/// what the document makes of it.
 struct Row {
     flag: &'static str,
     context: &'static [&'static str],
+    /// Off the flag's default: a kept row given the default checks nothing.
     values: &'static [&'static str],
     fate: Fate,
 }
@@ -590,7 +755,6 @@ const PAIR: &[&str] = &[
     "http://decode-a:8000",
 ];
 
-/// A pair with a prefill limit, which the queue's own flags ask for.
 const QUEUE: &[&str] = &[
     "--pd-disaggregation",
     "--prefill",
@@ -601,7 +765,6 @@ const QUEUE: &[&str] = &[
     "4",
 ];
 
-/// The headings of `--help` whose flags say how a request is placed.
 const HEADINGS: [&str; 2] = ["Routing Policy", "PD Disaggregation"];
 
 const POOLS: &str = "the pools and their addresses are the gateway's";
@@ -616,8 +779,6 @@ const EPD: &[&str] = &[
     "http://decode-a:8000",
 ];
 
-/// Every flag under [`HEADINGS`]. The default policy is cache_aware, so a
-/// row with no context is read under it.
 const ROUTING_FLAGS: &[Row] = &[
     lands("policy", &[], &["random"]),
     lands("cache-threshold", &[], &["0.5"]),
@@ -717,6 +878,40 @@ const ROUTING_FLAGS: &[Row] = &[
         "it names the root that proves the controller's certificate and moves none of the document",
     ),
     kept(
+        "grand-central-client-cert-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.crt",
+            "--grand-central-client-key-path",
+            "/etc/smg/controller/client.key",
+        ],
+        "it names the client certificate for controller mTLS and moves none of the document",
+    ),
+    kept(
+        "grand-central-client-key-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.key",
+            "--grand-central-client-cert-path",
+            "/etc/smg/controller/client.crt",
+        ],
+        "it names the client key for controller mTLS and moves none of the document",
+    ),
+    kept(
         "print-policy-spec",
         &[],
         &[],
@@ -738,8 +933,6 @@ const ROUTING_FLAGS: &[Row] = &[
     kept("prefill-queue-timeout-secs", QUEUE, &["10"], ADMISSION),
 ];
 
-/// The document of a command line: `context`, then `given`. The outer error
-/// is the binary's own refusal of the line.
 fn document(context: &[&str], given: &[String]) -> Result<Converted, String> {
     let argv: Vec<String> = std::iter::once("smg")
         .chain(context.iter().copied())
@@ -753,10 +946,8 @@ fn document(context: &[&str], given: &[String]) -> Result<Converted, String> {
     Ok(whole)
 }
 
-/// A command line's document, or the setting of it that no document says.
 type Converted = Result<PolicySpec, RoutingSettingsError>;
 
-/// The document a flag's value landed in: one the value moved.
 fn landed<'a>(with: &'a Converted, without: &Converted) -> Result<&'a PolicySpec, String> {
     match with {
         Ok(document) if with != without => Ok(document),
@@ -766,7 +957,6 @@ fn landed<'a>(with: &'a Converted, without: &Converted) -> Result<&'a PolicySpec
 }
 
 impl Row {
-    /// Holds the row against the binary, and says what does not hold.
     fn check(&self) -> Result<(), String> {
         let given: Vec<String> = std::iter::once(format!("--{}", self.flag))
             .chain(self.values.iter().map(|value| (*value).to_string()))
@@ -807,9 +997,6 @@ fn every_routing_flag_lands_is_refused_by_name_or_is_kept_with_its_reason() {
         })
         .filter_map(|arg| arg.get_long())
         .collect();
-    // The input file supplies a document at start-up, and the switch that
-    // checks it needs that file. Their own cases check the loaded document,
-    // the conflict with printing and the check's answers.
     let mut listed: Vec<&str> = ROUTING_FLAGS
         .iter()
         .map(|row| row.flag)
@@ -835,7 +1022,6 @@ fn every_routing_flag_lands_is_refused_by_name_or_is_kept_with_its_reason() {
     );
 }
 
-/// What `--print-policy-spec` answers to a command line.
 fn printed(line: &[&str]) -> PolicySpecPrint {
     let argv: Vec<String> = line.iter().map(|word| (*word).to_string()).collect();
     let (args, prefill_urls, encode_urls) = parsed(&argv).expect("the binary takes the line");
@@ -846,7 +1032,6 @@ fn printed(line: &[&str]) -> PolicySpecPrint {
     args.policy_spec_print(prefill_urls, encode_urls)
 }
 
-/// The document of an answer, read back.
 fn read_back(answer: &PolicySpecPrint) -> PolicySpec {
     let yaml = answer.document().expect("a document");
     serde_yaml::from_str(yaml).expect("the print is a document")
@@ -881,8 +1066,6 @@ fn the_print_option_answers_with_the_document_a_command_line_means() {
         with_flag_limits(PolicySpec::preset("cache_aware").expect("a preset"))
     );
 
-    // The uncached credit beside a hash index: its document prints, and
-    // this gateway's check takes it.
     let credited = printed(&[
         "smg",
         "--cache-index",
@@ -899,7 +1082,6 @@ fn the_print_option_answers_with_the_document_a_command_line_means() {
     );
 }
 
-/// Whether `sentence` is one line that begins with `head` and says more.
 fn is_one_sentence_headed(sentence: &str, head: &str) -> bool {
     sentence
         .strip_prefix(head)
@@ -908,10 +1090,6 @@ fn is_one_sentence_headed(sentence: &str, head: &str) -> bool {
 
 #[test]
 fn the_print_option_says_a_refusal_in_one_sentence() {
-    // A setting no document says: no document, and one sentence with the
-    // setting by its name at the head. The words behind the head are the
-    // Grand Central crate's, and no case of the gateway holds them. The
-    // document has no rank policy, so the minimum-tokens scheduler has none.
     let ranked = printed(&[
         "smg",
         "--dp-minimum-tokens-scheduler",
@@ -928,7 +1106,6 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
         "{ranked:?}"
     );
 
-    // A line the binary itself refuses: the configuration's own sentence.
     let mut line = vec!["smg"];
     line.extend_from_slice(PAIR);
     line.extend_from_slice(&["--decode-policy", "bucket", "--print-policy-spec"]);
@@ -942,9 +1119,9 @@ fn the_print_option_says_a_refusal_in_one_sentence() {
     );
 }
 
-/// A policy that compares two workers prints its document with one worker
-/// URL or none: no rule counts the worker URLs a line gives, since a URL
-/// registers one worker per data-parallel rank of its engine.
+/// A policy that compares two workers prints its document with one worker URL or none: no rule
+/// counts the worker URLs a line gives, since a URL registers one worker per data-parallel rank of
+/// its engine.
 #[test]
 fn the_print_counts_no_worker_urls_under_power_of_two() {
     let alone = printed(&["smg", "--policy", "power_of_two", "--print-policy-spec"]);
@@ -958,7 +1135,6 @@ fn the_print_counts_no_worker_urls_under_power_of_two() {
 
 #[test]
 fn the_print_checks_its_document_as_the_gateway_checks_one_it_hosts() {
-    // The tenant header is the gateway's own: it is denied to the view.
     let tenant = printed(&[
         "smg",
         "--policy",
@@ -976,12 +1152,87 @@ fn the_print_checks_its_document_as_the_gateway_checks_one_it_hosts() {
     );
 }
 
-/// A start reads its connection mode off the worker addresses. Over gRPC
-/// or ZMQ a pair mode of one router binds no single request, so the
-/// start's document is the pair's alone. Under the sticky override, beside
-/// a prefill under `consistent_hashing`, the pair's rule names the decode
-/// side. The gateway's check of a document it hosts takes the start's
-/// document over each connection mode.
+#[test]
+fn the_print_refuses_a_line_that_leaves_a_family_out() {
+    let mut over = vec!["smg"];
+    over.extend_from_slice(PAIR);
+    over.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "x-k7",
+        "--print-policy-spec",
+    ]);
+    let nine = printed(&over);
+    assert!(nine.document().is_some(), "{nine:?}");
+    assert!(
+        nine.refusal().is_some_and(|said| {
+            said.contains("the policy spec these flags mean")
+                && said.contains("single (")
+                && said.contains("a spec names eight sources of its key at most")
+                && said.contains("a start under `--grand-central on` answers each such request 501")
+                && !said.contains(". ")
+        }),
+        "{nine:?}"
+    );
+
+    let mut clash = vec!["smg"];
+    clash.extend_from_slice(PAIR);
+    clash.extend_from_slice(&[
+        "--prefill-policy",
+        "prefix_hash",
+        "--decode-policy",
+        "least_load",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "--print-policy-spec",
+    ]);
+    let two_lists = printed(&clash);
+    assert!(two_lists.document().is_some(), "{two_lists:?}");
+    assert!(
+        two_lists.refusal().is_some_and(|said| {
+            said.contains("single (")
+                && said.contains("the two sides read two lists of key sources and a spec names one")
+        }),
+        "{two_lists:?}"
+    );
+
+    let mut fits = vec!["smg"];
+    fits.extend_from_slice(PAIR);
+    fits.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "--print-policy-spec",
+    ]);
+    let eight = printed(&fits);
+    assert_eq!(eight.refusal(), None, "{eight:?}");
+    assert_eq!(read_back(&eight).bindings.len(), 2);
+}
+
 #[test]
 fn a_start_takes_a_mixed_pairs_document_over_each_connection_mode() {
     for (prefill, decode, bindings) in [
@@ -1018,8 +1269,6 @@ fn a_start_takes_a_mixed_pairs_document_over_each_connection_mode() {
 
 #[test]
 fn the_print_does_not_read_the_stores_flags() {
-    // A start refuses this line for its store, which has no address. The
-    // print does not read the store's flags.
     let answer = printed(&[
         "smg",
         "--history-backend",
@@ -1032,9 +1281,6 @@ fn the_print_does_not_read_the_stores_flags() {
 
 #[test]
 fn the_print_refuses_its_part_of_a_line_as_a_start_refuses_it() {
-    // A start refuses each line for a field of the routing part: a discovery
-    // setting, or the tenant header's name. The print reads those fields, so
-    // its refusal is the start's own sentence.
     let lines: [&[&str]; 4] = [
         &["smg", "--service-discovery"],
         &[
@@ -1057,10 +1303,6 @@ fn the_print_refuses_its_part_of_a_line_as_a_start_refuses_it() {
     }
 }
 
-/// A document's caps are read from three options: the priority scheduler's
-/// default class, its file, and the trust of the tenant header. The routing
-/// part carries the three, so the print answers with the caps that a start's
-/// document takes.
 #[test]
 fn the_print_holds_the_caps_that_a_starts_document_takes() {
     let file = tempfile::NamedTempFile::new().expect("a scheduler file");
@@ -1099,10 +1341,7 @@ fn the_print_holds_the_caps_that_a_starts_document_takes() {
     assert_eq!(caps, said);
 }
 
-/// The reader of `--policy-spec` takes a file of 131,072 bytes at the
-/// most. A print that is larger could not be read back, so it is refused
-/// in one line that says its size and that bound. The scheduler's file
-/// here names 4,000 tenants, each an entry under `tenants`.
+/// The reader of `--policy-spec` takes a file of 131,072 bytes at the most.
 #[test]
 fn the_print_refuses_a_spec_larger_than_the_reader_takes() {
     use std::fmt::Write as _;
@@ -1133,11 +1372,6 @@ fn the_print_refuses_a_spec_larger_than_the_reader_takes() {
     );
 }
 
-/// A document without the caps is not the one that a line means. Where the
-/// scheduler's file or its default class cannot be read, the print answers
-/// with no document and names the setting, as a start under the scheduler
-/// refuses the line. A start without the scheduler takes the line: it warns
-/// and builds its document with no cap.
 #[test]
 fn the_print_refuses_a_line_whose_scheduler_settings_cannot_be_read() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -1175,13 +1409,6 @@ fn the_print_refuses_a_line_whose_scheduler_settings_cannot_be_read() {
     }
 }
 
-/// The connection mode is no flag: a start reads it off the worker
-/// addresses, and a pair's document follows it. Over HTTP the document
-/// binds a single request behind the pair, and over gRPC and over ZMQ it
-/// plans the pair alone. Where the two sides' addresses differ, the first
-/// that names gRPC or ZMQ decides the mode. The routing part reads the mode
-/// off the same addresses, so the print answers with the document a start
-/// hosts with the engine on.
 #[test]
 fn the_print_reads_the_connection_mode_off_the_addresses_as_a_start_does() {
     use ConnectionMode::{Grpc, Http, Zmq};
@@ -1263,7 +1490,6 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
             .collect()
     };
 
-    // Default invocation leaves Gateway API disabled with zero requirements.
     let default_cfg = router_config(&argv(&[])).expect("default RouterConfig validates");
     assert!(!default_cfg.gateway_api.enabled);
     assert_eq!(
@@ -1277,7 +1503,6 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
     assert!(!default_cfg.gateway_api.watch_secrets);
     assert!(!default_cfg.gateway_api.watch_backend_tls);
 
-    // Full opt-in invocation via `launch` subcommand flows through CommandLine::split + clap + ConfigValidator.
     let enabled_cfg = router_config(&argv(&[
         "launch",
         "--gateway-api",
@@ -1336,7 +1561,6 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
         Some("ml-serving/smg-router:30000")
     );
 
-    // Invalid `--gateway-endpoint-picker` fails `ConfigValidator` through the real CLI path.
     let bad_epp_err = router_config(&argv(&[
         "--gateway-api",
         "--gateway-name",
@@ -1352,7 +1576,6 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
         "{bad_epp_err}"
     );
 
-    // Invalid `--gateway-address` fails `ConfigValidator` through the real CLI path.
     let bad_addr_err = router_config(&argv(&[
         "--gateway-api",
         "--gateway-name",
@@ -1368,7 +1591,6 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
         "{bad_addr_err}"
     );
 
-    // Missing `--admin-port` fails `ConfigValidator` through the real CLI path.
     let err = router_config(&argv(&[
         "--gateway-api",
         "--gateway-name",
@@ -1377,7 +1599,6 @@ fn gateway_api_cli_flags_parse_and_flow_into_validated_router_config() {
     .expect_err("ConfigValidator rejects unisolated gateway-api mode");
     assert!(err.contains("--admin-port"), "{err}");
 
-    // Missing `--gateway-name` fails `ConfigValidator` through the real CLI path.
     let err = router_config(&argv(&["--gateway-api", "--admin-port", "9001"]))
         .expect_err("ConfigValidator rejects missing --gateway-name");
     assert!(err.contains("--gateway-name"), "{err}");
@@ -1392,8 +1613,6 @@ fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
             .collect()
     };
 
-    // Bare `--tls-client-ca-paths` with no value must fail CLI parsing rather
-    // than silently disabling inbound mTLS.
     assert!(
         parsed(&argv(&["--tls-client-ca-paths"])).is_err(),
         "empty --tls-client-ca-paths must be rejected"
@@ -1414,7 +1633,6 @@ fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
         "empty --tls-client-ca-paths before another flag must be rejected"
     );
 
-    // Absent flag keeps ordinary HTTPS valid with an empty path list.
     let (absent, _, _) = parsed(&argv(&[
         "--tls-cert-path",
         "server.crt",
@@ -1424,7 +1642,6 @@ fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
     .expect("HTTPS without --tls-client-ca-paths parses");
     assert!(absent.integrations.tls_client_ca_paths.is_empty());
 
-    // Multi-value and repeated flags both compose in order.
     let (repeated, _, _) = parsed(&argv(&[
         "--tls-client-ca-paths",
         "/ca/a.pem",
@@ -1441,4 +1658,128 @@ fn tls_client_ca_paths_rejects_empty_flag_and_accepts_repeated_paths() {
             "/ca/c.pem".to_string(),
         ]
     );
+}
+
+#[test]
+fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
+    use std::time::Duration;
+
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig as WorkerBreaker;
+
+    let argv = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let stock = router_config(&argv(&[])).expect("stock gateway parses");
+    assert_eq!(
+        stock.registration_settings().circuit_breaker,
+        WorkerBreaker::default(),
+        "stock CLI breaker settings must equal the worker crate default"
+    );
+    assert_eq!(
+        stock.registration_settings().circuit_breaker,
+        WorkerBreaker {
+            failure_threshold: 10,
+            success_threshold: 3,
+            timeout_duration: Duration::from_secs(60),
+            window_duration: Duration::from_secs(120),
+        }
+    );
+
+    let overridden = router_config(&argv(&[
+        "--cb-failure-threshold",
+        "7",
+        "--cb-success-threshold",
+        "4",
+        "--cb-timeout-duration-secs",
+        "45",
+        "--cb-window-duration-secs",
+        "90",
+    ]))
+    .expect("overridden breaker flags parse");
+    assert_eq!(
+        overridden.registration_settings().circuit_breaker,
+        WorkerBreaker {
+            failure_threshold: 7,
+            success_threshold: 4,
+            timeout_duration: Duration::from_secs(45),
+            window_duration: Duration::from_secs(90),
+        }
+    );
+
+    let disabled =
+        router_config(&argv(&["--disable-circuit-breaker"])).expect("disabled breaker flag parses");
+    let registration = disabled.registration_settings();
+    assert!(!registration.circuit_breaker_enabled);
+    assert_eq!(registration.circuit_breaker.failure_threshold, u32::MAX);
+}
+
+#[test]
+fn stock_cli_health_defaults_match_worker_crate_and_flags_override() {
+    use smg_worker::worker::HealthCheckConfig as WorkerHealth;
+
+    let argv = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let stock = router_config(&argv(&[])).expect("stock gateway parses");
+    let stock_registration = stock.registration_settings();
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth::default(),
+        "stock CLI health settings must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health_check_timeout_secs,
+        WorkerHealth::default().timeout_secs,
+        "stock CLI health_check_timeout_secs must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth {
+            timeout_secs: 5,
+            check_interval_secs: 60,
+            success_threshold: 2,
+            failure_threshold: 3,
+            disable_health_check: false,
+            drain_settle_secs: 5,
+        }
+    );
+
+    let overridden = router_config(&argv(&[
+        "--health-check-timeout-secs",
+        "12",
+        "--health-check-interval-secs",
+        "45",
+        "--health-success-threshold",
+        "4",
+        "--health-failure-threshold",
+        "7",
+        "--drain-settle-secs",
+        "9",
+    ]))
+    .expect("overridden health flags parse");
+    let overridden_registration = overridden.registration_settings();
+    assert_eq!(overridden_registration.health_check_timeout_secs, 12);
+    assert_eq!(
+        overridden_registration.health,
+        WorkerHealth {
+            timeout_secs: 12,
+            check_interval_secs: 45,
+            success_threshold: 4,
+            failure_threshold: 7,
+            disable_health_check: false,
+            drain_settle_secs: 9,
+        }
+    );
+
+    let disabled =
+        router_config(&argv(&["--disable-health-check"])).expect("disabled health flag parses");
+    assert!(disabled.registration_settings().health.disable_health_check);
 }

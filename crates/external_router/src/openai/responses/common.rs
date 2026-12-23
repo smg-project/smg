@@ -1,5 +1,3 @@
-//! Shared SSE parsing for response streaming and persistence.
-
 use std::borrow::Cow;
 
 use serde_json::Value;
@@ -11,7 +9,6 @@ pub(crate) fn extract_output_index(value: &Value) -> Option<usize> {
     value.get("output_index")?.as_u64().map(|v| v as usize)
 }
 
-/// Prefer the SSE event name to JSON `type`. Default to an empty string.
 #[inline]
 pub(crate) fn get_event_type<'a>(event_name: Option<&'a str>, parsed: &'a Value) -> &'a str {
     event_name
@@ -19,19 +16,16 @@ pub(crate) fn get_event_type<'a>(event_name: Option<&'a str>, parsed: &'a Value)
         .unwrap_or("")
 }
 
-/// A chunk may split a UTF-8 character or CRLF pair. Carry incomplete UTF-8 across chunks
-/// to avoid corrupting relayed and stored text. Replace invalid bytes with U+FFFD.
-/// Hold a trailing `\r` until the next character or EOF to normalize CRLF to LF.
+/// A chunk may split a UTF-8 character or CRLF pair: incomplete UTF-8 carries across chunks,
+/// invalid bytes become U+FFFD, and a trailing `\r` waits for the next character or EOF.
 pub(super) struct ChunkProcessor {
     pending: String,
     carry: Vec<u8>,
     pending_cr: bool,
-    /// Start of the next unread block in `pending`.
     read: usize,
     /// No block delimiter starts in `read..searched`. Resume here to avoid rescanning
     /// a large block on each chunk.
     searched: usize,
-    /// Bytes handed to the search for the end of a block: read by the tests alone.
     #[cfg(test)]
     searched_bytes: usize,
 }
@@ -49,7 +43,6 @@ impl ChunkProcessor {
         }
     }
 
-    /// Compact on new text so the unread tail moves at most once per chunk.
     fn compact(&mut self) {
         if self.read > 0 {
             self.pending.drain(..self.read);
@@ -76,7 +69,6 @@ impl ChunkProcessor {
                 }
                 Err(e) => {
                     let (valid, after) = rest.split_at(e.valid_up_to());
-                    // `valid_up_to` guarantees this prefix is valid UTF-8.
                     self.push_text(std::str::from_utf8(valid).unwrap_or_default());
                     match e.error_len() {
                         None => {
@@ -101,7 +93,6 @@ impl ChunkProcessor {
         let mut s = Cow::Borrowed(s);
         if std::mem::take(&mut self.pending_cr) {
             if s.starts_with('\n') {
-                // `\r` + `\n` split across chunks: the `\r` is dropped.
             } else {
                 self.pending.push('\r');
             }
@@ -128,8 +119,7 @@ impl ChunkProcessor {
         }
     }
 
-    /// Borrow the next complete nonempty block without moving the tail. Release the borrow
-    /// before the next call. Consumed blocks are discarded on compaction.
+    /// The next complete, nonempty event block in the buffer; `None` until a blank line ends one.
     pub fn next_block(&mut self) -> Option<&str> {
         loop {
             let from = self.searched.max(self.read);
@@ -165,9 +155,7 @@ impl ChunkProcessor {
     }
 }
 
-/// [`parse_block`] borrows single-line data and joins multiple data lines into an owned
-/// string. Callers skip empty data, including the empty result for a control block
-/// without data.
+/// Callers skip empty data, including the empty result for a control block without data.
 pub(super) fn parse_sse_block(block: &str) -> (Option<&str>, Cow<'_, str>) {
     match parse_block(block) {
         Some(frame) => {

@@ -1,5 +1,3 @@
-//! An early refusal must hold for every cached split. Passing the look reserves no tokens.
-
 use std::mem::size_of;
 
 use super::*;
@@ -13,7 +11,6 @@ impl Limit {
     }
 }
 
-/// Per-minute budgets without a separate limit on total input.
 fn by_kind(plain: (Option<u32>, Option<u32>), kinds: [Option<u32>; 3]) -> Limit {
     let (requests, tokens) = plain;
     let [output, uncached, cached] = kinds;
@@ -41,7 +38,6 @@ fn ended(limits: &[Limit], word: Charged, counts: (u32, u32, u32), now: u64) {
     true_up(limits, by_kind, word, counts, || now);
 }
 
-/// Admission spend in refusal order (`AMOUNTS`).
 fn spent(limit: &Limit) -> [f64; 6] {
     AMOUNTS.map(|amount| limit.spent_of(NOBODY, amount).expect("an amount it keeps"))
 }
@@ -85,7 +81,6 @@ fn a_decision_charges_its_estimate_as_cached_and_the_rest_as_uncached() {
     assert_eq!(counts.refused, [0, 0, 0, 1, 1, 0]);
 }
 
-/// A reported prompt corrects all three input charges. Output alone leaves them unchanged.
 #[test]
 fn an_end_corrects_each_input_budget_by_what_its_decision_charged() {
     let limits = [by_kind(
@@ -139,21 +134,21 @@ fn a_look_neither_charges_a_tenant_nor_reserves_a_slot() {
         .enforcing(true)];
     let look = |tenant, tokens| look_ahead(&limits, tenant, tokens, MINUTE);
     let one = tenant(1);
-    assert_eq!(look(NOBODY, 101), None);
+    assert_eq!(look(NOBODY, 101), Some(out_of(LimitAmount::InputTokens, 0)));
     assert_eq!(look(one, 101), Some(out_of(LimitAmount::InputTokens, 0)));
     assert_eq!(look(one, 100), None);
-    assert_eq!(limits[0].tally(), ([0, 1, 0, 0, 0], 0));
+    assert_eq!(limits[0].tally(), ([0, 2, 0, 0, 0], 0));
     let charged = judge_estimated(&limits, one, Held::of(60, 0), MINUTE, |_| ());
     assert_eq!(charged, Ok(1));
     assert_eq!(look(one, 60), Some(out_of(LimitAmount::InputTokens, 12)));
     assert_eq!(look(one, 61), None, "the uncached part may lack room");
     assert_eq!(look(tenant(2), 60), None);
     assert_eq!(limits[0].spent(one), Some(60.0));
-    assert_eq!(limits[0].tally(), ([1, 2, 0, 0, 0], 1));
+    assert_eq!(limits[0].tally(), ([1, 3, 0, 0, 0], 1));
 }
 
 #[test]
-fn a_full_table_defers_a_new_tenants_refusal_until_the_estimate() {
+fn a_full_table_inspects_the_overflow_fallback_bucket_before_and_at_the_estimate() {
     use LimitAmount::{InputTokens, UncachedTokens};
 
     let count = u64::try_from(TENANTS).expect("a count that fits");
@@ -176,28 +171,34 @@ fn a_full_table_defers_a_new_tenants_refusal_until_the_estimate() {
         let mut limits = [by_tenant, shared];
         for (who, tokens, early) in [
             (new, 60, None),
-            (new, 50, None),
-            (NOBODY, 60, Some(out_of(InputTokens, 12))),
+            (new, 50, Some(out_of(InputTokens, 6))),
+            (NOBODY, 60, None),
+            (NOBODY, 50, Some(out_of(InputTokens, 6))),
             (tenant(0), 50, Some(out_of(InputTokens, 6))),
         ] {
             let answer = look_ahead(&limits, who, tokens, MINUTE);
             assert_eq!(answer, early, "{who} asking {tokens}");
         }
-        assert_eq!(limits[1].counted("refused"), 2);
+        assert_eq!(limits[1].counted("refused"), 3);
         let full = judge_estimated(&limits, new, Held::of(60, 0), MINUTE, |_| ());
-        assert_eq!(full, Err(out_of(InputTokens, 12)));
-        assert_eq!(limits[0].counted(result), 0);
+        let expected_full = if enforces {
+            out_of(UncachedTokens, 0)
+        } else {
+            out_of(InputTokens, 12)
+        };
+        assert_eq!(full, Err(expected_full));
+        assert_eq!(limits[0].counted(result), 1);
 
         limits.reverse();
         let [shared, by_tenant] = &limits;
         assert_eq!(look_ahead(&limits, new, 60, MINUTE), None);
-        assert_eq!(shared.counted("refused"), 3);
+        assert_eq!(shared.counted("refused"), 4);
         by_tenant.sweep(MINUTE);
         let judge = |tokens| judge_estimated(&limits, new, Held::of(tokens, 0), MINUTE, |_| ());
         assert_eq!(judge(20), Ok(0b11));
         assert_eq!(judge(60), Err(refusal));
-        assert_eq!(by_tenant.counted(result), 1);
-        assert_eq!(shared.counted("refused"), 4);
+        assert_eq!(by_tenant.counted(result), 2);
+        assert_eq!(shared.counted("refused"), 5);
         assert_eq!(by_tenant.spent(new), Some(20.0));
         assert_eq!(shared.spent(new), Some(80.0));
     }
@@ -264,7 +265,6 @@ fn an_input_budget_refills_from_the_true_prompt_count() {
     assert_eq!(charge(1, MINUTE + one_token), Ok(1));
 }
 
-/// Another request can spend the remaining tokens before the estimate arrives.
 #[test]
 fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
     let limits = [by_kind((None, None), [None, Some(50), None])];
@@ -284,7 +284,6 @@ fn a_request_that_passes_the_look_may_be_refused_by_its_charge() {
 }
 
 /// `Held` caps the estimate at body size, then rounds down by at most 1/32,768 of the body.
-/// Units double from one token for each bit of body size beyond 16.
 #[test]
 fn a_word_keeps_its_cached_part_in_sixteen_bits() {
     assert_eq!(size_of::<Charged>(), 16);
@@ -315,7 +314,6 @@ fn a_word_keeps_its_cached_part_in_sixteen_bits() {
     assert_eq!(no_prompt.cached(), 0);
 }
 
-/// Rounding charges the remainder as costlier uncached input. A reported prompt corrects the split.
 #[test]
 fn a_long_bodys_end_gives_back_to_the_token_what_its_decision_charged() {
     for (tokens, cached) in [(65_536_u32, 65_535_u32), (200_001, 123_457)] {
@@ -338,8 +336,6 @@ fn a_long_bodys_end_gives_back_to_the_token_what_its_decision_charged() {
     }
 }
 
-/// Restore the ticket's cached charge on rebuild. A sized retry has no estimate and owes all
-/// cached tokens in the reported prompt. `Again::Taking` cannot refund uncached tokens.
 #[test]
 fn a_word_made_again_states_the_part_it_is_handed() {
     let limits = [by_kind(
@@ -363,8 +359,6 @@ fn a_word_made_again_states_the_part_it_is_handed() {
     assert_eq!(spent(&limits[0]), [2.0, 160.0, 20.0, 50.0, 150.0, 140.0]);
 }
 
-/// An untrued end reports no usage by kind. Charge unconfirmed input as uncached because a retry
-/// gets no estimate. `Again::Taking` also keeps the cached charge.
 #[test]
 fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     let limits = [by_kind(
@@ -392,7 +386,6 @@ fn a_word_that_ends_untrued_moves_its_estimate_to_the_uncached_budget() {
     assert_eq!(spent(&limits[0]), [3.0, 180.0, 0.0, 180.0, 40.0, 180.0]);
 }
 
-/// Only limits with a cached or uncached budget need the split, even in a mixed list.
 #[test]
 fn a_limit_with_no_input_kind_is_charged_as_it_was() {
     let plain = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);
@@ -552,4 +545,55 @@ fn a_refund_before_the_charge_leaves_both_parts_subject_to_their_limits() {
             );
         }
     }
+}
+
+#[test]
+fn early_fallback_refusal_latches_warning_without_latching_speculative_checks() {
+    let limit = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true);
+    let limits = [limit];
+    assert_eq!(look_ahead(&limits, NOBODY, 100, MINUTE), None);
+    assert!(
+        limits[0].says().is_empty(),
+        "speculative check must not latch no-tenant warning"
+    );
+    assert_eq!(
+        look_ahead(&limits, NOBODY, 101, MINUTE),
+        Some(out_of(LimitAmount::InputTokens, 0))
+    );
+    assert_eq!(
+        limits[0].says(),
+        [Answer::NoTenant],
+        "definitive early refusal on no-tenant fallback must latch warning"
+    );
+
+    let count = u64::try_from(TENANTS).expect("a count that fits");
+    let overflow = tenant(count);
+    let by_tenant = Limit::new(RateLimitBy::Tenant, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0);
+    let shared = Limit::new(RateLimitBy::Admission, None, None, 1.0)
+        .with_kinds([None, Some(120), Some(120), Some(100)], 1.0)
+        .enforcing(true);
+    for number in 0..count {
+        assert_eq!(
+            by_tenant.charge(tenant(number), 1, MINUTE, |_| ()),
+            Answer::Passed
+        );
+    }
+    let limits = [by_tenant, shared];
+    assert_eq!(look_ahead(&limits, overflow, 100, MINUTE), None);
+    assert!(
+        limits[0].says().is_empty(),
+        "speculative check must not latch past-bound warning"
+    );
+    assert_eq!(
+        look_ahead(&limits, overflow, 101, MINUTE),
+        Some(out_of(LimitAmount::InputTokens, 0))
+    );
+    assert_eq!(
+        limits[0].says(),
+        [Answer::PastBound],
+        "definitive early would-refuse on overflow fallback must latch warning"
+    );
 }

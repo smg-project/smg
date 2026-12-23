@@ -1,4 +1,3 @@
-//! Safe wrapper for OpenCV's buffered video capture constructor.
 #![allow(unsafe_code)]
 
 use std::ffi::{c_char, c_void, CStr};
@@ -75,9 +74,8 @@ impl RgbOutputBuffer {
             .ok_or_else(|| {
                 MediaConnectorError::VideoDecode("OpenCV RGB frame byte size overflow".to_string())
             })?;
-        // A growth asks for the amortized capacity first and, where that larger
-        // ask is refused, for what this frame needs: only a refusal of the
-        // needed length ends the decode.
+        // Ask for the amortized capacity first and, if refused, for exactly this frame: only a
+        // refusal of the needed length ends the decode.
         self.data
             .try_reserve(frame_size)
             .or_else(|_| self.data.try_reserve_exact(frame_size))

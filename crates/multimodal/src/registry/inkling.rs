@@ -93,28 +93,8 @@ impl ModelProcessorSpec for InklingSpec {
         }
     }
 
-    /// The family sets no per-request image or audio count of its own: its
-    /// serving engines read both counts as unlimited (the family's processing
-    /// info declares `image: None` for a checkpoint with a vision tower and
-    /// `audio: None` for one with an audio tower), the checkpoint's processor
-    /// config and card bound an image's dimensions and a clip's duration, not
-    /// how many of either, and the context length is the practical bound.
-    /// Both modalities stay declared (an undeclared modality is refused as
-    /// unsupported) without a bound of the spec's, so the effective limit is
-    /// the engine's advertised one, else the deployment's
-    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT` for images and
-    /// `SMG_AUDIO_MAX_COUNT` for audio.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// The family's serving engines read image and audio counts as unlimited; the modalities stay
+    /// declared because an undeclared modality is refused as unsupported.
     fn modality_limits(
         &self,
         metadata: &ModelMetadata,
@@ -187,9 +167,8 @@ impl ModelProcessorSpec for InklingSpec {
                             tokens,
                         )
                         .with_feature_span(0, num_tokens)
-                        // The checkpoint-provided template emits
-                        // `<|content_image|>` immediately before the one soft
-                        // placeholder that this replacement expands.
+                        // The checkpoint-provided template emits `<|content_image|>` immediately
+                        // before the one soft placeholder that this replacement expands.
                         .with_structural_prefix(1)
                     })
                     .collect())
@@ -207,9 +186,8 @@ impl ModelProcessorSpec for InklingSpec {
                             tokens,
                         )
                         .with_feature_span(0, num_tokens)
-                        // The checkpoint-provided template keeps the typed
-                        // audio marker before the soft placeholder and owns
-                        // `<|audio_end|>`.
+                        // The checkpoint-provided template keeps the typed audio marker before the
+                        // soft placeholder and owns `<|audio_end|>`.
                         .with_structural_prefix(1)
                     })
                     .collect())
@@ -349,11 +327,6 @@ mod tests {
         assert_eq!(result.encoder_input.shape(), &[1, 8]);
     }
 
-    /// The family bounds its images by context, not by count: the spec
-    /// declares the modality without a limit of its own (the ten it carried
-    /// was the registry's default for other families, never a count of the
-    /// family's), so a deployment knob is the only router-side bound and
-    /// video stays unsupported.
     #[test]
     fn inkling_declares_images_without_a_count_of_its_own() {
         use crate::registry::ModelRegistryError;
@@ -375,8 +348,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Image, count)])
                 .unwrap_or_else(|error| panic!("{count} images: {error}"));
         }
-        // A deployment's own cap (the flag, else the environment override)
-        // still binds.
         let capped = HashMap::from([(Modality::Image, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Image, 11)], &capped),
@@ -396,11 +367,6 @@ mod tests {
         ));
     }
 
-    /// The family bounds its audio by context and clip length, not by count:
-    /// the spec declares the modality without a limit of its own (the ten it
-    /// carried was a declared default of the same kind as the image ten,
-    /// never a count of the family's), so a deployment's `SMG_AUDIO_MAX_COUNT`
-    /// or the engine's advertised limit is the only router-side bound.
     #[test]
     fn inkling_declares_audio_without_a_count_of_its_own() {
         use crate::registry::ModelRegistryError;
@@ -422,8 +388,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Audio, count)])
                 .unwrap_or_else(|error| panic!("{count} clips: {error}"));
         }
-        // A deployment's own cap (the environment override, or the engine's
-        // advertised limit the gateway passes in) still binds.
         let capped = HashMap::from([(Modality::Audio, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Audio, 11)], &capped),

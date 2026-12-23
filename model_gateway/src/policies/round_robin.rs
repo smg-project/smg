@@ -1,6 +1,3 @@
-//! A shared round-robin counter can pin interleaved candidate sets to subsets of their workers.
-//! Keep a separate rotation for each set, such as each PD cohort's decode partners.
-
 use std::{
     hash::Hasher,
     sync::{
@@ -15,24 +12,16 @@ use smg_worker::identity::basic::Worker;
 
 use super::{get_healthy_worker_indices, LoadBalancingPolicy, SelectWorkerInfo};
 
-/// Health changes can create new sets. Evicting the least recently used set at capacity
-/// bounds rotation memory without limiting fleet size.
 const MAX_TRACKED_SETS: usize = 4096;
 
 #[derive(Debug)]
 struct Rotation {
     next: AtomicUsize,
-    /// The policy's tick when the set was last selected from, for eviction.
     last_used: AtomicU64,
 }
 
-/// For unnamed or narrowed lists, rotate through admitted workers in caller order. Keep that
-/// order and the worker handles stable. A new handle changes the set even at the same URL.
-/// New rotations share an advancing start so membership changes don't favor index zero.
-///
-/// A whole named list rotates by row. An admitted row needs just one worker read at any pool size.
-/// If all rows are admitted, rotation is strict. Otherwise admitted workers keep their turns
-/// and share refused turns evenly through a separate rotation. The order can then vary.
+/// A whole named list rotates by row; unnamed or narrowed lists rotate in caller order and need
+/// stable order and worker handles, since a new handle changes the set even at the same URL.
 #[derive(Debug, Default)]
 pub struct RoundRobinPolicy {
     counters: DashMap<u64, Rotation>,
@@ -49,7 +38,6 @@ impl RoundRobinPolicy {
         }
     }
 
-    /// Hash one address per admitted worker to keep the cost independent of URL length.
     fn set_key(workers: &[Arc<dyn Worker>], healthy: &[usize]) -> u64 {
         let mut hasher = FxHasher::default();
         for &i in healthy {
@@ -58,18 +46,16 @@ impl RoundRobinPolicy {
         hasher.finish()
     }
 
-    /// A snapshot list is immutable, so its address identifies its members in order. A new list
-    /// gets its own rotation while the old one ages out. Reusing a freed worker or list address
-    /// is harmless even if a list inherits a set's rotation.
+    /// A snapshot list is immutable, so its address identifies its members in order; reusing a
+    /// freed worker or list address is harmless.
     fn list_key(list: &Arc<[Arc<dyn Worker>]>) -> u64 {
         let mut hasher = FxHasher::default();
         hasher.write_usize(Arc::as_ptr(list).addr());
         hasher.finish()
     }
 
-    /// Only misses can evict, so count age in misses to avoid a shared counter write on hits.
-    /// Only misses at capacity scan for eviction. `last_used` must never move backwards when
-    /// selections finish out of order.
+    /// Age counts in misses to avoid a shared counter write on hits. `last_used` must never move
+    /// backwards when selections finish out of order.
     fn advance(&self, key: u64) -> usize {
         if let Some(rotation) = self.counters.get(&key) {
             rotation
@@ -90,7 +76,6 @@ impl RoundRobinPolicy {
             }
         }
         // Only the inserter advances the shared start so races on one set don't skip starts.
-        // Refresh `last_used` even if another request inserted the rotation.
         let rotation = self.counters.entry(key).or_insert_with(|| Rotation {
             next: AtomicUsize::new(self.next_start.fetch_add(1, Ordering::Relaxed)),
             last_used: AtomicU64::new(now),

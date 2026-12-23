@@ -1,28 +1,5 @@
-//! Muse Spark: a turn of messages, each addressed to a recipient. The template opens the turn
-//! with `<|start|>assistant` and writes every message as ` to=RECIPIENT<|message|>`, its body,
-//! and `<|eom|>` (another message follows) or `<|eot|>` (the turn ends): the thought is the
-//! message to `self`, the answer the message to `user`, an update before or between calls the
-//! message to `commentary`, and a call the message to the tool, whose body is one
-//! `<atem:function_calls>` block holding `<atem:invoke name="…">` with one
-//! `<atem:parameter name="…">` tag per argument, a string as it is and every other value as JSON.
-//! Parallel calls are consecutive messages. As the checkpoint's template renders it for
-//! `meta-models/Muse-Spark-Open-816B-A42B`:
-//!
-//! ```text
-//!  to=self<|message|>The user asks about Paris.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>
-//! <atem:invoke name="get_weather">
-//! <atem:parameter name="city">Paris</atem:parameter>
-//! </atem:invoke>
-//! </atem:function_calls><|eot|>
-//! ```
-//!
-//! The checkpoint's `tokenizer_config.json` declares the same reading as a response template,
-//! and the table spells it: the text between the messages (the headers, the block around a call,
-//! `<|start|>assistant`) is framing the template drops, a call is a call given as data
-//! ([`CallSyntax::Shaped`]) whose header names the tool, and the layout the tags write is what
-//! the chat template renders.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Muse Spark: a turn of messages, each written as ` to=RECIPIENT<|message|>`, its body, and
+//! `<|eom|>` or `<|eot|>`; the text between the messages is framing the template drops.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -35,7 +12,6 @@ use crate::{
 /// The most bytes a call's header holds undecided, the matcher's own default.
 const HOLD_CAP_BYTES: u32 = 8192;
 
-/// The Muse Spark table.
 pub fn muse_spark() -> Format {
     Format::new("muse_spark")
         .terminal("thought", "to=self<|message|>")
@@ -69,11 +45,8 @@ pub fn muse_spark() -> Format {
         .with_layout(layout())
 }
 
-/// A call as the template's reader finds it: after `<atem:invoke`, a header that skips other
-/// attributes and captures the tool's name (`\b[^>]*?\bname="(?P<name>[^"]+)">`); the parameters
-/// as `finditer` finds `<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>(?P<value>.*?)`, each
-/// value up to `</atem:parameter>`, read as JSON where it is JSON and as text otherwise; nothing
-/// before the invoke's close.
+/// Mirrors the template's reader: the header captures `\b[^>]*?\bname="(?P<name>[^"]+)">`, and a
+/// value the tool does not type is read as JSON where it is JSON and as text otherwise.
 fn call_shape() -> CallShape {
     let not_gt = || none_of(">");
     CallShape {
@@ -122,11 +95,6 @@ fn call_shape() -> CallShape {
     }
 }
 
-/// How the chat template writes a turn: a call's message as ` to=NAME<|message|>`, the block's
-/// opener and a newline, the invoke with its name, each parameter on a line of its own, the
-/// invoke's close, then the block's close; `<|eom|>` and the next message's `<|start|>assistant`
-/// between two calls; the thought after a space, closed by `<|eom|>` and followed by the next
-/// message's opener; the answer after a space, ended by the turn's stop.
 fn layout() -> Layout {
     let written = |segments: &[Segment]| Written(segments.into());
     let piece = |text: &str| Segment::Lit(text.into());
@@ -183,9 +151,8 @@ fn none_of(chars: &str) -> Class {
     Class::new(chars.chars().map(|c| (c, c)), true)
 }
 
-/// The characters `\b` reads as a word's in the header and the parameter tags: the ASCII word
-/// characters, which is what stands on either side of the boundaries there (`<atem:invoke` and
-/// `name` on one side, a space, a quote or `>` on the other).
+/// The ASCII word characters, which is what `\b` reads as a word's in the header and the parameter
+/// tags.
 fn word() -> Class {
     Class::new([('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')], false)
 }
@@ -232,11 +199,9 @@ mod tests {
         Declared::of(&tools())
     }
 
-    /// The generation prompt's tail: the user's message and the turn's opener.
     const PROMPT: &str = "<|start|>user<|message|>Weather in Paris?<|eot|><|start|>assistant";
 
-    /// A turn as the template renders it: the thought, an update, and two calls, each in its own
-    /// message, the last one ended by the stop the decoder hides.
+    /// The last message is ended by the stop the decoder hides.
     const OUTPUT: &str = concat!(
         " to=self<|message|>The user asks about Paris.<|eom|>",
         "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
@@ -265,7 +230,6 @@ mod tests {
         run_with(prompt, pieces, EngineFinish::Stop)
     }
 
-    /// The calls as (name, arguments) pairs, the arguments as the JSON value their fragments make.
     fn calls(events: &[Event]) -> Vec<(String, Value)> {
         let mut found: Vec<(String, String)> = Vec::new();
         for event in events {
@@ -327,8 +291,6 @@ mod tests {
             ]
         );
         assert_eq!(tool_calls_finished(&events), 2);
-        // The headers, the block around each call and the next message's opener are the
-        // template's framing, dropped; nothing is malformed.
         assert_eq!(malformed_texts(&events), Vec::<&str>::new());
         let framing = dropped_bytes(&events);
         for piece in [
@@ -412,8 +374,6 @@ mod tests {
 
     #[test]
     fn values_are_typed_by_the_tool_and_read_as_json_otherwise() {
-        // A declared string keeps its text, whatever it looks like; the other declared types
-        // take the JSON the template writes.
         let output = concat!(
             " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n",
             "<atem:parameter name=\"city\">42</atem:parameter>\n",
@@ -431,7 +391,6 @@ mod tests {
                 value!({"city": "42", "days": 3, "metric": true, "options": {"a": 1}})
             )]
         );
-        // A tool the request did not declare: JSON where the text is JSON, text otherwise.
         let output = concat!(
             " to=other<|message|><atem:function_calls>\n<atem:invoke name=\"other\">\n",
             "<atem:parameter name=\"p\">plain words</atem:parameter>\n",
@@ -467,7 +426,6 @@ mod tests {
             [("lookup".to_string(), value!({"q": "x y"}))]
         );
 
-        // No name: the invoke is framing, and the turn goes on to the answer.
         let output = "<atem:invoke id=\"1\">text</atem:invoke> to=user<|message|>Hi";
         let events = run(PROMPT, &[output]);
         assert_eq!(bytes(&events), output);
@@ -496,11 +454,6 @@ mod tests {
         }
     }
 
-    /// The opener written again before any header. Inside the header's hold cap the first one
-    /// opens the call and the others are its header's bytes; past the cap, the openers the cap
-    /// decides are dropped with the block around the call and the first one whose header still
-    /// reaches the name opens it. Fed whole, an opener a delta and a byte a delta, the turn
-    /// reads alike.
     #[test]
     fn openers_written_again_before_a_header_read_alike_in_every_chunking() {
         const OPENER: &str = "<atem:invoke";
@@ -537,8 +490,6 @@ mod tests {
                     "{said}"
                 );
                 assert_eq!(tool_calls_finished(&events), 1, "{said}");
-                // The block's bytes: its opener, each opener that opened no call and the one
-                // that did, the three line ends and its close.
                 assert_eq!(
                     dropped_bytes(&events),
                     [
@@ -557,7 +508,6 @@ mod tests {
 
     #[test]
     fn a_call_cut_by_the_end_of_its_message_or_by_the_stop_closes_with_what_arrived() {
-        // `<|eom|>` before the invoke's close: the call closes there, and the turn goes on.
         let output = concat!(
             " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n",
             "<atem:parameter name=\"city\">Paris</atem:parameter>\n<|eom|>",
@@ -572,7 +522,6 @@ mod tests {
         assert_eq!(content(&events), "Done");
         assert_eq!(tool_calls_finished(&events), 1);
 
-        // The model's stop inside the call: the stop row closes it.
         let output = concat!(
             " to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n",
             "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
@@ -585,7 +534,6 @@ mod tests {
         );
         assert_eq!(tool_calls_finished(&events), 1);
 
-        // Cut for length: still one call, every byte accounted for.
         let events = run_with(PROMPT, &[output], EngineFinish::Length);
         assert_eq!(bytes(&events), output);
         assert_eq!(tool_calls_finished(&events), 1);
@@ -600,7 +548,6 @@ mod tests {
         assert_eq!(malformed_texts(&events), Vec::<&str>::new());
         assert!(dropped_bytes(&events).contains(" junk "));
 
-        // An output with no message at all is dropped whole: nothing reaches the client.
         let events = run(PROMPT, &["unframed text"]);
         assert_eq!(bytes(&events), "unframed text");
         assert_eq!(content(&events), "");
@@ -610,13 +557,6 @@ mod tests {
 
     #[test]
     fn a_text_handed_on_without_its_thought_reads_its_answer_and_calls_in_their_messages() {
-        // Turns as the template renders them, each read twice with no prompt, as two readers in
-        // a row read a whole text: the first takes the thought and hands on its content, the
-        // second reads the answer, an update and the calls of what it was handed. The bytes
-        // handed on are pinned: the header of an answer and of an update, each invoke and the
-        // end of every message but a call's closed whole stand as written, the thought's end
-        // too; a call's own header, its block and the end after the block are text between two
-        // messages, dropped.
         let thought = " to=self<|message|>The user asks about Paris.<|eom|><|start|>assistant";
         let call = concat!(
             "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n",
@@ -625,7 +565,6 @@ mod tests {
             "</atem:invoke>\n</atem:function_calls><|eot|>"
         );
         let paris = ("get_weather".to_string(), value!({"city": "Paris"}));
-        // An invoke up to its close, and whole: what the first reader hands on of a call.
         let cut = concat!(
             "<atem:invoke name=\"get_weather\">\n",
             "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
@@ -661,8 +600,6 @@ mod tests {
                 "It is sunny.",
                 vec![paris.clone()],
             ),
-            // A call cut by the end of its message, an answer behind it: the end handed on
-            // closes the call for the second reader too.
             (
                 thought,
                 format!(" to=get_weather<|message|><atem:function_calls>\n{cut}<|eom|>{done}"),
@@ -702,8 +639,6 @@ mod tests {
             assert_eq!(calls(&events), asked, "{handed:?}");
             assert_eq!(malformed_texts(&events), Vec::<&str>::new(), "{handed:?}");
         }
-        // With the variant that keeps the thought, whichever is made first, every marker of the
-        // frame is shown, the thought's header too.
         let both = [
             muse_spark().without_calls_as_written().without_reasoning(),
             muse_spark().without_reasoning().without_calls_as_written(),
@@ -715,8 +650,6 @@ mod tests {
 
     #[test]
     fn the_prompt_decides_where_the_output_starts() {
-        // An earlier turn's call and a user's quoted markers move nothing: the replay starts
-        // after the last `<|start|>assistant`.
         let prompt = concat!(
             "<|start|>user<|message|>q<|eot|>",
             "<|start|>assistant to=self<|message|>t<|eom|>",
@@ -733,7 +666,6 @@ mod tests {
         assert_eq!(content(&events), "Sunny.");
         assert_eq!(tool_calls_finished(&events), 0);
 
-        // A prompt that opens the thought leaves the output inside it.
         let prompt = format!("{PROMPT} to=self<|message|>");
         assert!(muse_spark().reasoning_open(&prompt));
         let events = run(
@@ -744,7 +676,6 @@ mod tests {
         assert_eq!(reasoning(&events), "Plan.");
         assert_eq!(content(&events), "Hi");
 
-        // A prompt that continues the answer leaves the output in content.
         let prompt = format!("{PROMPT} to=user<|message|>The capital");
         assert!(!muse_spark().reasoning_open(&prompt));
         let events = run(&prompt, &[" is Paris."]);
@@ -752,7 +683,6 @@ mod tests {
         assert!(!events.contains(&Event::ReasoningStart));
     }
 
-    /// The required-call tag's payload for the test's tools.
     fn required_payload(reasoning_open: bool) -> Value {
         muse_spark()
             .grammar_for(
@@ -771,8 +701,6 @@ mod tests {
 
     #[test]
     fn a_forced_call_is_written_as_the_template_writes_a_calls_message() {
-        // Each call is a message of its own: its lead, then the invoke. Between two calls the
-        // template closes one message and opens the next.
         let payload = required_payload(false);
         let calls = &payload["format"]["elements"][0];
         assert_eq!(calls["type"], "tags_with_separator");
@@ -799,7 +727,6 @@ mod tests {
             city.contains("<atem:parameter name=\\\"city\\\">"),
             "the city parameter's tag: {city}"
         );
-        // A named function, and parallel calls off, hold one call.
         let one = muse_spark()
             .grammar_for(
                 &tools(),
@@ -821,7 +748,6 @@ mod tests {
             ]})
         );
         assert_eq!(one["format"]["elements"][1]["stop_after_first"], true);
-        // With the thought left open by the prompt, free text leads the call.
         let open = required_payload(true);
         assert_eq!(open["format"]["elements"][0]["type"], "any_text");
     }
@@ -853,7 +779,6 @@ mod tests {
             .validate()
             .expect("a sound table without the thought");
         assert_eq!(layout().check(&format), Ok(()));
-        // Of the model's two stop tokens only `<|eot|>` is a terminal; `<|eom|>` is not a stop.
         assert!(format.is_stop_token("<|eot|>"));
         assert!(!format.is_stop_token("<|end_of_text|>"));
         assert!(!format.is_stop_token("<|eom|>"));
@@ -861,5 +786,273 @@ mod tests {
             format.replay("<|start|>user<|message|>q<|eot|><|start|>assistant to=self<|message|>x"),
             "<|start|>assistant to=self<|message|>x"
         );
+    }
+
+    #[test]
+    fn past_the_end_emits_framing_text_only_after_eot() {
+        let turn = [
+            " to=self<|message|>Plan.<|eom|>",
+            "<|start|>assistant to=user<|message|>Sunny.<|eot|>",
+        ];
+        let clean = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &turn,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&clean), "Plan.");
+        assert_eq!(content(&clean), "Sunny.");
+
+        let pieces = [
+            turn[0],
+            turn[1],
+            "<|start|>user<|message|>Follow-up",
+            "<|eot|> trailing",
+        ];
+        let dropped = drive_to(
+            &mut Engine::new(muse_spark(), declared()),
+            PROMPT,
+            &pieces,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&dropped), "Plan.");
+        assert_eq!(content(&dropped), "Sunny.");
+
+        let kept = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &pieces,
+            EngineFinish::Length,
+        );
+        assert_eq!(reasoning(&kept), "Plan.");
+        assert_eq!(
+            content(&kept),
+            "Sunny.<|start|>user<|message|>Follow-up<|eot|> trailing"
+        );
+
+        let tool_turn = concat!(
+            " to=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Paris</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let tool_only = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &[tool_turn],
+            EngineFinish::Length,
+        );
+        assert_eq!(
+            calls(&tool_only),
+            vec![("get_weather".to_string(), value!({"city": "Paris"}))]
+        );
+        assert_eq!(content(&tool_only), "");
+
+        let tool_continued = drive_to(
+            &mut Engine::new(muse_spark(), declared()).past_the_end(),
+            PROMPT,
+            &[tool_turn, "trailing"],
+            EngineFinish::Length,
+        );
+        assert_eq!(
+            calls(&tool_continued),
+            vec![("get_weather".to_string(), value!({"city": "Paris"}))]
+        );
+        assert_eq!(content(&tool_continued), "trailing");
+
+        for end_of_text in [
+            vec![" to=user<|message|>Sunny.<|eom|><|end_of_text|>tail"],
+            vec![" to=user<|message|>Sunny.<|eom|><|end_of_", "text|>tail"],
+        ] {
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared()).past_the_end(),
+                PROMPT,
+                &end_of_text,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), "Sunny.tail", "{end_of_text:?}");
+        }
+    }
+
+    #[test]
+    fn past_the_end_ignores_quoted_stop_in_json_answer_at_every_split() {
+        let output = " to=user<|message|>{\"x\":\"<|end_of_text|>\"}<|eom|><|end_of_text|>";
+        let expected = "{\"x\":\"<|end_of_text|>\"}";
+        for split in 0..=output.len() {
+            let pieces = [&output[..split], &output[split..]];
+            let events = drive_to(
+                &mut Engine::new(muse_spark(), declared())
+                    .reads_json_answer()
+                    .past_the_end(),
+                PROMPT,
+                &pieces,
+                EngineFinish::Length,
+            );
+            assert_eq!(content(&events), expected, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn past_the_end_tokenized_json_skips_quoted_eot_id_across_splits() {
+        use crate::{
+            event::Events,
+            input::{Input, TokenSpan},
+            parser::Parser,
+        };
+
+        const EOT: u32 = 200;
+        let tokens: &[(u32, &str)] = &[
+            (1, " to=user"),
+            (2, "<|message|>"),
+            (3, "{\"x\":\""),
+            (EOT, "<|eot|>"),
+            (4, "\"}"),
+            (5, "<|eom|>"),
+            (EOT, "<|eot|>"),
+        ];
+        for split in 0..=tokens.len() {
+            for trailing in [false, true] {
+                let mut engine = Engine::new(muse_spark(), declared())
+                    .reads_json_answer()
+                    .past_the_end()
+                    .with_explicit_stop_ranges();
+                let mut out = Events::new();
+                engine
+                    .feed(
+                        Input::Prompt {
+                            token_ids: &[],
+                            text: PROMPT,
+                        },
+                        &mut out,
+                    )
+                    .expect("prompt");
+
+                let mut offset = 0usize;
+                let mut feed =
+                    |engine: &mut Engine, slice: &[(u32, &str)], out: &mut Events<'static>| {
+                        if slice.is_empty() {
+                            return;
+                        }
+                        let mut text = String::new();
+                        let mut spans = Vec::with_capacity(slice.len());
+                        let mut ids = Vec::with_capacity(slice.len());
+                        for &(id, piece) in slice {
+                            let start = text.len();
+                            text.push_str(piece);
+                            let end = text.len();
+                            if id == EOT {
+                                engine.note_stop_range(offset + start..offset + end);
+                            }
+                            spans.push(TokenSpan {
+                                token_id: id,
+                                start,
+                                end,
+                                continued: false,
+                            });
+                            ids.push(id);
+                        }
+                        offset += text.len();
+                        let mut local = Events::new();
+                        engine
+                            .feed(
+                                Input::Delta {
+                                    token_ids: &ids,
+                                    text: &text,
+                                    spans: &spans,
+                                },
+                                &mut local,
+                            )
+                            .expect("delta");
+                        for event in local.consume() {
+                            out.push(event.into_owned());
+                        }
+                    };
+
+                feed(&mut engine, &tokens[..split], &mut out);
+                feed(&mut engine, &tokens[split..], &mut out);
+                if trailing {
+                    feed(&mut engine, &[(6, "tail")], &mut out);
+                }
+                let mut end = Events::new();
+                engine
+                    .feed(
+                        Input::End {
+                            finish: EngineFinish::Length,
+                        },
+                        &mut end,
+                    )
+                    .expect("end");
+                for event in end.consume() {
+                    out.push(event.into_owned());
+                }
+                let events = out.into_owned().drain();
+                let want = if trailing {
+                    "{\"x\":\"<|eot|>\"}tail"
+                } else {
+                    "{\"x\":\"<|eot|>\"}"
+                };
+                assert_eq!(content(&events), want, "split={split}, trailing={trailing}");
+            }
+        }
+    }
+
+    #[test]
+    fn past_the_end_rejects_malformed_explicit_stop_range_in_json_without_panicking() {
+        use crate::{
+            event::Events,
+            input::{Input, TokenSpan},
+            parser::Parser,
+        };
+
+        let mut engine = Engine::new(crate::formats::plain(), Declared::default())
+            .reads_json_answer()
+            .past_the_end()
+            .with_explicit_stop_ranges();
+        let mut out = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: "",
+                },
+                &mut out,
+            )
+            .expect("prompt");
+        engine.note_stop_range(3..4);
+        let text = "{\"é\":0}";
+        let spans = [TokenSpan {
+            token_id: 1,
+            start: 0,
+            end: text.len(),
+            continued: false,
+        }];
+        let mut local = Events::new();
+        engine
+            .feed(
+                Input::Delta {
+                    token_ids: &[1],
+                    text,
+                    spans: &spans,
+                },
+                &mut local,
+            )
+            .expect("malformed explicit range must not panic");
+        for event in local.consume() {
+            out.push(event.into_owned());
+        }
+        let mut end = Events::new();
+        engine
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Length,
+                },
+                &mut end,
+            )
+            .expect("end");
+        for event in end.consume() {
+            out.push(event.into_owned());
+        }
+        let events = out.into_owned().drain();
+        assert_eq!(content(&events), text);
     }
 }

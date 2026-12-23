@@ -1,15 +1,3 @@
-//! The answers a test's mock engine gives to the calls it does not script.
-//!
-//! A mock engine owns one or two RPCs of its proto's service and used to
-//! spell the rest by hand, eleven or twelve methods per mock. Each proto has
-//! one answer trait here with a default per RPC and one service wrapper whose
-//! single implementation of the generated service trait hands every call to
-//! the answers, so a mock writes only the methods its test scripts. The
-//! defaults are what every mock answered before it shared them: on the
-//! TokenSpeed proto a mock answers nothing it does not script; on the vLLM
-//! proto it is healthy, aborts, flushes and reports default info, and answers
-//! nothing else.
-
 use std::pin::Pin;
 
 use futures::Stream;
@@ -20,26 +8,18 @@ use tonic::{Request, Response, Status};
 use ts::token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerServer};
 use vllm::vllm_engine_server::{VllmEngine, VllmEngineServer};
 
-/// A mock's generate stream on the TokenSpeed proto.
 pub type TokenSpeedGenerateStream =
     Pin<Box<dyn Stream<Item = Result<ts::GenerateResponse, Status>> + Send>>;
-/// A mock's generate stream on the vLLM proto.
 pub type VllmGenerateStream =
     Pin<Box<dyn Stream<Item = Result<vllm::GenerateResponse, Status>> + Send>>;
-/// A mock's KV-event stream, the same on every proto.
 pub type KvEventStream = Pin<Box<dyn Stream<Item = Result<common::KvEventBatch, Status>> + Send>>;
-/// A mock's tokenizer stream, the same on every proto.
 pub type TokenizerStream =
     Pin<Box<dyn Stream<Item = Result<common::GetTokenizerChunk, Status>> + Send>>;
 
-/// The status of a call the mock does not script.
 fn unscripted(rpc: &str) -> Status {
     Status::unimplemented(format!("{rpc} is not scripted by this mock engine"))
 }
 
-/// A mock engine's answers on the TokenSpeed scheduler proto. Every method
-/// has a default that answers `UNIMPLEMENTED`, so a mock implements the calls
-/// its test scripts; [`TokenSpeedService`] serves the answers.
 #[tonic::async_trait]
 pub trait TokenSpeedAnswers: Send + Sync + 'static {
     async fn generate(
@@ -119,7 +99,6 @@ pub trait TokenSpeedAnswers: Send + Sync + 'static {
         Err(unscripted("get_tokenizer"))
     }
 
-    /// The tonic server over these answers.
     fn into_server(self) -> TokenSpeedSchedulerServer<TokenSpeedService<Self>>
     where
         Self: Sized,
@@ -128,7 +107,6 @@ pub trait TokenSpeedAnswers: Send + Sync + 'static {
     }
 }
 
-/// The TokenSpeed scheduler service over a mock's answers.
 pub struct TokenSpeedService<A>(A);
 
 #[tonic::async_trait]
@@ -215,9 +193,6 @@ impl<A: TokenSpeedAnswers> TokenSpeedScheduler for TokenSpeedService<A> {
     }
 }
 
-/// A mock engine's answers on the vLLM engine proto. The defaults are a
-/// healthy engine that aborts, flushes and reports default info, and answers
-/// `UNIMPLEMENTED` to everything else; [`VllmService`] serves the answers.
 #[tonic::async_trait]
 pub trait VllmAnswers: Send + Sync + 'static {
     async fn generate(
@@ -307,7 +282,6 @@ pub trait VllmAnswers: Send + Sync + 'static {
         Err(unscripted("subscribe_kv_events"))
     }
 
-    /// The tonic server over these answers.
     fn into_server(self) -> VllmEngineServer<VllmService<Self>>
     where
         Self: Sized,
@@ -316,7 +290,6 @@ pub trait VllmAnswers: Send + Sync + 'static {
     }
 }
 
-/// The vLLM engine service over a mock's answers.
 pub struct VllmService<A>(A);
 
 #[tonic::async_trait]

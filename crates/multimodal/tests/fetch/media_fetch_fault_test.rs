@@ -1,8 +1,3 @@
-//! Whose fault a media fetch failure is, as the connector reads it off a live
-//! fetch: the request's own for a host that cannot be resolved or refuses the
-//! connection, a 4xx, or a body that is not the media it claims to be; the
-//! host's for now for a 5xx, a transfer that breaks before the last byte, or
-//! a fetch that runs out of its budget.
 #![allow(clippy::expect_used)]
 
 use std::{
@@ -18,10 +13,6 @@ use llm_multimodal::{
 
 use crate::common;
 
-/// One HTTP/1.1 answer for the first connection, after `header_delay`:
-/// `status` with `body` under `content_type`, declared as `declared` bytes
-/// long (more than `body` breaks the transfer), then the connection closes.
-/// Returns the URL to fetch.
 fn serve_once(
     status: &'static str,
     content_type: &'static str,
@@ -46,11 +37,7 @@ fn serve_once(
     format!("http://127.0.0.1:{port}/picture.png")
 }
 
-/// The connector's reading of fetching `url` as an image under
-/// `fetch_timeout`, with the error's words.
 async fn fault_of(url: String, fetch_timeout: Duration) -> (MediaFault, String) {
-    // The origins of these tests are on loopback, which the address policy
-    // refuses unless private media hosts are allowed.
     let connector = MediaConnector::new(
         common::http_client_builder().no_proxy(),
         MediaConnectorConfig {
@@ -100,14 +87,25 @@ async fn a_host_that_refuses_the_connection_is_the_requests_fault() {
     assert_eq!(fault, MediaFault::Client, "{message}");
 }
 
-/// The refused-connection case's address: refused at once, and held, so no
-/// other test's one-shot server can take the port while the case runs.
+#[test]
+fn the_refused_address_holds_a_port_a_listener_may_bind_beside() {
+    let refused = common::RefusedAddress::reserve();
+    let socket = tokio::net::TcpSocket::new_v4().expect("a TCP socket");
+    socket.set_reuseaddr(true).expect("address reuse");
+    socket.bind(refused.addr()).expect(
+        "only a port a bind owns takes this: a dial never picks such a port as its own source",
+    );
+}
+
 #[test]
 fn the_refused_address_refuses_connections_and_keeps_its_port() {
     let refused = common::RefusedAddress::reserve();
     let error = TcpStream::connect(refused.addr()).expect_err("nothing answers there");
     assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-    let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
+    let taken = tokio::net::TcpSocket::new_v4()
+        .expect("a TCP socket")
+        .bind(refused.addr())
+        .expect_err("the port is held");
     assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
     assert_eq!(refused.addr().port(), refused.port());
 }

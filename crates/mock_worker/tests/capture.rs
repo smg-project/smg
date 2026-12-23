@@ -1,8 +1,3 @@
-//! `--capture` writes every gRPC `Generate` request a worker receives to a
-//! file, one JSON object per line, before the worker sends any frame. These
-//! tests serve the real TokenSpeed service on a free port and drive it with
-//! the gateway's own client.
-
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,7 +19,6 @@ use ts::generate_response::Response as GenResp;
 mod common;
 use common::{generate, start};
 
-/// A canned worker that captures to `capture` when it is set.
 fn config(capture: Option<PathBuf>) -> Config {
     Config {
         host: "127.0.0.1".to_string(),
@@ -49,7 +43,6 @@ fn config(capture: Option<PathBuf>) -> Config {
     }
 }
 
-/// A streamed request with every sampling field unset.
 fn request(request_id: &str, input_ids: &[u32], text: &str) -> ts::GenerateRequest {
     ts::GenerateRequest {
         request_id: request_id.to_string(),
@@ -63,7 +56,6 @@ fn request(request_id: &str, input_ids: &[u32], text: &str) -> ts::GenerateReque
     }
 }
 
-/// The capture file's lines, each parsed as JSON.
 fn captured(path: &Path) -> anyhow::Result<Vec<Value>> {
     let text = std::fs::read_to_string(path).context("read the capture file")?;
     assert!(
@@ -83,7 +75,6 @@ async fn writes_one_line_per_request_in_order() {
         .await
         .expect("the worker starts");
 
-    // A newline inside the text must not split the line; ids span the u32 range.
     let sent: [(&str, Vec<u32>, &str, bool); 3] = [
         (
             "first",
@@ -115,18 +106,12 @@ async fn writes_one_line_per_request_in_order() {
     }
 }
 
-/// The line is in the file once the client holds the response stream,
-/// before it reads a frame. The realistic engine's slow decode step holds the
-/// first frame back by 200 ms, so a line written while streaming would be
-/// missing when the file is read.
 #[tokio::test]
 async fn line_is_on_disk_before_the_first_frame() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("generate.jsonl");
     let mut cfg = config(Some(path.clone()));
     cfg.realistic = true;
-    // The linear timing model with a 200 ms decode base holds the first
-    // frame back long enough for the check.
     cfg.engine.timing = TimingModel::Linear {
         prefill_tps: 8000.0,
         decode_base_ms: 200.0,
@@ -152,8 +137,6 @@ async fn line_is_on_disk_before_the_first_frame() {
     stream.mark_completed();
 }
 
-/// With `--capture` on, a canned worker sends exactly the frames it sends
-/// without it.
 #[tokio::test]
 async fn canned_output_is_unchanged_with_capture_on() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -191,8 +174,6 @@ async fn canned_output_is_unchanged_with_capture_on() {
     );
 }
 
-/// An optional the client leaves unset is `null`; a field it sets comes back
-/// as sent, zeros included. Whole lines are compared, so a missing key fails.
 #[tokio::test]
 async fn unset_optionals_are_null_and_set_values_come_back_as_sent() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -232,8 +213,7 @@ async fn unset_optionals_are_null_and_set_values_come_back_as_sent() {
     set.logprob_start_len = Some(0);
     set.top_logprobs_num = 5;
     set.token_ids_logprob = vec![7, 8];
-    // One well-formed media item with its encode room: the wire refuses an
-    // empty items list and a bootstrap info that leaves an item without a room.
+    // The wire refuses an empty items list and a bootstrap info that leaves an item without a room.
     set.mm_inputs = Some(ts::MultimodalInputs {
         items: vec![ts::MultimodalItem {
             modality: smg_grpc_client::common_proto::Modality::Image as i32,
@@ -340,7 +320,6 @@ async fn unset_optionals_are_null_and_set_values_come_back_as_sent() {
     );
 }
 
-/// The constraint is captured as its oneof arm and the string as sent.
 #[tokio::test]
 async fn constraint_is_captured_with_its_kind_and_value() {
     use ts::sampling_params::Constraint;
@@ -351,9 +330,7 @@ async fn constraint_is_captured_with_its_kind_and_value() {
         .await
         .expect("the worker starts");
 
-    /// Builds one arm of the constraint oneof from its value.
     type Arm = fn(String) -> Constraint;
-    // The spaces in the JSON values show they are kept as sent, not re-encoded.
     let cases: [(&str, Arm, &str); 4] = [
         ("regex", Constraint::Regex, "[a-z]+"),
         (
@@ -391,12 +368,9 @@ async fn constraint_is_captured_with_its_kind_and_value() {
     }
 }
 
-/// A capture file that cannot be opened stops the worker instead of letting
-/// it serve requests it cannot record.
 #[tokio::test]
 async fn unopenable_capture_file_stops_the_worker() {
     let dir = tempfile::tempdir().expect("temp dir");
-    // The parent directory does not exist, so the file cannot be created.
     let path = dir.path().join("missing").join("generate.jsonl");
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -407,17 +381,10 @@ async fn unopenable_capture_file_stops_the_worker() {
         .expect("the worker stops instead of serving");
 }
 
-/// The binary checks the capture file before any worker starts: a path that
-/// cannot be opened is a config error (exit 2), not a live process that
-/// serves nothing.
 #[tokio::test]
 async fn unopenable_capture_file_fails_at_startup() {
     let dir = tempfile::tempdir().expect("temp dir");
-    // The parent directory does not exist, so the file cannot be created.
     let path = dir.path().join("missing").join("generate.jsonl");
-    // The port is held to the end of the case by a socket bound and never
-    // listening: no other test of the process draws it, so the last probe
-    // reads no socket of another case. No worker starts here to bind it.
     let held = TcpSocket::new_v4().expect("a TCP socket");
     held.bind("127.0.0.1:0".parse().expect("a loopback address"))
         .expect("a free port");
@@ -452,9 +419,8 @@ async fn unopenable_capture_file_fails_at_startup() {
     drop(held);
 }
 
-/// The same request gives the same bytes. Decoding puts `logit_bias` in a
-/// `HashMap`, whose order changes from one decode to the next, so its keys
-/// must be written in a fixed order.
+/// Decoding puts `logit_bias` in a `HashMap` whose order changes between decodes, so its keys must
+/// be written in a fixed order.
 #[tokio::test]
 async fn the_same_request_gives_byte_identical_lines() {
     let dir = tempfile::tempdir().expect("temp dir");

@@ -1,12 +1,6 @@
-//! The rule for one list whose every worker is over its thresholds: the
-//! steer, the binding's word that sheds, and what the rule leaves alone.
-
 use super::*;
 use crate::document::spec::{FilterStage, HasCapacityParams};
 
-/// A pool over its thresholds on every worker is placed by the profile's
-/// own picker: round robin turns through the three workers, where the
-/// fewest in flight would take worker 1 each time.
 #[test]
 fn an_overloaded_pool_uses_round_robin() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -25,8 +19,6 @@ fn an_overloaded_pool_uses_round_robin() {
     assert_eq!(firsts, [0, 1, 2]);
 }
 
-/// A profile that scores by requests in flight still places by them past
-/// the overload test: the positive control of the case above.
 #[test]
 fn an_overloaded_pool_uses_its_own_scores() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -42,8 +34,6 @@ fn an_overloaded_pool_uses_its_own_scores() {
     }
 }
 
-/// `has-capacity` with `refuse_when_all_overloaded` sheds the same pool as
-/// saturated with no overload block on the binding; written bare, it steers.
 #[test]
 fn a_profile_that_refuses_sheds_a_pool_over_on_every_worker() {
     let mut pool = [over(0, 3), over(1, 1)];
@@ -74,7 +64,6 @@ fn a_profile_that_refuses_sheds_a_pool_over_on_every_worker() {
     }
 }
 
-/// A document that states no binding takes the word of its one profile.
 #[test]
 fn a_document_with_no_binding_takes_its_profiles_refusal() {
     let mut pool = [over(0, 3), over(1, 1)];
@@ -542,8 +531,6 @@ fn an_audit_resolves_overrides_among_the_profiles_of_each_revision() {
     }
 }
 
-/// Rows: each revision's profiles and its `legacy` and pair prefill names, then each shadow's rule.
-/// The host refuses a document that binds an audit's name live, which no operator can write.
 #[cfg(all(
     feature = "in-process",
     feature = "operator",
@@ -567,7 +554,6 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
     let random = profile("has-capacity", "random");
     let refuse = profile(&says(true), "round-robin");
     let steer = profile(&says(false), "round-robin");
-    // `manual` cannot be named on both sides: the sessions rule covers the prefill alone.
     let manual_refuse = profile(&says(true), "manual");
     let manual_steer = profile(&says(false), "manual");
     let revision = |profiles: &[(&str, &String)], [legacy, prefill]: [&str; 2]| {
@@ -576,8 +562,8 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
             .map(|(name, profile)| format!("  {name}: {profile}\n"))
             .collect();
         format!(
-            "apiVersion: smg.policy/v1\ngeneration: 0\nview: {{ headers: [x-session-id] }}\n\
-             sessions:\n  sticky: {{ sticky_header: x-session-id, sides: [prefill] }}\n\
+            "apiVersion: smg.policy/v1\ngeneration: 0\nview: {{ headers: [x-session-id], routing_key: {{ sources: [{{ header: x-session-id }}] }} }}\n\
+             sessions:\n  sticky: {{ sides: [prefill] }}\n\
              profiles:\n{profiles}bindings:\n  - {{ match: {{ model: legacy }}, profile: {legacy} }}\n  \
              - {{ match: {{ model: \"*\" }}, plan: pd-pair, sessions: sticky, override: allowed, \
              profile: {{ prefill: {prefill}, decode: dec }} }}\n"
@@ -688,8 +674,6 @@ fn an_audits_shadow_takes_each_bindings_rule_from_the_audited_revision() {
     }
 }
 
-/// Under the binding's word the same pool is shed as saturated, by the
-/// overload filter's name.
 #[test]
 fn the_same_pool_is_shed_as_saturated_under_the_bindings_word() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -878,7 +862,6 @@ fn strict_capacity_names_overload_in_every_filter_order() {
     }
 }
 
-/// A host's own hard filter that keeps the first row alone.
 #[derive(Debug)]
 struct FirstOnly;
 
@@ -892,9 +875,6 @@ impl Filter for FirstOnly {
     }
 }
 
-/// Under the binding's word a pool is saturated only where the overload veto
-/// alone refuses every worker the other hard filters keep, in every order,
-/// with the veto listed once or again last.
 #[test]
 fn a_shed_is_saturated_only_where_the_overload_veto_alone_refuses_every_worker() {
     let free = |position| {
@@ -977,7 +957,6 @@ fn a_shed_is_saturated_only_where_the_overload_veto_alone_refuses_every_worker()
     }
 }
 
-/// The overload lift leaves the slot check in force in either filter order.
 #[test]
 fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
     let mut pool = [over(0, 4), over(1, 0)];
@@ -1005,9 +984,6 @@ fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
             );
         }
     }
-    // Every worker over its thresholds and none with a slot: the veto
-    // empties the first pass, the later filter empties the second, and
-    // the shed names that filter, not the veto.
     pool[1].health.overloaded = true;
     assert_eq!(
         shed_of(&decide(&engine_filtering(&behind, false), &facts(1), &pool)),
@@ -1015,12 +991,6 @@ fn a_hard_filter_behind_the_veto_does_not_hide_an_all_vetoed_pool() {
     );
 }
 
-/// The law the example above is one instance of: the overload veto is the
-/// one filter that steps aside, so the pool is what the hard filters keep
-/// less the vetoed, or what the hard filters keep when that leaves
-/// nobody. Under every order of three hard filters (one of them the
-/// veto) the steer is the same two workers, fewest in flight first; and
-/// with one usable worker under its thresholds every order picks it.
 #[test]
 fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
     // Usable and over its thresholds: rows 0 and 3. Row 1 is free with no
@@ -1040,7 +1010,6 @@ fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
             assert_eq!(order(&decision), vec![0, 3], "{hard:?}, seed {seed}");
         }
     }
-    // Row 1 gains a slot: one usable worker under its thresholds.
     pool[1].has_capacity = true;
     for hard in HARD_FILTER_ORDERS {
         let filters = [hard[0], hard[1], hard[2], "not-tried"];
@@ -1049,8 +1018,6 @@ fn the_pick_is_the_same_under_every_order_of_the_hard_filters() {
     }
 }
 
-/// Equal counts are one tie, drawn by the decision's seed over the tied
-/// rows alone: a row that holds more is never drawn.
 #[test]
 fn a_tie_is_drawn_by_the_seed_over_the_tied_rows_alone() {
     let engine = by_load(false);
@@ -1064,10 +1031,6 @@ fn a_tie_is_drawn_by_the_seed_over_the_tied_rows_alone() {
     assert!(firsts[0] > 200 && firsts[1] > 200, "{firsts:?}");
 }
 
-/// A worker that is down, draining or behind an open breaker is not
-/// usable: it is never the steer, however few requests it holds. A
-/// doubted worker is the last to be taken, once no worker over its
-/// thresholds alone is left.
 #[test]
 fn a_worker_another_veto_refuses_is_never_the_steer() {
     let engine = engine_of("least_load", false);
@@ -1077,10 +1040,8 @@ fn a_worker_another_veto_refuses_is_never_the_steer() {
     pool[2].health.stalled = true;
     pool[3].health.breaker_open = true;
     assert_eq!(order(&decide(&engine, &facts(1), &pool)), vec![4]);
-    // With no worker over its thresholds alone the doubted one is taken.
     pool[4].health.healthy = false;
     assert_eq!(order(&decide(&engine, &facts(1), &pool)), vec![2]);
-    // With no usable row left the stage that refused them names the shed.
     pool[2].health.healthy = false;
     assert_eq!(
         shed_of(&decide(&engine, &facts(1), &pool)),
@@ -1088,8 +1049,6 @@ fn a_worker_another_veto_refuses_is_never_the_steer() {
     );
 }
 
-/// A worker under its thresholds takes the request by the profile's own
-/// stages: the rule runs only when the overload filter leaves nobody.
 #[test]
 fn a_worker_under_its_thresholds_keeps_the_profiles_own_pick() {
     let engine = engine_of("passthrough", false);
@@ -1098,8 +1057,6 @@ fn a_worker_under_its_thresholds_keeps_the_profiles_own_pick() {
     assert_eq!(order(&decide(&engine, &facts(1), &pool))[0], 1);
 }
 
-/// The retry's tried list does not narrow the steer: a worker an earlier
-/// attempt tried is taken again when it holds the fewest requests.
 #[test]
 fn a_tried_worker_is_taken_again_when_it_holds_the_fewest() {
     let engine = by_load(false);
@@ -1113,9 +1070,6 @@ fn a_tried_worker_is_taken_again_when_it_holds_the_fewest() {
     assert_eq!(order(&decide(&engine, &retry, &pool)), vec![1, 2, 0]);
 }
 
-/// The host's list of workers it just failed to reach stays in the
-/// lifted pass: the steer passes over such a worker while another usable
-/// one stands, whatever it holds, and takes it as the last resort.
 #[test]
 fn a_worker_the_host_failed_to_reach_is_the_steers_last_resort() {
     let engine = by_load(false);
@@ -1140,9 +1094,6 @@ fn a_worker_the_host_failed_to_reach_is_the_steers_last_resort() {
     assert_eq!(steer(&every), vec![1, 2, 0]);
 }
 
-/// Under every preset a retry is steered past the workers its host
-/// failed to reach: three attempts over a pool over on every worker
-/// take its three workers, one each, and each pick says the lifted veto.
 #[test]
 fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -1186,7 +1137,6 @@ fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
         }
         read.push((preset, firsts));
     }
-    // Each attempt takes a worker no earlier attempt failed to reach.
     for (_, firsts) in &mut read {
         firsts.sort_unstable();
     }
@@ -1196,9 +1146,6 @@ fn a_retry_leaves_the_workers_the_host_failed_to_reach() {
     );
 }
 
-/// A steered pick says the veto the rule lifted, the mark a host counts
-/// such picks from. A pick the profile's own stages made says
-/// none, and so does the shed of a binding that sheds.
 #[test]
 fn a_steered_pick_says_the_veto_it_lifted() {
     let engine = by_load(false);
@@ -1213,8 +1160,6 @@ fn a_steered_pick_says_the_veto_it_lifted() {
     assert_eq!(shed.trace().lifted, LiftedVeto::None);
 }
 
-/// A binding the engine does not hold cannot be told to shed: the index
-/// is the validator's own, and a debug build refuses any other.
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "is not built"))]
 fn a_binding_the_engine_does_not_hold_is_refused_in_a_debug_build() {
@@ -1222,8 +1167,6 @@ fn a_binding_the_engine_does_not_hold_is_refused_in_a_debug_build() {
     engine.shed_when_all_vetoed(7);
 }
 
-/// A host's lift puts the decision outside the veto: the filter keeps
-/// every row and the profile's own stages pick.
 #[test]
 fn a_hosts_lift_keeps_the_profiles_own_pick() {
     let engine = engine_of("passthrough", false);
@@ -1242,14 +1185,9 @@ fn a_hosts_lift_keeps_the_profiles_own_pick() {
     assert_eq!(order(&decision)[0], 0, "the first survivor, as listed");
 }
 
-/// A pool a picker draws from ends in the same rule. The rows the draw
-/// names are refused as every other row is, the whole pass keeps nobody
-/// either, and the binding's word answers: the profile's pick, or the
-/// shed.
 #[test]
 fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
     let rows = u32::try_from(DRAW_FROM).expect("a small count") + 4;
-    // The fewest requests in flight stand on the last row.
     let pool: Vec<Candidate> = (0..rows).map(|at| over(at, rows - at)).collect();
     for preset in [
         "random",
@@ -1274,16 +1212,9 @@ fn a_pool_a_picker_draws_from_ends_in_the_same_rule() {
     }
 }
 
-/// A request that names rows ends in the same rule. Under a picker the
-/// rows named join, the draw is asked for such a request: the rows it
-/// names are refused as every other row is, the whole pass keeps nobody
-/// either, and the binding's word answers: the profile's pick, or the
-/// shed.
 #[test]
 fn a_request_that_names_rows_ends_in_the_same_rule() {
     let rows = u32::try_from(DRAW_FROM).expect("a small count") + 4;
-    // The fewest requests in flight stand on the last row; the host
-    // names two others.
     let pool: Vec<Candidate> = (0..rows).map(|at| over(at, rows - at)).collect();
     static HASHES: [u64; 16] = [0; 16];
     let holders = [
@@ -1322,11 +1253,6 @@ fn a_request_that_names_rows_ends_in_the_same_rule() {
     }
 }
 
-/// The word is the binding's and not the profile's: two bindings that
-/// share one profile answer each by its own, over a pool the whole pass
-/// decides and over one a picker draws from. The binding that sheds
-/// stands first and then second, so the place the validator names for
-/// it is read.
 #[test]
 fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
     let sheds = || {
@@ -1354,7 +1280,6 @@ fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
             ("named", "m")
         };
         for rows in [3, drawn] {
-            // The fewest requests in flight stand on the last row.
             let pool: Vec<Candidate> = (0..rows).map(|at| over(at, rows - at)).collect();
             let steered = RequestFacts {
                 model: steers,
@@ -1378,23 +1303,16 @@ fn two_bindings_of_one_profile_answer_each_by_its_own_word() {
     }
 }
 
-/// A shed the veto had no part in is not filtered a second time: a pool
-/// emptied before the veto ran, a decision whose host lifted the veto
-/// itself and a pool with no row over its thresholds cost the one pass
-/// they cost without the rule. A pool with one row over its thresholds
-/// is filtered again, and sheds at the stage behind the veto.
 #[test]
 fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
     let counted = |veto_first: bool| counted(Box::new(NotOverloaded), veto_first);
     let pool = [over(0, 1), over(1, 2)];
-    // Listed ahead of the veto: the veto never ran.
     let (engine, asked) = counted(false);
     assert_eq!(
         shed_of(&decide(&engine, &facts(1), &pool)),
         (ShedReason::NoEndpoints, "refuses")
     );
     assert_eq!(asked.load(Ordering::Relaxed), pool.len());
-    // Listed behind it, under a host's lift: the veto was off already.
     let (engine, asked) = counted(true);
     let lifted = Constraints {
         overload_lifted: true,
@@ -1409,8 +1327,6 @@ fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
     );
     assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, "refuses"));
     assert_eq!(asked.load(Ordering::Relaxed), pool.len());
-    // Listed behind it, with nobody over its thresholds: the veto ran
-    // and refused no row.
     let (engine, asked) = counted(true);
     let mut under = pool;
     for worker in &mut under {
@@ -1421,8 +1337,6 @@ fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
         (ShedReason::NoEndpoints, "refuses")
     );
     assert_eq!(asked.load(Ordering::Relaxed), under.len());
-    // One row over its thresholds: the veto refused it, so the lifted
-    // pass asks the filter behind the veto about both rows.
     let (engine, asked) = counted(true);
     let mut mixed = under;
     mixed[0].health.overloaded = true;
@@ -1433,8 +1347,6 @@ fn a_shed_the_veto_had_no_part_in_costs_one_pass() {
     assert_eq!(asked.load(Ordering::Relaxed), 1 + mixed.len());
 }
 
-/// The by-assignment path (a picker that leaves the placement to its
-/// rule, a request with no key) is steered as the plain path is.
 #[test]
 fn a_request_placed_by_assignment_is_steered_too() {
     let pool = [over(0, 3), over(1, 1), over(2, 2)];
@@ -1442,9 +1354,6 @@ fn a_request_placed_by_assignment_is_steered_too() {
     assert_eq!(order(&decision), vec![1, 2, 0]);
 }
 
-/// The keyed path: a key whose pool is over on every worker goes to the
-/// fewest in flight and the steer pins nothing, so the key's pin stands
-/// for the decision after the pool recovers.
 #[test]
 fn a_keyed_request_is_steered_and_the_steer_pins_nothing() {
     let engine = engine_of("manual", false);
@@ -1484,7 +1393,6 @@ fn a_keyed_request_is_steered_and_the_steer_pins_nothing() {
     assert_eq!(place(&pool, 3_000).0, home, "the pin stands");
 }
 
-/// The first turn alone can coincide with the least loaded compatible encoder.
 #[test]
 fn an_encode_item_rotates_only_among_the_encoders_the_plan_admits() {
     let engine = PolicySpec::epd_presets("round_robin", "round_robin", "round_robin")

@@ -1,7 +1,3 @@
-//! Prompt size selects the `epd` binding. Its canary places the decode and encoder only for
-//! its own header value. The other binding's value leaves the selected binding's profiles in use.
-//! Sharing these cases limits the standalone test to targets that build a controller.
-
 use super::*;
 use crate::{
     config::types::{PolicyConfig, RoutingKeyOverrideConfig},
@@ -28,8 +24,6 @@ const REST_OWN: (usize, usize) = (3, 1);
 
 const REST_CANARY: (usize, usize) = (1, 2);
 
-/// `first` keeps the first eligible worker. Round-robin on decode, encode, both or neither
-/// gives each binding and its canary a distinct pair of worker counts.
 fn canaried_by_size() -> PolicySpec {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"headers":["x-canary"]},
@@ -49,7 +43,6 @@ fn canaried_by_size() -> PolicySpec {
     serde_json::from_str(text).expect("a policy spec")
 }
 
-/// Prompt tokens, `x-canary` value and expected counts of distinct (decodes, encoders).
 const ROWS: [(usize, Option<&str>, (usize, usize)); 6] = [
     (LONG, None, LONG_OWN),
     (LONG, Some("long"), LONG_CANARY),
@@ -59,9 +52,7 @@ const ROWS: [(usize, Option<&str>, (usize, usize)); 6] = [
     (LONG - 1, Some("long"), REST_OWN),
 ];
 
-/// Six placements cover both round-robin cycles. Limit the count because local placement
-/// does not yield to the timeout. With `by_controller`, count only placements made by the
-/// controller from the prompt size and headers sent by the gateway.
+/// Limit the count because local placement does not yield to the timeout.
 async fn each_row_is_decided_by_its_own_binding(stage: &WorkerSelectionStage, by_controller: bool) {
     const ASKS: (usize, usize) = (6, 24);
     for (tokens, carried, stands) in ROWS {

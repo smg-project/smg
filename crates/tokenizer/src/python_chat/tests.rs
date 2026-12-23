@@ -8,7 +8,6 @@ const TIMING: Timing = Timing {
     restart_backoff: Duration::from_millis(25),
 };
 
-// This child uses the production JSON lines protocol and only the Python stdlib.
 const CHILD: &str = r#"
 import json
 import os
@@ -100,8 +99,6 @@ async fn a_caller_timeout_drains_the_late_reply_without_restarting_the_child() {
     assert!(TemplateFailure::is(&error), "{error:#}");
     assert!(error.to_string().contains("timed out waiting for a reply"));
 
-    // Count the completed render so a skipped request or an undrained
-    // reply cannot look like a successful next render.
     let pid = before.strip_suffix(":0:ok").unwrap();
     assert_eq!(
         render(&renderer, "ok").await.unwrap(),

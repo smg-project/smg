@@ -1,8 +1,12 @@
 use std::{
     fs,
-    net::SocketAddr,
+    io::ErrorKind,
+    net::{Ipv6Addr, SocketAddr},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -26,8 +30,6 @@ use crate::{
     server::install_crypto_provider, test_certs::TestCertificates,
 };
 
-/// Spawn a loopback HTTPS server requiring mTLS client certificates signed by
-/// `certs`'s CA and serving `certs`'s server certificate.
 async fn spawn_mtls_server(
     certs: &TestCertificates,
     body: &'static str,
@@ -78,18 +80,15 @@ async fn spawn_mtls_server(
         let _ = server.serve(app.into_make_service()).await;
     });
 
-    // Wait briefly until the listener has entered its accept loop.
     let deadline = Instant::now() + Duration::from_secs(5);
     while handle.listening().await.is_none() {
         assert!(Instant::now() < deadline, "mTLS test server did not bind");
         time::sleep(Duration::from_millis(10)).await;
     }
 
-    (format!("https://localhost:{}/ping", addr.port()), handle)
+    (format!("https://{addr}/ping"), handle)
 }
 
-/// Spawn a loopback HTTPS server without client authentication, serving
-/// `certs`'s server certificate.
 async fn spawn_tls_server(
     certs: &TestCertificates,
     body: &'static str,
@@ -134,10 +133,9 @@ async fn spawn_tls_server(
         time::sleep(Duration::from_millis(10)).await;
     }
 
-    (format!("https://localhost:{}/ping", addr.port()), handle)
+    (format!("https://{addr}/ping"), handle)
 }
 
-/// Atomically replace `target` via staged file + rename.
 fn atomic_write(target: &Path, bytes: &[u8]) {
     let staged = target.with_extension("staged");
     fs::write(&staged, bytes).expect("write staged file");
@@ -232,22 +230,18 @@ fn reloader_fails_closed_on_missing_or_invalid_files() {
     )
     .expect("reloader");
 
-    // Identical files on disk: Ok(false), no generation bump.
     assert!(!reloader.reload().expect("unchanged"));
     assert_eq!(cache.tls_generation(), 0);
 
-    // Invalid PEM on disk: Err, previous generation stands.
     fs::write(&cert_path, b"corrupted pem").expect("write corrupt cert");
     assert!(reloader.reload().is_err());
     assert_eq!(cache.tls_generation(), 0);
 
-    // Mismatched cert2 + key1: Err, previous generation stands.
     let cert2 = fs::read(&certs2.client_cert_path).expect("cert2");
     fs::write(&cert_path, &cert2).expect("write cert2");
     assert!(reloader.reload().is_err());
     assert_eq!(cache.tls_generation(), 0);
 
-    // Missing CA file: Err, previous generation stands.
     fs::write(&cert_path, &cert1).expect("restore cert1");
     fs::remove_file(&ca_path).expect("remove ca");
     assert!(reloader.reload().is_err());
@@ -301,9 +295,8 @@ async fn auto_reload_rotates_live_worker_mtls_and_survives_invalid_pem() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
-    // Before rotation: server1 succeeds with mTLS, server2 fails TLS handshake.
     let initial_client = worker.http_client();
     let old_probe = Arc::downgrade(&initial_client);
     let resp1 = initial_client.get(&url1).send().await.expect("server1 ok");
@@ -313,7 +306,6 @@ async fn auto_reload_rotates_live_worker_mtls_and_survives_invalid_pem() {
         "server2 must reject ca-1 client"
     );
 
-    // Corrupt cert file on disk: watcher attempts reload, fails closed, last good config stands.
     atomic_write(&cert_path, b"-----BEGIN CERTIFICATE-----\ntruncated\n");
     time::sleep(Duration::from_millis(500)).await;
     assert_eq!(cache.tls_generation(), 0);
@@ -325,7 +317,6 @@ async fn auto_reload_rotates_live_worker_mtls_and_survives_invalid_pem() {
         .expect("server1 still ok after invalid PEM");
     assert_eq!(still_ok.text().await.expect("body"), "ca-1");
 
-    // Write mismatched cert2 with key1: still fails closed.
     let cert2 = fs::read(&certs2.client_cert_path).expect("cert2");
     let key2 = fs::read(&certs2.client_key_path).expect("key2");
     let ca2 = fs::read(&certs2.ca_cert_path).expect("ca2");
@@ -334,8 +325,6 @@ async fn auto_reload_rotates_live_worker_mtls_and_survives_invalid_pem() {
     assert_eq!(cache.tls_generation(), 0);
     assert!(worker.http_client().get(&url1).send().await.is_ok());
 
-    // Complete rotation to ca-2 cert, key, and CA: retry until the complete
-    // rotation (key + CA) has settled and server2 accepts the rotated client.
     atomic_write(&key_path, &key2);
     atomic_write(&ca_path, &ca2);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -355,7 +344,6 @@ async fn auto_reload_rotates_live_worker_mtls_and_survives_invalid_pem() {
     }
     assert!(cache.tls_generation() >= 1);
 
-    // Carried worker also talks mTLS to server2.
     let resp2_carried = carried
         .http_client()
         .get(&url2)
@@ -369,7 +357,6 @@ async fn auto_reload_rotates_live_worker_mtls_and_survives_invalid_pem() {
         "server1 must reject rotated ca-2 client"
     );
 
-    // Once our local reference drops, the old pool's Arc is released cleanly.
     drop(initial_client);
     assert!(
         old_probe.upgrade().is_none(),
@@ -446,12 +433,11 @@ async fn auto_reload_handles_kubernetes_dot_data_symlink_swap() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     let r1 = slot.client().get(&url1).send().await.expect("v1 ok");
     assert_eq!(r1.text().await.expect("body"), "k8s-v1");
 
-    // Atomic kubelet swap: ..data_tmp -> ..v2, rename over ..data.
     let tmp_link = mount.path().join("..data_tmp");
     symlink(&v2, &tmp_link).expect("..data_tmp -> v2");
     fs::rename(&tmp_link, mount.path().join("..data")).expect("swap ..data");
@@ -496,8 +482,8 @@ fn auto_reload_refuses_unwatchable_directory() {
         )
         .expect("reloader"),
     );
-    let err =
-        start_worker_tls_auto_reload(reloader).expect_err("missing directory must refuse startup");
+    let err = WorkerTlsReloader::start_watching(reloader)
+        .expect_err("missing directory must refuse startup");
     assert!(
         err.to_string().contains("--secrets-auto-reload"),
         "error should name --secrets-auto-reload: {err}"
@@ -555,10 +541,8 @@ async fn reloader_refreshes_followed_worker_cache_ca_without_client_identity() {
     .expect("reloader")
     .with_followed_cache(Some(Arc::clone(&followed)));
 
-    // Before rotation, followed client rejects certs2 server.
     assert!(followed_slot.client().get(&tls_url2).send().await.is_err());
 
-    // Rotate files to certs2 and reload.
     fs::write(&cert_path, fs::read(&certs2.client_cert_path).expect("c2")).expect("write c2");
     fs::write(&key_path, fs::read(&certs2.client_key_path).expect("k2")).expect("write k2");
     fs::write(&ca_path, fs::read(&certs2.ca_cert_path).expect("ca2")).expect("write ca2");
@@ -566,7 +550,6 @@ async fn reloader_refreshes_followed_worker_cache_ca_without_client_identity() {
     assert_eq!(primary.tls_generation(), 1);
     assert_eq!(followed.tls_generation(), 1);
 
-    // Primary slot succeeds on mTLS server2.
     let resp = primary_slot
         .client()
         .get(&mtls_url2)
@@ -575,8 +558,7 @@ async fn reloader_refreshes_followed_worker_cache_ca_without_client_identity() {
         .expect("primary reaches mTLS server2");
     assert_eq!(resp.text().await.expect("body"), "mtls-ca-2");
 
-    // Followed slot trusts rotated CA2 on server-auth TLS, and presents NO client cert
-    // (so mTLS server2 rejects it).
+    // Followed slot trusts rotated CA2 but presents no client cert, so mTLS server2 rejects it.
     let resp = followed_slot
         .client()
         .get(&tls_url2)
@@ -609,7 +591,6 @@ async fn reloader_preserves_in_memory_identity_when_only_ca_paths_configured() {
     let ca1 = fs::read(&certs1.ca_cert_path).expect("ca1");
     let in_memory_id = combine_client_identity_pem(cert1, &key1);
 
-    // Start with in-memory client_identity (certs1) and file-backed CA (initially ca2).
     let cache = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
         client_identity: Some(in_memory_id.clone()),
         ca_certificates: vec![ca2.clone()],
@@ -629,11 +610,8 @@ async fn reloader_preserves_in_memory_identity_when_only_ca_paths_configured() {
     .expect("reloader")
     .with_programmatic_tls(Some(in_memory_id), Vec::new());
 
-    // Before CA rotation: server1 fails (CA2 does not verify server1).
     assert!(slot.client().get(&mtls_url1).send().await.is_err());
 
-    // Rotate CA file to ca1: reloader must preserve in-memory client_identity (certs1)
-    // so mTLS to server1 succeeds!
     fs::write(&ca_path, &ca1).expect("write ca1");
     assert!(reloader.reload().expect("reload ca1"));
     let resp = slot
@@ -698,12 +676,11 @@ async fn auto_reload_watches_symlink_target_in_different_directory() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     let r1 = slot.client().get(&url1).send().await.expect("v1 ok");
     assert_eq!(r1.text().await.expect("body"), "sym-v1");
 
-    // Update target files directly in target_dir (link_dir itself is untouched).
     atomic_write(
         &target_cert,
         &fs::read(&certs2.client_cert_path).expect("cert2"),
@@ -745,8 +722,6 @@ async fn app_context_builder_custom_client_is_preserved_on_current_client() {
     let ca1 = fs::read(&certs1.ca_cert_path).expect("ca1");
     let ca2 = fs::read(&certs2.ca_cert_path).expect("ca2");
 
-    // Embedding caller supplies a custom reqwest::Client trusting certs1 while
-    // leaving RouterConfig.ca_certificates empty.
     #[expect(
         clippy::disallowed_methods,
         reason = "test constructs an embedding caller's custom TLS client"
@@ -773,8 +748,6 @@ async fn app_context_builder_custom_client_is_preserved_on_current_client() {
         .expect("custom client's private CA must be preserved on current_client()");
     assert_eq!(resp.text().await.expect("body"), "custom-ca-1");
 
-    // By contrast, a config-built AppContext (without `.client(...)`) follows
-    // worker_client_cache.reload_tls(...) on current_client().
     let config = RouterConfig {
         ca_certificates: vec![ca1],
         ..RouterConfig::default()
@@ -844,20 +817,18 @@ async fn auto_reload_recovers_after_symlink_target_is_unlinked_and_recreated() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
     let r1 = slot.client().get(&url1).send().await.expect("v1 ok");
     assert_eq!(r1.text().await.expect("body1"), "recreate-v1");
 
-    // Unlink the only symlink target beyond the 200ms debounce so a failed
-    // reload runs while `canonicalize` fails; `target_dir` watch must NOT be
-    // dropped.
+    // Unlink the only symlink target beyond the 200ms debounce so a failed reload runs while
+    // `canonicalize` fails; `target_dir` watch must NOT be dropped.
     fs::remove_file(&target_ca).expect("unlink target ca");
     time::sleep(Duration::from_millis(450)).await;
     assert_eq!(cache.tls_generation(), 0);
     assert!(slot.client().get(&url1).send().await.is_ok());
 
-    // Recreate ONLY `target_ca` with certs2 without touching `link_dir`.
     fs::write(&target_ca, fs::read(&certs2.ca_cert_path).expect("ca2")).expect("recreate ca2");
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -899,8 +870,6 @@ async fn reloader_keeps_programmatic_ca_while_rotating_and_retiring_file_ca() {
     let ca_path = dir.path().join("file-ca.crt");
     fs::write(&ca_path, &ca_file1).expect("write initial file ca");
 
-    // Mixed config: file-backed CA path + in-memory programmatic root added by
-    // the embedding caller.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![ca_path.to_str().expect("utf8").to_string()])
         .build()
@@ -915,7 +884,6 @@ async fn reloader_keeps_programmatic_ca_while_rotating_and_retiring_file_ca() {
         .expect("valid CA source digests")
         .expect("reloader");
 
-    // Before rotation: programmatic CA and file CA 1 both succeed; file CA 2 fails.
     assert_eq!(
         slot.client()
             .get(&url_prog)
@@ -940,12 +908,9 @@ async fn reloader_keeps_programmatic_ca_while_rotating_and_retiring_file_ca() {
     );
     assert!(slot.client().get(&url_file2).send().await.is_err());
 
-    // Rotate file-backed CA from file1 -> file2.
     fs::write(&ca_path, &ca_file2).expect("write rotated file ca");
     assert!(reloader.reload().expect("reload mixed CAs"));
 
-    // Programmatic CA stays trusted, file CA 2 is now trusted, and retired
-    // file CA 1 is no longer trusted.
     assert_eq!(
         slot.client()
             .get(&url_prog)
@@ -1010,7 +975,6 @@ fn consistent_snapshot_retries_mid_read_symlink_swap_and_fails_closed() {
         ca_certs: vec![mount.path().join("ca1.crt"), mount.path().join("ca2.crt")],
     };
 
-    // Single concurrent swap during attempt 0 retries and returns consistent v2.
     let snapshot = read_tls_snapshot_with(&files, |attempt| {
         if attempt == 0 {
             swap_data(&v2);
@@ -1023,7 +987,6 @@ fn consistent_snapshot_retries_mid_read_symlink_swap_and_fails_closed() {
         "snapshot must never mix v1 and v2"
     );
 
-    // Continuous concurrent swaps on every attempt fail closed.
     let err = read_tls_snapshot_with(&files, |attempt| {
         let next = make_gen(&format!("..v{}", attempt + 3), b"next-a", b"next-b");
         swap_data(&next);
@@ -1055,8 +1018,6 @@ async fn reloader_keeps_prepended_programmatic_ca_even_when_ca_file_rotates_befo
         .add_ca_certificates(vec![ca_path.to_str().expect("utf8").to_string()])
         .build()
         .expect("build mixed RouterConfig");
-    // Prepend programmatic root at index 0, shifting the file-loaded CA out of
-    // its original index.
     config.ca_certificates.insert(0, ca_prog);
 
     // Rotate the CA file on disk BEFORE constructing the reloader so on-disk
@@ -1071,7 +1032,6 @@ async fn reloader_keeps_prepended_programmatic_ca_even_when_ca_file_rotates_befo
         .expect("valid CA source digests")
         .expect("reloader");
 
-    // Before reload: programmatic CA and initial file CA 1 succeed; file CA 2 fails.
     assert_eq!(
         slot.client()
             .get(&url_prog)
@@ -1098,8 +1058,6 @@ async fn reloader_keeps_prepended_programmatic_ca_even_when_ca_file_rotates_befo
 
     assert!(reloader.reload().expect("reload after startup rotation"));
 
-    // Programmatic CA stays trusted, rotated file CA 2 is active, and retired
-    // file CA 1 is removed even though the file rotated before reloader creation.
     assert_eq!(
         slot.client()
             .get(&url_prog)
@@ -1230,7 +1188,6 @@ async fn followed_rl_control_client_rotates_ca_without_presenting_client_cert() 
         }
     };
 
-    // Before rotation: RL control reaches TLS1 (CA1), rejects TLS2 (CA2).
     assert_eq!(
         call_rl(rl_app.clone(), tls1_id.as_str()).await.status(),
         StatusCode::OK
@@ -1240,7 +1197,6 @@ async fn followed_rl_control_client_rotates_ca_without_presenting_client_cert() 
         StatusCode::BAD_GATEWAY
     );
 
-    // Rotate client cert, client key, and CA on disk to certs2.
     atomic_write(&cert_path, &fs::read(&certs2.client_cert_path).expect("c2"));
     atomic_write(&key_path, &fs::read(&certs2.client_key_path).expect("k2"));
     atomic_write(&ca_path, &fs::read(&certs2.ca_cert_path).expect("ca2"));
@@ -1254,7 +1210,6 @@ async fn followed_rl_control_client_rotates_ca_without_presenting_client_cert() 
     .expect("reloader");
     assert!(reloader.reload().expect("reload primary and follower CAs"));
 
-    // Primary gateway cache rotated to certs2 (mTLS succeeds with new client cert).
     let primary_resp = ctx
         .current_client()
         .get(&mtls2_url)
@@ -1263,20 +1218,16 @@ async fn followed_rl_control_client_rotates_ca_without_presenting_client_cert() 
         .expect("primary cache presents rotated client cert");
     assert_eq!(primary_resp.text().await.expect("body"), "rl-mtls-2");
 
-    // Followed RL control call picks up rotated CA2 over server-only TLS...
     assert_eq!(
         call_rl(rl_app.clone(), tls2_id.as_str()).await.status(),
         StatusCode::OK,
         "followed RL control client must trust rotated CA2"
     );
-    // ...drops retired CA1...
     assert_eq!(
         call_rl(rl_app.clone(), tls1_id.as_str()).await.status(),
         StatusCode::BAD_GATEWAY,
         "followed RL control client must retire old CA1"
     );
-    // ...and MUST NOT present the rotated gateway client certificate to an mTLS
-    // endpoint.
     assert_eq!(
         call_rl(rl_app, mtls2_id.as_str()).await.status(),
         StatusCode::BAD_GATEWAY,
@@ -1316,21 +1267,15 @@ async fn auto_reload_watches_intermediate_directory_symlink_retarget() {
     fs::write(v1_dir.join("ca.crt"), &ca1).expect("write v1 ca");
     fs::write(v2_dir.join("ca.crt"), &ca2).expect("write v2 ca");
 
-    // Two-level symlink chain:
-    //   cfg/ca.crt -> store/current/ca.crt
-    //   store/current -> v1
-    // Atomically retargeting `store/current -> v2` modifies neither `cfg/` nor
-    // `store/v1/`; only watching the intermediate symlink's parent (`store/`)
-    // detects the rotation.
+    // cfg/ca.crt -> store/current/ca.crt, store/current -> v1; retargeting `store/current` modifies
+    // neither `cfg/` nor `store/v1/`, so only watching `store/` detects the rotation.
     let current_link = store_dir.path().join("current");
     symlink(&v1_dir, &current_link).expect("current -> v1");
     let cfg_ca = cfg_dir.path().join("ca.crt");
     symlink(current_link.join("ca.crt"), &cfg_ca).expect("cfg/ca.crt -> store/current/ca.crt");
 
-    // Start the cache without CA1 so the initial startup catch-up reload is
-    // directly observable (`tls_generation()` advances 0 -> 1); waiting for it
-    // to finish before renaming `current` ensures only the intermediate
-    // symlink watch can trigger the v2 reload.
+    // Starting without CA1 makes the startup catch-up reload observable (generation 0 -> 1);
+    // waiting for it ensures only the intermediate symlink watch can trigger the v2 reload.
     let cache = Arc::new(WorkerHttpClientCache::new(WorkerHttpClientSettings {
         client_identity: None,
         ca_certificates: Vec::new(),
@@ -1351,9 +1296,8 @@ async fn auto_reload_watches_intermediate_directory_symlink_retarget() {
         )
         .expect("reloader"),
     );
-    let watch_task = start_worker_tls_auto_reload(Arc::clone(&reloader)).expect("start watch");
+    let watch_task = Arc::clone(&reloader).start_watching().expect("start watch");
 
-    // Wait for the startup catch-up reload to install v1 and settle.
     let startup_deadline = Instant::now() + Duration::from_secs(10);
     while cache.tls_generation() < 1 {
         assert!(
@@ -1367,7 +1311,6 @@ async fn auto_reload_watches_intermediate_directory_symlink_retarget() {
     time::sleep(Duration::from_millis(300)).await;
     assert_eq!(cache.tls_generation(), 1);
 
-    // Atomically retarget the intermediate `store/current` symlink to `v2`.
     let current_tmp = store_dir.path().join("current.tmp");
     symlink(&v2_dir, &current_tmp).expect("current.tmp -> v2");
     fs::rename(&current_tmp, &current_link).expect("swap current -> v2");
@@ -1388,8 +1331,6 @@ async fn auto_reload_watches_intermediate_directory_symlink_retarget() {
         time::sleep(Duration::from_millis(50)).await;
     }
 
-    // Verify post-reload watch updates follow into `v2`: updating `v2/ca.crt`
-    // in place must also trigger a reload without touching `cfg/` or `store/`.
     atomic_write(&v2_dir.join("ca.crt"), &ca3);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1433,8 +1374,6 @@ async fn reloader_retires_post_build_appended_ca_file_alongside_builder_loaded_c
     fs::write(&ca1_path, &ca1).expect("write ca1");
     fs::write(&ca2_path, &ca2).expect("write ca2");
 
-    // Build with ca1_path via RouterConfigBuilder, then append a second
-    // file-backed CA source + PEM after `build()`.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![ca1_path.to_str().expect("utf8").to_string()])
         .build()
@@ -1481,7 +1420,6 @@ async fn reloader_retires_post_build_appended_ca_file_alongside_builder_loaded_c
         "appended-ca-2"
     );
 
-    // Rotate the post-build appended file ca2 -> ca3; ca2 must be retired.
     fs::write(&ca2_path, &ca3).expect("rotate ca2 -> ca3");
     assert!(reloader
         .reload()
@@ -1546,10 +1484,6 @@ async fn reloader_retires_builder_ca_even_when_source_path_is_rewritten_before_r
         "symlink alias must compare unequal as a Path to verify path rewrites do not affect digest matching"
     );
 
-    // Build with `ca_path`, prepend a programmatic root, rewrite
-    // `ca_certs[0].path` to the distinct symlink alias `alias_path` (keeping
-    // its recorded digest), then rotate `ca_path` on disk BEFORE constructing
-    // the reloader.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![ca_path.to_str().expect("utf8").to_string()])
         .build()
@@ -1627,8 +1561,6 @@ async fn reloader_retires_replaced_ca_path_and_pem_after_build() {
     fs::write(&path_a, &ca_a).expect("write a");
     fs::write(&path_b, &ca_b).expect("write b");
 
-    // Build with file A, then replace BOTH `ca_certs` and `ca_certificates`
-    // with file B before constructing the reloader.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![path_a.to_str().expect("utf8").to_string()])
         .build()
@@ -1695,8 +1627,6 @@ async fn reloader_does_not_double_consume_builder_record_for_prepended_symlink_a
     fs::write(&path_a, &ca_a).expect("write a");
     symlink(&path_a, &alias_a).expect("symlink alias-a.crt -> ca-a.crt");
 
-    // Build with `path_a` (1 recorded digest), then prepend symlink alias + a
-    // second copy of `ca_a` before constructing the reloader.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![path_a.to_str().expect("utf8").to_string()])
         .build()
@@ -1760,9 +1690,6 @@ async fn reloader_preserves_independent_copy_of_root_when_builder_ca_file_is_ren
     let renamed_path = dir.path().join("renamed-ca.crt");
     fs::write(&orig_path, &ca_a).expect("write orig ca");
 
-    // Build with `orig_path` (loads `ca_a`), also attach an independent
-    // programmatic copy of `ca_a`, then rename the file on disk and update the
-    // source path before constructing the reloader.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![orig_path.to_str().expect("utf8").to_string()])
         .build()
@@ -1784,8 +1711,7 @@ async fn reloader_preserves_independent_copy_of_root_when_builder_ca_file_is_ren
         .expect("valid CA source digests")
         .expect("reloader");
 
-    // Rotate the renamed file from A -> B; the independent programmatic copy
-    // of A must remain trusted alongside B.
+    // The independent programmatic copy of A must remain trusted alongside B.
     fs::write(&renamed_path, &ca_b).expect("rotate renamed ca -> b");
     assert!(reloader.reload().expect("reload after rename + rotation"));
 
@@ -1837,9 +1763,6 @@ async fn reloader_retires_shared_root_when_renamed_builder_file_and_appended_fil
     fs::write(&file1, &ca_a).expect("write file1");
     fs::write(&file2, &ca_a).expect("write file2 with same root A");
 
-    // Build with file1 (root A), rename file1 -> file1_renamed, append file2
-    // (also initially root A) + its PEM, then rotate file1_renamed -> C BEFORE
-    // constructing the reloader.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![file1.to_str().expect("utf8").to_string()])
         .build()
@@ -1868,8 +1791,7 @@ async fn reloader_retires_shared_root_when_renamed_builder_file_and_appended_fil
         .expect("valid CA source digests")
         .expect("reloader");
 
-    // Now rotate file2 -> D; BOTH files have moved off root A, so root A MUST
-    // be retired and no longer trusted.
+    // Both files have moved off root A, so root A MUST be retired.
     fs::write(&file2, &ca_d).expect("rotate file2 -> D");
     assert!(reloader.reload().expect("reload after both files rotated"));
 
@@ -1925,8 +1847,6 @@ async fn reloader_retires_post_build_appended_ca_rotated_before_reloader_constru
     fs::write(&ca1_path, &ca1).expect("write ca1");
     fs::write(&ca2_path, &ca2).expect("write ca2");
 
-    // Register a post-build file-backed CA with its loaded digest, then rotate
-    // that file on disk BEFORE constructing the reloader.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![ca1_path.to_str().expect("utf8").to_string()])
         .build()
@@ -2001,9 +1921,6 @@ fn reloader_rejects_unmatched_ca_source_digest_naming_source_path() {
     let ca_path_str = ca_path.to_str().expect("utf8").to_string();
     fs::write(&ca_path, &ca1).expect("write ca1");
 
-    // Build with ca_path (records digest of ca1), then simulate a caller
-    // refreshing `config.ca_certificates[0]` from the rotated file without
-    // updating `WorkerTlsCaSource::loaded_digest`.
     let mut config = RouterConfigBuilder::default()
         .add_ca_certificates(vec![ca_path_str.clone()])
         .build()
@@ -2028,4 +1945,110 @@ fn reloader_rejects_unmatched_ca_source_digest_naming_source_path() {
         err.contains(&ca_path_str),
         "error must name the mismatched CA source path ({ca_path_str}), got: {err}"
     );
+}
+
+#[tokio::test]
+async fn spawned_tls_servers_use_ipv4_loopback_and_ignore_ipv6_same_port_decoy() {
+    let certs = TestCertificates::generate().expect("certs");
+    let cert = fs::read(&certs.client_cert_path).expect("client cert");
+    let key = fs::read(&certs.client_key_path).expect("client key");
+    let ca = fs::read(&certs.ca_cert_path).expect("ca");
+
+    let cache = WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: Some(combine_client_identity_pem(cert, &key)),
+        ca_certificates: vec![ca],
+        upstream_http2: false,
+        request_timeout_secs: 10,
+        pool_idle_timeout_secs: 3,
+    });
+    let slot = cache.slot(&HttpPoolConfig::default(), false).expect("slot");
+    let has_ipv6 = tokio::net::TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+        .await
+        .is_ok();
+
+    for (mtls, expected_body) in [(false, "tls-ipv4"), (true, "mtls-ipv4")] {
+        let mut decoy_and_server = None;
+        for _ in 0..8 {
+            let (url, handle) = if mtls {
+                spawn_mtls_server(&certs, expected_body).await
+            } else {
+                spawn_tls_server(&certs, expected_body).await
+            };
+            let parsed = reqwest::Url::parse(&url).expect("parse server url");
+            let port = parsed.port().expect("server port");
+            if !has_ipv6 {
+                decoy_and_server = Some((url, parsed, handle, None));
+                break;
+            }
+            match tokio::net::TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await
+            {
+                Ok(decoy) => {
+                    decoy_and_server = Some((url, parsed, handle, Some(decoy)));
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AddrInUse => {
+                    handle.shutdown();
+                }
+                Err(err) => panic!("bind IPv6 loopback decoy on port {port}: {err}"),
+            }
+        }
+        let (url, parsed, handle, decoy) =
+            decoy_and_server.expect("spawn server and optional IPv6 decoy");
+        let decoy_state = decoy.map(|listener| {
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_flag = Arc::clone(&hit);
+            let mut tasks = task::JoinSet::new();
+            tasks.spawn(async move {
+                use tokio::io::AsyncWriteExt;
+
+                loop {
+                    match listener.accept().await {
+                        Ok((mut stream, _)) => {
+                            hit_flag.store(true, Ordering::SeqCst);
+                            let _ = stream
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nplain",
+                                )
+                                .await;
+                            let _ = stream.shutdown().await;
+                        }
+                        Err(err) => return err,
+                    }
+                }
+            });
+            (hit, tasks)
+        });
+
+        let body = slot
+            .client()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_or_else(|err| panic!("request to {url} must reach IPv4 TLS server: {err:?}"))
+            .text()
+            .await
+            .expect("response body");
+        assert_eq!(body, expected_body);
+        assert_eq!(
+            parsed.host_str(),
+            Some("127.0.0.1"),
+            "TLS test server URL must pin IPv4 loopback instead of localhost: {url}"
+        );
+        if let Some((hit, mut tasks)) = decoy_state {
+            assert!(
+                !hit.load(Ordering::SeqCst),
+                "client for {url} unexpectedly dialed plain TCP decoy on [::1]"
+            );
+            match tasks.try_join_next() {
+                None => {}
+                Some(Ok(err)) => {
+                    panic!("IPv6 decoy listener for {url} failed on accept: {err}");
+                }
+                Some(Err(err)) => {
+                    panic!("IPv6 decoy listener task for {url} failed: {err}");
+                }
+            }
+        }
+        handle.shutdown();
+    }
 }

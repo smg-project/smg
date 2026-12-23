@@ -1,8 +1,3 @@
-//! A counting global allocator for the tests that read what a path allocates
-//! on the thread that runs it. The binary that measures declares it as its
-//! allocator (`#[global_allocator] static GLOBAL: Counting = Counting;`) and
-//! reads a count through [`allocations_during`].
-
 #![expect(
     unsafe_code,
     reason = "a counting global allocator is the only way to see what a path allocated"
@@ -14,7 +9,6 @@ use std::{
 };
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -39,7 +33,6 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-/// What `work` returns, and the allocation calls this thread made during it.
 pub fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();

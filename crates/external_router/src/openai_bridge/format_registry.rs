@@ -1,6 +1,3 @@
-//! Side-map of `QualifiedToolName → ResponseFormat`, populated when MCP
-//! servers register and queried by router code at request time.
-
 use std::sync::Arc;
 
 use dashmap::DashMap;
@@ -9,20 +6,8 @@ use tracing::debug;
 
 use super::ResponseFormat;
 
-/// Resolve an exposed tool name's `ResponseFormat` via the session's name map
-/// and the registry. Returns `Passthrough` for unknown tools.
-///
-/// Lives next to `FormatRegistry` because it's a thin lookup helper that
-/// composes the session's name map with `FormatRegistry::lookup`. Reuses the
-/// `QualifiedToolName` returned by `qualified_name_for_exposed` rather than
-/// rebuilding one, so we pay the two `Arc<str>` allocations once instead of
-/// twice per call.
-///
-/// Telemetry: when the session knows the tool but the registry doesn't, we
-/// log a `debug` event with the qualified name. That asymmetric miss is the
-/// fingerprint of a registration-path bug (the orchestrator added the tool
-/// but `populate_from_server_config` was never called for the same server),
-/// and would otherwise dispatch silently as `mcp_call`.
+/// Returns `Passthrough` for unknown tools; a session hit with a registry miss may mean
+/// `populate_from_server_config` never ran for that server.
 pub fn lookup_tool_format(
     session: &smg_mcp::McpToolSession<'_>,
     registry: &FormatRegistry,
@@ -65,9 +50,7 @@ impl FormatRegistry {
         self.lookup(&QualifiedToolName::new(server_key, tool_name))
     }
 
-    /// True iff the registry has an explicit entry for `qualified`. Used by
-    /// [`lookup_tool_format`] to distinguish a registered Passthrough entry
-    /// from a missing entry that defaulted to Passthrough.
+    /// True iff the registry has an explicit entry for `qualified`.
     pub fn contains(&self, qualified: &QualifiedToolName) -> bool {
         self.formats.contains_key(qualified)
     }
@@ -80,13 +63,8 @@ impl FormatRegistry {
         self.formats.remove(qualified);
     }
 
-    /// Populate from a server config. Safe to call repeatedly.
-    ///
-    /// `McpToolSession::collect_visible_mcp_tools` replaces a direct tool
-    /// entry with its alias entry, so production session lookup of an
-    /// aliased tool resolves through `("alias", alias_name)`. Direct
-    /// dispatch still uses `(server_key, tool_name)`. Both keys must carry
-    /// the same format, so non-Passthrough formats are mirrored on both.
+    /// Session lookup of an aliased tool resolves through `("alias", alias_name)` and direct
+    /// dispatch through `(server_key, tool_name)`, so both keys carry the same format.
     pub fn populate_from_server_config(&self, config: &McpServerConfig) {
         if let Some(tools) = &config.tools {
             for (tool_name, tool_config) in tools {

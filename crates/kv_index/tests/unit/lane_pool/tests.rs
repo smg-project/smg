@@ -5,12 +5,12 @@ use std::{
 
 use super::{Claimed, Control, LanePool, LanePoolConfig};
 
+mod internal_invariants;
+
 struct Log {
     seen: Vec<u64>,
 }
 
-/// Every worker's events apply in order and under one lane at a time while three lanes
-/// steal from each other and two producers wait for room instead of losing events.
 #[test]
 fn events_of_a_worker_apply_in_order_under_one_lane_at_a_time() {
     const WORKERS: u32 = 16;
@@ -99,7 +99,6 @@ fn events_of_a_worker_apply_in_order_under_one_lane_at_a_time() {
     }
 }
 
-/// The cap hands the event back instead of dropping it, and counts the refusal.
 #[test]
 fn the_depth_cap_refuses_without_dropping() {
     let pool: LanePool<(), &'static str> = LanePool::new(LanePoolConfig {
@@ -125,9 +124,6 @@ fn the_depth_cap_refuses_without_dropping() {
     assert_eq!(metrics.max_depth, 2);
 }
 
-/// A lane serves its own ready workers a batch at a time; while a lane is stuck inside one
-/// worker's event, another lane takes the rest of its list, whole workers at a time, and
-/// every worker's events stay in order. Nothing is taken from a lane that is not serving.
 #[test]
 fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
     let pool: LanePool<Vec<u32>, u32> = LanePool::new(LanePoolConfig {
@@ -139,12 +135,10 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
     });
     for round in 0..3 {
         for worker in 0..4u32 {
-            // Workers 0 and 1 are lane 1's own, 2 and 3 are lane 0's.
             let home = usize::from(worker >= 2);
             pool.enqueue(1 - home, worker, round * 10 + worker).unwrap();
         }
     }
-    // Lane 1 alone: lane 0 is not serving, so its workers stay where they are.
     let mut order = Vec::new();
     pool.run_lane(
         1,
@@ -159,11 +153,9 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
     );
     assert_eq!(pool.metrics().steals, 0);
     assert_eq!(pool.metrics().applied, 6);
-    // Batches of two: worker 0 gave the lane to worker 1 after two events and came back.
     let lanes_own: Vec<u32> = order.iter().map(|(w, _)| *w).collect();
     assert_eq!(lanes_own, vec![0, 0, 1, 1, 0, 1]);
 
-    // Lane 0 enters worker 2 and blocks there; lane 1 then takes worker 3 from its list.
     let blocked = AtomicBool::new(true);
     let stolen = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -209,9 +201,6 @@ fn an_idle_lane_steals_whole_workers_from_a_serving_one() {
     assert_eq!(worker_two, vec![2, 12, 22]);
 }
 
-/// A ready worker on a lane that is not running is taken by another lane once its queue is
-/// `steal_after` deep, and never under the default: lane 0 is never run here, which is what a
-/// preempted lane looks like to the pool.
 #[test]
 fn a_stalled_lane_is_drained_once_its_backlog_reaches_steal_after() {
     for (steal_after, expect_applied, expect_steals) in [(0usize, 0u64, 0u64), (3, 4, 1)] {
@@ -255,8 +244,6 @@ fn a_stalled_lane_is_drained_once_its_backlog_reaches_steal_after() {
     }
 }
 
-/// Under `steal_after`, a backlog shallower than the setting stays with its lane: a lane that
-/// is merely slow to its next turn is not robbed of its own work.
 #[test]
 fn a_shallow_backlog_stays_with_its_lane() {
     let pool: LanePool<(), u32> = LanePool::new(LanePoolConfig {

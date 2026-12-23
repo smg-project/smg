@@ -7,7 +7,6 @@ use smg::{
 };
 use smg_worker::identity::basic::{Worker, WorkerType};
 
-/// Test helper: health check config that skips health checks.
 /// Workers built with this config start Ready (routable) immediately.
 fn no_health_check() -> HealthCheckConfig {
     HealthCheckConfig {
@@ -34,13 +33,11 @@ fn test_backward_compatibility_with_empty_model_id() {
 
     let policy = CacheAwarePolicy::with_config(config);
 
-    // Create workers with empty model_id (simulating existing routers)
     let worker1 = BasicWorkerBuilder::new("http://worker1:8080")
         .worker_type(WorkerType::Regular)
         .api_key("test_api_key")
         .health_config(no_health_check())
         .build();
-    // No model_id label - should default to "unknown"
 
     let mut labels2 = HashMap::new();
     labels2.insert("model_id".to_string(), "unknown".to_string());
@@ -51,14 +48,11 @@ fn test_backward_compatibility_with_empty_model_id() {
         .health_config(no_health_check())
         .build();
 
-    // Add workers - should both go to "default" tree
     policy.add_worker(&worker1);
     policy.add_worker(&worker2);
 
-    // Create worker list
     let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(worker1.clone()), Arc::new(worker2.clone())];
 
-    // Select worker - should work without errors
     let selected = policy.select_worker(
         &workers,
         &SelectWorkerInfo {
@@ -68,7 +62,6 @@ fn test_backward_compatibility_with_empty_model_id() {
     );
     assert!(selected.is_some(), "Should select a worker");
 
-    // Remove workers - should work without errors
     policy.remove_worker(&worker1);
     policy.remove_worker(&worker2);
 }
@@ -91,13 +84,11 @@ fn test_mixed_model_ids() {
 
     let policy = CacheAwarePolicy::with_config(config);
 
-    // Create workers with different model_id scenarios
     let worker1 = BasicWorkerBuilder::new("http://worker1:8080")
         .worker_type(WorkerType::Regular)
         .api_key("test_api_key")
         .health_config(no_health_check())
         .build();
-    // No model_id label - defaults to "unknown" which goes to "default" tree
 
     let mut labels2 = HashMap::new();
     labels2.insert("model_id".to_string(), "llama-3".to_string());
@@ -124,7 +115,6 @@ fn test_mixed_model_ids() {
         .health_config(no_health_check())
         .build();
 
-    // Add all workers
     policy.add_worker(&worker1);
     policy.add_worker(&worker2);
     policy.add_worker(&worker3);
@@ -159,7 +149,6 @@ fn test_remove_worker_by_url_backward_compat() {
     let config = CacheAwareConfig::default();
     let policy = CacheAwarePolicy::with_config(config);
 
-    // Create workers with different model_ids
     let mut labels1 = HashMap::new();
     labels1.insert("model_id".to_string(), "llama-3".to_string());
     let worker1 = BasicWorkerBuilder::new("http://worker1:8080")
@@ -174,14 +163,11 @@ fn test_remove_worker_by_url_backward_compat() {
         .api_key("test_api_key")
         .health_config(no_health_check())
         .build();
-    // No model_id label - defaults to "unknown"
 
-    // Add workers
     policy.add_worker(&worker1);
     policy.add_worker(&worker2);
 
-    // Remove by URL (backward compatibility method)
-    // Should remove from all trees since we don't know the model
+    // Remove by URL removes from all trees since the model is unknown.
     policy.remove_worker_by_url("http://worker1:8080");
 
     let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(worker2.clone())];

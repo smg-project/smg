@@ -1,14 +1,5 @@
-//! Behavioral tests for `AbortOnDropStream`'s deferred-abort mode, driven
-//! through the real `VllmEngineClient` against an in-process mock engine.
-//!
-//! The deferral contract: with `defer_abort_until_first_item`, dropping the
-//! stream before the backend produced any response holds the abort until the
-//! first response arrives (the disaggregated decode side uses this so a client
-//! disconnect can never tear down a request mid-KV-handoff); dropping after
-//! the first response — or without the deferral — aborts promptly, and
-//! `mark_completed` suppresses the abort entirely. The dropped stream itself
-//! is released by the backend's own end of it after the abort, within a
-//! bound, not by an immediate reset.
+//! Deferred mode holds the abort until the first response so a client disconnect cannot tear down a
+//! request mid-KV-handoff; a dropped stream is released by the backend ending it, within a bound.
 
 use std::time::Duration;
 
@@ -45,15 +36,12 @@ async fn deferred_mode_holds_abort_until_first_item() {
         .defer_abort_until_first_item();
     drop(stream);
 
-    // No abort while the backend hasn't produced anything.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
         state.aborted_ids().is_empty(),
         "abort must be held until the first response"
     );
 
-    // The backend produces its first response (handoff complete) — the
-    // deferred abort now fires.
     let tx = state.lock_tx().clone().unwrap();
     tx.send(Ok(chunk())).await.unwrap();
     assert_eq!(wait_for_abort(&state).await, ["def-1"]);
@@ -75,7 +63,6 @@ async fn deferred_mode_aborts_immediately_after_first_item_was_consumed() {
     let first = stream.next().await;
     assert!(matches!(first, Some(Ok(_))));
 
-    // The protected window is over — dropping now aborts promptly.
     drop(stream);
     assert_eq!(wait_for_abort(&state).await, ["def-2"]);
 }
@@ -107,10 +94,8 @@ async fn flush_cache_forwards_timeout_and_result() {
     assert!(!client.flush_cache(0.0).await.unwrap().success);
 }
 
-/// A dropped stream is released by the backend's own end of it, not by a
-/// reset: after the abort it stays open on the wire until the backend ends
-/// it (a chunk the backend sends meanwhile still goes through; a reset would
-/// have closed the response body's channel on the backend's side).
+/// A dropped stream stays open on the wire after the abort until the backend ends it; a reset would
+/// close the response body's channel on the backend's side.
 #[tokio::test]
 async fn a_dropped_stream_is_released_by_the_backends_own_end_not_a_reset() {
     let (endpoint, state) = spawn_mock().await.unwrap();
@@ -120,19 +105,15 @@ async fn a_dropped_stream_is_released_by_the_backends_own_end_not_a_reset() {
     drop(stream);
     assert_eq!(wait_for_abort(&state).await, ["rel-1"]);
 
-    // Time for a reset, had one been sent, to reach the backend and close
-    // its response body's channel.
+    // Time for a reset, had one been sent, to reach the backend.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tx = state.lock_tx().clone().unwrap();
     tx.send(Ok(chunk()))
         .await
         .expect("the stream stays open until the backend ends it");
-    // The backend's end of the stream.
     drop(tx);
 }
 
-/// A backend that never ends a dropped stream holds it only for the release
-/// bound; past it the stream is released with a reset after all.
 #[tokio::test]
 async fn a_backend_that_never_ends_a_dropped_stream_is_reset_after_the_bound() {
     let (endpoint, state) = spawn_mock().await.unwrap();

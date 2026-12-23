@@ -1,10 +1,6 @@
-//! A queue in the file of tickets: a request's number picks its queue and
-//! plays no part inside it.
-
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// One `fifo` queue of the bands `bands`, a cap of three tickets.
 fn queue(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
@@ -12,7 +8,7 @@ fn queue(bands: (i32, i32)) -> BandTerms {
         starvation_threshold_ms: 0,
         queue_size: 3,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     }
 }
 
@@ -30,7 +26,6 @@ fn one_more(tickets: &Tickets, spec: &Spec, now: Instant) {
     wake(tickets, ADMISSION, MODEL, pool, now);
 }
 
-/// A `fifo` queue gives turns by arrival, whatever bands its requests state.
 #[test]
 fn the_tickets_of_one_queue_go_by_arrival_whatever_bands_they_state() {
     let spec = queued(&[queue((-10, -1))]);
@@ -49,7 +44,6 @@ fn the_tickets_of_one_queue_go_by_arrival_whatever_bands_they_state() {
     assert!(!spec.pool().waits.get(), "the order is empty");
 }
 
-/// The higher queue goes first, whatever numbers its requests state.
 #[test]
 fn a_higher_queues_ticket_goes_ahead_of_an_earlier_one_of_a_lower_queue() {
     let spec = queued(&[queue((-10, -1)), queue((-20, -11))]);
@@ -61,7 +55,6 @@ fn a_higher_queues_ticket_goes_ahead_of_an_earlier_one_of_a_lower_queue() {
     assert_eq!(stands(&tickets, lower), None, "its queue stands under");
 }
 
-/// An arrival passes no waiting ticket of its own queue, only of a lower one.
 #[test]
 fn an_arrival_passes_no_ticket_of_its_queue_by_a_higher_band() {
     let spec = queued(&[queue((-10, -1)), queue((-20, -11))]);
@@ -82,7 +75,6 @@ fn an_arrival_passes_no_ticket_of_its_queue_by_a_higher_band() {
     assert_eq!(stands(&tickets, waiting), None);
 }
 
-/// A ticket's end is counted by the band its request stated.
 #[test]
 fn a_tickets_end_is_counted_by_the_band_its_request_stated() {
     let spec = queued(&[queue((-10, -1))]);
@@ -95,7 +87,6 @@ fn a_tickets_end_is_counted_by_the_band_its_request_stated() {
     assert_eq!(bands, [-7, -3]);
 }
 
-/// A push that splits a queue files each waiting ticket under its new queue.
 #[test]
 fn a_pushed_document_files_a_waiting_ticket_under_its_requests_new_queue() {
     let spec = queued(&[queue((-10, -1))]);
@@ -119,7 +110,6 @@ fn a_pushed_document_files_a_waiting_ticket_under_its_requests_new_queue() {
     assert!(!later.pool().waits.get(), "the order is empty");
 }
 
-/// A push that joins two queues files their tickets by arrival.
 #[test]
 fn a_pushed_document_that_joins_two_queues_files_their_tickets_by_arrival() {
     let spec = queued(&[queue((-5, -1)), queue((-10, -6))]);

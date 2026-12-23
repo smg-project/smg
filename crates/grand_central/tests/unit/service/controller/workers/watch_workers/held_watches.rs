@@ -1,11 +1,5 @@
-//! A watcher resuming from a previous run holds a proven list. A fresh leader with an
-//! unproven list holds the stream open and silent if the position indicates another history.
-//! From the first held step until settlement or the time bound, the leader makes no decisions,
-//! even across reconnects. Losing leadership ends the stream.
-
 use super::*;
 
-/// This position falls below the fresh log's first write, which comes after 9,000.
 fn place_of_the_run_before() -> Position {
     let before = leading(journaled_from(&LeasePlace::Process, 1_000));
     before.register(0, 1, "model-a");
@@ -47,7 +41,6 @@ async fn a_fresh_leader_holds_a_watch_of_the_run_before_until_its_rows_are_prove
     assert!(!run.store.decides_nothing(clock()));
 }
 
-/// The bound applies even with no rows or a pending verdict.
 #[tokio::test(start_paused = true)]
 async fn a_held_watch_is_told_to_start_again_at_the_bound_whatever_the_rows_read() {
     for registers in [true, false] {
@@ -74,8 +67,6 @@ async fn a_held_watch_is_told_to_start_again_at_the_bound_whatever_the_rows_read
     }
 }
 
-/// Poll inside the wake as another runtime thread might. If `leap` is set, advance once
-/// after the first pending poll at or past its target, before the feed task resumes.
 struct PollsAgain {
     stream: Mutex<Watching>,
     leap: Mutex<Option<(time::Instant, Duration)>>,
@@ -104,7 +95,6 @@ impl Wake for PollsAgain {
     }
 }
 
-/// Even if the bound passes mid-wake, the task owes a final look and wake without a write.
 #[tokio::test(start_paused = true)]
 async fn a_stream_that_parks_behind_the_last_wake_ahead_of_the_bound_is_woken_behind_it() {
     let held = place_of_the_run_before();
@@ -135,7 +125,6 @@ async fn a_stream_that_parks_behind_the_last_wake_ahead_of_the_bound_is_woken_be
     );
 }
 
-/// Writes can defer every timer tick, so the task must check the bound on every turn.
 #[tokio::test(start_paused = true)]
 async fn a_list_written_more_often_than_a_look_is_proven_at_the_first_write_behind_its_bound() {
     let held = place_of_the_run_before();
@@ -148,7 +137,6 @@ async fn a_list_written_more_often_than_a_look_is_proven_at_the_first_write_behi
         heard: Notify::new(),
     });
     parks(&mut polls.stream.lock(), &Waker::from(Arc::clone(&polls)));
-    // A verdict lands twice a look, at quarters: none at the bound itself.
     time::sleep(QUARTER).await;
     let id = run.register(1, 1, "model-a");
     let mut ready = false;
@@ -213,7 +201,6 @@ async fn a_snapshots_start_and_a_resume_this_log_holds_are_not_held_under_an_unp
     assert!(run.store.list_unproven(now) && !run.store.decides_nothing(now));
 }
 
-/// An evicted sequence with a nonzero term counts as this run even during another hold.
 #[tokio::test(start_paused = true)]
 async fn a_watcher_of_this_run_that_the_ring_let_go_is_not_held_under_an_unproven_list() {
     async fn told_at_once(run: &Leader, held: Position) {
@@ -267,7 +254,6 @@ async fn a_watcher_of_this_run_that_the_ring_let_go_is_not_held_under_an_unprove
     told_at_once(&run, held).await;
 }
 
-/// The first watch starts settlement checks even if no watch is held.
 #[tokio::test(start_paused = true)]
 async fn a_list_proven_before_a_watcher_resumes_holds_no_watch() {
     let held = place_of_the_run_before();
@@ -287,7 +273,6 @@ async fn a_list_proven_before_a_watcher_resumes_holds_no_watch() {
     assert!(!run.store.decides_nothing(clock()));
 }
 
-/// The role change must wake even a held stream.
 #[tokio::test(start_paused = true)]
 async fn a_lead_that_ends_under_the_hold_ends_the_held_stream() {
     let held = place_of_the_run_before();
@@ -308,7 +293,6 @@ async fn a_lead_that_ends_under_the_hold_ends_the_held_stream() {
     );
 }
 
-/// On the standby's first take, inherited rows count as proven even with a pending verdict.
 #[tokio::test]
 async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
     let leader = leader();
@@ -319,9 +303,8 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
         standby.elector.tick(Instant::now()).expect("a tick"),
         TickOutcome::Acquired { term: 2 }
     );
-    // The election's report tells the store a take ahead of its term.
     let taken = clock();
-    standby.store.lead_taken();
+    standby.store.lead_taken(2, true);
     standby.store.set_term(2);
     standby.lag.forget();
     standby.role.send_replace(Some(2));
@@ -355,7 +338,131 @@ async fn a_standby_that_takes_the_lead_over_its_leaders_rows_holds_no_watch() {
     assert!(!standby.store.list_unproven(taken) && !standby.store.decides_nothing(taken));
 }
 
-/// A membership or status change resets the settle time, as does a look without proof.
+#[tokio::test(start_paused = true)]
+async fn an_unsynced_standby_holds_a_resumed_watch_over_its_rows_until_settled() {
+    let leader = leader();
+    let id = leader.register(0, 1, "model-a");
+    stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
+    let mut standby = standby();
+    standby.follows(&leader);
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    let source = Source {
+        store: Arc::clone(&standby.store),
+        objects: Arc::clone(&standby.objects),
+        feed: standby.feed.clone(),
+        fence: standby.elector.fence(),
+        role: standby.role.subscribe(),
+        term: Some(2),
+        follows: Arc::clone(&standby.sync),
+    };
+    let lost = Position {
+        seq: standby.feed.log.head().seq + 5,
+        term: 2,
+    };
+    let mut stream = open(
+        source,
+        &standby.readers,
+        &told("gateway-a"),
+        Start::After(lost),
+        Vec::new(),
+    )
+    .expect("a seat for the watch");
+    parks(&mut stream, Waker::noop());
+    assert!(standby.store.decides_nothing(clock()));
+    time::sleep(SETTLE + LOOK + QUARTER).await;
+    let word = next(&mut stream).await;
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "{word:?}"
+    );
+    assert!(!standby.store.decides_nothing(clock()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_unsynced_takeover_cannot_inherit_an_earlier_leads_settle_time() {
+    let leader = leader();
+    let id = leader.register(0, 1, "model-a");
+    stand(&leader.objects, &leader.store, id, WorkerStatus::Ready);
+    let mut standby = standby();
+    standby.follows(&leader);
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    standby
+        .feed
+        .start(standby.role.subscribe(), Arc::clone(&standby.store));
+    // Let Looks record the first lead's proof epoch (first tick at LOOK) and stop just before settlement.
+    time::sleep(SETTLE + QUARTER).await;
+    assert!(standby.store.list_unproven(clock()));
+
+    // A later unsynced takeover opens while the role channel coalesces None into Some(4).
+    standby.store.lead_taken(4, false);
+    standby.store.set_term(4);
+    standby.store.lead_opened(clock());
+    standby.role.send_replace(None);
+    standby.role.send_replace(Some(4));
+    time::sleep(LOOK + QUARTER).await;
+    assert!(
+        standby.store.list_unproven(clock()),
+        "the new unsynced takeover inherited the earlier settle timestamp"
+    );
+    time::sleep(SETTLE + LOOK).await;
+    assert!(!standby.store.list_unproven(clock()));
+}
+
+#[test]
+fn a_delayed_look_starts_settling_only_after_the_lead_opens() {
+    let run = leader();
+    let id = run.register(0, 1, "model-a");
+    stand(&run.objects, &run.store, id, WorkerStatus::Ready);
+    run.store.lead_taken(2, false);
+
+    let t0 = Instant::now();
+    let clock = Arc::new(Mutex::new(t0));
+    let guard = run.store.lock_workers();
+    let (started_tx, started_rx) = mpsc::channel();
+    let look_store = Arc::clone(&run.store);
+    let look_clock = Arc::clone(&clock);
+    let waiter = thread::spawn(move || {
+        let mut looks = Looks::default();
+        started_tx.send(()).expect("signal start");
+        looks.look(&look_store, || *look_clock.lock());
+        looks
+    });
+    started_rx.recv().expect("thread started");
+    thread::sleep(Duration::from_millis(20));
+
+    let opened = t0 + SETTLE;
+    *clock.lock() = opened;
+    run.store.lead_opened(opened);
+    drop(guard);
+
+    let mut looks = waiter.join().expect("look thread");
+    let before_settle = opened + SETTLE - Duration::from_millis(1);
+    looks.look(&run.store, || before_settle);
+    assert!(
+        run.store.list_unproven(before_settle),
+        "a look blocked before lead_opened credited its wait toward SETTLE"
+    );
+    let at_settle = opened + SETTLE;
+    looks.look(&run.store, || at_settle);
+    assert!(!run.store.list_unproven(at_settle));
+}
+
 #[test]
 fn the_rows_are_settled_once_they_read_proven_at_one_epoch_for_the_settle_time() {
     let start = Instant::now();

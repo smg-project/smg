@@ -1,12 +1,3 @@
-//! gRPC client for the TokenSpeed scheduler service.
-//!
-//! Wire types are TokenSpeed-native end-to-end (`tokenspeed_proto::*`).
-//! Sampling-params builders are private `Self::build_*` methods that emit
-//! `tokenspeed_proto::SamplingParams` directly. Unary RPC responses
-//! (`get_model_info`, `get_server_info`, `get_loads`) also surface as
-//! native types — the router consumes them through dedicated
-//! `ModelInfo::TokenSpeed` / `ServerInfo::TokenSpeed` enum arms.
-
 use openai_protocol::{
     chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
     messages::CreateMessageRequest, sampling_params::SamplingParams as GenerateSamplingParams,
@@ -38,8 +29,7 @@ pub mod tokenspeed_proto {
     tonic::include_proto!("tokenspeed.grpc.scheduler");
 }
 
-/// Streaming `generate()` response that auto-aborts on drop. Concrete
-/// alias for the generic `crate::AbortOnDropStream`.
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<tokenspeed_proto::GenerateResponse>, TokenSpeedSchedulerClient>;
 
@@ -102,8 +92,6 @@ impl TokenSpeedSchedulerClient {
     crate::impl_get_tokenizer!();
     crate::impl_admin_ops!();
     crate::impl_subscribe_kv_events!();
-
-    // ── Request builders ──────────────────────────────────────────────
 
     pub fn build_generate_request_from_chat(
         request_id: String,
@@ -206,12 +194,8 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    // ── Private sampling-params builders ─────────────────────────────
-    //
-    // TokenSpeed declares every sampling scalar as `optional`. Scalars are
-    // wrapped in `Some(_)` so the wire presence bit is set;
-    // `helpers::apply_tokenspeed_sampling_defaults` later overwrites them
-    // with model-published defaults when a worker advertises them.
+    // TokenSpeed declares every sampling scalar as `optional`, so scalars are wrapped in `Some(_)`
+    // to set the wire presence bit.
 
     fn build_sampling_params_from_chat(
         request: &ChatCompletionRequest,
@@ -330,8 +314,6 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    // ── Constraint helpers ───────────────────────────────────────────
-
     fn build_constraint_for_chat(
         request: &ChatCompletionRequest,
         OutputConstraint { tool, set_aside }: OutputConstraint,
@@ -354,7 +336,6 @@ impl TokenSpeedSchedulerClient {
             ));
         }
 
-        // response_format wins over the tool constraint when both are set.
         if let Some((constraint_type, constraint_value)) = tool {
             if constraints.is_empty() {
                 let tool_constraint =
@@ -408,7 +389,6 @@ impl TokenSpeedSchedulerClient {
         }
     }
 
-    /// The engine's variant for the structured constraint a request names.
     fn constraint_of(
         constraint: Option<(ConstraintKind, String)>,
     ) -> Option<tokenspeed_proto::sampling_params::Constraint> {
@@ -426,13 +406,10 @@ impl TokenSpeedSchedulerClient {
         })
     }
 
-    /// The OpenAI-compatible `seed` on this wire's unsigned word: its bits ([`seed_bits`]).
     fn unsigned_sampling_seed(seed: Option<i64>) -> Option<u64> {
         seed.map(seed_bits)
     }
 
-    /// Resolve the TokenSpeed sampling seed: the native `sampling_seed` field
-    /// wins when set; the OpenAI-compatible `seed` is only the fallback.
     fn resolve_sampling_seed(sampling_seed: Option<u64>, legacy_seed: Option<i64>) -> Option<u64> {
         sampling_seed.or_else(|| Self::unsigned_sampling_seed(legacy_seed))
     }
@@ -449,10 +426,6 @@ impl TokenSpeedSchedulerClient {
         Self::resolve_sampling_seed(request.sampling_seed, request.seed)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Proto → protocol type conversions
-// ---------------------------------------------------------------------------
 
 impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
     fn from(load: tokenspeed_proto::SchedulerLoad) -> Self {
@@ -496,7 +469,6 @@ impl From<tokenspeed_proto::SchedulerLoad> for openai_protocol::worker::Schedule
             memory,
             queues,
             values: crate::stated_values(&load.values),
-            // TokenSpeed has no disagg section; canonical PD fields stay None.
             ..Default::default()
         }
     }
@@ -514,9 +486,8 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
                 avg_utilization: aggregate.avg_utilization,
             }
         });
-        // Before is_placeholder, Rust TokenSpeed reported active usage
-        // even at zero. Its cold rows alone omitted that field. Older
-        // Python replies can omit it on every row, including idle ranks.
+        // Before is_placeholder, Rust TokenSpeed reported active usage even at zero except on cold
+        // rows; older Python replies can omit it on every row, including idle ranks.
         let legacy_mixed = !resp.dp_rank_count_verified
             && !resp.loads.iter().any(|row| row.is_placeholder)
             && resp
@@ -547,18 +518,14 @@ impl From<tokenspeed_proto::GetLoadsResponse> for openai_protocol::worker::Worke
             aggregate,
             sampled_at: None,
             dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }
 
 impl TokenSpeedSchedulerClient {
-    /// `generate` with the request's large inline tensors as body frames of
-    /// their own (the crate's private `framed` module): no encode buffer of
-    /// the message's size, the same message on the wire. A plain fn like
-    /// `generate`, for the same reason: the request becomes its frames before
-    /// the future exists, so the boxed future holds the frame list and the
-    /// request id, not the request; the trace context is injected at the
-    /// first poll, as there.
+    /// The request becomes its frames before the future exists, so the future holds the frame list
+    /// and request id, not the request; trace context is injected at first poll.
     pub fn generate_framed(
         &self,
         req: tokenspeed_proto::GenerateRequest,
@@ -609,8 +576,6 @@ mod logit_bias_tests {
 
     use super::*;
 
-    /// A chat or completion request's `logit_bias` reaches the proto keyed by
-    /// the token id's text; a request without one sends an empty map.
     #[test]
     fn chat_and_completion_sampling_params_carry_logit_bias() {
         let bias = json!({"1": -100, "2": 100});
@@ -648,9 +613,6 @@ mod min_tokens_tests {
 
     use super::*;
 
-    /// A chat request's `min_tokens` reaches the proto as `min_new_tokens`, as
-    /// a completion request's does; a request without one sends the proto's
-    /// zero, which the engine reads as no minimum.
     #[test]
     fn chat_and_completion_sampling_params_carry_min_tokens() {
         let chat: ChatCompletionRequest = serde_json::from_value(json!({
@@ -827,9 +789,6 @@ mod constraint_mapping_tests {
     use super::*;
     use crate::request_fields::ConstraintKind;
 
-    /// A `response_format` set aside for the builder reads as absent: the tag
-    /// stays the one constraint, where the body's schema wins when nothing is
-    /// set aside.
     #[test]
     fn a_response_format_set_aside_leaves_the_tag_as_the_one_constraint() {
         use crate::request_fields::FormatSetAside;
@@ -855,14 +814,12 @@ mod constraint_mapping_tests {
             .constraint
         };
 
-        // The body's own format wins over a tool constraint on this engine.
         assert_eq!(
             constraint_of(OutputConstraint::tool(tag.clone())),
             Some(tokenspeed_proto::sampling_params::Constraint::JsonSchema(
                 r#"{"type":"object"}"#.to_string()
             ))
         );
-        // Set aside, it is not read, and the tag that answers it is the constraint.
         assert_eq!(
             constraint_of(OutputConstraint {
                 tool: tag,
@@ -875,7 +832,6 @@ mod constraint_mapping_tests {
         );
     }
 
-    /// Each constraint kind reaches the engine as its own variant; none stays none.
     #[test]
     fn constraint_of_maps_each_kind_to_the_engines_variant() {
         for (kind, expected) in [

@@ -1,7 +1,5 @@
-//! The direct WordPiece encoder against `tokenizers` itself, on a small
-//! tokenizer built in the test: every flag set of the normalizer over texts
-//! that reach each of its rules, every code point, the frame, the added
-//! tokens, the bound on a word, and the configurations the encoder declines.
+//! The direct WordPiece encoder against `tokenizers` itself, on a small tokenizer built in the
+//! test.
 
 use std::cmp::Ordering;
 
@@ -22,7 +20,6 @@ use crate::{
     traits::{Encoder, Encoding},
 };
 
-/// Whether `c` is in `class`, a sorted list of inclusive ranges.
 fn in_class(class: &[(u32, u32)], c: char) -> bool {
     let c = u32::from(c);
     class
@@ -38,14 +35,10 @@ fn in_class(class: &[(u32, u32)], c: char) -> bool {
         .is_ok()
 }
 
-/// What `clean_text` removes, by the class of `classes`: NUL, the
-/// replacement character, and the library's control characters (the three
-/// it counts as whitespace apart).
 fn removed(c: char) -> bool {
     in_class(classes::REMOVED, c)
 }
 
-/// The flags of the normalizer.
 #[derive(Debug, Clone, Copy)]
 struct Flags {
     clean_text: bool,
@@ -54,7 +47,6 @@ struct Flags {
     lowercase: bool,
 }
 
-/// The flags of an uncased tokenizer: marks go with the lowercase.
 const UNCASED: Flags = Flags {
     clean_text: true,
     handle_chinese_chars: true,
@@ -62,7 +54,6 @@ const UNCASED: Flags = Flags {
     lowercase: true,
 };
 
-/// The flags of a cased tokenizer.
 const CASED: Flags = Flags {
     clean_text: true,
     handle_chinese_chars: true,
@@ -70,11 +61,8 @@ const CASED: Flags = Flags {
     lowercase: false,
 };
 
-/// The added tokens, at the ids 0 to 4.
 const SPECIAL: &[&str] = &["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"];
 
-/// Pieces beyond the single letters: whole words, continuations,
-/// punctuation, and what the rules leave of the characters in `TEXTS`.
 const WORDS: &[&str] = &[
     "hello",
     "world",
@@ -112,10 +100,8 @@ const WORDS: &[&str] = &[
     "##\u{1d16d}",
 ];
 
-/// Each of these is a piece both as the start of a word and inside one.
 const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
-/// Texts that reach every rule of the normalizer and of the cut.
 const TEXTS: &[&str] = &[
     "",
     " ",
@@ -133,54 +119,36 @@ const TEXTS: &[&str] = &[
     "[ CLS ]",
     "#hello ##llo ###",
     "a\tb\nc\r\nd",
-    // Spaces beyond ASCII.
     "a\u{a0}b\u{2003}c\u{3000}d",
-    // Control characters, two of them whitespace to other readers.
     "a\u{85}b\u{1c}c\u{7f}d\u{1}e",
     "\0a\0",
     "a\u{fffd}b",
-    // Format characters.
     "a\u{200b}b\u{200d}c\u{ad}d\u{feff}e",
-    // A letter with its mark in one character, then in two.
     "h\u{e9}llo he\u{301}llo",
-    // Two marks in both orders.
     "e\u{301}\u{327} e\u{327}\u{301}",
-    // A removed character between two marks, then a kept one.
     "e\u{301}\0\u{327} e\u{301}a\u{327}",
-    // A mark with no letter.
     "\u{301}",
-    // A capital that lowercases to two characters; a titlecase digraph.
     "\u{130}stanbul \u{1c5}",
     "stra\u{df}e STRASSE",
-    // A sign that decomposes to a letter and a mark.
     "\u{212b}",
-    // Ideographs, alone and inside words, in three of their blocks.
     "\u{4e2d}\u{6587}\u{5b57}",
     "hello\u{4e2d}world\u{6587}",
     "\u{3400}\u{20000}\u{f900}",
-    // A syllable that decomposes to two pieces of the vocabulary.
     "\u{ac00}",
-    // Marks the strip keeps, which the decomposition sorts by their class:
-    // two of them in both orders, beside a mark it strips, and after a
-    // letter whose own mark it strips.
     "x\u{1d16d}\u{1d165} x\u{1d165}\u{1d16d}",
     "x\u{302e}\u{302a}\u{1d165} x\u{1d165}\u{302e}",
     "x\u{e9}\u{1d16d}\u{301}\u{1d165}",
     "\u{1d15f}\u{1d16d}\u{e9} \u{e9}\u{1d16d}\u{1d15f}",
-    // Spacing and nonspacing marks of one script.
     "\u{928}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
     "\u{bf}qu\u{e9}?",
     "a\u{2014}b\u{2026}",
-    // Fullwidth letters and punctuation.
     "\u{ff48}\u{ff45}\u{ff4c}\u{ff4c}\u{ff4f}\u{ff01}",
     "$5 ^ ` ~ + = < > |",
     "\u{1f600} a\u{1f600}b",
     "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
-    // Unassigned, private use, the last code point.
     "x\u{e0000}y\u{f0000}z\u{10ffff}",
 ];
 
-/// The vocabulary: each piece once, its id the count of those before it.
 fn vocabulary() -> Map<String, Value> {
     let mut vocabulary = Map::new();
     let pieces = SPECIAL
@@ -201,7 +169,6 @@ fn vocabulary() -> Map<String, Value> {
     vocabulary
 }
 
-/// A tokenizer file of the shape the encoder takes, under `flags`.
 fn definition(flags: Flags) -> Value {
     let added: Vec<Value> = SPECIAL
         .iter()
@@ -261,8 +228,6 @@ fn definition(flags: Flags) -> Value {
     })
 }
 
-/// `definition(flags)` with more added tokens behind the special ones, at
-/// the ids that follow the vocabulary.
 fn with_added(flags: Flags, contents: &[&str]) -> Value {
     let mut definition = definition(flags);
     let first = vocabulary().len();
@@ -283,7 +248,6 @@ fn with_added(flags: Flags, contents: &[&str]) -> Value {
     definition
 }
 
-/// The library's tokenizer of `definition`.
 fn library(definition: &Value) -> Tokenizer {
     definition
         .to_string()
@@ -291,7 +255,6 @@ fn library(definition: &Value) -> Tokenizer {
         .expect("the definition is a tokenizer")
 }
 
-/// The library's tokenizer of `definition` and the crate's over the same.
 fn pair(definition: &Value) -> (Tokenizer, HuggingFaceTokenizer) {
     let library = library(definition);
     let ours = HuggingFaceTokenizer::from_tokenizer(library.clone());
@@ -306,7 +269,6 @@ fn library_ids(library: &Tokenizer, text: &str, special: bool) -> Vec<u32> {
         .to_vec()
 }
 
-/// The crate's ids of `text`, which must come from the direct encoder.
 fn direct_ids(ours: &HuggingFaceTokenizer, text: &str, special: bool) -> Vec<u32> {
     match ours.encode(text, special).expect("the crate encodes") {
         Encoding::Plain(ids) => ids,
@@ -314,7 +276,6 @@ fn direct_ids(ours: &HuggingFaceTokenizer, text: &str, special: bool) -> Vec<u32
     }
 }
 
-/// The reason the encoder declines `definition`, if it does.
 fn declined(definition: &Value) -> Option<String> {
     WordPieceEncoder::from_tokenizer(&*library(definition))
         .err()
@@ -323,8 +284,6 @@ fn declined(definition: &Value) -> Option<String> {
 
 #[test]
 fn every_flag_set_encodes_as_the_library_does() {
-    // A word at the model's bound, one past it, and one past it in
-    // characters that take two bytes each.
     let long = [
         "x".repeat(100),
         "x".repeat(101),
@@ -346,29 +305,18 @@ fn every_flag_set_encodes_as_the_library_does() {
     }
 }
 
-/// Every code point between two letters under the uncased and the cased
-/// rule sets, through the whole encode, the pieces included, against the
-/// library's ids. Ids show a difference only where it changes a cut or a
-/// piece of the small vocabulary: a word that leaves the vocabulary is the
-/// unknown token whatever character it holds, so a character that comes
-/// out as another letter outside the vocabulary passes here
-/// (`every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
-/// compares the words).
 #[test]
 fn every_code_point_encodes_as_the_library_does() {
     every_code_point_under(UNCASED);
     every_code_point_under(CASED);
 }
 
-/// The same walk under all 16 rule sets a tokenizer file can ask for.
 #[test]
 #[ignore = "walks every code point under all 16 rule sets, about 45 s in a debug build; run with --ignored"]
 fn every_code_point_encodes_as_the_library_does_under_every_rule_set() {
     every_rule_set().for_each(every_code_point_under);
 }
 
-/// Every code point between two letters under `flags`, 256 to a text,
-/// and one at a time where a text differs.
 fn every_code_point_under(flags: Flags) {
     const CHUNK: u32 = 256;
     let (library, ours) = pair(&definition(flags));
@@ -391,14 +339,10 @@ fn every_code_point_under(flags: Flags) {
     }
 }
 
-/// The 16 rule sets a tokenizer file can ask for (an unset `strip_accents`
-/// takes the lowercase's value, so it is one of these).
 fn every_rule_set() -> impl Iterator<Item = Flags> {
     every_flag_set().filter(|flags| flags.strip_accents.is_some())
 }
 
-/// The 24 flag sets a tokenizer file can write: the 16 rule sets, and the
-/// eight that leave `strip_accents` unset.
 fn every_flag_set() -> impl Iterator<Item = Flags> {
     (0..24u8).map(|bits| Flags {
         clean_text: bits & 1 != 0,
@@ -408,8 +352,6 @@ fn every_flag_set() -> impl Iterator<Item = Flags> {
     })
 }
 
-/// The words the crate's encoder ends on `text`, each behind a line feed,
-/// into `words`, whose buffer it reuses.
 fn direct_words(ours: &HuggingFaceTokenizer, text: &str, words: &mut String) {
     words.clear();
     ENDED_WORDS.set(Some(std::mem::take(words)));
@@ -417,19 +359,12 @@ fn direct_words(ours: &HuggingFaceTokenizer, text: &str, words: &mut String) {
     *words = ENDED_WORDS.take().expect("the words were collected");
 }
 
-/// Whether the library's pre-tokenizer sets each code point apart, by the
-/// class of `classes` (held to the pre-tokenizer itself by
-/// `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`).
 fn punctuation_of_every_code_point() -> Vec<bool> {
     (0..=0x10_FFFF)
         .map(|code| char::from_u32(code).is_some_and(punctuation))
         .collect()
 }
 
-/// The words the library's normalizer leaves of `text`, cut as its
-/// pre-tokenizer cuts (a whitespace ends a word, a character of
-/// `punctuation` is a word of its own), each behind a line feed, into
-/// `words`.
 fn library_words(normalizer: BertNormalizer, punctuation: &[bool], text: &str, words: &mut String) {
     words.clear();
     let mut normalized = NormalizedString::from(text);
@@ -454,8 +389,6 @@ fn library_words(normalizer: BertNormalizer, punctuation: &[bool], text: &str, w
     }
 }
 
-/// The words the library's pre-tokenizer cuts `text` into, each behind a
-/// line feed, into `words`.
 fn pre_tokenized_words(text: &str, words: &mut String) {
     words.clear();
     let mut split = PreTokenizedString::from(text);
@@ -468,8 +401,6 @@ fn pre_tokenized_words(text: &str, words: &mut String) {
     }
 }
 
-/// A code point between two letters, behind a space: a word that the
-/// character's answer joins, cuts or leaves whole.
 fn between_letters(c: char, text: &mut String) {
     text.push('x');
     text.push(c);
@@ -477,10 +408,8 @@ fn between_letters(c: char, text: &mut String) {
     text.push(' ');
 }
 
-/// A code point after a letter and before U+1D165, a mark the strip keeps
-/// of a high class (216): where the code point leaves a mark of a higher
-/// class, the decomposition sorts U+1D165 before it, which no entry that
-/// answers the code point alone can say.
+/// A code point after a letter and before U+1D165, a mark the strip keeps of a high class (216);
+/// the decomposition sorts U+1D165 before any mark of a higher class the code point leaves.
 fn before_a_high_mark(c: char, text: &mut String) {
     text.push('x');
     text.push(c);
@@ -489,14 +418,9 @@ fn before_a_high_mark(c: char, text: &mut String) {
     text.push(' ');
 }
 
-/// The mark `before_a_low_mark` writes: U+11446, which the strip keeps, of
-/// class 7, the lowest class of any mark the strip keeps
-/// (`no_kept_mark_is_of_a_lower_class_than_the_low_mark`).
+/// U+11446, a mark the strip keeps, of class 7, the lowest of any mark it keeps.
 const LOW_MARK: char = '\u{11446}';
 
-/// A code point after a letter and before `LOW_MARK`, which the
-/// decomposition sorts before any mark of a higher class the code point
-/// leaves, a virama of class 9 among them.
 fn before_a_low_mark(c: char, text: &mut String) {
     text.push('x');
     text.push(c);
@@ -505,14 +429,10 @@ fn before_a_low_mark(c: char, text: &mut String) {
     text.push(' ');
 }
 
-/// A form the walk writes a code point in.
 type Form = fn(char, &mut String);
 
-/// The forms the walk writes each code point in.
 const FORMS: [Form; 3] = [between_letters, before_a_high_mark, before_a_low_mark];
 
-/// The text of the `count` code points from `first`, each in `form`, into
-/// `text`.
 fn chunk_text(first: u32, count: u32, form: Form, text: &mut String) {
     text.clear();
     for c in (first..first + count).filter_map(char::from_u32) {
@@ -520,9 +440,6 @@ fn chunk_text(first: u32, count: u32, form: Form, text: &mut String) {
     }
 }
 
-/// Every code point from U+0000 to U+10FFFF under `flags`, each in `form`:
-/// the words the encoder ends against the words the library's normalizer
-/// leaves, cut by `punctuation`.
 fn every_code_point_leaves_the_words_of_the_library_under(
     flags: Flags,
     form: Form,
@@ -554,11 +471,8 @@ fn every_code_point_leaves_the_words_of_the_library_under(
     }
 }
 
-/// `LOW_MARK` is a mark the strip keeps, and no mark the strip keeps is of
-/// a lower class: a mark of a class from 1 to 6 after a code point could
-/// move before a class-7 mark the code point leaves, which the form of
-/// `before_a_low_mark` would not show. Fails with the code point when the
-/// decomposition's data gains such a mark.
+/// `LOW_MARK` is a mark the strip keeps and none it keeps is of a lower class: a mark of class 1 to
+/// 6 after a code point could move before a class-7 mark the code point leaves.
 #[test]
 fn no_kept_mark_is_of_a_lower_class_than_the_low_mark() {
     let kept = |c: char| !in_class(classes::NONSPACING_MARK, c);
@@ -575,29 +489,9 @@ fn no_kept_mark_is_of_a_lower_class_than_the_low_mark() {
     }
 }
 
-/// Every code point from U+0000 to U+10FFFF under each of the 16 rule
-/// sets, in each of the three forms of `FORMS`: `x{c}y`, `x{c}\u{1d165}y`
-/// and `x{c}\u{11446}y`, each behind a space. The words the encoder ends
-/// (the table's answer where it holds the character, the general path or
-/// the rules where it does not) are compared with the words the library's
-/// normalizer leaves, cut as its pre-tokenizer cuts; and, once, the
-/// pre-tokenizer itself on every code point between two letters, which
-/// holds that cut. A word's text decides its ids under any vocabulary. The
-/// first form checks what each character leaves; the two with a kept mark
-/// after it check that a character the table answers alone (by its entry,
-/// or as one of `known::ALONE_IN_RUN` before a byte of ASCII) is one the
-/// canonical order cannot move past a mark of either class (216, and 7,
-/// the lowest of the marks the strip keeps). A table that
-/// parts from the library, through a dependency that moves the Unicode
-/// data or a rule of the normalizer, or through an entry, a block or a
-/// list of `known` edited by hand, fails here with the code point and the
-/// rule set. A surrogate is no `char` and never reaches the encoder (lossy
-/// decoding makes it U+FFFD). The rule sets and forms run on threads of
-/// their own.
 #[test]
 fn every_code_point_leaves_the_words_of_the_library_under_every_rule_set() {
     let punctuation = punctuation_of_every_code_point();
-    // The pre-tokenizer first, then each rule set in each form.
     let jobs: Vec<Option<(Flags, Form)>> = std::iter::once(None)
         .chain(
             every_rule_set().flat_map(|flags| FORMS.iter().map(move |&form| Some((flags, form)))),
@@ -625,8 +519,6 @@ fn every_code_point_leaves_the_words_of_the_library_under_every_rule_set() {
     });
 }
 
-/// The library's pre-tokenizer on every code point between two letters,
-/// against the cut `library_words` makes with `punctuation`.
 fn the_pre_tokenizer_cuts_as_the_class_says(punctuation: &[bool]) {
     const CHUNK: u32 = 0x1000;
     let (mut text, mut ours, mut theirs) = (String::new(), String::new(), String::new());
@@ -651,10 +543,6 @@ fn the_pre_tokenizer_cuts_as_the_class_says(punctuation: &[bool]) {
     }
 }
 
-/// Under every flag set, the texts of `TEXTS` and every code point from
-/// U+0080 to U+30FF, where most blocks the table of `known` holds stand,
-/// in one text, as ids: the flag sets its entries are for read them from
-/// the table, the others by the rules.
 #[test]
 fn every_flag_set_encodes_the_scripts_of_the_table_as_the_library_does() {
     let mut text = TEXTS.join(" ");
@@ -673,8 +561,6 @@ fn every_flag_set_encodes_the_scripts_of_the_table_as_the_library_does() {
     }
 }
 
-/// What an uncased normalizer and the pre-tokenizer make of `c` alone, as
-/// an entry of the table of `known`, read off the library.
 fn known_entry_of(c: char) -> u32 {
     if removed(c) {
         return known::REMOVED;
@@ -700,9 +586,6 @@ fn known_entry_of(c: char) -> u32 {
         [] if in_place => return known::JOINS,
         _ => known::GENERAL,
     };
-    // Alone in its run, it leaves its decomposition where the library does
-    // and every part joins the word; without the strip it leaves itself, so
-    // it must have no case either.
     let starters = canonical_combining_class(c) == 0
         && parts
             .iter()
@@ -717,11 +600,6 @@ fn known_entry_of(c: char) -> u32 {
     }
 }
 
-/// Whether `c` has none of the properties a rule reads: no class, a
-/// starter with no decomposition and no case, so that every rule set leaves
-/// it as itself. A character `clean_text` removes or a whitespace has one,
-/// and an ideograph or a Hangul syllable, which the encoder answers by
-/// rule, is not counted here.
 fn plain(c: char) -> bool {
     let mut parts = Vec::new();
     decompose_canonical(c, |part| parts.push(part));
@@ -734,18 +612,14 @@ fn plain(c: char) -> bool {
         && c.to_lowercase().eq([c])
 }
 
-/// A character the encoder answers by rule when the table does not hold it.
 fn by_rule(c: char) -> bool {
     is_cjk(c) || HANGUL.contains(&u32::from(c))
 }
 
-/// Whether the class says the pre-tokenizer sets `c` apart (the encoder
-/// asks the table of `known` first).
 fn punctuation(c: char) -> bool {
     in_class(classes::PUNCTUATION, c)
 }
 
-/// The entry the classes alone give `c`, which the lists of `known` amend.
 fn known_default_of(c: char) -> u32 {
     if removed(c) {
         known::REMOVED
@@ -760,7 +634,6 @@ fn known_default_of(c: char) -> u32 {
     }
 }
 
-/// The characters beyond ASCII the table of `known` holds.
 fn held() -> impl Iterator<Item = char> {
     (0x80..=0x10_FFFF)
         .filter_map(char::from_u32)
@@ -792,12 +665,6 @@ fn the_known_table_is_what_the_library_makes() {
     }
 }
 
-/// Every entry of the table goes to exactly one place in the pass: it is
-/// removed, or one of the three entries the pass names before `leave`
-/// (`known::GENERAL`, `known::ALONE_IN_RUN`, `known::STARTERS`, which go
-/// on to the general path), or of a kind `leave` decodes (`known::JOINS`,
-/// `known::ALONE`). A kind added to `known` without a place in the pass
-/// fails here with the code point.
 #[test]
 fn every_entry_goes_to_one_place_in_the_pass() {
     for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
@@ -815,13 +682,6 @@ fn every_entry_goes_to_one_place_in_the_pass() {
     }
 }
 
-/// The table is what lets the encoder skip the class searches under
-/// `clean_text`: every removed character and every whitespace is in a block
-/// it holds, and no ideograph `handle_chinese_chars` sets apart is. Without
-/// `clean_text` the encoder takes a character `clean_text` would remove as
-/// it stands (a whitespace ends the word) and a whitespace as the end of
-/// the word, under every other flag: each is so under every normalizer
-/// without `clean_text`, alone.
 #[test]
 fn the_table_holds_every_removed_character_and_whitespace() {
     let normalizers: Vec<BertNormalizer> =
@@ -853,12 +713,6 @@ fn the_table_holds_every_removed_character_and_whitespace() {
     }
 }
 
-/// A character of a block the table does not hold has none of the
-/// properties a rule reads (`plain`), unless the encoder answers it by
-/// rule: what lets a miss of the table push the character as it stands.
-/// The properties come from the crates the library calls, not from the
-/// library; `every_code_point_leaves_the_words_of_the_library_under_every_rule_set`
-/// holds the misses to the library itself.
 #[test]
 fn a_character_the_table_does_not_hold_is_itself() {
     for c in (0x80..=0x10_FFFF).filter_map(char::from_u32) {
@@ -868,9 +722,6 @@ fn a_character_the_table_does_not_hold_is_itself() {
     }
 }
 
-/// The ideographs and the syllables the encoder answers by rule: an
-/// ideograph outside the compatibility blocks has no decomposition, no case
-/// and is no punctuation; a syllable decomposes to the jamo of the rule.
 #[test]
 fn ideographs_and_syllables_are_what_the_rules_make_of_them() {
     for c in (0..=0x10_FFFF)
@@ -909,8 +760,6 @@ fn ideographs_and_syllables_are_what_the_rules_make_of_them() {
     }
 }
 
-/// The words the encoder ends on `text` against those the library's
-/// normalizer and pre-tokenizer leave, under each of the 16 rule sets.
 fn words_are_the_library_s(text: &str) {
     let punctuation = punctuation_of_every_code_point();
     let (mut ours, mut theirs) = (String::new(), String::new());
@@ -928,13 +777,6 @@ fn words_are_the_library_s(text: &str) {
     }
 }
 
-/// Marks the strip keeps, which the decomposition sorts by their class,
-/// compared as words (a word's text decides its ids under any vocabulary,
-/// where the ids of the small vocabulary are the unknown token either
-/// way). U+1D16D (class 226) and U+1D165 (216) on both sides of a removed
-/// character: the general run goes on past it, so the two marks swap. The
-/// decomposition of U+1D15F, U+1D158 U+1D165 (216), before U+1B44 (9): the
-/// order puts U+1B44 between them.
 #[test]
 fn kept_marks_are_sorted_as_the_library_sorts_them() {
     let across_removed = "x\u{1d16d}\u{200b}\u{1d165}";
@@ -950,23 +792,12 @@ fn kept_marks_are_sorted_as_the_library_sorts_them() {
     assert_eq!(words, "\n\u{1d158}\u{1b44}\u{1d165}");
 }
 
-/// The work of one encode on this thread.
 fn work_of(ours: &HuggingFaceTokenizer, text: &str) -> Work {
     WORK.with(|work| work.set(Work::default()));
     direct_ids(ours, text, false);
     WORK.with(|work| work.get())
 }
 
-/// The work the encoder spends, counted: text of ASCII reads no table and
-/// runs no general path; a removed character or a whitespace, alone, in a
-/// run or inside a word, is one read of the table (through either of its
-/// accessors) and no general run; a
-/// character whose entry says what it leaves (one of `known::ALONE_IN_RUN`
-/// alone in its run), a syllable, an ideograph and a character of a block
-/// the table does not hold run no general path; a character whose
-/// decomposition holds a mark the strip keeps runs one. A change that
-/// brings back such work fails here. It counts work, not time: what a read
-/// of the table costs is the instruction counts' to show.
 #[test]
 fn the_counted_work_is_what_each_kind_of_character_needs() {
     let (_, uncased) = pair(&definition(UNCASED));
@@ -979,8 +810,6 @@ fn the_counted_work_is_what_each_kind_of_character_needs() {
     for text in ["", "a", "sixteen bytes ab", english] {
         assert_eq!(work_of(&kept, text), Work::default(), "{text:?}");
     }
-    // Without `clean_text`, a lone whitespace or a character it would
-    // remove is answered by the table too.
     for text in ["\u{85}", "\u{a0}", "\u{200b}", "\u{3000}", "x\u{ad}y"] {
         assert_eq!(work_of(&kept, text).general_runs, 0, "{text:?}");
     }
@@ -1014,8 +843,6 @@ fn the_counted_work_is_what_each_kind_of_character_needs() {
     for text in ["\u{d55c}\u{ad6d}\u{c5b4}", "\u{4e2d}\u{6587}", "x\u{ac00}y"] {
         assert_eq!(work_of(&uncased, text).general_runs, 0, "{text:?}");
     }
-    // A character of a block the table does not hold, alone and with a
-    // removed character between two of them.
     for ours in [&uncased, &cased, &kept] {
         for text in [
             "\u{1230}\u{120b}\u{121d}",
@@ -1024,23 +851,11 @@ fn the_counted_work_is_what_each_kind_of_character_needs() {
             assert_eq!(work_of(ours, text).general_runs, 0, "{text:?}");
         }
     }
-    // A sign the table holds that leaves one letter (the angstrom sign), and
-    // one whose decomposition holds starters alone.
     for text in ["\u{212b}a", "x\u{9cb}\u{9cb}y"] {
         assert_eq!(work_of(&uncased, text).general_runs, 0, "{text:?}");
     }
-    // A character that decomposes to a mark the strip keeps takes the
-    // general run, which goes on past a removed character.
     let work = work_of(&uncased, "\u{1d15e}\u{200b}\u{e9}\u{301}");
     assert_eq!(work.general_runs, 1);
-    // Every read of the table, by kind. Under the strip and the lowercase a
-    // character the table answers is one read. Without the lowercase the
-    // cut reads the class of punctuation of what it is handed, so a
-    // character the table holds is read twice: once for its entry, once in
-    // the cut. A decomposition of starters reads the class of mark of each
-    // part and the cut each part it keeps; a general run reads, for each
-    // character, whether it ends the run, and for each part of the
-    // decomposition the class of mark and, where it is kept, punctuation.
     let reads = [
         (&uncased, "\u{e9}", 1),
         (&uncased, "\u{e9}\u{e9}\u{e9}\u{e9}", 4),
@@ -1086,18 +901,12 @@ fn a_word_is_cut_longest_piece_first_and_framed_on_request() {
             id("[SEP]")
         ]
     );
-    // No piece continues the word with this letter: the word is unknown
-    // whole, the piece that started it included.
     assert_eq!(
         direct_ids(&ours, "hello\u{3b1} hello", false),
         [id("[UNK]"), id("hello")]
     );
 }
 
-/// Words longer than every piece, around pieces of 16 to 21 bytes that
-/// start and continue a word (the longest of each kind is the bound past
-/// which the model's map is not asked), are cut as the library cuts them,
-/// with the characters beyond ASCII that a cut may fall beside.
 #[test]
 fn words_past_the_longest_piece_of_each_kind_are_cut_as_the_library_cuts_them() {
     const LONG: [&str; 5] = [
@@ -1182,15 +991,11 @@ fn an_added_token_is_cut_from_the_raw_text_as_it_stands() {
         direct_ids(&ours, "hello[MASK]world", false),
         [id("hello"), id("[MASK]"), id("world")]
     );
-    // The token is matched before the text is lowercased, so its lowercase
-    // spelling is three words.
+    // The token is matched before the text is lowercased, so its lowercase spelling is three words.
     assert_eq!(
         direct_ids(&ours, "[mask]", false),
         [id("["), id("m"), id("##a"), id("##s"), id("##k"), id("]")]
     );
-    // A token at each end of the text, two in a row, a start that no token
-    // finishes, and a token behind a run beyond ASCII, between two marks
-    // and between two removed characters.
     let texts = [
         "[CLS]",
         "[CLS][SEP]",
@@ -1223,9 +1028,6 @@ fn an_added_token_is_cut_from_the_raw_text_as_it_stands() {
 
 #[test]
 fn added_tokens_are_cut_leftmost_first_and_longest_first() {
-    // Two tokens that start alike, one of them the start of the other; one
-    // that starts inside them; one that starts with a letter and is a piece
-    // too; one that starts with a space.
     let (library, ours) = pair(&with_added(UNCASED, &["<a", "<ab", "b>", "hello", " ."]));
     assert_eq!(ours.encode_path(), EncodePath::Native);
     let id = |token: &str| {
@@ -1233,14 +1035,9 @@ fn added_tokens_are_cut_leftmost_first_and_longest_first() {
             .token_to_id(token)
             .expect("a token of the tokenizer")
     };
-    // The longest of the tokens that stand at one place.
     assert_eq!(direct_ids(&ours, "<abc", false), [id("<ab"), id("c")]);
-    // The leftmost token: the one that starts inside it is text.
     assert_eq!(direct_ids(&ours, "<ab>", false), [id("<ab"), id("[UNK]")]);
-    // A start no token finishes is a character of its class, and the next
-    // byte is asked in its turn.
     assert_eq!(direct_ids(&ours, "<b>", false), [id("[UNK]"), id("b>")]);
-    // A token is cut inside a word.
     assert_eq!(direct_ids(&ours, "ahello", false), [id("a"), id("hello")]);
     assert_eq!(
         direct_ids(&ours, "hellohello", false),
@@ -1283,8 +1080,6 @@ fn added_tokens_are_cut_leftmost_first_and_longest_first() {
 
 #[test]
 fn a_set_of_added_tokens_the_pass_does_not_cut_is_declined() {
-    // A token that starts beyond ASCII, one that starts with a byte the
-    // normalizer removes, and one token more than the encoder tries.
     let many: Vec<String> = (SPECIAL.len()..=MAX_ADDED)
         .map(|n| format!("<{n}>"))
         .collect();
@@ -1302,7 +1097,6 @@ fn a_set_of_added_tokens_the_pass_does_not_cut_is_declined() {
             "the added tokens {contents:?}: {declined:?}"
         );
     }
-    // As many tokens as the encoder tries are taken.
     let (library, ours) = pair(&with_added(UNCASED, &many[1..]));
     assert_eq!(ours.encode_path(), EncodePath::Native);
     for text in ["<5><32>x<6", "<31><32", "a<10>b<6>"] {
@@ -1312,8 +1106,6 @@ fn a_set_of_added_tokens_the_pass_does_not_cut_is_declined() {
             "{text:?}"
         );
     }
-    // Where the normalizer keeps the control characters, a token that
-    // starts with one is taken.
     let kept = Flags {
         clean_text: false,
         ..UNCASED
@@ -1414,8 +1206,6 @@ fn a_configuration_the_encoder_does_not_reproduce_is_declined_with_its_reason() 
             "a {block} block: {declined:?}"
         );
     }
-    // A token the library matches after normalization is not cut from the
-    // raw text as it stands.
     let mut definition = definition(UNCASED);
     definition["added_tokens"][4]["normalized"] = json!(true);
     let declined = declined(&definition);
@@ -1443,9 +1233,6 @@ fn a_declined_tokenizer_encodes_in_the_library_as_before() {
     );
 }
 
-/// The table serves a build under the Unicode versions it was read under,
-/// and no other: another release of the standard library's tables or of
-/// the decomposition declines.
 #[test]
 fn the_table_serves_only_the_unicode_versions_it_was_read_under() {
     assert_eq!(
@@ -1468,14 +1255,10 @@ fn the_table_serves_only_the_unicode_versions_it_was_read_under() {
         let declined = unicode_matches(built, known::UNICODE).expect_err("another version");
         assert!(declined.to_string().contains("Unicode"), "{declined}");
     }
-    // This build takes the direct encoder.
     let (_, ours) = pair(&definition(UNCASED));
     assert_eq!(ours.encode_path(), EncodePath::Native);
 }
 
-/// A load that sees other Unicode versions than the table's declines, and
-/// encodes in the library: under every flag set, the texts of `TEXTS` with
-/// and without the added tokens, as the library does.
 #[test]
 fn a_load_under_other_unicode_versions_encodes_in_the_library() {
     let (major, minor, update) = known::UNICODE.std;
@@ -1503,7 +1286,6 @@ fn a_load_under_other_unicode_versions_encodes_in_the_library() {
     }
 }
 
-/// The code points `accepts` holds, as inclusive ranges.
 fn ranges_where(mut accepts: impl FnMut(char) -> bool) -> Vec<(u32, u32)> {
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for c in (0..=0x10_FFFF).filter_map(char::from_u32) {
@@ -1519,7 +1301,6 @@ fn ranges_where(mut accepts: impl FnMut(char) -> bool) -> Vec<(u32, u32)> {
     ranges
 }
 
-/// What the library's normalizer leaves of `text`.
 fn normalized(normalizer: BertNormalizer, text: &str) -> String {
     let mut normalized = NormalizedString::from(text);
     normalizer
@@ -1528,13 +1309,8 @@ fn normalized(normalizer: BertNormalizer, text: &str) -> String {
     normalized.get().to_owned()
 }
 
-/// Prints the tables of `classes.rs`, each class read off the library
-/// itself one character at a time: what its normalizer removes under
-/// `clean_text`, what it drops under `strip_accents`, and what its
-/// pre-tokenizer sets apart.
-///
-/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_class_tables -- --ignored --nocapture`
-/// and replace the tables of the file with the output between the markers.
+/// Run `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_class_tables -- --ignored
+/// --nocapture` and replace the tables of the file with the output between the markers.
 #[test]
 #[ignore = "prints the tables of wordpiece/classes.rs"]
 #[expect(clippy::print_stdout)]
@@ -1582,15 +1358,6 @@ fn print_the_class_tables() {
     println!("// END");
 }
 
-/// The text of `known.rs` below its marker, read off the library: the
-/// blocks the table holds beyond those with a removed character or a
-/// whitespace (each block with a character beyond ASCII the library does
-/// not leave as itself under some rule set, the ideographs and the
-/// syllables apart), and, for every character beyond ASCII in a block the
-/// table holds, where what an uncased normalizer and the pre-tokenizer make
-/// of it alone (`known_entry_of`) is not what its classes give
-/// (`known_default_of`). It reads the table of `known` nowhere, so it
-/// prints what the table should be, not what it is.
 fn known_lists() -> String {
     let mut more_blocks: Vec<u32> = (0x80..=0x10_FFFF)
         .filter_map(char::from_u32)
@@ -1688,13 +1455,8 @@ fn known_lists() -> String {
     text
 }
 
-/// The line in `known.rs` below which its generated lists stand.
 const KNOWN_MARKER: &str = "// GENERATED: everything below this line.";
 
-/// Whether `file`, a text of `known.rs`, holds `lists` below its marker:
-/// line for line, so that a checkout with CRLF endings holds them too, and
-/// without blank lines at either end of the generated part, so that what
-/// is pasted below the marker may start or end with one or not.
 fn holds_the_lists(file: &str, lists: &str) -> bool {
     let mut lines = file.lines();
     if !lines.any(|line| line == KNOWN_MARKER) {
@@ -1717,10 +1479,6 @@ fn holds_the_lists(file: &str, lists: &str) -> bool {
     ours[a..b] == theirs[c..d]
 }
 
-/// `known.rs` below its marker is what `known_lists` prints from the
-/// library, line for line: a dependency or a compiler that moves what the
-/// library makes of a character, or an edit of the lists by hand, fails
-/// here (print the lists again with `print_the_known_lists`).
 #[test]
 fn the_lists_of_known_are_what_the_library_makes() {
     assert!(
@@ -1730,12 +1488,6 @@ fn the_lists_of_known_are_what_the_library_makes() {
     );
 }
 
-/// The comparison of the lists reads lines: `known.rs` holds them with LF
-/// and with CRLF endings, and with no blank line, one or two between the
-/// marker and the lists (each layout is made here, whichever the file
-/// has); with one entry changed, or without its marker, it does not. The
-/// file is read with LF endings whichever this checkout has, so that the
-/// CRLF text made of it here is one.
 #[test]
 fn the_lists_of_known_compare_line_for_line() {
     let file = include_str!("known.rs").replace("\r\n", "\n");
@@ -1761,11 +1513,6 @@ fn the_lists_of_known_compare_line_for_line() {
     ));
 }
 
-/// Pure ASCII words, mixed-case ASCII words across the stack buffer edge,
-/// ASCII punctuation runs, control and whitespace bytes, CJK ideographs,
-/// alternate prefixes and unknown tokens, and `max_input_chars_per_word`
-/// borders (including 0, 1, 5, 31, 32, 33) match `tokenizers` under every
-/// normalizer rule set, both alone and in batches across eight threads.
 #[test]
 fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
     let mut all_ascii_punct = String::new();
@@ -1822,8 +1569,6 @@ fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
 
     for flags in every_flag_set() {
         let mut def = definition(flags);
-        // Distinct cased and uncased entries so skipping or wrongly applying
-        // lowercase changes ids immediately.
         let vocab = def["model"]["vocab"].as_object_mut().expect("vocab map");
         let next = vocab.len() as u64;
         vocab.insert("Hello".into(), json!(next));
@@ -1843,8 +1588,6 @@ fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
         }
     }
 
-    // Exact `max_input_chars_per_word` borders across 0, 1, 5, 31, 32, 33,
-    // plus alternate continuation prefix and unknown token.
     for bound in [0usize, 1, 5, 31, 32, 33] {
         for (flags, prefix, unk) in [
             (UNCASED, "##", "[UNK]"),
@@ -1905,7 +1648,6 @@ fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
         }
     }
 
-    // Eight-thread concurrent and batch encoding parity.
     let (lib, ours) = pair(&definition(UNCASED));
     let expected: Vec<Vec<u32>> = borders.iter().map(|t| library_ids(&lib, t, true)).collect();
     let batch = ours
@@ -1927,13 +1669,6 @@ fn direct_ascii_punctuation_and_ideograph_roads_match_the_library() {
     });
 }
 
-/// Covers the two borders of the direct ASCII road on an uncased model:
-/// 1. Upper-case and mixed-case words of 32, 33, and 34 bytes (specifically
-///    lowercase runs of 31, 32, and 33 bytes followed by an uppercase letter,
-///    which test the `< 32` stack-buffer boundary without overflowing `[0u8; 32]`).
-/// 2. Every one of the 32 ASCII punctuation marks (`0x21..=0x7E`, including `'~'`)
-///    carrying a distinct non-`[UNK]` vocabulary id, both standalone and beside
-///    ASCII words.
 #[test]
 fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library() {
     let mut def = definition(UNCASED);
@@ -1952,8 +1687,6 @@ fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library(
         }
     }
     assert_eq!(punct_chars.len(), 32, "expected 32 ASCII punctuation marks");
-    // Distinct whole-word entries at 32, 33, and 34 lowercase 'a's so any
-    // truncation or mis-split around the 32-byte stack buffer changes ids.
     for len in [32usize, 33, 34] {
         let word = "a".repeat(len);
         if !vocab.contains_key(&word) {
@@ -1965,7 +1698,6 @@ fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library(
     assert_eq!(ours.encode_path(), EncodePath::Native);
     let unk = lib.token_to_id("[UNK]").expect("unk id");
 
-    // Every one of the 32 ASCII punctuation marks resolves to its exact id (not [UNK]).
     for &ch in &punct_chars {
         let single = ch.to_string();
         let want = library_ids(&lib, &single, false);
@@ -1985,8 +1717,6 @@ fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library(
         }
     }
 
-    // Upper-case and lowercase-prefix+upper-case words of 32, 33, and 34 bytes
-    // on the uncased model.
     let upper_cases = [
         "A".repeat(32),
         "A".repeat(33),
@@ -2010,12 +1740,6 @@ fn uppercase_stack_buffer_borders_and_every_ascii_punctuation_match_the_library(
     }
 }
 
-/// A one-byte ASCII word that the whole-word lookup has just missed leaves
-/// the split no shorter prefix to try (`len == 0` in `pieces_from`): the word
-/// is the unknown token, as in the library. The arm is reached from the
-/// unchanged ASCII road (a control byte, which is a letter when `clean_text`
-/// is off) and from the lowering buffer (an upper-case letter whose lower
-/// form the vocabulary lacks).
 #[test]
 fn one_byte_word_missing_from_the_vocabulary_is_the_unknown_token() {
     let def = definition(Flags {
@@ -2053,12 +1777,9 @@ fn one_byte_word_missing_from_the_vocabulary_is_the_unknown_token() {
     }
 }
 
-/// Prints the text of `known.rs` below its marker (`known_lists`), the
-/// lists that amend what the classes give, read off the library.
-///
-/// Run: `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored --nocapture`
-/// and replace everything below the file's marker line with the lines the
-/// output holds between the lines `// BEGIN` and `// END`, not those two.
+/// Run `cargo test -p llm-tokenizer --lib wordpiece::tests::print_the_known_lists -- --ignored
+/// --nocapture` and replace everything below the file's marker line with the lines between `//
+/// BEGIN` and `// END`.
 #[test]
 #[ignore = "prints the lists of wordpiece/known.rs"]
 #[expect(clippy::print_stdout)]

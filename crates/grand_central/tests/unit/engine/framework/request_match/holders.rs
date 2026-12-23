@@ -1,9 +1,3 @@
-//! With request matching and one holder table per model, the first reachable holder profile
-//! sets the cap and warm-up rule. Other reachable readers for that model must agree on rows.
-//! A host that reads by profile can use separate sets. The first uses the model's table,
-//! and equivalent profiles share a set. A request names its deciding profile's set or zero
-//! if that profile reads no holders.
-
 use super::*;
 
 #[test]
@@ -48,12 +42,9 @@ fn profiles_that_read_rows_of_their_own_are_told_their_sets() {
     );
 }
 
-/// Only bindings reachable for a common model count. Specs without request fields skip this check.
 #[test]
 fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     const SECOND: &str = "a second profile that reads who holds a prompt by rows of its own for one model's requests in a document that matches by a fact of the request (both must read the same rows: where a `sample` parts them, write `pick: best` on both profiles, or one `sample` on both)";
-    // The last scorer reads no holders. Removing the first drops the warm-up rule but keeps the
-    // filters. `apart` changes the row test instead.
     let with = |bindings: &str| {
         let mut document = document(bindings);
         let mut alike = aware();
@@ -97,7 +88,6 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         assert_eq!(then(later), refused(1, field), "{later}");
     }
     assert_eq!(then(r#"{"match":{"model":"m"},"profile":"held"}"#), Ok(()));
-    // A model-only binding that covers all shared models blocks later matches for those models.
     let of_m = r#"{"match":{"model":"m"},"profile":"apart"}"#;
     let of_any = r#"{"match":{"model":"*"},"profile":"apart"}"#;
     for (between, later) in [
@@ -108,12 +98,9 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         let taken = then(&format!("{between},{later}"));
         assert_eq!(taken, Ok(()), "{between},{later}");
     }
-    // A pattern that leaves shared models open still reaches the later binding.
     let between = r#"{"match":{"model":"m-*"},"profile":"first"}"#;
     let shared = then(&format!("{between},{of_any}"));
     assert_eq!(shared, refused(2, "profile"), "{between}");
-    // The holder mismatch takes precedence over the pair's overload mismatch here. Different
-    // decode profiles alone are allowed.
     let pairs = concat!(
         r#"{"match":{"model":"p","prompt_tokens":{"min":9}},"plan":"pd-pair","#,
         r#""profile":{"prefill":"second","decode":"third"}},"#,
@@ -181,15 +168,12 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
         uncapped("whole", "narrow").map(|_| ()),
         refused(1, "profile")
     );
-    // Validation must use the same accounting time for each profile as the engine does.
     assert_eq!(uncapped("timed", "timed-too").map(|_| ()), Ok(()));
     assert_eq!(
         uncapped("timed", "timed-longer").map(|_| ()),
         refused(1, "profile")
     );
 
-    // Sample size, holder source, warm-up rules and stages or gates that read all rows matter.
-    // Weights, match threshold, spill gate, slice share and other row-wise scorers do not.
     let drawn = |slice: &str, prefix: &str, gate: &str, last: &str, sample: u32| {
         let score = format!(
             r#"{{"warmup-slice":{{{slice}}}}},{{"prefix-affinity":{{{prefix}}}}},{{"kv-pressure":{{{gate}}}}},"{last}""#
@@ -265,14 +249,10 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     };
     let engine = sampled("drawn", "weighed").expect("the document validates");
     assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 16);
-    // Here temperature and decay each require every holder.
     let engine = sampled("tempered", "decayed").expect("the document validates");
     assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
-    // Here the accounting time already requires every holder, regardless of temperature.
     let engine = sampled("timed-plain", "timed-tempered").expect("the document validates");
     assert_eq!(engine.affinity_rows_cap("m", Phase::Single), u32::MAX);
-    // With the index as source here, accounting time has no effect on the sample.
-    // Temperature still requires every holder.
     let engine = sampled("indexed", "indexed-timed").expect("the document validates");
     assert_eq!(engine.affinity_rows_cap("m", Phase::Single), 16);
     assert_eq!(
@@ -305,8 +285,6 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     assert_eq!(ruled("ruled"), Ok(()));
     assert_eq!(ruled("ruled-too"), refused(1, "profile"));
 
-    // Request fields preclude the key mark in a spec, so compare it directly. Both profiles
-    // must agree on the mark and accounting time.
     let built = {
         let later = r#"{"match":{"model":"m"},"profile":"alike"}"#;
         let mut document = document(&format!("{sized},{later}"));
@@ -334,7 +312,6 @@ fn a_matched_models_profiles_that_read_the_holders_are_named_alike() {
     );
 }
 
-/// Check a canary against its own binding. It must read the same holder rows or none to pass.
 #[test]
 fn a_canary_that_reads_the_holders_stands_beside_a_second_binding_named_alike() {
     let with = |canary: &str| {
@@ -404,7 +381,6 @@ fn the_holders_of_a_matched_model_are_asked_of_its_one_profile_that_reads_them()
     assert_eq!(engine.warm_up_rule_for("chat-1", Phase::Single), rule);
     assert!(engine.needs_for("chat-1", Phase::Single).affinity);
     assert_eq!(engine.affinity_rows_cap("other", Phase::Single), cap);
-    // The unconditional `embed-*` binding hides the final holder profile.
     let embed = bound(
         r#"{"match":{"model":"embed-*","prompt_tokens":{"min":1}},"profile":"second"},
            {"match":{"model":"embed-*"},"profile":"third"},
@@ -437,12 +413,9 @@ fn the_holders_of_a_matched_model_are_asked_of_its_one_profile_that_reads_them()
     assert!(!named(&embed, "embed-1", 4096) && !named(&embed, "embed-1", 0));
     assert!(named(&embed, "other", 0));
 
-    // Ask per request when the first binding tests request facts and a reachable binding
-    // reads holders. If the first takes the whole model, the list's table suffices.
     let by_request = |engine: &Engine, model| engine.names_by_request(model, Phase::Single);
     assert!(by_request(&engine, "chat-1") && by_request(&engine, "embed-1"));
     assert!(!by_request(&engine, "other") && !by_request(&embed, "embed-1"));
-    // A list keeps that word of such a model in its shadow word's place.
     #[cfg(feature = "in-process")]
     {
         let word = |engine: &Engine, model| {
@@ -479,8 +452,6 @@ fn two_by_sessions(first: &str, later: &str) -> PolicySpec {
     by_sessions(&format!("{sized},{later}"))
 }
 
-/// Under `best`, `fewest-sessions` and `least-requests` score row by row and preserve the sample.
-/// `tempered` needs every holder despite its sample.
 fn by_sessions(bindings: &str) -> PolicySpec {
     let profile = |prefix: &str, last: &str, pick: &str| -> ProfileSpec {
         let text = format!(
@@ -554,7 +525,6 @@ fn a_sample_parts_two_bindings_that_score_by_fewest_sessions() {
     }
 }
 
-/// A shadow needing its own rows is accepted here but counted as skipped. No caller supplies them.
 #[test]
 fn a_sample_parts_a_canary_and_a_shadow_that_score_by_fewest_sessions() {
     use crate::engine::framework::ShadowRows;

@@ -22,38 +22,29 @@ fn test_cached_jwks_expiration() {
 
 #[test]
 fn test_validate_url_https_required() {
-    // Valid HTTPS URL
     assert!(validate_url("https://example.com/.well-known/jwks.json").is_ok());
 
-    // HTTP not allowed for non-localhost
     assert!(validate_url("http://example.com/.well-known/jwks.json").is_err());
 
-    // HTTP allowed for localhost (testing)
     assert!(validate_url("http://localhost:8080/jwks").is_ok());
     assert!(validate_url("http://127.0.0.1:8080/jwks").is_ok());
 
-    // Invalid schemes
     assert!(validate_url("ftp://example.com/jwks").is_err());
     assert!(validate_url("file:///etc/passwd").is_err());
 }
 
 #[test]
 fn test_validate_url_blocks_private_ips() {
-    // Private IPv4 ranges
     assert!(validate_url("https://10.0.0.1/jwks").is_err());
     assert!(validate_url("https://172.16.0.1/jwks").is_err());
     assert!(validate_url("https://192.168.1.1/jwks").is_err());
 
-    // Loopback
     assert!(validate_url("https://127.0.0.1/jwks").is_err());
 
-    // Link-local
     assert!(validate_url("https://169.254.1.1/jwks").is_err());
 
-    // Cloud metadata endpoint
     assert!(validate_url("https://169.254.169.254/jwks").is_err());
 
-    // CGNAT
     assert!(validate_url("https://100.64.0.1/jwks").is_err());
 }
 
@@ -105,26 +96,20 @@ fn test_validate_url_blocks_internal_hostnames() {
 fn test_is_private_ip() {
     use std::net::Ipv4Addr;
 
-    // Private ranges
     assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
     assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
     assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
 
-    // Loopback
     assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
 
-    // Cloud metadata
     assert!(is_private_ip(&IpAddr::V4(Ipv4Addr::new(
         169, 254, 169, 254
     ))));
 
-    // Public IPs should not be blocked
     assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
     assert!(!is_private_ip(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
 }
 
-/// A JWKS endpoint over loopback that counts its hits and serves whatever
-/// key set (or failure) it currently holds.
 #[derive(Clone)]
 struct JwksServer {
     url: String,
@@ -220,9 +205,6 @@ async fn an_unknown_kid_does_not_refetch_a_recently_fetched_key_set() {
     );
 }
 
-/// A lookup hands out the cached set's own entry, parsed once at the fetch:
-/// two lookups of a `kid` share it, and a token's check borrows the
-/// algorithm and the decoding key instead of building them.
 #[tokio::test]
 async fn a_lookup_shares_the_key_parsed_once_at_the_fetch() {
     let server = JwksServer::start(&["k1"]).await;
@@ -245,14 +227,12 @@ async fn a_rotated_key_is_fetched_once_the_interval_has_passed() {
     provider.get_key("k1").await.unwrap();
     *server.keys.write() = vec!["k2"];
 
-    // Inside the interval the new key is still unknown ...
     assert!(matches!(
         provider.get_key("k2").await,
         Err(JwksError::KeyNotFound(_))
     ));
     assert_eq!(server.hits(), 1);
 
-    // ... and once the interval has passed, one refetch picks it up.
     *provider.last_fetch_attempt.lock() =
         Some(tokio::time::Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
     assert_eq!(
@@ -268,7 +248,6 @@ async fn a_rotated_key_is_fetched_once_the_interval_has_passed() {
     );
     assert_eq!(server.hits(), 2);
 
-    // That refetch opened a new interval: the next miss does not fetch.
     assert!(matches!(
         provider.get_key("k3").await,
         Err(JwksError::KeyNotFound(_))
@@ -291,7 +270,6 @@ async fn a_failed_refetch_counts_against_the_interval() {
     ));
     assert_eq!(server.hits(), 2);
 
-    // The issuer is failing: further misses do not retry it until the interval has passed.
     assert!(matches!(
         provider.get_key("k2").await,
         Err(JwksError::KeyNotFound(_))
@@ -299,8 +277,6 @@ async fn a_failed_refetch_counts_against_the_interval() {
     assert_eq!(server.hits(), 2);
 }
 
-/// Lookups that find no key set side by side wait for one fetch and read the
-/// set it cached.
 #[tokio::test]
 async fn lookups_that_miss_together_share_one_fetch() {
     let server = JwksServer::start(&["k1"]).await;
@@ -316,10 +292,6 @@ async fn lookups_that_miss_together_share_one_fetch() {
     assert_eq!(server.hits(), 1);
 }
 
-/// A key set that could not be fetched is not asked again by every lookup:
-/// lookups behind a failed fetch, one after another and side by side, read
-/// its error until the wait has passed, and each failure in a row doubles
-/// the wait.
 #[tokio::test]
 async fn lookups_behind_a_failed_fetch_wait_out_a_doubling_wait() {
     let server = JwksServer::start(&["k1"]).await;
@@ -341,7 +313,6 @@ async fn lookups_behind_a_failed_fetch_wait_out_a_doubling_wait() {
     assert!(a.is_err() && b.is_err() && c.is_err() && d.is_err());
     assert_eq!(server.hits(), 1, "no fetch inside the wait");
 
-    // The first wait has passed: one fetch, and its failure doubles the wait.
     step_clock(FIRST_RETRY_WAIT).await;
     assert!(provider.get_key("k1").await.is_err());
     assert_eq!(server.hits(), 2);
@@ -349,7 +320,6 @@ async fn lookups_behind_a_failed_fetch_wait_out_a_doubling_wait() {
     assert!(provider.get_key("k1").await.is_err());
     assert_eq!(server.hits(), 2, "no fetch inside the doubled wait");
 
-    // Once it has passed, a fetch that succeeds ends the wait.
     step_clock(FIRST_RETRY_WAIT).await;
     *server.failing.write() = false;
     provider.get_key("k1").await.unwrap();
@@ -372,16 +342,12 @@ fn the_wait_behind_a_failed_fetch_doubles_up_to_its_cap() {
     assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
 }
 
-/// Moves the runtime clock on by `by`. The loopback server answers on real
-/// time, so the clock is paused only for the step.
 async fn step_clock(by: Duration) {
     tokio::time::pause();
     tokio::time::advance(by).await;
     tokio::time::resume();
 }
 
-/// The expiry refresh and the unknown-`kid` refresh are one step: each
-/// fetches once and leaves the fetched set cached, fresh.
 #[tokio::test]
 async fn an_expiry_refresh_and_an_unknown_kid_refresh_cache_the_fetched_set_alike() {
     let server = JwksServer::start(&["k1"]).await;
@@ -397,7 +363,6 @@ async fn an_expiry_refresh_and_an_unknown_kid_refresh_cache_the_fetched_set_alik
     provider.get_key("k1").await.unwrap();
     assert_eq!(cached_kids(&provider), ["k1"]);
 
-    // The unknown-kid refresh, once the interval has passed.
     *server.keys.write() = vec!["k2"];
     *provider.last_fetch_attempt.lock() =
         Some(tokio::time::Instant::now() - UNKNOWN_KID_REFRESH_INTERVAL);
@@ -405,7 +370,6 @@ async fn an_expiry_refresh_and_an_unknown_kid_refresh_cache_the_fetched_set_alik
     assert_eq!(cached_kids(&provider), ["k2"]);
     assert_eq!(server.hits(), 2);
 
-    // The expiry refresh.
     *server.keys.write() = vec!["k3"];
     provider.cache.write().as_mut().unwrap().fetched_at =
         Instant::now() - TTL - Duration::from_secs(1);
@@ -416,10 +380,7 @@ async fn an_expiry_refresh_and_an_unknown_kid_refresh_cache_the_fetched_set_alik
 
 const TTL: Duration = Duration::from_secs(3600);
 
-/// A loopback HTTP/1.1 server that answers one request with a chunked
-/// body (no declared length) of `chunks` times 64 KiB of JSON-looking
-/// text, then hangs up. Returns its origin. A refusal that comes within
-/// one chunk past the limit shows the body was stopped as it was read; a
+/// A refusal within one chunk past the limit shows the body was stopped as it was read; a
 /// read-then-check would report the whole body.
 #[expect(
     clippy::disallowed_methods,
@@ -440,8 +401,6 @@ async fn chunked_server(chunks: usize) -> String {
             .await;
         let chunk = vec![b'['; 64 * 1024];
         for _ in 0..chunks {
-            // The client may hang up once it has refused the body: a write
-            // error ends the server, as it should.
             if socket
                 .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
                 .await
@@ -461,7 +420,6 @@ async fn chunked_server(chunks: usize) -> String {
 async fn a_chunked_key_set_past_the_limit_is_refused_as_it_is_read() {
     let origin = chunked_server(20).await; // 1.25 MiB over a 1 MiB limit
     let provider = JwksProvider::new(format!("{origin}/jwks.json"), TTL).unwrap();
-    // The first lookup fetches the set; the refusal is its error.
     let err = provider.get_key("k1").await.unwrap_err();
     assert!(
         matches!(err, JwksError::ResponseTooLarge(read, max) if read > max && read <= max + 64 * 1024 && max == MAX_JWKS_RESPONSE_SIZE),
@@ -498,7 +456,6 @@ async fn a_discovery_document_for_another_issuer_is_refused() {
         ),
         "{err:?}"
     );
-    // The error names both issuers.
     let message = err.to_string();
     assert!(
         message.contains(&format!("{other:?}")) && message.contains(&format!("{origin:?}")),
@@ -517,8 +474,6 @@ async fn a_discovery_document_for_the_configured_issuer_is_accepted() {
 
 #[tokio::test]
 async fn an_issuer_with_a_terminating_slash_is_compared_as_configured() {
-    // The discovery URL carries one slash before the well-known path, and the
-    // document must name the issuer with its slash, as the tokens' `iss` does.
     let origin = discovery_server(|origin| format!("{origin}/")).await;
 
     let provider = JwksProvider::from_issuer(&format!("{origin}/"), TTL)
@@ -526,17 +481,13 @@ async fn an_issuer_with_a_terminating_slash_is_compared_as_configured() {
         .unwrap();
     assert_eq!(provider.jwks_uri, format!("{origin}/jwks.json"));
 
-    // The same document is not for the issuer without the slash.
     let Err(err) = JwksProvider::from_issuer(&origin, TTL).await else {
         panic!("a document naming the issuer with a slash is not for the issuer without it");
     };
     assert!(matches!(err, JwksError::IssuerMismatch { .. }), "{err:?}");
 }
 
-/// The provider's client names `identity` as the content coding it
-/// accepts, so a key-set server that compresses every request naming no
-/// coding answers this one in the clear and the key is read. Without the
-/// header the server sends a gzip body, which the client, built without
+/// Without the `identity` header the server sends a gzip body, which the client, built without
 /// decoders, cannot parse.
 #[tokio::test]
 async fn the_client_names_identity_so_a_server_compressing_unasked_answers_in_the_clear() {
@@ -547,7 +498,6 @@ async fn the_client_names_identity_so_a_server_compressing_unasked_answers_in_th
         },
         response::{IntoResponse, Response},
     };
-    // `{"keys":[]}` under gzip: what the server sends a request that names no coding.
     const GZIPPED_KEY_SET: &[u8] = &[
         0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0xab, 0x56, 0xca, 0x4e, 0xad,
         0x2c, 0x56, 0xb2, 0x8a, 0x8e, 0xad, 0x05, 0x00, 0xef, 0x67, 0x88, 0x2a, 0x0b, 0x00, 0x00,
@@ -598,9 +548,6 @@ async fn the_client_names_identity_so_a_server_compressing_unasked_answers_in_th
     assert_eq!(key.jwk.common.key_id.as_deref(), Some("k1"));
 }
 
-/// Both an unknown JWK `kty` and a malformed known key type deserialize into
-/// `AlgorithmParameters::Other` under `jsonwebtoken` 12 and are rejected by
-/// `decoding_key` with a validation failure naming the `kty`.
 #[test]
 fn decoding_key_rejects_unknown_or_malformed_jwk_key_type() {
     for (raw, expected_kty) in [

@@ -12,7 +12,6 @@ fn postgres_history_migrations_cover_only_core_history_schema() {
 
 #[test]
 fn postgres_migrations_are_strictly_increasing() {
-    // Versions must be strictly increasing and unique; a numbering gap is allowed.
     for pair in POSTGRES_HISTORY_MIGRATIONS.windows(2) {
         assert!(
             pair[1].version > pair[0].version,
@@ -91,7 +90,6 @@ fn pg_v4_up_adds_the_tenant_column_to_responses_and_conversations() {
             "ALTER TABLE conversation_items ADD COLUMN IF NOT EXISTS tenant VARCHAR(255)",
         ]
     );
-    // A mapped column name and a skipped table are respected.
     let mut schema = SchemaConfig::default();
     schema
         .responses
@@ -126,7 +124,6 @@ fn pg_v3_up_generates_one_drop_statement() {
 #[test]
 fn pg_v3_up_skips_when_output_is_used_by_another_field() {
     let mut schema = SchemaConfig::default();
-    // Another field maps to physical column "output"
     schema
         .responses
         .columns

@@ -1,0 +1,52 @@
+shows: A key whose pinned worker dies is placed again on one live worker once the health probes take the dead one out, and stays there with every request answered.
+
+not_under:
+  - file: not-under-no-healthy-filter.yaml
+    why: With no healthy filter the key keeps its pin on the dead worker, and its requests are refused with 503.
+
+gateway:
+  args:
+    # One attempt a request: a request sent to the dead worker would fail,
+    # with no second try that could hide it.
+    - --retry-max-retries
+    - "1"
+    - --health-check-interval-secs
+    - "1"
+    - --health-failure-threshold
+    - "2"
+
+workers:
+  - name: a
+  - name: b
+    joins: later
+  - name: c
+    joins: later
+
+script:
+  # `a` stands alone: the key's first request pins it there.
+  - send: { as: first, headers: { x-session-id: talk-1 } }
+  - join: b
+  - join: c
+  # The pin holds beside the two workers that joined.
+  - send: { as: pinned, count: 2, headers: { x-session-id: talk-1 } }
+  - kill: a
+  - until:
+      metric: { name: smg_worker_health, labels: { worker: "${a}" }, is: 0 }
+  # One request after the other: over four, the profile alone would take
+  # both `b` and `c`.
+  - send: { as: after, count: 4, headers: { x-session-id: talk-1 } }
+  # No key: three turns of round-robin pass each listed worker once, and the
+  # dead worker's turn goes to a live one. So `b` and `c` both serve: both
+  # are routable, and the one worker of `after` is the key's new pin.
+  - send: { as: unkeyed, count: 3 }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  - answers: { of: pinned, status: 200, worker: { a: 2 } }
+  - answers: { of: after, status: 200, one_worker: true, worker: { a: 0 } }
+  - answers: { of: unkeyed, status: 200, worker: { a: 0, b: { min: 1 }, c: { min: 1 } } }
+  # The gateway sent the dead worker nothing behind the three it answered.
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${a}" }
+      is: 3

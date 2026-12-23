@@ -1,23 +1,17 @@
-//! The ways out of a model's order beside a ticket's own turn and leave:
-//! a pushed document takes out the tickets it turned, and the file's
-//! close takes out every one. Each goes by its record, so what an order
-//! keeps of its own stands in step.
-
 use super::*;
 
-/// The keys of the cases' order, each by its band and its number, and
-/// the count of its admission's waiting tickets.
 fn waits(tickets: &Tickets) -> (Vec<(i32, u64)>, u32) {
     let file = tickets.file.lock();
-    let held = file.held.get(ADMISSION).expect("the admission's tickets");
-    let order = held.orders.get(MODEL).expect("the model's order");
+    let Some(held) = file.held.get(ADMISSION) else {
+        return (Vec::new(), 0);
+    };
+    let Some(order) = held.orders.get(MODEL) else {
+        return (Vec::new(), held.waiting);
+    };
     let keys = order.range(..).map(|&(Reverse(band), id)| (band, id));
     (keys.collect(), held.waiting)
 }
 
-/// A pushed document takes the tickets it turned out of their order: the
-/// later document holds the one's band no more, and its turn comes with
-/// nothing booked. The ticket that waits still keeps its place.
 #[test]
 fn a_pushed_document_takes_the_tickets_it_turned_out_of_their_order() {
     let before = Spec::of(0);
@@ -37,8 +31,6 @@ fn a_pushed_document_takes_the_tickets_it_turned_out_of_their_order() {
     assert_eq!(waits(&tickets), (vec![(-10, kept)], 1));
 }
 
-/// The file's close takes every ticket out of its order: none waits
-/// behind it.
 #[test]
 fn the_close_takes_every_ticket_out_of_its_order() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());

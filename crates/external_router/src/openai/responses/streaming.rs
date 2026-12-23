@@ -1,5 +1,3 @@
-//! Relay OpenAI Responses SSE streams, with MCP tool interception when the request's `mcp` or
-//! built-in tools bind an MCP server (see `ensure_request_mcp_routing`).
 //! A `false` result of a send or forward function means the client disconnected.
 
 use std::{
@@ -73,10 +71,6 @@ use crate::{
     worker::ExternalWorker,
 };
 
-/// Rewrite a parsed event in place; true if it changed. Like [`rewrite_streaming_block`] it
-/// sets `store` and `previous_response_id` and masks `tools` as MCP when the request has an
-/// `mcp` tool. A `function_call` item the session exposes becomes its `mcp_call` or hosted
-/// form; `function_call_arguments.done` becomes `mcp_call_arguments.done`.
 pub(super) fn apply_event_transformations_inplace(
     parsed_data: &mut Value,
     ctx: &StreamingEventContext<'_>,
@@ -222,8 +216,7 @@ async fn send_sse_event(
     match enc.encode_event(event_name, data) {
         Ok(bytes) => tx.send(Ok(bytes)).await.is_ok(),
         Err(e) => {
-            // An encode error is not a client disconnect: frame by hand. A static name and a
-            // `Value` should always encode.
+            // An encode error is not a client disconnect: frame by hand.
             warn!("failed to encode SSE event '{event_name}', falling back: {e}");
             let block = format!("event: {event_name}\ndata: {data}\n\n");
             tx.send(Ok(Bytes::from(block))).await.is_ok()
@@ -231,15 +224,11 @@ async fn send_sse_event(
     }
 }
 
-/// Failure to send upstream, including connection refusal, reset, DNS failure or timeout.
 const UPSTREAM_REQUEST_FAILED: &str = "upstream_request_failed";
 /// Match the gateway's error code for a failed read of the upstream stream.
 const STREAM_ERROR: &str = "stream_error";
 const INTERNAL_ERROR: &str = "internal_error";
 
-/// End the stream with the `error` event every router writes for a failure of its own
-/// ([`SseEncoder::encode_responses_error`]), at the next sequence number; nothing follows it.
-/// Best-effort: a client that already left is not told.
 async fn send_error_event(
     tx: &SseSender,
     enc: &mut SseEncoder,
@@ -252,9 +241,7 @@ async fn send_error_event(
     let _ = tx.send(Ok(frame)).await;
 }
 
-/// The error event for an upstream status answered after the stream began; `body` is already
-/// sanitized. Code: the envelope's string `code`, else `type`, else the status's error type.
-/// Message: its string `message`, else the status and the body.
+/// `body` is already sanitized.
 fn upstream_status_error(status: StatusCode, body: &str) -> (String, String) {
     let envelope: Option<Value> = serde_json::from_str(body).ok();
     let upstream = envelope.as_ref().and_then(|v| v.get("error"));
@@ -278,8 +265,6 @@ fn map_event_name(event_name: &str) -> &str {
     }
 }
 
-/// For the pending call at the event's output index, send its buffered arguments as a synthetic
-/// delta and set them on the done event; an empty buffer is `{}` in both. False if the client left.
 async fn send_buffered_arguments(
     parsed_data: &mut Value,
     handler: &StreamingToolHandler,
@@ -297,11 +282,7 @@ async fn send_buffered_arguments(
         .unwrap_or(output_index);
     *mapped_output_index = Some(assigned_index);
 
-    let Some(call) = handler
-        .pending_calls
-        .iter()
-        .find(|c| c.output_index == output_index)
-    else {
+    let Some(call) = handler.pending_call_at(output_index) else {
         return true;
     };
 
@@ -354,9 +335,9 @@ pub(super) struct SseEventData<'a> {
     pub pre_parsed: Option<Value>,
 }
 
-/// Events of a client call pass as the upstream wrote them (as `function_call` events). Any other
-/// `function_call_arguments.delta` is not relayed: the loop's calls send their whole arguments at
-/// `arguments.done`, after one synthetic delta.
+/// Events of a client call pass as the upstream wrote them; any other
+/// `function_call_arguments.delta` is not relayed, the loop sending whole arguments at
+/// `arguments.done` after one synthetic delta.
 pub(super) async fn forward_streaming_event(
     event: SseEventData<'_>,
     handler: &mut StreamingToolHandler,
@@ -440,7 +421,6 @@ pub(super) async fn forward_streaming_event(
         *sequence_number += 1;
     }
 
-    // Encode directly into the reusable buffer. Fall back to the raw block on error.
     let final_bytes = match event_name {
         Some(evt) if client_call_event => enc.encode_event(evt, &parsed_data),
         Some(evt) => enc.encode_event(map_event_name(evt), &parsed_data),
@@ -464,8 +444,6 @@ pub(super) async fn forward_streaming_event(
     true
 }
 
-/// Send `in_progress` after `output_item.added` for recognized MCP or hosted calls
-/// with an item ID and output index.
 async fn maybe_inject_tool_in_progress(
     parsed_data: &Value,
     tx: &SseSender,
@@ -501,21 +479,14 @@ async fn maybe_inject_tool_in_progress(
     send_sse_event(tx, enc, event_type, &event).await
 }
 
-/// How the tool loop ended: with the model's answer, at a turn holding a client call, or at the
-/// request's tool-call allowance. Each is a normal end: `response.completed`, a `completed`
-/// response, the record stored. The allowance end also sets `incomplete_details.reason` to
-/// `max_tool_calls`, as the non-streamed loop does. See [`send_final_response_event`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ToolLoopEnd {
     Answered,
-    /// After session calls ran, a client call needs the client's answer. End with this
-    /// turn's response instead of asking the upstream again.
+    /// End with this turn's response instead of asking the upstream again.
     ClientCall,
     ToolCallLimit,
 }
 
-/// Drops the model's asks for server calls from a final response's items: the loop renders
-/// each as its own item. A call to a function the request declares itself stays.
 fn drop_server_call_asks(response: &mut Value, original_request: &ResponsesRequest) {
     if let Some(output) = response.get_mut("output").and_then(Value::as_array_mut) {
         let retained = retained_output_items(output, original_request);
@@ -524,8 +495,6 @@ fn drop_server_call_asks(response: &mut Value, original_request: &ResponsesReque
     }
 }
 
-/// [`drop_server_call_asks`] for an end at a client call: the session ran every call for a name
-/// it exposes, even one the request declares too, so only the client's own calls stay.
 fn keep_client_calls(
     response: &mut Value,
     original_request: &ResponsesRequest,
@@ -538,9 +507,7 @@ fn keep_client_calls(
     }
 }
 
-/// As the non-streamed loop does at `max_tool_calls`: the model's asks for server calls leave
-/// the items (each skipped call has its own item), `incomplete_details.reason` names the limit,
-/// and the status stays `completed`: the calls that did not run are not a failure of the run.
+/// The status stays `completed`: the calls that did not run are not a failure of the run.
 fn end_at_tool_call_limit(response: &mut Value, original_request: &ResponsesRequest) {
     drop_server_call_asks(response, original_request);
     let Some(obj) = response.as_object_mut() else {
@@ -552,10 +519,6 @@ fn end_at_tool_call_limit(response: &mut Value, original_request: &ResponsesRequ
     );
 }
 
-/// Shape the loop's final response once, for the wire and the record alike: the preserved
-/// response id, the loop's items (the kept `mcp_list_tools` items move in), the client's view
-/// of the tools, the request's metadata and the tool-call-limit note. With a session, the
-/// internal servers' items and calls to their tools are hidden from both.
 pub(super) fn shape_final_response(
     final_response: &mut Value,
     preserved_response_id: Option<&str>,
@@ -768,7 +731,6 @@ pub(super) async fn handle_simple_streaming_passthrough(
                     previous_response_id.as_deref(),
                 );
 
-                // Persist the items and the response even without a conversation.
                 if let Err(err) = persist_conversation_items_owned(
                     storage.conversation.clone(),
                     storage.conversation_item.clone(),
@@ -816,7 +778,6 @@ struct TurnStream<S> {
     upstream: S,
     read_ahead: VecDeque<reqwest::Result<Bytes>>,
     read_ahead_bytes: usize,
-    /// `READ_AHEAD_BOUND`, or a test's own.
     bound: usize,
     /// Never poll upstream after EOF or a stream error.
     ended: bool,
@@ -836,7 +797,6 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> TurnStream<S> {
         }
     }
 
-    /// Run `work` to completion even if read-ahead stops.
     async fn read_during<T>(&mut self, work: impl Future<Output = T>) -> T {
         tokio::pin!(work);
         self.handed_over = true;
@@ -892,22 +852,14 @@ impl<S: Stream<Item = reqwest::Result<Bytes>> + Unpin> Stream for TurnStream<S> 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelayEnd {
-    /// In order: the answer, or a turn whose closed calls the loop ran. A call never closed may
-    /// still wait in the handler (see `handle_streaming_with_tool_interception`).
     Answered,
-    /// Cut behind a call the loop ran: a stream error, a terminal other than
-    /// `response.completed`, or EOF without one. The loop asks the upstream again.
     Broke,
-    /// The handler holds closed calls; the loop runs those that fit the tool-call allowance.
     ToolCalls,
-    /// Client disconnect or terminal stream error. Nothing follows.
     Stopped,
 }
 
 struct RelayFlags {
-    /// Skip `response.created` and `response.in_progress` on resumed turns.
     first_iteration: bool,
-    /// The MCP list-tools items go out once, at the first `in_progress`.
     mcp_list_tools_sent: bool,
 }
 
@@ -922,11 +874,6 @@ fn unfinished_turn_cause(event: &Value) -> Option<&str> {
     .find_map(|pointer| event.pointer(pointer).and_then(Value::as_str))
 }
 
-/// Relay one upstream stream through the handler except its end sentinel (the loop writes its
-/// own). The session's list-tools items (none without one) go out at the first `in_progress`
-/// of the first stream. A tool-call trigger ends the relay; the caller runs the calls and relays
-/// the same stream again, `chunk_processor` keeping the unread blocks. At EOF, a stream error or
-/// an unfinished terminal, waiting calls go first ([`StreamingToolHandler::end_waiting_calls`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "The relay reads the loop's client side as the loop's own text did (the sender, the encoder, the sequence number) beside the handler and its two flags; a struct for one call would be a type the loop's other phases do not share."
@@ -982,7 +929,7 @@ async fn relay_upstream_stream(
                                     });
                                 if let Some(terminal) = terminal {
                                     if let Some(event) = parsed.as_ref() {
-                                        handler.accumulator.keep_unfinished_outcome(event);
+                                        handler.keep_unfinished_outcome(event);
                                     }
                                     if handler.end_waiting_calls() {
                                         return RelayEnd::ToolCalls;
@@ -1016,8 +963,8 @@ async fn relay_upstream_stream(
                                         == Some(ResponseEvent::IN_PROGRESS)
                                 });
 
-                            if !should_skip {
-                                if !forward_streaming_event(
+                            if !should_skip
+                                && !forward_streaming_event(
                                     SseEventData {
                                         raw_block,
                                         event_name,
@@ -1031,9 +978,8 @@ async fn relay_upstream_stream(
                                     sequence_number,
                                 )
                                 .await
-                                {
-                                    return RelayEnd::Stopped;
-                                }
+                            {
+                                return RelayEnd::Stopped;
                             }
 
                             if is_in_progress {
@@ -1118,7 +1064,7 @@ async fn relay_upstream_stream(
     if handler.end_waiting_calls() {
         return RelayEnd::ToolCalls;
     }
-    if upstream_stream.handed_over && !handler.accumulator.is_completed() {
+    if upstream_stream.handed_over && !handler.turn_completed() {
         warn!(
             "The stream of an upstream turn ended without its terminal event behind a tool call of that turn: the turn ends there and the upstream is asked again"
         );
@@ -1127,9 +1073,6 @@ async fn relay_upstream_stream(
     RelayEnd::Answered
 }
 
-/// Stream with MCP tool interception. One upstream turn is served call by call: the relay hands
-/// over at each complete call, the call runs, and the relay reads the same stream on, so a turn
-/// asking for several tools costs one round trip. How the loop ends: [`ToolLoopEnd`].
 pub(super) fn handle_streaming_with_tool_interception(
     worker: Arc<dyn ExternalWorker>,
     headers: Option<&HeaderMap>,
@@ -1238,10 +1181,8 @@ pub(super) fn handle_streaming_with_tool_interception(
 
             let mut upstream_stream = TurnStream::new(response.bytes_stream());
             let mut handler = StreamingToolHandler::with_starting_index(next_output_index)
-                .with_client_functions(client_functions.clone());
-            if let Some(ref id) = preserved_response_id {
-                handler.original_response_id = Some(id.clone());
-            }
+                .with_client_functions(client_functions.clone())
+                .with_original_response_id(preserved_response_id.clone());
             let mut chunk_processor = ChunkProcessor::new();
             let mut calls_ran = false;
             let mut turn_answered = false;
@@ -1267,8 +1208,6 @@ pub(super) fn handle_streaming_with_tool_interception(
                     preserved_response_id = Some(id);
                 }
 
-                // At an orderly end after tools ran, mark pending calls unexecuted.
-                // Leave other open items alone.
                 if end == RelayEnd::Answered {
                     turn_answered = true;
                     if calls_ran
@@ -1287,9 +1226,6 @@ pub(super) fn handle_streaming_with_tool_interception(
                     }
                     break;
                 }
-                // A cut turn closes a half-open call as not executed and another open item as
-                // incomplete with what was streamed (see `take_open_items`); the upstream is
-                // asked again with the calls that ran.
                 if end == RelayEnd::Broke {
                     let half_open = handler.take_half_open_calls();
                     if !skip_streaming_tool_calls(
@@ -1318,8 +1254,7 @@ pub(super) fn handle_streaming_with_tool_interception(
 
                 let mut pending_calls = handler.take_pending_calls();
 
-                state.iteration += 1;
-                state.total_calls += pending_calls.len();
+                state.begin_iteration();
 
                 // Count each handoff, independent of how many upstream requests supplied the calls.
                 Metrics::record_mcp_tool_iteration(&original_request.model);
@@ -1329,13 +1264,10 @@ pub(super) fn handle_streaming_with_tool_interception(
                     None => DEFAULT_MAX_ITERATIONS,
                 };
 
-                // As in the non-streamed loop, run the part of the batch that fits.
-                // Stop if any calls exceed the remaining allowance.
-                let over_limit = state.total_calls.saturating_sub(effective_limit);
+                let over_limit = state.count_calls(pending_calls.len(), effective_limit);
                 let mut skipped =
                     pending_calls.split_off(pending_calls.len().saturating_sub(over_limit));
 
-                // Pass the original tools and user for `prepare_hosted_dispatch_args`.
                 // Pin the calls here so `read_during` can borrow the future without boxing it.
                 let executed = {
                     let calls = pin!(execute_streaming_tool_calls(
@@ -1439,12 +1371,7 @@ pub(super) fn handle_streaming_with_tool_interception(
 
         // Only a client-call stop keeps the unfinished outcome in the fallback.
         // A limit stop uses `completed` and supplies its own reason.
-        let accumulator = if end == ToolLoopEnd::ClientCall {
-            handler.accumulator
-        } else {
-            handler.accumulator.without_unfinished_outcome()
-        };
-        let mut final_response = match accumulator.into_final_response() {
+        let mut final_response = match handler.into_final_response(end == ToolLoopEnd::ClientCall) {
             Some(resp) => resp,
             None => {
                 warn!("Final response unavailable; skipping synthetic completion event");
@@ -1471,7 +1398,6 @@ pub(super) fn handle_streaming_with_tool_interception(
         }
 
         if should_store {
-            // Persist the items and the response even without a conversation.
             if let Err(err) = persist_conversation_items_owned(
                 storage.conversation.clone(),
                 storage.conversation_item.clone(),

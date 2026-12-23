@@ -1,6 +1,5 @@
-//! Scripted output on the three wires: what `--script` and
-//! `POST /admin/script/{worker}` make a worker answer, frame by frame, and
-//! what a request no script covers still gets.
+//! Scripted output on the three wires: what `--script` and `POST /admin/script/{worker}` make a
+//! worker answer, frame by frame, and what a request no script covers still gets.
 
 use std::{
     path::{Path, PathBuf},
@@ -38,7 +37,6 @@ use common::{free_port, generate, http_running_settles_to, start_grpc, start_htt
 
 const MODEL: &str = "script-test";
 
-/// A canned worker (three synthetic tokens, `100..103`) with `script` loaded.
 fn config(script: Option<PathBuf>) -> Config {
     Config {
         model_id: MODEL.to_string(),
@@ -52,15 +50,12 @@ fn config(script: Option<PathBuf>) -> Config {
     }
 }
 
-/// Write `answers` as a script file, one per line.
 fn script_file(dir: &Path, name: &str, answers: &[Value]) -> anyhow::Result<PathBuf> {
     let path = dir.join(name);
     let text: String = answers.iter().map(|a| format!("{a}\n")).collect();
     std::fs::write(&path, text).context("write the script")?;
     Ok(path)
 }
-
-// ── gRPC ────────────────────────────────────────────────────────────────────
 
 fn grpc_request(id: &str, input_ids: &[u32], stream: bool, logprobs: bool) -> ts::GenerateRequest {
     ts::GenerateRequest {
@@ -157,7 +152,6 @@ async fn grpc_streams_the_scripted_answer_frame_for_frame() {
         ]
     );
 
-    // Not streamed, no logprobs asked: the completion alone, without them.
     let whole = generate(&client, grpc_request("w", &[1, 2, 3], false, false))
         .await
         .expect("the worker answers");
@@ -242,7 +236,6 @@ async fn grpc_cuts_frames_by_chunk_tokens_and_pauses_between_them() {
 
 #[tokio::test]
 async fn grpc_encodes_a_scripted_text_with_the_workers_tokenizer() {
-    // A word-level tokenizer in a directory, as a model directory holds one.
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(
         dir.path().join("tokenizer.json"),
@@ -282,9 +275,45 @@ async fn grpc_encodes_a_scripted_text_with_the_workers_tokenizer() {
     ));
 }
 
-/// A realistic worker whose `--tokenizer` names local files streams only ids
-/// that tokenizer decodes: 300 words (ids 0 to 299) and a special
-/// end-of-sequence token (300), where the engine draws from 100 up.
+#[tokio::test]
+async fn grpc_encodes_scripted_text_while_advertising_remote_tokenizer_path() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version":"1.0","model":{"type":"WordLevel","vocab":{"[UNK]":0,"the":1,"answer":2,"is":3,"42":4},"unk_token":"[UNK]"},"pre_tokenizer":{"type":"Whitespace"}}"#,
+    )
+    .expect("write the tokenizer");
+    let cfg = Config {
+        tokenizer_path: dir.path().display().to_string(),
+        advertised_tokenizer_path: Some("/nonexistent/tokenizer".to_string()),
+        tokenizer_bundle: Some(dir.path().to_path_buf()),
+        ..config(None)
+    };
+    let (client, worker) = start_grpc(cfg).await.expect("the worker starts");
+    let info = client.get_model_info().await.expect("model info");
+    assert_eq!(info.tokenizer_path, "/nonexistent/tokenizer");
+    let bundle = client.get_tokenizer().await.expect("tokenizer bundle");
+    let extracted =
+        smg_grpc_client::tokenizer_bundle::extract_bundle_to_tempdir(&bundle).expect("extract");
+    assert!(extracted.path().join("tokenizer.json").is_file());
+
+    script::enqueue(
+        &worker,
+        vec![script::Answer::parse(
+            &json!({"output_text": "the answer is 42", "finish_reason": "stop"}),
+        )
+        .expect("a text answer")],
+    )
+    .expect("a started worker");
+    let frames = generate(&client, grpc_request("t", &[7, 7], true, false))
+        .await
+        .expect("the worker encodes output_text using its local tokenizer");
+    assert!(matches!(
+        frames.last().and_then(|f| f.response.as_ref()),
+        Some(GenResp::Complete(c)) if c.output_ids == vec![1, 2, 3, 4] && c.completion_tokens == 4
+    ));
+}
+
 #[tokio::test]
 async fn grpc_streams_engine_output_the_workers_tokenizer_decodes() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -363,8 +392,6 @@ async fn grpc_fails_a_text_answer_it_cannot_encode_instead_of_answering_canned()
     );
 }
 
-// ── the admin API ───────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn the_admin_api_enqueues_answers_in_order_reads_the_counts_and_clears() {
     let (client, worker) = start_grpc(config(None)).await.expect("the worker starts");
@@ -374,10 +401,6 @@ async fn the_admin_api_enqueues_answers_in_order_reads_the_counts_and_clears() {
     let http = common::http_client();
     let url = |worker: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{worker}");
 
-    // Two in order for this worker, one keyed for every worker. (The shared
-    // queue, `all`, is not fed here: the tests of this binary run together
-    // and any worker's next request would take from it; the store's own
-    // tests cover it.)
     let queued = http
         .post(url(&worker))
         .json(&json!([
@@ -444,7 +467,6 @@ async fn the_admin_api_enqueues_answers_in_order_reads_the_counts_and_clears() {
     assert_eq!(state["misses"], 1);
     assert!(state["keyed"].as_u64().unwrap_or(0) >= 1);
 
-    // A queue is dropped on DELETE; a bad answer is refused with its reason.
     http.post(url(&worker))
         .json(&json!({"output_ids": [7]}))
         .send()
@@ -474,7 +496,6 @@ async fn the_admin_api_enqueues_answers_in_order_reads_the_counts_and_clears() {
         "a refused batch enqueues nothing"
     );
 
-    // A name no worker of the process has is refused, as on the fault routes.
     for (method, name) in [("GET", "grpc:1"), ("POST", "grpc1"), ("DELETE", "http:2")] {
         let request = match method {
             "GET" => http.get(url(name)),
@@ -496,7 +517,6 @@ async fn the_admin_api_takes_a_script_body_of_two_mebibytes_and_refuses_one_byte
         .expect("the admin API starts");
     let http = common::http_client();
     let url = |worker: &str| format!("http://127.0.0.1:{admin_port}/admin/script/{worker}");
-    // One answer, padded with the whitespace JSON allows to the size asked.
     let body_of = |len: usize| {
         let mut body = serde_json::to_vec(&json!({"output_ids": [1]})).expect("json");
         body.resize(len, b' ');
@@ -525,9 +545,6 @@ async fn the_admin_api_takes_a_script_body_of_two_mebibytes_and_refuses_one_byte
     assert_eq!(unknown.status(), 413, "an oversized post to no worker");
 }
 
-// ── HTTP ────────────────────────────────────────────────────────────────────
-
-/// The `data:` payloads of an SSE body, in order.
 fn sse_data(body: &str) -> anyhow::Result<Vec<String>> {
     body.split("\n\n")
         .filter(|frame| !frame.is_empty())
@@ -540,9 +557,6 @@ fn sse_data(body: &str) -> anyhow::Result<Vec<String>> {
         .collect()
 }
 
-/// A canned worker has no engine that counts its requests: the worker counts
-/// the generation requests it received, on either wire, and the admin API
-/// reads the count on its row of the fleet list and in its ops status.
 #[tokio::test]
 async fn the_admin_api_counts_the_requests_a_canned_worker_received() {
     let (client, grpc_worker) = start_grpc(config(None)).await.expect("the gRPC worker");
@@ -558,8 +572,6 @@ async fn the_admin_api_counts_the_requests_a_canned_worker_received() {
     let http = common::http_client();
     let admin = format!("http://127.0.0.1:{admin_port}/admin");
 
-    // The counts are read against the list as the workers started: a name
-    // (a port) an earlier worker of this process had keeps that worker's count.
     let list = || async {
         http.get(format!("{admin}/fleet"))
             .send()
@@ -582,9 +594,6 @@ async fn the_admin_api_counts_the_requests_a_canned_worker_received() {
             .await
             .expect("the gRPC worker answers");
     }
-    // Each of the HTTP wire's two entries, then a request a decode worker
-    // refuses for its missing rendezvous: it was sent to that worker all the
-    // same.
     let asks =
         json!({"model": MODEL, "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]});
     for (url, status) in [
@@ -725,7 +734,6 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         })
     );
 
-    // The completions route answers in its own shape, logprobs asked as a count.
     let completion: Value = http
         .post(format!("{base}/v1/completions"))
         .json(&json!({"model": MODEL, "prompt": prompt, "logprobs": 1}))
@@ -746,7 +754,6 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         json!([-0.5, -1.0])
     );
 
-    // A prompt the script misses gets the canned answer; the miss is counted.
     let canned: Value = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&json!({"model": MODEL, "messages": [{"role": "user", "content": "something else"}]}))
@@ -763,8 +770,6 @@ async fn http_delivers_the_scripted_text_as_frames_and_as_one_body() {
         (Some(3), Some(1))
     );
 }
-
-// ── ZMQ ─────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn zmq_pushes_the_scripted_tokens_with_their_stats_finish_and_stop() {
@@ -858,7 +863,6 @@ async fn zmq_pushes_the_scripted_tokens_with_their_stats_finish_and_stop() {
     assert_eq!(last.stop_reason, Some(StopReason::TokenId(21)));
     assert!(last.prefill_stats.is_none(), "the stats come once");
 
-    // A prompt the script misses gets the canned tokens; the miss is counted.
     let canned = collect(EngineCoreRequest {
         request_id: "canned".to_string(),
         prompt_token_ids: Some(vec![31, 32, 33]),
@@ -877,8 +881,6 @@ async fn zmq_pushes_the_scripted_tokens_with_their_stats_finish_and_stop() {
         (Some(1), Some(1))
     );
 }
-
-// ── the request's token limit ───────────────────────────────────────────────
 
 #[tokio::test]
 async fn grpc_cuts_a_scripted_answer_at_the_requests_max_new_tokens() {
@@ -907,7 +909,6 @@ async fn grpc_cuts_a_scripted_answer_at_the_requests_max_new_tokens() {
         request
     };
 
-    // Longer than the limit: cut there, the length finish, no matched stop.
     let streamed = generate(&client, limited(2))
         .await
         .expect("the worker answers");
@@ -934,7 +935,6 @@ async fn grpc_cuts_a_scripted_answer_at_the_requests_max_new_tokens() {
         ]
     );
 
-    // Within the limit: the answer as scripted, its stop included.
     let whole = generate(&client, limited(5))
         .await
         .expect("the worker answers");
@@ -949,7 +949,6 @@ async fn grpc_cuts_a_scripted_answer_at_the_requests_max_new_tokens() {
 
 #[tokio::test]
 async fn grpc_answers_an_empty_scripted_text_with_the_completion_alone() {
-    // The word-level tokenizer of the encode test: an empty text encodes to no ids.
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(
         dir.path().join("tokenizer.json"),
@@ -1119,8 +1118,6 @@ async fn zmq_cuts_a_scripted_answer_at_the_requests_max_tokens() {
     assert_eq!(last.stop_reason, None, "no matched stop on a cut answer");
 }
 
-// ── the binary ──────────────────────────────────────────────────────────────
-
 #[test]
 fn the_binary_refuses_a_script_it_cannot_load_before_any_worker_starts() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1148,10 +1145,6 @@ fn the_binary_refuses_a_script_it_cannot_load_before_any_worker_starts() {
     }
 }
 
-/// A recorder that cannot start ends the process at its start with one line:
-/// a record path in a directory that does not exist, and an upstream with no
-/// scheme, which parses as a bare host and port and would fail every call
-/// with nothing recorded. The refused address makes no file.
 #[test]
 fn the_binary_refuses_a_recorder_that_cannot_start() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1180,7 +1173,6 @@ fn the_binary_refuses_a_recorder_that_cannot_start() {
             .stderr(Stdio::piped())
             .spawn()
             .expect("run the mock worker");
-        // A start that is not refused runs on: five seconds for the exit.
         let deadline = Instant::now() + Duration::from_secs(5);
         let code = loop {
             if let Some(status) = child.try_wait().expect("the exit of the mock worker") {
@@ -1206,9 +1198,6 @@ fn the_binary_refuses_a_recorder_that_cannot_start() {
     );
 }
 
-// ── load reports ────────────────────────────────────────────────────────────
-
-/// The gRPC load once its running count reads `running` (within two seconds).
 async fn grpc_running_settles_to(
     client: &TokenSpeedSchedulerClient,
     running: i32,
@@ -1253,8 +1242,6 @@ async fn grpc_reports_the_scripted_answers_in_flight_as_running() {
         .expect("the running count settles");
     assert_eq!(idle.num_total_reqs, 0, "{idle:?}");
 
-    // The answer is paced over four pauses: a poll during them reads the one
-    // request as running, and as the whole of the load.
     let (frames, busy) = tokio::join!(
         async {
             generate(&client, grpc_request("r", &[8], true, false))
@@ -1303,9 +1290,6 @@ async fn a_worker_reports_its_own_requests_in_flight_not_the_process_total() {
         .await
         .expect("the running count settles");
 
-    // While the paced answer runs on one worker, the other worker of the same
-    // process reports none of it: a gateway that polls both sees where the
-    // work is.
     let (frames, (busy, idle)) = tokio::join!(
         async {
             generate(&serving, grpc_request("r", &[8], true, false))
@@ -1359,8 +1343,6 @@ async fn http_reports_the_scripted_answers_in_flight_as_running() {
         .expect("the running count settles");
     assert_eq!(idle["num_total_reqs"], 0, "{idle}");
 
-    // The whole answer is paced before its one body: a poll meanwhile reads
-    // the one request as running, and as the whole of the load.
     let request = json!({
         "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
@@ -1409,7 +1391,6 @@ async fn grpc_reports_top_alternatives_from_the_answers_own_tokens() {
         })],
     )
     .expect("the script file");
-    // A prompt of this test's own: the store is process-wide.
     let (client, _) = start_grpc(config(Some(script)))
         .await
         .expect("the worker starts");
@@ -1429,8 +1410,6 @@ async fn grpc_reports_top_alternatives_from_the_answers_own_tokens() {
             .collect()
     };
 
-    // Two per position: the sampled token first, then the next distinct one of
-    // the answer, half a nat less likely; the last position wraps around.
     let mut request = grpc_request("two", &[70, 80, 90], false, true);
     request.top_logprobs_num = 2;
     let whole = generate(&client, request)
@@ -1445,7 +1424,6 @@ async fn grpc_reports_top_alternatives_from_the_answers_own_tokens() {
         ]]
     );
 
-    // More asked than the answer has distinct tokens: as many as it has.
     let mut request = grpc_request("five", &[70, 80, 90], false, true);
     request.top_logprobs_num = 5;
     let whole = generate(&client, request)
@@ -1460,8 +1438,6 @@ async fn grpc_reports_top_alternatives_from_the_answers_own_tokens() {
         ]]
     );
 
-    // Streamed: each chunk carries its own token's alternatives, the
-    // completion all of them; none asked, none sent.
     let mut request = grpc_request("stream", &[70, 80, 90], true, true);
     request.top_logprobs_num = 2;
     let streamed = generate(&client, request)
@@ -1507,7 +1483,6 @@ async fn http_reports_top_alternatives_from_the_answers_own_pieces() {
         .expect("the worker starts");
     let http = common::http_client();
 
-    // Chat: `top_logprobs` entries per content item, the piece itself first.
     let chat: Value = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&json!({
@@ -1535,7 +1510,6 @@ async fn http_reports_top_alternatives_from_the_answers_own_pieces() {
         "the last position wraps around the answer"
     );
 
-    // Completions: `logprobs: n` is the count, as a piece-to-logprob map.
     let completion: Value = http
         .post(format!("{base}/v1/completions"))
         .json(&json!({"model": MODEL, "prompt": prompt, "logprobs": 2}))
@@ -1554,7 +1528,6 @@ async fn http_reports_top_alternatives_from_the_answers_own_pieces() {
         ])
     );
 
-    // Streamed chat: the alternatives ride on each delta's own piece.
     let streamed = http
         .post(format!("{base}/v1/chat/completions"))
         .json(&json!({
@@ -1599,9 +1572,9 @@ async fn zmq_reports_top_alternatives_with_their_ranks() {
         })],
     )
     .expect("the script file");
-    // Rank 9 and prompts of this test's own: the store is process-wide and a
-    // rank's entry is keyed by its index, so two live ranks of one index would
-    // share it and the second one's start would wipe the first's.
+    // Rank 9 and prompts of this test's own: the store is process-wide and a rank's entry is keyed
+    // by its index, so two live ranks of one index would share it and the second one's start would
+    // wipe the first's.
     let rank = 9;
     #[expect(
         clippy::disallowed_methods,
@@ -1660,7 +1633,6 @@ async fn zmq_reports_top_alternatives_with_their_ranks() {
         ],
         "the sampled token's own column, then the two ranked columns"
     );
-    // One token per frame: the second position rides the second batch.
     let second = stream
         .next()
         .await
@@ -1693,7 +1665,6 @@ async fn zmq_reports_top_alternatives_with_their_ranks() {
     );
 }
 
-/// `frame` with the choice index an `n > 1` request's later choices carry.
 fn at_index(mut frame: ts::GenerateResponse, index: u32) -> ts::GenerateResponse {
     match frame.response.as_mut() {
         Some(GenResp::Chunk(chunk)) => chunk.index = index,
@@ -1736,8 +1707,6 @@ fn answers(values: &[Value]) -> anyhow::Result<Vec<script::Scripted>> {
 #[tokio::test]
 async fn grpc_plays_one_scripted_answer_per_choice_in_order() {
     let (client, worker) = start_grpc(config(None)).await.expect("the worker starts");
-    // The worker's own queue (the store is shared by the binary's tests): the
-    // choices read the enqueued answers in order.
     let sampled = |stream: bool| {
         let mut request = grpc_request("choices", &[51, 52, 53], stream, false);
         request.sampling_params = Some(ts::SamplingParams {
@@ -1767,7 +1736,6 @@ async fn grpc_plays_one_scripted_answer_per_choice_in_order() {
         ]
     );
 
-    // Without streaming: the choices' `Complete`s alone, in order.
     script::enqueue(
         &worker,
         answers(&[json!({"output_ids": [40]}), json!({"output_ids": [41, 42]})])
@@ -1813,12 +1781,9 @@ async fn grpc_fails_a_request_whose_choices_the_script_does_not_cover() {
         "{}",
         status.message()
     );
-    // The queue is as it was: the one answer still waits for a request it fits.
     let state = script::status(&worker).expect("the worker is known");
     assert_eq!(state["queued"], 1, "{state}");
 
-    // A request for more choices than the mock holds answers for is refused
-    // with nothing taken.
     let mut request = grpc_request("many", &[61, 62, 63], false, false);
     request.sampling_params = Some(ts::SamplingParams {
         n: 129,
@@ -1840,13 +1805,10 @@ async fn grpc_fails_a_request_whose_choices_the_script_does_not_cover() {
     let state = script::status(&worker).expect("the worker is known");
     assert_eq!(state["queued"], 1, "{state}");
 
-    // The one answer still serves a request for one choice...
     let one = generate(&client, grpc_request("one", &[61, 62, 63], false, false))
         .await
         .expect("the worker answers");
     assert_eq!(one, vec![complete_at("one", vec![60], 3, 0)]);
-    // ...and a worker with nothing scripted answers any number of choices in
-    // its other mode: the limit binds only a request the script serves.
     let mut request = grpc_request("unscripted", &[61, 62, 63], false, false);
     request.sampling_params = Some(ts::SamplingParams {
         n: 129,
@@ -1904,7 +1866,6 @@ async fn http_fails_a_request_whose_choices_the_script_does_not_cover_without_a_
 async fn http_plays_one_scripted_answer_per_choice() {
     let (base, worker) = start_http(config(None)).await.expect("the worker starts");
     let http = common::http_client();
-    // The worker registers with the script store as its server task starts.
     let deadline = Instant::now() + Duration::from_secs(5);
     while script::status(&worker).is_none() {
         assert!(
@@ -2012,12 +1973,8 @@ async fn http_plays_one_scripted_answer_per_choice() {
     assert_eq!(usage["choices"], json!([]), "{body}");
 }
 
-// ── answers filed under a prompt text ───────────────────────────────────────
-
 #[tokio::test]
 async fn grpc_serves_an_answer_filed_under_a_text_to_the_prompt_that_holds_it() {
-    // A word-level tokenizer: the prompt's ids decode to the words a test
-    // names in `prompt_contains`.
     let dir = tempfile::tempdir().expect("temp dir");
     std::fs::write(
         dir.path().join("tokenizer.json"),
@@ -2046,8 +2003,6 @@ async fn grpc_serves_an_answer_filed_under_a_text_to_the_prompt_that_holds_it() 
             Some(GenResp::Complete(complete)) => complete.output_ids.clone(),
             other => panic!("a Complete at the end, not {other:?}"),
         };
-    // "say bramble" first: the answers match by the prompt's text, not by
-    // the order they were filed in.
     assert_eq!(
         output(
             generate(&client, grpc_request("b", &[1, 3], false, false))
@@ -2064,7 +2019,6 @@ async fn grpc_serves_an_answer_filed_under_a_text_to_the_prompt_that_holds_it() 
         ),
         vec![20]
     );
-    // A prompt that holds neither text is a miss, answered canned.
     assert_eq!(
         output(
             generate(&client, grpc_request("n", &[1, 1], false, false))
@@ -2103,7 +2057,6 @@ async fn http_serves_an_answer_filed_under_a_text_by_the_requests_own_text() {
             }))
     };
 
-    // The text wire reads the prompt it was sent: no tokenizer needed.
     let body: Value = ask("Repeat exactly this one word: apricot")
         .send()
         .await
@@ -2119,7 +2072,6 @@ async fn http_serves_an_answer_filed_under_a_text_by_the_requests_own_text() {
     assert_eq!(state["marked"], 0, "served once: {state}");
     assert_eq!(state["hits"], 1, "{state}");
 
-    // Served once: the same prompt again reads the canned answer.
     let body: Value = ask("Repeat exactly this one word: apricot")
         .send()
         .await
@@ -2139,8 +2091,6 @@ async fn http_serves_an_answer_filed_under_a_text_by_the_requests_own_text() {
 
 #[tokio::test]
 async fn grpc_reads_the_rendered_prompt_beside_the_ids_and_fails_a_prompt_it_cannot_read() {
-    // No tokenizer this worker can load: the rendered text the gateway sends
-    // beside the ids is what it reads for the answers filed under a text.
     let (client, worker) = start_grpc(config(None)).await.expect("the worker starts");
     script::enqueue(
         &worker,
@@ -2162,8 +2112,6 @@ async fn grpc_reads_the_rendered_prompt_beside_the_ids_and_fails_a_prompt_it_can
         other => panic!("a Complete at the end, not {other:?}"),
     }
 
-    // Filed again, and a prompt that carries its ids alone: the request
-    // fails with the reason instead of reading canned; the answer stays.
     script::enqueue(
         &worker,
         answers(&[json!({"prompt_contains": "bramble", "output_ids": [30]})])
@@ -2186,11 +2134,6 @@ async fn grpc_reads_the_rendered_prompt_beside_the_ids_and_fails_a_prompt_it_can
     assert_eq!(state["hits"], 1, "{state}");
 }
 
-// ── A worker that stalls ────────────────────────────────────────────────────
-
-/// `stall_ms` holds a gRPC call before it is answered: the head of the call
-/// waits with its first frame, a call whose answer states a status fails
-/// behind the hold, and a caller that waits less than the stall gets nothing.
 #[tokio::test]
 async fn grpc_holds_a_stalled_answer_and_its_status_before_the_call_answers() {
     let stall = Duration::from_millis(300);
@@ -2238,8 +2181,6 @@ async fn grpc_holds_a_stalled_answer_and_its_status_before_the_call_answers() {
     assert!(left.is_err(), "a call held 300 ms answered inside 100 ms");
 }
 
-/// A gRPC worker of `wire` with three stalled answers enqueued (one that
-/// answers, one that fails, one its caller does not wait for): its address.
 async fn stalled_worker(wire: SchedulerWire) -> anyhow::Result<String> {
     let cfg = Config {
         grpc_wire: wire,
@@ -2259,9 +2200,6 @@ async fn stalled_worker(wire: SchedulerWire) -> anyhow::Result<String> {
     ))
 }
 
-/// The vLLM wire takes the hold as the TokenSpeed wire does: the head of the
-/// call waits with its first frame, the status of a held call that fails
-/// comes behind the hold, and a caller that waits less gets nothing.
 #[tokio::test]
 async fn the_vllm_wire_holds_a_stalled_answer_and_its_status() {
     let stall = Duration::from_millis(300);
@@ -2319,8 +2257,6 @@ async fn the_vllm_wire_holds_a_stalled_answer_and_its_status() {
     assert!(left.is_err(), "a call held 300 ms answered inside 100 ms");
 }
 
-/// The SGLang wire takes the hold the same way: the head of the call, the
-/// status of a held call that fails, and a caller that waits less.
 #[tokio::test]
 async fn the_sglang_wire_holds_a_stalled_answer_and_its_status() {
     let stall = Duration::from_millis(300);
@@ -2377,9 +2313,8 @@ async fn the_sglang_wire_holds_a_stalled_answer_and_its_status() {
     assert!(left.is_err(), "a call held 300 ms answered inside 100 ms");
 }
 
-/// A worker that goes silent between two frames: `chunks` of two cuts and a
-/// `delay_ms`. The pause runs from the worker's send of the first frame, so
-/// the gap a client sees may fall short of it by that frame's way.
+/// The pause runs from the worker's send of the first frame, so the gap a client sees may fall
+/// short of it by that frame's way.
 #[tokio::test]
 async fn grpc_goes_silent_between_two_scripted_frames() {
     let (client, worker) = start_grpc(config(None)).await.expect("the worker starts");
@@ -2417,8 +2352,6 @@ async fn grpc_goes_silent_between_two_scripted_frames() {
     stream.mark_completed();
 }
 
-/// `stall_ms` holds an HTTP response: its head comes behind the hold, for a
-/// stream, for one body and on the Messages route.
 #[tokio::test]
 async fn http_holds_a_stalled_answer_before_the_response() {
     let stall = Duration::from_millis(300);
@@ -2457,7 +2390,6 @@ async fn http_holds_a_stalled_answer_before_the_response() {
     }
 }
 
-/// `stall_ms` holds a ZMQ rank's first batch.
 #[tokio::test]
 async fn zmq_holds_a_stalled_answer_before_its_first_batch() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -2467,7 +2399,6 @@ async fn zmq_holds_a_stalled_answer_before_its_first_batch() {
         endpoint("in.sock"),
         endpoint("out.sock"),
     );
-    // A rank of this test's own: the store is process-wide.
     let rank = 10;
     #[expect(
         clippy::disallowed_methods,

@@ -32,7 +32,6 @@ use crate::{
     },
 };
 
-/// Discovery budgets 20 attempts per success. The default health threshold is two successes.
 #[test]
 fn the_context_stamps_its_credential_and_the_discovered_budget() {
     let router_config = RouterConfig::builder()
@@ -52,7 +51,6 @@ fn the_context_stamps_its_credential_and_the_discovered_budget() {
     assert_eq!(spec.max_connection_attempts, 40);
 }
 
-/// `stamp` checks each URL separately. A probe decides whether a bare address keeps the key.
 #[test]
 fn the_context_withholds_its_key_from_a_grpc_address_only() {
     let grpc = RouterConfig::builder()
@@ -76,8 +74,6 @@ fn the_context_withholds_its_key_from_a_grpc_address_only() {
     }
 }
 
-/// A peer's worker can carry the same provider label as a local worker. Its `Mesh` origin
-/// keeps local discovery from removing it while the peer still publishes it.
 #[test]
 fn the_context_answers_a_workers_origin_as_the_registry_holds_it() {
     let context = create_test_app_context();
@@ -143,7 +139,6 @@ fn the_context_answers_a_workers_origin_as_the_registry_holds_it() {
     );
 }
 
-/// While discovery waits for a slot, a POST for the same URL must see a registration in flight.
 #[tokio::test]
 async fn an_addition_waiting_for_a_queue_slot_holds_its_urls_claim() {
     let context = create_test_app_context();
@@ -195,8 +190,6 @@ async fn an_addition_waiting_for_a_queue_slot_holds_its_urls_claim() {
     );
 }
 
-/// Without a bootstrap annotation the prefill spec leaves the port unset. Requests and the
-/// registration probe use the default port. Probe failures count as for an explicit port.
 #[tokio::test]
 async fn a_discovered_prefill_worker_without_a_bootstrap_annotation_is_probed_on_the_default_port()
 {
@@ -207,7 +200,6 @@ async fn a_discovered_prefill_worker_without_a_bootstrap_annotation_is_probed_on
     }
 
     let context = create_test_app_context();
-    // Discovery gets the KV settings from the provider. Registration detects the runtime.
     let mut spec = WorkerSpec::new("127.0.0.1:18081");
     spec.worker_type = WorkerType::Prefill;
     spec.kv_connector = Some("MooncakeConnector".to_string());
@@ -246,7 +238,6 @@ async fn a_discovered_prefill_worker_without_a_bootstrap_annotation_is_probed_on
         "the spec keeps what was discovered"
     );
 
-    // The probe runs off the path, within its own timeout.
     let deadline = time::Instant::now() + Duration::from_secs(5);
     let counted = loop {
         let rendered = handle.render();

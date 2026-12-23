@@ -1,6 +1,3 @@
-//! `GatewayPlaces::taken` restricts a worker list to the asking gateway. `joins` covers reuse
-//! of veto joins across decisions.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -33,6 +30,7 @@ const OTHER: GatewayId = GatewayId(2);
 const HTTP: WireModes = WireModes::HTTP;
 const GRPC: WireModes = WireModes::GRPC;
 
+mod cache;
 mod joins;
 
 fn engine(name: &str) -> InProcess {
@@ -77,7 +75,6 @@ fn none_of(asking: Asking) -> Asking {
     }
 }
 
-/// A case's answer, owned: what [`Taken`] lends from the buffers.
 #[derive(Debug, PartialEq, Eq)]
 enum Answer {
     Held {
@@ -138,7 +135,6 @@ fn nothing_narrows_a_list_every_gateway_dials_whole() {
         taken(&reach, stating(ASKER, HTTP.union(GRPC)), &[]),
         whole()
     );
-    // A positive hint narrows nothing: no stage reads one.
     let some_of = Asking {
         subset: Some(1),
         ..plain(ASKER)
@@ -146,7 +142,6 @@ fn nothing_narrows_a_list_every_gateway_dials_whole() {
     assert_eq!(taken(&reach, some_of, &[]), whole());
 }
 
-/// The stream identifies the gateway. The frame supplies its constraints.
 #[test]
 fn a_frames_wires_and_hint_are_what_its_gateway_asks_by() {
     let frame = |constraints: proto::Constraints| {
@@ -190,7 +185,6 @@ fn another_gateways_host_local_worker_is_no_place() {
     assert_eq!(taken(&own, plain(ASKER), &[]), whole());
 }
 
-/// For a reachable worker, one shared wire suffices to pass the gateway's wire filter.
 #[test]
 fn a_worker_that_shares_no_wire_with_the_gateway_is_no_place() {
     let reach = [
@@ -241,7 +235,6 @@ fn a_gateway_that_dials_no_worker_of_the_list_decides_over_no_worker() {
     assert_eq!(taken(&[], none_of(plain(ASKER)), &[]), Answer::Unreached);
 }
 
-/// Sort vetoed positions regardless of worker ID order. Only active holds enter `held`.
 #[test]
 fn a_standing_veto_holds_its_workers_position_back() {
     let reach = [any(HTTP), any(HTTP), any(HTTP), any(HTTP)];
@@ -262,7 +255,6 @@ fn a_veto_on_a_worker_that_is_no_place_says_nothing() {
     );
 }
 
-/// A deciding thread reuses buffers even when the next frame needs the whole list.
 #[test]
 fn a_later_frames_places_hold_nothing_of_an_earlier_frames() {
     let mixed = ListReach::new([any(HTTP), any(GRPC), any(HTTP)]);
@@ -280,7 +272,6 @@ fn a_later_frames_places_hold_nothing_of_an_earlier_frames() {
     assert_eq!(Answer::from(third), whole());
 }
 
-/// Veto IDs must match row IDs. The lent reach and list must cover the same role and positions.
 #[test]
 fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
     let store = MemoryStore::new();
@@ -338,8 +329,6 @@ fn a_veto_holds_its_workers_position_back_over_a_lent_list() {
     assert_eq!(Answer::from(other), held(Some(&[0, 2]), &[0], &[]));
 }
 
-/// Compare release Callgrind runs varying only `asks` in `PLACES_COUNT=<form>:<workers>:<asks>`.
-/// `whole` leaves the list intact. `elsewhere` and `mixed` take `-<n>` for other-model vetoes.
 #[test]
 #[ignore = "a measurement for the Numbers table, run by name"]
 fn measure_one_ask() {
@@ -366,18 +355,21 @@ fn measure_one_ask() {
         "past" => return measure_round(workers, asks, 2, (JOINS + 1, Turn::None)),
         _ => {}
     }
-    let reach = ListReach::new((0..workers).map(|at| {
-        if form == "wires" && at % 3 == 2 {
-            any(GRPC)
-        } else {
-            any(HTTP)
-        }
+    let reach = ListReach::new((0..workers).map(|at| match form {
+        "wires" if at % 3 == 2 => any(GRPC),
+        "local-owner" | "local-foreign" if at % 3 == 2 => local(OTHER, HTTP),
+        "local-owner" | "local-foreign" if at % 3 == 1 => local(ASKER, HTTP),
+        _ => any(HTTP),
     }));
     let vetoed = if form == "vetoed" { 4 } else { 0 };
     let vetoes: Vec<StandingVeto> = (0..vetoed)
         .map(|place| StandingVeto { place, held: false })
         .collect();
-    let asking = stating(ASKER, HTTP);
+    let asking = match form {
+        "local-owner" => plain(ASKER),
+        "local-foreign" => plain(GatewayId(3)),
+        _ => stating(ASKER, HTTP),
+    };
     let mut buffers = GatewayPlaces::default();
     let mut read = 0;
     for _ in 0..asks {
@@ -389,7 +381,6 @@ fn measure_one_ask() {
     assert_eq!(std::hint::black_box(read) % asks.max(1), 0);
 }
 
-/// Lent lists use the decision path by default. `PLACES_ROAD=join` rebuilds the join per ask.
 #[derive(Clone, Copy)]
 enum Road {
     Decision,
@@ -408,7 +399,7 @@ impl Road {
     fn taken<'a>(
         self,
         (buffers, joins): (&'a mut GatewayPlaces, &mut Joins),
-        (list, reach): (Listed<'_>, &ListReach),
+        (list, reach): (Listed<'_>, &'a ListReach),
         asking: Asking,
         vetoes: GatewayVetoes<'_>,
         now: Instant,
@@ -420,8 +411,6 @@ impl Road {
     }
 }
 
-/// Each gateway vetoes up to `own` listed workers and `elsewhere` workers of another model.
-/// IDs fingerprint keys, so the other model's IDs can interleave with the list's.
 fn over_a_lent_list(
     workers: usize,
     (own, elsewhere): (usize, usize),
@@ -499,14 +488,10 @@ fn measure_over_a_lent_list(workers: usize, asks: usize, (own, elsewhere): (usiz
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Turn {
     None,
-    /// The asking gateway's run: one veto's end moves.
     Moved,
-    /// Another gateway's expired veto leaves the asking gateway's run intact.
     Ended,
 }
 
-/// In `miss`, alternating runs for one gateway and list forces a fresh join per ask.
-/// In `ended`, both worlds share a run, so the decision path can reuse the join.
 fn measure_round(workers: usize, asks: usize, elsewhere: usize, (gateways, turn): (usize, Turn)) {
     over_a_lent_list(
         workers,
@@ -536,7 +521,6 @@ fn measure_round(workers: usize, asks: usize, elsewhere: usize, (gateways, turn)
                         wire_modes: HTTP,
                         ..WorkerFacts::default()
                     };
-                    // A member joins and leaves: its leave lets the ended veto go.
                     let spare = store.upsert(spare).id();
                     let revision = store.row(spare).expect("the row").revision;
                     store.remove(spare, revision).expect("removed");

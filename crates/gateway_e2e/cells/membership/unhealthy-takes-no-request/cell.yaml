@@ -1,0 +1,47 @@
+shows: A worker whose health check stops answering as serving takes no request once the gateway reads it as unhealthy, the healthy filter sheds when none is healthy, and both take requests again once their checks answer.
+
+not_under:
+  - file: not-under-no-health-filter.yaml
+    why: Without the healthy filter the engine picks an unhealthy worker and the gateway refuses it after the decision, so the healthy filter records no shed.
+
+gateway:
+  # A probe of each worker every second: by the gateway's defaults three
+  # that fail in a row turn a worker unhealthy, and two that pass turn it back.
+  args: [--health-check-interval-secs, "1"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: before, count: 4 }
+  - health: { worker: b, serving: false }
+  - until:
+      metric: { name: smg_worker_state, labels: { worker: "${b}", state: excluded, reason: not_ready }, is: 1 }
+  - send: { as: while-off, count: 4 }
+  # b still serves a request sent to it itself: its health check alone
+  # keeps the gateway's requests away.
+  - send: { as: direct, to: b }
+  - health: { worker: a, serving: false }
+  - until:
+      metric: { name: smg_worker_state, labels: { worker: "${a}", state: excluded, reason: not_ready }, is: 1 }
+  - send: { as: none-healthy }
+  - health: { worker: a, serving: true }
+  - health: { worker: b, serving: true }
+  - until:
+      metric: { name: smg_worker_state, labels: { worker: "${a}", state: available, reason: none }, is: 1 }
+  - until:
+      metric: { name: smg_worker_state, labels: { worker: "${b}", state: available, reason: none }, is: 1 }
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: while-off, status: 200, worker: { a: 4 } }
+  - answers: { of: direct, status: 200 }
+  - answers: { of: none-healthy, status: 503, code: no_available_workers }
+  - answers: { of: after, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 8, b: 4 }
+  - metric:
+      name: smg_policy_sheds_total
+      labels: { reason: no-endpoints, name: healthy }
+      is: 1

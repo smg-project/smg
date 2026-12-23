@@ -1,8 +1,3 @@
-//! Shared response processing logic for gRPC routers
-//!
-//! This module contains response processing functions that are shared between
-//! the regular router and PD router.
-
 use std::{cell::Cell, sync::Arc, time::Instant};
 
 use futures::future::try_join_all;
@@ -33,7 +28,10 @@ use crate::{
                 telemetry::{self, Who},
                 Assignment, Delta, Reader, SymphonyError,
             },
-            spec::{ChatResponseSpec, CompletionResponseSpec, MessagesResponseSpec},
+            spec::{
+                ChatResponseSpec, CompletionResponseSpec, GenerateResponseSpec,
+                MessagesResponseSpec,
+            },
             utils::{
                 self,
                 isolation::{isolated, Panicked, READER_PANICKED_CODE},
@@ -53,11 +51,8 @@ pub(in crate::routers::grpc) enum RankLayout {
     LegacyVllm,
 }
 
-/// Unified response processor for both routers
 #[derive(Clone)]
 pub(crate) struct ResponseProcessor {
-    /// The `backend_type` label of the answers' token and generation
-    /// records, the one the streaming processor beside it carries.
     backend_type: &'static str,
 }
 
@@ -88,21 +83,20 @@ impl ResponseProcessor {
         let assignment = &original_request.symphony;
         stop_decoder.reset();
         let tools = original_request.tools.clone().unwrap_or_default();
-        // The output as one delta, then the decoder's last text: two deltas the events borrow,
-        // both outliving the buffer.
         let mut delta = Delta::default();
         let mut flushed = Delta::default();
         let mut events = Events::new();
         let mut reader = Reader::new(assignment, tools, &mut events)?
+            .with_stop_tokenizer(tokenizer.as_ref(), original_request.marked_by_the_model)
             .first_call_only(original_request.first_tool_call_only);
         let stopped = reader
             .read_whole(stop_decoder, complete.output_ids(), &mut delta, &mut events)
             .await?;
-        // Attribute any final bytes and a partial stop match to the last token.
         let tail = stop_decoder
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
         utils::warn_detokenize_recoveries(request_id, index as u32, stop_decoder);
+        reader.note_stop_ranges(stop_decoder.drain_resolved_stop_ranges());
         if let SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text) =
             tail
         {
@@ -151,16 +145,6 @@ impl ResponseProcessor {
         Ok((choice, reasoning_tokens))
     }
 
-    /// The message as Symphony reads it (see `regular::symphony`): the output as one delta
-    /// through the stop decoder, the decoder's last text once decoding is finished, the engine's
-    /// finish, and the content blocks the events fold into (`adapt::messages::output`). A stop
-    /// sequence the decoder or the engine matched is the stop reason. The
-    /// thinking tokens are the engine's, or the reasoning text's, when the request asked for
-    /// thinking. A call whose arguments no `tool_use` input holds refuses the message
-    /// (`SymphonyError::InputRefused`, the call named), rather than leave as `{}` without a word;
-    /// the caller counts the refusal under the table ([`telemetry::record_refused`]). A call whose
-    /// arguments are a whole value of another kind than an object (a double-encoded or bare string,
-    /// an array) carries `{}` with a word in the log ([`object_input`]).
     async fn read_messages_with_symphony(
         dispatch: &DispatchMetadata,
         assignment: &Assignment,
@@ -181,6 +165,7 @@ impl ResponseProcessor {
             .finish()
             .map_err(|e| reader.failed(format!("Failed to finish token decoding: {e}")))?;
         utils::warn_detokenize_recoveries(&dispatch.request_id, 0, stop_decoder);
+        reader.note_stop_ranges(stop_decoder.drain_resolved_stop_ranges());
         if let SequenceDecoderOutput::Text(text) | SequenceDecoderOutput::StoppedWithText(text) =
             tail
         {
@@ -199,10 +184,8 @@ impl ResponseProcessor {
             &mut events,
         )?;
         let mut output = adapt::messages::output(&events);
-        // A `tool_use` block carries `{}` only where the parser said the arguments are none;
-        // arguments that are JSON no `input` value holds would leave as `{}` with no word, so the
-        // message is refused, naming the call (the stream carries such arguments as written
-        // where they open an object, and withholds them where they do not).
+        // A call whose arguments no `input` value holds would leave as `{}` with no word, so the
+        // message is refused, naming the call.
         if let Some(refused) = output.refused.first() {
             return Err(SymphonyError::InputRefused(format!(
                 "the tool_use input of call {} ({}) cannot carry the arguments the model wrote: {}",
@@ -220,8 +203,6 @@ impl ResponseProcessor {
             Some(messages::StopReason::EndTurn) if stop_sequence.is_some() => {
                 Some(messages::StopReason::StopSequence)
             }
-            // The reader's `max_tokens` is the engine's `length`: the budget
-            // or the window, told apart from the counts.
             Some(messages::StopReason::MaxTokens) => Some(
                 request.length_stop_reason(complete.prompt_tokens(), complete.completion_tokens()),
             ),
@@ -251,12 +232,8 @@ impl ResponseProcessor {
         })
     }
 
-    /// Process non-streaming chat response (collects all responses and builds final response)
-    ///
-    /// Returns the response with the engine's counters it was built from:
-    /// the response's usage drops the unbilled prompt tokens and may carry
-    /// the gateway parser's reasoning split; the settlement takes the
-    /// counters.
+    /// Collects every response of a non-streaming chat request and builds the chat completion with
+    /// its token counts, or the error response to send.
     pub async fn process_non_streaming_chat_response(
         &self,
         execution_result: ExecutionResult,
@@ -285,13 +262,10 @@ impl ResponseProcessor {
                 });
             });
         }
-        // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;
 
-        // Process all choices. Each choice's reading is isolated: a panic in
-        // it is this request's 500, not the connection's end (see
-        // `utils::isolation`).
+        // A panic in a choice's reading is this request's 500, not the connection's end.
         let assignment = &chat_request.symphony;
         let mut choices = Vec::new();
         let mut parsed_reasoning_tokens = 0;
@@ -325,10 +299,6 @@ impl ResponseProcessor {
             }
         }
 
-        // The usage from the gRPC response counters, built as the streamed
-        // answer builds its usage chunk: with the reasoning tokens the
-        // gateway's parser split off when it ran (zero included) and every
-        // detail counter present as the OpenAI API sends it.
         let counts = response_formatting::TokenCounts::of_collected(
             &all_responses,
             chat_request.expected_choices,
@@ -340,17 +310,12 @@ impl ResponseProcessor {
             chat_request.image_tokens,
         );
 
-        // Build final ChatCompletionResponse
         let response = ChatCompletionResponse::builder(&dispatch.request_id, &dispatch.model)
             .created(dispatch.created)
             .choices(choices)
             .usage(usage)
             .maybe_system_fingerprint(dispatch.weight_version.clone())
             .build();
-        // The answer's token and generation records, the ones a streamed
-        // answer makes at its end; a collected answer shows no first token.
-        // Its dispatch wait needs none: it is read here, inside the request's
-        // future, against the dispatch the generation clock starts at.
         let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_GRPC,
@@ -369,21 +334,20 @@ impl ResponseProcessor {
         Ok((response, counts))
     }
 
-    /// Process non-streaming generate response (collects all responses and builds final response array)
-    ///
-    /// `metrics_endpoint` labels the answer's token and generation records:
-    /// the endpoint the request's own count carries (the transcription stage
-    /// decodes through this processor too).
+    /// Collects every response of a non-streaming generate request and builds one response per
+    /// output, or the error response to send.
     pub async fn process_non_streaming_generate_response(
         &self,
         execution_result: ExecutionResult,
         dispatch: DispatchMetadata,
         stop_decoder: &mut StopSequenceDecoder,
-        request_logprobs: bool,
+        spec: Option<&GenerateResponseSpec>,
         start_time: Instant,
         metrics_endpoint: &'static str,
     ) -> Result<Vec<GenerateResponse>, axum::response::Response> {
         let started = generation_start(&execution_result);
+        let request_logprobs = spec.is_some_and(|spec| spec.return_logprob);
+        let input_ids = spec.and_then(|spec| spec.input_ids.as_ref());
         // Collect all responses from the execution result
         let all_responses =
             response_collection::collect_responses(execution_result, request_logprobs).await?;
@@ -404,7 +368,6 @@ impl ResponseProcessor {
             );
             let matched_stop = matched_stop_value(stop_decoder, &complete);
 
-            // Extract logprobs if requested (convert proto types to Generate format)
             let input_token_logprobs = if request_logprobs {
                 complete
                     .input_logprobs()
@@ -422,7 +385,6 @@ impl ResponseProcessor {
                 None
             };
 
-            // Build GenerateResponse struct
             let meta_info = GenerateMetaInfo {
                 id: dispatch.request_id.clone(),
                 finish_reason,
@@ -444,14 +406,11 @@ impl ResponseProcessor {
             result_array.push(GenerateResponse {
                 text: decoded_text,
                 output_ids,
+                prompt_token_ids: input_ids.cloned(),
                 meta_info,
             });
         }
 
-        // The records a streamed generate answer makes at its end, from the
-        // counters the settlement reads: the prompt and its cache hit once
-        // per request, the completion tokens of every choice. No first
-        // token, and the dispatch wait, as the collected chat answer.
         let counts = response_formatting::TokenCounts::of_generated(&result_array);
         let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
@@ -471,14 +430,6 @@ impl ResponseProcessor {
         Ok(result_array)
     }
 
-    /// Process non-streaming Messages API response
-    ///
-    /// Collects the single response (Messages always has n=1), decodes tokens,
-    /// parses reasoning/tool calls, and builds an Anthropic `Message` response.
-    ///
-    /// Returns the message with the engine's counters it was built from: the
-    /// Messages usage reports no cache hits and the greater of the engine's
-    /// and the parser's thinking count; the settlement takes the counters.
     pub async fn process_non_streaming_messages_response(
         &self,
         execution_result: ExecutionResult,
@@ -487,10 +438,8 @@ impl ResponseProcessor {
         stop_decoder: &mut StopSequenceDecoder,
     ) -> Result<(Message, response_formatting::TokenCounts), axum::response::Response> {
         let started = generation_start(&execution_result);
-        // Collect all responses (no logprobs for Messages API)
         let all_responses = response_collection::collect_responses(execution_result, false).await?;
 
-        // Messages always has n=1 — enforce the invariant
         if all_responses.is_empty() {
             error!(
                 function = "process_non_streaming_messages_response",
@@ -517,11 +466,7 @@ impl ResponseProcessor {
         }
         #[expect(clippy::unwrap_used, reason = "safe: checked len == 1 above")]
         let complete = all_responses.into_iter().next().unwrap();
-        // The engine's counters, for the settlement, whichever reader builds the message.
         let counts = response_formatting::TokenCounts::of(std::slice::from_ref(&complete));
-        // The records a streamed message makes at its end; a collected one
-        // shows no first token and records its dispatch wait, as the
-        // collected chat answer. Made once the read succeeded, on either path.
         let record = || {
             let waited = context::dispatch_wait(started);
             Metrics::record_streaming_metrics(StreamingMetricsParams {
@@ -540,8 +485,6 @@ impl ResponseProcessor {
             });
         };
         let assignment = &messages_request.symphony;
-        // The reading, isolated: a panic in it is this request's 500,
-        // not the connection's end (see `utils::isolation`).
         let read = isolated(Self::read_messages_with_symphony(
             &dispatch,
             assignment,
@@ -555,7 +498,6 @@ impl ResponseProcessor {
                 record();
                 Ok((message, counts))
             }
-            // The output's own doing: the model wrote arguments no tool_use input holds.
             Ok(Err(SymphonyError::InputRefused(why))) => {
                 telemetry::record_refused(telemetry::table_label(assignment.format.name()));
                 warn!(function = "process_non_streaming_messages_response", error = %why, "the message's tool_use input cannot carry the model's arguments");
@@ -576,13 +518,6 @@ impl ResponseProcessor {
         }
     }
 
-    /// Process non-streaming completion response
-    ///
-    /// Collects all responses (supports n>1 and batched prompts), decodes tokens
-    /// through the stop decoder, applies `echo` and `suffix`, lists each
-    /// choice's generated tokens' logprobs when the request asked for them,
-    /// and builds one `CompletionResponse` with prompt-major global choice
-    /// indices (`prompt_index * n + choice_index`).
     pub async fn process_non_streaming_completion_response(
         &self,
         execution_result: ExecutionResult,
@@ -600,8 +535,7 @@ impl ResponseProcessor {
         let choices_per_prompt = completion_req.choices_per_prompt;
         let prompt_texts = &completion_req.prompt_texts;
 
-        // Drain all sub-streams concurrently; decoding below stays sequential
-        // (shared stop decoder).
+        // Decoding below stays sequential because the stop decoder is shared.
         let collected = try_join_all(
             per_prompt_results
                 .into_iter()
@@ -614,9 +548,8 @@ impl ResponseProcessor {
         let mut total_cached = 0u32;
         let mut total_reasoning = 0u32;
         let mut total_spec_accepted = 0u32;
-        // Membership is per prompt: another prompt's choice cannot stand in
-        // for a missing terminal here. Borrow the collected frames so the
-        // shared proposal rule needs no intermediate allocation.
+        // Membership is per prompt: another prompt's choice cannot stand in for a missing terminal
+        // here.
         let spec_drafted =
             response_formatting::known_spec_drafted(collected.iter().flatten().map(|complete| {
                 (
@@ -681,9 +614,7 @@ impl ResponseProcessor {
                     text.push_str(sfx);
                 }
 
-                // The generated tokens' logprobs when the request asked for
-                // them, as the engine reports them; their offsets count from
-                // the end of the echoed prompt.
+                // The logprob offsets count from the end of the echoed prompt.
                 let mut text_offset = if completion_req.echo {
                     u32::try_from(prompt_text.chars().count()).unwrap_or(u32::MAX)
                 } else {
@@ -720,9 +651,6 @@ impl ResponseProcessor {
             total_cached += cached_tokens;
         }
 
-        // The records a streamed completion makes at its end; a collected
-        // one shows no first token and records its dispatch wait, as the
-        // collected chat answer (a batch's ends at its earliest dispatch).
         let waited = context::dispatch_wait(started);
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_GRPC,
@@ -745,7 +673,6 @@ impl ResponseProcessor {
             created: dispatch.created,
             model: dispatch.model.clone(),
             choices,
-            // The usage object the streamed answer's usage chunk carries.
             usage: Some(
                 response_formatting::TokenCounts {
                     prompt: total_prompt,
@@ -762,14 +689,6 @@ impl ResponseProcessor {
     }
 }
 
-/// Where a collected answer's generation clock starts, as its streamed
-/// twin's does: at the prefill dispatch of a disaggregated pair (whose
-/// prefill may already have run when the answer is collected), or at the
-/// single RPC's dispatch. A batch uses its earliest member. The shapes
-/// that carry no dispatch instant (an embedding answer, an empty batch)
-/// read the clock here, so a generated answer reads it once, at the
-/// dispatch. A collected answer's dispatch wait ends at the same instant
-/// (see [`context::dispatch_wait`]).
 pub(crate) fn generation_start(execution_result: &ExecutionResult) -> Instant {
     match execution_result {
         ExecutionResult::Single { dispatch_start, .. } => *dispatch_start,
@@ -783,18 +702,13 @@ pub(crate) fn generation_start(execution_result: &ExecutionResult) -> Instant {
     }
 }
 
-/// The 500 a whole response whose reading panicked is answered with: under
-/// [`READER_PANICKED_CODE`], and never retried. The panic is the gateway's
-/// own, on this output; another attempt would run the engine again for the
-/// same reading, so the answer stands (the stream's error event is final by
-/// its nature: the response began).
+/// Never retried: another attempt would run the engine again for the same reading.
 fn reader_panicked(panicked: &Panicked) -> axum::response::Response {
     let mut response = error::internal_error(READER_PANICKED_CODE, panicked.to_string());
     mark_non_retryable(&mut response);
     response
 }
 
-/// Decoded output up to the first local stop.
 #[derive(Debug)]
 struct Decoded {
     text: String,
@@ -816,12 +730,6 @@ impl std::fmt::Display for DecodeFailure {
     }
 }
 
-/// Decode a complete choice's `output_ids` through `stop_decoder`: reset it,
-/// run the tokens with an early break on a stop, finish the decoding (bytes
-/// and a partial stop match; the tail is the last token's), warn about
-/// detokenize recoveries, and note a stop the decoder found at any token or
-/// in the tail. The tokens run a chunk at a time, the runtime worker handed
-/// back between two chunks ([`utils::decode_in_chunks`]).
 async fn decode_complete(
     stop_decoder: &mut StopSequenceDecoder,
     output_ids: &[u32],
@@ -851,9 +759,8 @@ async fn decode_complete(
     Ok(Decoded { text, stopped })
 }
 
-/// The finish reason with a local stop-decoder match taking precedence over
-/// the engine's (which is "length" when stop strings are enforced
-/// gateway-side rather than by the backend).
+/// A local stop-decoder match takes precedence over the engine's finish reason, which is "length"
+/// when stop strings are enforced gateway-side.
 fn finish_after_local_stop(stopped: bool, complete: &ProtoGenerateComplete) -> &str {
     if stopped {
         "stop"
@@ -874,8 +781,6 @@ fn matched_stop_value(
         .or_else(|| complete.matched_stop_json())
 }
 
-/// [`matched_stop_value`] as a Messages stop sequence: the string, or the
-/// engine's value when it is one.
 fn matched_stop_string(
     stop_decoder: &StopSequenceDecoder,
     complete: &ProtoGenerateComplete,
@@ -887,17 +792,8 @@ fn matched_stop_string(
     })
 }
 
-/// Usage for a unary Messages response, from the engine's counts: the whole
-/// prompt (`prompt_tokens`) and its prefix-cache hit (`cached_tokens`), the
-/// counts the settlement and the metrics keep whole. The Anthropic wire splits
-/// them: `input_tokens` is the input outside the cache and
-/// `cache_read_input_tokens` the hit, their sum the prompt (the HTTP tenant
-/// settlement sums them back that way). Cache counters are integers, never
-/// null: the wire contract has always-present cache counters and clients do
-/// arithmetic on them; `cache_creation_input_tokens` stays zero, as the
-/// gateway writes no breakpoint-driven cache entries of its own. The
-/// cache-creation breakdown, service tier and inference geography are always
-/// written too, and `output_tokens_details` when the turn ran with thinking.
+/// Cache counters are integers, never null: clients do arithmetic on them. `input_tokens` excludes
+/// the cache hit, so `input_tokens + cache_read_input_tokens` is the prompt.
 fn messages_usage_from_counts(
     prompt_tokens: u32,
     output_tokens: u32,
@@ -915,14 +811,6 @@ fn messages_usage_from_counts(
     }
 }
 
-/// A `tool_use` block's `input` as the Messages contract has it: the object
-/// itself, or an empty object for a whole value of another kind (a
-/// double-encoded or bare string, an array, a number, null), named once in the
-/// log under `function`. The request side refuses anything but an object, so an
-/// answer of either collected reader never carries a value a client could not
-/// send back as history. The stream keeps its block an object too: a call
-/// whose arguments open with anything but an object streams none of them
-/// (`streaming::ToolInput`), and its block keeps the `{}` it started with.
 fn object_input(
     value: serde_json::Value,
     function: &'static str,
@@ -947,8 +835,6 @@ fn object_input(
     serde_json::Value::Object(serde_json::Map::new())
 }
 
-/// Every `tool_use` block of a collected answer with its `input` an object
-/// ([`object_input`]), in place.
 fn object_inputs(content: &mut [messages::ContentBlock], function: &'static str) {
     for block in content {
         if let messages::ContentBlock::ToolUse { id, input, .. } = block {

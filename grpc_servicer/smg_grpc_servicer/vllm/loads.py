@@ -42,6 +42,11 @@ from smg_grpc_servicer.load_record import engine_load_from
 
 THROUGHPUT_WINDOW = 2.0
 HIT_RATE_SAMPLES = 64
+MAX_INT32 = 2**31 - 1
+
+
+def _clamp_int32(value: int) -> int:
+    return min(max(0, int(value)), MAX_INT32)
 
 
 class LoadEstimate(NamedTuple):
@@ -226,25 +231,29 @@ def scheduler_load_fields(
     ``utilization`` derived from the KV usage as the SGLang servicer derives
     them. A missing estimate leaves its fields unset."""
     kv_usage = max(0.0, float(kv_usage or 0.0))
+    running = _clamp_int32(num_running)
+    waiting = _clamp_int32(num_waiting)
     fields = {
         "dp_rank": int(dp_rank),
-        "num_running_reqs": int(num_running),
-        "num_waiting_reqs": int(num_waiting),
-        "num_total_reqs": int(num_running) + int(num_waiting),
+        "num_running_reqs": running,
+        "num_waiting_reqs": waiting,
+        "num_total_reqs": _clamp_int32(running + waiting),
         "token_usage": kv_usage,
         "utilization": kv_usage,
     }
     if estimate is not None:
         fields.update(
-            num_waiting_uncached_tokens=int(estimate.queued_token_work),
+            num_waiting_uncached_tokens=_clamp_int32(estimate.queued_token_work),
             gen_throughput=float(estimate.gen_throughput),
             cache_hit_rate=float(estimate.cache_hit_rate),
         )
-    if max_total_num_tokens > 0:
-        fields["max_total_num_tokens"] = int(max_total_num_tokens)
-        fields["num_used_tokens"] = int(round(kv_usage * max_total_num_tokens))
-    if max_running_requests > 0:
-        fields["max_running_requests"] = int(max_running_requests)
+    max_total = _clamp_int32(max_total_num_tokens)
+    if max_total > 0:
+        fields["max_total_num_tokens"] = max_total
+        fields["num_used_tokens"] = _clamp_int32(round(min(kv_usage * max_total, MAX_INT32)))
+    max_running = _clamp_int32(max_running_requests)
+    if max_running > 0:
+        fields["max_running_requests"] = max_running
     return fields
 
 

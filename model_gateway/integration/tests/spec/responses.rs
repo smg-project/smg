@@ -9,7 +9,6 @@ use openai_protocol::{
 use serde_json::json;
 use validator::Validate;
 
-/// Test that valid conversation IDs pass validation
 #[test]
 fn test_validate_conversation_id_valid() {
     let valid_ids = vec![
@@ -35,9 +34,6 @@ fn test_validate_conversation_id_valid() {
     }
 }
 
-/// Object-form `{"conversation": {"id": "conv_abc"}}` must deserialize into
-/// `ConversationRef::Object { .. }` and pass the same validation as the
-/// string-form.
 #[test]
 fn test_validate_conversation_id_object_form_valid() {
     let v = json!({
@@ -62,8 +58,6 @@ fn test_validate_conversation_id_object_form_valid() {
     );
 }
 
-/// Object-form with an empty id must fail validation with the same
-/// `invalid_conversation_id` error code used for the string-form.
 #[test]
 fn test_validate_conversation_id_object_form_empty_invalid() {
     let v = json!({
@@ -91,18 +85,15 @@ fn test_validate_conversation_id_object_form_empty_invalid() {
     );
 }
 
-/// Test that invalid conversation IDs fail validation
 #[test]
 fn test_validate_conversation_id_invalid() {
     let invalid_ids = vec![
-        // Missing 'conv_' prefix
         "test-conv-streaming",
         "conversation-456",
         "my_conversation_123",
         "ABC123",
         "test_123_conv",
-        "conv123", // missing underscore
-        // Invalid characters
+        "conv123",        // missing underscore
         "conv_.test",     // contains dot
         "conv_ test",     // contains space
         "conv_@test",     // contains @
@@ -138,7 +129,6 @@ fn test_validate_conversation_id_invalid() {
             "Expected '{id}' to be invalid, but validation passed"
         );
 
-        // Verify error is for conversation field
         if let Err(errors) = result {
             let field_errors = errors.field_errors();
             let conversation_errors = field_errors.get("conversation");
@@ -170,7 +160,6 @@ fn test_validate_conversation_id_invalid() {
     }
 }
 
-/// Test that None conversation ID is valid
 #[test]
 fn test_validate_conversation_id_none() {
     let request = ResponsesRequest {
@@ -184,7 +173,7 @@ fn test_validate_conversation_id_none() {
     );
 }
 
-/// Test the exact error format matches OpenAI's error message for invalid characters
+/// The message is OpenAI's own text for an invalid conversation id: follow OpenAI's wording.
 #[test]
 fn test_validate_conversation_id_error_message_format() {
     let invalid_id = "conv_.test-conv-streaming";
@@ -206,7 +195,6 @@ fn test_validate_conversation_id_error_message_format() {
             .map(|msg| msg.to_string())
             .unwrap();
 
-        // Verify the error message matches OpenAI's format
         assert!(
             error_msg.starts_with("Invalid 'conversation':"),
             "Error should start with \"Invalid 'conversation':\""
@@ -222,7 +210,6 @@ fn test_validate_conversation_id_error_message_format() {
     }
 }
 
-/// Test the exact error format for missing 'conv_' prefix
 #[test]
 fn test_validate_conversation_id_missing_prefix() {
     let invalid_id = "test-conv-streaming";
@@ -244,7 +231,6 @@ fn test_validate_conversation_id_missing_prefix() {
             .map(|msg| msg.to_string())
             .unwrap();
 
-        // Verify the error message matches OpenAI's format
         assert!(
             error_msg.starts_with("Invalid 'conversation':"),
             "Error should start with \"Invalid 'conversation':\""
@@ -260,14 +246,8 @@ fn test_validate_conversation_id_missing_prefix() {
     }
 }
 
-// ============================================================================
-// Field-Level Validation Tests
-// ============================================================================
-
-/// Test temperature range validation
 #[test]
 fn test_validate_temperature_range() {
-    // Valid temperatures
     for temp in [0.0, 1.0, 2.0, 0.5, 1.5] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -280,7 +260,6 @@ fn test_validate_temperature_range() {
         );
     }
 
-    // Invalid temperatures
     for temp in [-0.1, 2.1, -1.0, 3.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -294,10 +273,8 @@ fn test_validate_temperature_range() {
     }
 }
 
-/// Test frequency_penalty range validation
 #[test]
 fn test_validate_frequency_penalty_range() {
-    // Valid penalties
     for penalty in [-2.0, -1.0, 0.0, 1.0, 2.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -310,7 +287,6 @@ fn test_validate_frequency_penalty_range() {
         );
     }
 
-    // Invalid penalties
     for penalty in [-2.1, 2.1, -3.0, 3.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -324,10 +300,8 @@ fn test_validate_frequency_penalty_range() {
     }
 }
 
-/// Test presence_penalty range validation
 #[test]
 fn test_validate_presence_penalty_range() {
-    // Valid penalties
     for penalty in [-2.0, -1.0, 0.0, 1.0, 2.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -340,7 +314,6 @@ fn test_validate_presence_penalty_range() {
         );
     }
 
-    // Invalid penalties
     for penalty in [-2.1, 2.1, -3.0, 3.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -354,10 +327,8 @@ fn test_validate_presence_penalty_range() {
     }
 }
 
-/// Test top_logprobs range validation
 #[test]
 fn test_validate_top_logprobs_range() {
-    // Valid values
     for val in [0, 1, 10, 20] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -371,7 +342,6 @@ fn test_validate_top_logprobs_range() {
         );
     }
 
-    // Invalid values
     for val in [21, 30, 100] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -386,10 +356,8 @@ fn test_validate_top_logprobs_range() {
     }
 }
 
-/// Test top_p range validation
 #[test]
 fn test_validate_top_p_range() {
-    // Valid values (> 0.0 and <= 1.0)
     for val in [0.01, 0.5, 1.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -399,7 +367,6 @@ fn test_validate_top_p_range() {
         assert!(request.validate().is_ok(), "top_p {val} should be valid");
     }
 
-    // Invalid values (0.0 is invalid because it means no tokens, < 0 or > 1)
     for val in [0.0, -0.1, 1.1, 2.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -410,10 +377,8 @@ fn test_validate_top_p_range() {
     }
 }
 
-/// Test top_k validation
 #[test]
 fn test_validate_top_k() {
-    // Valid values (-1 means disabled, or >= 1)
     for val in [-1, 1, 10, 100] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -423,7 +388,6 @@ fn test_validate_top_k() {
         assert!(request.validate().is_ok(), "top_k {val} should be valid");
     }
 
-    // Invalid values (0 or < -1)
     for val in [0, -2, -10] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -434,10 +398,8 @@ fn test_validate_top_k() {
     }
 }
 
-/// Test min_p range validation
 #[test]
 fn test_validate_min_p_range() {
-    // Valid values
     for val in [0.0, 0.5, 1.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -447,7 +409,6 @@ fn test_validate_min_p_range() {
         assert!(request.validate().is_ok(), "min_p {val} should be valid");
     }
 
-    // Invalid values
     for val in [-0.1, 1.1, 2.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -458,10 +419,8 @@ fn test_validate_min_p_range() {
     }
 }
 
-/// Test repetition_penalty range validation
 #[test]
 fn test_validate_repetition_penalty_range() {
-    // Valid values
     for val in [0.0, 1.0, 2.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -474,7 +433,6 @@ fn test_validate_repetition_penalty_range() {
         );
     }
 
-    // Invalid values
     for val in [-0.1, 2.1, 3.0] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -488,12 +446,8 @@ fn test_validate_repetition_penalty_range() {
     }
 }
 
-/// `max_output_tokens` takes any count from 1, as `max_tokens` does on the
-/// chat endpoint (the public API's own floor of 16 is not imposed); 0 is
-/// refused.
 #[test]
 fn test_validate_max_output_tokens() {
-    // Valid values
     for val in [1, 8, 16, 100, 1000] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -506,7 +460,6 @@ fn test_validate_max_output_tokens() {
         );
     }
 
-    // Invalid value
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         max_output_tokens: Some(0),
@@ -518,10 +471,8 @@ fn test_validate_max_output_tokens() {
     );
 }
 
-/// Test max_tool_calls minimum validation
 #[test]
 fn test_validate_max_tool_calls() {
-    // Valid values
     for val in [1, 5, 10] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -534,7 +485,6 @@ fn test_validate_max_tool_calls() {
         );
     }
 
-    // Invalid values
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         max_tool_calls: Some(0),
@@ -546,7 +496,6 @@ fn test_validate_max_tool_calls() {
     );
 }
 
-/// Test input validation (empty text)
 #[test]
 fn test_validate_input_empty_text() {
     let request = ResponsesRequest {
@@ -565,7 +514,6 @@ fn test_validate_input_empty_text() {
     }
 }
 
-/// Test input validation (empty items array)
 #[test]
 fn test_validate_input_empty_items() {
     let request = ResponsesRequest {
@@ -576,7 +524,6 @@ fn test_validate_input_empty_items() {
     assert!(result.is_err(), "Empty input items should be invalid");
 }
 
-/// Test input validation (items with empty content)
 #[test]
 fn test_validate_input_items_empty_content() {
     let request = ResponsesRequest {
@@ -595,10 +542,8 @@ fn test_validate_input_items_empty_content() {
     );
 }
 
-/// Test stop sequences validation (max 4)
 #[test]
 fn test_validate_stop_sequences_max() {
-    // Valid: 4 or fewer stop sequences
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         stop: Some(StringOrArray::Array(vec![
@@ -614,7 +559,6 @@ fn test_validate_stop_sequences_max() {
         "4 stop sequences should be valid"
     );
 
-    // Invalid: more than 4 stop sequences
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         stop: Some(StringOrArray::Array(vec![
@@ -632,10 +576,8 @@ fn test_validate_stop_sequences_max() {
     );
 }
 
-/// Test stop sequences validation (non-empty)
 #[test]
 fn test_validate_stop_sequences_non_empty() {
-    // Invalid: empty string stop sequence
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         stop: Some(StringOrArray::String(String::new())),
@@ -646,7 +588,6 @@ fn test_validate_stop_sequences_non_empty() {
         "Empty stop sequence should be invalid"
     );
 
-    // Invalid: array with empty string
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         stop: Some(StringOrArray::Array(vec![String::new()])),
@@ -658,11 +599,8 @@ fn test_validate_stop_sequences_non_empty() {
     );
 }
 
-/// Test tools validation (function tool must have function)
 #[test]
 fn test_validate_tools_function_missing() {
-    // With type-discriminated tools, a function tool without the required fields
-    // should fail deserialization.
     let v = json!({
         "input": "test",
         "tools": [{ "type": "function" }]
@@ -689,7 +627,6 @@ fn test_deserialize_function_tool_rejects_unknown_fields() {
     assert!(parsed.is_err(), "Expected deserialization to fail");
 }
 
-/// Test tools validation (valid MCP tool should pass)
 #[test]
 fn test_validate_tools_mcp_valid_ok() {
     let request = ResponsesRequest {
@@ -716,7 +653,6 @@ fn test_validate_tools_mcp_valid_ok() {
     );
 }
 
-/// Test tools validation (MCP tool must have server_label; server_url is optional)
 #[test]
 fn test_validate_tools_mcp_missing_server_label() {
     let v = json!({
@@ -727,7 +663,6 @@ fn test_validate_tools_mcp_missing_server_label() {
     assert!(parsed.is_err(), "Expected deserialization to fail");
 }
 
-/// Test tools validation (MCP tool server_label must be unique; case-insensitive)
 #[test]
 fn test_validate_tools_mcp_duplicate_server_label() {
     let request = ResponsesRequest {
@@ -776,7 +711,6 @@ fn test_validate_tools_mcp_duplicate_server_label() {
     );
 }
 
-/// Test tools validation (MCP tool server_label must follow OpenAI label rules)
 #[test]
 fn test_validate_tools_mcp_server_label_invalid_cases() {
     let invalid_labels = vec!["   deepwiki", "1deepwiki", "deepwiki."];
@@ -814,7 +748,6 @@ fn test_validate_tools_mcp_server_label_invalid_cases() {
     }
 }
 
-/// Test text format validation (JSON schema name cannot be empty)
 #[test]
 fn test_validate_text_format_json_schema_empty_name() {
     let request = ResponsesRequest {
@@ -837,7 +770,6 @@ fn test_validate_text_format_json_schema_empty_name() {
     );
 }
 
-/// Test text format validation (JSON schema must be a JSON object)
 #[test]
 fn test_validate_text_format_json_schema_schema_not_object() {
     fn request(schema: serde_json::Value) -> ResponsesRequest {
@@ -870,14 +802,8 @@ fn test_validate_text_format_json_schema_schema_not_object() {
     );
 }
 
-// ============================================================================
-// Cross-Field Validation Tests (Schema-Level)
-// ============================================================================
-
-/// Test tool_choice requires tools
 #[test]
 fn test_validate_tool_choice_requires_tools() {
-    // Valid: tool_choice with tools
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         tools: Some(vec![ResponseTool::Function(FunctionTool {
@@ -897,7 +823,6 @@ fn test_validate_tool_choice_requires_tools() {
         "tool_choice with tools should be valid"
     );
 
-    // Valid: tool_choice=none without tools is OK
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         tools: None,
@@ -909,7 +834,6 @@ fn test_validate_tool_choice_requires_tools() {
         "tool_choice=none without tools should be valid"
     );
 
-    // Valid: tool_choice=auto without tools (absent or empty list) is OK
     for tools in [None, Some(vec![])] {
         let request = ResponsesRequest {
             input: ResponseInput::Text("test".to_string()),
@@ -923,7 +847,6 @@ fn test_validate_tool_choice_requires_tools() {
         );
     }
 
-    // Invalid: tool_choice=required without tools
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         tools: Some(vec![]),
@@ -945,9 +868,6 @@ fn test_validate_tool_choice_requires_tools() {
     }
 }
 
-/// `top_logprobs` is accepted with or without the logprobs include entry, as
-/// the public API accepts it (without the include entry the logprobs are
-/// simply not attached to the output text).
 #[test]
 fn test_validate_top_logprobs_does_not_require_include() {
     for include in [
@@ -969,8 +889,7 @@ fn test_validate_top_logprobs_does_not_require_include() {
     }
 }
 
-/// previous_response_id is opaque: the ids the gRPC router hands out need not
-/// start with "resp_", so the validator must not require the prefix.
+/// previous_response_id is opaque: the ids the gRPC router hands out need not start with "resp_".
 #[test]
 fn test_validate_previous_response_id_accepts_any_format() {
     let request = ResponsesRequest {
@@ -984,10 +903,8 @@ fn test_validate_previous_response_id_accepts_any_format() {
     );
 }
 
-/// Test conversation and previous_response_id mutual exclusion
 #[test]
 fn test_validate_conversation_previous_response_mutual_exclusion() {
-    // Valid: only conversation
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         conversation: Some(ConversationRef::Id("conv_123".to_string())),
@@ -999,7 +916,6 @@ fn test_validate_conversation_previous_response_mutual_exclusion() {
         "Only conversation should be valid"
     );
 
-    // Valid: only previous_response_id
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         conversation: None,
@@ -1011,7 +927,6 @@ fn test_validate_conversation_previous_response_mutual_exclusion() {
         "Only previous_response_id should be valid"
     );
 
-    // Invalid: both conversation and previous_response_id
     let request = ResponsesRequest {
         input: ResponseInput::Text("test".to_string()),
         conversation: Some(ConversationRef::Id("conv_123".to_string())),
@@ -1035,7 +950,6 @@ fn test_validate_conversation_previous_response_mutual_exclusion() {
     }
 }
 
-/// A regular message remains a valid input item.
 #[test]
 fn test_validate_input_items_structure() {
     let request = ResponsesRequest {
@@ -1053,7 +967,6 @@ fn test_validate_input_items_structure() {
     );
 }
 
-/// Stored history supplies the message and function call for a continuation.
 #[test]
 fn test_validate_tool_result_only_continuation() {
     for (previous_response_id, conversation) in [
@@ -1082,7 +995,6 @@ fn test_validate_tool_result_only_continuation() {
     }
 }
 
-/// Stateless replay does not require a new message after the tool result.
 #[test]
 fn test_validate_stateless_function_history_without_new_message() {
     for stream in [false, true] {
@@ -1102,7 +1014,6 @@ fn test_validate_stateless_function_history_without_new_message() {
     }
 }
 
-/// Continuations retain input-item and cross-field validation.
 #[test]
 fn test_validate_tool_continuation_keeps_other_constraints() {
     for input in [
@@ -1142,11 +1053,6 @@ fn test_validate_tool_continuation_keeps_other_constraints() {
     }
 }
 
-// ============================================================================
-// Normalization Tests (Normalizable Trait)
-// ============================================================================
-
-/// Test tool_choice defaults to auto when tools are present
 #[test]
 fn test_normalize_tool_choice_auto() {
     use openai_protocol::validated::Normalizable;
@@ -1181,7 +1087,6 @@ fn test_normalize_tool_choice_auto() {
     );
 }
 
-/// Test tool_choice defaults to none when tools array is empty
 #[test]
 fn test_normalize_tool_choice_none() {
     use openai_protocol::validated::Normalizable;
@@ -1208,7 +1113,6 @@ fn test_normalize_tool_choice_none() {
     );
 }
 
-/// Test tool_choice is not overridden if already set
 #[test]
 fn test_normalize_tool_choice_no_override() {
     use openai_protocol::validated::Normalizable;
@@ -1239,7 +1143,6 @@ fn test_normalize_tool_choice_no_override() {
     );
 }
 
-/// Test parallel_tool_calls defaults to true when tools are present
 #[test]
 fn test_normalize_parallel_tool_calls() {
     use openai_protocol::validated::Normalizable;
@@ -1272,7 +1175,6 @@ fn test_normalize_parallel_tool_calls() {
     );
 }
 
-/// Test parallel_tool_calls is not set when tools are absent
 #[test]
 fn test_normalize_parallel_tool_calls_no_tools() {
     use openai_protocol::validated::Normalizable;
@@ -1292,7 +1194,6 @@ fn test_normalize_parallel_tool_calls_no_tools() {
     );
 }
 
-/// Test parallel_tool_calls is not overridden if already set
 #[test]
 fn test_normalize_parallel_tool_calls_no_override() {
     use openai_protocol::validated::Normalizable;
@@ -1321,7 +1222,6 @@ fn test_normalize_parallel_tool_calls_no_override() {
     );
 }
 
-/// Test store defaults to true
 #[test]
 fn test_normalize_store_default() {
     use openai_protocol::validated::Normalizable;
@@ -1341,7 +1241,6 @@ fn test_normalize_store_default() {
     assert_eq!(request.store, Some(true), "store should default to true");
 }
 
-/// Test store is not overridden if already set
 #[test]
 fn test_normalize_store_no_override() {
     use openai_protocol::validated::Normalizable;

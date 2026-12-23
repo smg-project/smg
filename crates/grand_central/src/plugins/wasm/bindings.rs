@@ -1,6 +1,3 @@
-//! Both `smg:policy` worlds share `types` and `host` so each guest value has one Rust type.
-//! Borrowing lets the host lower slices and strings without copying them first.
-
 use std::{sync::Arc, time::Instant};
 
 use wasmtime::StoreLimits;
@@ -38,24 +35,20 @@ pub(crate) struct HostState {
     /// `now-micros` stays fixed for replay across a decision's stages. Outside a decision,
     /// `None` selects the live clock.
     pub(crate) decision_micros: Option<u64>,
-    /// Stages draw from the decision's seed. `observe` uses the instance's own sequence.
     pub(crate) draw: Draw,
-    /// The counters the spec declared for the plugin, by id.
     pub(crate) counters: Counters,
     pub(crate) log: LogGate,
     pub(crate) clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) watch: Watch,
 }
 
-/// A watched call counts thread CPU microseconds. Time off the CPU belongs to the host
-/// because guests cannot wait on their own. They have no WASI, counters and draws return
-/// immediately, and only the host can wait in clock or log imports.
+/// A watched call counts thread CPU microseconds; time off the CPU belongs to the host because
+/// guests cannot wait on their own.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Watch {
     pub(crate) bound_micros: u64,
     /// False for `init` and on hosts without a thread clock. The wall deadline applies then.
     pub(crate) watched: bool,
-    /// Thread CPU microseconds at entry. Only an armed thread takes this reading.
     pub(crate) start: Option<u64>,
     /// For a watched call without an entry reading, CPU time before the first tick is unknown.
     /// The bound counts from that tick.

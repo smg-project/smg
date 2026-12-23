@@ -14,9 +14,6 @@ fn chunk(delta: serde_json::Value, finish_reason: Option<&str>) -> ChatCompletio
     .unwrap()
 }
 
-/// Drive `chunks` through a fresh emitter; return the emitted events in
-/// order plus the terminal `response.completed`/`response.incomplete`
-/// event.
 async fn stream_with_terminal(
     request: serde_json::Value,
     chunks: &[ChatCompletionStreamResponse],
@@ -38,8 +35,6 @@ async fn stream_with_terminal(
     (events, terminal)
 }
 
-/// Drive `chunks` through a fresh emitter; return the emitted events in
-/// order plus the `output` array of the terminal event.
 async fn stream(
     request: serde_json::Value,
     chunks: &[ChatCompletionStreamResponse],
@@ -124,16 +119,11 @@ async fn reasoning_then_function_call_stream_as_paired_items() {
     assert_eq!(output[1]["name"], "get_weather");
     assert_eq!(output[1]["arguments"], "{\"city\":\"Paris\"}");
     assert_eq!(output[1]["status"], "completed");
-    // Each output_item.done carries the item response.completed reports.
     assert_eq!(events[6]["item"], output[0]);
     assert_eq!(events[11]["item"], output[1]);
     assert_eq!(events[10]["arguments"], "{\"city\":\"Paris\"}");
 }
 
-/// The reasoning text delta and the function-call arguments delta of a
-/// chunk write the frames their `json!` events wrote, byte for byte: the
-/// same keys in the same order, the same escaping, the same sequence
-/// numbers.
 #[tokio::test]
 async fn the_typed_reasoning_and_arguments_deltas_are_the_json_event_frames_byte_for_byte() {
     let new = || ResponseStreamEventEmitter::new("resp_test".into(), "test-model".into(), 0);
@@ -166,7 +156,6 @@ async fn the_typed_reasoning_and_arguments_deltas_are_the_json_event_frames_byte
         serde_json::from_str::<serde_json::Value>(data).unwrap()["item_id"].clone()
     };
 
-    // The four deltas as the `json!` maps wrote them before the typed form.
     let mut emitter = new();
     let (tx, mut rx) = mpsc::channel(8);
     for event in [
@@ -201,10 +190,6 @@ async fn the_typed_reasoning_and_arguments_deltas_are_the_json_event_frames_byte
 
 #[tokio::test]
 async fn one_chunk_carrying_reasoning_content_and_a_call_emits_them_in_that_order() {
-    // One chunk with every kind of delta at once: the reasoning item
-    // opens first, the content closes it and opens the message, the
-    // call opens its item, and the finish closes the message and the
-    // call, in that order.
     let (events, output) = stream(
         json!({"model": "test-model", "input": "hi"}),
         &[chunk(
@@ -283,8 +268,6 @@ async fn custom_tool_call_streams_as_custom_input() {
     assert_eq!(events[2]["input"], "pwd");
     assert_eq!(output[0]["type"], "custom_tool_call");
     assert_eq!(output[0]["input"], "pwd");
-    // The item's id is a custom tool call's own, the same on the event and
-    // in the final output.
     let id = events[0]["item"]["id"].as_str().unwrap_or_default();
     assert!(id.starts_with("ctc_"), "{}", events[0]);
     assert_eq!(output[0]["id"], id);
@@ -333,8 +316,6 @@ async fn text_after_reasoning_closes_the_reasoning_item_first() {
     assert!(output[0].get("encrypted_content").is_none());
     assert_eq!(output[1]["type"], "message");
     assert_eq!(output[1]["content"][0]["text"], "Hello");
-    // The deltas through the emitter's own path carry the item's id, the
-    // text of their chunk and consecutive sequence numbers.
     assert_eq!(events[8]["item_id"], output[1]["id"]);
     assert_eq!(events[9]["item_id"], output[1]["id"]);
     assert_eq!(
@@ -387,8 +368,6 @@ async fn reasoning_truncation_closes_content_part_before_incomplete() {
 
 #[tokio::test]
 async fn length_truncation_closes_tool_calls_and_marks_incomplete() {
-    // Grammar-constrained turn: one full call, a second call truncated
-    // mid-arguments by max_output_tokens.
     let (events, terminal) = stream_with_terminal(
         json!({"model": "test-model", "input": "hi"}),
         &[
@@ -407,7 +386,6 @@ async fn length_truncation_closes_tool_calls_and_marks_incomplete() {
     )
     .await;
 
-    // Both streamed calls close even though the turn ended truncated.
     assert_eq!(
         types(&events),
         [
@@ -478,8 +456,6 @@ async fn length_truncated_text_ends_with_response_incomplete() {
     )
     .await;
 
-    // The text item still closes normally; only the terminal event and
-    // response status change.
     assert_eq!(
         types(&events),
         [
@@ -580,10 +556,6 @@ async fn a_cut_custom_tool_call_reads_incomplete_on_the_terminal_event_and_the_s
     }
 }
 
-/// Calls of one turn whose deltas interleave: every delta lands on
-/// the item of its own call, every closing event holds the kept item of its
-/// output index, and the output holds each call whole in the order the calls
-/// opened.
 #[tokio::test]
 async fn interleaved_tool_calls_keep_their_own_events_and_output() {
     const CALLS: usize = 32;
@@ -599,7 +571,6 @@ async fn interleaved_tool_calls_keep_their_own_events_and_output() {
             None,
         ));
     }
-    // The second halves arrive behind every opening, the last call first.
     for call in (0..CALLS).rev() {
         chunks.push(chunk(
             json!({"tool_calls": [{"index": call, "function": {"arguments": format!("{call}}}")}}]}),
@@ -642,14 +613,8 @@ async fn interleaved_tool_calls_keep_their_own_events_and_output() {
     }
 }
 
-/// Calls whose chat indices open out of order and leave gaps: every delta
-/// lands on the item of its own call, an index no open call holds opens a
-/// call of its own, and the output holds each call whole in the order the
-/// calls opened.
 #[tokio::test]
 async fn tool_calls_of_any_index_order_keep_their_own_events_and_output() {
-    // The chat indices in the order their calls open: two calls stand at
-    // their own index (1 and 3), the others do not.
     const OPENED: [u32; 6] = [4, 1, 9, 3, 0, 7];
     let mut chunks = Vec::new();
     for index in OPENED {
@@ -663,7 +628,6 @@ async fn tool_calls_of_any_index_order_keep_their_own_events_and_output() {
             None,
         ));
     }
-    // The second halves arrive behind every opening, the lowest index first.
     let mut sorted = OPENED;
     sorted.sort_unstable();
     for index in sorted {
@@ -729,8 +693,6 @@ async fn closed_items_keep_the_text_they_gathered_not_a_copy() {
     let answer = emitter.accumulated_text.as_ptr();
     emitter.close_message_item(&tx).await.unwrap();
 
-    // The texts move into the kept items: a copy would allocate each whole
-    // text once more at its close.
     let kept: Vec<_> = emitter
         .output_items
         .iter()

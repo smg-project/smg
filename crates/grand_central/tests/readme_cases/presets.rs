@@ -1,22 +1,3 @@
-//! The presets' page (`docs/presets.md`): its two tables of stages, each
-//! row against the spec the crate's constructor builds.
-//!
-//! - The table of presets holds one row for each preset of the crate, in
-//!   the crate's order: the preset's name, linked to its heading, the
-//!   scorers of its one profile and its picker;
-//! - the table of the forms of `PolicySpec::power_of_two` holds one row
-//!   for each load metric, with the scorer and the picker the form builds,
-//!   and the metrics this case builds are the ones `declared` reads off
-//!   the crate's source, and no other.
-//!
-//! A row is held whole: a word beside a stage's name fails it. A table is
-//! the rows right under its heading row and a ruled line, outside a fenced
-//! block: `rows_under` and `ruled` state the two rules. A line opens or
-//! closes a fenced block where the root's `fence` reads a fence.
-//!
-//! The documents the page shows are held by the case of the test's root:
-//! each is the crate's preset of its name but for its `generation`.
-
 use std::{fs, path::Path};
 
 use smg_grand_central::{
@@ -32,20 +13,13 @@ use crate::{blocks, fence, presets, spans};
 
 const TRY_A_CHANGE: &str = include_str!("../../docs/try-a-change-safely.md");
 
-/// The ruled line under the heading row of a table of three columns.
 const RULE: &str = "|---|---|---|";
 
-/// The cells of a row: the texts between its bars, each trimmed. A bar
-/// behind a backslash parts two cells as any other. None where the row
-/// does not start and end with a bar.
 fn columns(row: &str) -> Option<Vec<&str>> {
     let inner = row.strip_prefix('|')?.strip_suffix('|')?;
     Some(inner.split('|').map(str::trim).collect())
 }
 
-/// Whether `line` rules a table under the heading row `heading`: each
-/// starts and ends with a bar, and the line holds as many cells as the
-/// heading row, each of dashes with a colon allowed at either end.
 fn ruled(line: &str, heading: &str) -> bool {
     let dashes = |cell: &str| {
         let cell = cell.strip_prefix(':').unwrap_or(cell);
@@ -58,10 +32,6 @@ fn ruled(line: &str, heading: &str) -> bool {
     }
 }
 
-/// The rows of the table under the heading row `heading`: the lines that
-/// start with a bar, right under the heading's ruled line. None where no
-/// line outside a fenced block is the heading row, or the line under the
-/// first such line is not ruled.
 fn rows_under<'a>(page: &'a str, heading: &str) -> Option<Vec<&'a str>> {
     let mut fenced = false;
     let mut lines = page.lines();
@@ -78,10 +48,6 @@ fn rows_under<'a>(page: &'a str, heading: &str) -> Option<Vec<&'a str>> {
     None
 }
 
-/// The stages of a spec's profile `name` as a row's two last cells state
-/// them: each scorer's name in a code span, or `None` for no scorer, and
-/// the picker's name in a code span. None where the spec holds no profile
-/// of that name.
 fn cells(spec: &PolicySpec, name: &str) -> Option<String> {
     let profile = spec.profiles.get(name)?;
     let scorers: Vec<String> = profile
@@ -97,8 +63,6 @@ fn cells(spec: &PolicySpec, name: &str) -> Option<String> {
     Some(format!("{scorers} | `{}` |", profile.pick.name()))
 }
 
-/// The name of a load metric as its row states it: the variant's own
-/// name, read off the value the case builds the form from.
 fn metric(form: PowerOfTwoMetric) -> String {
     let shown = format!("{form:?}");
     let name = shown.split(|c: char| !c.is_alphanumeric()).next();
@@ -116,11 +80,6 @@ fn bare(mut line: &str) -> &str {
     line
 }
 
-/// The load metrics as this walk reads them off the crate's source: behind
-/// the first `pub enum PowerOfTwoMetric {` of the text, each name that
-/// starts a line with an uppercase letter, behind the attributes `bare`
-/// reads off the line. The walk ends at the first closing brace that
-/// starts a line: with no such start, or no such brace, it reads none.
 fn declared(source: &str) -> Vec<&str> {
     source
         .split_once("pub enum PowerOfTwoMetric {")
@@ -139,8 +98,6 @@ fn declared(source: &str) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// The rows `rows_under` reads under `heading`, each as the row the case
-/// builds is: none where it reads no table there.
 fn shown(page: &str, heading: &str) -> Vec<Option<String>> {
     rows_under(page, heading)
         .unwrap_or_default()
@@ -153,7 +110,6 @@ fn shown(page: &str, heading: &str) -> Vec<Option<String>> {
 fn the_presets_page_names_the_stages_each_constructor_builds() {
     let page = fs::read_to_string(presets()).expect("the presets' page is readable");
     let mut faults = Vec::new();
-    // The table of presets: one row for each preset, in the crate's order.
     let built: Vec<Option<String>> = PRESETS
         .iter()
         .map(|name| {
@@ -167,8 +123,6 @@ fn the_presets_page_names_the_stages_each_constructor_builds() {
             "the table of presets shows {rows:?}, and the constructors build {built:?}"
         ));
     }
-    // The table of the forms of `power_of_two`: one row for each load
-    // metric, named by the value its form is built from.
     let forms = [
         PowerOfTwoMetric::ExpectedWait,
         PowerOfTwoMetric::Requests,
@@ -189,8 +143,6 @@ fn the_presets_page_names_the_stages_each_constructor_builds() {
             "the table of the forms of power_of_two shows {rows:?}, and the constructor builds {built:?}"
         ));
     }
-    // The forms this case builds are the metrics `declared` reads off the
-    // crate's source.
     let source = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src/policies/power_of_two.rs"),
     )
@@ -274,7 +226,6 @@ fn the_pair_table_shows_which_profile_each_pick_or_refusal_traces() {
     let prefill = Constraints::default();
     let mut decode = Constraints::default();
     decode.places = Some(&[0]);
-    // Naming a second decode forces a refusal after the prefill pick.
     let cases = [
         ("Pair picked", 1, None),
         ("Prefill profile finds no worker", 0, None),
@@ -333,18 +284,11 @@ fn the_walk_of_a_table_of_stages_holds_each_rule_on_a_short_text() {
     let heading = "| Preset | Scorers | Picker |";
     let row = "| [`random`](#random) | None | `random` |";
     let table = format!("{heading}\n{RULE}\n{row}\n\nBehind the table.\n");
-    // The page's form: the rows right under the ruled line, up to the first
-    // line that is no row.
     assert_eq!(rows_under(&table, heading), Some(vec![row]));
-    // A ruled line may align its columns, and set a space round a cell.
     for rule in ["|:---|---|---:|", "| :-- | - | :-: |"] {
         let aligned = format!("{heading}\n{rule}\n{row}\n");
         assert_eq!(rows_under(&aligned, heading), Some(vec![row]), "{rule}");
     }
-    // With no ruled line the walk reads no table. A blank line is none, and
-    // neither is a rule of fewer cells than the heading row, or of more.
-    // Nor is a line with an empty cell, with a cell of colons alone, or
-    // with no bar at its ends.
     let unruled = [
         "",
         "|---|---|",
@@ -357,13 +301,9 @@ fn the_walk_of_a_table_of_stages_holds_each_rule_on_a_short_text() {
         let page = format!("{heading}\n{rule}\n{row}\n");
         assert_eq!(rows_under(&page, heading), None, "{rule:?}");
     }
-    // A table inside a fenced block is a block of text, where the fence
-    // stands indented too.
     assert_eq!(rows_under(&format!("```text\n{table}```\n"), heading), None);
     let indented = format!("  ```text\n{table}  ```\n");
     assert_eq!(rows_under(&indented, heading), None);
-    // The metrics are read off the declaration, a variant a line, behind an
-    // attribute that shares the line.
     let source = "pub enum PowerOfTwoMetric {\n    /// One.\n    ExpectedWait,\n    \
                   #[doc = \"Two.\"] Requests,\n    ResidentTokens { request_tokens: u32 },\n}\n";
     assert_eq!(
@@ -371,7 +311,6 @@ fn the_walk_of_a_table_of_stages_holds_each_rule_on_a_short_text() {
         ["ExpectedWait", "Requests", "ResidentTokens"]
     );
     assert!(declared("pub enum Other {\n    One,\n}\n").is_empty());
-    // A metric's name is its variant's, whatever the variant holds.
     let resident = PowerOfTwoMetric::ResidentTokens { request_tokens: 1 };
     assert_eq!(metric(resident), "ResidentTokens");
 }

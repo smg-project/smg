@@ -1,13 +1,3 @@
-//! The tokenizer management routes refuse in the control plane's envelope
-//! (`{"error", "code"}`, the shape the worker routes answer): an unknown
-//! tokenizer is a 404, a name in use a 409, a body the type does not take a
-//! 400, an empty or whitespace name or source a 400 up front. A loaded
-//! tokenizer keeps its answer shape; a model alias tokenizes as the model it
-//! names; a load that fails stays readable under its id as `failed`, with the
-//! error. The tokenize and detokenize routes refuse in the gateway's public
-//! envelope (`error.code`, `error.param`), as the model routes do: a body the
-//! type does not take is a 400, an unknown model a `404 model_not_found`.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -33,17 +23,12 @@ use crate::common::{
     test_app::create_test_app_with_context_and_auth, TestRouterConfig,
 };
 
-/// The name the registry holds a tokenizer under (its id is `tokenizer-id`).
 const LOADED: &str = "loaded-model";
 
-/// The production route table over a context whose registry holds one
-/// tokenizer, with no control-plane authentication.
 async fn app_with_a_loaded_tokenizer() -> Router {
     app_and_context_with_a_loaded_tokenizer().await.0
 }
 
-/// [`app_with_a_loaded_tokenizer`] with the context beside it, for a test
-/// that registers a worker.
 #[expect(clippy::expect_used)]
 async fn app_and_context_with_a_loaded_tokenizer() -> (Router, Arc<AppContext>) {
     let config = TestRouterConfig::round_robin(4357);
@@ -56,8 +41,6 @@ async fn app_and_context_with_a_loaded_tokenizer() -> (Router, Arc<AppContext>) 
     (app, context)
 }
 
-/// A worker that serves the loaded model under an alias, in the registry the
-/// serving routes resolve aliases through; no health check runs for it.
 fn serve_the_loaded_model_under(context: &AppContext, alias: &str) {
     let mut card = ModelCard::new(LOADED);
     card.aliases = vec![alias.to_owned()];
@@ -90,7 +73,6 @@ async fn send(app: &Router, method: &str, path: &str, body: Option<&str>) -> (St
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The control plane's envelope, or the panic names what the route answered.
 #[expect(
     clippy::panic,
     reason = "test helper: a body that is not the envelope is the finding, named with the body"
@@ -156,9 +138,6 @@ async fn a_loaded_tokenizer_keeps_its_answer_shape() {
     assert_eq!(info.id, "tokenizer-id");
 }
 
-/// `POST /v1/tokenize` and `/v1/detokenize` by an alias answer as by the
-/// model the alias names, the way the chat route and the model card read it;
-/// a name no worker carries is a `404 model_not_found` in the public envelope.
 #[tokio::test]
 async fn a_model_alias_tokenizes_and_detokenizes_as_the_model_it_names() {
     let (app, context) = app_and_context_with_a_loaded_tokenizer().await;
@@ -228,9 +207,8 @@ async fn an_empty_tokenizer_name_is_a_400_in_the_envelope() {
     }
 }
 
-/// An empty or whitespace source is refused up front in the envelope, as the
-/// name is: the registry's load would refuse an empty one only once the job
-/// runs, after a 202, and would take a whitespace one as a source.
+/// The registry's load would refuse an empty source only after a 202, and would take a whitespace
+/// one as a source.
 #[tokio::test]
 async fn an_empty_tokenizer_source_is_a_400_in_the_envelope() {
     let app = app_with_a_loaded_tokenizer().await;
@@ -248,9 +226,6 @@ async fn an_empty_tokenizer_source_is_a_400_in_the_envelope() {
     }
 }
 
-/// A load the gateway accepted (202) and could not complete stays readable
-/// under its id: the status route answers `failed` with the error, instead of
-/// a 404 that reads as if the job had never existed.
 #[tokio::test]
 async fn a_failed_load_stays_readable_under_its_id_as_failed() {
     let app = app_with_a_loaded_tokenizer().await;
@@ -292,8 +267,6 @@ async fn a_failed_load_stays_readable_under_its_id_as_failed() {
     }
 }
 
-/// The public envelope of a refused request (`error.message`, `type`, `param`,
-/// `code`), or the panic names what the route answered.
 #[expect(
     clippy::panic,
     reason = "test helper: a body that is not the envelope is the finding, named with the body"

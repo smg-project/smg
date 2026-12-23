@@ -1,10 +1,3 @@
-//! SMG client handler for MCP server notifications and elicitation.
-//!
-//! Implements RMCP's `ClientHandler` trait to handle:
-//! - Elicitation requests (approval flow)
-//! - Tool/resource/prompt list change notifications
-//! - Progress and logging notifications
-
 use std::{collections::HashMap, sync::Arc};
 
 use parking_lot::RwLock;
@@ -142,14 +135,11 @@ impl ClientHandler for SmgClientHandler {
             rmcp::model::RequestId::Number(n) => n.to_string(),
         };
 
-        // Get request context
         let req_ctx = self.request_ctx.read().clone().ok_or_else(|| {
             rmcp::ErrorData::internal_error("No request context set for elicitation", None)
         })?;
 
-        // rmcp 1.7 split elicitation params into form/url variants; both carry a
-        // user-facing message, which we use as the tool identifier (elicitation
-        // doesn't have a tool name directly).
+        // Elicitation has no tool name, so the user-facing message serves as the tool identifier.
         let message = match &request {
             ElicitRequestParams::FormElicitationParams { message, .. }
             | ElicitRequestParams::UrlElicitationParams { message, .. } => message,

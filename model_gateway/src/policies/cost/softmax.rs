@@ -1,11 +1,7 @@
-//! Shared selection arithmetic: the softmax draw over scores.
-
 use rand::RngExt;
 
-/// Softmax selection over min-max normalised *scores* (higher is better): the draw cache-aware
-/// routing has always used. The normalisation makes temperature scale-free, the best candidate's
-/// exponent is exactly 0 (overflow-safe), a degenerate spread is a uniform draw, and the
-/// inverse-CDF walk falls back to the last row against floating-point drift. Returns a position.
+/// Softmax over min-max normalised scores (higher is better); the best exponent is exactly 0
+/// (overflow-safe) and the walk falls back to the last row against floating-point drift.
 pub fn sample_by_score_temperature(scores: &[f64], temperature: f32) -> Option<usize> {
     let first = *scores.first()?;
     let (min, max) = scores

@@ -95,10 +95,9 @@ Every word here is one the crate's own pages use.
 | wires | The protocols a worker serves: HTTP, gRPC or the host-local ZMQ; a worker registers at the service with HTTP or gRPC. The pages also say wire and wire modes. | On the wire, or over the wire: in the messages between a gateway and the service. |
 | row | The service's record of one worker. | In the cache stages, one worker's entry in the data given to a decision: what that worker holds of the request's prefix. |
 | discovery | A program looking for its workers by itself, through Kubernetes, a file, Slurm or Consul: the gateway does it, and so does a service built with the `discovery` feature. | |
-| `--spec-file` | The service flag that names the policy spec as a file that the service watches: it applies a changed file. A service runs with this flag or `--spec-store`, never both. | The gateway's `--policy-spec`, which names the spec file of a gateway that runs Grand Central itself. |
-| spec store | A directory in which the service keeps its policy spec, usually the newest eight files; the service's spec calls change it. | |
+| `--spec-file` | The service flag that names the policy spec as a file that the service watches: it applies a changed file. | The gateway's `--policy-spec`, which names the spec file of a gateway that runs Grand Central itself. |
 | push | The service sending its policy spec to a gateway that follows it; the gateway then runs that spec. | |
-| `DRY_RUN`, `ENFORCE`, `AUDIT` | The three modes of the call `ApplyPolicySpec`: check the spec only, make it the running spec, or run it as shadows of the running one. | |
+| `DRY_RUN`, `ENFORCE`, `AUDIT` | The wire modes of `ApplyPolicySpec`: the controller serves `DRY_RUN` only and returns `UNIMPLEMENTED` for `ENFORCE` and `AUDIT`. | |
 | `--identity-as-told` | The service flag that lists the listeners which accept one `x-smg-principal` value as the caller's identity. | |
 
 ## Writing a spec
@@ -181,7 +180,7 @@ Every word here is one the crate's own pages use.
 | admission | A hold, a list of rate limits, or both, under a name that bindings point to. | The gateway's own prefill admission: a slot on a prefill worker. |
 | hold | An admission's `scheduler`: the queues in which low-priority requests wait while workers are busy. | The gateway's priority scheduler, which is the gateway's own queue by class. |
 | held band | A priority band that a queue of the scheduler takes. The page on holding requests calls it a band that may wait. | `held`, the first answer of a request that got a ticket. |
-| `queues` | The list of an admission's `scheduler`. A request's priority picks its queue. Each queue sets its longest wait and cap and may reserve a share of each worker's ceiling. | The gateway's request queue, `--queue-size`, which stays ahead of the hold. |
+| `queues` | The list of an admission's `scheduler`. A request's priority picks its queue. Each queue sets its wait, cap, and optional `limit_percent` of each worker's ceiling. | The gateway's request queue, `--queue-size`, which stays ahead of the hold. |
 | load limit | One check of an admission's `load_limits`: it compares the load of each worker of one pool with that worker's ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
 | ceiling | A worker's `limit` under a load limit, less the `headroom_percent` kept free. | |
@@ -230,7 +229,7 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | fault | A panic that Grand Central caught and counted, in `smg_policy_faults_total`: a decision's, an event's or an upkeep step's. | |
-| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 30 seconds after five failures in a row. | Each gateway's own breaker, with its own settings. |
+| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 60 seconds after ten failures in a row. | Each gateway's own breaker, with its own settings. |
 | veto | Something that keeps a worker out of a decision: the overload veto, a liveness veto, or the veto a gateway sends the service while its own breaker is open. | |
 | unproven worker list | A leader's worker list that began empty. Until workers register and it stops changing, at most 120 seconds, gateways that kept an older list get `Busy` and decide requests themselves. | |
 | `again` | The mark on a request that a gateway sends again because its stream ended before the answer came. It ends the earlier lease where that still waits for dispatch. | |

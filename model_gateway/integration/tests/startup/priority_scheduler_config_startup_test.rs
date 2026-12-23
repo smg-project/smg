@@ -1,9 +1,3 @@
-//! The gateway refuses to start on a priority-scheduler configuration file
-//! it cannot use, on a file with a key it does not know and on a default max
-//! class that is none of the four: the configuration error names the field
-//! and the value, the process exits non-zero without a panic, and its port
-//! is never bound. The gateway runs as a process on purpose: the check
-//! belongs before the runtime and the listener exist.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::allow_attributes)]
 
 use std::fs;
@@ -12,8 +6,6 @@ use gateway_launch::{launch, Until, EXIT_TIMEOUT};
 
 use crate::gateway_launch;
 
-/// A path that does not exist and a file that is not YAML: both are refused
-/// before anything listens, with the field and the file in the error.
 #[test]
 fn an_unusable_priority_scheduler_config_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -55,11 +47,6 @@ fn an_unusable_priority_scheduler_config_refuses_to_start() {
     }
 }
 
-/// A key the scheduler's YAML does not know and a default max class that is
-/// none of the four names are refused the same way: dropping the key, or
-/// mapping the name to `default` as the request header parser does, would
-/// hide an operator's typo behind a scheduler serving without the policy
-/// they wrote.
 #[test]
 fn an_unknown_key_or_default_max_class_name_refuses_to_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -112,7 +99,6 @@ fn an_unknown_key_or_default_max_class_name_refuses_to_start() {
     }
 }
 
-/// A known class name is accepted in any case: the gateway comes up.
 #[test]
 fn a_known_default_max_class_name_in_any_case_starts() {
     let dir = tempfile::tempdir().expect("a temp dir");

@@ -19,7 +19,6 @@ use crate::{
     },
 };
 
-/// A plugin that declares nothing and can answer scores alone.
 #[derive(Debug, Default)]
 struct Quiet(Option<TieBand>);
 
@@ -81,7 +80,6 @@ impl BoundPlugin for Quiet {
     fn observe_signal(&self, _: &Signal<'_>) {}
 }
 
-/// Records events and bindings but falls back at every decision stage.
 #[derive(Debug, Default)]
 struct Told {
     observes: EventSet,
@@ -107,19 +105,16 @@ impl Told {
         self.told[Self::at(kind)].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// How often each kind was told, in the order of [`EventKind::ALL`].
     fn told(&self) -> [u32; 6] {
         std::array::from_fn(|at| self.told[at].load(Ordering::Relaxed))
     }
 
-    /// How often a signal was told, where no other kind was.
     fn signals(&self) -> u32 {
         let (told, at) = (self.told(), Self::at(EventKind::Signal));
         assert_eq!(told.iter().sum::<u32>(), told[at], "signals alone");
         told[at]
     }
 
-    /// The stages its adapters said they bind it as, in the order said.
     fn bound(&self) -> Vec<Stage> {
         self.bound.lock().expect("the list").clone()
     }
@@ -197,7 +192,6 @@ impl BoundPlugin for Told {
     }
 }
 
-/// This fallback scorer counts lifecycle calls.
 #[derive(Debug)]
 struct Kept(Arc<AtomicU32>);
 
@@ -250,7 +244,6 @@ impl Scorer for Kept {
     }
 }
 
-/// `fails` makes the fallback's `keeps_loads` query panic. `turn` changes its answer.
 #[derive(Debug, Default)]
 struct Signals {
     keeps: AtomicBool,
@@ -275,23 +268,19 @@ impl Signals {
         self.keeps.store(keeps, Ordering::Relaxed);
     }
 
-    /// How often the fallback was asked whether it keeps reports.
     fn asked(&self) -> u32 {
         self.asked.load(Ordering::Relaxed)
     }
 
-    /// The load reports told, then the other signals.
     fn told(&self) -> (u32, u32) {
         let read = |count: &AtomicU32| count.load(Ordering::Relaxed);
         (read(&self.loads), read(&self.others))
     }
 
-    /// Plugin signal count at each fallback notification, in delivery order.
     fn behind(&self) -> Vec<u32> {
         self.behind.lock().expect("the record").clone()
     }
 
-    /// Load report ranks in delivery order.
     fn ranks(&self) -> Vec<u16> {
         self.ranks.lock().expect("the record").clone()
     }
@@ -395,7 +384,6 @@ fn over(forwards: bool, keeps: Option<bool>) -> [Staged; 2] {
     [(scorer, scored, first), (picker, picked, second)]
 }
 
-/// Plugin and fallback records in factory call order.
 type Made = Arc<Mutex<Vec<(Arc<Told>, Arc<Signals>)>>>;
 
 /// The registry's name check and the build each create a new plugin and fallback. Only the
@@ -451,7 +439,6 @@ fn fallbacks_told(made: &Made) -> (u32, u32) {
     })
 }
 
-/// Every lifecycle call once, in the order of [`EventKind::ALL`].
 fn tell(stage: &dyn Lifecycle) {
     let lease = Lease::default();
     stage.on_decision_issued(&lease, &Decision::Pick(Pick::default()));
@@ -478,10 +465,8 @@ fn tell(stage: &dyn Lifecycle) {
     });
 }
 
-/// Only row-wise profiles can use named rows. A plugin reads the whole affinity column if needed.
 #[test]
 fn a_profile_that_holds_a_plugins_stage_is_named_no_rows() {
-    // A sample caps the named rows. Without one a row-wise reader gets every holder.
     let named = |catalog: &StageRegistry, stages: &str| {
         let document: PolicySpec = serde_json::from_str(&format!(
             r#"{{"apiVersion":"smg.policy/v1","profiles":{{"p":{{{stages},"pick":{{"best":{{"sample":16}}}}}}}}}}"#
@@ -516,7 +501,6 @@ fn a_profile_that_holds_a_plugins_stage_is_named_no_rows() {
     assert_eq!(named(&scoring, scored), (0, 0));
 }
 
-/// The default permits refusal by lease reports, so the host applies pending gateway reports first.
 #[test]
 fn a_plugins_stage_of_each_kind_is_taken_as_one_that_may_refuse_by_reports() {
     use crate::engine::framework::Filter;
@@ -526,7 +510,6 @@ fn a_plugins_stage_of_each_kind_is_taken_as_one_that_may_refuse_by_reports() {
     assert!(PluginPicker::new(Arc::new(Quiet::default()), None).refuses_by_reports());
 }
 
-/// The scorer cannot lift the overload veto even if its fallback weighs load against affinity.
 #[test]
 fn a_plugins_scorer_says_no_gate_of_its_own() {
     use crate::{
@@ -543,6 +526,331 @@ fn a_plugins_scorer_says_no_gate_of_its_own() {
     let behind = PluginScorer::new(Arc::new(Quiet::default()), Some(fallback));
     assert!(behind.needs().affinity);
     assert!(!behind.balances_load_against_affinity());
+    assert!(!behind.reads_session_pins());
+
+    let affinity = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(crate::stages::SessionAffinity)),
+    );
+    assert!(affinity.reads_session_pins());
+    assert!(affinity.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(affinity.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+}
+
+#[test]
+fn a_plugins_scorer_forwards_orders_by_its_rows_from_its_fallback() {
+    use crate::{
+        document::spec::BucketParams,
+        policies::bucket::Bucket,
+        stages::{LeastRequests, ResidentWork},
+    };
+
+    let bare = PluginScorer::new(Arc::new(Quiet::default()), None);
+    assert!(!bare.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(!bare.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+
+    let least_requests =
+        PluginScorer::new(Arc::new(Quiet::default()), Some(Box::new(LeastRequests)));
+    assert!(!least_requests.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(!least_requests.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+
+    let resident = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(ResidentWork::new(0))),
+    );
+    assert!(resident.orders_by_its_rows());
+    for phase in [Phase::Single, Phase::Prefill, Phase::Decode, Phase::Encode] {
+        assert!(resident.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+
+    let bucket = PluginScorer::new(
+        Arc::new(Quiet::default()),
+        Some(Box::new(Bucket::new(&BucketParams::default()))),
+    );
+    assert!(bucket.orders_by_its_rows());
+    assert!(bucket.orders_by_its_rows_at(Phase::Prefill));
+    for phase in [Phase::Single, Phase::Decode, Phase::Encode] {
+        assert!(bucket.orders_at(phase), "primary still orders {phase:?}");
+        assert!(!bucket.orders_by_its_rows_at(phase), "{phase:?}");
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn a_plugins_scorer_limits_bucket_fallback_row_hold_to_prefill() {
+    use std::cell::Cell;
+
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    use crate::{
+        document::{spec::BucketParams, AppliedSpec},
+        engine::{
+            framework::HeldAhead,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            records::worker_id,
+            PlaceRequest,
+        },
+        policies::bucket::Bucket,
+    };
+
+    #[derive(Debug)]
+    struct PreferSecond;
+
+    impl DecisionScope for PreferSecond {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for PreferSecond {
+        fn name(&self) -> &'static str {
+            "prefer-second"
+        }
+        fn failure(&self) -> Failure {
+            Failure::Open
+        }
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+        fn observes(&self) -> EventSet {
+            EventSet::NONE
+        }
+        fn take_observer(&self) -> bool {
+            false
+        }
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            Err(Fallback)
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            Err(Fallback)
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            for (slot, &pos) in out.iter_mut().zip(kept) {
+                *slot = if pos == 1 { 1.0 } else { 0.0 };
+            }
+            Ok(TieBand::NORMALIZED)
+        }
+        fn pick(&self, _: &RequestFacts<'_>, _: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            Err(Fallback)
+        }
+        fn observe_issued(&self, _: &Lease, _: &Decision) {}
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+        fn observe_membership(&self, _: &Membership<'_>) {}
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("prefer-second", || {
+            Box::new(PluginScorer::new(
+                Arc::new(PreferSecond),
+                Some(Box::new(Bucket::new(&BucketParams::default()))),
+            ))
+        })
+        .expect("custom plugin scorer registers");
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "plain": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["least-requests"],
+                "pick": "best"
+            },
+            "plugin": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["prefer-second"],
+                "pick": "best"
+            }
+        },
+        "bindings": [
+            { "match": { "model": "single-*" }, "profile": "plugin" },
+            {
+                "match": { "model": "prefill-*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "plugin", "decode": "plain" }
+            },
+            {
+                "match": { "model": "decode-*" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "plain", "decode": "plugin" }
+            }
+        ]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+
+    assert_eq!(
+        spec.engine().turns_for("single-a", Phase::Single),
+        HeldAhead::No,
+        "Bucket fallback must not force single-request admission scan"
+    );
+    assert!(
+        spec.engine().pair_held_for("prefill-a"),
+        "Bucket fallback must still hold prefill side"
+    );
+    assert!(
+        !spec.engine().pair_held_for("decode-a"),
+        "Bucket fallback must not hold decode side"
+    );
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let workers: Arc<[Arc<dyn Worker>]> = (0..3)
+        .map(|i| ready_worker(&format!("http://worker-{i}:8000"), "single-a"))
+        .collect();
+    let members = PublishedList::new(Arc::clone(&workers));
+    let asked = Cell::new(0usize);
+    let admits = |_: &dyn Worker| {
+        asked.set(asked.get() + 1);
+        true
+    };
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of("single-a", WorkerLists::Single(members.lent()))
+    };
+    let placed = engine.place(&request).expect("placed").id();
+    assert_eq!(
+        placed,
+        worker_id(workers[1].as_ref()),
+        "primary plugin still scores single requests"
+    );
+    assert_eq!(
+        asked.get(),
+        1,
+        "single request checks admits only on picked target"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test(start_paused = true)]
+async fn a_plugins_scorer_holds_ruled_single_requests_for_row_dependent_fallback() {
+    use std::{cell::RefCell, collections::HashMap, time::Duration};
+
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::{one_rank_load, TestFeed},
+        test_support::ready_worker,
+    };
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{
+            framework::HeldAhead,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            records::worker_id,
+            PlaceRequest,
+        },
+        stages::ResidentWork,
+    };
+
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .scorer("quiet", || {
+            Box::new(PluginScorer::new(
+                Arc::new(Quiet::default()),
+                Some(Box::new(ResidentWork::new(0))),
+            ))
+        })
+        .expect("custom plugin scorer registers");
+
+    let json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "plugin": {
+                "filter": ["healthy", "not-tried"],
+                "score": ["quiet"],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "single-*" }, "profile": "plugin" }]
+    });
+    let doc: PolicySpec = serde_json::from_value(json).expect("spec parses");
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("spec validates");
+
+    assert_eq!(
+        spec.engine().turns_for("single-a", Phase::Single),
+        HeldAhead::Yes(false),
+        "ResidentWork fallback must hold ruled single requests ahead of scoring"
+    );
+
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+    let workers: Arc<[Arc<dyn Worker>]> = (0..3)
+        .map(|i| ready_worker(&format!("http://worker-{i}:8000"), "single-a"))
+        .collect();
+    let listed: Vec<WorkerId> = workers.iter().map(|w| worker_id(w.as_ref())).collect();
+
+    // Counting refused worker 2's 0 resident tokens would set worker 1's uncounted fallback floor
+    // to 0 and select worker 1 over worker 0.
+    let reports: HashMap<_, _> = [(0, 90_000), (2, 0)]
+        .into_iter()
+        .map(|(at, resident)| {
+            let url = format!("http://worker-{at}:8000");
+            let mut report = one_rank_load(0, 0.1, 1_000.0);
+            report.loads[0].num_resident_tokens = Some(resident);
+            (url, report)
+        })
+        .collect();
+    let mut channel = None;
+    let feed = TestFeed::attached_to(|loads| channel = loads);
+    feed.publish(&reports);
+    engine.set_loads(channel.expect("the feed's channel"));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the case holds the task's handle and ends the task"
+    )]
+    let task = tokio::spawn(engine.run());
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    workers[1].increment_load();
+
+    let narrowed: Arc<[Arc<dyn Worker>]> = workers[..2].iter().cloned().collect();
+    let prefiltered = PublishedList::new(narrowed);
+    let alone = engine
+        .place(&PlaceRequest::of(
+            "single-a",
+            WorkerLists::Single(prefiltered.lent()),
+        ))
+        .expect("prefiltered placed")
+        .id();
+
+    let members = PublishedList::new(Arc::clone(&workers));
+    let refused = listed[2];
+    let asked = RefCell::new(Vec::new());
+    let admits = |worker: &dyn Worker| {
+        let id = worker_id(worker);
+        asked.borrow_mut().push(id);
+        id != refused
+    };
+    let request = PlaceRequest {
+        admits: Some(&admits),
+        ..PlaceRequest::of("single-a", WorkerLists::Single(members.lent()))
+    };
+    let placed = engine.place(&request).expect("ruled placed").id();
+    task.abort();
+
+    assert_eq!(alone, listed[0], "prefiltered pool selects worker 0");
+    assert_eq!(
+        placed, alone,
+        "ruled placement must match prefiltered pool and exclude refused worker 2"
+    );
+    assert_eq!(
+        *asked.borrow(),
+        [&listed[..], &[placed]].concat(),
+        "admits runs over the whole list ahead of scoring, then the pick"
+    );
 }
 
 #[test]
@@ -584,7 +892,6 @@ fn an_adapter_hands_the_kinds_the_row_lists_and_no_other() {
 /// The controller omits the first worker only for a pair's decode restored after prefill ended.
 #[test]
 fn an_issue_whose_pick_names_no_first_worker_is_forwarded_to_no_plugin() {
-    // Dispatch can still reach a plugin that lists it even when the issue cannot.
     let issued = |first: u64| {
         let mut targets = Targets::new();
         for id in [first, 9] {
@@ -613,10 +920,8 @@ fn an_issue_whose_pick_names_no_first_worker_is_forwarded_to_no_plugin() {
     }
 }
 
-/// Only the first scorer or picker through a binder forwards the plugin's listed events.
 #[test]
 fn a_plugin_that_hears_needs_the_lifecycle_whichever_adapter_forwards() {
-    // With no listed events, only the fallback can require lifecycle calls.
     let hearing = Told::listing(EventSet::of([EventKind::Released]));
     let first = PluginScorer::new(Arc::clone(&hearing), None);
     let second = PluginPicker::new(Arc::clone(&hearing), None);
@@ -651,7 +956,6 @@ fn a_fallback_is_told_every_event_whatever_the_row_lists() {
     }
 }
 
-/// The plugin outlives its stage. A forwarding stage's `lasting_part` excludes the fallback.
 #[test]
 fn a_stage_that_forwards_answers_its_part_that_hears_on_for_the_plugin() {
     for as_picker in [false, true] {
@@ -679,7 +983,6 @@ fn a_stage_that_forwards_answers_its_part_that_hears_on_for_the_plugin() {
     }
 }
 
-/// Even hosts with leases on file make lifecycle calls for plugins that listen.
 #[test]
 fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     let catalog_of = |listed: EventSet| {
@@ -710,7 +1013,6 @@ fn a_document_naming_a_plugin_that_hears_is_built_by_every_host() {
     assert!(!unheard.needs_lifecycle());
 }
 
-/// All bindings made from this registration share one plugin.
 struct Loads(Arc<Told>);
 
 impl Loaded for Loads {
@@ -730,7 +1032,6 @@ impl Loaded for Loads {
     }
 }
 
-/// The registry tries known plugin kinds. For `Loads`, the snapshot shows only its registered name.
 #[cfg(feature = "controller")]
 #[test]
 fn a_catalog_shows_a_plugin_of_no_kind_it_reads_by_its_name_alone() {
@@ -742,7 +1043,6 @@ fn a_catalog_shows_a_plugin_of_no_kind_it_reads_by_its_name_alone() {
     assert_eq!(shown, [("told", None)]);
 }
 
-/// A plugin reads the band of an admission with a load limit, and of no other document.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_plugin_reads_the_band_of_an_admission_with_a_load_limit() {
@@ -767,7 +1067,6 @@ fn a_plugin_reads_the_band_of_an_admission_with_a_load_limit() {
     }
 }
 
-/// A shadow can name a plugin in a single-profile binding or on one side of a pair.
 #[test]
 fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let catalog_of = |listed: EventSet| {
@@ -804,12 +1103,10 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
             "shadow":{"decode":"p"}}"#,
     );
     let side = side.expect("a side's shadow may name a plugin");
-    // `reads_for` tells the host which side's rows to show the plugin.
     let shown = [Phase::Prefill, Phase::Decode].map(|phase| side.reads_for("m", phase).1);
     assert_eq!(shown, [false, true]);
 }
 
-/// The engine lists stages by whether the fallback keeps reports, regardless of plugin forwarding.
 #[test]
 fn a_plugins_stage_keeps_reports_where_its_fallback_does() {
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -850,10 +1147,8 @@ fn a_plugins_stage_keeps_reports_where_its_fallback_does() {
     }
 }
 
-/// A fallback that keeps reports gets them exclusively at every rank, even through `on_signal`.
 #[test]
 fn a_plugin_hears_no_load_report_through_a_stage_whose_fallback_keeps_reports() {
-    // The fallback hears every signal. When both hear it, the plugin goes first.
     let health = Signal::health(WorkerId(1), Health::default());
     let veto = Signal::gateway_veto(WorkerId(1), 0);
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -883,7 +1178,6 @@ fn a_plugin_hears_no_load_report_through_a_stage_whose_fallback_keeps_reports() 
     }
 }
 
-/// Unless a fallback keeps reports, a forwarding stage sends them if the plugin lists signals.
 #[test]
 fn a_plugin_hears_a_load_report_through_a_stage_whose_fallback_keeps_none() {
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -913,7 +1207,6 @@ fn a_plugin_hears_a_load_report_through_a_stage_whose_fallback_keeps_none() {
     }
 }
 
-/// The stage caches `keeps_loads` at construction for both forwarding and the engine's list.
 #[test]
 fn a_plugins_stage_keeps_its_fallbacks_first_answer() {
     let report = Signal::load(WorkerId(1), 0, LoadRow::default(), 0);
@@ -945,7 +1238,6 @@ fn a_plugins_stage_keeps_its_fallbacks_first_answer() {
     }
 }
 
-/// Ask the fallback before reporting a binding or claiming the lifecycle.
 #[test]
 fn a_fallback_whose_answer_panics_leaves_the_lifecycle_unclaimed() {
     // The registry runs the factory to check a free name. A panic must leave that name free.

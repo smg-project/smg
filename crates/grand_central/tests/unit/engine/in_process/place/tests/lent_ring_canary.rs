@@ -1,6 +1,3 @@
-//! A request uses the deciding profile's ring positions. The canary and the binding's own
-//! profile can use different forms or depths, so their lists must stay separate across calls.
-
 use super::{lent_ring_shadows::Walked, overriding::went, *};
 use crate::document::spec::{ProfileNames, TenantSpec};
 
@@ -21,12 +18,10 @@ fn canary_of(document: &mut PolicySpec, by: serde_json::Value) {
     document.generation = 1;
 }
 
-/// A header selects the canary without a random draw.
 fn by_header() -> serde_json::Value {
     serde_json::json!({ "header": { "name": BY_HEADER } })
 }
 
-/// Keep the ring preset's routing key even when the live profile reads no ring.
 fn ring_canary(own: &str, ring: &str, by: serde_json::Value) -> PolicySpec {
     let mut document = PolicySpec::preset(ring).expect("a built-in preset");
     let next = document.profiles.clone().into_values().next();
@@ -44,7 +39,6 @@ fn ring_canary(own: &str, ring: &str, by: serde_json::Value) -> PolicySpec {
     document
 }
 
-/// Validation relies on placing calls supplying the canary's own ring positions.
 fn lender() -> StageRegistry {
     StageRegistry::builtin()
         .lending_rings()
@@ -87,7 +81,6 @@ fn a_canary_alone_walks_the_lent_ring_for_the_requests_it_takes() {
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// Without the health filter, four unready targets exhaust the first decision and force another.
 #[test]
 fn a_decision_made_again_in_one_call_states_the_canary_profiles_place_again() {
     let mut document = ring_canary("least_load", "consistent_hashing", by_header());
@@ -223,7 +216,6 @@ fn two_forms(by: serde_json::Value) -> PolicySpec {
     document
 }
 
-/// The routing header is the prefix canary's only head.
 #[test]
 fn a_canary_of_the_prefix_form_reads_heads_behind_a_profile_that_reads_the_key() {
     let document = two_forms(by_header());
@@ -263,7 +255,6 @@ fn two_forms_turned(by: serde_json::Value) -> PolicySpec {
     document
 }
 
-/// The live prefix profile leaves the key's text position for the canary to request.
 #[test]
 fn a_canary_that_reads_the_key_states_its_place_behind_a_profile_of_the_prefix_form() {
     let document = two_forms_turned(by_header());
@@ -292,7 +283,6 @@ fn a_canary_that_reads_the_key_states_its_place_behind_a_profile_of_the_prefix_f
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// One draw selects the profile and its positions by key, or by seed for a keyless request.
 #[test]
 fn the_side_that_decides_a_request_is_the_side_its_places_are_stated_by() {
     let document = two_forms(serde_json::json!({ "percent": 50 }));
@@ -345,7 +335,6 @@ fn the_side_that_decides_a_request_is_the_side_its_places_are_stated_by() {
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// Construction places the key first. Only the canary's tenant also needs a head position.
 #[test]
 fn a_canary_by_tenants_states_its_tenants_requests_the_canary_profiles_places() {
     let mut document = two_forms(serde_json::json!({ "tenants": ["acme"] }));
@@ -384,10 +373,8 @@ fn a_canary_by_tenants_states_its_tenants_requests_the_canary_profiles_places() 
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// Canary requests neither run nor count a shadow. Only the shadow uses the ring on this live path.
 #[test]
 fn a_canary_and_a_shadow_each_walk_the_lent_ring_by_a_place_of_their_own() {
-    // The canary uses key text. The shadow treats the same text as a head.
     let mut document = ring_canary("least_load", "consistent_hashing", by_header());
     let prefix = PolicySpec::preset("prefix_hash").expect("a built-in preset");
     let twin = prefix.profiles.into_values().next();
@@ -432,7 +419,6 @@ fn a_canary_and_a_shadow_each_walk_the_lent_ring_by_a_place_of_their_own() {
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// An allowed override uses the named profile's positions even with the canary header present.
 #[test]
 fn a_request_that_names_its_profile_states_the_named_profiles_places() {
     let mut document = ring_canary("least_load", "consistent_hashing", by_header());

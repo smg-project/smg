@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -105,7 +105,6 @@ fn a_mesh_that_has_heard_of_no_peer_has_no_answer_until_it_has_sought_its_peers(
     assert_eq!(first_count(&alone, true), Some(1));
 }
 
-/// A discovery alone delays the first count until its member answers or the pod goes down.
 #[test]
 fn a_discovered_entry_counts_only_by_its_members_own_word() {
     let state = table(&[("g1", NodeStatus::Alive)]);
@@ -137,10 +136,17 @@ async fn an_unconfirmed_pod_can_delay_only_the_first_mesh_count() {
         MemberTable::new(Arc::clone(&state), "g1").pod_ready("pod", "10.1.0.2:7000".into());
         let (source, told) = told_source();
         let (tick, mut rounds) = mpsc::unbounded_channel();
-        let task = count_by_mesh(source, Arc::clone(&state), "g1".into(), move || {
-            tick.send(()).expect("round observed");
-            sought
-        });
+        let (notify, changes) = watch::channel(0u64);
+        let task = count_by_mesh(
+            source,
+            Arc::clone(&state),
+            "g1".into(),
+            move || {
+                tick.send(()).expect("round observed");
+                sought
+            },
+            changes,
+        );
         rounds.recv().await.expect("first round");
         assert!(told.lock().is_empty());
 
@@ -155,6 +161,7 @@ async fn an_unconfirmed_pod_can_delay_only_the_first_mesh_count() {
                 .zip(statuses)
                 .map(|(name, status)| member(name, name, status));
             state.write().extend(peers);
+            notify.send_modify(|v| *v += 1);
             rounds.recv().await.expect("next round");
             assert_eq!(*told.lock(), expected, "{statuses:?}, sought={sought}");
         }
@@ -168,21 +175,118 @@ async fn the_mesh_task_answers_alone_once_it_has_sought_its_peers_and_follows_ea
     let (source, told) = told_source();
     let sought = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&sought);
-    let task = count_by_mesh(source, Arc::clone(&state), "g1".to_string(), move || {
-        flag.load(Ordering::Relaxed)
-    });
+    let (notify, changes) = watch::channel(0u64);
+    let task = count_by_mesh(
+        source,
+        Arc::clone(&state),
+        "g1".to_string(),
+        move || flag.load(Ordering::Relaxed),
+        changes,
+    );
     time::sleep(Duration::from_secs(600)).await;
     assert!(
         told.lock().is_empty(),
         "no answer before the peers are sought"
     );
     sought.store(true, Ordering::Relaxed);
-    time::sleep(MESH_READ_PERIOD).await;
+    notify.send_modify(|v| *v += 1);
+    task::yield_now().await;
     assert_eq!(*told.lock(), [1]);
     state
         .write()
         .extend([member("g2", "g2:7000", NodeStatus::Alive)]);
-    time::sleep(MESH_READ_PERIOD).await;
+    notify.send_modify(|v| *v += 1);
+    task::yield_now().await;
+    assert_eq!(*told.lock(), [1, 2]);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_mesh_count_task_does_not_wake_every_second_while_nothing_changes() {
+    let state = table(&[("g1", NodeStatus::Alive), ("g2", NodeStatus::Alive)]);
+    let (source, told) = told_source();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    let (_notify, changes) = watch::channel(0u64);
+    let task = count_by_mesh(
+        source,
+        Arc::clone(&state),
+        "g1".to_string(),
+        move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            true
+        },
+        changes,
+    );
+    time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(*told.lock(), [2]);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        1,
+        "count task woke repeatedly while membership did not change"
+    );
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_membership_notice_wakes_the_count_before_the_safety_read() {
+    let state = table(&[("g1", NodeStatus::Alive), ("g2", NodeStatus::Alive)]);
+    let (source, told) = told_source();
+    let (notify, changes) = watch::channel(0u64);
+    let task = count_by_mesh(
+        source,
+        Arc::clone(&state),
+        "g1".to_string(),
+        || true,
+        changes,
+    );
+    task::yield_now().await;
+    assert_eq!(*told.lock(), [2]);
+
+    if let Some(gone) = state.write().get_mut("g2") {
+        gone.status = NodeStatus::Down as i32;
+    }
+    notify.send_modify(|v| *v += 1);
+    task::yield_now().await;
+    assert_eq!(*told.lock(), [2, 1]);
+
+    state
+        .write()
+        .extend([member("g3", "g3:7000", NodeStatus::Alive)]);
+    time::sleep(MESH_SAFETY_READ_PERIOD - Duration::from_secs(1)).await;
+    assert_eq!(*told.lock(), [2, 1]);
+    time::sleep(Duration::from_secs(1)).await;
+    task::yield_now().await;
+    assert_eq!(*told.lock(), [2, 1, 2]);
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_membership_watch_falls_back_to_the_safety_read_without_spinning() {
+    let state = table(&[("g1", NodeStatus::Alive)]);
+    let (source, told) = told_source();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&reads);
+    let (notify, changes) = watch::channel(0u64);
+    let task = count_by_mesh(
+        source,
+        Arc::clone(&state),
+        "g1".to_string(),
+        move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            true
+        },
+        changes,
+    );
+    task::yield_now().await;
+    drop(notify);
+    time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+    state
+        .write()
+        .extend([member("g2", "g2:7000", NodeStatus::Alive)]);
+    time::sleep(MESH_SAFETY_READ_PERIOD).await;
     assert_eq!(*told.lock(), [1, 2]);
     task.abort();
 }

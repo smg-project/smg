@@ -56,7 +56,6 @@ use crate::engine::{unix_seconds, Engine, Place, Published};
 /// The engines' end-of-replay marker: `(-1).to_bytes(8, "big", signed=True)`.
 const END_SEQ: [u8; 8] = [0xff; 8];
 
-/// Which engine's publisher to imitate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wire {
     Vllm,
@@ -75,7 +74,6 @@ impl std::str::FromStr for Wire {
     }
 }
 
-/// Where and how one worker publishes.
 #[derive(Clone, Debug)]
 pub(crate) struct KvZmqConfig {
     pub(crate) host: String,
@@ -84,20 +82,12 @@ pub(crate) struct KvZmqConfig {
     pub(crate) replay: bool,
     pub(crate) topic: String,
     pub(crate) buffer_steps: usize,
-    /// The rank a ZMQ rank advertises (its engine index) where its process
-    /// shows an engine of several ranks (a rank past rank 0, or one of
-    /// several ZMQ ranks of the process); `None` otherwise: a gRPC worker,
-    /// and a ZMQ rank 0 alone in its process, also as rank 0 of a group split
-    /// over processes, which the process cannot tell from an engine of one
-    /// rank. The vLLM wire's `data_parallel_rank` slot carries it, 0 for
-    /// `None`; the SGLang wire's `attn_dp_rank` slot carries it, nil for
-    /// `None`.
+    /// `None` for a gRPC worker and for a ZMQ rank 0 alone in its process; the vLLM wire sends 0
+    /// for `None`, the SGLang wire sends nil.
     pub(crate) dp_rank: Option<i32>,
     pub(crate) wire: Wire,
 }
 
-/// The `tcp://` endpoint of `host:port` as ZMQ spells it: an IPv6 literal in
-/// brackets (`tcp://[::1]:5557`), an IPv4 address, a name or `*` as they are.
 fn tcp_endpoint(host: &str, port: u16) -> String {
     if host.parse::<std::net::Ipv6Addr>().is_ok() {
         format!("tcp://[{host}]:{port}")
@@ -135,7 +125,6 @@ pub(crate) async fn serve(engine: Engine, cfg: KvZmqConfig) {
     run(engine, cfg, publisher, replay).await;
 }
 
-/// Publish on already-bound sockets (tests bind port 0 and read it back).
 async fn run(
     engine: Engine,
     cfg: KvZmqConfig,
@@ -162,12 +151,9 @@ async fn run(
             item = events.next() => {
                 let Some(item) = item else { break };
                 if item.generation != generation {
-                    // The engine's publisher restarted: so does this one.
                     generation = item.generation;
                     state.restart();
                 }
-                // A batch lost on the wire is not among them; replay still
-                // has it.
                 for message in state.released(&item) {
                     if let Err(e) = publisher.send(message).await {
                         tracing::warn!("kv-events publish failed: {e}");
@@ -196,13 +182,11 @@ async fn recv_replay(replay: &mut Option<RouterSocket>) -> Result<ZmqMessage, Zm
     }
 }
 
-/// The publisher's own state: sequence counter and replay buffer.
 struct Publisher {
     topic: Vec<u8>,
     seq: u64,
-    /// The second of a swapped pair, handed over first, and whether a drop
-    /// hook lost it. It takes no sequence and no place in the buffer until
-    /// the first follows, so no replay holds the second without the first.
+    /// The second of a swapped pair takes no sequence and no buffer place until the first follows,
+    /// so no replay holds the second without the first.
     ahead: Option<(Vec<u8>, bool)>,
     buffer: VecDeque<(u64, Vec<u8>)>,
     buffer_steps: usize,
@@ -223,7 +207,6 @@ impl Publisher {
         }
     }
 
-    /// The next sequence number to be published.
     #[cfg(test)]
     fn next_seq(&self) -> u64 {
         self.seq
@@ -278,7 +261,6 @@ impl Publisher {
                 }
             }
             (place, stray) => {
-                // A second whose first never came goes out in its turn.
                 if let Some((second, second_lost)) = stray {
                     self.keep_into(second, second_lost, &mut live);
                 }
@@ -294,7 +276,6 @@ impl Publisher {
         live
     }
 
-    /// A publisher restart: the sequence starts over and the buffer is gone.
     fn restart(&mut self) {
         self.seq = 0;
         self.ahead = None;
@@ -354,7 +335,6 @@ fn frame(topic: &[u8], seq: u64, payload: Vec<u8>) -> ZmqMessage {
     message
 }
 
-/// The batch SGLang's scheduler publishes first: a lone `AllBlocksCleared`.
 fn startup_cleared() -> common::KvEventBatch {
     common::KvEventBatch {
         sequence_number: 0,
@@ -371,18 +351,13 @@ fn startup_cleared() -> common::KvEventBatch {
     }
 }
 
-/// The engine's `EventBatch` for a proto batch: `[ts, events, rank]`, the
-/// rank being `data_parallel_rank` on the vLLM wire (0 for `None`, an engine
-/// of one rank) and `attn_dp_rank` on SGLang's (nil for `None`), written
-/// straight into the payload as MessagePack.
 pub fn encode_batch(
     batch: &common::KvEventBatch,
     dp_rank: Option<i32>,
     wire: Wire,
     spans: &[(usize, Vec<u32>)],
 ) -> Vec<u8> {
-    // The array head carries the count of the events ahead of them: SGLang's
-    // wire has one remove per block.
+    // The array head counts the events written, and SGLang's wire has one remove per block.
     let events = batch
         .events
         .iter()
@@ -394,8 +369,6 @@ pub fn encode_batch(
             (None, _) => 0,
         })
         .sum();
-    // The batch's own creation time, as the engines' `ts`; a batch without one
-    // (the startup clear) is stamped now.
     let ts = if batch.timestamp > 0.0 {
         batch.timestamp
     } else {
@@ -405,8 +378,6 @@ pub fn encode_batch(
     msgpack::array_head(&mut buf, 3);
     msgpack::float(&mut buf, ts);
     msgpack::array_head(&mut buf, events);
-    // The engine hands the spans over in the order of their stores: a cursor
-    // then passes each span once; any other order keeps the search.
     let ordered = spans.is_sorted_by_key(|(at, _)| *at);
     let mut cursor = spans.iter().peekable();
     for (index, event) in batch.events.iter().enumerate() {
@@ -434,7 +405,6 @@ pub fn encode_batch(
                 write_removed(&mut buf, removed);
             }
             (Some(common::kv_cache_event::Data::Removed(removed)), Wire::Sglang) => {
-                // One remove per node; a node here is one evicted block.
                 for hash in &removed.block_hashes {
                     write_sglang_removed(&mut buf, *hash);
                 }
@@ -451,8 +421,6 @@ pub fn encode_batch(
     buf
 }
 
-/// MessagePack in the forms rmpv's `write_value` takes: the shortest head
-/// for a length and the shortest form for an integer.
 mod msgpack {
     pub(super) fn array_head(buf: &mut Vec<u8>, len: usize) {
         head(buf, len, [0x90, 0xdc, 0xdd]);
@@ -462,8 +430,6 @@ mod msgpack {
         head(buf, len, [0x80, 0xde, 0xdf]);
     }
 
-    /// The fixed marker holds a length below 16; then 16 and 32 bits follow
-    /// their own markers. Like rmpv, it takes the length as a u32 first.
     fn head(buf: &mut Vec<u8>, len: usize, [fixed, wide16, wide32]: [u8; 3]) {
         let len = len as u32;
         if len < 16 {
@@ -514,7 +480,6 @@ mod msgpack {
         if let Ok(n) = u64::try_from(n) {
             uint(buf, n);
         } else if n >= -32 {
-            // A negative fixint is its own byte, 0xe0 to 0xff.
             buf.push(n as u8);
         } else if let Ok(n) = i8::try_from(n) {
             buf.extend_from_slice(&[0xd0, n as u8]);
@@ -546,7 +511,6 @@ fn write_hash(buf: &mut Vec<u8>, hash: i64) {
     msgpack::uint(buf, hash as u64);
 }
 
-/// The blocks' own tokens in order.
 fn write_tokens(buf: &mut Vec<u8>, blocks: &[common::KvBlock]) {
     msgpack::array_head(buf, blocks.iter().map(|b| b.token_ids.len()).sum());
     for token in blocks.iter().flat_map(|b| &b.token_ids) {
@@ -558,10 +522,6 @@ fn block_size(stored: &common::KvBlocksStored) -> i64 {
     stored.blocks.first().map_or(0, |b| i64::from(b.block_size))
 }
 
-/// A store as vLLM's `BlockStored`: the block_size of the first block and,
-/// for a sparse cache-group store, `span`, the step's whole token range, as
-/// the engine writes it under a block mask; otherwise `token_ids` is the
-/// blocks' own tokens in order.
 fn write_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored, span: Option<&[u32]>) {
     // vLLM omits the window field unless the group has one.
     let window = stored.kv_cache_spec_sliding_window;
@@ -627,8 +587,6 @@ fn write_removed(buf: &mut Vec<u8>, removed: &common::KvBlocksRemoved) {
     msgpack::uint(buf, u64::from(removed.group_idx.unwrap_or(0)));
 }
 
-/// `BlockStored` as SGLang encodes it: signed hashes, no medium, group or
-/// spec fields (SGLang omits its optional fields when unset).
 fn write_sglang_stored(buf: &mut Vec<u8>, stored: &common::KvBlocksStored) {
     msgpack::map_head(buf, 6);
     msgpack::string(buf, "type");
@@ -674,7 +632,6 @@ mod tests {
     use engine_servicer::kv_wire::{Normalizer, WireBatch};
     use rmpv::Value;
 
-    /// A relayed store as the hybrid-batch test reads it: the group and the (hash, token count) of every block.
     type RelayedStore = (Option<u32>, Vec<(i64, usize)>);
     use tokio::{sync::mpsc, time::timeout};
     use zeromq::{DealerSocket, SubSocket};
@@ -840,8 +797,6 @@ mod tests {
         assert_eq!(field(&events[2], "type").as_str(), Some("AllBlocksCleared"));
     }
 
-    /// A sparse group's store on the wire: the step's whole token span, the
-    /// retained hashes only, as the engine writes a masked group.
     #[test]
     fn a_sparse_group_store_carries_the_step_span_and_its_retained_hashes() {
         let mut batch = sample_batch();
@@ -884,8 +839,6 @@ mod tests {
         );
     }
 
-    /// Each span goes to the store of its own event, past the events that
-    /// carry none (a remove, the store of a full group), in any order.
     #[test]
     fn each_span_goes_to_the_store_of_its_event() {
         let sample = sample_batch();
@@ -1014,10 +967,6 @@ mod tests {
         assert_eq!(removed.block_hashes, [11]);
     }
 
-    /// What the relay makes of a hybrid engine's batch: the main group's
-    /// store and removal go through whole, every other group's event goes
-    /// through on its own lane (a store with its hashes and no tokens), and
-    /// nothing is stored twice under the shared hash on the main lane.
     #[test]
     fn the_relay_forwards_every_group_of_a_hybrid_batch_the_sparse_ones_hashes_only() {
         let mut batch = sample_batch();
@@ -1036,8 +985,6 @@ mod tests {
                 stored.kv_cache_spec_sliding_window = window_tokens;
             }
         }
-        // The relay's answer does not depend on the order within the batch:
-        // the window groups' stores go first here.
         batch.events.push(window);
         batch.events.push(state);
         batch.events.push(full);
@@ -1097,7 +1044,7 @@ mod tests {
             counts.duplicate_stores, 0,
             "a group lane's store is not a second copy on the main lane"
         );
-        assert!(counts.dropped.is_empty(), "{:?}", counts.dropped);
+        assert_eq!(counts.dropped, [0; 9], "{:?}", counts.dropped);
     }
 
     #[test]
@@ -1153,10 +1100,6 @@ mod tests {
         );
     }
 
-    /// A replay answers the kept batches from the asked sequence in the order
-    /// they were kept, each with the payload its PUB message carried: from a
-    /// sequence the buffer no longer holds, from one inside it, and from the
-    /// next one (a caught-up peer reads the end marker alone).
     #[test]
     fn replay_answers_the_kept_batches_in_order_from_any_start() {
         let mut publisher = Publisher::new(b"kv".to_vec(), 4, None, Wire::Vllm);
@@ -1182,7 +1125,6 @@ mod tests {
                 })
                 .collect()
         };
-        // The buffer keeps the last four batches, 3 to 6.
         assert_eq!(replayed(0), sent[3..]);
         assert_eq!(replayed(5), sent[5..]);
         assert!(
@@ -1191,11 +1133,6 @@ mod tests {
         );
     }
 
-    /// A sequence hook's batches keep the sequence of their turn in the
-    /// engine's order. A copy repeats its sequence and replays once. The
-    /// second of a swapped pair waits for the first, so no replay between
-    /// the two holds it alone; then the second goes out first and both
-    /// replay in order. A second a drop hook lost is kept and not sent.
     #[test]
     fn a_copy_repeats_its_sequence_and_a_swapped_pair_keeps_its_turns() {
         fn seq_of(message: &ZmqMessage, frame: usize) -> u64 {
@@ -1217,8 +1154,6 @@ mod tests {
                 .map(|m| (seq_of(m, 3), m.get(4).expect("payload").to_vec()))
                 .collect()
         }
-        /// A batch of the time `at`: the payload carries the time, which
-        /// tells the batches apart.
         fn batch(at: f64) -> common::KvEventBatch {
             common::KvEventBatch {
                 timestamp: at,
@@ -1234,7 +1169,6 @@ mod tests {
                 place,
             }
         }
-        /// The buffer that holds the batches of `times`, in that order.
         fn kept(times: &[f64]) -> Vec<(u64, Vec<u8>)> {
             times
                 .iter()
@@ -1249,9 +1183,6 @@ mod tests {
         assert_eq!((sent(&once), sent(&again)), (vec![0], vec![0]));
         assert_eq!(replayed(&publisher), kept(&[1.0]), "the copy is kept once");
 
-        // The engine's second and third batches as a pair. The third is
-        // handed over first and waits: a replay between the two holds
-        // neither.
         let ahead = publisher.released(&item(3.0, Place::Ahead, false));
         assert!(ahead.is_empty());
         assert_eq!(replayed(&publisher), kept(&[1.0]));
@@ -1259,13 +1190,11 @@ mod tests {
         assert_eq!(sent(&pair), [2, 1], "the second goes out first");
         assert_eq!(replayed(&publisher), kept(&[1.0, 2.0, 3.0]));
 
-        // A pair whose second a drop hook lost: both kept, the first sent.
         assert!(publisher
             .released(&item(5.0, Place::Ahead, true))
             .is_empty());
         let first_alone = publisher.released(&item(4.0, Place::Behind, false));
         assert_eq!(sent(&first_alone), [3]);
-        // A second whose first never comes goes out in its turn.
         assert!(publisher
             .released(&item(6.0, Place::Ahead, false))
             .is_empty());
@@ -1316,9 +1245,6 @@ mod tests {
     fn a_zmq_rank_of_several_names_its_rank_on_the_sglang_wire() {
         use crate::config::Config;
 
-        // The `attn_dp_rank` slot of the first batch the publisher of worker
-        // `index` sends, in a process of `grpc_count` gRPC workers and
-        // `zmq_count` ZMQ ranks.
         let slot = |grpc_count: u16, zmq_count: u16, index: u16, rank: i32| {
             let cfg = Config {
                 realistic: true,
@@ -1475,7 +1401,6 @@ mod tests {
             relayed.events[0].data,
             Some(common::kv_cache_event::Data::Cleared(_))
         ));
-        // Drain the end marker so the dealer is left clean.
         let _ = timeout(Duration::from_secs(1), dealer.recv()).await;
     }
 
@@ -1513,8 +1438,6 @@ mod tests {
         sub.subscribe("kv").await.expect("subscribe");
         sub.connect(&endpoint).await.expect("connect");
 
-        // The subscription reaches the publisher a moment after the connect;
-        // keep the engine producing passes until a frame comes through.
         let mut receivers = Vec::new();
         let mut first = None;
         for i in 0..200 {
@@ -1579,7 +1502,6 @@ mod tests {
             replayed.contains(&live_seq),
             "the live frame is in the buffer too"
         );
-        // A publisher restart starts the ZMQ sequence over as well.
         engine.restart_publisher().await;
         let mut restarted = None;
         for i in 200..400 {
@@ -1613,9 +1535,6 @@ mod tests {
         drop(receivers);
     }
 
-    /// Every shape the cases above encode, and one store wide enough for
-    /// each longer head and every integer width, reads on both wires byte
-    /// for byte as its `Value` tree written by rmpv.
     #[test]
     fn the_payload_is_the_bytes_rmpv_writes_for_its_value_tree() {
         let sample = sample_batch();
@@ -1665,7 +1584,6 @@ mod tests {
             (65_536, "w".repeat(70_000), None),
         ] {
             let blocks = vec![tokens.as_slice(); widths.len()];
-            // The first store of a cold request has no parent.
             let parent = (group > 0).then_some(i64::MIN);
             let mut event = stored(&widths, parent, &blocks);
             if let Some(common::kv_cache_event::Data::Stored(stored)) = &mut event.data {
@@ -1691,7 +1609,6 @@ mod tests {
             (groups, vec![(0, (100..124).collect()), (2, long_span)]),
         ];
         for (mut batch, spans) in shapes {
-            // A batch without a time is stamped now, which two calls cannot share.
             if batch.timestamp <= 0.0 {
                 batch.timestamp = 1_764_806_400.25;
             }
@@ -1708,14 +1625,9 @@ mod tests {
         }
     }
 
-    /// The batch as a `Value` tree written by rmpv: the reference the payload
-    /// is held to.
     mod value_form {
         use super::*;
 
-        /// The engine's `EventBatch` for a proto batch: `[ts, events, rank]`, the
-        /// rank being `data_parallel_rank` on the vLLM wire (0 for `None`) and
-        /// `attn_dp_rank` on SGLang's (nil for `None`).
         pub(super) fn encode(
             batch: &common::KvEventBatch,
             dp_rank: Option<i32>,
@@ -1723,8 +1635,6 @@ mod tests {
             spans: &[(usize, Vec<u32>)],
         ) -> Vec<u8> {
             let mut events: Vec<Value> = Vec::new();
-            // The engine hands the spans over in the order of their stores: a cursor
-            // then passes each span once; any other order keeps the search.
             let ordered = spans.is_sorted_by_key(|(at, _)| *at);
             let mut cursor = spans.iter().peekable();
             for (index, event) in batch.events.iter().enumerate() {
@@ -1752,7 +1662,6 @@ mod tests {
                         events.push(removed_map(removed));
                     }
                     (Some(common::kv_cache_event::Data::Removed(removed)), Wire::Sglang) => {
-                        // One remove per node; a node here is one evicted block.
                         events.extend(removed.block_hashes.iter().map(|h| sglang_removed_map(*h)));
                     }
                     (Some(common::kv_cache_event::Data::Cleared(_)), _) => {
@@ -1766,8 +1675,6 @@ mod tests {
                 (Wire::Sglang, Some(rank)) => Value::from(rank),
                 (Wire::Sglang, None) => Value::Nil,
             };
-            // The batch's own creation time, as the engines' `ts`; a batch without one
-            // (the startup clear) is stamped now.
             let ts = if batch.timestamp > 0.0 {
                 batch.timestamp
             } else {
@@ -1775,7 +1682,6 @@ mod tests {
             };
             let value = Value::Array(vec![Value::F64(ts), Value::Array(events), rank]);
             let mut buf = Vec::new();
-            // Writing into a Vec cannot fail.
             let _ = rmpv::encode::write_value(&mut buf, &value);
             buf
         }
@@ -1785,15 +1691,9 @@ mod tests {
         }
 
         fn hash_value(hash: i64) -> Value {
-            // vLLM's int form is the unsigned low 64 bits; the proto carries the same
-            // bits as a signed value.
             Value::from(hash as u64)
         }
 
-        /// A store as vLLM's `BlockStored`: the block_size of the first block and,
-        /// for a sparse cache-group store, `span`, the step's whole token range, as
-        /// the engine writes it under a block mask; otherwise `token_ids` is the
-        /// blocks' own tokens in order.
         fn stored_map(stored: &common::KvBlocksStored, span: Option<&[u32]>) -> Value {
             let block_size = stored
                 .blocks
@@ -1844,7 +1744,6 @@ mod tests {
                     ),
                 ),
             ];
-            // vLLM omits the window field unless the group has one.
             if let Some(window) = stored.kv_cache_spec_sliding_window {
                 entries.push((key("kv_cache_spec_sliding_window"), Value::from(window)));
             }
@@ -1872,8 +1771,6 @@ mod tests {
             ])
         }
 
-        /// `BlockStored` as SGLang encodes it: signed hashes, no medium, group or
-        /// spec fields (SGLang omits its optional fields when unset).
         fn sglang_stored_map(stored: &common::KvBlocksStored) -> Value {
             let block_size = stored
                 .blocks
@@ -1947,7 +1844,6 @@ mod endpoint_tests {
 
     #[tokio::test]
     async fn the_publisher_binds_an_ipv6_host() {
-        // Nothing to assert on a host without an IPv6 loopback.
         if std::net::TcpListener::bind("[::1]:0").is_err() {
             return;
         }

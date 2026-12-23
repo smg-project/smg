@@ -1,0 +1,53 @@
+shows: With the controller killed, a request of a held band waits on its gateway's own ticket and ends in 429 policy_hold_timeout with a Retry-After, while a request of an unheld band is placed by the gateway itself.
+
+controller: { replicas: [lead] }
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+
+script:
+  # Bulk is band -100, which the queue holds: the controller lets it pass
+  # while the worker has room.
+  - send: { as: passed, headers: { x-smg-priority: bulk } }
+  - kill: lead
+  - send: { as: unheld, count: 2 }
+  - send: { as: held, headers: { x-smg-priority: bulk } }
+  - restart: lead
+
+expect:
+  - answers:
+      of: passed
+      status: 200
+  - answers:
+      of: unheld
+      status: 200
+  # The answer comes no sooner than the queue's two seconds, and no worker
+  # is sent the request.
+  - answers:
+      of: held
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 2000 }
+      attempts: 0
+  - received: { a: 3 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 1
+  - metric:
+      name: smg_policy_placed_without_controller_total
+      labels: { reason: no-session }
+      is: 2
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100", end: waited }
+      is: 1

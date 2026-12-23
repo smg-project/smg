@@ -1,22 +1,8 @@
-//! The one prompt admission every wire applies before a request reaches its
-//! engine: a prompt carries at least one token and leaves at least one
-//! position of the engine's context window for output. Each engine's own
-//! frontend applies this bound, and the ZMQ wire bypasses those frontends;
-//! the engines differ in what they do with a prompt that fills the window
-//! (one refuses it after admission with a reason, one admits it with no
-//! output budget left, one needs a concrete output limit it cannot derive).
-//! Behind this adapter they answer alike: a refusal before the engine, the
-//! caller's error, in the words the first engine's frontend uses.
+//! The ZMQ wire bypasses the engines' own frontends, which apply this prompt bound, so every wire
+//! applies it here before a request reaches its engine.
 
-/// Admit a prompt of `prompt_len` tokens to a context window of `window`
-/// tokens, as the engine reported it at the handshake (`0` from an engine
-/// that reported none: the upper bound is skipped, the empty check stays).
-/// An empty prompt, and one that leaves no position for output, are refused.
-///
-/// The `Ok` value is the number of output positions the window leaves the
-/// prompt (at least one): the default output limit on a wire whose engine
-/// needs a concrete one; `u32::MAX` under an unreported window or a window
-/// wider than the limit's type.
+/// `window` is `0` when the engine reported none: only the empty check applies. `Ok` is the output
+/// positions left (at least one), `u32::MAX` under an unreported or too-wide window.
 pub(crate) fn admit_prompt(prompt_len: usize, window: u64) -> Result<u32, String> {
     let prompt_len = prompt_len as u64;
     if prompt_len == 0 {

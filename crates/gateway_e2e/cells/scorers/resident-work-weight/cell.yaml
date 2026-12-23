@@ -1,5 +1,9 @@
 shows: Where the queue and resident work disagree, resident work at three times the weight picks the worker with fewer resident tokens.
 
+not_under:
+  - file: not-under-queue-heavier.yaml
+    why: With resident-work weighted below the queue cost, a takes every probe.
+
 workers:
   - name: a
   - name: b

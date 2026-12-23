@@ -1,9 +1,3 @@
-//! Cases of a policy's own settings. A gateway that sets none means the
-//! `random` preset, and each policy at its flags' defaults is its preset.
-//! A setting off its default lands in the document or is refused. One
-//! case reads no setting: it holds the presets to the form the converter
-//! writes over.
-
 use super::*;
 
 #[test]
@@ -28,12 +22,9 @@ fn each_policy_name_at_its_flags_defaults_is_its_preset() {
     }
 }
 
-/// The converter puts a written stage in the place of a preset's stage
-/// at the preset's weight, and carries no other parameter of it. So a
-/// preset's scorer that has parameters has a weight alone. A preset that
-/// gains another parameter fails here first, and the converter carries
-/// that parameter from then on. `consistent-hash` is the one stage the
-/// converter writes whole from the configuration.
+/// The converter replaces a preset's stage at the preset's weight and carries no other parameter,
+/// so a preset scorer with parameters must have a weight alone, save `consistent-hash`, which the
+/// converter writes whole.
 #[test]
 fn every_presets_scorer_with_parameters_has_a_weight_alone() {
     for name in PRESETS {
@@ -124,18 +115,11 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
             "*": { "kind": "hash", "ttl_s": 300, "max_size": 16_777_216, "sweep_s": 60 }
         });
         let profile = &mut document["profiles"]["cache_aware"];
-        // The hash index calls no warm-up slice: its stage keeps nobody
-        // young and nobody thin.
         profile["score"][0] = json!({
             "warmup-slice": {
                 "weight": 8.0, "secs": 0, "blocks": 2048, "thin_ratio": 0.0, "miss_share": 0.5
             }
         });
-        // The hash index reads no match threshold: its stage counts a
-        // holder at every share, and the slice alone keeps the setting.
-        // It reads no overlap decay either: the stage is written none.
-        // The selection temperature is the stage's own: it draws among
-        // the workers that hold the prefix, and the preset's picker stays.
         profile["score"][1] = json!({ "prefix-affinity": {
             "weight": 4.0,
             "threshold": 0.0,
@@ -150,11 +134,6 @@ fn a_cache_aware_setting_lands_in_the_stage_that_reads_it() {
     assert_eq!(tuned.policy_document(), Ok(expected));
 }
 
-/// The classic hash index reads no overlap decay: among the holders of a
-/// request's deepest boundary it picks by the least expected wait. So
-/// beside a hash index the settings write no decay, whatever the setting
-/// says, and the document is the one of a gateway that sets none. Under
-/// the tree index the decay lands in the stage as it did.
 #[test]
 fn the_settings_write_an_overlap_decay_under_the_tree_index_alone() {
     let decayed = |index: IndexKind, decay: f32| {
@@ -269,9 +248,6 @@ fn a_number_past_the_documents_range_is_refused() {
 
 #[test]
 fn a_balance_threshold_past_the_documents_width_lands_as_its_largest_number() {
-    // A threshold no load reaches: the way a gateway's own policy
-    // switches a spill off. The document's largest number is one too,
-    // and the controller takes it.
     let never = usize::MAX;
     let bucket = config(PolicySettings::Bucket {
         balance_abs_threshold: never,
@@ -305,9 +281,6 @@ fn a_balance_threshold_past_the_documents_width_lands_as_its_largest_number() {
 
 #[test]
 fn a_hash_index_the_configuration_never_sweeps_keeps_its_size() {
-    // Under a hash index the controller keeps a record of sent prefixes
-    // and trims it at its own write, so the document keeps the configured
-    // size at an interval of zero and names its longest cadence alone.
     let mut policy = cache_aware(0.3, 64, 1.5, 0, 67_108_864);
     if let PolicySettings::CacheAware {
         cache_index,
@@ -333,10 +306,6 @@ fn a_hash_index_the_configuration_never_sweeps_keeps_its_size() {
 
 #[test]
 fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
-    // The gateway's own policy trims its index at its sweep alone, and
-    // sweeps nothing at an interval of zero: the configured size bounds
-    // nothing. The document says so with its longest cadence and its
-    // largest size, which no write of the controller's record meets.
     let swept_every = |secs| cache_aware(0.3, 64, 1.5, secs, 67_108_864);
     let unswept = config(swept_every(0));
     let document = unswept.policy_document().expect("a document");
@@ -349,7 +318,6 @@ fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
         })
     );
     assert_eq!(validated(&document).err(), None);
-    // A swept index keeps the size it is trimmed to.
     let swept = config(cache_aware(0.3, 64, 1.5, 60, 1024))
         .policy_document()
         .expect("a document");
@@ -362,7 +330,6 @@ fn an_index_the_configuration_never_sweeps_is_never_trimmed() {
         })
     );
 
-    // Two sides are still compared as the configuration spells them.
     let sides = RoutingSettings {
         mode: pair_mode(Some(swept_every(0)), Some(swept_every(60))),
         ..config(PolicySettings::RoundRobin)

@@ -1,11 +1,7 @@
-//! Session pins, the names used to count requests and the prompts recorded in a host's trees.
-
 use super::*;
 
-/// By default the session cap uses the guard's count on the worker under the key text.
 #[test]
 fn a_keys_count_is_read_under_the_name_its_requests_maker_states() {
-    /// A host counting held decisions uses the session number's text even for a plaintext key.
     struct ByNumber<'a>(Asks<'a>);
 
     impl RequestMaker for ByNumber<'_> {
@@ -28,7 +24,6 @@ fn a_keys_count_is_read_under_the_name_its_requests_maker_states() {
         }
     }
 
-    /// The boolean indicates whether the next request left the pinned worker.
     fn next(
         engine: &InProcess,
         list: &[Arc<dyn Worker>],
@@ -88,7 +83,6 @@ fn a_keys_count_is_read_under_the_name_its_requests_maker_states() {
     assert_eq!(decided(true, "talk-1"), kept, "no count of a held decision");
 }
 
-/// `to` applies to every target. `page` records the last token lookup's page, or zero until asked.
 struct Sends<'a> {
     asks: Asks<'a>,
     to: bool,
@@ -133,7 +127,6 @@ impl LendsLists for Sends<'_> {
 }
 
 /// On a followed pin, `Untold` skips lookup. `Told` uses the lent tree's page without a full pass.
-/// Here `Told` records the prompt only if the maker says it sends to the pinned worker.
 #[test]
 fn a_followed_pin_is_stored_in_a_lent_tree_by_the_rules_word() {
     for kept in [RulePlaced::Untold, RulePlaced::Told] {
@@ -192,7 +185,6 @@ fn a_followed_pin_is_stored_in_a_lent_tree_by_the_rules_word() {
             let (pin, _, entry) = sent(&prompt(key * 100_000), seed, seed, true);
             assert_eq!(entry, (1, 16), "{kept:?}: key {key}: a new key's entry");
             let at = vec![TenantId::from(list[pin as usize].url())];
-            // The key's pin, of a prompt nobody was sent.
             let fresh = prompt(key * 100_000 + 50_000);
             let (went, pick, entry) = sent(&fresh, seed, 1, true);
             assert_eq!(
@@ -223,7 +215,6 @@ fn a_followed_pin_is_stored_in_a_lent_tree_by_the_rules_word() {
     }
 }
 
-/// In `manual` the binding places unkeyed requests with or without a rule. Stages need no lease.
 #[test]
 fn a_request_with_no_key_is_never_its_sessions_rules() {
     for ruled in [true, false] {
@@ -246,7 +237,6 @@ fn a_request_with_no_key_is_never_its_sessions_rules() {
             let now = Instant::now();
             let mut guard = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now)
                 .expect("a decision");
-            // Without a lease the host must read the pick from the decision.
             let leased = ruled && key != 0;
             assert_eq!(guard.lease().is_some(), leased, "key {key}");
             assert_eq!(guard.take(0).is_some(), leased, "key {key}");
@@ -300,7 +290,6 @@ fn a_key_a_full_table_gave_no_room_is_issued_no_lease() {
     );
 }
 
-/// For a followed `Told` pin, handover asks once for the text entry in the host's lent tree.
 #[test]
 fn a_followed_pin_of_text_is_stored_in_a_lent_string_tree() {
     let (engine, tree) = lending_text(default_under_sessions(RulePlaced::Told));
@@ -354,8 +343,6 @@ fn a_followed_pin_of_text_is_stored_in_a_lent_string_tree() {
     }
 }
 
-/// Place constraints bypass the keyed shortcut, so `overlap::decide_behind` can omit them
-/// when handing over a ready answer.
 #[test]
 fn a_pinned_key_held_to_places_is_decided_among_them() {
     let (engine, tree) = lending(default_under_sessions(RulePlaced::Told));
@@ -407,7 +394,6 @@ fn a_pinned_key_held_to_places_is_decided_among_them() {
     }
 }
 
-/// Only a profile reading a lent tree of sent prefixes needs the entry. A one-pick answer skips it.
 #[test]
 fn a_decision_that_is_lent_no_tree_asks_for_no_entry() {
     let tokens: Vec<u32> = (0..256).collect();
@@ -432,13 +418,11 @@ fn a_decision_that_is_lent_no_tree_asks_for_no_entry() {
     assert_eq!(asked_of("cache_aware", false), (false, 0));
 }
 
-/// As in the classic policies, the session table hears no leave. Returning needs no join here.
 #[test]
 fn a_worker_said_gone_and_back_at_its_address_serves_its_sessions_again() {
     let (engine, both) = (preset("manual"), pool(2));
     let start = Instant::now();
     let absence = Duration::from_micros(engine.spec().engine().pins_absence_micros());
-    // The key's request over `list` in quarter `turn`: its worker.
     let sent = |list: &Arc<[Arc<dyn Worker>]>, turn: u32| {
         let members = PublishedList::new(Arc::clone(list));
         let mut keyed = request();
@@ -454,4 +438,82 @@ fn a_worker_said_gone_and_back_at_its_address_serves_its_sessions_again() {
         assert_ne!(sent(&other, turn), first);
     }
     assert_eq!(sent(&both, 9), first, "it has its key again");
+}
+
+#[test]
+fn forget_prefixes_clears_prefix_records_without_dropping_session_pins() {
+    let spec = AppliedSpec::validate(&handed_whole_of(under_sessions(RulePlaced::Told)))
+        .expect("the document validates");
+    let (engine, list) = (InProcess::new(spec), pool(2));
+    let members = PublishedList::new(Arc::clone(&list));
+    let prompt_a: Vec<u32> = (0..64).collect();
+    let prompt_b: Vec<u32> = (10_000..10_064).collect();
+    let decide_with = |tokens: &[u32], session: Option<u64>| {
+        let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
+        let mut asked = request();
+        if let Some(key) = session {
+            asked.facts.session_key = Identity::hashed(key);
+        }
+        hashes.write_to(&mut asked.facts);
+        let asks = Asks::of(asked, Some(&members));
+        let now = Instant::now();
+        let mut guard =
+            DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &asks, now).expect("a decision");
+        let pick = *guard.decision().pick().expect("a pick");
+        let target = guard.take(0).expect("a target");
+        guard.dispatched(now);
+        guard.completed(
+            &Outcome {
+                side: Side::Single,
+                served: target.id,
+                status: 200,
+                class: TransportClass::Ok,
+                ttft_micros: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                duration_micros: 0,
+                tokens_cached: 0,
+            },
+            now,
+        );
+        (target.position as usize, target.id, pick.session_verdict)
+    };
+
+    list[1].increment_load();
+    list[1].increment_load();
+    let (first, first_id, _) = decide_with(&prompt_a, Some(42));
+    assert_eq!(first, 0);
+    list[1].decrement_load();
+    list[1].decrement_load();
+
+    list[0].increment_load();
+    list[0].increment_load();
+    let (second, second_id, _) = decide_with(&prompt_b, None);
+    assert_eq!(second, 1);
+
+    let held_ids = || {
+        let mut ids: Vec<WorkerId> = engine
+            .affinity()
+            .held()
+            .into_iter()
+            .flat_map(|(_, workers)| workers)
+            .collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    };
+    let mut both_ids = vec![first_id, second_id];
+    both_ids.sort_by_key(|id| id.0);
+    assert_eq!(held_ids(), both_ids);
+
+    engine.forget_prefixes::<&str>(&[]);
+    assert_eq!(held_ids(), both_ids);
+
+    engine.forget_prefixes(&[list[0].url()]);
+    assert_eq!(held_ids(), vec![second_id]);
+
+    let (pinned_pos, pinned_id, verdict) = decide_with(&prompt_b, Some(42));
+    assert_eq!(
+        (pinned_pos, pinned_id, verdict),
+        (0, first_id, SessionVerdict::Pinned)
+    );
 }

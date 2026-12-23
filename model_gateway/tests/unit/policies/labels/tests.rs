@@ -1,6 +1,3 @@
-//! Grand Central worker `policy` labels. For single requests bound by the routing settings,
-//! the first registration decides the model's policy until its last worker leaves.
-
 use std::{sync::Arc, thread};
 
 use smg_grand_central::document::PolicySpec;
@@ -18,7 +15,6 @@ fn started(config: &RouterConfig) -> Arc<PolicyRegistry> {
     started_over(config).0
 }
 
-/// Start with stock stages, a label spec builder and the worker lists lent to the engine.
 fn started_over(config: &RouterConfig) -> (Arc<PolicyRegistry>, Arc<WorkerRegistry>) {
     let policies = Arc::new(PolicyRegistry::of_config(config));
     let workers = Arc::new(WorkerRegistry::new());
@@ -40,7 +36,6 @@ fn generation(policies: &PolicyRegistry) -> u64 {
     policies.engine().expect("an engine").spec().generation()
 }
 
-/// The name of the profile that places `model`'s single requests.
 fn placing(policies: &PolicyRegistry, model: &str) -> Option<String> {
     policies.placing_profile(model)
 }
@@ -49,7 +44,6 @@ fn labelled(policy: &str, model: &str) -> String {
     smg_grand_central::document::RoutingSettings::label_profile(policy, model)
 }
 
-/// A label can give one model its own profile without constructing a classic policy object.
 #[tokio::test]
 async fn the_first_registration_decides_a_models_policy_until_its_last_worker_leaves() {
     let policies = started(&round_robin());
@@ -63,7 +57,6 @@ async fn the_first_registration_decides_a_models_policy_until_its_last_worker_le
     );
     assert_eq!(placing(&policies, "qwen").as_deref(), Some("round_robin"));
     assert_eq!(generation(&policies), start + 1);
-    // A label is read in the spellings a classic registry reads it in.
     for spelling in ["cache_aware", "CacheAware", "CACHE_AWARE"] {
         assert_eq!(policies.label_places(MODEL, spelling), Some(true));
     }
@@ -86,7 +79,6 @@ async fn the_first_registration_decides_a_models_policy_until_its_last_worker_le
     assert_eq!(policies.classic_made_or_asked(), 0);
 }
 
-/// Missing and unknown labels still decide the model. Neither requires a new spec on leave.
 #[tokio::test]
 async fn a_registration_decides_with_no_label_and_with_one_that_builds_nothing() {
     let policies = started(&round_robin());
@@ -109,8 +101,6 @@ async fn a_registration_decides_with_no_label_and_with_one_that_builds_nothing()
     assert_eq!(generation(&policies), start, "no spec was put in force");
 }
 
-/// For exact model IDs a label matching the configured policy gets its own profile, as in
-/// classic registration with a separate object. Without an exact binding the main profile suffices.
 #[tokio::test]
 async fn a_label_of_the_settings_own_policy_gives_its_model_a_profile_of_its_own() {
     let policies = started(&round_robin());
@@ -140,8 +130,6 @@ async fn a_label_of_the_settings_own_policy_gives_its_model_a_profile_of_its_own
     assert_eq!(policies.classic_made_or_asked(), 0);
 }
 
-/// A `*` in the model ID prevents an exact binding. Refusal logs the reason once and lets
-/// registration proceed. The model stays decided until its last worker leaves.
 #[tokio::test]
 async fn a_refused_label_fails_alone_and_leaves_the_spec_in_force() {
     use crate::observability::logging::test_support::every_line;
@@ -184,7 +172,6 @@ async fn a_refused_label_fails_alone_and_leaves_the_spec_in_force() {
     assert_eq!(generation(&policies), start + 2);
 }
 
-/// The registry must refresh its cached text requirements after each label spec change.
 #[tokio::test]
 async fn the_text_questions_follow_each_spec_a_label_puts_in_force() {
     let policies = started(&round_robin());
@@ -197,8 +184,6 @@ async fn the_text_questions_follow_each_spec_a_label_puts_in_force() {
     assert!(!policies.any_policy_needs_request_text(None));
 }
 
-/// Without token IDs, the sticky override needs the body for the request ID even for a
-/// text-free policy. With the override off here, only the need for prompt text matters.
 #[tokio::test]
 async fn the_body_question_follows_each_spec_a_label_puts_in_force() {
     use crate::config::RoutingKeyOverrideConfig;
@@ -227,7 +212,6 @@ async fn the_body_question_follows_each_spec_a_label_puts_in_force() {
     }
 }
 
-/// Concurrent registrations for the same model serialize the policy decision.
 #[tokio::test]
 async fn registrations_of_one_model_at_once_put_one_spec_in_force() {
     let labels = ["cache_aware", "random", "power_of_two", "least_load"];
@@ -254,7 +238,6 @@ async fn registrations_of_one_model_at_once_put_one_spec_in_force() {
     );
 }
 
-/// This single gRPC router plans only prefill/decode pairs, leaving no single request to bind.
 #[tokio::test]
 async fn a_label_puts_no_spec_in_force_where_it_binds_nothing() {
     let mut config = RouterConfig::builder()
@@ -277,7 +260,6 @@ async fn a_label_puts_no_spec_in_force_where_it_binds_nothing() {
     assert_eq!(generation(&policies), start);
 }
 
-/// `label_places` still checks the supplied profile's name against the policy name.
 #[tokio::test]
 async fn beside_a_supplied_spec_no_label_is_read() {
     let supplied = PolicySpec::preset("least_load").expect("a stock preset");
@@ -298,7 +280,6 @@ async fn beside_a_supplied_spec_no_label_is_read() {
     assert_eq!(generation(&policies), start);
 }
 
-/// The classic registry has no engine to answer spec queries.
 #[tokio::test]
 async fn under_the_classic_policies_a_label_builds_its_policy_object() {
     let config = RouterConfig::builder()
@@ -311,8 +292,6 @@ async fn under_the_classic_policies_a_label_builds_its_policy_object() {
     assert_eq!(placing(&policies, MODEL), None);
 }
 
-/// Applying a label spec gives even unchanged served models a fresh cell for the first request
-/// to fill. A registration that applies no spec leaves their lists alone.
 #[tokio::test]
 async fn a_spec_a_label_puts_in_force_publishes_the_worker_lists_again() {
     use openai_protocol::worker::RuntimeType;
@@ -359,11 +338,9 @@ async fn a_spec_a_label_puts_in_force_publishes_the_worker_lists_again() {
     let same_list = Arc::ptr_eq(published.members(), now.members());
     assert!(same_list, "over the list it held");
     assert!(cell(STAYS).contains("values: 1,"), "{}", cell(STAYS));
-    // The shared empty list is never republished. Unserved requests use their own cell.
     assert!(cell(UNSERVED).contains("values: 0,"), "{}", cell(UNSERVED));
 }
 
-/// Grand Central must match the classic gateway's 404 `model_not_found` response.
 #[tokio::test]
 async fn a_model_no_worker_serves_is_not_found_before_and_behind_a_labels_spec() {
     use axum::http::StatusCode;
@@ -413,8 +390,6 @@ async fn a_model_no_worker_serves_is_not_found_before_and_behind_a_labels_spec()
     assert!(kept.contains("values: 0,"), "{kept}");
 }
 
-/// The engine must see the newly lent trees through the object it received at startup.
-/// The label's spec sizes them. A classic registry builds the model's trees at registration.
 #[tokio::test]
 async fn a_label_whose_spec_first_reads_sent_prefixes_lends_the_trees() {
     use openai_protocol::worker::RuntimeType;
@@ -465,7 +440,6 @@ async fn a_label_whose_spec_first_reads_sent_prefixes_lends_the_trees() {
     assert_eq!(held, [first.as_str()]);
 }
 
-/// Label changes reuse the owner and preserve a model's tree if its `index` entry is unchanged.
 #[tokio::test]
 async fn trees_the_start_lent_follow_each_spec_a_label_puts_in_force() {
     use crate::config::types::PolicyConfig;
@@ -497,8 +471,6 @@ async fn trees_the_start_lent_follow_each_spec_a_label_puts_in_force() {
     assert!(Arc::ptr_eq(&trees.token_tree(MODEL), &tree));
 }
 
-/// Specs from these settings share a block size, so this tree keeps its pages and prompt
-/// even while the spec without the label reads no sent prefixes.
 #[tokio::test]
 async fn trees_a_label_lent_stand_while_the_label_leaves_and_comes_again() {
     let policies = started(&round_robin());
@@ -529,7 +501,6 @@ async fn trees_a_label_lent_stand_while_the_label_leaves_and_comes_again() {
     assert_eq!(again.total_token_size(), 64, "with its prompt");
 }
 
-/// Trees follow the proposed document before apply. A refusal must restore the previous sizing.
 /// The engine requires a strictly higher generation.
 #[tokio::test]
 async fn a_refused_apply_puts_the_trees_back_under_the_document_they_followed() {
@@ -571,8 +542,7 @@ async fn a_refused_apply_puts_the_trees_back_under_the_document_they_followed() 
     );
 }
 
-/// As in classic selection, single-request metrics and traces use the policy name. Using
-/// the profile name would add per-model values to the selection metric's `policy` label.
+/// Using the profile name would add per-model values to the selection metric's `policy` label.
 #[tokio::test]
 async fn a_labelled_models_request_is_counted_and_traced_under_its_labels_policy() {
     use openai_protocol::worker::RuntimeType;

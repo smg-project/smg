@@ -1,0 +1,48 @@
+shows: Under a controller, with an allowed override, a request that names another profile is decided by it, a request that names none by the binding's own, and a request that names no profile of the spec is refused with 400 unknown_policy_profile.
+
+not_under:
+  - file: not-under-locked.yaml
+    why: A locked binding ignores the name a request states, so its own profile takes the named requests in turn and the unknown name is not refused.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # The first two sends carry a key that `b` owns on the ring: point 0 of a
+  # worker stands at the hash of `<address>#0`. Only `ring` reads the key.
+  - send:
+      as: named
+      count: 4
+      headers: { x-smg-policy-profile: ring, x-conv: "${b}#0" }
+  - send: { as: bare, count: 4, headers: { x-conv: "${b}#0" } }
+  - send: { as: unknown, count: 2, headers: { x-smg-policy-profile: missing } }
+
+expect:
+  # A name left unread would take both workers in turn.
+  - answers: { of: named, status: 200, worker: { b: 4 } }
+  # A name read for every request would send these four to `b` as well.
+  - answers: { of: bare, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  # As with no controller: no retry hint, since the same name is declined
+  # again, and no worker is tried.
+  - answers:
+      of: unknown
+      status: 400
+      code: unknown_policy_profile
+      headers:
+        retry-after: { present: false }
+      attempts: 0
+  - received: { a: 2, b: 6 }
+  # Every placement is the controller's answer.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 8

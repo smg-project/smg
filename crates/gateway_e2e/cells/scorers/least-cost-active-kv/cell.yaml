@@ -1,5 +1,9 @@
 shows: Under least-cost with the term load.active_kv_permille alone, the gateway sends every request to the worker with the lower active KV usage, not the lower total.
 
+not_under:
+  - file: not-under-total-kv.yaml
+    why: Total KV usage picks b (0.6) instead of a (0.9).
+
 gateway:
   # One runtime thread: no scrape or pick runs between the engine's restating
   # of the load limit and its storing of the loads that placement reads.

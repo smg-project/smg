@@ -1,8 +1,25 @@
 # Notes on the engine
 
-`src/engine.rs` runs any table: its module doc says what the engine is and how it accounts for every
-byte. These are the decisions it makes for every format, the questions it leaves open, and how the
-prompt decides where an output starts.
+`src/engine.rs` runs any table. These are how it accounts for every byte, the decisions it makes for
+every format, the questions it leaves open, and how the prompt decides where an output starts.
+
+## Where each byte goes
+
+Every byte of the output lands in exactly one event:
+
+- a terminal that moves the engine, and one the table ignores: `Dropped { Wrapper }`;
+- the whitespace between a call and the terminal that closes it: `Dropped { Wrapper }`, except
+  between two runs of other text there, where it is the model's and leaves in the second run's
+  `Malformed` event;
+- any other text there: `Malformed`, run by run, so where the chunks were cut changes nothing;
+- the whitespace a content stay begins with: `Dropped { Whitespace }` when no text follows it in the
+  stay, unless the table keeps the state's text as written;
+- the rest: content, reasoning, or the call's events, except the text of a state the template
+  discards (`Dropped { Wrapper }`) and the whitespace at the ends of a stay the table trims
+  (`Dropped { Whitespace }`), both [below](#what-a-table-read-from-a-response-template-adds).
+
+Under a JSON answer (`Engine::reads_json_answer`) a terminal inside one of the answer's strings is the
+answer's text, not a marker.
 
 ## The engine
 
@@ -169,7 +186,10 @@ is a later step).
 - A table can say that the template discards the text of a state (`Format::framing`): Hugging
   Face's null sink, the space around a response template's fields. Every byte of text there, a
   terminal with no row from the state and what the scanner held at the end included, is
-  `Dropped { Wrapper }` at every finish; the state's rows still move the engine.
+  `Dropped { Wrapper }` at every finish—except after the first unquoted stop under
+  `Engine::past_the_end`, where framing text becomes `Content`; on valid tokenized streams with
+  `Engine::with_explicit_stop_ranges`, only ranges passed to `Engine::note_stop_range` mark that
+  stop (otherwise `Format::stop_tokens` text does), and the state's rows still move the engine.
 - A terminal with no row from the state is the state's text, as the model wrote it (dropped where
   the template discards the state's text). Where that text is the table's own content, a
   `Malformed { MarkerOutOfPlace }` event of no bytes stands before it, so a reader counts a frame

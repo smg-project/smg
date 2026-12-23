@@ -1,7 +1,3 @@
-//! Use the full app so the handler watches for preemption of non-streamed Responses loops.
-//! Here the bulk loop may be preempted during its first model call. After its first tool runs,
-//! the higher-priority request must wait if the loop still holds the only slot.
-
 use std::{sync::Arc, time::Duration};
 
 use axum::{
@@ -10,7 +6,7 @@ use axum::{
     response::Response,
     Router,
 };
-use openai_protocol::model_card::ModelCard;
+use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
 use serde_json::{json, Value};
 use smg_grand_central::document::PolicySpec;
 use smg_test_harness::{
@@ -18,6 +14,7 @@ use smg_test_harness::{
         grpc_router, grpc_router_config, grpc_test_context_with_tokenizer, grpc_worker,
     },
     held_worker::HeldWorker,
+    metrics_capture::{render_after, sample},
     mock_mcp_server::MockMCPServer,
     scripted_tokenizer::ScriptedTokenizer,
     test_app::create_test_app_with_context,
@@ -31,10 +28,8 @@ const MODEL: &str = "responses-tool-loop-put-out-model";
 
 const TOOL_CALL: &str = r#"<tool_call>{"name":"brave_web_search","arguments":{"query":"Rust release notes"}}</tool_call>"#;
 
-/// Holding the first token keeps each model call in flight.
 const HELD: Duration = Duration::from_millis(700);
 
-/// The longest a case waits for a state that another task reaches.
 const BOUND: Duration = Duration::from_secs(20);
 
 struct Gateway {
@@ -50,14 +45,16 @@ impl Drop for Gateway {
     }
 }
 
-/// With the sole `sent.requests` slot full, priorities 0 through 200 may preempt a lower queue's
-/// preemptible request. The scripted model calls the hosted tool once before answering.
+async fn gateway() -> Gateway {
+    gateway_with_timeout(60_000).await
+}
+
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
     reason = "test helper: failures should panic; the in-process worker is aborted with the gateway"
 )]
-async fn gateway() -> Gateway {
+async fn gateway_with_timeout(timeout_ms: u64) -> Gateway {
     let tool = MockMCPServer::start().await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -76,9 +73,9 @@ async fn gateway() -> Gateway {
                 "mode": "enforce",
                 "retry_after_s": { "min": 3, "max": 3 },
                 "queues": [
-                    { "priority": 200, "size": 2, "timeout_ms": 60_000,
+                    { "priority": 200, "size": 2, "timeout_ms": timeout_ms,
                       "can_preempt": true },
-                    { "priority": -1, "size": 2, "timeout_ms": 60_000,
+                    { "priority": -1, "size": 2, "timeout_ms": timeout_ms,
                       "preemptible": "before_first_byte" },
                 ],
             },
@@ -147,8 +144,8 @@ fn tool_loop(class: Option<&str>) -> Request<Body> {
     post("/v1/responses", class, &body)
 }
 
-/// A completion skips the chat template. A second loop's first prompt would overwrite the scripted
-/// tokenizer's shared tool-result count during the first loop's model call.
+/// A completion skips the chat template. A second loop's first prompt would clear the scripted
+/// tokenizer's shared final-answer flag during the first loop's model call.
 fn completion() -> Request<Body> {
     let body = json!({ "model": MODEL, "prompt": "What is new in Rust?", "max_tokens": 16 });
     post("/v1/completions", None, &body)
@@ -167,28 +164,131 @@ async fn read(answer: Response) -> (StatusCode, Option<String>, Option<String>, 
     (status, preempted, retry, body)
 }
 
-#[tokio::test]
+#[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "test: the two requests run beside each other"
 )]
-async fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
-    let gateway = gateway().await;
-    let victim = tokio::spawn(gateway.app.clone().oneshot(tool_loop(Some("bulk"))));
-    let placed = || gateway.worker.load() == 1;
-    wait_until("the loop's first model call is in flight", BOUND, placed).await;
-    let arrival = tokio::spawn(gateway.app.clone().oneshot(tool_loop(None)));
+fn a_tool_loop_put_out_ahead_of_its_first_tool_runs_no_tool() {
+    let rendered = render_after(|| async {
+        let gateway = gateway().await;
+        let victim = tokio::spawn(gateway.app.clone().oneshot(tool_loop(Some("bulk"))));
+        let placed = || gateway.worker.load() == 1;
+        wait_until("the loop's first model call is in flight", BOUND, placed).await;
+        let arrival = tokio::spawn(gateway.app.clone().oneshot(tool_loop(None)));
 
-    let (status, preempted, retry, body) = read(victim.await.unwrap().unwrap()).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], "policy_preempted", "{body}");
-    assert_eq!(preempted.as_deref(), Some("true"));
-    assert_eq!(retry.as_deref(), Some("1"));
+        let (status, preempted, retry, body) = read(victim.await.unwrap().unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "policy_preempted", "{body}");
+        assert_eq!(preempted.as_deref(), Some("true"));
+        assert_eq!(retry.as_deref(), Some("1"));
 
-    let (status, _, _, body) = read(arrival.await.unwrap().unwrap()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let calls = gateway.tool.call_count();
-    assert_eq!(calls, 1, "the arrival's loop alone ran a tool");
+        let (status, _, _, body) = read(arrival.await.unwrap().unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let calls = gateway.tool.call_count();
+        assert_eq!(calls, 1, "the arrival's loop alone ran a tool");
+    });
+
+    let rows: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{rendered}");
+    let model_label = format!(r#"model="{MODEL}""#);
+    for expected in [
+        r#"router_type="grpc""#,
+        r#"backend_type="regular""#,
+        r#"connection_mode="grpc""#,
+        model_label.as_str(),
+        r#"endpoint="responses""#,
+        r#"error_type="unavailable""#,
+        r#"reason="overload_shed""#,
+    ] {
+        assert!(
+            rows[0].contains(expected),
+            "missing {expected} in {}",
+            rows[0]
+        );
+    }
+    assert!(rows[0].ends_with(" 1"), "{}", rows[0]);
+
+    let requests: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_router_requests_total{")
+                && line.contains(r#"endpoint="responses""#)
+        })
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}\n{rendered}");
+    assert!(requests[0].ends_with(" 2"), "{}", requests[0]);
+
+    assert_eq!(
+        sample(
+            &rendered,
+            "smg_router_request_duration_seconds",
+            "count",
+            &[r#"endpoint="responses""#],
+        ),
+        Some(1.0),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn a_non_preemption_responses_error_records_router_error_and_no_duration() {
+    let rendered = render_after(|| async {
+        let gateway = gateway_with_timeout(5).await;
+        gateway.worker.set_status(WorkerStatus::NotReady);
+        let answer = gateway.app.clone().oneshot(tool_loop(None)).await.unwrap();
+        let (status, preempted, _, body) = read(answer).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+        assert_eq!(body["error"]["code"], "policy_hold_timeout", "{body}");
+        assert_eq!(preempted, None);
+    });
+
+    let rows: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}\n{rendered}");
+    let model_label = format!(r#"model="{MODEL}""#);
+    for expected in [
+        r#"router_type="grpc""#,
+        r#"backend_type="regular""#,
+        r#"connection_mode="grpc""#,
+        model_label.as_str(),
+        r#"endpoint="responses""#,
+        r#"error_type="rate_limit_error""#,
+        r#"reason="overload_shed""#,
+    ] {
+        assert!(
+            rows[0].contains(expected),
+            "missing {expected} in {}",
+            rows[0]
+        );
+    }
+    assert!(rows[0].ends_with(" 1"), "{}", rows[0]);
+
+    let requests: Vec<&str> = rendered
+        .lines()
+        .filter(|line| {
+            line.starts_with("smg_router_requests_total{")
+                && line.contains(r#"endpoint="responses""#)
+        })
+        .collect();
+    assert_eq!(requests.len(), 1, "{requests:?}\n{rendered}");
+    assert!(requests[0].ends_with(" 1"), "{}", requests[0]);
+
+    assert_eq!(
+        sample(
+            &rendered,
+            "smg_router_request_duration_seconds",
+            "count",
+            &[r#"endpoint="responses""#],
+        ),
+        None,
+        "{rendered}"
+    );
 }
 
 #[tokio::test]

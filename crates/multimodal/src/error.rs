@@ -22,13 +22,9 @@ pub enum TransformError {
     #[error("Shape error: {0}")]
     ShapeError(String),
 
-    /// The storage of a media buffer (a processor's output, decoded audio or a
-    /// resampler's buffer) could not be reserved: the allocator refused it, or
-    /// its size passes what a `Vec` can hold. It prints as a `ShapeError` does.
     #[error("Shape error: {0}")]
     ReserveRefused(String),
 
-    /// A managed caller could not admit this allocation in its CPU budget.
     #[error("{0}")]
     CpuBudgetExhausted(String),
 
@@ -47,7 +43,6 @@ pub enum TransformError {
 }
 
 impl TransformError {
-    /// Refuses a batch with no item: `Err(EmptyBatch)`.
     pub(crate) fn if_empty<T>(batch: &[T]) -> Result<(), Self> {
         if batch.is_empty() {
             return Err(Self::EmptyBatch);
@@ -87,9 +82,6 @@ pub enum MediaConnectorError {
     InvalidUrl(String),
     #[error("media domain '{0}' is not in the allow list")]
     DisallowedDomain(String),
-    /// The host names or resolves to an address media is not fetched from
-    /// (loopback, link-local, private, shared address space, unspecified,
-    /// multicast, broadcast) and private media hosts are not allowed.
     #[error(
         "media host '{host}' resolves to {address}, a {class} address, which media is not \
          fetched from unless private media hosts are allowed"
@@ -105,8 +97,6 @@ pub enum MediaConnectorError {
         #[source]
         source: std::io::Error,
     },
-    /// A redirect to a target the host policy refuses, or that is no media
-    /// URL; `reason` is the refusal in the policy's words.
     #[error("the fetch of {url} was redirected to {target}, which is refused: {reason}")]
     DisallowedRedirect {
         url: String,
@@ -119,8 +109,6 @@ pub enum MediaConnectorError {
     DisallowedLocalPath(String),
     #[error("HTTP error while fetching media: {0}")]
     Http(#[from] reqwest::Error),
-    /// The local file the request names could not be read: the request's
-    /// own (see [`MediaFault::Client`]).
     #[error("I/O error while reading media: {0}")]
     Io(#[source] std::io::Error),
     #[error("base64 decode error: {0}")]
@@ -129,14 +117,8 @@ pub enum MediaConnectorError {
     DataUrl(String),
     #[error("{media} input payload exceeds the maximum size of {limit} bytes")]
     PayloadTooLarge { media: &'static str, limit: usize },
-    /// The caller's shared allowance cannot hold the next media buffer.
     #[error("{0}")]
     InputBudgetExhausted(String),
-    /// The bytes the media would decode to are over the cap `knob` sets
-    /// (`SMG_VIDEO_MAX_DECODED_BYTES`, `SMG_AUDIO_MAX_DECODED_BYTES`): a size
-    /// refusal, the request's own
-    /// ([`MediaFault::Client`]), told apart from a fetch failure by its code
-    /// ([`MediaErrorCode::TooLarge`]).
     #[error("decoded {media} payload would be {bytes} bytes, exceeding {knob}={limit}")]
     DecodedTooLarge {
         media: &'static str,
@@ -144,18 +126,10 @@ pub enum MediaConnectorError {
         limit: usize,
         knob: &'static str,
     },
-    /// The pixel tensors the request's images would put on the wire are
-    /// longer than one gRPC message carries (its four-byte length prefix): a
-    /// size refusal, the request's own ([`MediaFault::Client`],
-    /// [`MediaErrorCode::TooLarge`]), answered by fewer or smaller images.
     #[error(
         "the request's images would be {bytes} bytes of pixel tensors on the wire, over the {limit}-byte message cap; send fewer or smaller images"
     )]
     PixelsOverWireCap { bytes: usize, limit: usize },
-    /// The list of a video's picks would be longer than the decoder's
-    /// process can be given in one argument: a size refusal, the request's
-    /// own ([`MediaFault::Client`], [`MediaErrorCode::TooLarge`]), answered
-    /// by another sampling rate or a shorter clip.
     #[error(
         "the clip's {picks} picks at this sampling rate need a frame list of {bytes} bytes, over the decoder's bound of {limit}; use another rate or a shorter clip"
     )]
@@ -166,17 +140,12 @@ pub enum MediaConnectorError {
     },
     #[error("media decode task failed: {0}")]
     Blocking(#[from] tokio::task::JoinError),
-    /// This process's own I/O after the bytes arrived: the scratch file a
-    /// decoder reads from, the pipe of the decoder process it runs, the
-    /// storage of its decoded samples (see [`MediaFault::Internal`]); never
-    /// the request's or the media host's.
+    /// This process's own I/O after the bytes arrived (scratch file, decoder pipe, decoded sample
+    /// storage); never the request's or the media host's.
     #[error("I/O error while decoding media: {0}")]
     DecodeIo(#[source] std::io::Error),
-    /// A decoder this process cannot run: not installed, not executable, or
-    /// a backend this build does not have. This process's own (see
-    /// [`MediaFault::Internal`]), whatever clip the request sent; and a
-    /// verdict on nothing: as the fallback of a decoder that did run, it
-    /// leaves that decoder's verdict standing (see [`Self::fallback_failed`]).
+    /// As the fallback of a decoder that did run, it leaves that decoder's verdict standing (see
+    /// [`Self::fallback_failed`]).
     #[error("media decoder unavailable: {0}")]
     DecoderUnavailable(#[source] std::io::Error),
     #[error("image decode error: {0}")]
@@ -201,71 +170,25 @@ pub enum MultiModalError {
     Validation(String),
 }
 
-/// Whose fault a [`MediaConnectorError`] is: it decides how the request is
-/// answered and whether the process that fetched is at fault at all.
+/// Whose fault a [`MediaConnectorError`] is (the client's, a passing one, or this process's), which
+/// decides how the request is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaFault {
-    /// The request's own: a URL that cannot be parsed or is not allowed (by
-    /// name, by the address it leads to, or by where it redirects), a host
-    /// that cannot be resolved or refuses the connection, a host that
-    /// answers 4xx, a local file the request names that cannot be read, a
-    /// payload that is not the media it claims to be or is too large, a
-    /// media parameter out of range. The host's reachability is judged from
-    /// this side: a resolver, proxy or trust store that is broken here makes
-    /// every fetch look like the request's fault, so such a worker stays in
-    /// rotation and each refusal is logged with its fault and the connector's
-    /// words; charging it to the worker would let any client's URL open the
-    /// worker's breaker.
+    /// A broken resolver, proxy or trust store here makes every fetch look like the request's
+    /// fault; charging it to the worker would let any client's URL open the worker's breaker.
     Client,
-    /// The media host's, for now: a fetch that ran out of its budget, a 5xx
-    /// answer, a transfer that broke while the body arrived. Answered as the
-    /// host's trouble (a 502 under the media's code, where the request's own
-    /// is a 400), so a client can tell what to retry from what to fix; it
-    /// says as little about the process that fetched as [`Self::Client`].
     Transient,
-    /// This process's: a decode task that panicked or was cancelled, a
-    /// scratch file or a decoder process that failed on this side (a
-    /// temporary directory that is full or not writable, a pipe that broke),
-    /// a decoder this side cannot start (not installed, not executable, a
-    /// backend this build does not have), unless it was the fallback of a
-    /// decoder that did run: that decoder's verdict on the clip stands.
     Internal,
 }
 
-/// How the public API names a failure of the request's media: the `code` of
-/// the error envelope the client is answered with, next to whose fault the
-/// failure is ([`MediaFault`]). A failure of this process's own
-/// ([`MediaFault::Internal`]) is answered as a server error and names no
-/// media code.
+/// A failure of this process's own ([`MediaFault::Internal`]) is answered as a server error and
+/// names no media code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaErrorCode {
-    /// `invalid_multimodal_request`: the request's media is refused as the
-    /// request sent it, under the code the media stage already answers a
-    /// modality the model does not take: a data URL that is malformed or not
-    /// base64, a payload that is not the media it claims to be, a URL that
-    /// does not parse or names no host, a host the policy refuses by name or
-    /// by the address it resolves to, a local path outside the allow list, a
-    /// media parameter out of range (`fps`, `max_long_side_pixel`), a decode
-    /// over the work bound (`SMG_VIDEO_MAX_DECODE_PIXELS`) or over the
-    /// decoder's time budget. Not a host's trouble: the request itself is
-    /// what to fix; a video's message says what fits (a shorter clip, a
-    /// smaller frame budget). How long a decode takes also depends on this
-    /// side's load, so the code is not a promise that a retry can never help.
     InvalidRequest,
-    /// `media_fetch_failed`: a fetch or read that was attempted failed: a
-    /// host that cannot be resolved or does not deliver within the fetch
-    /// budget, an origin that refuses or fails, a transfer that broke, a
-    /// redirect the policy refuses or too many of them, a local file the
-    /// request names that could not be read.
     FetchFailed,
-    /// `media_too_large`: the media is over a size cap: its input bytes
-    /// ([`MediaConnectorError::PayloadTooLarge`]), the bytes it would decode
-    /// to ([`MediaConnectorError::DecodedTooLarge`]: a video's frames, an
-    /// audio clip's samples), the frame list a video's picks would need
-    /// ([`MediaConnectorError::FrameListTooLong`]), or the image decoder's
-    /// own limits. A bound on decode work rather than on size
-    /// (`SMG_VIDEO_MAX_DECODE_PIXELS`) is not one: a clip over it is refused
-    /// as sent, `invalid_multimodal_request`.
+    /// A bound on decode work (`SMG_VIDEO_MAX_DECODE_PIXELS`) is not a size cap: a clip over it is
+    /// `invalid_multimodal_request`.
     TooLarge,
 }
 
@@ -288,15 +211,7 @@ impl MediaErrorCode {
 }
 
 impl MediaConnectorError {
-    /// How the public API names this error; see [`MediaErrorCode`]. A size
-    /// refusal is told apart from every other failure of the media, so a
-    /// client can tell what to shrink from what to re-host; media refused as
-    /// the request sent it (a malformed reference or payload, a host the
-    /// policy refuses, a parameter out of range) is told apart from a fetch
-    /// that was attempted and failed, so a client can tell what to fix in
-    /// the request from what to retry. A failure of this process's own
-    /// ([`MediaFault::Internal`]) is answered with no media code; its value
-    /// here is not read.
+    /// How the public API names this error; see [`MediaErrorCode`].
     pub fn code(&self) -> MediaErrorCode {
         match self {
             Self::PixelBudgetExceeded { .. }
@@ -333,11 +248,7 @@ impl MediaConnectorError {
         }
     }
 
-    /// Whose fault this error is; see [`MediaFault`]. An I/O error is judged
-    /// by where it happened, never by its kind: on the local file the request
-    /// names it is the request's ([`Self::Io`]), on this process's scratch
-    /// file or decoder process it is this process's ([`Self::DecodeIo`]), as
-    /// is a decoder this process cannot start ([`Self::DecoderUnavailable`]).
+    /// An I/O error is judged by where it happened, never by its kind.
     pub fn fault(&self) -> MediaFault {
         match self {
             Self::Http(http) => http_fault(http),
@@ -373,9 +284,8 @@ impl MediaConnectorError {
         }
     }
 
-    /// The error of a decoder this process cannot run, in the operator's
-    /// words: not installed, not executable, or a backend this build does
-    /// not have ([`Self::DecoderUnavailable`]).
+    /// Builds [`Self::DecoderUnavailable`] for a decoder this process cannot run, with `message`
+    /// saying why.
     pub fn decoder_unavailable(message: String) -> Self {
         Self::DecoderUnavailable(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -383,19 +293,8 @@ impl MediaConnectorError {
         ))
     }
 
-    /// The error of a decode whose fallback failed too, with both decoders'
-    /// words in `message`; `media` builds the error for the media's fault
-    /// ([`Self::VideoDecode`], [`Self::AudioDecode`]). The decoder that
-    /// judged the clip last decides whose fault the failure is: the
-    /// fallback's, unless the fallback could not start
-    /// ([`Self::DecoderUnavailable`]) and judged nothing, in which case the
-    /// first decoder's verdict stands. A verdict of this process's own I/O or
-    /// task keeps the error this process's ([`Self::DecodeIo`]); two decoders
-    /// that could not start leave it unavailable, so a decode that runs this
-    /// one as its fallback reads it the same way. A verdict that refused the
-    /// clip for its size ([`Self::DecodedTooLarge`], [`Self::FrameListTooLong`])
-    /// stands as it is: it names the cap itself, and the words of the decoder
-    /// that ran before it add nothing a client can act on.
+    /// The decoder that judged the clip last decides the fault: the fallback's, unless it could not
+    /// start, then the first's; a size refusal stands as it is.
     pub fn fallback_failed(
         first: Self,
         fallback: Self,
@@ -420,11 +319,6 @@ impl MediaConnectorError {
     }
 }
 
-/// Whose fault an HTTP fetch error is. A host that answered is judged by its
-/// status; one that did not answer in time is the host's for now; one that
-/// cannot be resolved or refuses the connection, and a redirect that leads
-/// nowhere, are the request's; a transfer that broke before the last byte is
-/// the host's.
 fn http_fault(error: &reqwest::Error) -> MediaFault {
     if let Some(status) = error.status() {
         return if status.is_server_error() {
@@ -448,8 +342,6 @@ fn http_fault(error: &reqwest::Error) -> MediaFault {
 mod tests {
     use super::*;
 
-    /// A reference the request got wrong, media that is not what it claims
-    /// to be, a payload over the cap: the request's own fault.
     #[test]
     fn a_fault_of_the_request_is_the_clients() {
         for error in [
@@ -503,11 +395,6 @@ mod tests {
         }
     }
 
-    /// A size refusal has a code of its own, whatever stage refused: the
-    /// input bytes, the bytes the clip would decode to, the frame list its
-    /// picks would need, the image decoder's limits. Every other failure of
-    /// the media is a fetch failure to the client, and the codes spell and
-    /// parse the same.
     #[test]
     fn a_size_refusal_has_its_own_code() {
         for error in [
@@ -566,13 +453,6 @@ mod tests {
         assert_eq!(MediaErrorCode::parse("media_ref_too_large"), None);
     }
 
-    /// Media refused as the request sent it (a malformed data URL or
-    /// payload, a reference that does not parse or names a host the policy
-    /// refuses, a media parameter out of range) is the request's own fault
-    /// under the media stage's `invalid_multimodal_request`, apart from a
-    /// fetch or read that was attempted and failed (`media_fetch_failed`),
-    /// so a client can tell what to fix in the request from what to retry
-    /// or re-host.
     #[test]
     fn media_refused_as_sent_has_the_media_stages_code() {
         for error in [
@@ -650,7 +530,6 @@ mod tests {
         );
     }
 
-    /// A decode task that never answers is this process's fault.
     #[tokio::test]
     #[expect(
         clippy::disallowed_methods,
@@ -666,10 +545,6 @@ mod tests {
         );
     }
 
-    /// An I/O error is judged by where it happened, not by its kind: on this
-    /// process's scratch file or decoder process it is this process's fault,
-    /// on the local file the request names it is the request's, whatever the
-    /// kind.
     #[test]
     fn io_is_classified_by_where_it_failed_not_by_its_kind() {
         for kind in [
@@ -696,12 +571,6 @@ mod tests {
         }
     }
 
-    /// A decode whose fallback failed too is judged by the decoder that
-    /// judged the clip last: the fallback, or the first decoder when the
-    /// fallback could not start and judged nothing. A verdict of this
-    /// process's own I/O keeps the error this process's; two decoders that
-    /// could not start leave it unavailable, which a decode that ran them as
-    /// its fallback reads the same way. The same for video and audio.
     #[test]
     fn a_fallback_that_could_not_start_leaves_the_first_decoders_verdict() {
         use std::io::{Error, ErrorKind};
@@ -718,19 +587,15 @@ mod tests {
             MediaConnectorError::VideoDecode as fn(String) -> MediaConnectorError,
             MediaConnectorError::AudioDecode,
         ] {
-            // The fallback ran and judged the clip: its verdict, whatever the
-            // first decoder's failure was.
             let theirs = compose(scratch(), bad_clip(), media);
             assert_eq!(theirs.fault(), MediaFault::Client, "{theirs}");
             assert!(theirs.to_string().contains(&message()), "{theirs}");
-            // The fallback failed on this side: this process's.
             let ours = compose(bad_clip(), scratch(), media);
             assert!(
                 matches!(&ours, MediaConnectorError::DecodeIo(io) if io.kind() == ErrorKind::Other),
                 "{ours}"
             );
             assert_eq!(ours.fault(), MediaFault::Internal);
-            // The fallback could not start: the first decoder's verdict.
             let judged_by_first = compose(bad_clip(), unavailable(), media);
             assert_eq!(
                 judged_by_first.fault(),
@@ -747,8 +612,6 @@ mod tests {
                 "{first_was_ours}"
             );
             assert_eq!(first_was_ours.fault(), MediaFault::Internal);
-            // Neither could start: unavailable, so a decode that ran them as
-            // its fallback is judged by its own first decoder.
             let neither = compose(unavailable(), unavailable(), media);
             assert!(
                 matches!(&neither, MediaConnectorError::DecoderUnavailable(io) if io.kind() == ErrorKind::Unsupported),
@@ -757,7 +620,6 @@ mod tests {
             assert_eq!(neither.fault(), MediaFault::Internal);
             let outer = compose(bad_clip(), neither, media);
             assert_eq!(outer.fault(), MediaFault::Client, "{outer}");
-            // The fallback refused the clip for its size: that refusal, typed.
             let too_large = || MediaConnectorError::DecodedTooLarge {
                 media: "video RGB",
                 bytes: 2_208_384_000,
@@ -770,8 +632,6 @@ mod tests {
                 "{refused}"
             );
             assert_eq!(refused.code(), MediaErrorCode::TooLarge);
-            // So does a frame list past the decoder's bound: the fallback's
-            // refusal keeps its code through the first decoder's failure.
             let list_too_long = || MediaConnectorError::FrameListTooLong {
                 picks: 40_001,
                 bytes: 552_613,

@@ -1,5 +1,3 @@
-//! The character tokenizer of the streaming tests and the stream benchmark.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use llm_tokenizer::{
@@ -7,22 +5,17 @@ use llm_tokenizer::{
     SpecialTokens,
 };
 
-/// A tokenizer whose tokens are characters (`id = char as u32`): the
-/// streaming tests' and the stream benchmark's, so an engine stream scripted
-/// as text decodes with no model's vocabulary behind it.
+/// A tokenizer whose tokens are characters (`id = char as u32`), so an engine stream scripted as
+/// text decodes with no model's vocabulary.
 #[derive(Default)]
 pub(crate) struct CharacterTokenizer {
     special_tokens: SpecialTokens,
-    /// How many times the eager decode step ran (a test reads it).
     pub(crate) eager_steps: AtomicUsize,
-    /// The ids `eos_token_ids` reports (none by default).
     eos: Vec<u32>,
 }
 
 impl CharacterTokenizer {
-    /// A tokenizer whose EOS ids are `eos`: the gateway's stop decoder takes
-    /// them as stops, as it does a model's. The tests' constructor: the
-    /// benchmark decodes with no stop, so the integration build leaves it out.
+    /// Test-only: the benchmark decodes with no stop, so the integration build leaves it out.
     #[cfg(test)]
     pub(crate) fn with_eos(eos: Vec<u32>) -> Self {
         Self {

@@ -1,9 +1,9 @@
 # A rate limit in a policy spec: a design
 
 [The target design](design-target-spec.md#rate-limits) proposes tenant overrides and a separate budget for requests without a tenant.
-Today a request with no tenant passes a per-tenant limit uncounted.
+Requests with no tenant share one fallback budget of the limit's default amounts, and tenants past 65,536 share another.
 
-**Status: pieces 1 to 11, 13 and 17 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
+**Status: pieces 1 to 11, 13, 17 and 18 of the [build order](#build-order) are built, pieces 12, 14 and 16 in part, and piece 15 is not.
 Built: a limit counts, refuses and trues up, in a host's own process and under a controller.
 A host's own process and a controller each keep a budget for each kind of token.
 A host's own process charges a single request's cached part by estimate, and the wire carries a refusal's amount.
@@ -54,7 +54,7 @@ No flag is new.
 |---|---|---|
 | 1 | A limit sets its scope with `shared`, its amounts per minute and its `mode`. | As [The spec](#the-spec) lists them. |
 | 2 | The defaults are `shared: false` and `mode: count-only`. | A limit can be tried beside a hold that already enforces. |
-| 3 | Three bounds: four limits an admission, an amount from 1 to 4294967295, and 65,536 tenants a limit. [Cost](#cost) has a host's sum. | These. Past the last, a new tenant passes that limit uncounted. The other roads: one shared counter, dropping the idlest, or one bound for a host's limits together. |
+| 3 | Three bounds: four limits an admission, an amount from 1 to 4294967295, and 65,536 tenants a limit. [Cost](#cost) has a host's sum. | These. Past the last, new tenants share one fallback budget of the limit's default amounts. |
 | 4 | A use for the kept name `admission-limit`: the engine's refusal under the reason `FlowLimit`. | Yes. Main keeps the name since the admission step's first piece, so no kept name is new. No spec that validates today is refused. |
 | 5 | A meaning for a retry hint of zero, under that name alone: no retry helps. | Yes. The gateway then sends no `Retry-After`. |
 | 6 | The HTTP response defaults to 429 with `Retry-After` and the code `policy_rate_limit_exceeded`. | Yes. |
@@ -164,6 +164,7 @@ To preserve counters on reload, change the spelling without renaming the admissi
 | `input_tokens_per_minute` | The budget in input tokens, cached or not. | 1 to 4294967295. | Unset: that kind has no budget of its own |
 | `burst_s` | The seconds of each amount that a counter holds, which bounds a burst. | 1 to 60. | 60: a minute's amount |
 | `mode` | `count-only` judges and counts. `enforce` also refuses. | The two words. | `count-only` |
+| `tenants` | Amounts of their own for named tenants, by tenant id. | At most 65536 entries, each overriding one amount of the limit at least. | None |
 
 - A limit may state requests, tokens or both, in the gateway limiter's own two words.
   The admission's `share` serves a budget as it serves each worker's ceiling.
@@ -190,7 +191,12 @@ To preserve counters on reload, change the spelling without renaming the admissi
 - **No public field is re-typed.**
   `load_limits` defaults to empty, and a `scheduler` is written only beside a load limit.
 
-- **A tenant's own amount is written with bindings.**
+- **A tenant's own amounts are written under the limit's `tenants`.**
+  It goes amount by amount: the entry's where it states one, and the limit's own where it states none.
+  An entry may state only amounts that its limit states: to override an amount for a tenant, state that amount on the limit itself.
+  The spec lists each such tenant under its top-level `tenants`, as it lists one that a binding names.
+
+- **A tenant's budget apart is written with bindings.**
   A binding with [`match.tenant`](policy-spec.md#the-tenant-and-the-priority-band) names another admission, and two admissions are two budgets.
 
 - **An admission with no load limit keeps no order.**
@@ -204,8 +210,10 @@ The validator refuses these, each by its path:
 | `admissions.NAME.rate_limits` | A fifth limit. |
 | `admissions.NAME.rate_limits[N]` | A limit that states no amount. |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. |
-| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount times a `share` written as a number is under 1. |
+| `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME.rate_limits[N].burst_s` | 0, or a number over 60. A fraction is refused at the same path, where the document is read. |
+| `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
+| `admissions.NAME.rate_limits[N].tenants.ID` | An entry that states no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |
 | `admissions.NAME.scheduler` | A scheduler with no load limit: it holds requests for one. |
 
@@ -253,7 +261,7 @@ Its answers may hold 400,000 tokens.
 
 - **One counter for each limit and key.**
   The key is a tenant's fingerprint, or the admission itself.
-  A request that states no tenant passes a limit by tenant uncounted.
+  Requests that state no tenant share one fallback counter of the limit's default amounts, and new tenants past 65,536 share another; named tenant overrides never apply to either.
   A counter tracks requests and tokens.
   A limit that states any kind tracks all six amounts.
 
@@ -471,7 +479,7 @@ Its answers may hold 400,000 tokens.
   It gives back where the decision charged too much, and takes where it charged too little.
 
 - **A limit by tenant keeps 16 tables.**
-  One that passed a new tenant uncounted gives nothing back to a ticket's turn or a call's later decision.
+  One that routed a new tenant to the overflow fallback bucket gives nothing back to a ticket's turn or a call's later decision.
 
 - **That table may never have counted such a request.**
   It gives nothing back until the host starts again, or a pushed spec drops that limit's counters.
@@ -493,8 +501,8 @@ Its answers may hold 400,000 tokens.
 
 - **A forgotten counter is a full one.**
   A counter that has refilled is dropped.
-  A limit counts 65,536 tenants at most.
-  Past that a new tenant passes that limit uncounted, until a counter is dropped.
+  A limit counts 65,536 tracked tenants at most.
+  Past that, new tenants share one fallback budget of the limit's default amounts until a tracked counter is dropped.
 
 - **A pushed spec.**
   A counter carries over by admission name and list position if the limit keeps its scope and counter size.
@@ -503,6 +511,10 @@ Its answers may hold 400,000 tokens.
 
 - **A changed `burst_s` applies at once**, as a changed amount does.
   A counter that spent more than a shorter bucket holds is then in debt, until the refill has paid.
+
+- **A named tenant's changed amount applies at once too**, and so does an entry that comes or goes.
+  The tenant's counter carries over: it holds what the tenant spent, under whichever amounts.
+  The spec in force pays a counter the time ahead of the push by the amounts that its tenant had then.
 
 - **A name that leaves.**
   A counter whose admission's name or limit's place a pushed spec lacks is dropped.
@@ -623,8 +635,8 @@ That end is a single request's, or the decode's of a pair or of a request with a
 [The counter](#the-counter) names the ends that settle there and those that keep the charge.
 
 **A gateway's own engine** counts what the gateway decides alone, by `share`: a request with no answer in time, and every road that is not asked yet.
-So set `share` to one over the number of gateways there too.
 Under `share: auto` in a spec that the controller pushes, a gateway's part is one of as many gateways as the controller counts.
+Where the spec writes a number, set it to one over the number of gateways.
 Each side's counter holds `burst_s` seconds of its own budget: the controller's of the whole amount, a gateway's of its `share`.
 
 A tenant's rate is then two budgets a minute at most: the controller's, and the gateways' together.
@@ -668,6 +680,7 @@ The rate stays two budgets a minute: each such gateway then refuses that key unt
 - A change of leader can lose charges or refunds after the last sample the standby applied.
   Without a matching copy, a limit starts full or keeps its own earlier spending after refill.
   Both replicas must support copies.
+  Fallback spending travels only to standbys that advertise `x-smg-rate-limit-fallbacks: 1`; older copy-capable standbys omit that header and receive tracked tenant rows alone during rolling upgrades.
 
 - What a gateway decides alone reaches no controller's count.
   A request whose answer came behind its ask's wait may be charged twice: at the controller and at its gateway.
@@ -760,14 +773,14 @@ The table stays for the decisions that cite it, and the rows under it are the de
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under count-only, `no-tenant` where none is stated, or `past-bound` past the bound of tenants. |
-| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The counters that a limit holds now. |
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests at their first decision, by a limit's answer: `passed`, `refused`, `would-refuse` under count-only, `no-tenant` when passed on the shared no-tenant fallback budget, or `past-bound` when passed on the shared overflow fallback budget past 65,536 tenants. |
+| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | The tracked counters that a limit holds now (excluding the two fixed fallback buckets). |
 | `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of a limit's charged requests at their ends, by kind, for a limit that states a kind. |
 
 - `rate_limit` is the limit's place in its list, from 0.
   No label names a tenant: tenants have no bound.
   A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+  A `no-tenant` or `past-bound` count marks a request that passed on its shared fallback budget; one that exceeds that fallback budget counts under `refused` or `would-refuse` with its `amount`.
 
 - **The label `amount`** names the first amount with no room, in the refusal's order, under `refused` and `would-refuse`.
   Each of those two results has a row for each amount that the limit states: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` and `input_tokens`.
@@ -779,7 +792,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
   A query that reads `refused` or `would-refuse` with no sum sees a row for each amount.
 
 - No log line comes at a request.
-  One WARN comes for each of the two causes, where a limit first passes a request uncounted by it, and `would-refuse` shows what `enforce` would do.
+  One WARN comes for each of the two causes when a limit first routes a request to its shared no-tenant or overflow fallback budget, and `would-refuse` shows what `enforce` would do.
 
 - **A host reads the amount that a count-only limit lacked**, where it lends a cell on its request: `PlaceRequest::would_refuse_kept`.
   A placing call writes the amount there where no rate limit refuses the request, and clears no cell.
@@ -807,7 +820,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | One request asks more than its gateway's part of an amount. | It has room on a full counter where it asks no more than the limit states. Its key then waits at that gateway until the refill has paid. |
 | Gateways with no controller get uneven parts of a key's requests. | Each saves `burst_s` seconds of its `share` at the most. One can refuse while another's counter stands full. A controller keeps one count. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit with `shared: true` bounds them together. |
-| More tenants than a limit counts. | Past 65,536 tenants the limit logs a warning and lets new tenants pass uncounted. A limit with `shared: true` still bounds them all. |
+| More tenants than a limit counts. | Past 65,536 tracked tenants the limit logs a warning and shares one fallback budget of the limit's default amounts among overflow tenants. A limit with `shared: true` still bounds them all. |
 | Many limits fill a host's memory. | Each limit's bound is its own. Under one bound for all, a road that decision 3 names, one admission's flood would take another's counters. [Cost](#cost) states the worst sum. |
 | A prompt's size is an estimate. | A limit charges what the host states. A gateway states its own limiter's count: an estimate on HTTP, exact on gRPC. A good end that states its counts corrects it. |
 | A pushed spec brings a limit of tokens under a request. | That limit never charged it. Its retry and its turn behind the push are given nothing back, and pay what they use beyond their size. |
@@ -826,7 +839,7 @@ The table stays for the decisions that cite it, and the rows under it are the de
 | A limit of tokens ends the unread road. | A gateway then reads, parses and holds each body that main passes unread, up to the payload limit. One it cannot parse gets the gateway's 400. |
 | The leader fails before a standby copies a burst. | The new leader can admit that burst again. [Replication](guarantees.md#replication) copies spending periodically and can miss the last requests. |
 | A controller gives no answer. | Each gateway limits alone, by `share`. With `share` at 1, each hands out a whole budget until an answer comes. |
-| A gateway under a controller runs an older spec. | It states no tenant and possibly no size. A per-tenant limit counts nothing for those requests. A request limit with `shared: true` still bounds them. |
+| A gateway under a controller runs an older spec. | It states no tenant and possibly no size. A per-tenant limit charges those requests against its shared no-tenant fallback budget, and a request limit with `shared: true` still bounds them. |
 | A build from before `burst_s` reads a spec that writes it. | It refuses the spec, and the one in force stays. Under a newer controller such a gateway counts what it decides alone by its older spec. |
 
 ## Cost
@@ -909,6 +922,9 @@ The table stays for the decisions that cite it, and the rows under it are the de
 
 - **A limit that states a kind** takes a slot of 64 bytes, four numbers more, and a limit that states none keeps the slot of 32.
   A full limit of that kind takes 8,519,936 bytes, 130 bytes a tenant, and 64 of them about 545 MB.
+
+- **A limit that names tenants** keeps their amounts apart from its counters: 32 to 64 bytes a named tenant, and 192 bytes for each set of amounts that its entries state.
+  A counter keeps its size, and a request of a named tenant pays one lookup more by its fingerprint, with no allocation.
 
 - **Its request** pays the refill, a compare and an addition for each of its counter's six numbers, whatever the limit states.
   Its end pays one lookup of its counter for each limit that charged it, the refill and an addition for each of the five numbers of tokens.
@@ -1063,8 +1079,7 @@ The others:
 19. Under a controller.
     The controller counts its decisions and sends spending samples to standbys.
     A gateway counts what it decides alone, by `share`: refusing in a controller's silence is an outage.
-    A request with no tenant stated passes a limit by tenant uncounted.
-    The other road: one shared counter.
+    Requests with no tenant share one fallback budget of the limit's default amounts, replicated to standbys with the table.
 
 20. What keys a counter across a pushed spec.
     Keep the admission's name, the limit's position and its scope.
@@ -1074,6 +1089,7 @@ The others:
 21. A tenant's own amount.
     Recommended: by a binding that names another admission, and no list of tenants in a limit.
     The cost: a tenant with its own amount takes no part in the others' hold or their limit by admission.
+    [The target design](design-target-spec.md) took the other road, a limit's `tenants`: piece 18 of the [build order](#build-order) built it in a host's own process and under a controller.
 
 22. Two admissions that only limit over one model.
     Recommended: allowed.
@@ -1215,6 +1231,9 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 17. **A burst of its own.**
     Built: the word `burst_s`, the counter's rule for it and its hint, in a host's own process and under a controller.
 
+18. **A named tenant's own amounts.**
+    Built: the word `tenants`, the tenant's own budget for its counter, the amounts across a pushed spec, and standby spending copies, in a host's own process and under a controller.
+
 ## Out of scope
 
 - Any change to the gateway's own limiter: its file, its flags, its counting and its answer.
@@ -1228,6 +1247,6 @@ Pieces 6 and 7 land behind pieces 1 to 3: a counter counts only what a gateway s
 - Separate budgets for tokens written to a cache and for reasoning tokens.
   The first count as uncached input, and the second as output.
 
-- A list of tenants in a limit, weights, fair shares between tenants, a bound on requests in flight, and synchronous replication of each charge.
+- Weights, fair shares between tenants, a bound on requests in flight, and synchronous replication of each charge.
 
 - `Engine::decide`, as on the admission page.

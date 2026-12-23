@@ -1,14 +1,4 @@
-//! Foreground `POST /v1/responses` returns a full response by default or SSE for `stream: true`.
-//!
-//! ```text
-//! route_responses()
-//!   ├─► route_responses_sync()  → non_streaming::route_responses_internal()
-//!   └─► route_responses_streaming()
-//!       ├─► streaming::execute_tool_loop_streaming() (MCP tools)
-//!       └─► streaming::convert_chat_stream_to_responses_stream() (no MCP)
-//! ```
-
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{http, response::Response};
 use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
@@ -18,18 +8,18 @@ use uuid::Uuid;
 use super::{common::ResponsesCallContext, conversions, non_streaming, streaming};
 use crate::{
     middleware::TenantRequestMeta,
+    observability::metrics::metrics_labels,
     routers::{
         common::json_response,
         error,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history, streaming::with_issued_session, BackgroundStream,
-            ResponsesContext,
+            ensure_mcp_connection, load_history_mapped, streaming::with_issued_session,
+            BackgroundStream, ResponsesContext,
         },
     },
     tenant::storage_tenant,
 };
 
-/// Scope history to the caller's tenant. Preserve the HTTP status of errors from `load_history`.
 pub(crate) async fn route_responses(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -78,8 +68,7 @@ pub(crate) async fn route_responses_background(
         .map(|(responses_response, _issued)| responses_response)
 }
 
-/// Stream under the queued ID, with `response.queued` between `response.created` and
-/// `response.in_progress`. The stream can return an issued session ID once the first turn starts.
+/// Emits `response.queued` between `response.created` and `response.in_progress`.
 pub(crate) async fn route_responses_background_stream(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
@@ -102,11 +91,20 @@ async fn route_responses_sync(
     request: Arc<ResponsesRequest>,
     params: ResponsesCallContext,
 ) -> Response {
+    const ENDPOINT: &str = metrics_labels::ENDPOINT_RESPONSES;
+    let start = Instant::now();
+    let model_id = params.model_id.clone();
+    ctx.pipeline.record_request(ENDPOINT, &model_id, false);
     match non_streaming::route_responses_internal(ctx, request, params).await {
         Ok((responses_response, issued)) => {
+            ctx.pipeline.record_duration(ENDPOINT, &model_id, start);
             with_issued_session(json_response(&responses_response), issued)
         }
-        Err(response) => response,
+        Err(response) => {
+            ctx.pipeline
+                .record_error(Some(ENDPOINT), &model_id, &response);
+            response
+        }
     }
 }
 
@@ -117,16 +115,16 @@ async fn route_responses_streaming(
     background: Option<BackgroundStream>,
 ) -> Response {
     let tenant = storage_tenant(&params.tenant_request_meta);
-    let modified_request =
-        match load_history(ctx.history_stores(), &request, tenant.as_deref()).await {
-            Ok(req) => req,
-            Err(response) => return response,
-        };
+    let loaded = match load_history_mapped(ctx.history_stores(), &request, tenant.as_deref()).await
+    {
+        Ok(loaded) => loaded,
+        Err(response) => return response,
+    };
 
     let (has_mcp_tools, mcp_servers) = match ensure_mcp_connection(
         &ctx.mcp_orchestrator,
         &ctx.mcp_format_registry,
-        modified_request.tools.as_deref(),
+        loaded.request.tools.as_deref(),
     )
     .await
     {
@@ -139,7 +137,7 @@ async fn route_responses_streaming(
 
         return streaming::execute_tool_loop_streaming(
             ctx,
-            modified_request,
+            loaded,
             &request,
             params,
             mcp_servers,
@@ -148,8 +146,10 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let chat_request = match conversions::responses_to_chat(&modified_request) {
-        Ok(req) => Arc::new(req),
+    let converted =
+        conversions::responses_to_chat_mapped(&loaded.request, &loaded.input_item_indices);
+    let (chat_request, input_indices) = match converted {
+        Ok((req, indices)) => (Arc::new(req), Arc::new(indices)),
         Err(e) => {
             return error::bad_request(e.code(), e.to_string());
         }
@@ -158,7 +158,8 @@ async fn route_responses_streaming(
     streaming::convert_chat_stream_to_responses_stream(
         ctx,
         chat_request,
-        modified_request.tools,
+        input_indices,
+        loaded.request.tools,
         params,
         &request,
         background,

@@ -59,14 +59,10 @@ fn set_status(cluster: &ClusterState, name: &str, status: NodeStatus) {
     cluster.write().get_mut(name).expect("node present").status = status as i32;
 }
 
-/// An adapter for `node-a` over an empty membership view (every owner
-/// unknown, hence live).
 fn adapter(ns: Arc<CrdtNamespace>, registry: Arc<WorkerRegistry>) -> Arc<WorkerSyncAdapter> {
     adapter_as(ns, registry, "node-a")
 }
 
-/// An adapter under another node's name over an empty membership view:
-/// the two-life tests run an owner as `node-p` beside its peer as `node-s`.
 fn adapter_as(
     ns: Arc<CrdtNamespace>,
     registry: Arc<WorkerRegistry>,
@@ -83,10 +79,6 @@ fn adapter_in(
     WorkerSyncAdapter::new(ns, registry, "node-a".into(), cluster)
 }
 
-/// A fresh `node-a` bed: the worker namespace on a new mesh, an empty
-/// registry and the adapter over them with an empty membership view. The
-/// mesh handle is dropped here: the namespace holds the store and the
-/// subscriber registry by `Arc`, and no test read the handle again.
 fn setup() -> (
     Arc<CrdtNamespace>,
     Arc<WorkerRegistry>,
@@ -107,15 +99,12 @@ fn local_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// The `version` the store holds for `key`, when the key is live and
-/// decodes.
 fn version_of(ns: &CrdtNamespace, key: &str) -> Option<u64> {
     ns.get(key)
         .and_then(|bytes| decode_worker_state(&bytes).ok())
         .map(|state| state.version)
 }
 
-/// Poll until `cond` is true or ~1s elapses.
 async fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..100 {
         if cond() {
@@ -156,10 +145,6 @@ async fn on_worker_removed_tombstones_only_our_own_record() {
 
 #[tokio::test]
 async fn start_routes_remote_state_into_registry() {
-    // Two adapters over one store mimic a remote node's write
-    // (publisher) arriving at a local subscriber. The underlying
-    // store is shared so the publisher's put fires the
-    // subscriber adapter's subscription.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
 
@@ -171,7 +156,6 @@ async fn start_routes_remote_state_into_registry() {
     let publisher = adapter(ns, publisher_registry);
     publisher.on_worker_changed("w1", &sample_state("w1", "http://remote:8080"));
 
-    // Subscription fanout is async; poll briefly.
     for _ in 0..20 {
         if registry.get_by_url("http://remote:8080").is_some() {
             return;
@@ -181,10 +165,6 @@ async fn start_routes_remote_state_into_registry() {
     panic!("registry did not see the remote worker");
 }
 
-/// The record's health is the import's status. Every other case here
-/// sends a healthy record, so the field the conversion moves is read
-/// here: an unhealthy record is imported not ready, and the owner's
-/// next record, healthy, makes the import ready.
 #[tokio::test]
 async fn a_remote_records_health_is_the_imports_status() {
     let mesh = MeshKV::new("node-a".into());
@@ -219,9 +199,6 @@ async fn a_remote_records_health_is_the_imports_status() {
 
 #[tokio::test]
 async fn start_ignores_malformed_payload() {
-    // A bad payload should not propagate into the registry and
-    // must not kill the spawned task — a subsequent valid write
-    // still lands.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -245,10 +222,6 @@ async fn start_ignores_malformed_payload() {
 
 #[tokio::test]
 async fn start_backfills_preexisting_entries() {
-    // Rolling-restart scenario: the `worker:` namespace already
-    // contains gossiped state before `start` runs. The adapter
-    // must backfill the registry on spawn, not wait for the next
-    // live event.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
 
@@ -294,7 +267,6 @@ async fn remote_tombstone_removes_mesh_imported_worker() {
     let (ns, registry, adapter) = setup();
     adapter.start();
 
-    // Import a peer's worker, then deliver its tombstone.
     ns.put(
         "worker:peer-w1",
         bincode::serialize(&sample_state("peer-w1", "http://remote:8080")).unwrap(),
@@ -322,9 +294,6 @@ async fn remote_tombstone_never_removes_local_worker() {
     let key = format!("worker:{}", id.as_str());
     assert!(wait_for(|| ns.get(&key).is_some()).await, "publish landed");
 
-    // A hostile/buggy peer tombstones OUR key: the registry must
-    // refuse, the worker stays registered, and the key is re-asserted
-    // so peers that dropped their imports re-learn it.
     ns.delete(&key);
     assert!(
         wait_for(|| ns.get(&key).is_some()).await,
@@ -366,8 +335,6 @@ mod grpc_keys;
 
 #[tokio::test]
 async fn outbound_never_publishes_local_zmq_worker() {
-    // ZMQ workers are host-local capacity: their `ipc://` endpoint is
-    // meaningless off this machine, so they stay out of the mesh.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -397,7 +364,6 @@ async fn outbound_never_publishes_local_zmq_worker() {
         "a ZMQ worker must never be published to the mesh"
     );
 
-    // The resync/lag path takes the same gate.
     let mut published = HashMap::new();
     adapter.resync_local(&mut published);
     assert!(
@@ -415,9 +381,6 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
         worker::WorkerSpec,
     };
 
-    // An https:// InferencePool worker carries process-local BackendTLSPolicy
-    // trust/SNI/client-cert credentials that mesh state cannot replicate, so
-    // it stays host-local like ZMQ workers.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -436,8 +399,6 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
     );
     let tls_pool_id = registry.register(tls_pool_worker).unwrap();
 
-    // Plaintext http:// InferencePool workers are also discovery-owned and
-    // must never be published (mesh state cannot carry the plaintext guard).
     let mut http_pool_spec = WorkerSpec::new("http://10.0.0.22:8000");
     http_pool_spec.labels.insert(
         DISCOVERY_PROVIDER_LABEL.to_string(),
@@ -453,7 +414,7 @@ async fn outbound_never_publishes_https_inference_pool_worker() {
     );
     let http_pool_id = registry.register(http_pool_worker).unwrap();
 
-    // Ordering fence: a regular local HTTP worker IS published.
+    // The control: a sync that published nothing at all would pass the two checks below it.
     let http_id = registry
         .register(local_worker("http://local:8080"))
         .unwrap();
@@ -496,7 +457,6 @@ async fn outbound_never_republishes_mesh_imported_worker() {
     let (ns, registry, adapter) = setup();
     adapter.start();
 
-    // A peer's state arrives (direct put models the gossiped write).
     let original = sample_state("peer-w1", "http://remote:8080");
     ns.put(
         "worker:peer-w1",
@@ -604,10 +564,6 @@ async fn a_pass_builds_one_fleet_for_its_imports_or_its_removals() {
 async fn the_reconcile_pass_leaves_a_local_zmq_worker_alone_which_it_never_published() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
-    // A host-local ZMQ worker has no key by design (it is never
-    // published); its absent key is not a missed remote tombstone, so a
-    // pass neither asks the registry to remove it nor warns of a refused
-    // tombstone no peer sent.
     let (ns, registry, adapter) = setup();
     let zmq: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("ipc:///tmp/smg-local.sock")
@@ -644,9 +600,6 @@ async fn the_reconcile_pass_leaves_a_local_zmq_worker_alone_which_it_never_publi
 
 #[tokio::test]
 async fn rapid_put_then_delete_converges_to_absent() {
-    // Both queued events resolve against the store (which holds the
-    // tombstone by the time they drain), so a stale put echo can never
-    // resurrect a removed worker regardless of drain timing.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -665,10 +618,6 @@ async fn rapid_put_then_delete_converges_to_absent() {
 
 #[tokio::test]
 async fn published_spec_round_trips_into_importing_registry() {
-    // The faithful-import contract: a gRPC decode worker published by
-    // one node must import as a gRPC decode worker, not fall back to
-    // the minimal HTTP/Regular builder. (bincode could not round-trip
-    // WorkerSpec's serde-skip attributes; JSON does.)
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
 
@@ -710,13 +659,6 @@ async fn published_spec_round_trips_into_importing_registry() {
 
 #[tokio::test]
 async fn an_owners_replacement_in_place_reaches_its_peers_import() {
-    // One node publishes a worker and another imports it; the owner
-    // then replaces the worker in place (`register_or_replace`: the
-    // discovery reconciler's upsert, the start-up workflow, a `PUT`)
-    // with a new model and role under the same address. The `Replaced`
-    // event publishes the new state under the same key, and the
-    // import must follow it instead of keeping the first specification
-    // for as long as it lives.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
 
@@ -769,13 +711,9 @@ async fn an_owners_replacement_in_place_reaches_its_peers_import() {
 
 #[tokio::test]
 async fn claimed_import_publishes_from_next_mutation() {
-    // The restart race end-to-end: a mesh import wins the URL, the local
-    // workflow claims it via register_or_replace, and the worker must be
-    // published from its next mutation onward.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
-    // Ghost state from a previous incarnation arrives first.
     ns.put(
         "worker:old-id",
         bincode::serialize(&sample_state("old-id", "http://local:8080")).unwrap(),
@@ -785,10 +723,8 @@ async fn claimed_import_publishes_from_next_mutation() {
         "import landed"
     );
 
-    // The local workflow claims the URL (register_or_replace path).
     let claimed = registry.register_or_replace(local_worker("http://local:8080"));
 
-    // The Replaced event publishes the claimed worker (live origin gate).
     let key = format!("worker:{}", claimed.as_str());
     assert!(
         wait_for(|| {
@@ -803,10 +739,8 @@ async fn claimed_import_publishes_from_next_mutation() {
 
 #[tokio::test]
 async fn resync_skips_republish_when_state_unchanged() {
-    // Every put mints a fresh Lamport op (a watermark delta to every
-    // peer), so a lag resync must not re-put unchanged state. A put
-    // always notifies local subscribers, so an empty channel after the
-    // second resync proves the skip.
+    // A put always notifies local subscribers, so an empty channel after the second resync proves
+    // the skip.
     let (ns, registry, adapter) = setup();
 
     let id = registry
@@ -822,7 +756,6 @@ async fn resync_skips_republish_when_state_unchanged() {
         "unchanged state must not be re-put on resync"
     );
 
-    // A real change (health flip) is still republished.
     registry.get(&id).unwrap().set_status(WorkerStatus::Ready);
     adapter.resync_local(&mut published);
     assert!(
@@ -835,8 +768,6 @@ async fn resync_skips_republish_when_state_unchanged() {
 async fn resync_publishes_local_skips_mesh_and_tombstones_stale() {
     let (ns, registry, adapter) = setup();
 
-    // One local worker, one mesh import, one phantom previously
-    // published id whose worker is gone.
     let local_id = registry
         .register(local_worker("http://local:8080"))
         .unwrap();
@@ -901,9 +832,6 @@ async fn published_state_names_the_owner_and_keeps_worker_load_local() {
 
 #[tokio::test]
 async fn legacy_state_without_owner_still_imports() {
-    // A record from a node that predates `owner` is shorter than the
-    // current layout; it must import (with an unknown owner), not be
-    // dropped as undecodable.
     #[derive(serde::Serialize)]
     struct Legacy {
         worker_id: String,
@@ -946,7 +874,6 @@ async fn dead_owner_key_is_not_imported() {
     ]);
     let adapter = adapter_in(ns.clone(), registry.clone(), cluster);
 
-    // The gone peers have been gone for longer than the grace.
     adapter.reconcile_once();
     tokio::time::advance(DEAD_OWNER_GRACE).await;
 
@@ -1008,7 +935,6 @@ async fn import_of_an_owner_that_went_down_is_removed_after_the_grace_and_return
         "import landed while the owner was alive"
     );
 
-    // The owner drops out: a pass within the grace keeps the import.
     set_status(&cluster, "node-c", NodeStatus::Down);
     adapter.reconcile_once();
     assert!(
@@ -1027,7 +953,6 @@ async fn import_of_an_owner_that_went_down_is_removed_after_the_grace_and_return
         "the key is the owner's to tombstone; it stays"
     );
 
-    // The owner comes back: its key imports again.
     set_status(&cluster, "node-c", NodeStatus::Alive);
     adapter.reconcile_once();
     assert!(
@@ -1038,10 +963,6 @@ async fn import_of_an_owner_that_went_down_is_removed_after_the_grace_and_return
 
 #[tokio::test(start_paused = true)]
 async fn replaced_worker_is_not_resurrected_from_a_dead_owners_key() {
-    // The rollout scenario: a peer that is gone for good published the
-    // same URL this node also owns locally. While the local worker exists
-    // the peer's key is inert; once the local worker is removed (its
-    // instance was replaced) the dead key must not bring the URL back.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
     let registry = Arc::new(WorkerRegistry::new());
@@ -1083,9 +1004,6 @@ async fn replaced_worker_is_not_resurrected_from_a_dead_owners_key() {
 
 #[tokio::test(start_paused = true)]
 async fn dead_owner_key_does_not_touch_an_import_from_a_live_owner() {
-    // Two routers published the same URL; one of them is gone. The import
-    // came from the live one's key (it carries that key's id), so the dead
-    // key must leave it alone on every pass, whatever the pass's order.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
     let registry = Arc::new(WorkerRegistry::new());
@@ -1132,10 +1050,6 @@ async fn dead_owner_key_does_not_touch_an_import_from_a_live_owner() {
 
 #[tokio::test(start_paused = true)]
 async fn a_live_owners_key_refills_a_url_the_dead_key_vacated_in_the_same_pass() {
-    // The import came from the key that later dies while a live owner
-    // publishes the same URL: the pass handles the dead key first, so the
-    // live key re-imports the URL in the same pass, whatever the set's
-    // iteration order.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
     let registry = Arc::new(WorkerRegistry::new());
@@ -1166,9 +1080,7 @@ async fn a_live_owners_key_refills_a_url_the_dead_key_vacated_in_the_same_pass()
     set_status(&cluster, "node-c", NodeStatus::Down);
     adapter.reconcile_once();
     tokio::time::advance(DEAD_OWNER_GRACE).await;
-    // The live key first: the order that left the URL out when the keys
-    // were handled in one loop (a pass's set order is random; the dead
-    // key must be handled first whatever the order).
+    // The live key first: one loop over the keys in this order would leave the URL out.
     adapter.backfill_keys(["worker:b-w1".to_string(), "worker:c-w1".to_string()]);
     assert_eq!(
         registry
@@ -1195,8 +1107,6 @@ async fn a_live_owners_key_refills_a_url_the_dead_key_vacated_in_the_same_pass()
 
 #[tokio::test(start_paused = true)]
 async fn returning_owner_is_live_at_once_on_the_event_path() {
-    // The first-seen time is refreshed once per pass; an owner that is
-    // alive again must not stay dead until that pass.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
     let registry = Arc::new(WorkerRegistry::new());
@@ -1220,14 +1130,10 @@ async fn returning_owner_is_live_at_once_on_the_event_path() {
 #[tokio::test]
 async fn an_owner_that_comes_back_tombstones_the_keys_of_its_earlier_life_and_its_peer_rebinds_its_import(
 ) {
-    // One store stands in for the gossip between the owner and its peer.
     let mesh = MeshKV::new("node-p".into());
     let ns = worker_namespace(&mesh);
     let url = "http://engine:8080";
 
-    // The owner's first life publishes its worker (no tasks: a crashed
-    // process runs nothing afterwards); the peer imports it under the
-    // id that life gave it.
     let first_registry = Arc::new(WorkerRegistry::new());
     let first_life = adapter_as(ns.clone(), first_registry.clone(), "node-p");
     let first_id = first_registry.register(local_worker(url)).unwrap();
@@ -1248,9 +1154,6 @@ async fn an_owner_that_comes_back_tombstones_the_keys_of_its_earlier_life_and_it
         "the peer imported the worker under the owner's first id"
     );
 
-    // The owner comes back under its name: a fresh registry that holds
-    // the same endpoint under a fresh id by the time the key of its
-    // earlier life reaches it (the backfill at start).
     let second_registry = Arc::new(WorkerRegistry::new());
     let second_id = second_registry.register(local_worker(url)).unwrap();
     assert_ne!(second_id, first_id, "a fresh registry mints a fresh id");
@@ -1267,8 +1170,6 @@ async fn an_owner_that_comes_back_tombstones_the_keys_of_its_earlier_life_and_it
         peer_registry.get_id_by_url(url)
     );
 
-    // The owner's later removal is a tombstone of a key the peer's
-    // import now answers to.
     second_registry.remove(&second_id);
     assert!(
         wait_for(|| peer_registry.get_by_url(url).is_none()).await,
@@ -1278,15 +1179,8 @@ async fn an_owner_that_comes_back_tombstones_the_keys_of_its_earlier_life_and_it
 
 #[tokio::test]
 async fn a_key_back_before_the_new_life_registers_its_endpoint_is_claimed_under_its_id() {
-    // Gossip serves before the start-up jobs register the configured
-    // workers: the key of the earlier life can reach the new life while
-    // its registry is still empty. Such a key is no leftover: it imports
-    // as before, the start-up upsert claims it under the same id and the
-    // peer's import never changes, where a tombstone would have left the
-    // peer without the endpoint until the new registration published.
-    // The test runs on a current-thread runtime, so the new life's
-    // outbound loop runs only while the test awaits: each step that it
-    // must see is awaited before the next.
+    // The test runs on a current-thread runtime, so the new life's outbound loop runs only while
+    // the test awaits: each step it must see is awaited before the next.
     let mesh = MeshKV::new("node-p".into());
     let ns = worker_namespace(&mesh);
     let url = "http://engine:8080";
@@ -1307,8 +1201,6 @@ async fn a_key_back_before_the_new_life_registers_its_endpoint_is_claimed_under_
         "the peer imported the worker under the owner's first id"
     );
 
-    // The owner comes back under its name with an empty registry: the
-    // key of its earlier life reaches it before anything registers.
     let second_registry = Arc::new(WorkerRegistry::new());
     let second_life = adapter_as(ns.clone(), second_registry.clone(), "node-p");
     second_life.start();
@@ -1318,10 +1210,6 @@ async fn a_key_back_before_the_new_life_registers_its_endpoint_is_claimed_under_
     );
     assert!(ns.get(&first_key).is_some(), "the key stands");
 
-    // The start-up upsert claims the endpoint under the same id. The
-    // replacement bumps the worker's revision, so the claim's publish
-    // raises the key's version: from there the new life's outbound loop
-    // tracks the key, and a pass sees this life's own live key.
     assert_eq!(
         second_registry.register_or_replace(local_worker(url)),
         first_id,
@@ -1346,7 +1234,6 @@ async fn a_key_back_before_the_new_life_registers_its_endpoint_is_claimed_under_
         "the peer's import never moved"
     );
 
-    // The owner's later removal still reaches the peer.
     second_registry.remove(&first_id);
     assert!(
         wait_for(|| peer_registry.get_by_url(url).is_none()).await,
@@ -1356,8 +1243,6 @@ async fn a_key_back_before_the_new_life_registers_its_endpoint_is_claimed_under_
 
 #[tokio::test]
 async fn a_live_local_workers_own_key_is_never_taken_for_a_leftover() {
-    // The echo of this node's own publish and every pass see a key of
-    // this node's name; the worker it names is held here, so it stays.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -1381,8 +1266,6 @@ async fn a_live_local_workers_own_key_is_never_taken_for_a_leftover() {
 
 #[tokio::test]
 async fn a_tombstone_that_removes_an_import_refills_its_endpoint_from_another_live_key_at_once() {
-    // Two live publishers name one endpoint; the import came from the
-    // first, the second's key refreshed its health only.
     let (ns, registry, adapter) = setup();
     adapter.start();
     let url = "http://shared:8080";
@@ -1409,8 +1292,6 @@ async fn a_tombstone_that_removes_an_import_refills_its_endpoint_from_another_li
         "a second key for a held endpoint refreshes health only"
     );
 
-    // The first publisher removes its worker: the event path refills the
-    // endpoint from the other key, as the pass would at its next run.
     ns.delete("worker:b-w1");
     assert!(
         wait_for(|| registry
@@ -1422,7 +1303,6 @@ async fn a_tombstone_that_removes_an_import_refills_its_endpoint_from_another_li
     );
 }
 
-/// A worker of `url` serving `model`, as the start-up jobs register it.
 fn local_worker_of(url: &str, model: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -1433,14 +1313,6 @@ fn local_worker_of(url: &str, model: &str) -> Arc<dyn Worker> {
 
 #[tokio::test]
 async fn a_claim_after_a_restart_publishes_above_the_earlier_lifes_version() {
-    // The published version is the owner's worker revision, which
-    // restarts at zero with the process; the key outlives it. A life
-    // that replaced its worker once published version 1 or more, and a
-    // peer recorded that version with its import. The new life claims
-    // the key its earlier life left (the start-up upsert over the
-    // import), which bumps a fresh revision to 1: without the raise,
-    // the claim publishes at or below what the peer holds, and the
-    // peer keeps the earlier life's specification for good.
     let mesh = MeshKV::new("node-p".into());
     let ns = worker_namespace(&mesh);
     let url = "http://engine:8080";
@@ -1449,8 +1321,6 @@ async fn a_claim_after_a_restart_publishes_above_the_earlier_lifes_version() {
     let first_id = first_registry
         .register(local_worker_of(url, "model-a"))
         .unwrap();
-    // A replacement in the first life (a `PUT`, a discovery refresh):
-    // the key's version is 1 or more from here on.
     assert_eq!(
         first_registry.register_or_replace(local_worker_of(url, "model-a")),
         first_id
@@ -1479,8 +1349,6 @@ async fn a_claim_after_a_restart_publishes_above_the_earlier_lifes_version() {
         Some("model-a".to_string())
     );
 
-    // The owner comes back under its name, imports its earlier life's
-    // key, and the start-up upsert claims it with the new configuration.
     let second_registry = Arc::new(WorkerRegistry::new());
     let second_life = adapter_as(ns.clone(), second_registry.clone(), "node-p");
     second_life.start();
@@ -1514,12 +1382,6 @@ async fn a_claim_after_a_restart_publishes_above_the_earlier_lifes_version() {
 
 #[tokio::test]
 async fn a_later_publication_of_the_earlier_life_is_outranked_after_the_claim() {
-    // The claim raises the revision past the version this node saw for
-    // the key. A peer may have seen a later publication of the earlier
-    // life first (a replacement just before its death, gossiped there
-    // and not here yet). When it arrives after the claim, the owner
-    // raises the revision past it and publishes again, so that peer's
-    // import follows the claim too.
     let mesh = MeshKV::new("node-p".into());
     let ns = worker_namespace(&mesh);
     let url = "http://engine:8080";
@@ -1566,8 +1428,6 @@ async fn a_later_publication_of_the_earlier_life_is_outranked_after_the_claim() 
     );
     let claimed = version_of(&ns, &first_key).expect("the claim's key");
 
-    // The earlier life's last publication, seen by a peer first, arrives
-    // after the claim: the earlier specification at a higher version.
     let late_version = claimed + 1;
     let late = WorkerState {
         version: late_version,
@@ -1603,13 +1463,6 @@ async fn a_later_publication_of_the_earlier_life_is_outranked_after_the_claim() 
 
 #[tokio::test]
 async fn a_health_only_difference_at_the_same_version_leaves_the_revision_alone() {
-    // Health is not versioned: a probe's demotion changes the worker's
-    // state without a revision bump, and the outbound loop puts it a
-    // moment later. A pass or an event that reads the key in that gap
-    // sees this node's own earlier state, not a later state of its key.
-    // The revision is a replacement token elsewhere, so it must not
-    // move for that. Another specification at the same version is the
-    // earlier life's later publication and does raise it.
     let (ns, registry, adapter) = setup();
     let worker = local_worker("http://local:8080");
     let id = registry.register(worker.clone()).unwrap();
@@ -1646,8 +1499,6 @@ async fn a_health_only_difference_at_the_same_version_leaves_the_revision_alone(
     assert_eq!(version_of(&ns, &key), Some(revision + 1));
 }
 
-/// A locally registered worker as discovery registers it: the provider's
-/// instance id in its labels.
 fn discovered_worker(url: &str, instance: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -1657,7 +1508,6 @@ fn discovered_worker(url: &str, instance: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// A peer's state for `url` whose spec names `instance`.
 fn peer_state(worker_id: &str, url: &str, instance: &str) -> WorkerState {
     let mut spec = openai_protocol::worker::WorkerSpec::new(url);
     spec.labels
@@ -1670,9 +1520,6 @@ fn peer_state(worker_id: &str, url: &str, instance: &str) -> WorkerState {
 
 #[tokio::test]
 async fn an_endpoint_this_gateway_removed_is_not_re_imported_from_a_peer() {
-    // Discovery (or an operator) removed the worker here: a peer's key for
-    // the same instance must not bring it back, a new instance at the
-    // reused address imports, and a fresh local registration re-admits it.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -1712,7 +1559,6 @@ async fn an_endpoint_this_gateway_removed_is_not_re_imported_from_a_peer() {
     ns.delete("worker:peer-w2");
     assert!(wait_for(|| registry.get_by_url(url).is_none()).await);
 
-    // A fresh local registration re-admits the endpoint.
     let id = registry.register(discovered_worker(url, "u1")).unwrap();
     assert!(
         wait_for(|| !adapter.holds_back(&peer_state("peer-w1", url, "u1"))).await,
@@ -1723,9 +1569,6 @@ async fn an_endpoint_this_gateway_removed_is_not_re_imported_from_a_peer() {
 
 #[tokio::test]
 async fn a_peer_state_without_an_instance_is_held_back_at_a_removed_endpoint() {
-    // No spec (an older publisher, an encoding failure) or a spec this
-    // build cannot decode names no instance: nothing tells it from the
-    // removed one, so it is held back; a decodable new instance imports.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -1754,8 +1597,6 @@ async fn a_peer_state_without_an_instance_is_held_back_at_a_removed_endpoint() {
 
 #[tokio::test]
 async fn a_removed_worker_without_an_instance_holds_back_every_peer_state() {
-    // The removed worker carried no provider instance id (added by hand):
-    // nothing can tell a peer's state apart, so every one is held back.
     let (ns, registry, adapter) = setup();
     adapter.start();
 
@@ -1772,9 +1613,6 @@ async fn a_removed_worker_without_an_instance_holds_back_every_peer_state() {
 
 #[tokio::test(start_paused = true)]
 async fn a_router_that_starts_after_an_owner_died_never_imports_its_keys() {
-    // The dead key is in the store before this router exists, so its
-    // first sighting of the owner is `Down`: the grace must not turn that
-    // into an import for a pass, on the backfill or on the event path.
     let mesh = MeshKV::new("node-a".into());
     let ns = worker_namespace(&mesh);
     let registry = Arc::new(WorkerRegistry::new());
@@ -1820,10 +1658,6 @@ async fn a_router_that_starts_after_an_owner_died_never_imports_its_keys() {
 
 #[tokio::test]
 async fn an_import_that_landed_before_the_retirement_was_recorded_is_removed() {
-    // The outbound loop records a retirement after the registry has
-    // dropped the worker; a pass in that gap imports the endpoint from a
-    // peer's key. The hold removes that import on the key's next pass,
-    // and leaves an import of another instance at the address alone.
     let (ns, registry, adapter) = setup();
 
     let url = "http://10.0.0.8:8000";
@@ -1930,8 +1764,6 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
         "all three workers must sync across worker_sync into the peer registry"
     );
 
-    // Wire-level: `WorkerState` bincode payload carries JSON `WorkerSpec` with
-    // `INFERENCE_POOL_LABEL` intact for pooled workers and absent when unscoped.
     let mut tree_keys = Vec::with_capacity(cases.len());
     for (id, (url, expected_pool)) in ids.iter().zip(&cases) {
         let raw = ns.get(&format!("{PREFIX}{}", id.as_str())).unwrap();
@@ -1971,7 +1803,6 @@ async fn round_trips_inference_pool_label_and_isolates_pools() {
         ]
     );
 
-    // Derived `td:` keys isolate both pools from each other and from unscoped.
     assert_ne!(tree_keys[0], tree_keys[1]);
     assert_ne!(tree_keys[0], tree_keys[2]);
     assert_ne!(tree_keys[1], tree_keys[2]);

@@ -1,5 +1,3 @@
-//! Per-worker concurrency and health through the mock's admin API.
-
 use std::{sync::Arc, time::Duration};
 
 use anyhow::Context as _;
@@ -51,7 +49,6 @@ async fn assert_health(http: &Client, base: &str, status: u16, body: &str) -> an
 }
 
 async fn open_stream(http: &Client, base: &str) -> reqwest::Result<Response> {
-    // Messages sends its opening events before the engine produces a token.
     http.post(format!("{base}/v1/messages"))
         .json(&json!({"stream": true, "max_tokens": 1}))
         .timeout(Duration::from_secs(10))
@@ -79,7 +76,6 @@ fn assert_concurrency(report: &Value, current: u64, peak: u64) {
     assert_eq!(report["peak_in_flight"], peak, "{report}");
 }
 
-/// A worker's `calls` with `counted` as named and every other method at zero.
 fn calls(counted: &[(&str, u64)]) -> Value {
     let methods = [
         "get_loads",
@@ -363,5 +359,83 @@ async fn an_http_worker_counts_its_health_and_load_polls() -> anyhow::Result<()>
         calls_of(&http, &admin, &worker).await?,
         calls(&[("http_health", 2), ("http_load", 1)])
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tokenizer_bundle_streams_a_valid_archive_and_counts_get_tokenizer() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("tokenizer.json"), r#"{"version":"1.0"}"#)?;
+    std::fs::write(dir.path().join("chat_template.jinja"), "{{ messages }}")?;
+    let admin = admin_url().await?;
+    let (client, worker) = start_grpc(Config {
+        tokenizer_path: "/nonexistent/tokenizer".to_string(),
+        tokenizer_bundle: Some(dir.path().to_path_buf()),
+        ..Config::default()
+    })
+    .await?;
+    let bundle = client
+        .get_tokenizer()
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    let extracted = smg_grpc_client::tokenizer_bundle::extract_bundle_to_tempdir(&bundle)
+        .map_err(anyhow::Error::msg)?;
+    assert!(extracted.path().join("tokenizer.json").is_file());
+    assert!(extracted.path().join("chat_template.jinja").is_file());
+    assert_eq!(
+        calls_of(&http_client(), &admin, &worker).await?,
+        calls(&[("get_tokenizer", 1)])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn tokenizer_bundle_excludes_unrelated_files_and_weights() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("tokenizer.json"), r#"{"version":"1.0"}"#)?;
+    std::fs::write(dir.path().join("chat_template.jinja"), "{{ messages }}")?;
+    std::fs::write(dir.path().join("custom.tiktoken"), "a 0\n")?;
+    std::fs::write(dir.path().join("sp.model"), "model")?;
+    std::fs::write(dir.path().join("model.safetensors"), "weights")?;
+    std::fs::write(dir.path().join("README.md"), "docs")?;
+    for i in 0..50 {
+        std::fs::write(dir.path().join(format!("extra_{i:02}.bin")), "noise")?;
+    }
+    let (client, _) = start_grpc(Config {
+        tokenizer_bundle: Some(dir.path().to_path_buf()),
+        ..Config::default()
+    })
+    .await?;
+    let bundle = client
+        .get_tokenizer()
+        .await
+        .map_err(anyhow::Error::from_boxed)?;
+    let extracted = smg_grpc_client::tokenizer_bundle::extract_bundle_to_tempdir(&bundle)
+        .map_err(anyhow::Error::msg)?;
+    for included in [
+        "tokenizer.json",
+        "chat_template.jinja",
+        "custom.tiktoken",
+        "sp.model",
+    ] {
+        assert!(extracted.path().join(included).is_file(), "{included}");
+    }
+    for excluded in ["model.safetensors", "README.md", "extra_00.bin"] {
+        assert!(!extracted.path().join(excluded).exists(), "{excluded}");
+    }
+
+    let only_weights = tempfile::tempdir()?;
+    std::fs::write(only_weights.path().join("model.safetensors"), "weights")?;
+    let (empty_client, _) = start_grpc(Config {
+        tokenizer_bundle: Some(only_weights.path().to_path_buf()),
+        ..Config::default()
+    })
+    .await?;
+    let err = empty_client
+        .get_tokenizer()
+        .await
+        .err()
+        .context("directory without tokenizer files must fail")?;
+    assert!(err.to_string().contains("no tokenizer files"), "{err}");
     Ok(())
 }

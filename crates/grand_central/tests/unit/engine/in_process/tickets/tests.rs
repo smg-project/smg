@@ -1,6 +1,3 @@
-//! The file of tickets, over rooms a case writes: what a request of a held
-//! band is answered, whose turn comes, and how a wait ends.
-
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -32,6 +29,7 @@ mod leader_terms;
 mod new_leader_full;
 mod order;
 mod pass;
+mod prune;
 mod put_out;
 mod queues;
 mod smallest_first;
@@ -42,52 +40,87 @@ mod turned;
 const ADMISSION: &str = "batch";
 const MODEL: &str = "model-a";
 
-/// The terms the cases' admissions state: a wait of ten seconds, a cap of
-/// three tickets, and a retry hint between two and five seconds.
 const TERMS: Terms = Terms {
     queue_timeout: Duration::from_secs(10),
     queue_size: 3,
     retry_after: (2, 5),
 };
 
-/// The part the cases' requests state.
 const PART: Part = Part {
     tokens: 8,
     uncached: 0,
+    output: 0,
 };
 
 impl Turned {
-    /// Lists the number `id` at this instant: the way of a session's
-    /// case, for a number that stands for no ticket on file.
     #[cfg(feature = "controller")]
     pub(crate) fn tell(&self, id: u64) {
         self.list((Instant::now(), Reverse(0), id));
+        self.wake.notify_one();
     }
 
-    /// [`Self::take_unless`] with no word asked: a case's read of the
-    /// list.
     pub(crate) fn take(&self) -> Vec<u64> {
         self.take_unless(|| false).unwrap_or_default()
     }
 
-    /// Names the lease of number `lease` to be put out, and answers whether
-    /// the list took the name: the way of a session's case, for a number
-    /// that stands for no lease on file.
     #[cfg(feature = "controller")]
     pub(crate) fn tell_named(&self, lease: u64) -> bool {
-        self.name(lease)
+        let took = self.name(lease);
+        if took {
+            self.wake.notify_one();
+        }
+        took
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+        self.named.lock()
     }
 }
 
-/// Room may have opened in `admission`'s load limits for `model`: a case wakes
-/// one order by the file's own call. The engine wakes every order that
-/// holds a ticket ([`Tickets::reported`], [`Tickets::sweep`]). It reads
-/// the word of the room's entries for the call, as the file's callers do.
+#[cfg(feature = "controller")]
+impl InProcess {
+    pub(crate) fn tickets_file_is_locked(&self) -> bool {
+        self.tickets.file.0.try_lock().is_none()
+    }
+}
+
+#[cfg(feature = "follower")]
+impl Waiter {
+    pub(crate) fn for_test(deadline: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            end: AtomicU32::new(0),
+            wake: Notify::new(),
+            deadline,
+            seed: 0,
+            terms: TERMS,
+            taken: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Tickets {
+    pub(in crate::engine::in_process) fn file_locked(&self) -> bool {
+        self.file.0.is_locked()
+    }
+}
+
 fn wake(tickets: &Tickets, admission: &str, model: &str, room: &dyn Room, now: Instant) {
     let mut file = tickets.file.lock();
     let lent = file.under;
-    let ages = room.entries().ages();
-    file.wake(admission, model, room, ages, lent, now);
+    let passes = room.entries().passes();
+    file.wake(admission, model, room, passes, lent, now);
+}
+
+pub(in crate::engine::in_process) fn take_wake(notify: &Notify) -> bool {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    pin!(notify.notified()).poll(&mut cx).is_ready()
 }
 
 thread_local! {
@@ -95,98 +128,76 @@ thread_local! {
     static AT_THE_FILE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     /// A case's step, run once at entry to `LeftCleanup::drop`'s `room.unbook`.
     static AT_THE_LEFT_CLEANUP_UNBOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    /// A case's step, run once when `Tickets::seek_with` enters `PutOut::Deferred`
-    /// before acquiring `self.file`.
+    /// Runs once when `Tickets::seek_with` enters `PutOut::Deferred`, before acquiring `self.file`.
     static AT_THE_SEEK_DEFERRED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    /// Runs once on entry to `Tickets::wake_one`, before acquiring `self.file`.
+    static AT_THE_WAKE_ONE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
-/// Runs and takes away the case's step: [`Tickets::admit`] calls it ahead
-/// of the file's lock.
 pub(super) fn run_at_the_file() {
     if let Some(step) = AT_THE_FILE.with(RefCell::take) {
         step();
     }
 }
 
-/// Runs `step` once, where this thread's next request reaches the file's lock.
 pub(in crate::engine::in_process) fn at_the_file(step: impl FnOnce() + 'static) {
     AT_THE_FILE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
-/// Runs and takes away the case's step at entry to `LeftCleanup::drop`'s `room.unbook`.
 pub(super) fn run_at_the_left_cleanup_unbook() {
     if let Some(step) = AT_THE_LEFT_CLEANUP_UNBOOK.with(RefCell::take) {
         step();
     }
 }
 
-/// Runs `step` once at entry to `LeftCleanup::drop`'s `room.unbook`.
 pub(in crate::engine::in_process) fn at_the_left_cleanup_unbook(step: impl FnOnce() + 'static) {
     AT_THE_LEFT_CLEANUP_UNBOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
-/// Runs and takes away the case's step on entering `PutOut::Deferred` before `self.file`.
 pub(super) fn run_at_the_seek_deferred() {
     if let Some(step) = AT_THE_SEEK_DEFERRED.with(RefCell::take) {
         step();
     }
 }
 
-/// Runs `step` once when `Tickets::seek_with` enters `PutOut::Deferred` before `self.file`.
 pub(in crate::engine::in_process) fn at_the_seek_deferred(step: impl FnOnce() + 'static) {
     AT_THE_SEEK_DEFERRED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
-/// The rooms the cases made so far: the next one's number.
+pub(super) fn run_at_the_wake_one() {
+    if let Some(step) = AT_THE_WAKE_ONE.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(in crate::engine::in_process) fn at_the_wake_one(step: impl FnOnce() + 'static) {
+    AT_THE_WAKE_ONE.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
 static ROOMS: AtomicU64 = AtomicU64::new(0);
 
-/// A room a case writes: one load limit that counts requests, with `free` of
-/// them left, held for the bands from `floor` up to `top`. It keeps the ends
-/// counted on it, in order, with each request's band, its ticket's end
-/// and its wait.
 #[derive(Debug)]
 struct Pool {
     free: Cell<u32>,
     booked: Cell<u32>,
-    /// Whether the load limit counts tokens: `free` and `booked` are then
-    /// tokens, and a part asks its own. Requests, but in the cases of an
-    /// order that reads a part's size.
     by_tokens: Cell<bool>,
-    /// The most tokens a part may state and still fit: every part's, but
-    /// in the cases of a ticket that room opens for and that does not fit.
     largest: Cell<u32>,
-    /// The looks taken at a part so far ([`Room::candidate`]).
     looks: Cell<u32>,
-    /// Whether a look sees no room, whatever fits, and is not counted:
-    /// the entry's own order then finds no ticket to give. Not so, but in
-    /// the cases of a pass that an order of their own makes.
+    measures: Cell<usize>,
     blind: Cell<bool>,
-    /// How many bookings fail next, whatever fits: the room a look saw
-    /// went to another request. None, but in the cases of such a look.
     loses: Cell<u32>,
     unstaffed: Cell<bool>,
-    /// The word that no list of the pool stands: taken at its read.
     unlisted: Cell<bool>,
     waits: Cell<bool>,
     floor: i32,
     top: i32,
     terms: Terms,
-    /// What the entries of the admission's `bands` say: none, but in the
-    /// cases of a band's own words. A band books under the room that the
-    /// reserves of the entries over it leave.
     entries: BandEntries,
     number: u64,
     ended: RefCell<Vec<(i32, TicketEnd, Duration)>>,
-    /// The arrivals that asked the room to put a request out
-    /// ([`Room::put_out`]), each by its band, in their order. The room
-    /// puts nobody out: it frees no room by it.
     seekers: RefCell<Vec<i32>>,
-    /// The requests that took a turn up and told the room so
-    /// ([`Room::took_turn`]), each by its band, in their order.
     turns: RefCell<Vec<i32>>,
-    /// The room's two words to an arrival behind its ticket's filing
-    /// ([`Room::sought`]): its request may be listed, and a request stands
-    /// listed that it may put out. Both yes, but in the cases of one no.
+    carried: RefCell<Vec<Carried>>,
     sought: Cell<(bool, bool)>,
     /// Whether an unbook hold or stale refresh is active on this mock room.
     unbooking: Cell<bool>,
@@ -197,6 +208,7 @@ impl Pool {
         Self {
             seekers: RefCell::default(),
             turns: RefCell::default(),
+            carried: RefCell::default(),
             sought: Cell::new((true, true)),
             unbooking: Cell::new(false),
             free: Cell::new(free),
@@ -204,6 +216,7 @@ impl Pool {
             by_tokens: Cell::new(false),
             largest: Cell::new(u32::MAX),
             looks: Cell::new(0),
+            measures: Cell::new(0),
             blind: Cell::new(false),
             loses: Cell::new(0),
             unstaffed: Cell::new(false),
@@ -218,8 +231,6 @@ impl Pool {
         }
     }
 
-    /// What `part` asks of the load limit: one request, or its tokens
-    /// where the load limit counts tokens.
     fn asks(&self, part: Part) -> u32 {
         if self.by_tokens.get() {
             part.tokens
@@ -228,10 +239,6 @@ impl Pool {
         }
     }
 
-    /// Whether a part of `band` fits now: under the band's own ceiling,
-    /// the room less the reserves of the entries over the band, and no
-    /// larger than the largest part the room takes. A load limit that
-    /// counts tokens holds the part's own beside what is booked.
     fn fits(&self, part: Part, band: Option<i32>) -> bool {
         let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
@@ -269,9 +276,8 @@ impl Room for Pool {
         self.fits(part, Some(band))
     }
 
-    /// An arrival that passes puts its part on its worker at its pick: the
-    /// room's one load limit holds the part from here, as it holds a
-    /// turn's.
+    /// An arrival that passes puts its part on its worker at its pick; the room's one load limit
+    /// holds the part from here, as it holds a turn's.
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
         self.book(part, pools, Some(band))
     }
@@ -279,6 +285,7 @@ impl Room for Pool {
     /// The room's one load limit: its ceiling for the band less what is
     /// booked, in requests or in tokens, as the load limit counts.
     fn measure(&self, band: i32) -> Measure {
+        self.measures.set(self.measures.get() + 1);
         let level = self.entries.level_of(band);
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         let by_tokens = self.by_tokens.get();
@@ -289,6 +296,7 @@ impl Room for Pool {
             token: if by_tokens { 1.0 } else { 0.0 },
             uncached: 0.0,
             pool: 1,
+            ..Measure::NONE
         }
     }
 
@@ -320,7 +328,6 @@ impl Room for Pool {
         self.terms
     }
 
-    /// Each stated entry is a queue, and every other band a queue of its own.
     fn entries(&self) -> &BandEntries {
         &self.entries
     }
@@ -346,8 +353,9 @@ impl Room for Pool {
         self.sought.get()
     }
 
-    fn took_turn(&self, _: Part, _: u8, band: i32, _: Carried) {
+    fn took_turn(&self, _: Part, _: u8, band: i32, carried: Carried) {
         self.turns.borrow_mut().push(band);
+        self.carried.borrow_mut().push(carried);
     }
 
     fn owing(&self) -> Option<&LoadLimits> {
@@ -355,19 +363,12 @@ impl Room for Pool {
     }
 }
 
-/// The ends counted on `pool`, in their order.
 fn ended(pool: &Pool) -> Vec<(i32, TicketEnd, Duration)> {
     pool.ended.borrow().clone()
 }
 
-/// The ends a document counted under a name, for tickets it holds no
-/// more, each with its admission, its request's band, its end and its wait.
 type ByName = Vec<(String, i32, TicketEnd, Duration)>;
 
-/// A document a case writes: its rooms by admission and model, its
-/// number, and the ends it counted under a name ([`Rooms::unheld`]). It
-/// counts under every name it is told: whether an admission of the name
-/// is on is the engine's to say.
 #[derive(Debug, Default)]
 struct Spec(
     HashMap<(&'static str, &'static str), Pool>,
@@ -380,14 +381,11 @@ impl Spec {
         Self::default().with(ADMISSION, MODEL, Pool::with_room(free))
     }
 
-    /// The spec as the document behind the cases' first: a later number.
     fn later(mut self) -> Self {
         self.1 += 1;
         self
     }
 
-    /// The spec as the document `engine` holds in force: the number its
-    /// file stands under.
     fn under(mut self, engine: &InProcess) -> Self {
         self.1 = engine.tickets.file.lock().under;
         self
@@ -424,14 +422,12 @@ impl Rooms for Spec {
     }
 }
 
-/// The ends `spec` counted under a name, by the name and then the band.
 fn by_name(spec: &Spec) -> ByName {
     let mut told = spec.2.borrow().clone();
     told.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
     told
 }
 
-/// A new arrival of `band` under the cases' admission and model.
 fn asked(band: i32, seed: u64) -> Asked<'static> {
     Asked {
         admission: ADMISSION,
@@ -446,11 +442,10 @@ fn asked(band: i32, seed: u64) -> Asked<'static> {
         minted_under: LeaseId::OWN,
         holds: true,
         gateway: GatewayId::LOCAL,
-        held_blocks: 0,
+        held_tokens: 0,
     }
 }
 
-/// The ticket a held request was issued.
 fn held(admitted: Admitted) -> u64 {
     match admitted {
         Admitted::Held { id, .. } => id,
@@ -463,10 +458,6 @@ fn stands(tickets: &Tickets, id: u64) -> Option<Wait> {
     tickets.waiter(id).and_then(|waiter| waiter.read())
 }
 
-/// A request that fits passes with its part booked, and no word of a
-/// waiting ticket is left behind it. One that does not fit takes a ticket
-/// that states the admission's longest wait, under the bit of a host's own
-/// ids, and the room is told that a ticket waits.
 #[test]
 fn a_request_passes_where_it_fits_and_takes_a_ticket_where_it_does_not() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
@@ -502,9 +493,6 @@ fn a_request_passes_where_it_fits_and_takes_a_ticket_where_it_does_not() {
     assert_eq!(stands(&tickets, id), None);
 }
 
-/// The higher band goes first, then the earlier arrival, and only the
-/// first takes a turn: a wake over room for one gives one ticket its
-/// turn, which books, and the next wake finds no room.
 #[test]
 fn the_higher_band_goes_first_then_the_earlier_arrival() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -524,9 +512,6 @@ fn the_higher_band_goes_first_then_the_earlier_arrival() {
     assert!(!spec.pool().waits.get(), "the order is empty");
 }
 
-/// A new arrival passes no ticket of its band or of a higher one, though
-/// it would fit. One of a higher band than every waiting ticket is first
-/// in the order, and passes where it fits.
 #[test]
 fn a_new_arrival_passes_no_ticket_ahead_of_it() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -550,10 +535,6 @@ fn a_new_arrival_passes_no_ticket_ahead_of_it() {
     assert_eq!(stands(&tickets, waiting), None);
 }
 
-/// At its cap an admission refuses each new request that would take a
-/// ticket, a higher band's too, and puts no ticket out. The cap is one in
-/// a host: the tickets of another model count toward it. The hint is a
-/// second of the range, drawn by the request's seed.
 #[test]
 fn a_full_hold_refuses_a_new_ticket_and_puts_none_out() {
     let other = "model-b";
@@ -585,10 +566,6 @@ fn a_full_hold_refuses_a_new_ticket_and_puts_none_out() {
     assert_eq!(stands(&tickets, first), None, "no ticket was put out");
 }
 
-/// A request asked again with a ticket that still waits is answered that
-/// ticket, with the wait the ticket has left on the file's clock: none,
-/// past its longest wait. No second ticket is filed, so the cap counts the
-/// request once, and the ticket keeps its place ahead of a later arrival.
 #[test]
 fn a_ticket_that_still_waits_is_answered_again_with_the_wait_it_has_left() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -627,10 +604,6 @@ fn a_ticket_that_still_waits_is_answered_again_with_the_wait_it_has_left() {
     assert_eq!(stands(&tickets, later), None);
 }
 
-/// A ticket that still waits is given up where a request of another model
-/// states it. It leaves the file and its order, and the request is a new
-/// arrival of its own model. A later arrival of the ticket's model then
-/// passes where it fits, with no ticket ahead of it.
 #[test]
 fn a_waiting_ticket_stated_under_another_model_is_given_up() {
     let other = "model-b";
@@ -659,10 +632,6 @@ fn a_waiting_ticket_stated_under_another_model_is_given_up() {
     assert_eq!(fits, passes, "no ticket stands ahead in its order");
 }
 
-/// A request whose host holds no request passes where it fits, as any
-/// does. Where it would take a ticket it is refused as at the cap, with
-/// the hint its seed draws. No ticket is filed, and the room's word that
-/// a ticket waits stands as it stood.
 #[test]
 fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
@@ -706,12 +675,6 @@ fn a_host_that_holds_no_request_is_refused_where_it_would_take_a_ticket() {
     assert_eq!(stands(&tickets, waiting), None);
 }
 
-/// A ticket's request, asked again at its turn, passes on the turn's
-/// booking, and the ticket leaves the file. It is handed the part the turn
-/// booked, the one its ticket was issued for, where it states another
-/// size at its turn: what its caller ends is what was booked. Asked with
-/// a ticket whose turn has not come, it is answered that ticket again.
-/// Asked with one that is on file no more, it is a new arrival.
 #[test]
 fn a_request_at_its_turn_passes_on_the_turns_booking() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -730,6 +693,7 @@ fn a_request_at_its_turn_passes_on_the_turns_booking() {
         part: Part {
             tokens: 800,
             uncached: 0,
+            output: 0,
         },
         ..early
     };
@@ -748,11 +712,6 @@ fn a_request_at_its_turn_passes_on_the_turns_booking() {
     assert!(tickets.waiter(id).is_none(), "the ticket left the file");
 }
 
-/// A request asked again with a ticket that is on file no more is a new
-/// arrival. The ticket it takes waits no longer than the wait its host
-/// states with the first: the lesser of that and the admission's longest
-/// wait, from the second ticket's issue. With none stated the ticket
-/// waits no time, and the upkeep takes it a dispatch deadline on.
 #[test]
 fn a_second_ticket_waits_no_longer_than_the_wait_its_request_has_left() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -781,9 +740,6 @@ fn a_second_ticket_waits_no_longer_than_the_wait_its_request_has_left() {
     assert!(tickets.waiter(spent).is_none());
 }
 
-/// A turn that no ask follows within a lease's dispatch deadline ends as
-/// abandoned: the upkeep takes the ticket off the file, frees its booking
-/// and gives the next ticket its turn. A turn inside the deadline stands.
 #[test]
 fn a_turn_nobody_takes_up_ends_at_the_dispatch_deadline() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -807,10 +763,6 @@ fn a_turn_nobody_takes_up_ends_at_the_dispatch_deadline() {
     );
 }
 
-/// A host gives a ticket up in either state. A waiting one leaves its
-/// order and no longer counts toward the cap. One whose turn came frees
-/// its booking, and the next ticket takes the room. A second give-up, and
-/// one of a number never issued, change nothing.
 #[test]
 fn a_ticket_given_up_leaves_the_file_and_wakes_its_order() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -839,11 +791,6 @@ fn a_ticket_given_up_leaves_the_file_and_wakes_its_order() {
     assert_eq!(spec.pool().booked.get(), 1);
 }
 
-/// The close ends every waiting ticket with a hint drawn by its own seed,
-/// and says how many ended. Behind it a request that would take a ticket
-/// is refused as closed, one that fits still passes, and a second close
-/// finds the step closed. A ticket whose turn came stands: its host places
-/// it.
 #[test]
 fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(1), Instant::now());
@@ -889,9 +836,6 @@ fn the_close_ends_every_waiting_ticket_and_issues_none_behind_it() {
     assert_eq!(tickets.close(&spec, now), None);
 }
 
-/// A pool left with no worker gives every ticket its turn at once, with
-/// nothing booked, and a new arrival passes the step there: the profile
-/// sheds each with no endpoint.
 #[test]
 fn a_pool_with_no_worker_gives_every_ticket_its_turn() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -913,8 +857,6 @@ fn a_pool_with_no_worker_gives_every_ticket_its_turn() {
     );
 }
 
-/// One order a model: a pressed model's tickets stop no other model's. A
-/// wake of one model's order gives no turn in the other's.
 #[test]
 fn one_models_tickets_stop_no_other_models() {
     let other = "model-b";
@@ -940,11 +882,6 @@ fn one_models_tickets_stop_no_other_models() {
     assert_eq!(stands(&tickets, pressed), None);
 }
 
-/// A ticket handed back with a request of another model is no pass. The
-/// ticket leaves the file: its turn's booking ends on its own room, and
-/// the next ticket of its order takes that room. Its request is a new
-/// arrival of its own model, and takes a ticket where that model's room
-/// is full.
 #[test]
 fn a_ticket_handed_back_under_another_model_is_given_up() {
     let other = "model-b";
@@ -979,12 +916,6 @@ fn a_ticket_handed_back_under_another_model_is_given_up() {
     assert_eq!((spec.pool().booked.get(), room.booked.get()), (1, 0));
 }
 
-/// A pushed spec, by the admission's name. A ticket whose admission still
-/// holds its band keeps its place, and the later load limits decide its turn. A
-/// ticket whose band the later spec holds no more, and one whose
-/// admission left, has its turn at once with nothing booked. A turn
-/// booked on the load limits that went names their room: given up under the
-/// later spec, it takes nothing off the later load limits.
 #[test]
 fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     let gone = "nightly";
@@ -1031,8 +962,6 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     );
     assert_eq!(after.pool().booked.get(), 0);
 
-    // Given up, the turn that stood booked takes nothing off the later
-    // load limits, and the tickets released booked nothing there.
     tickets.give_up(turned, &after, now);
     tickets.give_up(unheld, &after, now);
     assert_eq!(after.pool().booked.get(), 0);
@@ -1047,13 +976,6 @@ fn a_pushed_spec_keeps_a_ticket_by_its_admissions_name() {
     assert_eq!(after.pool().booked.get(), 1);
 }
 
-/// A turn books on the room of one document, and names it. Under the
-/// next document its request passes with nothing booked, and a give-up
-/// ends nothing: no call takes a part off load limits that never held it. A
-/// call that still holds the earlier document behind the next one's
-/// apply changes nothing. Its wake gives no turn on load limits that went, its
-/// give-up leaves the ticket to the upkeep, and a request decided under
-/// it takes no ticket and books no part.
 #[test]
 fn a_turns_booking_is_its_own_documents() {
     let before = Spec::of(0);
@@ -1085,7 +1007,6 @@ fn a_turns_booking_is_its_own_documents() {
         "the load limits that went keep it"
     );
 
-    // A call that read the earlier document ahead of the apply.
     before.pool().free.set(3);
     tickets.reported(&before, now);
     tickets.sweep(&before, now + TERMS.queue_timeout + DISPATCH_TTL);
@@ -1100,17 +1021,10 @@ fn a_turns_booking_is_its_own_documents() {
     assert_eq!(late, Admitted::Passed { booked: None });
     assert_eq!(before.pool().booked.get(), 2, "and no part booked");
 
-    // The upkeep under the document in force ends the ticket given up.
     tickets.sweep(&after, now + TERMS.queue_timeout + DISPATCH_TTL);
     assert!(tickets.waiter(waits).is_none());
 }
 
-/// Between two lists of its host a pool's load limits count no worker, and a
-/// request alone asks the next list. The list falls and the upkeep
-/// passes: the tickets still wait. Where the room says that no list
-/// stands, one ticket's turn comes with nothing booked, and the others
-/// wait: its request has the next list asked. The room says it once a
-/// pass of its load limits.
 #[test]
 fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -1135,18 +1049,12 @@ fn between_two_lists_one_tickets_turn_has_the_next_list_asked() {
     let answer = tickets.admit(&again, spec.pool(), &spec, now);
     assert_eq!(answer, Admitted::Passed { booked: None });
 
-    // The load limits' next pass finds no list still, and says so again.
     spec.pool().unlisted.set(true);
     tickets.reported(&spec, now);
     assert_eq!(stands(&tickets, second), Some(Wait::Now));
     assert_eq!(stands(&tickets, third), None);
 }
 
-/// The longest wait: the file takes the ticket off and answers a hint
-/// from the range in force, which a later spec may have changed. It
-/// answers nothing where the ticket's turn came first. A ticket nobody
-/// waits on leaves at the upkeep, a dispatch deadline behind its longest
-/// wait.
 #[test]
 fn a_ticket_past_its_longest_wait_leaves_with_a_hint_of_the_range_in_force() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -1165,14 +1073,18 @@ fn a_ticket_past_its_longest_wait_leaves_with_a_hint_of_the_range_in_force() {
             ..Pool::with_room(0)
         },
     );
-    assert_eq!(tickets.waited(late, &later, now), Some(30));
-    assert_eq!(tickets.waited(late, &later, now), None, "it left the file");
+    assert_eq!(tickets.waited(late, &later, now), Waited::Hint(30));
+    assert_eq!(
+        tickets.waited(late, &later, now),
+        Waited::Gone,
+        "it left the file"
+    );
 
     later.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, later.pool(), now);
     assert_eq!(
         tickets.waited(turned, &later, now),
-        None,
+        Waited::Gone,
         "its turn came first"
     );
     later.pool().free.set(0);
@@ -1185,10 +1097,6 @@ fn a_ticket_past_its_longest_wait_leaves_with_a_hint_of_the_range_in_force() {
     assert!(!later.pool().waits.get());
 }
 
-/// A host's wait ends by itself: at the ticket's turn, at the close with
-/// the hint, and at its longest wait, each on the paused clock with no
-/// timer of the host's. A word said ahead of the wait's first poll is not
-/// lost.
 #[tokio::test(start_paused = true)]
 async fn a_wait_ends_at_its_turn_at_the_close_and_at_its_longest_wait() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -1231,7 +1139,6 @@ async fn a_wait_ends_at_its_turn_at_the_close_and_at_its_longest_wait() {
     assert_eq!(waiter.hint(), 5, "by the terms it was issued under");
 }
 
-/// What a host hands back of the ticket of number `id`.
 fn ticket(id: u64) -> Ticket {
     Ticket {
         id,
@@ -1239,15 +1146,6 @@ fn ticket(id: u64) -> Ticket {
     }
 }
 
-/// A request whose turn came is not held again, whichever admission the
-/// later spec names for it. Its ticket's admission left at the apply, so
-/// its turn came with nothing booked. Handed back under the admission the
-/// later spec binds its model to, whose load limit is full, the request passes
-/// with nothing booked and takes no second ticket. A turn that stood
-/// booked on another admission's room ends there, and the next ticket of
-/// that order takes the room. Each ticket is counted once, as a turn:
-/// under its admission's name where the later spec was applied, and on
-/// its own room where the ask took its turn up.
 #[test]
 fn a_turned_ticket_is_not_held_again_under_another_admission() {
     let (gone, next) = ("nightly", "daily");
@@ -1278,16 +1176,12 @@ fn a_turned_ticket_is_not_held_again_under_another_admission() {
     );
     assert!(tickets.waiter(ticket).is_none(), "the ticket left the file");
     assert_eq!(room.booked.get(), 0);
-    // Its end was counted where the later spec was applied, under its
-    // admission's name: the ask that hands it back counts none.
     assert_eq!(
         by_name(&after),
         [(gone.to_owned(), -100, TicketEnd::Turn, Duration::ZERO)]
     );
     assert!(ended(room).is_empty());
 
-    // A turn booked on its own admission's room, handed back under
-    // another admission of the document in force.
     let spec = Spec::of(0).with(next, MODEL, Pool::with_room(0));
     let tickets = Tickets::default();
     let first = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
@@ -1314,8 +1208,6 @@ fn a_turned_ticket_is_not_held_again_under_another_admission() {
         "the room the turn gave back is the next ticket's"
     );
     assert_eq!((spec.pool().booked.get(), other.booked.get()), (1, 0));
-    // The ask took the turn up: its end is a turn's, on the ticket's own
-    // room, and the other admission's room counts none.
     assert_eq!(
         ended(spec.pool()),
         [(-100, TicketEnd::Turn, Duration::ZERO)]

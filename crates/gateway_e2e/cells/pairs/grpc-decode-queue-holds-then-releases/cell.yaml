@@ -1,0 +1,56 @@
+shows: Over gRPC, a pair held by a decode load limit that pushed load reports fill is held once in the spec's queue and placed once the decode worker reports idle.
+
+workers:
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate, role: decode }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, role: decode }
+        is: 0
+  - state_load: { worker: d1, load: { num_running_reqs: 1 } }
+  - until:
+      report_read: { worker: d1, running: 1 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, role: decode }
+        is: 1
+  - send: { as: held, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - state_load: { worker: d1, load: { num_running_reqs: 0 } }
+  - until:
+      report_read: { worker: d1, running: 0 }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 2
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { d1: 1 }, attempts: 2 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

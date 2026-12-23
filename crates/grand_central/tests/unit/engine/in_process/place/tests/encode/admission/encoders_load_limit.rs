@@ -1,5 +1,3 @@
-//! Encoder reports steer requests with media without holding the pair.
-
 use std::{collections::HashMap, time::Duration};
 
 use serde_json::{json, Value};
@@ -20,7 +18,6 @@ use crate::{
 
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// `waiting` gives queued requests in encoder list order, all sampled at the same instant.
 pub(super) fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let report = |&waiting| WorkerLoadResponse {
@@ -41,15 +38,11 @@ fn gated() -> Value {
 }
 
 fn gating() -> &'static InProcess {
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    admitting(document, gated())
+    admitting(by_turns(), gated())
 }
 
-/// Only `model-b` uses the admission. The stock binding has no encoder load limit.
 fn gating_another_model() -> &'static InProcess {
     let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
     let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
@@ -93,7 +86,6 @@ fn sent<'a>(
 #[test]
 fn each_side_uses_both_limits_of_its_own_pool() {
     let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
     for profile in document.profiles.values_mut() {
         profile.filter = vec!["healthy".into(), "has-capacity".into()];
     }
@@ -169,8 +161,6 @@ async fn a_report_limit_on_encoders_counts_no_would_hold() {
     drop((first, second, bare, third));
 }
 
-/// When this model has an encoder limit and the caller lends three lists without items,
-/// placement checks the third list before the pair path sees just two.
 #[tokio::test(start_paused = true)]
 async fn a_request_with_no_item_has_the_encoders_list_asked() {
     let engine = gating();
@@ -200,8 +190,6 @@ async fn a_request_with_no_item_has_the_encoders_list_asked() {
     task.abort();
 }
 
-/// An empty encoder pool leaves admission open here. Only placement needs an encoder
-/// when the request has an item.
 #[test]
 fn a_model_with_no_encoder_has_its_encoders_load_limit_close_nothing() {
     let engine = gating();
@@ -236,20 +224,19 @@ fn a_model_with_no_encoder_has_its_encoders_load_limit_close_nothing() {
     drop((bare, listed));
 }
 
-/// The first request without items still checks the third list. Once the prefill list knows
-/// this model has no encoder limit, such requests skip even a new encoder list.
 #[test]
 fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let engine = gating_another_model();
     let mut three = Three::of([2, 2, 2], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
     let asked = |three: &Three| {
-        let own = engine.loaded();
-        let encoders = own.members_of(three.published[2].lent());
-        encoders.load_limits[LoadLimits::ENCODERS].get().is_some()
+        engine
+            .loaded()
+            .members_kept(three.published[2].lent())
+            .is_some()
     };
     drop(sent(engine, &three, said, None).expect("a placement"));
-    assert!(asked(&three), "a list's first request asks");
+    assert!(!asked(&three), "a list's first request");
 
     let encoders = Arc::clone(&three.workers[2]);
     three.published[2] = PublishedList::with_facts(encoders, |_| FixedFacts::default());
@@ -261,7 +248,6 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     );
 }
 
-/// With only two lists, the encoder pool was never consulted. Its limit closes nothing.
 #[test]
 fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_load_limits() {
     let engine = gating();
@@ -286,7 +272,6 @@ fn a_pair_whose_host_lends_no_encoders_list_is_judged_by_its_own_load_limits() {
     drop(placed);
 }
 
-/// The empty-pool shortcut of an admission with no scheduler keeps no word for the encoders.
 #[test]
 fn an_empty_prefill_list_leaves_the_encoders_list_asked() {
     let encoders_only = json!({ "load_limits": {

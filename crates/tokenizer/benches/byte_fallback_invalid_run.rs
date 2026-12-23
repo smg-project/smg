@@ -1,8 +1,3 @@
-//! The cost of streaming a long ByteFallback byte run that contains an invalid
-//! byte early: the incremental decoder must not re-decode a window that grows
-//! with every byte of the run (one decode per token of linear length made the
-//! whole run quadratic). A WordLevel vocabulary with every byte token, no
-//! model download.
 #![allow(clippy::expect_used)]
 
 use std::sync::Arc;
@@ -30,8 +25,6 @@ fn byte_fallback_tokenizer() -> Arc<dyn TokenizerTrait> {
     Arc::new(HuggingFaceTokenizer::from_tokenizer(native))
 }
 
-/// `tokens` byte tokens of CJK text (three bytes per character); with
-/// `invalid_at`, the byte at that position is `0xFF`.
 fn run(tokens: usize, invalid_at: Option<usize>) -> Vec<u32> {
     let text: String = "日本語".chars().cycle().take(tokens / 3 + 1).collect();
     let mut ids: Vec<u32> = text

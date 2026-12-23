@@ -1,5 +1,3 @@
-//! Audit logging for MCP approval decisions.
-
 use std::{collections::VecDeque, sync::Arc};
 
 use chrono::{DateTime, Utc};

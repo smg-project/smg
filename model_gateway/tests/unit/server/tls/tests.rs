@@ -50,15 +50,13 @@ mod unix_key_permissions {
 
     fn key_file(mode: u32) -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().expect("temp file");
-        // The mode is what the check reads; the content is not a key (and
-        // not shaped like one, for the pre-commit hook that looks for one).
+        // The content is not shaped like a key, for the pre-commit hook that looks for one.
         file.write_all(b"not a key\n").expect("write");
         std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(mode))
             .expect("set the mode");
         file
     }
 
-    /// Counts the WARN events on this thread's subscriber.
     struct Warnings(Arc<AtomicUsize>);
 
     impl<S: tracing::Subscriber> Layer<S> for Warnings {
@@ -73,9 +71,6 @@ mod unix_key_permissions {
         }
     }
 
-    /// A file the gateway owns is shared by any group or other bit; a file
-    /// another user owns is shared by group write or any other bit, not by
-    /// group read (the way the gateway reads a secret volume's key).
     #[test]
     fn a_key_file_open_to_more_than_its_owner_is_shared() {
         assert_eq!(shared_mode(0o644, true), Some(0o644));
@@ -95,7 +90,6 @@ mod unix_key_permissions {
 
     #[test]
     fn a_key_file_readable_by_its_group_or_by_others_is_shared() {
-        // The files below are the test's own, so every group or other bit counts.
         assert_eq!(shared_private_key_mode(key_file(0o644).path()), Some(0o644));
         assert_eq!(shared_private_key_mode(key_file(0o640).path()), Some(0o640));
         assert_eq!(shared_private_key_mode(key_file(0o600).path()), None);
@@ -118,8 +112,6 @@ mod unix_key_permissions {
     }
 }
 
-/// Self-contained test PKI (CA + server + client certificates) generated in
-/// memory with OpenSSL.
 struct TestPki {
     ca_cert: X509,
     ca_key: PKey<Private>,
@@ -316,10 +308,6 @@ fn hex_encode(bytes: &[u8]) -> String {
         })
 }
 
-/// Spawns a live HTTPS test server using [`prepare_https_listener`] that echoes
-/// back the `Option<Extension<ClientCertIdentity>>` and peer socket address on
-/// `/whoami`, returns `204 No Content` on `/empty`, and streams chunks on
-/// `/stream` until the returned gate flips to `true`.
 fn spawn_mtls_test_server_with_stream(
     rustls_config: RustlsConfig,
     validation: ActiveValidation,
@@ -412,7 +400,6 @@ fn spawn_mtls_test_server_with_stream(
     (addr, handle, stop_stream_tx)
 }
 
-/// Spawns a live HTTPS test server using [`prepare_https_listener`].
 fn spawn_mtls_test_server(
     rustls_config: RustlsConfig,
     validation: ActiveValidation,
@@ -423,10 +410,6 @@ fn spawn_mtls_test_server(
     (addr, handle)
 }
 
-/// Performs an HTTP/1.1 `GET /whoami` over TLS against `addr` on a blocking
-/// thread, optionally presenting `client` and verifying the server against
-/// `server_ca`. Returns `Ok((status, json_body))` or `Err(reason)` on TLS
-/// handshake / transport failure.
 async fn https_whoami(
     addr: SocketAddr,
     server_ca: &X509,
@@ -624,11 +607,8 @@ fn build_server_config_validates_inputs() {
     let server_a = pki_a.issue_server("localhost");
     let server_b = pki_b.issue_server("localhost");
 
-    // Empty server cert
     assert!(build_server_config(b"", &server_a.key_pem, &[], None).is_err());
-    // Invalid key
     assert!(build_server_config(&server_a.cert_pem, b"not a key", &[], None).is_err());
-    // Multiple private keys in one PEM file must be rejected
     let mut two_keys = server_a.key_pem.clone();
     two_keys.extend_from_slice(&server_b.key_pem);
     let two_key_err = build_server_config(&server_a.cert_pem, &two_keys, &[], None)
@@ -638,9 +618,7 @@ fn build_server_config_validates_inputs() {
         two_key_err.contains("2 private keys"),
         "unexpected error: {two_key_err}"
     );
-    // Mismatched cert/key
     assert!(build_server_config(&server_a.cert_pem, &server_b.key_pem, &[], None).is_err());
-    // client_auth without CAs
     assert!(build_server_config(
         &server_a.cert_pem,
         &server_a.key_pem,
@@ -648,7 +626,6 @@ fn build_server_config_validates_inputs() {
         Some(TlsClientAuthMode::Required)
     )
     .is_err());
-    // Empty client CA bundle
     assert!(build_server_config(
         &server_a.cert_pem,
         &server_a.key_pem,
@@ -656,7 +633,6 @@ fn build_server_config_validates_inputs() {
         Some(TlsClientAuthMode::Required)
     )
     .is_err());
-    // Garbage client CA bundle
     assert!(build_server_config(
         &server_a.cert_pem,
         &server_a.key_pem,
@@ -665,8 +641,6 @@ fn build_server_config_validates_inputs() {
     )
     .is_err());
 
-    // Valid server-only, required (default + explicit), and optional configs:
-    // TLS-only retains rustls session resumption; mTLS disables it.
     let tls_only =
         build_server_config(&server_a.cert_pem, &server_a.key_pem, &[], None).expect("tls-only");
     assert!(
@@ -759,13 +733,11 @@ async fn mtls_required_rejects_missing_cert_and_wrong_ca_and_attaches_identity()
         Some(TlsClientAuthMode::Required),
     );
 
-    // 1. No client cert -> rejected
     assert!(
         https_whoami(addr, &ca_trusted.ca_cert, None).await.is_err(),
         "missing client cert must be rejected under required mode"
     );
 
-    // 2. Cert from untrusted CA -> rejected
     assert!(
         https_whoami(addr, &ca_trusted.ca_cert, Some(&wrong_ca_client))
             .await
@@ -773,7 +745,6 @@ async fn mtls_required_rejects_missing_cert_and_wrong_ca_and_attaches_identity()
         "client cert signed by untrusted CA must be rejected"
     );
 
-    // 3. Valid client cert -> 200 with exact ClientCertIdentity
     let (status, body) = https_whoami(addr, &ca_trusted.ca_cert, Some(&valid_client))
         .await
         .expect("valid mTLS request succeeds");
@@ -793,7 +764,6 @@ async fn mtls_required_rejects_missing_cert_and_wrong_ca_and_attaches_identity()
     let expected_sha = hex_encode(&Sha256::digest(valid_client.cert.to_der().expect("der")));
     assert_eq!(body["sha256"], json!(expected_sha));
 
-    // 4. Two requests on the same keep-alive connection both observe the cached ClientCertIdentity
     let ca_clone = ca_trusted.ca_cert.clone();
     let cert_clone = valid_client.cert.clone();
     let key_clone = valid_client.key_pem.clone();
@@ -866,14 +836,12 @@ async fn mtls_optional_allows_unauthenticated_and_rejects_wrong_ca_and_attaches_
         Some(TlsClientAuthMode::Optional),
     );
 
-    // 1. No client cert -> 200 with authenticated=false
     let (status, body) = https_whoami(addr, &ca_trusted.ca_cert, None)
         .await
         .expect("optional mode must allow unauthenticated clients");
     assert_eq!(status, 200);
     assert_eq!(body["authenticated"], json!(false));
 
-    // 2. Wrong CA cert -> still rejected!
     assert!(
         https_whoami(addr, &ca_trusted.ca_cert, Some(&wrong_ca_client))
             .await
@@ -881,7 +849,6 @@ async fn mtls_optional_allows_unauthenticated_and_rejects_wrong_ca_and_attaches_
         "optional mode must still reject a client cert signed by an untrusted CA"
     );
 
-    // 3. Valid client cert -> 200 with identity attached
     let (status, body) = https_whoami(addr, &ca_trusted.ca_cert, Some(&valid_client))
         .await
         .expect("optional mode attaches identity for valid cert");
@@ -997,11 +964,12 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         initial_digest,
     ));
 
-    let watch_handle = start_auto_reload(Arc::clone(&reloader)).expect("start TLS auto reload");
+    let watch_handle = Arc::clone(&reloader)
+        .start_watching()
+        .expect("start TLS auto reload");
     let (addr, server_handle) =
         spawn_mtls_test_server(rustls_config, validation, Some(TlsClientAuthMode::Required));
 
-    // Initial state: CA1 client passes, CA2 client fails.
     let (status, _) = https_whoami(addr, &ca1.ca_cert, Some(&client1))
         .await
         .expect("CA1 client passes initially");
@@ -1013,10 +981,8 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         "CA2 client must fail initially"
     );
 
-    // Unchanged reload is a no-op returning Ok(false).
     assert_eq!(reloader.reload(), Ok(false));
 
-    // 1. Atomically rotate client CA file to CA2: watch reloads automatically without rebinding.
     rotate_file(&ca_path, &ca2.ca_pem);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -1032,7 +998,6 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         );
         time::sleep(Duration::from_millis(50)).await;
     }
-    // Old CA1 client must now be rejected immediately (session resumption disabled).
     assert!(
         https_whoami(addr, &ca1.ca_cert, Some(&client1))
             .await
@@ -1040,7 +1005,6 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         "retired CA1 client must be rejected after CA rotation"
     );
 
-    // 2. Corrupt client CA and two-key server files both fail closed: active CA2 remains in force.
     rotate_file(&ca_path, b"corrupt-pem-data");
     assert!(reloader.reload().is_err());
     let (status, _) = https_whoami(addr, &ca1.ca_cert, Some(&client2))
@@ -1061,7 +1025,6 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
         .expect("two-key reload failure must preserve active server1+CA2 config");
     assert_eq!(status, 200);
 
-    // 3. Rotate server cert+key to server2 (signed by CA2).
     rotate_file(&cert_path, &server2.cert_pem);
     rotate_file(&key_path, &server2.key_pem);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1081,8 +1044,6 @@ async fn mtls_hot_reload_rotates_client_ca_and_server_cert_under_auto_reload() {
     server_handle.shutdown();
 }
 
-/// Opens a persistent HTTP/1.1 TLS stream wrapped in a single [`BufReader`]
-/// for keep-alive reuse tests.
 fn open_tls_stream(
     addr: SocketAddr,
     server_ca: &X509,
@@ -1114,9 +1075,6 @@ fn open_tls_stream(
     )
 }
 
-/// Sends one HTTP/1.1 `GET /whoami` on an existing keep-alive TLS stream,
-/// consumes the complete framed response body, and returns
-/// `(status_code, raw_headers_lowercase)`.
 fn keepalive_get_status(
     reader: &mut BufReader<openssl::ssl::SslStream<TcpStream>>,
 ) -> (u16, String) {
@@ -1147,8 +1105,6 @@ async fn mtls_keepalive_add_only_rotation_stays_open_and_revocation_returns_421(
     let mut ca1_and_ca2 = ca1.ca_pem.clone();
     ca1_and_ca2.extend_from_slice(&ca2.ca_pem);
 
-    // 1. Required mode: [CA1] -> [CA1, CA2] keeps CA1 keep-alive connection at 200;
-    //    then [CA1, CA2] -> [CA2] evicts it with 421 + Connection: close.
     let BuiltServerConfig {
         config: initial_cfg,
         verifier,
@@ -1196,7 +1152,6 @@ async fn mtls_keepalive_add_only_rotation_stays_open_and_revocation_returns_421(
         let mut stream = open_tls_stream(addr, &ca1_cert, Some(&client1_cert));
         assert_eq!(keepalive_get_status(&mut stream).0, 200);
 
-        // Add-only rotation [CA1] -> [CA1, CA2]: existing CA1 keep-alive connection stays 200.
         rotate_file(&ca_path_clone, &ca1_and_ca2_clone);
         assert_eq!(reloader_clone.reload(), Ok(true));
         assert_eq!(
@@ -1205,7 +1160,6 @@ async fn mtls_keepalive_add_only_rotation_stays_open_and_revocation_returns_421(
             "add-only CA rotation [A] -> [A, B] must preserve valid keep-alive connections"
         );
 
-        // Removal rotation [CA1, CA2] -> [CA2]: CA1 connection evicted with 421 + Connection: close.
         rotate_file(&ca_path_clone, &ca2_pem);
         assert_eq!(reloader_clone.reload(), Ok(true));
         let (status, headers) = keepalive_get_status(&mut stream);
@@ -1222,8 +1176,6 @@ async fn mtls_keepalive_add_only_rotation_stays_open_and_revocation_returns_421(
     .expect("required keep-alive task");
     server_handle.shutdown();
 
-    // 2. Optional mode: [CA1] -> [CA1, CA2] keeps both authed & unauthed at 200;
-    //    [CA1, CA2] -> [CA2] evicts authed with 421 while unauthed stays 200.
     rotate_file(&ca_path, &ca1.ca_pem);
     let BuiltServerConfig {
         config: opt_cfg,
@@ -1356,18 +1308,16 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
         .identity(reqwest::Identity::from_pem(&identity_pem).expect("client1 identity"))
         .build()
         .expect("reqwest h2 mTLS client");
-    let url = format!("https://localhost:{}/whoami", addr.port());
-    let stream_url = format!("https://localhost:{}/stream", addr.port());
-    let empty_url = format!("https://localhost:{}/empty", addr.port());
+    let url = format!("https://{addr}/whoami");
+    let stream_url = format!("https://{addr}/stream");
+    let empty_url = format!("https://{addr}/empty");
 
-    // 1. Initial H2 request succeeds over HTTP/2.
     let resp1 = client.get(&url).send().await.expect("h2 req 1");
     assert_eq!(resp1.status(), StatusCode::OK);
     assert_eq!(resp1.version(), Version::HTTP_2);
     let body1: Value = resp1.json().await.expect("body1 json");
     let peer_before = body1["peer"].as_str().expect("peer").to_owned();
 
-    // 2. Add-only CA rotation [CA1] -> [CA1, CA2]: existing H2 connection stays 200.
     rotate_file(&ca_path, &ca1_and_ca2);
     assert_eq!(reloader.reload(), Ok(true));
     let resp2 = client.get(&url).send().await.expect("h2 req 2");
@@ -1380,8 +1330,6 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
         "add-only CA rotation must reuse the original HTTP/2 connection"
     );
 
-    // 3. Start a concurrent streaming HTTP/2 response on the SAME connection
-    //    before revoking CA1 so active DATA frames are in flight when 421 fires.
     let mut active_stream = client
         .get(&stream_url)
         .send()
@@ -1398,9 +1346,6 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
         "concurrent H2 stream must be actively delivering chunks"
     );
 
-    // 4. Removal rotation [CA1, CA2] -> [CA2]: new request gets full 421 (no
-    //    Connection: close header per RFC 9113) while the concurrent stream
-    //    continues cleanly under HTTP/2 GOAWAY until END_STREAM.
     rotate_file(&ca_path, &ca2.ca_pem);
     assert_eq!(reloader.reload(), Ok(true));
     let resp3 = client.get(&url).send().await.expect("h2 req 3 gets 421");
@@ -1432,10 +1377,6 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
     {}
     drop(active_stream);
 
-    // 5. Subsequent request on the same pooled client must NOT loop 421:
-    //    GOAWAY closed the connection, forcing a fresh TLS handshake that fails
-    //    against CA2. Bound each attempt with `timeout_at` so a stalled send
-    //    fails the test instead of hanging or counting as a close.
     let deadline = time::Instant::now() + Duration::from_secs(5);
     loop {
         let attempt = time::timeout_at(deadline, client.get(&url).send())
@@ -1464,10 +1405,8 @@ async fn mtls_http2_add_only_rotation_stays_open_and_revocation_returns_421_and_
         "prior H2 connection must close before starting zero-window check"
     );
 
-    // 6. Zero-window H2 peer withholding DATA credit (holding all 421 responses
-    //    alive unread so neither WINDOW_UPDATE nor RST_STREAM is ever sent):
-    //    GOAWAY immediately refuses new streams, and STALE_CONN_DRAIN_DEADLINE
-    //    (1s) force-closes the server-side connection task at elapsed >= 900ms.
+    // STALE_CONN_DRAIN_DEADLINE (1s) force-closes the server-side connection task at elapsed >=
+    // 900ms.
     rotate_file(&ca_path, &ca1.ca_pem);
     assert_eq!(reloader.reload(), Ok(true));
     let zero_win_h2 = crate::server::http_client_builder()
@@ -1589,7 +1528,6 @@ async fn mtls_keepalive_connection_survives_server_cert_only_rotation() {
         let mut stream = open_tls_stream(addr, &ca1_cert, Some(&client1));
         assert_eq!(keepalive_get_status(&mut stream).0, 200);
 
-        // Rotate ONLY server cert+key; client CA stays unchanged.
         rotate_file(&cert_path, &server2.cert_pem);
         rotate_file(&key_path, &server2.key_pem);
         assert_eq!(reloader.reload(), Ok(true));

@@ -1,6 +1,3 @@
-//! One [`AdminOps`] per registered worker name in the process. `GET /admin/ops/{worker}`
-//! reports the effects of the gateway's `/flush_cache`, `/start_profile` and `/stop_profile`.
-
 use std::{
     collections::{HashMap, VecDeque},
     fs, io,
@@ -21,8 +18,6 @@ use crate::{
     overrides::{for_port, fresh_for_port, WorkerOverrides},
 };
 
-/// `POST /start_profile` JSON or gRPC `StartProfileRequest`. Omitted activities default
-/// to an empty list and `profile_by_stage` to false. Other fields are optional.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ProfileOptions {
     pub output_dir: Option<String>,
@@ -48,14 +43,12 @@ pub(crate) enum Media {
     Audio,
 }
 
-/// `calls` counts worker data calls by method on arrival, including refusals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
     GetLoads,
     GetTokenizer,
     GetModelInfo,
     GetServerInfo,
-    /// The wire's `HealthCheck`, or a `grpc.health.v1` check or watch.
     Health,
     SubscribeKvEvents,
     HttpHealth,
@@ -94,23 +87,16 @@ impl Call {
     }
 }
 
-/// One generation request received before admission (`GET /admin/received/{worker}`).
 #[derive(Clone, Serialize)]
 pub(crate) struct Receipt {
-    /// Arrival order across workers in this process, starting at 1.
     pub seq: u64,
-    /// Compare Unix nanoseconds to order prefill and decode receipts across processes.
     arrived_unix_ns: u64,
     worker: String,
-    /// The worker's role; `None` on a regular worker.
     role: Option<&'static str>,
-    /// gRPC ID with its pair suffix, or HTTP body `rid` (empty if absent).
     request_id: String,
-    /// The HTTP `x-request-id` header; `None` where none came and on gRPC.
     x_request_id: Option<String>,
 }
 
-/// Keep the newest [`RECORD_CAPACITY`] receipts process-wide, oldest first.
 static RECEIVED: Mutex<VecDeque<Receipt>> = Mutex::new(VecDeque::new());
 
 const ABORT_ID_CAPACITY: usize = 256;
@@ -124,7 +110,6 @@ struct Aborts {
 #[derive(Default)]
 struct HttpListeners {
     current: Option<Arc<HttpConcurrency>>,
-    // The fleet still exposes the earlier engines' caches after a port is reused.
     engines: Vec<Engine>,
 }
 
@@ -179,8 +164,6 @@ fn keep_latest<T>(entries: &mut VecDeque<T>, entry: T, capacity: usize) {
     entries.push_back(entry);
 }
 
-/// Canned workers have no engine to count generation requests. Encodes bypass the engine
-/// and script, so tests read their counts here too.
 pub struct AdminOps {
     name: String,
     requests: AtomicU64,
@@ -190,9 +173,7 @@ pub struct AdminOps {
     profiles_started: AtomicU64,
     profiles_stopped: AtomicU64,
     encodes: AtomicU64,
-    /// The media references the encodes took, by [`Media`] in its order.
     encoded: [AtomicU64; 3],
-    /// The calls the worker received, by [`Call`] in its order.
     calls: [AtomicU64; Call::ALL.len()],
     running: Mutex<Option<ProfileRun>>,
     last_trace: Mutex<Option<PathBuf>>,
@@ -247,7 +228,6 @@ fn since_epoch() -> Duration {
 }
 
 impl AdminOps {
-    /// Restarting a worker under the same name preserves its cumulative counts.
     pub fn register(name: &str) -> Arc<Self> {
         registry().register(name)
     }
@@ -311,9 +291,6 @@ impl AdminOps {
         Some(self.name())
     }
 
-    /// Count requests that reach generation, including rendezvous refusals and injected
-    /// failures. Exclude messages the wire rejects and bodies over the size limit.
-    /// See [`Self::file_receipt`] for the TokenSpeed exception.
     pub(crate) fn record_request(
         &self,
         role: Option<Role>,
@@ -324,14 +301,12 @@ impl AdminOps {
         self.count_request();
     }
 
-    /// One request more in `requests`, where its receipt is filed already.
     pub(crate) fn count_request(&self) {
         self.requests.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// File on arrival to preserve order. Count at the same point except when TokenSpeed
-    /// prefill waits for encode. Count only after the wait succeeds. A request that ends
-    /// during the wait has a receipt but no count.
+    /// File on arrival to preserve order. Count at the same point except when TokenSpeed prefill
+    /// waits for encode. Count only after the wait succeeds.
     pub(crate) fn file_receipt(
         &self,
         role: Option<Role>,
@@ -353,7 +328,6 @@ impl AdminOps {
         keep_latest(&mut records, receipt, RECORD_CAPACITY);
     }
 
-    /// Up to `limit` receipts with `seq > since`, oldest first (`all` includes all workers).
     pub(crate) fn received(worker: &str, since: u64, limit: usize) -> Vec<Receipt> {
         let records = RECEIVED.lock().unwrap_or_else(PoisonError::into_inner);
         let first = records.partition_point(|r| r.seq <= since);
@@ -365,8 +339,6 @@ impl AdminOps {
             .collect()
     }
 
-    /// Count each gRPC `Abort` ID and each HTTP request the client drops before the reply ends.
-    /// Keep only the newest `ABORT_ID_CAPACITY` IDs, oldest first.
     pub(crate) fn record_abort(&self, request_id: &str) {
         let mut aborts = self.aborts.lock().unwrap_or_else(PoisonError::into_inner);
         aborts.count += 1;
@@ -381,13 +353,10 @@ impl AdminOps {
         self.requests.load(Ordering::Relaxed)
     }
 
-    /// Count vLLM encoder completions and TokenSpeed or SGLang `Encode` calls here.
-    /// The gateway's per-worker request count excludes encodes.
     pub fn record_encode(&self) {
         self.encodes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count media references only for admitted encodes. A fault refusal takes none.
     pub(crate) fn record_encoded(&self, media: Media, references: usize) {
         let references = u64::try_from(references).unwrap_or(u64::MAX);
         self.encoded[media as usize].fetch_add(references, Ordering::Relaxed);
@@ -397,15 +366,13 @@ impl AdminOps {
         self.calls[call as usize].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Request a cache reset and `AllBlocksCleared` from each engine without waiting for
-    /// in-flight requests. The reply counts engines (zero for a canned worker without a cache).
+    /// The reply counts engines (zero for a canned worker without a cache).
     pub fn flush<'a>(&self, engines: impl IntoIterator<Item = &'a Engine>) -> String {
         let cleared = engines.into_iter().map(Engine::reset).count();
         self.flushes.fetch_add(1, Ordering::Relaxed);
         format!("{}: cache cleared on {cleared} engine(s)", self.name)
     }
 
-    /// Reject a second start while a profile is running.
     pub fn start_profile(&self, options: ProfileOptions) -> Result<String, String> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
         if running.is_some() {
@@ -427,8 +394,6 @@ impl AdminOps {
         Ok(message)
     }
 
-    /// Reject a stop without an active run. Otherwise try to write one trace with the run's
-    /// options and time span, creating the output directory if needed.
     pub fn stop_profile(&self) -> Result<String, String> {
         let run = self
             .running
@@ -466,7 +431,6 @@ impl AdminOps {
         ))
     }
 
-    /// Default to `mock-worker-profiles` under the process's temporary directory.
     fn output_dir(options: &ProfileOptions) -> PathBuf {
         options
             .output_dir

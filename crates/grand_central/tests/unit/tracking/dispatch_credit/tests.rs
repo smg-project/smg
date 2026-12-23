@@ -192,8 +192,6 @@ fn a_send_with_no_stated_size_counts_only_as_a_request() {
     );
 }
 
-/// A send of text alone keeps its bytes over four as an estimate. The documents' terms read it as
-/// tokens, the whole read states it apart from stated tokens, and a report reflecting it takes it.
 #[test]
 fn a_send_of_text_alone_counts_by_its_bytes_over_four_in_the_documents_terms() {
     let (engine, sent) = built(None);
@@ -228,7 +226,6 @@ fn a_send_of_text_alone_counts_by_its_bytes_over_four_in_the_documents_terms() {
             tokens: u64::from(TOKENS) + 110,
         }
     );
-    // Per-send reads give zero stated tokens for text-only sends.
     assert_eq!(
         instants(&sent, &clock(0), &a),
         [
@@ -293,11 +290,9 @@ fn a_folded_send_of_no_stated_size_leaves_that_count_with_its_fold() {
         estimated_tokens: 0,
     };
     assert_eq!(sent.read(&clock(0), &a), every);
-    // The first sampled read folds ten unsized sends even when the report covers none.
     a.load = Some(LoadRow::default());
     a.load_sampled_at_micros = sent_at(START) - 1;
     assert_eq!(sent.read(&clock(0), &a), every);
-    // The exact cutoff covers both the fold and the unsized sends still held individually.
     a.load_sampled_at_micros = sent_at(START);
     assert_eq!(
         sent.read(&clock(0), &a),
@@ -333,8 +328,6 @@ fn a_busy_row_counts_every_send_past_the_bound_and_hands_its_newest_one_by_one()
         ..CreditedDispatches::default()
     };
     assert_eq!(sent.read(&clock(0), &a), every);
-    // The read folds the oldest first, as a release does: the ten oldest keep no time or size,
-    // and the other 8,191 are handed.
     let handed = instants(&sent, &clock(0), &a);
     assert_eq!(handed.len(), 8191);
     let newest = handed.iter().filter(|&&(_, tokens)| tokens == 19);
@@ -384,7 +377,6 @@ fn the_limit_ends_sends_at_its_cutoff_and_earlier() {
 #[test]
 fn a_report_sampled_sooner_than_the_delay_behind_a_send_leaves_it_counted() {
     let (engine, sent) = counting(delayed(None, REPORT_DELAY_MS));
-    // One row is read whole and the other by its two numbers.
     let mut rows = [row(211, 3), row(223, 3)];
     for row in &mut rows {
         send(&engine, row, START, TOKENS);
@@ -408,7 +400,6 @@ fn a_delayed_report_ends_the_sends_its_delay_reaches_and_keeps_the_newer() {
     let mut a = row(227, 3);
     send(&engine, &a, START, 281);
     send(&engine, &a, START + 4_000, TOKENS);
-    // Six milliseconds behind the first send and two behind the second.
     a.load = Some(LoadRow::default());
     a.load_sampled_at_micros = START + u64::from(DELAY) + 6_000;
     assert_eq!(sent.read(&clock(0), &a), one(TOKENS));
@@ -439,8 +430,6 @@ fn the_limit_ends_a_send_whose_report_is_too_soon_for_the_delay() {
     );
 }
 
-/// A later count under a delay no standing count has takes a copy of the standing send: a read
-/// under its delay ends the send in the copy alone; the standing count (nine ms) holds it still.
 #[test]
 fn a_read_under_a_later_documents_other_delay_ends_a_send_in_its_copy_alone() {
     let (standing, long) = counting(delayed(None, 9));
@@ -450,14 +439,12 @@ fn a_read_under_a_later_documents_other_delay_ends_a_send_in_its_copy_alone() {
     next.succeed(&standing);
     let facts = clock(0);
     assert_eq!(short.read(&facts, &a), one(TOKENS), "a copy of the send");
-    // Six milliseconds behind the send: under the delay of nine, past the delay of five.
     a.load = Some(LoadRow::default());
     a.load_sampled_at_micros = START + u64::from(DELAY) + 6_000;
     assert_eq!(short.read(&facts, &a), CreditedDispatches::default());
     assert_eq!(long.read(&facts, &a), one(TOKENS), "its own entries");
 }
 
-/// Matching credit settings share both new sends and report-driven releases.
 #[test]
 fn a_later_count_under_the_standing_settings_shares_the_standing_entries() {
     let (standing, stood) = counting(delayed(None, REPORT_DELAY_MS));
@@ -468,15 +455,12 @@ fn a_later_count_under_the_standing_settings_shares_the_standing_entries() {
     send(&next, &a, START, TOKENS);
     let facts = clock(0);
     assert_eq!(stood.read(&facts, &a).requests, 2, "the later engine's too");
-    // A report past the delay, read through the later count alone.
     a.load = Some(LoadRow::default());
     a.load_sampled_at_micros = sent_at(START) + REPORT_DELAY;
     assert_eq!(later.read(&facts, &a), CreditedDispatches::default());
     assert_eq!(stood.credits().held(a.id), 0, "let go for both");
 }
 
-/// A copy holds each send at its instant and size, in its standing row's lane, and reads and hands
-/// as that count does; its shorter limit lets go what it ends, and the standing count holds all.
 #[test]
 fn a_copy_holds_each_send_at_its_instant_and_size_and_reads_under_its_own_limit() {
     let (standing, stood) = built(None);
@@ -493,7 +477,6 @@ fn a_copy_holds_each_send_at_its_instant_and_size_and_reads_under_its_own_limit(
     standing.on_dispatched(&text, &target(&a), Side::Single, DELAY);
     let (next, later) = built(Some(2));
     next.succeed(&standing);
-    // At the clock's start no limit applies. 404 bytes are 101 tokens.
     let facts = clock(0);
     let whole = CreditedDispatches {
         requests: 3,
@@ -509,7 +492,6 @@ fn a_copy_holds_each_send_at_its_instant_and_size_and_reads_under_its_own_limit(
     ];
     assert_eq!(instants(&stood, &facts, &a), lane_by_lane);
     assert_eq!(instants(&later, &facts, &a), lane_by_lane);
-    // One millisecond behind the last send and six behind the others: the limit of two ends those.
     let now = clock(sent_at(START + 5_000) + 1_000);
     let last = CreditedDispatches {
         unsized_requests: 1,
@@ -553,8 +535,6 @@ fn two_counts(limits: [Option<u32>; 2]) -> (Engine, [Arc<DispatchCredit>; 2]) {
     (engine, counts)
 }
 
-/// `work` has let go its send to the first worker, past its limit, and `rest` its send to the
-/// second, at that worker's report: a later count under another limit holds both sends, each once.
 #[test]
 fn a_copy_takes_each_rank_from_the_standing_count_that_holds_the_most() {
     let (standing, [work, rest]) = two_counts([Some(1), None]);
@@ -603,7 +583,6 @@ fn a_delay_longer_than_a_u32_of_microseconds_holds_to_its_end() {
     assert_eq!(sent.read(&clock(0), &a), CreditedDispatches::default());
 }
 
-/// What `DispatchCreditPass::sends` hands of `row` under `facts`: each send's instant and tokens.
 fn instants(sent: &DispatchCredit, facts: &RequestFacts<'_>, row: &Candidate) -> Vec<(u64, u32)> {
     let mut handed = Vec::new();
     let each = |at_micros, tokens| handed.push((at_micros, tokens));
@@ -615,8 +594,6 @@ fn sent_at(issued_micros: u64) -> u64 {
     issued_micros + u64::from(DELAY)
 }
 
-/// Under its bound a row's per-send read hands exactly the sends the two totals count, across a
-/// release, and itself lets go what a report reaches. A rank hands its own; an unheld row, none.
 #[test]
 fn the_instants_read_are_the_sends_the_two_numbers_count_across_a_release() {
     let (engine, sent) = built(None);
@@ -624,7 +601,6 @@ fn the_instants_read_are_the_sends_the_two_numbers_count_across_a_release() {
     send(&engine, &a, START, TOKENS);
     send(&engine, &a, START + 1, 0);
     send(&engine, &a, START + 20, 293);
-    // Another rank of the worker holds a send of its own.
     let other = row(a.id.0, 7);
     send(&engine, &other, START + 40, 17);
     let facts = clock(0);
@@ -641,7 +617,6 @@ fn the_instants_read_are_the_sends_the_two_numbers_count_across_a_release() {
         tokens: u64::from(TOKENS) + 293,
     };
     assert_eq!(sent.pass(&facts).counts(&a), counts);
-    // A sample instant on a row that holds no report ends nothing.
     a.load_sampled_at_micros = sent_at(START + 1);
     assert_eq!(instants(&sent, &facts, &a), all);
     // The per-send read runs first to prove it releases the entries itself.
@@ -675,7 +650,6 @@ fn the_instants_follow_the_profiles_report_delay_and_its_time_limit() {
     assert!(instants(&sent, &clock(sent_at(START) + 2_000), &a).is_empty());
 }
 
-/// A stage that needs global dispatch order must sort across lanes.
 #[test]
 fn the_instants_come_lane_by_lane_and_oldest_first_within_a_lane() {
     let (engine, sent) = built(None);
@@ -702,8 +676,6 @@ fn the_instants_come_lane_by_lane_and_oldest_first_within_a_lane() {
     assert_eq!(instants(&sent, &clock(0), &a), handed);
 }
 
-/// A send reported while the instants are read is not lost: the read holds every lane while it
-/// calls, so the record lands behind it and the next read hands the send.
 #[test]
 fn a_send_reported_while_the_instants_are_read_lands_behind_the_read() {
     let (engine, sent) = built(None);
@@ -719,7 +691,6 @@ fn a_send_reported_while_the_instants_are_read_lands_behind_the_read() {
         let mut sender = None;
         sent.pass(&facts).sends(&a, |at_micros, tokens| {
             held &= entry.lanes_held_for_test();
-            // The first call starts a send to the row on another thread.
             sender.get_or_insert_with(|| {
                 let sender = scope.spawn(|| {
                     started.store(true, Ordering::Release);
@@ -784,12 +755,12 @@ fn the_two_number_read_releases_the_sends_a_report_reflects() {
     a.load = Some(LoadRow::default());
     a.load_sampled_at_micros = at;
 
-    // Read the totals first to prove they release credit without help from the full read.
     let facts = clock(at + 400);
     let later = DispatchCounts {
         requests: 1,
         tokens: 293,
     };
+    // The counts are read first, so they must release the sends without the full read.
     assert_eq!(sent.pass(&facts).counts(&a), later);
     assert_eq!(sent.read(&facts, &a), one(293));
 }
@@ -875,7 +846,6 @@ fn a_join_drops_the_sends_told_behind_its_ids_removal() {
     let a = row(139, 3);
     let b = row(149, 3);
     engine.on_membership(&Membership::Removed(a.id));
-    // A request placed ahead of the removal tells its dispatch behind it.
     for candidate in [&a, &b] {
         send(&engine, candidate, START, TOKENS);
     }
@@ -886,8 +856,6 @@ fn a_join_drops_the_sends_told_behind_its_ids_removal() {
     assert_eq!(reads.of(&b), one(TOKENS));
 }
 
-/// A count that follows another reads and writes the followed count's entries and none of its own:
-/// a send, each pass's reads, the reads of a dump, and a worker's removal.
 #[cfg(feature = "in-process")]
 #[test]
 fn every_word_of_a_count_that_follows_goes_to_the_entries_of_the_count_it_follows() {
@@ -1025,7 +993,6 @@ fn two_scorers_in_one_profile_share_one_tally() {
     assert_eq!(readers[1].read(&clock(0), &a), one(TOKENS));
 }
 
-/// Two rows with equal reports, sampled ahead of every send of a case.
 fn reporting() -> [Candidate; 2] {
     [(0, 191), (1, 193)].map(|(position, id)| Candidate {
         position,
@@ -1035,8 +1002,6 @@ fn reporting() -> [Candidate; 2] {
     })
 }
 
-/// The `reporting` rows with their reports sampled `behind` microseconds after the send that `send`
-/// makes of a lease issued at `START`.
 fn sampled(behind: u64) -> [Candidate; 2] {
     reporting().map(|row| Candidate {
         load_sampled_at_micros: START + u64::from(DELAY) + behind,
@@ -1044,8 +1009,6 @@ fn sampled(behind: u64) -> [Candidate; 2] {
     })
 }
 
-/// The engine of generation `by` tells `count` a send to rank `(7, 0)` under a lease issued at
-/// `issued` by generation `of`: born ended where the count's cutoff says so.
 #[cfg(feature = "in-process")]
 fn told(by: u64, count: &DispatchCredit, of: u64, issued: u64) {
     let lease = leased(of, issued);
@@ -1067,6 +1030,8 @@ fn leased(generation: u64, issued_micros: u64) -> Lease {
     }
 }
 
+#[cfg(feature = "controller")]
+mod ended_plumbing;
 mod least_load;
 #[cfg(feature = "in-process")]
 mod over_lists;

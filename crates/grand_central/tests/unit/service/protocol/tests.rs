@@ -1,5 +1,3 @@
-//! Check omitted fields against older encodings and added fields against older readers.
-
 use std::fmt::Debug;
 
 use prost::Message;
@@ -138,7 +136,6 @@ fn both_hellos_keep_the_peer_name_with_or_without_a_settings_digest() {
     }
 }
 
-/// Only the two fields used here out of protocol 2's nine `DecideRequest` fields.
 #[derive(Clone, PartialEq, Message)]
 struct OlderRequest {
     #[prost(bytes = "vec", tag = "1")]
@@ -147,7 +144,6 @@ struct OlderRequest {
     decode_later: bool,
 }
 
-/// A protocol 2 peer still reads sequence and term for an unknown `ControllerFrame` case.
 #[derive(Clone, PartialEq, Message)]
 struct OlderFrame {
     #[prost(uint64, tag = "1")]
@@ -156,7 +152,6 @@ struct OlderFrame {
     term: u64,
 }
 
-/// A `WorkerRow` as such a peer reads one: its first field and its last.
 #[derive(Clone, PartialEq, Message)]
 struct OlderRow {
     #[prost(fixed64, tag = "1")]
@@ -165,14 +160,12 @@ struct OlderRow {
     drain_settle_secs: Option<u32>,
 }
 
-/// A `SnapshotRequest` as such a peer reads one: its last field.
 #[derive(Clone, PartialEq, Message)]
 struct OlderSnapshotRequest {
     #[prost(uint32, tag = "4")]
     limit: u32,
 }
 
-/// The worker and final two protocol 2 `LeaseAssertion` fields.
 #[derive(Clone, PartialEq, Message)]
 struct OlderAssertion {
     #[prost(fixed64, tag = "3")]
@@ -183,7 +176,6 @@ struct OlderAssertion {
     age_ms: u32,
 }
 
-/// A reader without the worker key still knows the session key and worker ID.
 #[derive(Clone, PartialEq, Message)]
 struct OlderPin {
     #[prost(fixed64, tag = "1")]
@@ -219,7 +211,6 @@ fn a_frame_states_a_named_profile_and_a_ticket_and_an_older_peer_reads_past_both
     let bytes = crossed(&stated);
     assert_eq!(OlderRequest::decode(bytes.as_slice()), Ok(before));
 
-    // Zero is a present ticket, distinct from omission.
     let zero = proto::DecideRequest {
         ticket: Some(0),
         ..plain.clone()
@@ -229,7 +220,6 @@ fn a_frame_states_a_named_profile_and_a_ticket_and_an_older_peer_reads_past_both
     assert_eq!(read.ticket, Some(0));
 }
 
-/// Ticket order matters. Even an empty list selects the `Turns` case.
 #[test]
 fn a_frame_tells_turns_and_an_older_peer_reads_its_term_alone() {
     let told = proto::ControllerFrame {
@@ -253,6 +243,35 @@ fn a_frame_tells_turns_and_an_older_peer_reads_its_term_alone() {
     assert!(matches!(read.frame, Some(Frame::Turns(turns)) if turns.tickets.is_empty()));
 }
 
+/// An empty list still selects the `Hashing` case: it tells that no model has a size of record.
+#[test]
+fn a_frame_tells_block_sizes_again_and_an_older_peer_reads_its_term_alone() {
+    let told = proto::ControllerFrame {
+        seq: 9,
+        term: 4,
+        frame: Some(Frame::Hashing(proto::HashingPush {
+            models: vec![proto::ModelHashing {
+                model: "model-a".to_owned(),
+                block_size: 256,
+                kind: proto::HashKind::Token.into(),
+                seed_rule: String::new(),
+            }],
+        })),
+        ..Default::default()
+    };
+    let bytes = crossed(&told);
+    assert_eq!(
+        OlderFrame::decode(bytes.as_slice()),
+        Ok(OlderFrame { seq: 9, term: 4 })
+    );
+    let empty = proto::ControllerFrame {
+        frame: Some(Frame::Hashing(proto::HashingPush::default())),
+        ..told
+    };
+    let read = proto::ControllerFrame::decode(crossed(&empty).as_slice()).expect("read");
+    assert!(matches!(read.frame, Some(Frame::Hashing(push)) if push.models.is_empty()));
+}
+
 /// Envelope field 8 distinguishes zero gateways from an omitted count even without a member.
 #[test]
 fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {
@@ -272,7 +291,6 @@ fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {
             ..plain.clone()
         };
         let bytes = crossed(&counted);
-        // Six bytes: a key and a number each for the frame's three words.
         assert_eq!(bytes, [1 << 3, 9, 2 << 3, 4, 8 << 3, stated]);
         assert_eq!(OlderFrame::decode(bytes.as_slice()), Ok(before.clone()));
         let read = proto::ControllerFrame::decode(bytes.as_slice()).expect("read");
@@ -291,12 +309,10 @@ fn a_frame_states_a_count_of_gateways_and_an_older_peer_reads_past_it() {
         ..welcome.clone()
     };
     let mut older = crossed(&welcome);
-    // The key of field 8 as a varint, and the count.
     older.extend([8 << 3, 3]);
     assert_eq!(crossed(&among), older);
 }
 
-/// The row retains an unknown HTTP version's number. Its typed accessor returns `Unspecified`.
 #[test]
 fn a_row_states_a_wire_number_and_an_http_version_and_an_older_peer_reads_past_both() {
     let plain = proto::WorkerRow {
@@ -336,7 +352,6 @@ fn a_row_states_a_wire_number_and_an_http_version_and_an_older_peer_reads_past_b
     );
 }
 
-/// Session keys are packed, eight bytes each.
 #[test]
 fn a_snapshot_request_states_its_session_keys_and_an_older_peer_reads_past_them() {
     let keys: Vec<u64> = (1..=128_u64)
@@ -353,7 +368,6 @@ fn a_snapshot_request_states_its_session_keys_and_an_older_peer_reads_past_them(
         session_keys: Vec::new(),
         ..stated
     };
-    // The field's tag, the length of two bytes, and the keys.
     assert_eq!(bytes.len(), bare.encoded_len() + 1 + 2 + 128 * 8);
     let read = proto::SnapshotRequest::decode(bytes.as_slice()).expect("read");
     assert_eq!(read.session_keys, keys);
@@ -392,7 +406,6 @@ fn an_assertion_states_a_chosen_side_and_an_older_peer_reads_past_it() {
     assert!(read.leases.first().is_some_and(|lease| lease.chosen) && read.last);
 }
 
-/// Each nonzero worker key costs nine bytes in lease field 8 or pin field 6.
 #[test]
 fn a_pages_rows_state_their_workers_key_and_an_older_peer_reads_past_it() {
     // A fixed64 field's tag: its number, and the wire type 1.
@@ -436,4 +449,139 @@ fn a_pages_rows_state_their_workers_key_and_an_older_peer_reads_past_it() {
     assert_eq!(bytes.len(), before.encoded_len() + 9);
     assert_eq!(bytes[bytes.len() - 9], tag(6));
     assert_eq!(OlderPin::decode(bytes.as_slice()), Ok(before));
+}
+
+#[cfg(any(feature = "controller", feature = "follower"))]
+#[test]
+fn certificate_subject_extracts_uri_dns_or_cn_and_refuses_ambiguous_or_invalid() {
+    use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, SanType};
+    use rustls::pki_types::CertificateDer;
+
+    use super::certificate_subject;
+
+    let leaf = |dns: &[&str], uris: &[&str], cns: &[&str], ips: &[&str]| {
+        let key = KeyPair::generate().expect("key");
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        for cn in cns {
+            params.distinguished_name.push(DnType::CommonName, *cn);
+        }
+        for name in dns {
+            params.subject_alt_names.push(SanType::DnsName(
+                (*name).to_owned().try_into().expect("dns"),
+            ));
+        }
+        for uri in uris {
+            params
+                .subject_alt_names
+                .push(SanType::URI((*uri).to_owned().try_into().expect("uri")));
+        }
+        for ip in ips {
+            params
+                .subject_alt_names
+                .push(SanType::IpAddress(ip.parse().expect("ip")));
+        }
+        params.self_signed(&key).expect("cert").der().clone()
+    };
+
+    let spiffe = "spiffe://cluster.local/ns/smg/sa/gw-1";
+    assert_eq!(
+        certificate_subject(&leaf(&[], &[spiffe], &[], &[])).as_deref(),
+        Some(spiffe)
+    );
+    assert_eq!(
+        certificate_subject(&leaf(&["gw-dns"], &[spiffe], &["gw-cn"], &["127.0.0.1"])).as_deref(),
+        Some(spiffe)
+    );
+    assert_eq!(
+        certificate_subject(&leaf(&["gw-dns"], &[], &["gw-cn"], &["127.0.0.1"])).as_deref(),
+        Some("gw-dns")
+    );
+    assert_eq!(
+        certificate_subject(&leaf(&[], &[], &["gw-cn"], &["127.0.0.1"])).as_deref(),
+        Some("gw-cn")
+    );
+    let exact = "a".repeat(253);
+    let over = "a".repeat(254);
+    assert_eq!(
+        certificate_subject(&leaf(&[], &[], &[&exact], &[])).as_deref(),
+        Some(exact.as_str())
+    );
+    assert_eq!(certificate_subject(&leaf(&[], &[], &[&over], &[])), None);
+    for invalid in ["", "Test Client", "gw-a,gw-b", "gw\t1"] {
+        assert_eq!(
+            certificate_subject(&leaf(&[], &[], &[invalid], &[])),
+            None,
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        certificate_subject(&leaf(
+            &["gw-dns"],
+            &["spiffe://a/1", "spiffe://a/2"],
+            &["gw-cn"],
+            &[]
+        )),
+        None
+    );
+    assert_eq!(
+        certificate_subject(&leaf(
+            &["gw-dns"],
+            &["spiffe://a/has space"],
+            &["gw-cn"],
+            &[]
+        )),
+        None
+    );
+    assert_eq!(
+        certificate_subject(&leaf(&["gw-1", "gw-2"], &[], &["gw-cn"], &[])),
+        None
+    );
+    assert_eq!(
+        certificate_subject(&leaf(&["*.smg.internal"], &[], &["gw-cn"], &[])),
+        None
+    );
+    // rcgen deduplicates CNs in DistinguishedName; build minimal DER directly to test two CNs.
+    let der = |tag: u8, body: &[u8]| -> Vec<u8> {
+        let mut out = vec![tag, u8::try_from(body.len()).expect("short DER")];
+        out.extend_from_slice(body);
+        out
+    };
+    let cn_rdn = |v: &str| {
+        let mut atv = der(0x06, &[0x55, 0x04, 0x03]);
+        atv.extend(der(0x0C, v.as_bytes()));
+        der(0x31, &der(0x30, &atv))
+    };
+    let cert_with_subject = |subj: &[u8]| {
+        let mut tbs = der(0x02, &[1]);
+        for _ in 0..3 {
+            tbs.extend(der(0x30, &[]));
+        }
+        tbs.extend(der(0x30, subj));
+        tbs.extend(der(0x30, &[]));
+        let mut cert = der(0x30, &tbs);
+        cert.extend(der(0x30, &[]));
+        cert.extend(der(0x03, &[0]));
+        CertificateDer::from(der(0x30, &cert))
+    };
+    let one_cn = cn_rdn("gw-1");
+    assert_eq!(
+        certificate_subject(&cert_with_subject(&one_cn)).as_deref(),
+        Some("gw-1")
+    );
+    let mut two_cns = one_cn;
+    two_cns.extend(cn_rdn("gw-2"));
+    assert_eq!(certificate_subject(&cert_with_subject(&two_cns)), None);
+    assert_eq!(certificate_subject(&leaf(&[], &[], &[], &[])), None);
+    assert_eq!(
+        certificate_subject(&leaf(&[], &[], &[], &["127.0.0.1"])),
+        None
+    );
+    assert_eq!(
+        certificate_subject(&CertificateDer::from(vec![0x30, 0x00])),
+        None
+    );
+    let mut trailing = leaf(&["gw-1"], &[], &[], &[]).to_vec();
+    trailing.push(0x00);
+    assert_eq!(certificate_subject(&CertificateDer::from(trailing)), None);
 }

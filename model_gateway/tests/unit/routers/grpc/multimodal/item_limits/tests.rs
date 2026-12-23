@@ -20,9 +20,6 @@ fn engine(pairs: &[(Modality, usize, RuntimeType)]) -> HashMap<Modality, EngineI
         .collect()
 }
 
-/// The label parses as the servicers write it; anything else in it is
-/// skipped rather than refused, so a label from a newer servicer still
-/// yields what this router understands.
 #[test]
 fn the_label_parses_as_the_servicers_write_it() {
     assert_eq!(
@@ -37,9 +34,6 @@ fn the_label_parses_as_the_servicers_write_it() {
     assert!(parse_item_limits("image=0").is_empty());
 }
 
-/// A model's engine limit is the smallest its workers advertise, per
-/// modality, whatever their runtime; a worker without the label does not
-/// count, and a model without any has no engine limit.
 #[test]
 fn a_models_engine_limit_is_the_smallest_its_workers_advertise() {
     let registry = registry_with(vec![
@@ -77,9 +71,6 @@ fn a_models_engine_limit_is_the_smallest_its_workers_advertise() {
     assert!(engine_item_limits(&unlabelled, MODEL).is_empty());
 }
 
-/// The engine's limit caps the router's own (the flag, the environment
-/// override, the spec's), which keep their precedence below it; without
-/// an engine limit nothing changes.
 #[test]
 fn engine_limits_cap_the_routers_own_limits() {
     use ItemLimitSource::{Engine, Env, Flag, Spec};
@@ -125,15 +116,11 @@ fn engine_limits_cap_the_routers_own_limits() {
     let effective = effective_item_limits(&spec, &HashMap::new(), &no_flag, |_| None);
     assert_eq!(effective[&Modality::Image], at(128, Spec));
     assert_eq!(effective[&Modality::Video], at(8, Spec));
-    // A modality the spec does not declare stays undeclared, whatever the
-    // engine says about it.
     let audio = engine(&[(Modality::Audio, 1, RuntimeType::Vllm)]);
     let effective = effective_item_limits(&spec, &audio, &no_flag, |_| None);
     assert!(!effective.contains_key(&Modality::Audio));
 }
 
-/// The refusal names the count, the limit and what set it, with the
-/// engine's own knob for the runtime that advertised the limit.
 #[test]
 fn over_limit_requests_are_refused_naming_the_limit_and_its_origin() {
     let refusal = |source| {
@@ -164,6 +151,5 @@ fn over_limit_requests_are_refused_naming_the_limit_and_its_origin() {
         },
     )]);
     assert!(check_item_counts(&image_urls(8), &limits).is_ok());
-    // A modality without a limit here is the spec's to validate.
     assert!(check_item_counts(&image_urls(9), &HashMap::new()).is_ok());
 }

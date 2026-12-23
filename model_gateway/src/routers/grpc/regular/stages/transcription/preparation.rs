@@ -1,7 +1,3 @@
-//! Transcription preparation: resolve the family, validate capabilities,
-//! synthesize the chat-shaped backend request, and run the shared chat
-//! preparation (template render + multimodal audio expansion + tokenize).
-
 use async_trait::async_trait;
 use axum::response::Response;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -25,7 +21,6 @@ use crate::routers::{
     },
 };
 
-/// Transcription preparation stage.
 pub(crate) struct TranscriptionPreparationStage;
 
 #[async_trait]
@@ -33,7 +28,6 @@ impl PipelineStage for TranscriptionPreparationStage {
     async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         let (request, audio) = ctx.transcription_input_arc();
 
-        // Resolve the family serving this model (fail-closed).
         let family = resolve_family(&ctx.components.worker_registry, &ctx.input.model_id)
             .ok_or_else(|| {
                 error::bad_request(
@@ -45,7 +39,6 @@ impl PipelineStage for TranscriptionPreparationStage {
                 )
             })?;
 
-        // Capability gate + response format resolution.
         if request.stream.unwrap_or(false) && !family.supports_streaming() {
             return Err(error::bad_request(
                 "streaming_transcription_not_supported",
@@ -65,16 +58,9 @@ impl PipelineStage for TranscriptionPreparationStage {
         }
         let format = parse_response_format(request.response_format.as_deref()).map_err(|e| *e)?;
 
-        // Synthesize the chat-shaped backend request from the family's prompt
-        // convention. This is the audio->chat construction that used to live
-        // in the router; it now runs inside the pipeline.
         let chat_request = std::sync::Arc::new(build_chat_request(&request, &audio, family)?);
 
-        // Run the shared chat preparation (template + multimodal audio
-        // expansion + tokenize + stop decoder), then store the transcription
-        // variant carrying the synthesized request and response contract.
         let (token_ids, processed_messages, _tool_constraints) =
-            // A transcription carries no images: no pool to resolve a wire dtype over.
             prepare_chat_like(ctx, &chat_request, &[]).await?;
 
         ctx.state.preparation = Some(PreparationOutput::Transcription {
@@ -92,12 +78,6 @@ impl PipelineStage for TranscriptionPreparationStage {
     }
 }
 
-/// Build the chat-shaped request for one audio file: an optional sanitized
-/// system prompt, the audio as a user turn (ahead of the family's instruction,
-/// if it has one), the family's template flags, and — when a language is
-/// given — an assistant continuation that forces the transcript (via the
-/// generic `continue_final_message` prefill). Greedy, single-choice,
-/// whole-file.
 fn build_chat_request(
     body: &TranscriptionRequest,
     audio: &AudioFile,

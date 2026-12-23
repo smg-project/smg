@@ -66,8 +66,8 @@
 //!   threshold: the bound the gateway's own pile rule already applies to
 //!   its in-flight prompts; the record carries no per-request figure to be
 //!   sharper with. That veto ends with
-//!   progress, or with a record that shows the engine producing again while
-//!   this gateway has no silent pile of its own. The requests counted are the
+//!   progress, a record showing output resumed without a local silent pile, or
+//!   stream/backend retirement (polls preserve it while a stream retries). The requests counted are the
 //!   tracked ones, streaming generations to the worker over gRPC, whose
 //!   responses the gateway sees one by one ([`WorkerRuntime::tracked_load`]): an
 //!   HTTP worker, a PD side or a non-streaming generation gives no signal
@@ -138,58 +138,44 @@
 //! its own state machine, and the veto is simply gone once the worker talks.
 
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{atomic::Ordering, Arc, OnceLock},
     time::{Duration, Instant},
 };
 
 use tracing::{info, warn};
 
 use crate::{
-    identity::basic::{StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
+    identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
-    runtime::WorkerRuntime,
+    runtime::{EngineActivity, WorkerRuntime},
     worker::WorkerStatus,
 };
 
 const DEFAULT_STALL: Duration = Duration::from_secs(2);
 const DEFAULT_WEDGE: Duration = Duration::from_secs(3);
-/// Three idle heartbeats of a servicer's stream (one every five seconds once
-/// its record stops changing), and past the ten-second load-poll interval, so
-/// a stream that stopped while the poll still answers is never judged by its
-/// silence alone.
+/// Three idle heartbeats of a servicer's stream, and past the ten-second load-poll interval, so a
+/// stopped stream is never judged by its silence alone while the poll still answers.
 const DEFAULT_STALE: Duration = Duration::from_secs(15);
+const DEFAULT_UNREACHABLE_TRIAL: Duration = Duration::from_secs(30);
+const TRIAL_CAUSE: &str = "unreachable trial";
 
-/// How often the sweep runs.
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
 
-/// In-flight requests this many deep with no token for the wedge threshold
-/// are a wedged engine even when nothing new arrives (a saturated client
-/// stops adding to the pile); fewer could be a long prefill.
+/// This many in flight with no token for the wedge threshold is a wedge even when nothing new
+/// arrives; fewer could be a long prefill.
 const WEDGE_PILE: usize = 4;
 
-/// The prefill-aware wedge bound never exceeds this (unless the configured
-/// threshold itself does): a leak in the prefill books must not blind the
-/// rule for good.
+/// A leak in the prefill books must not blind the rule for good.
 const WEDGE_BOUND_CAP: Duration = Duration::from_secs(120);
 
-/// The wedge bound while a worker is on a prompt longer than any it has
-/// answered ([`WorkerRuntime::prefill_cold_shape`]): the cap, outright. An engine
-/// meeting a shape it has not run may build a kernel for it first, a minute
-/// of silence with nothing on the wire to tell it from a freeze, so the
-/// gateway gives the shape the most the prefill stretch could, and a real
-/// wedge met there is caught at the cap, once per new longest prompt.
+/// An engine meeting a shape it has not run may build a kernel first, a minute of silence with
+/// nothing on the wire to tell it from a freeze.
 const COLD_SHAPE_GRACE: Duration = WEDGE_BOUND_CAP;
 
-/// The wedge bound for the worker whose `state` this is, now: the configured
-/// threshold, or the time the engine may still need before the first token
-/// of its in-flight prompts is due, or the cold-shape grace while one of them
-/// is longer than any the worker has answered, whichever is longest. A worker
-/// that keeps no state (`None`) has the configured threshold.
 fn wedge_bound(state: Option<&WorkerRuntime>, wedge: Duration) -> Duration {
     wedge_bound_given(state, wedge, cold_shape_grace(state, 0))
 }
 
-/// [`wedge_bound`] at the given cold-shape `grace`.
 fn wedge_bound_given(state: Option<&WorkerRuntime>, wedge: Duration, grace: Duration) -> Duration {
     bound_over(
         wedge,
@@ -199,10 +185,6 @@ fn wedge_bound_given(state: Option<&WorkerRuntime>, wedge: Duration, grace: Dura
     )
 }
 
-/// The cold-shape grace for the worker whose `state` this is, with `extra`
-/// more prompt tokens about to be dispatched: [`COLD_SHAPE_GRACE`] while the
-/// worker is on a prompt longer than any it has answered, zero otherwise. A
-/// worker that keeps no state (`None`) has none.
 fn cold_shape_grace(state: Option<&WorkerRuntime>, extra: u64) -> Duration {
     if state.is_some_and(|state| state.prefill_cold_shape(extra)) {
         COLD_SHAPE_GRACE
@@ -211,34 +193,17 @@ fn cold_shape_grace(state: Option<&WorkerRuntime>, extra: u64) -> Duration {
     }
 }
 
-/// The wedge rule's bound over an `eta` the engine may still need: the
-/// configured threshold or the ETA, whichever is longer, capped.
 fn bound_over(wedge: Duration, eta: Duration) -> Duration {
     wedge.max(eta).min(wedge.max(WEDGE_BOUND_CAP))
 }
 
-/// How long a disaggregated prefill side of `prompt_tokens` dispatched to
-/// `worker` now may produce nothing before its request gives up on it: the
-/// wedge rule's bound, with the side's own prompt behind what the worker is
-/// already prefilling ([`WorkerRuntime::prefill_eta`]) at twice the time the
-/// worker's rate gives, as the engine-reported rule allows for the prefill
-/// in hand (`silence_allowance`): the rate is an estimate, the answer can
-/// come an engine step after the prefill (a prefill worker that
-/// polls the KV transfer answers after its next forward), and
-/// a side's verdict fails its request where that rule's veto only steers.
-/// So a long prompt on a busy worker gets twice the time its measured rate
-/// says it needs, a short one the configured threshold, a prompt longer
-/// than any the worker has answered the cold-shape grace, and nothing more
-/// than the cap; a decode side counts that time once
-/// ([`decode_side_bound`]). A PD side joins no pile and is never vetoed by
-/// one; the request is what the bound ends. `None` when the rule is off (a
-/// zero threshold).
+/// Twice the ETA because the rate is an estimate and the answer can come an engine step after the
+/// prefill. `None` when the rule is off (a zero threshold).
 pub fn prefill_side_bound(worker: &Arc<dyn Worker>, prompt_tokens: u64) -> Option<Duration> {
     let (_, wedge, _) = thresholds();
     prefill_side_bound_with(worker, prompt_tokens, wedge)
 }
 
-/// [`prefill_side_bound`] at the given wedge threshold.
 fn prefill_side_bound_with(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
@@ -292,10 +257,6 @@ fn prefill_side_bound_behind_encode_with(
     side_bound_given(state, prompt_tokens, wedge, 2, grace)
 }
 
-/// A side's bound at the given wedge threshold: the threshold, `times` the
-/// time a prompt of `prompt_tokens` takes behind what `worker` is already
-/// prefilling, or the cold-shape grace, whichever is longest, capped.
-/// `None` when the rule is off (a zero threshold).
 fn side_bound_with(
     worker: &Arc<dyn Worker>,
     prompt_tokens: u64,
@@ -313,7 +274,6 @@ fn side_bound_with(
     )
 }
 
-/// [`side_bound_with`] at the given cold-shape `grace`.
 fn side_bound_given(
     state: Option<&WorkerRuntime>,
     prompt_tokens: u64,
@@ -329,27 +289,13 @@ fn side_bound_given(
     })
 }
 
-/// How long a sequential disaggregated decode side of `prompt_tokens`
-/// dispatched now may produce nothing before its request gives up on it:
-/// the prefill side's bound for the same prompt on `prefills`, the worker
-/// whose prefill of the prompt stands before the side's first token
-/// ([`prefill_side_bound`]): the prefill worker when the side was handed its
-/// KV (the handoff moves what that prefill produced), the decode worker when
-/// it recomputes the prompt itself (no handoff: a fan-out, or a prefill that
-/// returned no transfer parameters), with that prefill's time once, not
-/// twice: the side's first token waits on a prefill that has answered, or
-/// on the decode worker's own at the cold rate, not on one still to come
-/// behind a busy worker's backlog. The configured threshold for a short
-/// prompt, the time the worker's measured prefill rate says a long prompt
-/// takes, and nothing more than the cap. The side was admitted to a room on
-/// its decode worker before its dispatch. `None` when the rule is off (a
-/// zero threshold).
+/// `prefills` is the worker whose prefill stands before the side's first token: the prefill worker
+/// when the side was handed its KV, the decode worker when it recomputes the prompt.
 pub fn decode_side_bound(prefills: &Arc<dyn Worker>, prompt_tokens: u64) -> Option<Duration> {
     let (_, wedge, _) = thresholds();
     decode_side_bound_with(prefills, prompt_tokens, wedge)
 }
 
-/// [`decode_side_bound`] at the given wedge threshold.
 fn decode_side_bound_with(
     prefills: &Arc<dyn Worker>,
     prompt_tokens: u64,
@@ -358,23 +304,12 @@ fn decode_side_bound_with(
     side_bound_with(prefills, prompt_tokens, wedge, 1)
 }
 
-/// Where a prefill side past its own bound stands (see
-/// [`prefill_side_reprieve`]).
+/// Where a prefill side past its own bound stands (see [`prefill_side_reprieve`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SideReprieve {
-    /// The worker answered another prompt, or a decode side showed one of
-    /// its handoffs (see `answered_or_handed_off`), within the side's
-    /// bound, or a cold-shape grace is left: the side is judged again after
-    /// this.
     WithinBound(Duration),
-    /// The worker answered nothing within the side's bound, but its current
-    /// run of prompts has not answered yet and has not gone unanswered for
-    /// the time its backlog takes: the side is judged again after this, a
-    /// bound at most.
     FirstAnswerDue(Duration),
-    /// The verdict: the worker was `silent` (`None`: it never answered) for
-    /// the `window` it was judged against, the side's bound or the time its
-    /// backlog takes.
+    /// `silent` is `None` when the worker never answered.
     Silent {
         silent: Option<Duration>,
         window: Duration,
@@ -382,57 +317,14 @@ pub enum SideReprieve {
 }
 
 impl SideReprieve {
-    /// Whether the worker answered nothing within the side's bound and no
-    /// cold-shape grace is left: where the side was given up on before a
-    /// run's first answer was allowed for, and where a stalled decode
-    /// partner still takes the verdict.
+    /// Whether the side is no longer within its bound: every case but `WithinBound`.
     pub fn past_bound(self) -> bool {
         !matches!(self, Self::WithinBound(_))
     }
 }
 
-/// Where a prefill side past its own bound stands, re-read at each check.
-/// A side is given up on only when its worker is silent as a whole, as the
-/// pile rule judges a worker by its pile and not by one request: a worker
-/// that answered another prompt within the side's bound is backed up, not
-/// frozen (on the parallel dispatch shape a side's first response also
-/// waits for the decode side to admit it), so the side waits until a bound
-/// has passed since that answer. The bound was read at the side's dispatch,
-/// `dispatched_ago` back: a prompt longer than any the worker has answered
-/// that landed behind the side since blocks the engine for the side too
-/// while it builds, so while the worker is on that shape the side is given
-/// what is left of the cold-shape grace since its dispatch, as a side
-/// dispatched now would be ([`prefill_side_bound`]), a bound at a time so
-/// the shape's first token returns it to the rule above.
-///
-/// On the parallel dispatch shape a decode side's first output is the
-/// decode engine producing from the KV the worker handed off
-/// ([`Worker::prefill_handed_off_ago`]), and it may come an engine step
-/// before the prefill side's own response (a prefill worker
-/// that polls the transfer's success answers after its next
-/// forward). The rule above takes it for the worker's answer, until two
-/// bounds after the later of the side's dispatch and the worker's latest
-/// answer, so an engine that keeps handing off while its answers never
-/// reach the gateway does not hold a side for good; on a worker that has
-/// never answered it counts for nothing (`answered_or_handed_off`). A
-/// handoff is good for one bound, as an answer is, so an engine step longer
-/// than the bound still gets the verdict, after the handoff as before it:
-/// an engine whose steps can take longer (a cold node building kernels)
-/// needs a longer wedge threshold either way.
-///
-/// A worker whose current run of pending prompts has not answered yet (a
-/// burst that reached it after an idle spell, or before it ever answered)
-/// has shown no silence before the run began, and the side dispatched first
-/// to its empty book has a short bound while the engine may well serve the
-/// burst booked behind it first. Past the rule above, its side waits until
-/// the run has gone unanswered ([`WorkerRuntime::prefill_unanswered_run`]) for the
-/// time the worker's backlog takes at its prefill rate, capped
-/// (`backlog_bound`). That backlog is read once, the first time the rule
-/// above gives up on the side, and kept in `backlog`, so prompts that go on
-/// arriving at a frozen worker do not extend the wait; the side is judged
-/// again a bound at a time, so a first answer returns it to the rule above
-/// and a stalled decode partner is seen within a bound. A run that has
-/// answered is judged by the rule above alone.
+/// `backlog` is read once, the first time the side is given up on, so prompts that go on arriving
+/// at a frozen worker do not extend the wait.
 pub fn prefill_side_reprieve(
     worker: &Arc<dyn Worker>,
     bound: Duration,
@@ -456,15 +348,7 @@ pub fn prefill_side_reprieve(
     )
 }
 
-/// The silence the rule of a side's `bound` judges its worker by: its latest
-/// first response `answered` ago (`None`: never, whatever was handed off),
-/// or the latest handoff a decode side showed, `handed_off` ago, while that
-/// is newer than the answer and less than a bound old, but never less than
-/// what has passed of a second bound since the later of the side's dispatch
-/// (`dispatched_ago`) and that answer. A handoff so stands in for an answer
-/// for at most a bound past where the answers alone leave the side; in that
-/// credit the silence is below the bound (a reprieve, never a verdict), and
-/// out of it the answer's age, as a verdict reports it.
+/// `answered` is `None` when the worker never answered, whatever was handed off.
 fn answered_or_handed_off(
     answered: Option<Duration>,
     handed_off: Option<Duration>,
@@ -481,29 +365,14 @@ fn answered_or_handed_off(
     })
 }
 
-/// How long a worker whose run of prompts has not answered yet may take to
-/// answer one: the time its whole pending backlog takes at its measured
-/// prefill rate (the cold prior until one is measured), capped. A side's
-/// own bound covers its prompt behind what was pending at its dispatch; the
-/// prompts of the run booked since, which the engine need not serve after
-/// it, are in the backlog by the time that bound passes. The backlog's time
-/// counts once, as the pile rule counts it ([`wedge_bound`]), not twice as
-/// a side's bound counts its prompt's: it only ever lengthens a side's
-/// window past that bound, and a run that never answers is how a frozen
-/// worker looks, whose sides twice the backlog would hold twice as long.
 fn backlog_bound(state: Option<&WorkerRuntime>) -> Duration {
     state
         .map_or(Duration::ZERO, WorkerRuntime::prefill_backlog)
         .min(WEDGE_BOUND_CAP)
 }
 
-/// [`prefill_side_reprieve`] for a side of `bound` on a worker under a
-/// cold-shape `grace` (zero: on no such shape), whose latest first response
-/// (or the handoff standing in for it) was `answered_ago` (`None`: never),
-/// and whose current run of prompts has gone `unanswered_run` without an
-/// answer (`None`: nothing pending, or the run has answered). `backlog` is
-/// read only once the rule of the bound gives up on the side. A grace the
-/// side's bound already covers (a longer configured threshold) adds nothing.
+/// `answered_ago` `None`: never answered; `unanswered_run` `None`: nothing pending, or the run has
+/// answered; `backlog` is read only once the rule of the bound gives up on the side.
 fn side_reprieve(
     grace: Duration,
     answered_ago: Option<Duration>,
@@ -539,8 +408,7 @@ fn side_reprieve(
     }
 }
 
-/// How much of `bound` is left to a worker silent for `silent` (`None`:
-/// never answered): `None` once it has all passed.
+/// `silent` is `None` when the worker never answered; returns `None` once the bound has all passed.
 fn reprieve(silent: Option<Duration>, bound: Duration) -> Option<Duration> {
     bound.checked_sub(silent?).filter(|left| !left.is_zero())
 }
@@ -549,39 +417,20 @@ static THRESHOLDS: OnceLock<(Duration, Duration, Duration)> = OnceLock::new();
 static WARMUP: OnceLock<Warmup> = OnceLock::new();
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
-/// The warm-up slice: one cache miss in `1 / share` is routed to a warming
-/// worker (the least-loaded one) so it builds a cache instead of idling behind
-/// the fleet's affinity. A worker is warming for `secs` after it became
-/// routable, until its index has gained `blocks` blocks since (a new worker's
-/// first cache), or, whatever its age, while its index is thin: holding less
-/// than `thin_ratio` of the fleet's level (the median over healthy workers) or
-/// nothing at all. A resync after a publisher restart, an `OUT_OF_RANGE` or
-/// `DATA_LOSS`, or an engine that came back empty leaves a worker whose every
-/// prompt has an overlap elsewhere, so no miss would ever reach it otherwise;
-/// it stays warming until it crosses the ratio, however many blocks it regains
-/// on the way (the `blocks` cap bounds the age rule only: on the churn run a
-/// worker that regrew to 1,765 of a 32,767 level was dropped at the cap after
-/// one diversion and idled for 25 minutes). `share == 0` disables;
-/// `thin_ratio == 0` keeps the age rule alone.
+/// `share == 0` disables; `thin_ratio == 0` keeps the age rule alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Warmup {
     pub secs: Duration,
     pub share: f32,
     pub blocks: usize,
     pub thin_ratio: f32,
-    /// One hit in this many goes to a thin worker although another worker
-    /// holds its prefix (0 disables): on a replay where every request has a
-    /// holder the miss path never runs, and the slice alone would leave an
-    /// emptied worker idle for good (see `CacheAwarePolicy::warmup_divert`).
+    /// 0 disables.
     pub divert_every: u64,
 }
 
 impl Warmup {
-    /// Whether a worker admitted `age` ago, holding `indexed` blocks against a
-    /// fleet level of `fleet_level`, whose index has gained `growth` blocks
-    /// since its admission (`None` when the index has never seen it; the
-    /// baseline restarts when the count drops), is warming up: thin against
-    /// the fleet, or young and short of its first `blocks`.
+    /// `growth` is `None` when the index has never seen the worker; the baseline restarts when the
+    /// count drops.
     pub fn applies(
         &self,
         age: Duration,
@@ -594,18 +443,15 @@ impl Warmup {
                 || (age < self.secs && growth.is_none_or(|blocks| blocks < self.blocks)))
     }
 
-    /// Whether an index of `indexed` blocks is thin against the fleet's
-    /// `fleet_level`: empty, or below `thin_ratio` of the level, once the
-    /// fleet holds a cache worth catching up to (a level of at least the
-    /// warm-up `blocks`). A fleet below that (young, or tiny) makes nobody
-    /// thin; the age rule decides there.
+    /// Whether an index of `indexed` blocks is empty or below `thin_ratio` of `fleet_level`, once
+    /// `fleet_level` reaches `blocks`; never when `thin_ratio` is zero.
     pub fn is_thin(&self, indexed: usize, fleet_level: usize) -> bool {
         self.thin_ratio > 0.0
             && fleet_level >= self.blocks
             && (indexed == 0 || (indexed as f64) < fleet_level as f64 * f64::from(self.thin_ratio))
     }
 
-    /// Every how many misses one goes to a warming worker.
+    /// One miss in every `period` goes to a warming worker; `u64::MAX` when `share` is not above 0.
     pub fn period(&self) -> u64 {
         if self.share <= 0.0 {
             return u64::MAX;
@@ -622,7 +468,6 @@ const DEFAULT_WARMUP: Warmup = Warmup {
     divert_every: 8,
 };
 
-/// Set the warm-up slice from the host; the first call wins.
 pub(crate) fn configure_warmup(warmup: Warmup) {
     let _ = WARMUP.set(warmup);
 }
@@ -631,17 +476,13 @@ pub fn warmup() -> Warmup {
     WARMUP.get().copied().unwrap_or(DEFAULT_WARMUP)
 }
 
-/// Set the stall, wedge and stale thresholds from the host.
-/// The first call wins; the defaults are two, three and fifteen seconds.
+/// The first call wins.
 pub(crate) fn configure(stall: Duration, wedge: Duration, stale: Duration) {
     let _ = THRESHOLDS.set((stall, wedge, stale));
 }
 
-/// Apply every liveness budget the host hands in: the stall, wedge and
-/// stale thresholds and the warm-up slice. The one place the budgets are
-/// set from outside, for the server's start-up and for a host that builds
-/// the context without the builder (the test harness today); the first
-/// call in a process wins, as for the thresholds' own setter.
+/// Set this process's liveness budgets, the stall, wedge and stale thresholds and the warm-up
+/// slice; the first call wins.
 pub fn configure_from(budgets: Budgets) {
     configure(budgets.stall, budgets.wedge, budgets.stale);
     configure_warmup(Warmup {
@@ -660,30 +501,21 @@ fn thresholds() -> (Duration, Duration, Duration) {
         .unwrap_or((DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE))
 }
 
-/// A set of liveness budgets: what a host hands `configure_from`, and what
-/// `budgets()` reports as in force in this process (the first set configured,
-/// or the defaults).
+/// A set of liveness budgets: what a host hands `configure_from`, and what `budgets()` reports as
+/// in force in this process (the first set configured, or the defaults).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Budgets {
-    /// A worker that has not answered a contact for this long is stalled.
     pub stall: Duration,
-    /// A worker whose engine is silent on its requests this long is vetoed.
     pub wedge: Duration,
-    /// A load report older than this is stale.
     pub stale: Duration,
-    /// The warm-up slice's age bound.
     pub warmup_secs: Duration,
-    /// The share of cache misses the warm-up slice diverts.
     pub warmup_share: f32,
-    /// The index size that ends a young worker's warm-up.
     pub warmup_blocks: usize,
-    /// The index ratio below which a worker is thin against the fleet.
     pub warmup_thin_ratio: f32,
-    /// One hit in this many goes to a thin worker.
     pub warmup_divert_every: u64,
 }
 
-/// The liveness budgets in force in this process.
+/// The liveness budgets in force in this process: the first set configured, or the defaults.
 pub fn budgets() -> Budgets {
     let (stall, wedge, stale) = thresholds();
     let warmup = warmup();
@@ -699,36 +531,44 @@ pub fn budgets() -> Budgets {
     }
 }
 
-/// Milliseconds since the gateway started: the clock behind the workers'
-/// contact and progress stamps.
+/// Offset so instants captured before `EPOCH` keep exact millisecond differences.
+const EPOCH_ORIGIN_MS: u64 = 3_600_000;
+
+fn epoch_for(at: Instant, now: Instant) -> Instant {
+    at.min(now)
+}
+
+fn ms_since(epoch: Instant, at: Instant) -> u64 {
+    match at.checked_duration_since(epoch) {
+        Some(after) => {
+            EPOCH_ORIGIN_MS.saturating_add(u64::try_from(after.as_millis()).unwrap_or(u64::MAX))
+        }
+        None => {
+            let before_ms = u64::try_from(
+                epoch
+                    .saturating_duration_since(at)
+                    .as_nanos()
+                    .div_ceil(1_000_000),
+            )
+            .unwrap_or(u64::MAX);
+            EPOCH_ORIGIN_MS.saturating_sub(before_ms)
+        }
+    }
+}
+
+/// Monotonic millisecond timestamp on Tokio's clock (virtual when paused, system clock otherwise).
 pub fn now_ms() -> u64 {
-    ms_at(Instant::now())
+    ms_at(tokio::time::Instant::now().into_std())
 }
 
-/// `at` on the gateway clock ([`now_ms`]'s), for a stamp read once and shared
-/// by several notes.
+/// `at` in milliseconds on Tokio's clock (virtual when paused, system clock otherwise), for a stamp
+/// shared across notes; callers must stamp `at` via [`tokio::time::Instant`].
 pub fn ms_at(at: Instant) -> u64 {
-    let epoch = *EPOCH.get_or_init(Instant::now);
-    u64::try_from(at.saturating_duration_since(epoch).as_millis()).unwrap_or(u64::MAX)
+    ms_since(*EPOCH.get_or_init(|| epoch_for(at, Instant::now())), at)
 }
 
-/// Whether a gRPC status code is one the connection produces rather than
-/// the request: what a dead peer, a reset, a failed keepalive or an engine
-/// that says it is unavailable end a stream with. A deadline or an
-/// engine-side error says the worker is slow or wrong, not gone, and a slow
-/// worker that still streams tokens must not flap in and out of routing.
-///
-/// The code alone decides, because the question is whether the peer is
-/// reachable for work, and every way of being unreachable ends the
-/// monitors' polls and streams with one of these codes; which layer
-/// produced the status does not matter here. The gRPC client's
-/// `smg_grpc_client::is_transport_failure` asks a different question of a
-/// status under a call, whether it is the HTTP/2 layer's doing rather than
-/// the worker's answer, and reads the status's source chain because the
-/// code cannot tell those apart. The two are not interchangeable: an
-/// `Unavailable` the worker answered with is a connection code here and no
-/// transport failure there; an `Internal` made of a protocol fault is a
-/// transport failure there and no connection code here.
+/// A deadline or engine-side error means slow or wrong, not gone; this is not interchangeable with
+/// `smg_grpc_client::is_transport_failure`, which reads the status's source chain.
 pub fn is_connection_code(code: tonic::Code) -> bool {
     matches!(
         code,
@@ -739,34 +579,43 @@ pub fn is_connection_code(code: tonic::Code) -> bool {
     )
 }
 
-/// The worker's veto, read off the runtime state in hand when it has one
-/// (the worker's own read loads that state again).
 fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> Option<StallReason> {
     state.map_or_else(|| worker.stall_reason(), WorkerRuntime::stall_reason)
 }
 
-/// A successful interaction over the transport (a poll answered, an event
-/// batch, a response): the worker is reachable, so an unreachable veto ends
-/// here. A worker the health checker demoted while it was gone (its probes
-/// failed with its transport) is signalled to the manager, which probes it
-/// now rather than at its next scheduled probe and promotes it on what the
-/// probe reads (a ZMQ worker outright: its handshake is its health read);
-/// any other demotion is the health checker's to lift, at its success
-/// threshold. A reachable transport is not health: an engine whose
-/// `/health` answers 503 while it drains, or a servicer whose health is held
-/// through a warm-up, still relays KV batches and answers `GetLoads`, and a
-/// worker promoted on one of those takes requests its engine is not ready
-/// for.
+fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
+    worker
+        .as_any()
+        .downcast_ref::<BasicWorker>()
+        .is_some_and(|worker| worker.superseded.load(Ordering::Acquire))
+}
+
+/// A reachable transport is not health: a draining engine answering 503 on `/health` still relays
+/// KV batches and answers `GetLoads`, so only an outage demotion is signalled for promotion.
 pub fn on_contact(worker: &Arc<dyn Worker>) {
+    match worker.runtime_state() {
+        Some(rt) => {
+            with_live_worker(&rt, worker, true, |target| {
+                on_contact_on(target, Some(&rt));
+            });
+        }
+        None => on_contact_on(worker, None),
+    }
+}
+
+pub(crate) fn on_primary_transport_connected(worker: &Arc<dyn Worker>) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
+    on_contact_on(worker, state.as_deref());
+}
+
+fn on_contact_on(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
     if let Some(state) = state {
         state.note_contact();
     }
-    if stall_reason_of(worker, state) != Some(StallReason::Unreachable) {
-        return;
-    }
-    set(worker, state, None, "contact");
+    clear_unreachable_on_contact(worker, state);
+}
+
+fn signal_if_demoted(worker: &Arc<dyn Worker>) {
     if matches!(
         worker.status(),
         WorkerStatus::NotReady | WorkerStatus::Failed
@@ -775,97 +624,190 @@ pub fn on_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+fn clear_unreachable_on_contact(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
+    if !state.map_or_else(
+        || worker.stall_reason() == Some(StallReason::Unreachable),
+        WorkerRuntime::unreachable_or_provisional,
+    ) {
+        return;
+    }
+    #[cfg(test)]
+    tests::fire_liveness_hook(tests::LivenessHook::ContactBeforeLivenessLock);
+    let liveness = state.map(WorkerRuntime::liveness_lock);
+    if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
+        || state.is_some_and(WorkerRuntime::contact_failure_active)
+    {
+        return;
+    }
+    set(worker, state, None, "contact");
+    drop(liveness);
+    signal_if_demoted(worker);
+}
+
+/// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
+pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        state.note_sibling_contact();
+    }
+}
+
+fn with_live_worker(
+    runtime: &WorkerRuntime,
+    worker: &Arc<dyn Worker>,
+    need_target: bool,
+    f: impl FnOnce(&Arc<dyn Worker>),
+) -> bool {
+    match worker.as_any().downcast_ref::<BasicWorker>() {
+        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, f),
+        None => {
+            f(worker);
+            true
+        }
+    }
+}
+
+/// Confirm primary-transport contact for a decoded reply, honoring any active liveness guard.
+pub fn on_decoded_contact(worker: &Arc<dyn Worker>) {
+    on_contact(worker);
+}
+
+pub(crate) fn contact_failure_seq(worker: &Arc<dyn Worker>) -> Option<u64> {
+    worker
+        .runtime_state()
+        .map(|state| state.contact_failure_seq())
+}
+
 /// A health probe passed: contact, and the end of an unreachable veto, but
-/// no promotion. The health state machine promotes on its success threshold
-/// (a pending worker's reads an interval apart, a demoted worker's a probe
-/// timeout apart, or an interval if that is shorter, once one passes); a
+/// no promotion. The health state machine promotes a pending worker on its
+/// first passing probe and a demoted worker on its success threshold (reads a
+/// probe timeout apart, or an interval if that is shorter, once one passes); a
 /// probe that short-circuited it would make one passing probe out of a
 /// flapping engine's run a return to service.
+#[cfg(test)]
 pub(crate) fn on_probe_passed(worker: &Arc<dyn Worker>) {
+    on_probe_passed_if_seq(worker, None);
+}
+
+pub(crate) fn on_probe_passed_if_seq(worker: &Arc<dyn Worker>, expected: Option<(u64, u64)>) {
     let state = worker.runtime_state();
     let state = state.as_deref();
     if let Some(state) = state {
-        state.note_contact();
+        let recorded = match expected {
+            Some((seq, contact_ms)) => state.note_contact_if_failure_seq(seq, contact_ms),
+            None => {
+                state.note_contact();
+                true
+            }
+        };
+        if !recorded {
+            return;
+        }
     }
-    if worker.stall_reason() == Some(StallReason::Unreachable) {
+    if state.map_or_else(
+        || worker.stall_reason() == Some(StallReason::Unreachable),
+        WorkerRuntime::unreachable_or_provisional,
+    ) {
+        #[cfg(test)]
+        tests::fire_liveness_hook(tests::LivenessHook::ProbeBeforeLivenessLock);
+        let _liveness = state.map(WorkerRuntime::liveness_lock);
+        if stall_reason_of(worker, state) != Some(StallReason::Unreachable)
+            || state.is_some_and(WorkerRuntime::contact_failure_active)
+        {
+            return;
+        }
         set(worker, state, None, "probe");
     }
 }
 
-/// A transport failure from `what`. Vetoes the worker when nothing has been
-/// heard from it for the stall threshold; a failure right after a contact is
-/// remembered, and the sweep vetoes the worker once the threshold passes
-/// without a contact. A worker vetoed as wedged is no exception: the failure
-/// took the connection its pile was on, so the streams that were to show
-/// progress are gone and only a contact can say the worker is back; its veto
-/// becomes `Unreachable`, which the first contact clears. On the one-second
-/// keepalive this could not arise, the transport failed before any pile
-/// wedged; on the thirty-second profile a partitioned or frozen worker is
-/// wedged at 3 s and loses its connection at 40 s, and a wedged veto that
-/// waited for progress from streams the keepalive had already failed held
-/// the worker out of routing for good.
+/// Once nothing is heard for the stall threshold, a wedged veto becomes `Unreachable` here: the
+/// failure took the connection its pile was on, so only a contact can say the worker is back.
 pub fn on_contact_failed(worker: &Arc<dyn Worker>, what: &'static str) {
     on_contact_failed_with(worker, what, thresholds().0);
 }
 
-/// [`on_contact_failed`] at the given stall threshold.
-fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: Duration) {
+pub(crate) fn on_primary_transport_failed(worker: &Arc<dyn Worker>, what: &'static str) {
     let state = worker.runtime_state();
-    let state = state.as_deref();
+    on_contact_failed_on(worker, state.as_deref(), what, thresholds().0);
+}
+
+fn on_contact_failed_with(worker: &Arc<dyn Worker>, what: &'static str, stall: Duration) {
+    match worker.runtime_state() {
+        Some(rt) => {
+            with_live_worker(&rt, worker, true, |target| {
+                on_contact_failed_on(target, Some(&rt), what, stall);
+            });
+        }
+        None => on_contact_failed_on(worker, None, what, stall),
+    }
+}
+
+fn on_contact_failed_on(
+    worker: &Arc<dyn Worker>,
+    state: Option<&WorkerRuntime>,
+    what: &'static str,
+    stall: Duration,
+) {
     if let Some(state) = state {
-        state.note_transport_failure();
+        let observed = state.queue_contact_failure();
+        let _liveness = state.liveness_lock();
+        if let Some(prev) = state.note_contact_failure(stall, observed) {
+            let u = Some(StallReason::Unreachable);
+            finish_stall(worker, Some(state), (prev, u), what, true);
+        }
+        return;
     }
     if worker.stall_reason() == Some(StallReason::Unreachable) {
         return;
     }
-    if stalled(
-        state.map_or(Duration::ZERO, WorkerRuntime::contact_age),
-        stall,
-    ) {
-        set(worker, state, Some(StallReason::Unreachable), what);
+    if stalled(Duration::ZERO, stall) {
+        set(worker, None, Some(StallReason::Unreachable), what);
     }
 }
 
-/// Periodic check: a worker whose transport failed and that has then stayed
-/// silent for the stall threshold is vetoed now, not at its next failed poll,
-/// so the exclusion lands at the threshold itself.
 pub(crate) fn sweep(worker: &Arc<dyn Worker>) {
     let (stall, wedge, stale) = thresholds();
     sweep_with(worker, stall, wedge, stale);
 }
 
-/// [`sweep`] at the given thresholds.
 pub(crate) fn sweep_with(
     worker: &Arc<dyn Worker>,
     stall: Duration,
     wedge: Duration,
     stale: Duration,
 ) {
+    sweep_trial(worker, (stall, wedge, stale), DEFAULT_UNREACHABLE_TRIAL);
+}
+
+fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), trial: Duration) {
+    let (stall, wedge, stale) = b;
     let state = worker.runtime_state();
     let state = state.as_deref();
+    let _liveness = state.map(WorkerRuntime::liveness_lock);
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
     let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
     let silent_after_failure =
         state.is_some_and(WorkerRuntime::transport_failure_pending) && stalled(contact_age, stall);
-    // The stream that pushed this worker's load records has gone quiet, and
-    // so has everything else: unreachability the transport has not reported.
     let records_stopped = records_stopped(
         state.is_some_and(WorkerRuntime::pushes_load_records),
-        contact_age,
+        state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
     match worker.stall_reason() {
-        Some(StallReason::Unreachable) => return,
+        Some(u @ StallReason::Unreachable) => {
+            if let Some(s) = state.filter(|s| {
+                worker.metadata().health_config.disable_health_check
+                    && !records_stopped
+                    && s.try_release_unreachable_trial(trial)
+            }) {
+                finish_stall(worker, Some(s), (Some(u), None), TRIAL_CAUSE, true);
+            }
+            return;
+        }
         Some(StallReason::Wedged) => {
-            // A wedged veto ends with its connection or with its pile. The
-            // connection failed and the worker has been silent since: the
-            // streams that were to show progress are gone, so the veto is
-            // unreachable, which the first contact clears. Nothing in flight:
-            // the pile that was the evidence is gone, and if the engine is
-            // still stuck the next requests re-arm the veto within the wedge
-            // bound; that is steering.
             if silent_after_failure {
+                #[cfg(test)]
+                tests::fire_liveness_hook(tests::LivenessHook::SweepSelectedUnreachable);
                 set(
                     worker,
                     state,
@@ -880,8 +822,6 @@ pub(crate) fn sweep_with(
                     "load records stopped",
                 );
             } else if load == 0 && !state.is_some_and(WorkerRuntime::engine_stalled) {
-                // (Unless the engine's own record still says it is stuck:
-                // then the evidence is the engine's, not this pile's.)
                 set(worker, state, None, "drained");
             }
             return;
@@ -906,9 +846,6 @@ pub(crate) fn sweep_with(
         );
         return;
     }
-    // The gateway's own view of a wedged engine: tracked requests pile up on
-    // it and none has produced a response for the wedge bound. Needs no poll;
-    // off at a zero threshold.
     if !wedge.is_zero()
         && wedged_by_pile(
             load,
@@ -926,47 +863,95 @@ pub(crate) fn sweep_with(
     }
 }
 
-/// A token or a completion from the worker at `now_ms` on the gateway clock
-/// (a stamp the caller read once for this note and the others of the same
-/// message): progress clears any veto.
+/// `now_ms` is on the gateway clock (`now_ms`'s), a stamp the caller read once for this note and
+/// the others of the same message.
 pub fn on_token_progress_at(worker: &Arc<dyn Worker>, now_ms: u64) {
     let state = worker.runtime_state();
     let state = state.as_deref();
-    if let Some(state) = state {
-        state.note_token_progress_at(now_ms);
+    if let Some(activity) = worker.engine_activity() {
+        activity.note_engine_progress_at(now_ms);
     }
-    if worker.stall_reason().is_some() {
+    if let Some(state) = state {
+        state.note_token_contact_at(now_ms);
+    }
+    if state.map_or_else(
+        || worker.stall_reason().is_some(),
+        WorkerRuntime::has_stall_or_provisional,
+    ) {
+        let _liveness = state.map(WorkerRuntime::liveness_lock);
         set(worker, state, None, "progress");
     }
 }
 
-/// [`on_token_progress_at`] for a stream that captured its worker's runtime
-/// at its start (see [`Worker::runtime_state`]): the note and the veto
-/// read go to the runtime directly, without the worker's runtime load and
-/// its dispatch for every token; a veto is cleared through the worker as
-/// before.
+/// Note token progress on the `runtime` a stream captured from `worker` at its start, and clear a
+/// stall veto through `worker` when one stands.
 pub fn on_token_progress_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
-    runtime.note_token_progress_at(now_ms);
-    if runtime.stall_reason().is_some() {
-        set(worker, Some(runtime), None, "progress");
+    if let Some(activity) = worker.engine_activity() {
+        activity.note_engine_progress_at(now_ms);
+    }
+    on_token_contact_on(runtime, worker, now_ms);
+}
+
+/// Record primary-transport contact and stall recovery for a stream whose own [`EngineActivity`]
+/// was already stamped at `now_ms`.
+pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, now_ms: u64) {
+    if !with_live_worker(runtime, worker, false, |_| {
+        runtime.note_token_contact_at(now_ms);
+    }) {
+        return;
+    }
+    if !runtime.has_stall_or_provisional() {
+        return;
+    }
+    with_live_worker(runtime, worker, true, |target| {
+        #[cfg(test)]
+        tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
+        let liveness = runtime.liveness_lock();
+        match runtime.stall_reason() {
+            Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
+                set(target, Some(runtime), None, "contact");
+                drop(liveness);
+                signal_if_demoted(target);
+            }
+            Some(StallReason::Wedged) => {
+                set(target, Some(runtime), None, "progress");
+            }
+            Some(StallReason::Unreachable) | None => {}
+        }
+    });
+}
+
+pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
+    let Some(state) = worker.runtime_state() else {
+        return;
+    };
+    let _liveness = state.liveness_lock();
+    if is_superseded(worker) || !state.engine_stalled() {
+        return;
+    }
+    state.note_engine_stall(false);
+    if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+        set(worker, Some(&state), None, cause);
     }
 }
 
-/// A load report: the engine answers, but does it move? Wedged when tracked
-/// requests are in flight, the engine reports a waiting queue (or one that
-/// grew since the previous report) and no token or completion arrived within
-/// the wedge threshold; wedged as well when the report itself says the engine
-/// has produced nothing while it holds requests (`engine_silence`, from a
-/// pushed record; a poll carries none), whatever this gateway has in flight
-/// on it: past the allowance for the prefill the servicer reports in hand
-/// (`engine_prefill_pending`, at the worker's rate, never under the wedge
-/// threshold; see `silence_allowance`), which a wire that reports every
-/// scheduler step (`engine_reports_steps`) gets from the cold prior while
-/// the worker has shown no rate and a token-batch wire only once it has.
-/// A standing veto is judged at the threshold on either wire, whatever
-/// the servicer reports pending: the allowance lifts no veto, as the
-/// cold-shape grace lifts none. `state` is the worker's runtime state as
-/// the caller loaded it: the apply of a pushed record holds it already.
+pub(crate) fn retire_stream_stalls(workers: &[Arc<dyn Worker>]) {
+    for worker in workers {
+        retire_engine_stall(worker, "load stream disabled");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Silence {
+    Poll,
+    Reported(Option<Duration>),
+}
+
+pub(crate) fn on_load_poll(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>, waiting: i64) {
+    let (_, wedge, _) = thresholds();
+    on_load_report_on(worker, state, waiting, Silence::Poll, false, None, wedge);
+}
+
 pub(crate) fn on_load_report(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
@@ -980,14 +965,13 @@ pub(crate) fn on_load_report(
         worker,
         state,
         waiting,
-        engine_silence,
+        Silence::Reported(engine_silence),
         engine_reports_steps,
         engine_prefill_pending,
         wedge,
     );
 }
 
-/// [`on_load_report`] at the given wedge threshold, the state loaded here.
 #[cfg(test)]
 fn on_load_report_with(
     worker: &Arc<dyn Worker>,
@@ -1002,28 +986,39 @@ fn on_load_report_with(
         worker,
         state.as_deref(),
         waiting,
-        engine_silence,
+        Silence::Reported(engine_silence),
         engine_reports_steps,
         engine_prefill_pending,
         wedge,
     );
 }
 
-/// [`on_load_report`] at the given wedge threshold, on the runtime state
-/// its caller loaded.
 fn on_load_report_on(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
     waiting: i64,
-    engine_silence: Option<Duration>,
+    engine_silence: Silence,
     engine_reports_steps: bool,
     engine_prefill_pending: Option<u64>,
     wedge: Duration,
 ) {
+    let _liveness = state.map(WorkerRuntime::liveness_lock);
+    if is_superseded(worker) {
+        return;
+    }
+    let activity = worker.engine_activity();
+    if let (Some(state), Some(activity)) = (state, activity.as_ref()) {
+        if !Arc::ptr_eq(activity, &state.engine_activity()) {
+            return;
+        }
+    }
+    let tracked_load = activity.as_deref().map_or(0, EngineActivity::tracked_load);
+    let token_age = activity
+        .as_deref()
+        .map_or(Duration::ZERO, EngineActivity::token_progress_age);
     let previous = state.map_or(0, |state| state.swap_waiting_reqs(waiting));
-    // The grace of a cold shape arms no veto and lifts none: a worker vetoed
-    // before the longer prompt reached it is judged as before until it
-    // produces, so the grace never reads as the engine producing again.
+    // The cold-shape grace arms no veto and lifts none: a worker vetoed before the longer prompt
+    // reached it is judged as before until it produces.
     let standing = stall_reason_of(worker, state).is_some();
     let grace = if standing {
         Duration::ZERO
@@ -1031,48 +1026,38 @@ fn on_load_report_on(
         cold_shape_grace(state, 0)
     };
     let bound = wedge_bound_given(state, wedge, grace);
-    // Nor does the prefill allowance lift one, on either wire: a long prompt
-    // that reaches a vetoed worker (a veto steers, it never refuses)
-    // stretches the servicer's pending figure, and must not read as the
-    // engine producing; a standing veto is judged at the bare threshold
-    // until the engine does produce (its silence restarts), or a token
-    // arrives.
+    // Nor does the prefill allowance lift one: a long prompt reaching a vetoed worker stretches the
+    // servicer's pending figure and must not read as the engine producing.
     let allowance = if standing {
         Some(wedge)
     } else {
         silence_allowance(state, wedge, engine_prefill_pending, engine_reports_steps)
     };
-    let engine_stalled = engine_stalled(
-        engine_silence,
-        engine_reports_steps,
-        wedge,
-        allowance,
-        grace,
-    );
-    if let Some(state) = state {
+    let (pushed, engine_stalled) = match engine_silence {
+        Silence::Reported(s) => (
+            true,
+            engine_stalled(s, engine_reports_steps, wedge, allowance, grace),
+        ),
+        Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
+    };
+    if let Some(state) =
+        state.filter(|_| pushed && stall_reason_of(worker, state) != Some(StallReason::Unreachable))
+    {
         state.note_engine_stall(engine_stalled);
     }
     match stall_reason_of(worker, state) {
         Some(StallReason::Wedged) => {
-            // A clock that restarted with this gateway's first dispatch is
-            // not progress while the engine still reports silence: a token
-            // clears that veto through `on_token_progress`.
-            if !engine_stalled
-                && state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < wedge
-            {
+            // A clock that restarted with this gateway's first dispatch is not progress while the
+            // engine still reports silence.
+            if !engine_stalled && token_age < wedge {
                 set(worker, state, None, "progress");
-            } else if !engine_stalled
-                && (state.map_or(0, WorkerRuntime::tracked_load) == 0
-                    || state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age) < bound)
-            {
-                // The engine produces again and this gateway holds no silent
-                // pile of its own on it: whatever armed the veto is over.
+            } else if pushed && !engine_stalled && (tracked_load == 0 || token_age < bound) {
                 set(worker, state, None, "engine output resumed");
             }
         }
         Some(StallReason::Unreachable) => {}
         None => {
-            if engine_stalled {
+            if pushed && engine_stalled {
                 set(
                     worker,
                     state,
@@ -1080,13 +1065,7 @@ fn on_load_report_on(
                     "the engine reports no output for its in-flight requests",
                 );
             } else if !wedge.is_zero()
-                && wedged_by_queue(
-                    state.map_or(0, WorkerRuntime::tracked_load),
-                    waiting,
-                    previous,
-                    state.map_or(Duration::ZERO, WorkerRuntime::token_progress_age),
-                    bound,
-                )
+                && wedged_by_queue(tracked_load, waiting, previous, token_age, bound)
             {
                 set(
                     worker,
@@ -1099,18 +1078,8 @@ fn on_load_report_on(
     }
 }
 
-/// The engine-reported wedge rule on its inputs: the servicer says its
-/// engine has produced nothing for `silence` while holding requests, and
-/// that is the `allowance` or longer (the prefill the servicer reports in
-/// hand at the worker's rate, never under the wedge threshold; see
-/// [`silence_allowance`]), or the wedge threshold or longer when there is no
-/// allowance and the wire reports every scheduler step (`reports_steps`:
-/// the servicer reports no pending figure, and the silence is the
-/// scheduler's own), or the cold-shape `grace` or longer when that is more.
-/// A token-batch wire without an allowance gets no verdict: a whole prefill
-/// is silence there, and nothing sizes it. Off at a zero threshold; a
-/// record without the figure (an idle engine, an older servicer) says
-/// nothing.
+/// A token-batch wire without an allowance gets no verdict: a whole prefill is silence there, and
+/// nothing sizes it.
 fn engine_stalled(
     silence: Option<Duration>,
     reports_steps: bool,
@@ -1126,29 +1095,8 @@ fn engine_stalled(
     !wedge.is_zero() && silence.is_some_and(|silence| silence >= allowed.max(grace))
 }
 
-/// What the engine may be silent for before its silence counts: the
-/// configured threshold or, if longer, twice the time the engine may need to
-/// prefill the prompt tokens its servicer reports in hand
-/// (`EngineLoad.prefill_pending_tokens`: every client's requests, not just
-/// this gateway's, so a gateway with nothing of its own on the worker allows
-/// for the same prefill) at the prefill rate this gateway has measured on
-/// the worker (twice, the rate being an estimate), under the same cap as the
-/// wedge bound. `None` without the pending figure (an older servicer). A
-/// token-batch wire is silent through a whole prefill, so its allowance is
-/// `None` as well, and the rule gives no verdict, while the worker has
-/// shown no rate: the cold prior behind the wedge bound is a guess, not
-/// evidence against an engine that prefills slower than it. A wire that
-/// reports every scheduler step (`reports_steps`) puts one step on the
-/// allowance at most (the step that starts a long multimodal prompt shows
-/// nothing until the encoder has run over the clip's frames), and the bare
-/// threshold is what judged that step before, so the cold prior sizes its
-/// allowance until the worker shows a rate. The pending figure is a sum
-/// over every request the engine has produced nothing for, with no
-/// per-request figure beside it, so a frozen engine behind a deep queue of
-/// short prompts is caught at twice the queue's prefill time rather than
-/// the threshold (the gateway's own pile rule allows its in-flight prompts
-/// the same); a standing veto is judged without the allowance (see
-/// [`on_load_report`]).
+/// Twice the prefill time, the rate being an estimate. `None` without the pending figure, or on a
+/// token-batch wire while the worker has shown no rate.
 fn silence_allowance(
     state: Option<&WorkerRuntime>,
     wedge: Duration,
@@ -1165,20 +1113,14 @@ fn silence_allowance(
     Some(wedge.max(prefill).min(wedge.max(WEDGE_BOUND_CAP)))
 }
 
-/// The unreachable rule on its inputs.
 fn stalled(contact_age: Duration, stall: Duration) -> bool {
     contact_age >= stall
 }
 
-/// The stale-records rule on its inputs: a worker whose stream has pushed
-/// load records, heard from on no channel for the stale threshold. Off at a
-/// zero threshold.
 fn records_stopped(pushes_load_records: bool, contact_age: Duration, stale: Duration) -> bool {
     pushes_load_records && !stale.is_zero() && contact_age >= stale
 }
 
-/// The wedged rule from an engine's load report: work in flight, a waiting
-/// queue (or one that grew), and silence for the wedge threshold.
 fn wedged_by_queue(
     in_flight: usize,
     waiting: i64,
@@ -1189,8 +1131,6 @@ fn wedged_by_queue(
     in_flight > 0 && (waiting > 0 || waiting > previous) && token_age >= wedge
 }
 
-/// The wedged rule from the gateway's own counters: the pile of in-flight
-/// requests grew, or is already deep, and nothing moved for the threshold.
 fn wedged_by_pile(
     in_flight: usize,
     previous_in_flight: usize,
@@ -1212,6 +1152,19 @@ fn set(
     if !worker.set_stall(reason) {
         return;
     }
+    finish_stall(worker, state, (previous, reason), cause, false);
+}
+
+fn finish_stall(
+    worker: &Arc<dyn Worker>,
+    state: Option<&WorkerRuntime>,
+    (previous, reason): (Option<StallReason>, Option<StallReason>),
+    cause: &'static str,
+    notify: bool,
+) {
+    if let (true, Some(b)) = (notify, worker.as_any().downcast_ref::<BasicWorker>()) {
+        b.notify_stall_changed();
+    }
     match reason {
         Some(reason) => {
             warn!(
@@ -1221,8 +1174,6 @@ fn set(
                 contact_age_ms = u64::try_from(state.map_or(Duration::ZERO, WorkerRuntime::contact_age).as_millis()).unwrap_or(u64::MAX),
                 "Worker vetoed by liveness"
             );
-            // A veto that changes reason (wedged, then unreachable once its
-            // connection failed) leaves one gauge up, not two.
             if let Some(previous) = previous.filter(|previous| *previous != reason) {
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
             }
@@ -1238,15 +1189,13 @@ fn set(
         None => {
             info!(worker_url = %worker.redacted_url(), cause, "Worker re-admitted by liveness");
             if let Some(state) = state {
+                state.note_engine_stall(false);
                 state.note_admitted();
             }
             if let Some(previous) = previous {
-                // The outage's connection failures opened the circuit breaker
-                // as well, and it would hold the worker out of routing for
-                // its timeout (30 s by default) and reopen on one error from
-                // a stale channel. The contact that clears the veto says the
-                // worker is back; fresh failures reopen the breaker as usual.
-                if previous == StallReason::Unreachable {
+                // The outage's connection failures also opened the circuit breaker, which would
+                // hold the worker out for its timeout and reopen on one error from a stale channel.
+                if previous == StallReason::Unreachable && cause != TRIAL_CAUSE {
                     worker.reset_circuit_breaker();
                 }
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
@@ -1265,27 +1214,59 @@ mod tests {
     use crate::{
         health::circuit_breaker::CircuitBreakerConfig,
         registry::event::{WorkerConnected, WorkerSignal},
-        test_support::BasicWorkerBuilder,
+        test_support::{no_health_check, BasicWorkerBuilder},
     };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum LivenessHook {
+        SweepSelectedUnreachable,
+        ContactBeforeLivenessLock,
+        ProbeBeforeLivenessLock,
+        TokenBeforeLivenessLock,
+    }
+
+    type LivenessHookFn = Box<dyn FnMut(LivenessHook)>;
+
+    std::thread_local! {
+        static LIVENESS_HOOK: std::cell::RefCell<Option<LivenessHookFn>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn fire_liveness_hook(point: LivenessHook) {
+        let hook = LIVENESS_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut f) = hook {
+            f(point);
+            LIVENESS_HOOK.with(|slot| {
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(f);
+                }
+            });
+        }
+    }
 
     fn worker() -> Arc<dyn Worker> {
         Arc::new(BasicWorkerBuilder::new("http://w1:8000").build())
     }
 
-    /// Whether `age` counts from a stamp noted at or after `since` on the
-    /// gateway clock: such an age is within the time elapsed since then,
-    /// and an older stamp's is longer by the wait the test put before
-    /// `since`. The caller passes the age it read, so the clock is read
-    /// here after it and a scheduling stall only widens the bound; a fixed
-    /// margin (`age < 10 ms`) would race it.
+    fn on_load_poll_with(worker: &Arc<dyn Worker>, waiting: i64, wedge: Duration) {
+        let state = worker.runtime_state();
+        on_load_report_on(
+            worker,
+            state.as_deref(),
+            waiting,
+            Silence::Poll,
+            false,
+            None,
+            wedge,
+        );
+    }
+
+    /// The clock is read here after the caller's age read, so a scheduling stall only widens the
+    /// bound; a fixed margin would race it.
     fn noted_since(since: u64, age: Duration) -> bool {
         age <= Duration::from_millis(now_ms() - since)
     }
 
-    /// A worker whose prompt was given up on by the silence verdict (a run
-    /// the whole cold-shape grace long, released without an answer) is
-    /// judged by its own rate once it answers: the wait it was given up on
-    /// is no busy time, so the next side reads the threshold, not the cap.
     #[test]
     fn a_worker_given_up_on_is_judged_by_its_own_rate_once_it_answers() {
         let w = worker();
@@ -1314,18 +1295,12 @@ mod tests {
         );
     }
 
-    /// Progress stamped now, for the tests that need no particular instant.
     fn on_token_progress(worker: &Arc<dyn Worker>) {
         on_token_progress_at(worker, now_ms());
     }
 
-    /// The expectation the three callers share, for every gRPC code: the
-    /// load poll, the KV subscription and the KV stream all mark a worker
-    /// as contact failed when their call or stream ends with a connection
-    /// code, and leave it alone on any other code. Four codes are the
-    /// connection's; the rest describe the request. A `match` with no
-    /// wildcard arm: a code added to tonic is a build error here until it
-    /// has its row.
+    /// A `match` with no wildcard arm: a code added to tonic is a build error here until it has its
+    /// row.
     fn expectation(code: tonic::Code) -> (bool, &'static str) {
         use tonic::Code;
         match code {
@@ -1364,10 +1339,8 @@ mod tests {
         }
     }
 
-    /// Every gRPC code against the callers' expectation. The codes come
-    /// from tonic's own numbering: `from_i32` answers `Unknown` for a
-    /// number tonic has no code for, so the numbers must map back to
-    /// themselves (each a real code, once) and the 17th must not.
+    /// `from_i32` answers `Unknown` for a number tonic has no code for, so the numbers must map
+    /// back to themselves and the 17th must not.
     #[test]
     fn a_connection_code_is_one_of_four_and_every_other_code_is_the_requests() {
         use tonic::Code;
@@ -1439,9 +1412,6 @@ mod tests {
 
     #[test]
     fn the_first_requests_after_registration_are_not_a_wedge() {
-        // The policy lane saw every mock worker vetoed 3.5 s after
-        // registration when the first requests arrived: the no-progress clock
-        // counted from registration. It counts from the dispatch now.
         let w = worker();
         thread::sleep(Duration::from_millis(15));
         let dispatched_at = now_ms();
@@ -1458,8 +1428,6 @@ mod tests {
         assert!(w.stall_reason().is_none());
         on_load_report(&w, w.runtime_state().as_deref(), 3, None, false, None);
         assert!(w.stall_reason().is_none());
-        // The same pile with a clock that had run from registration would be
-        // the false positive.
         assert!(wedged_by_pile(
             3,
             0,
@@ -1471,8 +1439,6 @@ mod tests {
 
     #[test]
     fn a_batch_still_in_prefill_is_not_a_wedge() {
-        // The GPU lane saw the veto fire with no token for 3 to 5 s while a
-        // running batch was all in prefill: 128 prompts of 1,152 tokens.
         let w = worker();
         for _ in 0..128 {
             w.increment_load();
@@ -1493,8 +1459,6 @@ mod tests {
             wedged_by_pile(128, 0, silent, DEFAULT_WEDGE),
             "the bare threshold would have fired"
         );
-        // The first tokens arrive: the backlog is gone and the bound is the
-        // configured threshold again.
         w.runtime_state()
             .unwrap()
             .note_prefill_ended(128 * 1_152, true, Some(0));
@@ -1502,7 +1466,6 @@ mod tests {
             wedge_bound(w.runtime_state().as_deref(), DEFAULT_WEDGE),
             DEFAULT_WEDGE
         );
-        // The bound is capped against leaking books.
         w.runtime_state()
             .unwrap()
             .note_prefill_started(100_000_000, true);
@@ -1519,8 +1482,6 @@ mod tests {
 
     #[test]
     fn a_paused_engine_with_short_prompts_is_still_a_wedge() {
-        // The pause drill: eight chat prompts of ~150 tokens in flight, the
-        // engine frozen, health and load polls still answering.
         let w = worker();
         for _ in 0..8 {
             w.increment_load();
@@ -1541,11 +1502,6 @@ mod tests {
 
     #[test]
     fn a_prefill_sides_bound_follows_its_prompt_the_workers_rate_and_the_cap() {
-        // A disaggregated prefill side is bounded like the engine-reported
-        // rule allows a worker's prefill: the threshold for a short prompt
-        // on an idle worker, twice the prefill time its prompt needs behind
-        // what is already pending at the worker's rate (the cold prior of
-        // 10k tokens/s until one is measured), never more than the cap.
         let w = worker();
         assert_eq!(
             prefill_side_bound_with(&w, 256, DEFAULT_WEDGE),
@@ -1587,11 +1543,6 @@ mod tests {
 
     #[test]
     fn a_decode_sides_bound_counts_the_prefill_time_once() {
-        // A sequential decode side's bound, and the silence a stalled decode
-        // partner is judged by on the parallel shape, count the prompt's
-        // prefill time once where its prefill side counts it twice: the
-        // threshold for a short prompt, the time a long one takes behind the
-        // worker's backlog at its rate.
         let w = worker();
         assert_eq!(
             decode_side_bound_with(&w, 256, DEFAULT_WEDGE),
@@ -1612,16 +1563,6 @@ mod tests {
         );
     }
 
-    /// A prefill worker that prefills 20k tokens per second of busy time,
-    /// its first tokens bunched (two 90k prompts answered together after
-    /// 10 s beside a 2k prompt a second; once read as 92k tokens/s), takes
-    /// a 90k uncached side: 4.5 s of prefill at its rate, and its answer
-    /// may come later still (on the parallel shape a prefill
-    /// worker that polls the transfer answers after its next
-    /// forward). The side gets twice the 4.5 s, as the engine-reported rule
-    /// allows the prefill in hand: a healthy worker still prefilling past
-    /// the 3 s the bunched rate gave keeps the side, a frozen one is given
-    /// up on at 9 s.
     #[test]
     fn a_long_uncached_side_waits_out_twice_its_eta_and_a_frozen_worker_is_given_up_on_there() {
         let w = BasicWorkerBuilder::new("http://w1:8000").build();
@@ -1679,11 +1620,6 @@ mod tests {
 
     #[test]
     fn a_prefill_side_past_its_bound_waits_on_while_its_worker_answers_other_sides() {
-        // The verdict is on the worker, not the side: a worker that has
-        // answered nothing (ever, or within the bound) is silent and the side
-        // is given up on; one that answered another side a moment ago is
-        // backed up, and the side waits until a bound has passed since that
-        // answer.
         let bound = DEFAULT_WEDGE;
         assert_eq!(reprieve(None, bound), None, "never answered: silent");
         assert_eq!(
@@ -1718,19 +1654,11 @@ mod tests {
         assert!(!standing.past_bound());
     }
 
-    /// On the parallel shape a decode side's first output is a handoff of
-    /// the prefill worker's: it stands in for an answer while it is newer
-    /// than the latest and less than a bound old, for at most a bound past
-    /// where the answers alone leave the side (two bounds after the later of
-    /// its dispatch and the latest answer), and never for a worker that has
-    /// not answered. The first rows are the incident's.
     #[test]
     fn a_handoff_stands_in_for_an_answer_for_one_bound_past_the_answers() {
         const NEVER: u64 = u64::MAX;
         let (bound, zero, ms) = (DEFAULT_WEDGE, Duration::ZERO, Duration::from_millis);
         let opt = |ago: u64| (ago != NEVER).then(|| ms(ago));
-        // Milliseconds since the latest answer, handoff and the dispatch,
-        // and the silence the rule of the bound is to judge.
         for [answered, handed_off, dispatched, silent] in [
             [2_416, 514, 3_000, 514],      // four of its decodes had answered
             [3_001, 1_099, 3_585, 1_099],  // the instant of the verdict
@@ -1767,13 +1695,6 @@ mod tests {
         }
     }
 
-    /// A worker whose current run of prompts has not answered yet (a burst
-    /// after an idle spell, or before its first answer ever) has shown no
-    /// silence before the run began: past the rule of the bound, its side
-    /// waits until the run has gone unanswered for the time the worker's
-    /// backlog takes, a bound at a time. The backlog is read once, so
-    /// prompts that go on arriving do not extend the wait; a run that has
-    /// answered is judged by the rule of the bound alone.
     #[test]
     fn a_prefill_side_waits_on_while_its_workers_run_awaits_its_first_answer() {
         let bound = DEFAULT_WEDGE;
@@ -1859,8 +1780,6 @@ mod tests {
             !backlog_read.get(),
             "a run that has answered reads no backlog"
         );
-        // The worker: forty 100k prompts booked on a fresh worker, past a
-        // short side's bound. Its backlog is read once, at the cap here.
         let w = worker();
         for _ in 0..40 {
             w.runtime_state()
@@ -1874,8 +1793,6 @@ mod tests {
             "forty 100k prompts pending: the side waits on"
         );
         assert_eq!(read.get(), Some(&WEDGE_BOUND_CAP), "read once, capped");
-        // A smaller backlog, read once: more prompts arriving later do not
-        // move it.
         let w = worker();
         for _ in 0..2 {
             w.runtime_state()
@@ -1902,11 +1819,6 @@ mod tests {
         );
     }
 
-    /// A side's bound is read at its dispatch; the longest prompt yet
-    /// landing behind it blocks the engine for the side too while it builds,
-    /// so the side in flight is given what is left of the grace since its
-    /// dispatch, a bound at a time, and the verdict as before once the
-    /// shape is shown or the grace has passed.
     #[test]
     fn a_prefill_side_in_flight_before_a_longer_prompt_waits_through_the_build() {
         let bound = DEFAULT_WEDGE;
@@ -1982,9 +1894,6 @@ mod tests {
             SideReprieve::WithinBound(long - Duration::from_secs(10)),
             "a longer configured threshold already covers the grace: the rule above alone"
         );
-        // A run that has not answered, with a backlog at the cap: the grace
-        // still runs a bound at a time, and once it has passed the run has
-        // gone unanswered past the cap: the verdict, as before.
         let unanswered = Some(COLD_SHAPE_GRACE + Duration::from_secs(1));
         assert_eq!(
             side_reprieve(
@@ -2013,8 +1922,6 @@ mod tests {
             },
             "unanswered past the backlog's time once the grace has passed: the verdict"
         );
-        // The worker: a short side dispatched, then the longest prompt yet
-        // behind it.
         let w = worker();
         w.runtime_state().unwrap().note_prefill_started(1_024, true);
         w.runtime_state()
@@ -2030,7 +1937,6 @@ mod tests {
             SideReprieve::WithinBound(Duration::from_secs(1)),
             "the short side, dispatched before the longer prompt, waits out the grace"
         );
-        // The shape shown: the side is judged by the worker's answers again.
         w.runtime_state()
             .unwrap()
             .note_prefill_ended(8_192, true, Some(0));
@@ -2064,11 +1970,9 @@ mod tests {
     fn a_pushing_worker_whose_records_stop_is_vetoed_and_the_next_contact_restores_it() {
         let stale = Duration::from_millis(20);
         let w = worker();
-        // Nothing pushed yet: the silence of a polled worker is not a verdict.
         thread::sleep(Duration::from_millis(30));
         sweep_with(&w, DEFAULT_STALL, DEFAULT_WEDGE, stale);
         assert!(w.stall_reason().is_none(), "never pushed");
-        // The stream delivers a record: from here on silence counts.
         w.runtime_state().unwrap().note_load_record();
         let heard_at = now_ms();
         on_contact(&w);
@@ -2080,11 +1984,9 @@ mod tests {
         sweep_with(&w, DEFAULT_STALL, DEFAULT_WEDGE, stale);
         assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
         assert!(!w.routing_state().eligible());
-        // The next record, poll answer or probe is a contact: re-admitted.
         on_contact(&w);
         assert!(w.stall_reason().is_none());
         assert!(!w.routing_state().stalled);
-        // A worker that still streams tokens is heard from: never stale.
         thread::sleep(Duration::from_millis(30));
         let streamed_at = now_ms();
         on_token_progress(&w);
@@ -2092,7 +1994,6 @@ mod tests {
             noted_since(streamed_at, w.runtime_state().unwrap().contact_age()),
             "tokens are contact"
         );
-        // Off at zero.
         thread::sleep(Duration::from_millis(30));
         sweep_with(&w, DEFAULT_STALL, DEFAULT_WEDGE, Duration::ZERO);
         assert!(w.stall_reason().is_none(), "rule off");
@@ -2150,7 +2051,7 @@ mod tests {
                 .circuit_breaker_config(CircuitBreakerConfig::default())
                 .build(),
         );
-        for _ in 0..8 {
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
             w.record_circuit_breaker_outcome(false);
         }
         assert!(
@@ -2171,21 +2072,1288 @@ mod tests {
         );
     }
 
-    /// A pile of `n` tracked requests dispatched now.
+    #[test]
+    fn clearing_an_unreachable_veto_publishes_available_after_closing_the_breaker() {
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
+            w.record_circuit_breaker_outcome(false);
+        }
+        assert!(!w.published_available());
+        set(
+            &w,
+            w.runtime_state().as_deref(),
+            Some(StallReason::Unreachable),
+            "test",
+        );
+        on_contact(&w);
+        assert!(w.stall_reason().is_none());
+        assert!(
+            w.published_available(),
+            "resetting the breaker republishes smg_worker_state without waiting for a routing read"
+        );
+    }
+
+    #[test]
+    fn sibling_contact_prevents_records_stopped_without_masking_primary_failure_or_veto() {
+        let stall = Duration::from_millis(20);
+        let stale = Duration::from_millis(25);
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://w1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        rt.note_load_record();
+
+        thread::sleep(Duration::from_millis(35));
+        on_sibling_contact(&w);
+        assert!(
+            rt.contact_age() >= stale,
+            "sibling contact must not refresh primary contact_age"
+        );
+        assert!(
+            rt.latest_contact_age() < stale,
+            "sibling contact refreshes latest_contact_age"
+        );
+        sweep_with(&w, stall, DEFAULT_WEDGE, stale);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "fresh sibling contact prevents false records_stopped veto on idle worker"
+        );
+
+        thread::sleep(Duration::from_millis(35));
+        sweep_with(&w, stall, DEFAULT_WEDGE, stale);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "once sibling records also stop, records_stopped still vetoes"
+        );
+
+        on_contact(&w);
+        assert_eq!(w.stall_reason(), None);
+
+        on_contact_failed_with(&w, "primary transport", Duration::from_secs(600));
+        assert!(rt.transport_failure_pending());
+        thread::sleep(Duration::from_millis(30));
+        on_sibling_contact(&w);
+        assert!(
+            rt.transport_failure_pending(),
+            "sibling contact must not clear primary transport_failure_pending"
+        );
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "silent_after_failure reads primary contact_age even while sibling heartbeats arrive"
+        );
+
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
+            w.record_circuit_breaker_outcome(false);
+        }
+        assert!(!w.circuit_breaker_can_execute());
+        on_sibling_contact(&w);
+        assert!(rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "sibling contact must not lift Unreachable or reset the circuit breaker"
+        );
+
+        on_contact(&w);
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), None);
+        assert!(
+            w.circuit_breaker_can_execute(),
+            "primary contact clears failure, lifts Unreachable, and resets the breaker"
+        );
+    }
+
+    #[test]
+    fn unreachable_trial_readmits_unprobed_worker_without_resetting_breaker_or_masking_active_failures(
+    ) {
+        let stall = Duration::from_millis(15);
+        let trial = Duration::from_millis(30);
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://mlx-1:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig::default())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        thread::sleep(Duration::from_millis(25));
+        for _ in 0..CircuitBreakerConfig::DEFAULT.failure_threshold {
+            w.record_circuit_breaker_outcome(false);
+        }
+        assert!(!w.circuit_breaker_can_execute());
+
+        on_contact_failed_with(&w, "primary transport", stall);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "before trial window elapses, Unreachable stands"
+        );
+
+        thread::sleep(Duration::from_millis(40));
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "after trial window, unprobed worker is released for a trial attempt"
+        );
+        assert!(!rt.transport_failure_pending());
+        assert!(
+            !w.circuit_breaker_can_execute(),
+            "timed trial must not reset an open circuit breaker"
+        );
+        assert!(
+            rt.contact_age() >= stall,
+            "timed trial must not refresh primary contact_age"
+        );
+
+        sweep_trial(&w, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "worker stays eligible until a trial request runs"
+        );
+
+        on_contact_failed_with(&w, "primary transport", stall);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "a failed trial immediately re-arms Unreachable"
+        );
+
+        thread::sleep(Duration::from_millis(20));
+        let refreshed_from = now_ms();
+        on_contact_failed_with(&w, "load poll", stall);
+        assert!(
+            noted_since(
+                refreshed_from,
+                rt.unreachable_age().expect("still Unreachable")
+            ),
+            "active background failures refresh the trial cooldown"
+        );
+
+        let probed: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::new("grpc://probed:8000").build());
+        thread::sleep(Duration::from_millis(25));
+        on_contact_failed_with(&probed, "primary transport", stall);
+        assert_eq!(probed.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(40));
+        sweep_trial(&probed, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(
+            probed.stall_reason(),
+            Some(StallReason::Unreachable),
+            "health-checked worker relies on health probes, not sweep trial release"
+        );
+    }
+
+    #[test]
+    fn incompatible_runtime_replacement_clears_pushed_loads_for_unreachable_trial() {
+        use crate::worker::{ConnectionMode, RuntimeType};
+
+        let stall = Duration::from_millis(15);
+        let stale = Duration::from_millis(20);
+        let trial = Duration::from_millis(30);
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        old.runtime_state().unwrap().note_load_record();
+        assert!(old.runtime_state().unwrap().pushes_load_records());
+
+        let same: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(same.inherit_shared_state_from(old.as_ref()));
+        assert!(
+            same.runtime_state().unwrap().pushes_load_records(),
+            "compatible replacement keeps pushed_loads expectation"
+        );
+
+        let mlx: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Mlx)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(mlx.inherit_shared_state_from(same.as_ref()));
+        let rt = mlx.runtime_state().unwrap();
+        assert!(
+            !rt.pushes_load_records(),
+            "incompatible runtime_type replacement clears obsolete pushed_loads expectation"
+        );
+
+        thread::sleep(Duration::from_millis(25));
+        on_contact_failed_with(&mlx, "primary transport", stall);
+        assert_eq!(mlx.stall_reason(), Some(StallReason::Unreachable));
+        thread::sleep(Duration::from_millis(40));
+        sweep_trial(&mlx, (stall, DEFAULT_WEDGE, stale), trial);
+        assert_eq!(
+            mlx.stall_reason(),
+            None,
+            "stale threshold must not disable recovery trials after replacing with MLX"
+        );
+
+        rt.note_load_record();
+        let http: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-swap:8000")
+                .connection_mode(ConnectionMode::Http)
+                .runtime_type(RuntimeType::External)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(http.inherit_shared_state_from(mlx.as_ref()));
+        assert!(!http.runtime_state().unwrap().pushes_load_records());
+    }
+
+    #[test]
+    fn incompatible_runtime_replacement_clears_engine_stall_for_drained_wedged_worker() {
+        use crate::worker::{ConnectionMode, RuntimeType};
+
+        let stall = Duration::from_millis(15);
+        let stale = Duration::from_millis(20);
+        let trial = Duration::from_millis(30);
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-wedge-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let old_rt = old.runtime_state().unwrap();
+        old_rt.note_load_record();
+        on_load_report_with(&old, 0, Some(DEFAULT_WEDGE), true, None, DEFAULT_WEDGE);
+        assert_eq!(old.stall_reason(), Some(StallReason::Wedged));
+        assert!(old_rt.engine_stalled());
+        assert_eq!(old_rt.tracked_load(), 0);
+
+        let same: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-wedge-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(same.inherit_shared_state_from(old.as_ref()));
+        assert!(
+            same.runtime_state().unwrap().engine_stalled(),
+            "compatible replacement preserves engine_stalled evidence"
+        );
+        sweep_trial(&same, (stall, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+        assert_eq!(same.stall_reason(), Some(StallReason::Wedged));
+
+        let mlx: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-wedge-swap:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Mlx)
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(mlx.inherit_shared_state_from(same.as_ref()));
+        let rt = mlx.runtime_state().unwrap();
+        assert!(
+            !rt.engine_stalled(),
+            "incompatible runtime_type replacement clears predecessor engine_stalled evidence"
+        );
+        assert!(!rt.pushes_load_records());
+
+        thread::sleep(Duration::from_millis(25));
+        sweep_trial(&mlx, (stall, DEFAULT_WEDGE, stale), trial);
+        assert_eq!(
+            mlx.stall_reason(),
+            None,
+            "drained MLX replacement must clear inherited Wedged veto on sweep"
+        );
+    }
+
+    #[test]
+    fn unreachable_trial_sweep_is_atomic_with_concurrent_failures_and_rearm() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let trial = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((trial + Duration::from_millis(10)).saturating_sub(elapsed));
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://mlx-race:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+
+        let rounds = 20_000;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (r1, p1, d1) = (Arc::clone(&rt), Arc::clone(&phase), Arc::clone(&done));
+        let clearer = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p1.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                let _ = r1.set_stall(None);
+                d1.fetch_add(1, Ordering::Release);
+            }
+        });
+        let (r2, p2, d2) = (Arc::clone(&rt), Arc::clone(&phase), Arc::clone(&done));
+        let armer = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p2.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(r % 8) {
+                    std::hint::spin_loop();
+                }
+                let _ = r2.set_stall(Some(StallReason::Unreachable));
+                d2.fetch_add(1, Ordering::Release);
+            }
+        });
+        for round in 1..=rounds {
+            rt.set_stall(Some(StallReason::Unreachable));
+            done.store(0, Ordering::Release);
+            phase.store(round, Ordering::Release);
+            while done.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+            assert_eq!(
+                rt.stall_reason() == Some(StallReason::Unreachable),
+                rt.unreachable_age().is_some(),
+                "round {round}: Unreachable and unreachable_since_ms diverged"
+            );
+        }
+        clearer.join().unwrap();
+        armer.join().unwrap();
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (w1, p1, d1) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let sweeper = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p1.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                sweep_trial(&w1, (Duration::ZERO, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+                d1.fetch_add(1, Ordering::Release);
+            }
+        });
+        let (w2, p2, d2) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let failure_thread = thread::spawn(move || {
+            for r in 1..=rounds {
+                while p2.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(r % 64) {
+                    std::hint::spin_loop();
+                }
+                on_contact_failed_with(&w2, "load poll", Duration::ZERO);
+                d2.fetch_add(1, Ordering::Release);
+            }
+        });
+        let mut checked = 0usize;
+        for round in 1..=rounds {
+            w.set_stall(Some(StallReason::Unreachable));
+            rt.note_transport_failure();
+            rt.set_unreachable_since_for_test(0);
+            let round_start = now_ms();
+            done.store(0, Ordering::Release);
+            phase.store(round, Ordering::Release);
+            while done.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+            let round_elapsed = Duration::from_millis(now_ms().saturating_sub(round_start));
+            assert_eq!(
+                w.stall_reason() == Some(StallReason::Unreachable),
+                rt.unreachable_age().is_some(),
+                "round {round}: Unreachable and unreachable_since_ms diverged"
+            );
+            if round_elapsed < trial {
+                checked += 1;
+                assert!(
+                    rt.transport_failure_pending(),
+                    "round {round}: trial sweep wiped concurrent transport failure"
+                );
+                assert_eq!(
+                    w.stall_reason(),
+                    Some(StallReason::Unreachable),
+                    "round {round}: trial sweep wiped concurrent failure veto"
+                );
+                assert!(
+                    noted_since(
+                        round_start,
+                        rt.unreachable_age().expect("still Unreachable")
+                    ),
+                    "round {round}: concurrent failure lost its trial deadline"
+                );
+            }
+        }
+        assert!(
+            checked >= rounds / 2,
+            "too few rounds completed within the {trial:?} window ({checked}/{rounds})"
+        );
+        sweeper.join().unwrap();
+        failure_thread.join().unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let signalled: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://mlx-lock:8000")
+                .health_config(no_health_check())
+                .connect_signal_tx(tx)
+                .build(),
+        );
+        let srt = signalled.runtime_state().unwrap();
+        on_contact_failed_with(&signalled, "primary transport", Duration::ZERO);
+        assert_eq!(signalled.stall_reason(), Some(StallReason::Unreachable));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerSignal::LivenessMoved { .. })
+        ));
+        srt.liveness_signal_taken();
+
+        srt.set_unreachable_since_for_test(0);
+        let mut guard = srt.lock_stall_for_test();
+        let sweep_done = Arc::new(AtomicBool::new(false));
+        let fail_done = Arc::new(AtomicBool::new(false));
+        let (ws, sd) = (Arc::clone(&signalled), Arc::clone(&sweep_done));
+        let t_sweep = thread::spawn(move || {
+            sweep_trial(&ws, (Duration::ZERO, DEFAULT_WEDGE, DEFAULT_STALE), trial);
+            sd.store(true, Ordering::Release);
+        });
+        let (wf, fd) = (Arc::clone(&signalled), Arc::clone(&fail_done));
+        let t_fail = thread::spawn(move || {
+            on_contact_failed_with(&wf, "load poll", Duration::ZERO);
+            fd.store(true, Ordering::Release);
+        });
+        thread::sleep(Duration::from_millis(15));
+        assert!(
+            !sweep_done.load(Ordering::Acquire) && !fail_done.load(Ordering::Acquire),
+            "trial sweep and on_contact_failed serialize on unreachable_since_ms lock"
+        );
+        let refreshed_from = now_ms();
+        *guard = refreshed_from;
+        drop(guard);
+        t_sweep.join().unwrap();
+        t_fail.join().unwrap();
+        assert_eq!(signalled.stall_reason(), Some(StallReason::Unreachable));
+        assert!(srt.transport_failure_pending());
+        assert!(noted_since(
+            refreshed_from,
+            srt.unreachable_age().expect("still Unreachable")
+        ));
+
+        srt.set_unreachable_since_for_test(0);
+        sweep_trial(
+            &signalled,
+            (Duration::ZERO, DEFAULT_WEDGE, DEFAULT_STALE),
+            trial,
+        );
+        assert_eq!(signalled.stall_reason(), None);
+        assert!(!srt.transport_failure_pending());
+        assert!(srt.unreachable_age().is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerSignal::LivenessMoved { .. })
+        ));
+    }
+
+    #[test]
+    fn unadopted_replacement_keeps_old_streams_token_progress_without_clearing_transport_failure() {
+        use crate::worker::{ConnectionMode, RuntimeType};
+
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let old: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-key-rotate:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .api_key("key-a")
+                .health_config(no_health_check())
+                .build(),
+        );
+        tracked_pile(&old, 4);
+
+        let replacement: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-key-rotate:8000")
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .api_key("key-b")
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(replacement.inherit_shared_state_from(old.as_ref()));
+        old.abort_background_tasks();
+
+        let rt = replacement.runtime_state().unwrap();
+        assert_eq!(rt.tracked_load(), 4);
+        rt.set_progress_stamps_for_test(1);
+        rt.set_last_contact_for_test(1);
+
+        let progressed_at = now_ms();
+        on_token_progress_on(&rt, &old, progressed_at);
+        sweep_with(&replacement, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            replacement.stall_reason(),
+            None,
+            "producing streams on an unadopted predecessor must keep replacement from wedging"
+        );
+        assert!(
+            noted_since(progressed_at, rt.token_progress_age()),
+            "unadopted predecessor tokens must advance token_progress_age"
+        );
+        assert!(
+            rt.contact_age() >= wedge,
+            "unadopted predecessor tokens must not refresh replacement contact_age"
+        );
+
+        on_contact_failed_with(&replacement, "primary transport", wedge);
+        assert_eq!(replacement.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+        on_token_progress_on(&rt, &old, now_ms());
+        assert_eq!(
+            replacement.stall_reason(),
+            Some(StallReason::Unreachable),
+            "unadopted predecessor tokens must not lift replacement Unreachable"
+        );
+        assert!(
+            rt.transport_failure_pending(),
+            "unadopted predecessor tokens must not clear replacement transport_failed"
+        );
+
+        on_contact(&replacement);
+        assert_eq!(replacement.stall_reason(), None);
+        rt.set_last_contact_for_test(1);
+        let same_ms = now_ms();
+        on_token_progress_on(&rt, &old, same_ms);
+        on_token_progress_on(&rt, &replacement, same_ms);
+        assert!(
+            noted_since(same_ms, rt.contact_age()),
+            "live replacement token in the same millisecond must still refresh contact_age"
+        );
+
+        rt.set_progress_stamps_for_test(1);
+        sweep_with(&replacement, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            replacement.stall_reason(),
+            Some(StallReason::Wedged),
+            "once old streams actually stall, sweep still marks replacement Wedged"
+        );
+    }
+
+    #[test]
+    fn queued_transport_failure_superseded_by_passing_probe_does_not_overwrite_recovery() {
+        use std::sync::atomic::AtomicUsize;
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-lock-order:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+
+        let wait_until = |cond: &dyn Fn() -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::yield_now();
+            }
+        };
+
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(&|| rt.failure_queued_for_test(), "queued contact failure");
+
+        on_probe_passed(&w);
+        assert!(!rt.transport_failure_pending());
+        drop(liveness);
+        fail_thread.join().unwrap();
+
+        assert!(
+            !rt.transport_failure_pending(),
+            "superseded failure queued behind liveness_lock must not re-set transport_failed"
+        );
+        assert_eq!(w.stall_reason(), None);
+
+        rt.set_last_contact_for_test(1);
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "idle sweep after superseded failure must not mark worker Unreachable"
+        );
+
+        rt.set_last_contact_for_test(1);
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "queued stale-contact failure",
+        );
+        on_probe_passed(&w);
+        drop(liveness);
+        fail_thread.join().unwrap();
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), None);
+
+        let same_ms = now_ms();
+        on_token_progress_on(&rt, &w, same_ms);
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "queued failure before same-ms token",
+        );
+        on_token_progress_on(&rt, &w, same_ms);
+        drop(liveness);
+        fail_thread.join().unwrap();
+        assert!(
+            !rt.transport_failure_pending(),
+            "same-millisecond token progress must supersede a queued contact failure"
+        );
+
+        rt.set_last_contact_for_test(1);
+        on_contact_failed_with(&w, "load poll", stall);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+        let liveness = rt.liveness_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "queued failure on Unreachable worker",
+        );
+        let w_probe = Arc::clone(&w);
+        let probe_thread = thread::spawn(move || {
+            on_probe_passed(&w_probe);
+        });
+        wait_until(
+            &|| !rt.transport_failure_pending(),
+            "passing probe note_contact before lock release",
+        );
+        drop(liveness);
+        fail_thread.join().unwrap();
+        probe_thread.join().unwrap();
+        assert_eq!(w.stall_reason(), None);
+        assert!(!rt.transport_failure_pending());
+
+        on_probe_passed(&w);
+        on_contact_failed_with(&w, "load poll", stall);
+        assert!(
+            rt.transport_failure_pending(),
+            "a newer failure after a passing probe must still arm transport_failed"
+        );
+        rt.set_last_contact_for_test(1);
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "idle sweep after a non-superseded failure must still mark Unreachable"
+        );
+        on_probe_passed(&w);
+        assert_eq!(w.stall_reason(), None);
+
+        let rounds = 2_000;
+        let phase = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let (wf, pf, df) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let fail_worker = thread::spawn(move || {
+            for r in 1..=rounds {
+                while pf.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..(r % 16) {
+                    std::hint::spin_loop();
+                }
+                on_contact_failed_with(&wf, "load poll", stall);
+                df.fetch_add(1, Ordering::Release);
+            }
+        });
+        let (wp, pp, dp) = (Arc::clone(&w), Arc::clone(&phase), Arc::clone(&done));
+        let prober = thread::spawn(move || {
+            for r in 1..=rounds {
+                while pp.load(Ordering::Acquire) != r {
+                    std::hint::spin_loop();
+                }
+                for _ in 0..((rounds - r) % 16) {
+                    std::hint::spin_loop();
+                }
+                on_probe_passed(&wp);
+                dp.fetch_add(1, Ordering::Release);
+            }
+        });
+        let mut checked = 0usize;
+        for round in 1..=rounds {
+            on_probe_passed(&w);
+            rt.set_last_contact_for_test(1);
+            let round_start = now_ms();
+            done.store(0, Ordering::Release);
+            phase.store(round, Ordering::Release);
+            while done.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+            if Duration::from_millis(now_ms().saturating_sub(round_start)) < stall {
+                checked += 1;
+                assert_eq!(
+                    w.stall_reason(),
+                    None,
+                    "round {round}: concurrent contact failure must not strand Unreachable past passing probe"
+                );
+            }
+        }
+        assert!(
+            checked >= rounds / 2,
+            "too few rounds completed within the {stall:?} window ({checked}/{rounds})"
+        );
+        fail_worker.join().unwrap();
+        prober.join().unwrap();
+    }
+
+    #[test]
+    fn different_engine_replacement_ignores_old_streams_token_progress_for_wedge_detection() {
+        use crate::worker::{ConnectionMode, RuntimeType, WorkerSpec};
+
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let build = |url: &str, engine: &str, runtime_type: RuntimeType, key: &str| {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = runtime_type;
+            spec.dp_base_url = Some(engine.to_string());
+            spec.api_key = Some(key.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        // Same engine identity (API-key rotation): preserves activity, output tickets, and progress.
+        let old_key = build(
+            "grpc://w-id-key:8000",
+            "grpc://eng-a:8000",
+            RuntimeType::Sglang,
+            "k1",
+        );
+        tracked_pile(&old_key, 4);
+        old_key.runtime_state().unwrap().note_output_started();
+        let rotated = build(
+            "grpc://w-id-key:8000",
+            "grpc://eng-a:8000",
+            RuntimeType::Sglang,
+            "k2",
+        );
+        assert!(rotated.inherit_shared_state_from(old_key.as_ref()));
+        old_key.abort_background_tasks();
+        let rt_key = rotated.runtime_state().unwrap();
+        assert_eq!(rt_key.tracked_load(), 4);
+        assert!(rotated.output_silence().is_some());
+        rt_key.set_progress_stamps_for_test(1);
+        rt_key.set_last_contact_for_test(1);
+        let key_at = now_ms();
+        on_token_progress_on(&rt_key, &old_key, key_at);
+        sweep_with(&rotated, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            rotated.stall_reason(),
+            None,
+            "same-engine key rotation must keep predecessor token progress"
+        );
+        assert!(noted_since(key_at, rt_key.token_progress_age()));
+        assert!(rt_key.contact_age() >= wedge);
+        rt_key.note_output_ended();
+        assert!(rotated.output_silence().is_none());
+
+        // Different backend address: old streams never wedge or implicate an idle replacement.
+        let old_addr = build(
+            "grpc://w-id-addr:8000",
+            "grpc://eng-a:8000",
+            RuntimeType::Sglang,
+            "k1",
+        );
+        tracked_pile(&old_addr, 4);
+        old_addr.runtime_state().unwrap().note_output_started();
+        let moved = build(
+            "grpc://w-id-addr:8000",
+            "grpc://eng-b:8000",
+            RuntimeType::Sglang,
+            "k1",
+        );
+        assert!(moved.inherit_shared_state_from(old_addr.as_ref()));
+        old_addr.abort_background_tasks();
+        let rt_moved = moved.runtime_state().unwrap();
+        assert_eq!(
+            rt_moved.tracked_load(),
+            0,
+            "different-engine replacement must not inherit predecessor tracked pile"
+        );
+        assert!(
+            moved.output_silence().is_none(),
+            "different-engine replacement must not inherit predecessor output ticket"
+        );
+        rt_moved.set_progress_stamps_for_test(1);
+        rt_moved.set_last_contact_for_test(1);
+        on_token_progress_on(&rt_moved, &old_addr, now_ms());
+        assert!(
+            rt_moved.token_progress_age() >= wedge,
+            "tokens from a different backend address must not refresh replacement token_progress_age"
+        );
+        sweep_with(&moved, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            moved.stall_reason(),
+            None,
+            "productive streams on a retired different-engine worker must never wedge an idle replacement"
+        );
+
+        let first_at = now_ms();
+        tracked_pile(&moved, 1);
+        moved.engine_activity().unwrap().note_output_started();
+        assert_eq!(rt_moved.tracked_load(), 1);
+        assert!(moved.output_silence().is_some());
+        assert!(
+            noted_since(first_at, rt_moved.token_progress_age()),
+            "replacement first stream must restart the busy clock"
+        );
+        for _ in 0..4 {
+            old_addr.engine_activity().unwrap().note_tracked_ended();
+            old_addr.decrement_load();
+        }
+        old_addr.engine_activity().unwrap().note_output_ended();
+        assert_eq!(
+            rt_moved.tracked_load(),
+            1,
+            "old engine completions must not disturb replacement tracked load"
+        );
+        assert!(
+            moved.output_silence().is_some(),
+            "old engine output drop must not disturb replacement output ticket"
+        );
+        assert!(
+            noted_since(first_at, rt_moved.token_progress_age()),
+            "old engine completions must not clear replacement busy clock"
+        );
+        moved.engine_activity().unwrap().note_output_ended();
+
+        tracked_pile(&moved, 3);
+        rt_moved.set_progress_stamps_for_test(1);
+        on_token_progress_on(&rt_moved, &old_addr, now_ms());
+        assert!(rt_moved.token_progress_age() >= wedge);
+        sweep_with(&moved, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            moved.stall_reason(),
+            Some(StallReason::Wedged),
+            "frozen replacement with its own pile must still be detected as Wedged"
+        );
+        on_token_progress_on(&rt_moved, &moved, now_ms());
+        assert_eq!(moved.stall_reason(), None);
+
+        // Different runtime type: old streams neither wedge an idle replacement nor mask its own wedge.
+        let old_rt = build(
+            "grpc://w-id-rt:8000",
+            "grpc://eng-c:8000",
+            RuntimeType::Sglang,
+            "k1",
+        );
+        tracked_pile(&old_rt, 4);
+        old_rt.runtime_state().unwrap().note_output_started();
+        let retyped = build(
+            "grpc://w-id-rt:8000",
+            "grpc://eng-c:8000",
+            RuntimeType::Vllm,
+            "k1",
+        );
+        assert!(retyped.inherit_shared_state_from(old_rt.as_ref()));
+        old_rt.abort_background_tasks();
+        let rt_retyped = retyped.runtime_state().unwrap();
+        assert_eq!(rt_retyped.tracked_load(), 0);
+        assert!(retyped.output_silence().is_none());
+        rt_retyped.set_progress_stamps_for_test(1);
+        rt_retyped.set_last_contact_for_test(1);
+        on_token_progress_on(&rt_retyped, &old_rt, now_ms());
+        assert!(
+            rt_retyped.token_progress_age() >= wedge,
+            "tokens from a different runtime type must not refresh replacement token_progress_age"
+        );
+        sweep_with(&retyped, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(retyped.stall_reason(), None);
+
+        tracked_pile(&retyped, 4);
+        rt_retyped.set_progress_stamps_for_test(1);
+        on_token_progress_on(&rt_retyped, &old_rt, now_ms());
+        sweep_with(&retyped, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(
+            retyped.stall_reason(),
+            Some(StallReason::Wedged),
+            "frozen replacement with a new runtime type must be detected as Wedged"
+        );
+    }
+
+    #[test]
+    fn recovery_token_recovers_unreachable_after_concurrent_sweep_flips_wedged() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::health::circuit_breaker::CircuitState;
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-token-sweep-flip:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    ..Default::default()
+                })
+                .connect_signal_tx(tx)
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        let wait_until = |cond: &dyn Fn() -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::yield_now();
+            }
+        };
+
+        // Sweep selects Unreachable under liveness_lock before token records contact and blocks on lock.
+        w.set_status(WorkerStatus::NotReady);
+        w.record_circuit_breaker_outcome(false);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Open);
+        w.set_stall(Some(StallReason::Wedged));
+        rt.note_transport_failure();
+        rt.set_last_contact_for_test(1);
+        while rx.try_recv().is_ok() {}
+
+        let (selected_tx, selected_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let w_sweep = Arc::clone(&w);
+        let sweep_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::SweepSelectedUnreachable {
+                        selected_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    }
+                }));
+            });
+            sweep_with(&w_sweep, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        selected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sweep selected Unreachable before flipping Wedged");
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+
+        let (token_at_lock_tx, token_at_lock_rx) = std_mpsc::channel();
+        let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
+        let token_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::TokenBeforeLivenessLock {
+                        token_at_lock_tx.send(()).unwrap();
+                    }
+                }));
+            });
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        token_at_lock_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("token recorded contact and reached liveness_lock while still Wedged");
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+
+        resume_tx.send(()).unwrap();
+        sweep_thread.join().unwrap();
+        token_thread.join().unwrap();
+
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "token must still recover Unreachable when a concurrent sweep flips Wedged -> Unreachable"
+        );
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(
+            w.circuit_breaker_state(),
+            CircuitState::Closed,
+            "Unreachable recovery must reset open breaker"
+        );
+        let mut saw_connected = false;
+        while let Ok(sig) = rx.try_recv() {
+            if matches!(sig, WorkerSignal::Connected(_)) {
+                saw_connected = true;
+            }
+        }
+        assert!(
+            saw_connected,
+            "Unreachable recovery for a demoted worker must signal Connected"
+        );
+
+        // If a newer disconnect queues after token contact during the same sweep, keep Unreachable.
+        w.record_circuit_breaker_outcome(false);
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Open);
+        w.set_stall(Some(StallReason::Wedged));
+        rt.note_transport_failure();
+        rt.set_last_contact_for_test(1);
+
+        let (selected_tx, selected_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let w_sweep = Arc::clone(&w);
+        let sweep_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::SweepSelectedUnreachable {
+                        selected_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    }
+                }));
+            });
+            sweep_with(&w_sweep, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        selected_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sweep selected Unreachable on second flip");
+
+        let (token_at_lock_tx, token_at_lock_rx) = std_mpsc::channel();
+        let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
+        let token_thread = thread::spawn(move || {
+            LIVENESS_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == LivenessHook::TokenBeforeLivenessLock {
+                        token_at_lock_tx.send(()).unwrap();
+                    }
+                }));
+            });
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+            LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+        });
+        token_at_lock_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("token recorded contact and reached liveness_lock before newer disconnect");
+        assert!(!rt.transport_failure_pending());
+
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "primary transport", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "newer disconnect queued after token contact",
+        );
+
+        resume_tx.send(()).unwrap();
+        sweep_thread.join().unwrap();
+        token_thread.join().unwrap();
+        fail_thread.join().unwrap();
+
+        assert!(
+            rt.transport_failure_pending(),
+            "newer disconnect queued during Wedged -> Unreachable flip must remain pending"
+        );
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "token must not clear Unreachable when a newer disconnect is pending"
+        );
+        assert_eq!(w.circuit_breaker_state(), CircuitState::Open);
+    }
+
+    #[test]
+    fn recovery_token_does_not_discard_disconnect_queued_during_locked_recovery() {
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-token-recover-disconnect:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+
+        let wait_until = |cond: &dyn Fn() -> bool, what: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                thread::yield_now();
+            }
+        };
+
+        // Disconnect queued while locked recovery holds `liveness_lock` (paused on `publish_lock`).
+        rt.set_last_contact_for_test(1);
+        on_contact_failed_with(&w, "primary transport", stall);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+        assert!(rt.transport_failure_pending());
+
+        let publish = rt.publish_lock();
+        let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
+        let token_thread = thread::spawn(move || {
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+        });
+        wait_until(
+            &|| rt.stall_reason().is_none(),
+            "recovery token clearing stall under liveness_lock",
+        );
+
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "primary transport", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "disconnect queued behind locked recovery",
+        );
+
+        drop(publish);
+        token_thread.join().unwrap();
+        fail_thread.join().unwrap();
+
+        assert!(
+            rt.transport_failure_pending(),
+            "a single recovery token must not advance contact epoch twice and discard a disconnect queued during recovery"
+        );
+        rt.set_last_contact_for_test(1);
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "idle sweep after a disconnect queued during recovery must re-arm Unreachable"
+        );
+
+        // Disconnect queued right after token contact while both wait for `liveness_lock`.
+        assert!(rt.transport_failure_pending());
+        let liveness = rt.liveness_lock();
+        let (rt_tok, w_tok) = (Arc::clone(&rt), Arc::clone(&w));
+        let token_thread = thread::spawn(move || {
+            on_token_progress_on(&rt_tok, &w_tok, now_ms());
+        });
+        wait_until(
+            &|| !rt.transport_failure_pending(),
+            "recovery token recording contact once",
+        );
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "primary transport", stall);
+        });
+        wait_until(
+            &|| rt.failure_queued_for_test(),
+            "disconnect queued behind token recovery",
+        );
+        drop(liveness);
+        token_thread.join().unwrap();
+        fail_thread.join().unwrap();
+
+        assert!(
+            rt.transport_failure_pending(),
+            "disconnect observed after token contact must remain pending"
+        );
+        rt.set_last_contact_for_test(1);
+        sweep_with(&w, stall, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[test]
+    fn superseded_provisional_unreachable_serializes_with_publish_lock() {
+        use crate::runtime::PublishedRouting;
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-provisional-publish:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        let rt = w.runtime_state().unwrap();
+        assert_eq!(rt.published_routing(), PublishedRouting::Available);
+
+        rt.set_last_contact_for_test(1);
+        let publish = rt.publish_lock();
+        let w_fail = Arc::clone(&w);
+        let fail_thread = thread::spawn(move || {
+            on_contact_failed_with(&w_fail, "load poll", stall);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !rt.transport_failure_pending() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for failure to commit pending bit"
+            );
+            thread::yield_now();
+        }
+        let mut saw_under_publish = None;
+        for _ in 0..1_000 {
+            if let Some(reason) = rt.stall_reason() {
+                saw_under_publish = Some(reason);
+                break;
+            }
+            thread::yield_now();
+        }
+        if saw_under_publish.is_none() {
+            on_probe_passed(&w);
+        }
+        drop(publish);
+        fail_thread.join().unwrap();
+
+        assert_eq!(
+            saw_under_publish, None,
+            "provisional Unreachable store must serialize with publish_lock so no concurrent publisher observes it"
+        );
+        assert_eq!(w.stall_reason(), None);
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(rt.published_routing(), PublishedRouting::Available);
+    }
+
     fn tracked_pile(w: &Arc<dyn Worker>, n: usize) {
         for _ in 0..n {
             w.increment_load();
-            w.runtime_state().unwrap().note_tracked_started();
+            w.engine_activity().unwrap().note_tracked_started();
         }
     }
 
     #[test]
     fn an_untracked_pile_is_never_a_wedge() {
-        // An HTTP worker under steady traffic (review finding): four in
-        // flight for longer than the wedge bound, no token signal because
-        // HTTP responses are not tracked, and before the fix the sweep vetoed
-        // it as wedged 3 s into its busy run with nothing to clear it. The
-        // same for a PD side and a non-streaming gRPC generation.
         let w = worker();
         for _ in 0..4 {
             w.increment_load();
@@ -2223,10 +3391,6 @@ mod tests {
 
     #[test]
     fn a_silent_pile_is_a_wedge_while_the_worker_still_answers_its_probes() {
-        // The pile rule reads how long ago the worker last produced a
-        // response, never how long ago it was last heard from: an engine
-        // that passes its health probes and produces nothing for four
-        // streams is wedged all the same.
         let w = worker();
         tracked_pile(&w, 4);
         thread::sleep(Duration::from_millis(30));
@@ -2241,11 +3405,6 @@ mod tests {
 
     #[test]
     fn a_completion_inside_the_bound_keeps_a_waiting_pile_routable() {
-        // Review finding on the pushed head: a saturated engine steadily
-        // finishing non-streaming requests while four streaming ones wait
-        // for their first token. The completions are progress (the tracked
-        // stream records its one answer like a token), so the pile is not a
-        // wedge; without them the veto still lands.
         let w = worker();
         tracked_pile(&w, 4);
         thread::sleep(Duration::from_millis(5));
@@ -2271,14 +3430,8 @@ mod tests {
 
     #[test]
     fn the_wedged_clock_starts_with_the_first_tracked_request() {
-        // An untracked request has been in flight for a while when the first
-        // stream is dispatched: the stream's run starts now.
-        //
-        // The clock's first millisecond is `busy_since`'s idle marker (a zero
-        // stamp reads as "never busy"), so a worker built while the clock
-        // still reads zero starts its run a millisecond late and the first
-        // assertion fails whenever this test is the first to read the clock:
-        // let it tick first.
+        // The clock's first millisecond is `busy_since`'s idle marker (a zero stamp reads as "never
+        // busy"), so let the clock tick before building the worker.
         let _ = now_ms();
         thread::sleep(Duration::from_millis(2));
         let w = worker();
@@ -2311,9 +3464,6 @@ mod tests {
 
     #[test]
     fn a_transport_failure_turns_a_silent_wedged_worker_unreachable_and_contact_clears_it() {
-        // The 45 s partition on the 30 s keepalive: wedged at 3 s, the
-        // connection torn down at 40 s with the streams on it, the link back
-        // at 48 s, and before this the worker never returned.
         let w = worker();
         tracked_pile(&w, 4);
         set(
@@ -2370,8 +3520,6 @@ mod tests {
 
     #[test]
     fn the_sweep_clears_a_wedged_veto_once_the_pile_is_gone_and_a_new_pile_re_arms_it() {
-        // Load returns to zero without any contact or progress: the streams
-        // ended in error, or the clients gave up.
         let w = worker();
         tracked_pile(&w, 4);
         set(
@@ -2392,8 +3540,6 @@ mod tests {
             w.stall_reason().is_none(),
             "nothing in flight: the evidence is gone"
         );
-        // The engine is still stuck: the next requests pile up and re-arm
-        // the veto within the bound.
         tracked_pile(&w, 4);
         thread::sleep(Duration::from_millis(5));
         sweep_with(&w, DEFAULT_STALL, Duration::from_millis(1), DEFAULT_STALE);
@@ -2423,8 +3569,6 @@ mod tests {
     fn warm_up_ends_with_time_or_blocks_and_slices_by_share() {
         let warmup = DEFAULT_WARMUP;
         let s = Duration::from_secs;
-        // A young fleet: every index empty, nobody thin by comparison, the
-        // age rule decides.
         assert!(warmup.applies(s(10), None, 0, 0), "never indexed");
         assert!(warmup.applies(s(10), Some(100), 100, 100));
         assert!(!warmup.applies(s(61), Some(100), 100, 100), "too old");
@@ -2443,10 +3587,6 @@ mod tests {
 
     #[test]
     fn a_worker_emptied_by_a_resync_is_thin_until_it_regrows() {
-        // The soaks' case: hours after admission a publisher restart cleared
-        // the worker's index (32,739 -> 180 blocks) while the fleet held
-        // ~30,000 per worker; every prompt had an overlap elsewhere, so no
-        // miss ever reached it and it idled for good.
         let warmup = DEFAULT_WARMUP;
         let old = Duration::from_secs(3_600);
         assert!(warmup.is_thin(180, 30_000));
@@ -2455,10 +3595,6 @@ mod tests {
             "emptied: thin, 180 blocks regrown"
         );
         assert!(warmup.applies(old, Some(0), 0, 30_000), "empty outright");
-        // Churn c3: the index regrew to 1,765 of a 32,767 level within a
-        // minute of the clear (the decode blocks of the requests in flight)
-        // and the cap meant for a new worker's first cache ended the warm-up
-        // there, thin or not; one diversion, then idle for 25 minutes.
         assert!(
             warmup.applies(old, Some(1_765), 1_765, 32_767),
             "regrown past the warm-up blocks but still thin: served on"
@@ -2523,8 +3659,6 @@ mod tests {
         );
     }
 
-    /// The next connect signal on the channel, past the moves of the
-    /// liveness veto that ride it too.
     fn connected(rx: &mut mpsc::UnboundedReceiver<WorkerSignal>) -> Option<WorkerConnected> {
         loop {
             match rx.try_recv().ok()? {
@@ -2534,9 +3668,6 @@ mod tests {
         }
     }
 
-    /// A move of the veto is said once on the worker's signal sender, and
-    /// again only after the loop took the mark: at most one liveness signal
-    /// of a worker waits in the channel, whoever reads it.
     #[test]
     fn a_move_of_the_veto_is_signalled_once_until_the_loop_takes_the_mark() {
         let (w, mut rx) = signalling_worker();
@@ -2568,8 +3699,6 @@ mod tests {
         );
         assert_eq!(moves(&mut rx), 1, "three moves, one signal waiting");
 
-        // The loop took the mark. A veto that stands signals nothing, and
-        // the next move signals again.
         runtime.liveness_signal_taken();
         set(
             &w,
@@ -2581,8 +3710,6 @@ mod tests {
         set(&w, Some(runtime.as_ref()), None, "test");
         assert_eq!(moves(&mut rx), 1);
 
-        // A worker built for no registry holds no sender: its veto moves
-        // and nothing is said.
         let alone = worker();
         set(
             &alone,
@@ -2611,8 +3738,6 @@ mod tests {
             connected(&mut rx).is_none(),
             "a Ready worker needs no promotion"
         );
-        // Demoted by its probes while its transport was gone: the first
-        // contact is its return, promoted now.
         set(
             &w,
             w.runtime_state().as_deref(),
@@ -2625,9 +3750,6 @@ mod tests {
         let signal =
             connected(&mut rx).expect("a demoted worker back from a transport outage is signalled");
         assert_eq!(signal.url, "http://w1:8000");
-        // Demoted by its probes alone (a draining engine answering 503 on
-        // /health while it still relays KV batches and answers GetLoads):
-        // every batch is a contact and none of them is health.
         w.set_status(WorkerStatus::NotReady);
         on_contact(&w);
         on_contact(&w);
@@ -2694,9 +3816,6 @@ mod tests {
 
     #[test]
     fn an_engine_that_reports_its_own_silence_is_a_wedge_without_a_pile() {
-        // The freeze drills: one request in flight on a frozen engine whose
-        // servicer keeps heartbeating. No pile grows, the record shows no
-        // queue, and before this rule nothing fired until the engine thawed.
         let w = worker();
         tracked_pile(&w, 1);
         thread::sleep(Duration::from_millis(5));
@@ -2709,19 +3828,12 @@ mod tests {
         on_load_report_with(&w, 0, Some(Duration::from_millis(1)), true, None, wedge);
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
         assert!(w.runtime_state().unwrap().engine_stalled());
-        // This gateway's progress clock restarted with a dispatch after the
-        // veto: not progress while the engine still reports its silence.
         on_load_report_with(&w, 0, Some(Duration::from_millis(2)), true, None, wedge);
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged), "no flap");
         on_token_progress(&w);
         assert!(w.stall_reason().is_none(), "progress clears it");
     }
 
-    /// A worker that has shown no prefill rate yet (its engine's first
-    /// request after the servicer connected) is judged from the cold prior
-    /// when its wire reports every step: the bare threshold for a short
-    /// prompt pending, the prior's allowance for a long one; and it gets no
-    /// verdict on a token-batch wire, whose allowance needs a rate.
     #[test]
     fn a_cold_worker_on_a_step_reporting_wire_is_judged_from_the_cold_prior() {
         let w = worker();
@@ -2752,7 +3864,6 @@ mod tests {
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
         let long = worker();
         tracked_pile(&long, 1);
-        // 150k tokens at the prior's 10k tokens/s: 15 s of prefill, 30 s allowed.
         assert_eq!(
             silence_allowance(
                 long.runtime_state().as_deref(),
@@ -2802,11 +3913,6 @@ mod tests {
     #[test]
     fn a_step_reporting_engines_silence_without_a_pending_figure_is_judged_against_the_bare_threshold(
     ) {
-        // A batch in prefill stretches this gateway's own bound, not the
-        // engine's rule: a record from an older servicer, with no pending
-        // figure, is judged at the threshold on a wire that reports every
-        // scheduler step (the silence is the scheduler's own), whatever
-        // this gateway has booked on the worker.
         let w = worker();
         tracked_pile(&w, 1);
         w.runtime_state()
@@ -2831,7 +3937,6 @@ mod tests {
             DEFAULT_WEDGE,
         );
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
-        // A zero threshold turns the rule off with the rest of the wedge rule.
         let off = worker();
         tracked_pile(&off, 1);
         on_load_report_with(
@@ -2859,21 +3964,9 @@ mod tests {
         ));
     }
 
-    /// The long-video shape: a worker that has answered prompts of the
-    /// length (no cold-shape grace) takes one more, a prompt of 156,752
-    /// tokens over a clip's frames, by a non-streaming generation (untimed,
-    /// so no pile and no rate of this gateway's). Its wire reports every
-    /// scheduler step, and the step that starts the prompt runs the encoder
-    /// over the frames first, so the servicer reports a silence past the
-    /// threshold with the prompt pending. Not a wedge until twice the
-    /// prefill the cold prior sizes has passed; a frozen engine with a short
-    /// prompt pending, or with nothing pending, is vetoed at the threshold
-    /// as before, and a measured rate sizes the allowance instead of the
-    /// prior.
     #[test]
     fn a_step_reporting_engines_silence_is_judged_against_the_servicers_pending_prefill() {
         let w = worker();
-        // The length answered before: no cold-shape grace on the next.
         w.runtime_state()
             .unwrap()
             .note_prefill_started(156_752, false);
@@ -2890,8 +3983,6 @@ mod tests {
             .note_prefill_started(156_752, false);
         assert!(!w.runtime_state().unwrap().prefill_cold_shape(0));
         let pending = Some(156_752);
-        // 156,752 tokens at the prior's 10k tokens/s: 15.7 s of prefill,
-        // 31.4 s allowed.
         assert_eq!(
             silence_allowance(w.runtime_state().as_deref(), DEFAULT_WEDGE, pending, true),
             Some(Duration::from_millis(31_350))
@@ -2923,11 +4014,8 @@ mod tests {
             Some(StallReason::Wedged),
             "silent past twice the prefill"
         );
-        // The step ends: the record shows the engine producing, with no
-        // silent pile of this gateway's own, and the veto lifts.
         on_load_report_with(&w, 0, Some(Duration::ZERO), true, Some(0), DEFAULT_WEDGE);
         assert!(w.stall_reason().is_none());
-        // A measured rate sizes the allowance instead of the prior.
         let measured = BasicWorkerBuilder::new("http://w1:8000").build();
         {
             let runtime = measured.runtime.load_full();
@@ -2945,8 +4033,6 @@ mod tests {
             ),
             Some(Duration::from_millis(15_675))
         );
-        // A frozen engine with a short prompt pending: the threshold, as
-        // before.
         let frozen = worker();
         frozen
             .runtime_state()
@@ -2979,8 +4065,6 @@ mod tests {
             DEFAULT_WEDGE,
         );
         assert_eq!(frozen.stall_reason(), Some(StallReason::Wedged));
-        // Nothing pending: an engine frozen in decode, caught at the
-        // threshold.
         let decoding = worker();
         on_load_report_with(
             &decoding,
@@ -2991,7 +4075,6 @@ mod tests {
             DEFAULT_WEDGE,
         );
         assert_eq!(decoding.stall_reason(), Some(StallReason::Wedged));
-        // The cap holds on this wire too.
         assert_eq!(
             silence_allowance(
                 w.runtime_state().as_deref(),
@@ -3005,26 +4088,10 @@ mod tests {
 
     #[test]
     fn a_token_batch_wires_silence_is_judged_against_the_servicers_pending_prefill() {
-        // The review's case: a lightly loaded single worker on a wire that
-        // sends nothing for a request still in chunked prefill
-        // takes one long prompt. Its servicer reports a growing
-        // silence from the dispatch on, and beside it the prompt tokens it
-        // holds with no output yet; the silence is judged against that
-        // prefill at the rate this gateway has measured on the worker (twice
-        // over, the rate being an estimate), not the bare threshold, and not
-        // this gateway's own backlog: a second gateway with nothing in flight
-        // on the worker sees the same record and reaches the same verdict.
-        // The rate is the one the gateway learns from the first tokens of
-        // its streaming requests over the time their prompts were pending
-        // (a non-streaming generation's one answer times no prefill), so the
-        // allowance follows the engine's measured prefill speed, not the
-        // idle gaps between requests.
         let with_backlog = BasicWorkerBuilder::new("http://w1:8000").build();
         let idle = BasicWorkerBuilder::new("http://w1:8000").build();
         for basic in [&with_backlog, &idle] {
-            // Both gateways have measured the worker: two 1,152-token
-            // streaming prompts back to back, 750 ms to the first token
-            // each, 2,304 tokens in 1.5 s of busy time, 1,536 tokens/s.
+            // 2,304 tokens in 1.5 s of busy time: 1,536 tokens/s.
             let runtime = basic.runtime.load_full();
             runtime.note_prefill_started_at(1_152, true, 1_000);
             runtime.note_prefill_ended_at(1_152, true, Some(0), 1_750);
@@ -3035,8 +4102,6 @@ mod tests {
         let with_backlog: Arc<dyn Worker> = Arc::new(with_backlog);
         let idle: Arc<dyn Worker> = Arc::new(idle);
         tracked_pile(&with_backlog, 1);
-        // Sixteen prompts of the length it has answered: a shape it has
-        // shown, no cold-shape grace.
         for _ in 0..16 {
             with_backlog
                 .runtime_state()
@@ -3044,7 +4109,6 @@ mod tests {
                 .note_prefill_started(1_152, true);
         }
         let pending = Some(16 * 1_152);
-        // 18,432 tokens at 1,536 tokens/s: 12 s of prefill, 24 s allowed.
         assert_eq!(
             silence_allowance(
                 idle.runtime_state().as_deref(),
@@ -3087,10 +4151,6 @@ mod tests {
                 "silent past twice what the prefill could need"
             );
         }
-        // The first token ends the prefill (the servicer reports nothing
-        // pending) and the veto; with nothing pending the allowance is the
-        // threshold again, so a frozen engine on such a wire is vetoed at the
-        // threshold like any other, on both gateways.
         for _ in 0..16 {
             with_backlog
                 .runtime_state()
@@ -3119,9 +4179,6 @@ mod tests {
             );
             assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
         }
-        // No verdict without a measured rate (the cold prior is a guess) or
-        // without the servicer's pending figure (an older servicer), and a
-        // record that does not say which wire it is counts as token batches.
         let cold = worker();
         assert_eq!(
             silence_allowance(
@@ -3144,12 +4201,6 @@ mod tests {
             cold.stall_reason().is_none(),
             "no rate shown yet: no verdict"
         );
-        // A gateway whose own requests to the worker never stream is in the
-        // same place: a non-streaming generation's one answer comes after
-        // its decode and times no prefill, so no rate is learned from it
-        // and the silence on a token-batch wire gets no verdict there (its
-        // prompt still counts in the servicer's pending figure, which the
-        // gateways with a rate judge against).
         let unstreamed = BasicWorkerBuilder::new("http://w1:8000").build();
         {
             let runtime = unstreamed.runtime.load_full();
@@ -3178,7 +4229,6 @@ mod tests {
             None,
             Duration::ZERO
         ));
-        // The allowance never exceeds the wedge bound's cap.
         assert_eq!(
             silence_allowance(
                 idle.runtime_state().as_deref(),
@@ -3190,11 +4240,6 @@ mod tests {
         );
     }
 
-    /// A worker that has answered prompts up to a length is silent on a
-    /// longer one: an engine meeting a new shape may be building a kernel
-    /// for it, which no wire tells from a freeze, so every wedge rule's
-    /// bound is the cap for that prompt, once; a real wedge met there is
-    /// caught at the cap.
     #[test]
     fn a_prompt_longer_than_any_answered_is_given_the_cap_once() {
         let w = worker();
@@ -3207,8 +4252,6 @@ mod tests {
             DEFAULT_WEDGE,
             "nothing pending"
         );
-        // An 8k prompt, the longest yet, on a step-reporting wire silent
-        // from its dispatch on.
         tracked_pile(&w, 1);
         w.runtime_state().unwrap().note_prefill_started(8_192, true);
         assert!(w.runtime_state().unwrap().prefill_cold_shape(0));
@@ -3237,17 +4280,12 @@ mod tests {
             );
             assert!(w.stall_reason().is_none(), "{secs} s of silence: building");
         }
-        // The sweep's own rules read the same bound: a pile behind the
-        // prompt, or a queue, is not a wedge under the cap.
         let bound = wedge_bound(w.runtime_state().as_deref(), DEFAULT_WEDGE);
         assert!(!wedged_by_pile(9, 1, Duration::from_secs(119), bound));
         assert!(!wedged_by_queue(9, 4, 0, Duration::from_secs(119), bound));
         assert!(wedged_by_pile(9, 1, COLD_SHAPE_GRACE, bound), "at the cap");
-        // Past the cap it is a wedge like any other.
         on_load_report_with(&w, 0, Some(COLD_SHAPE_GRACE), true, None, DEFAULT_WEDGE);
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
-        // The first token: progress, and the shape shown; the next 8k prompt
-        // is judged at the threshold.
         on_token_progress(&w);
         w.runtime_state()
             .unwrap()
@@ -3261,8 +4299,6 @@ mod tests {
         );
         on_load_report_with(&w, 0, Some(DEFAULT_WEDGE), true, None, DEFAULT_WEDGE);
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged), "once");
-        // A token-batch wire: the grace stands above the allowance too,
-        // and no allowance is still no verdict.
         let allowance = Some(Duration::from_secs(24));
         assert!(!engine_stalled(
             Some(Duration::from_secs(60)),
@@ -3285,7 +4321,6 @@ mod tests {
             None,
             COLD_SHAPE_GRACE
         ));
-        // A longer configured threshold stands above the grace.
         let long = worker();
         long.runtime_state()
             .unwrap()
@@ -3302,11 +4337,6 @@ mod tests {
         );
     }
 
-    /// The first prompt on a worker is the longest it has seen as well;
-    /// with nothing answered the gateway has no shape to go by and judges
-    /// the worker as before, so an engine frozen from its first request is
-    /// caught at the threshold, and a prefill side of the prompt at twice
-    /// its prefill time, not at the grace.
     #[test]
     fn a_worker_that_has_answered_nothing_gets_no_grace() {
         let w = worker();
@@ -3357,11 +4387,8 @@ mod tests {
             None,
             "a zero threshold turns the bound off"
         );
-        // Spent against the worker's unanswered time, what its runs released
-        // without an answer banked (stamped forward, the gateway clock being
-        // young in a test, and untimed, so the rate window stays out of it):
-        // a run that went 100 s unanswered leaves 20 s of the grace to the
-        // next side; 20 s more leave none, until the worker answers.
+        // Stamped forward because the gateway clock is young in a test, and untimed so the rate
+        // window stays out of it.
         let t0 = now_ms().max(1);
         w.runtime_state()
             .unwrap()
@@ -3416,10 +4443,6 @@ mod tests {
         );
     }
 
-    /// A frozen engine vetoed on a shape it has shown, and a longer prompt
-    /// lands on it (a veto steers, it never refuses): the grace does not
-    /// re-read the engine's silence as output, and the veto stands until
-    /// the engine produces.
     #[test]
     fn the_grace_lifts_no_standing_veto() {
         let w = worker();
@@ -3454,11 +4477,6 @@ mod tests {
         assert!(w.stall_reason().is_none(), "progress clears it");
     }
 
-    /// A frozen engine vetoed with nothing pending, and a long prompt lands
-    /// on it (a veto steers, it never refuses; from this gateway or
-    /// another): the servicer's pending figure stretches the allowance, and
-    /// the standing veto is judged at the threshold all the same, until the
-    /// engine produces; on a token-batch wire as on a step-reporting one.
     #[test]
     fn the_allowance_lifts_no_standing_veto() {
         let w = worker();
@@ -3474,7 +4492,6 @@ mod tests {
             Some(StallReason::Wedged),
             "frozen in decode"
         );
-        // Another gateway's long prompt: nothing of this gateway's in flight.
         let pending = Some(156_752);
         assert_eq!(
             silence_allowance(w.runtime_state().as_deref(), DEFAULT_WEDGE, pending, true),
@@ -3495,8 +4512,6 @@ mod tests {
             "more work queued behind a frozen engine is no output"
         );
         assert!(w.runtime_state().unwrap().engine_stalled());
-        // This gateway's own long prompt, streamed: a fresh dispatch restarts
-        // its progress clock, and the veto still stands.
         tracked_pile(&w, 1);
         w.runtime_state()
             .unwrap()
@@ -3512,13 +4527,8 @@ mod tests {
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
         sweep_with(&w, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
         assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
-        // The engine produces: the record's silence restarts, and the veto
-        // lifts with nothing of this gateway's silent past the bound.
         on_load_report_with(&w, 0, Some(Duration::ZERO), true, pending, DEFAULT_WEDGE);
         assert!(w.stall_reason().is_none(), "the engine produces again");
-        // A token-batch wire holds its allowance back the same way: the
-        // prompt that lands behind the frozen engine lifts nothing, the
-        // engine's output does.
         let batch = BasicWorkerBuilder::new("http://w1:8000").build();
         {
             let runtime = batch.runtime.load_full();
@@ -3567,8 +4577,6 @@ mod tests {
             DEFAULT_WEDGE,
         );
         assert!(batch.stall_reason().is_none(), "the engine produces again");
-        // A standing veto on a worker with no measured rate is held the same
-        // way (before, the first record without a verdict lifted it).
         let cold = worker();
         tracked_pile(&cold, 1);
         on_load_report_with(&cold, 0, Some(DEFAULT_WEDGE), false, Some(0), DEFAULT_WEDGE);
@@ -3601,10 +4609,6 @@ mod tests {
 
     #[test]
     fn an_engine_reported_wedge_outlives_an_empty_pile_and_ends_with_the_engines_output() {
-        // Nothing of this gateway's in flight (the frozen requests are another
-        // gateway's): the sweep's "drained" rule must not lift the veto while
-        // the record still says the engine is stuck; the record that shows
-        // the engine producing again does.
         let w = worker();
         thread::sleep(Duration::from_millis(5));
         let wedge = Duration::from_millis(1);
@@ -3619,8 +4623,6 @@ mod tests {
         on_load_report_with(&w, 0, Some(Duration::ZERO), true, None, wedge);
         assert!(w.stall_reason().is_none(), "the engine produces again");
         assert!(!w.runtime_state().unwrap().engine_stalled());
-        // A pile of this gateway's own that is still silent keeps the veto
-        // when the engine reports output (its progress is what clears it).
         let busy = worker();
         tracked_pile(&busy, 2);
         thread::sleep(Duration::from_millis(5));
@@ -3634,8 +4636,6 @@ mod tests {
         );
         on_token_progress(&busy);
         assert!(busy.stall_reason().is_none());
-        // The flag goes with the record channel: an unreachable veto forgets
-        // it, and the next record speaks for the engine again.
         on_load_report_with(&w, 0, Some(Duration::from_secs(4)), true, None, wedge);
         assert!(w.runtime_state().unwrap().engine_stalled());
         set(
@@ -3645,5 +4645,865 @@ mod tests {
             "test",
         );
         assert!(!w.runtime_state().unwrap().engine_stalled());
+    }
+
+    #[test]
+    fn a_load_poll_preserves_an_engine_reported_wedge_and_still_detects_a_waiting_queue() {
+        let w = worker();
+        on_load_report_with(
+            &w,
+            0,
+            Some(Duration::from_secs(4)),
+            true,
+            None,
+            DEFAULT_WEDGE,
+        );
+        assert_eq!(w.stall_reason(), Some(StallReason::Wedged));
+        assert!(w.runtime_state().unwrap().engine_stalled());
+
+        on_load_poll_with(&w, 0, DEFAULT_WEDGE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "a poll carries no engine silence signal when tracked_load is 0"
+        );
+        assert!(w.runtime_state().unwrap().engine_stalled());
+        sweep_with(&w, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "sweep must not drain while engine_stalled stands"
+        );
+
+        tracked_pile(&w, 1);
+        on_load_poll_with(&w, 0, DEFAULT_WEDGE);
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Wedged),
+            "a fresh dispatch is not progress while engine_stalled stands"
+        );
+        assert!(w.runtime_state().unwrap().engine_stalled());
+
+        on_token_progress(&w);
+        assert!(w.stall_reason().is_none());
+        assert!(!w.runtime_state().unwrap().engine_stalled());
+
+        let wedge = Duration::from_millis(5);
+        let queued = worker();
+        tracked_pile(&queued, 1);
+        thread::sleep(Duration::from_millis(10));
+        on_load_poll_with(&queued, 4, wedge);
+        assert_eq!(
+            queued.stall_reason(),
+            Some(StallReason::Wedged),
+            "a poll still arms wedged_by_queue"
+        );
+        queued
+            .runtime_state()
+            .unwrap()
+            .note_prefill_started(128 * 1_152, true);
+        assert!(wedge_bound(queued.runtime_state().as_deref(), wedge) > Duration::from_secs(10));
+        on_load_poll_with(&queued, 4, wedge);
+        assert_eq!(
+            queued.stall_reason(),
+            Some(StallReason::Wedged),
+            "a poll never lifts a pile veto as engine output resumed"
+        );
+    }
+
+    #[test]
+    fn re_admission_does_not_erase_a_concurrent_engine_stall() {
+        use std::{any::Any, sync::mpsc as std_mpsc};
+
+        use async_trait::async_trait;
+
+        use crate::{
+            connection::engine::EngineConnection,
+            health::{circuit_breaker::CircuitState, resilience::ResolvedResilience},
+            identity::{
+                basic::{ConnectionMode, WorkerType},
+                error::WorkerResult,
+                metadata::WorkerMetadata,
+            },
+        };
+
+        struct PauseAfterClear {
+            inner: Arc<dyn Worker>,
+            cleared: std_mpsc::Sender<()>,
+            push_ready: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+            push_done: parking_lot::Mutex<Option<std_mpsc::Receiver<()>>>,
+        }
+
+        impl std::fmt::Debug for PauseAfterClear {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("PauseAfterClear").finish()
+            }
+        }
+
+        #[async_trait]
+        impl Worker for PauseAfterClear {
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn url(&self) -> &str {
+                self.inner.url()
+            }
+            fn api_key(&self) -> Option<&String> {
+                self.inner.api_key()
+            }
+            fn worker_type(&self) -> &WorkerType {
+                self.inner.worker_type()
+            }
+            fn connection_mode(&self) -> &ConnectionMode {
+                self.inner.connection_mode()
+            }
+            fn status(&self) -> WorkerStatus {
+                self.inner.status()
+            }
+            fn set_status(&self, status: WorkerStatus) {
+                self.inner.set_status(status);
+            }
+            fn runtime_state(&self) -> Option<Arc<WorkerRuntime>> {
+                self.inner.runtime_state()
+            }
+            fn stall_reason(&self) -> Option<StallReason> {
+                self.inner.stall_reason()
+            }
+            fn set_stall(&self, reason: Option<StallReason>) -> bool {
+                let changed = self.inner.set_stall(reason);
+                if changed && reason.is_none() {
+                    let _ = self.cleared.send(());
+                    if let Some(ready) = self.push_ready.lock().take() {
+                        let _ = ready.recv_timeout(Duration::from_secs(2));
+                    }
+                    if let Some(done) = self.push_done.lock().take() {
+                        let _ = done.recv_timeout(Duration::from_millis(50));
+                    }
+                }
+                changed
+            }
+            fn load(&self) -> usize {
+                self.inner.load()
+            }
+            fn increment_load(&self) {
+                self.inner.increment_load();
+            }
+            fn decrement_load(&self) {
+                self.inner.decrement_load();
+            }
+            fn routing_key_load(&self) -> usize {
+                self.inner.routing_key_load()
+            }
+            fn routing_key_inflight(&self, routing_key: &str) -> usize {
+                self.inner.routing_key_inflight(routing_key)
+            }
+            fn increment_routing_key_load(&self, routing_key: &str) {
+                self.inner.increment_routing_key_load(routing_key);
+            }
+            fn decrement_routing_key_load(&self, routing_key: &str) {
+                self.inner.decrement_routing_key_load(routing_key);
+            }
+            fn processed_requests(&self) -> usize {
+                self.inner.processed_requests()
+            }
+            fn increment_processed(&self) {
+                self.inner.increment_processed();
+            }
+            fn metadata(&self) -> &WorkerMetadata {
+                self.inner.metadata()
+            }
+            fn circuit_breaker_state(&self) -> CircuitState {
+                self.inner.circuit_breaker_state()
+            }
+            fn circuit_breaker_can_execute(&self) -> bool {
+                self.inner.circuit_breaker_can_execute()
+            }
+            fn record_circuit_breaker_outcome(&self, success: bool) {
+                self.inner.record_circuit_breaker_outcome(success);
+            }
+            fn resilience(&self) -> &ResolvedResilience {
+                self.inner.resilience()
+            }
+            fn http_client(&self) -> Arc<reqwest::Client> {
+                self.inner.http_client()
+            }
+            fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+                self.inner.http_client_handle_if_initialized()
+            }
+            async fn check_health_async(&self) -> WorkerResult<()> {
+                self.inner.check_health_async().await
+            }
+            async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+                self.inner.engine_connection().await
+            }
+        }
+
+        let inner = worker();
+        set(
+            &inner,
+            inner.runtime_state().as_deref(),
+            Some(StallReason::Wedged),
+            "pile",
+        );
+        assert!(!inner.runtime_state().unwrap().engine_stalled());
+
+        let (cleared_tx, cleared_rx) = std_mpsc::channel();
+        let (ready_tx, ready_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let wrapped: Arc<dyn Worker> = Arc::new(PauseAfterClear {
+            inner: Arc::clone(&inner),
+            cleared: cleared_tx,
+            push_ready: parking_lot::Mutex::new(Some(ready_rx)),
+            push_done: parking_lot::Mutex::new(Some(done_rx)),
+        });
+
+        let pusher = Arc::clone(&inner);
+        let push_thread = thread::spawn(move || {
+            cleared_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("sweep cleared stall");
+            let _ = ready_tx.send(());
+            on_load_report_with(
+                &pusher,
+                0,
+                Some(Duration::from_secs(4)),
+                true,
+                None,
+                DEFAULT_WEDGE,
+            );
+            let _ = done_tx.send(());
+        });
+
+        sweep_with(&wrapped, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        push_thread.join().expect("push thread finished");
+
+        assert_eq!(inner.stall_reason(), Some(StallReason::Wedged));
+        assert!(
+            inner.runtime_state().unwrap().engine_stalled(),
+            "sweep re-admission must not clear a newer concurrent engine_stalled verdict"
+        );
+        sweep_with(&inner, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(
+            inner.stall_reason(),
+            Some(StallReason::Wedged),
+            "next empty-pile sweep must keep the still-silent engine vetoed"
+        );
+    }
+
+    #[test]
+    fn removed_worker_draining_stream_tokens_keep_output_silence_fresh() {
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let initial: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-removed-drain:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-removed-drain:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(worker.inherit_shared_state_from(initial.as_ref()));
+        initial.abort_background_tasks();
+        worker.abort_background_tasks();
+
+        let rt = worker.runtime_state().unwrap();
+        let activity = worker.engine_activity().unwrap();
+        activity.note_output_started();
+        rt.set_progress_stamps_for_test(1);
+        rt.set_last_contact_for_test(1);
+
+        let partner_bound = decode_side_bound_with(&worker, 0, wedge).unwrap();
+        assert!(worker.output_silence().unwrap() >= partner_bound);
+
+        let progressed_at = now_ms();
+        on_token_progress_on(&rt, &worker, progressed_at);
+
+        let silence = worker.output_silence().unwrap();
+        assert!(
+            silence < partner_bound && noted_since(progressed_at, silence),
+            "draining streams on a removed worker must keep stamping output_silence ({silence:?} vs {partner_bound:?})"
+        );
+        assert!(
+            rt.contact_age() >= partner_bound,
+            "removed worker tokens must still not refresh transport contact_age"
+        );
+        activity.note_output_ended();
+    }
+
+    #[test]
+    fn disconnect_after_probe_epoch_advance_respects_stall_grace_period() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::runtime::tests::PROBE_EPOCH_HOOK;
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-probe-epoch-grace:8000")
+                .health_config(no_health_check())
+                .build(),
+        );
+        let rt = w.runtime_state().unwrap();
+        rt.set_last_contact_for_test(1);
+        let seq = rt.contact_failure_seq();
+        let contact_ms = now_ms();
+
+        let (after_cas_tx, after_cas_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let w_probe = Arc::clone(&w);
+        let probe_thread = thread::spawn(move || {
+            PROBE_EPOCH_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    after_cas_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }));
+            });
+            on_probe_passed_if_seq(&w_probe, Some((seq, contact_ms)));
+        });
+
+        after_cas_rx.recv().unwrap();
+        on_contact_failed_with(&w, "primary transport", stall);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "disconnect immediately after probe epoch advance must observe updated contact stamp and honor stall grace period"
+        );
+        assert!(rt.transport_failure_pending());
+
+        resume_tx.send(()).unwrap();
+        probe_thread.join().unwrap();
+    }
+
+    #[test]
+    fn token_racing_incompatible_replacement_stamps_own_activity_only() {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{
+            identity::basic::tests::LIVENESS_GUARD_HOOK,
+            worker::{ConnectionMode, RuntimeType, WorkerSpec},
+        };
+
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let build = |engine: &str| {
+            let mut spec = WorkerSpec::new("grpc://w-token-race-replace:8000");
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        let old_addr = build("grpc://eng-a:8000");
+        let moved = build("grpc://eng-b:8000");
+        let rt = old_addr.runtime_state().unwrap();
+        let old_activity = old_addr.engine_activity().unwrap();
+        old_activity.note_output_started();
+        rt.set_progress_stamps_for_test(1);
+
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (resume_tx, resume_rx) = std_mpsc::channel();
+        let (rt_tok, old_tok) = (Arc::clone(&rt), Arc::clone(&old_addr));
+        let token_ms = now_ms();
+        let token_thread = thread::spawn(move || {
+            LIVENESS_GUARD_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }));
+            });
+            on_token_progress_on(&rt_tok, &old_tok, token_ms);
+        });
+
+        entered_rx.recv().unwrap();
+        assert!(moved.inherit_shared_state_from(old_addr.as_ref()));
+        rt.set_progress_stamps_for_test(1);
+        resume_tx.send(()).unwrap();
+        token_thread.join().unwrap();
+
+        let old_silence = old_addr.output_silence().unwrap();
+        assert!(
+            noted_since(token_ms, old_silence),
+            "old stream token racing incompatible replacement must still stamp its own activity ({old_silence:?})"
+        );
+        assert!(
+            rt.token_progress_age() >= wedge,
+            "old stream token racing incompatible replacement must not stamp replacement's activity ({:?})",
+            rt.token_progress_age()
+        );
+        old_activity.note_output_ended();
+    }
+
+    #[test]
+    fn different_engine_replacement_before_handle_swap_cannot_clear_predecessor_wedged() {
+        use crate::worker::{ConnectionMode, RuntimeType, WorkerSpec};
+
+        let wedge = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((wedge + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let build = |url: &str, engine: &str| {
+            let mut spec = WorkerSpec::new(url);
+            spec.connection_mode = ConnectionMode::Grpc;
+            spec.runtime_type = RuntimeType::Sglang;
+            spec.dp_base_url = Some(engine.to_string());
+            Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ) as Arc<dyn Worker>
+        };
+
+        // Pile-wedged predecessor: poll before abort_background_tasks must not read replacement's fresh clock.
+        let old_pile = build("grpc://w-wedged-poll-race:8000", "grpc://eng-a:8000");
+        tracked_pile(&old_pile, 4);
+        let rt_pile = old_pile.runtime_state().unwrap();
+        rt_pile.set_progress_stamps_for_test(1);
+        sweep_with(&old_pile, DEFAULT_STALL, wedge, DEFAULT_STALE);
+        assert_eq!(old_pile.stall_reason(), Some(StallReason::Wedged));
+
+        let moved_pile = build("grpc://w-wedged-poll-race:8000", "grpc://eng-b:8000");
+        assert!(moved_pile.inherit_shared_state_from(old_pile.as_ref()));
+        on_load_poll_with(&old_pile, 0, wedge);
+        assert_eq!(
+            old_pile.stall_reason(),
+            Some(StallReason::Wedged),
+            "concurrent poll on still-current predecessor must not clear Wedged using replacement's fresh clock"
+        );
+
+        // Engine-stalled predecessor: poll before abort_background_tasks must not clear Wedged either.
+        let old_push = build("grpc://w-wedged-push-race:8000", "grpc://eng-a:8000");
+        on_load_report_with(&old_push, 0, Some(wedge), true, None, wedge);
+        assert_eq!(old_push.stall_reason(), Some(StallReason::Wedged));
+
+        let moved_push = build("grpc://w-wedged-push-race:8000", "grpc://eng-b:8000");
+        assert!(moved_push.inherit_shared_state_from(old_push.as_ref()));
+        on_load_poll_with(&old_push, 0, wedge);
+        assert_eq!(
+            old_push.stall_reason(),
+            Some(StallReason::Wedged),
+            "concurrent poll on engine-stalled predecessor must not clear Wedged before deindexing"
+        );
+    }
+
+    #[test]
+    fn overloaded_readiness_observer_does_not_retain_rolled_back_provisional_unreachable() {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc::{self as sync_mpsc, Receiver, Sender},
+            Mutex,
+        };
+
+        use crate::runtime::{
+            tests::{ProvisionalStallPoint, PROVISIONAL_STALL_HOOK},
+            WorkerReadinessObserver,
+        };
+
+        #[derive(Debug)]
+        struct PausedObserver {
+            worker: Arc<dyn Worker>,
+            armed: AtomicBool,
+            entered: Mutex<Option<Sender<()>>>,
+            proceed: Mutex<Option<Receiver<()>>>,
+            done: Mutex<Option<Sender<()>>>,
+            last_stalled: AtomicBool,
+            last_eligible: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        impl WorkerReadinessObserver for PausedObserver {
+            fn on_readiness_changed(&self) {
+                if self.armed.swap(false, Ordering::AcqRel) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.proceed.lock().unwrap().take() {
+                        rx.recv_timeout(Duration::from_secs(5))
+                            .expect("observer released during provisional rollback window");
+                    }
+                }
+                let state = self.worker.routing_state();
+                self.last_stalled.store(state.stalled, Ordering::Release);
+                self.last_eligible
+                    .store(state.eligible_ignoring_overload(), Ordering::Release);
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(tx) = self.done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        let w: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://w-overloaded-observer-rollback:8000")
+                .health_config(no_health_check())
+                .circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(60),
+                    window_duration: Duration::from_secs(60),
+                })
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        assert!(w.set_overloaded(true));
+        w.record_circuit_breaker_outcome(false);
+        assert!(
+            !w.routing_state().can_execute,
+            "breaker must be open before recovery notification"
+        );
+
+        let rt = w.runtime_state().unwrap();
+        let (entered_tx, entered_rx) = sync_mpsc::channel();
+        let (proceed_tx, proceed_rx) = sync_mpsc::channel();
+        let (done_tx, done_rx) = sync_mpsc::channel();
+        let observer = Arc::new(PausedObserver {
+            worker: Arc::clone(&w),
+            armed: AtomicBool::new(true),
+            entered: Mutex::new(Some(entered_tx)),
+            proceed: Mutex::new(Some(proceed_rx)),
+            done: Mutex::new(Some(done_tx)),
+            last_stalled: AtomicBool::new(false),
+            last_eligible: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        let _guard = rt
+            .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+
+        // Breaker recovery publishes OVERLOADED_CODE (not AVAILABLE_CODE) and invokes the observer
+        // outside publish_lock, pausing right before the observer calls routing_state().
+        let w_recover = Arc::clone(&w);
+        let recovery_thread = thread::spawn(move || {
+            w_recover.reset_circuit_breaker();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("observer entered breaker-recovery callback");
+
+        rt.set_last_contact_for_test(1);
+        let w_fail = Arc::clone(&w);
+        let rt_fail = Arc::clone(&rt);
+        let fail_thread = thread::spawn(move || {
+            let mut proceed_tx = Some(proceed_tx);
+            let mut done_rx = Some(done_rx);
+            PROVISIONAL_STALL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |point| {
+                    if point == ProvisionalStallPoint::BeforeEpochCheck {
+                        rt_fail.note_contact();
+                        proceed_tx
+                            .take()
+                            .unwrap()
+                            .send(())
+                            .expect("release paused observer");
+                        done_rx
+                            .take()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("observer read routing_state during provisional window");
+                    }
+                }));
+            });
+            on_contact_failed_with(&w_fail, "load poll", stall);
+            PROVISIONAL_STALL_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        });
+
+        fail_thread.join().unwrap();
+        recovery_thread.join().unwrap();
+
+        assert_eq!(w.stall_reason(), None);
+        assert!(w.routing_state().eligible_ignoring_overload());
+        assert!(
+            !observer.last_stalled.load(Ordering::Acquire),
+            "readiness observer on overloaded worker must not retain uncommitted provisional Unreachable"
+        );
+        assert!(
+            observer.last_eligible.load(Ordering::Acquire),
+            "readiness observer must see eligible_ignoring_overload() == true after rollback"
+        );
+        assert_eq!(observer.calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn provisional_unreachable_preserves_dekker_recovery_for_contact_probe_and_token() {
+        use std::sync::{mpsc as std_mpsc, Mutex};
+
+        use crate::runtime::tests::{ProvisionalStallPoint, PROVISIONAL_STALL_HOOK};
+
+        let stall = Duration::from_secs(1);
+        let elapsed = Duration::from_millis(now_ms());
+        thread::sleep((stall + Duration::from_millis(10)).saturating_sub(elapsed));
+
+        type RecoveryFn = fn(&Arc<dyn Worker>, &Arc<WorkerRuntime>);
+
+        let cases: [(&str, LivenessHook, RecoveryFn); 3] = [
+            (
+                "contact",
+                LivenessHook::ContactBeforeLivenessLock,
+                |w, _| {
+                    on_contact(w);
+                },
+            ),
+            ("probe", LivenessHook::ProbeBeforeLivenessLock, |w, _| {
+                on_probe_passed(w);
+            }),
+            ("token", LivenessHook::TokenBeforeLivenessLock, |w, rt| {
+                on_token_contact_on(rt, w, now_ms());
+            }),
+        ];
+
+        for (name, expected_hook, recover) in cases {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://w-provisional-dekker-{name}:8000"))
+                    .health_config(no_health_check())
+                    .build(),
+            );
+            w.set_status(WorkerStatus::Ready);
+            let rt = w.runtime_state().unwrap();
+            rt.set_last_contact_for_test(1);
+
+            let recovery_handle: Arc<Mutex<Option<thread::JoinHandle<()>>>> =
+                Arc::new(Mutex::new(None));
+            let w_fail = Arc::clone(&w);
+            let rt_fail = Arc::clone(&rt);
+            let handle_slot = Arc::clone(&recovery_handle);
+            let fail_thread = thread::spawn(move || {
+                let w_hook = Arc::clone(&w_fail);
+                PROVISIONAL_STALL_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move |point| {
+                        if point == ProvisionalStallPoint::BeforeCommit {
+                            assert_eq!(
+                                rt_fail.stall_reason(),
+                                None,
+                                "{name}: provisional bit must stay private from stall_reason()"
+                            );
+                            assert!(rt_fail.unreachable_or_provisional());
+                            assert!(rt_fail.has_stall_or_provisional());
+                            let (at_lock_tx, at_lock_rx) = std_mpsc::channel();
+                            let w_rec = Arc::clone(&w_hook);
+                            let rt_rec = Arc::clone(&rt_fail);
+                            let rec = thread::spawn(move || {
+                                LIVENESS_HOOK.with(|slot| {
+                                    *slot.borrow_mut() = Some(Box::new(move |point| {
+                                        if point == expected_hook {
+                                            let _ = at_lock_tx.send(());
+                                        }
+                                    }));
+                                });
+                                recover(&w_rec, &rt_rec);
+                                LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = None);
+                            });
+                            at_lock_rx
+                                .recv_timeout(Duration::from_secs(5))
+                                .unwrap_or_else(|err| {
+                                    panic!(
+                                        "{name}: recovery did not pass provisional check before commit ({err})"
+                                    )
+                                });
+                            assert!(
+                                !rt_fail.contact_failure_active(),
+                                "{name}: recovery must advance contact epoch before provisional check"
+                            );
+                            assert_eq!(
+                                rt_fail.stall_reason(),
+                                None,
+                                "{name}: stall must stay uncommitted while recovery checks provisional bit"
+                            );
+                            *handle_slot.lock().unwrap() = Some(rec);
+                        }
+                    }));
+                });
+                on_contact_failed_with(&w_fail, "load poll", stall);
+                PROVISIONAL_STALL_HOOK.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            });
+
+            fail_thread.join().unwrap();
+            recovery_handle
+                .lock()
+                .unwrap()
+                .take()
+                .expect("BeforeCommit hook spawned recovery thread")
+                .join()
+                .unwrap();
+
+            assert_eq!(
+                w.stall_reason(),
+                None,
+                "{name}: concurrent recovery seeing provisional bit must clear committed Unreachable"
+            );
+            assert!(!rt.transport_failure_pending());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_drives_liveness_now_ms_and_veto_thresholds() {
+        let t0 = now_ms();
+        tokio::time::advance(Duration::from_millis(250)).await;
+        assert_eq!(now_ms() - t0, 250);
+
+        let stale_worker = worker();
+        stale_worker.runtime_state().unwrap().note_load_record();
+        on_contact(&stale_worker);
+        tokio::time::advance(DEFAULT_STALE - Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), Some(StallReason::Unreachable));
+        on_contact(&stale_worker);
+        assert_eq!(stale_worker.stall_reason(), None);
+
+        on_contact_failed_with(&stale_worker, "kv stream", DEFAULT_STALL);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(DEFAULT_STALL - Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&stale_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(stale_worker.stall_reason(), Some(StallReason::Unreachable));
+        on_contact(&stale_worker);
+        assert_eq!(stale_worker.stall_reason(), None);
+
+        let wedge_worker = worker();
+        tracked_pile(&wedge_worker, WEDGE_PILE);
+        tokio::time::advance(DEFAULT_WEDGE - Duration::from_millis(1)).await;
+        sweep_with(&wedge_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(wedge_worker.stall_reason(), None);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        sweep_with(&wedge_worker, DEFAULT_STALL, DEFAULT_WEDGE, DEFAULT_STALE);
+        assert_eq!(wedge_worker.stall_reason(), Some(StallReason::Wedged));
+    }
+
+    #[test]
+    fn now_ms_outside_tokio_runtime_and_ms_at_stay_monotonic() {
+        let before = now_ms();
+        let paused_delta = thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                let start = now_ms();
+                tokio::time::advance(Duration::from_secs(10_000)).await;
+                now_ms() - start
+            })
+        })
+        .join()
+        .expect("paused thread");
+        assert_eq!(paused_delta, 10_000_000);
+
+        let after = now_ms();
+        assert!(after >= before);
+        assert!(after - before < 60_000);
+
+        let base = Instant::now();
+        assert!(ms_at(base) >= EPOCH_ORIGIN_MS);
+        assert_eq!(ms_at(base + Duration::from_millis(250)) - ms_at(base), 250);
+    }
+
+    #[test]
+    fn epoch_for_and_ms_since_stay_exact_across_epoch_regardless_of_order() {
+        let origin = Instant::now();
+        assert_eq!(
+            epoch_for(origin + Duration::from_secs(10_000), origin),
+            origin
+        );
+        let later = origin + Duration::from_secs(5);
+        assert_eq!(epoch_for(origin, later), origin);
+        assert_eq!(epoch_for(origin, origin), origin);
+
+        let epoch = origin + Duration::from_secs(7_200);
+        assert_eq!(ms_since(epoch, epoch), EPOCH_ORIGIN_MS);
+        assert_eq!(
+            ms_since(epoch, epoch + Duration::from_millis(250)),
+            EPOCH_ORIGIN_MS + 250
+        );
+
+        let five_before = epoch - Duration::from_secs(5);
+        assert_eq!(ms_since(epoch, five_before), EPOCH_ORIGIN_MS - 5_000);
+        assert_eq!(
+            ms_since(epoch, five_before + Duration::from_millis(10)) - ms_since(epoch, five_before),
+            10
+        );
+        assert_eq!(
+            ms_since(epoch, five_before + Duration::from_secs(10)) - ms_since(epoch, five_before),
+            10_000
+        );
+
+        assert_eq!(ms_since(epoch, epoch - Duration::from_secs(3_600)), 0);
+        assert_eq!(ms_since(epoch, epoch - Duration::from_secs(3_599)), 1_000);
+        assert_eq!(ms_since(epoch, origin), 0);
+
+        let sub_before = epoch - Duration::from_micros(500);
+        let sub_after = epoch + Duration::from_micros(500);
+        assert_eq!(ms_since(epoch, sub_before), EPOCH_ORIGIN_MS - 1);
+        assert_eq!(ms_since(epoch, sub_after), EPOCH_ORIGIN_MS);
+        assert_eq!(ms_since(epoch, sub_after) - ms_since(epoch, sub_before), 1);
+        assert_eq!(
+            ms_since(epoch, sub_before + Duration::from_secs(1_000)) - ms_since(epoch, sub_before),
+            1_000_000
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_nanos(1)),
+            EPOCH_ORIGIN_MS - 1
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_millis(1)),
+            EPOCH_ORIGIN_MS - 1
+        );
+        assert_eq!(
+            ms_since(epoch, epoch - Duration::from_nanos(1_000_001)),
+            EPOCH_ORIGIN_MS - 2
+        );
+
+        let fresh_epoch = OnceLock::new();
+        let ms_at_fresh = |at: Instant| {
+            ms_since(
+                *fresh_epoch.get_or_init(|| epoch_for(at, Instant::now())),
+                at,
+            )
+        };
+        let (paused_a, paused_b) = thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10_000)).await;
+                let a = tokio::time::Instant::now().into_std();
+                tokio::time::advance(Duration::from_secs(5)).await;
+                let b = tokio::time::Instant::now().into_std();
+                (a, b)
+            })
+        })
+        .join()
+        .expect("paused thread");
+        assert_eq!(ms_at_fresh(paused_b) - ms_at_fresh(paused_a), 5_000);
+
+        let unpaused = Instant::now();
+        assert_eq!(
+            ms_at_fresh(unpaused + Duration::from_millis(50)) - ms_at_fresh(unpaused),
+            50
+        );
+        assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
     }
 }

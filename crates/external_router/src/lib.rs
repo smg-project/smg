@@ -1,13 +1,5 @@
-//! Routers for third-party providers, and the contract they are built on.
-//!
-//! The contract is [`ExternalRouter`] (what a router implements) and
-//! [`ExternalContext`] (what the gateway hands it). Around them sits the
-//! protocol-level glue every router family shares: the error envelope, SSE
-//! parsing, the MCP-to-OpenAI bridge, request-scoped MCP helpers, provider
-//! header handling, retries, persistence, the realtime proxy and the router
-//! metrics. The gateway re-exports the glue at its old paths, so its own
-//! routers do not know the difference. The built-in routers sit behind one
-//! Cargo feature each; a self-hosted build takes none of them.
+//! Routers for third-party providers and the contract they build on, [`ExternalRouter`] and
+//! [`ExternalContext`]. Each built-in router sits behind its own Cargo feature.
 
 #[cfg(feature = "anthropic")]
 pub mod anthropic;

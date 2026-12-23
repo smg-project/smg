@@ -1,43 +1,23 @@
 //! Parameters named by an attribute, written from the table's own tags in the family's spelling
 //! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's.
-//!
-//! A call is the invoke's opener with the tool's name and `">`, then one parameter tag per
-//! property of the tool's schema, in the schema's order, each optional unless the schema requires
-//! it, then the invoke's close. A value is a string as it is, anything else as JSON ([`shape`] pins
-//! this), followed by its closing tag. A schema without properties takes any pairs at all.
-//! - Where the family writes each tag on a line of its own (M2, dots3), a newline follows the
-//!   invoke's opener, each parameter's close and the invoke's close.
-//! - Where a value stands on its own line (dots3), a newline frames it on both sides.
-//! - M2: one block around the turn's calls, opened after a newline on a line of its own and closed
-//!   right after the last invoke's newline.
-//! - dots3: a block around each call; the block's opener triggers the tag, so the newline the
-//!   template writes before it is free text.
-//! - MiniCPM5 (no block): each call is a tag the invoke's opener triggers; the newlines between
-//!   calls are free text.
-//!
-//! Both of those newlines are free text in the tag of a free choice or of one call alone. Where a
-//! turn must hold a call and may hold several, the calls repeat with the text the table's layout
-//! says between them.
-//!
-//! Where the tag's `string` attribute types the value (DSML, [`Typing::StringAttribute`]) the
-//! schema is not consulted: any number of parameters with any name. This is the shape the gateway
-//! hand-wrote for DeepSeek V4.1; a schema-driven spelling is a change of its own.
-//!
-//! [`shape`]: crate::shape
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
-use super::{calls, CallMarkers, Count, Grammar, Tag};
+use super::{
+    calls,
+    schema::{self, kind, Definitions},
+    values::{Kind, Root, Source},
+    CallMarkers, Count, Grammar, Tag,
+};
 use crate::{
     format::Whitespace,
     tagged::attributed::{Tags, Typing},
 };
 
-/// The calls for `tools`: in the table's one block, in a block each, or with no block, as many as
-/// `count` lets the model write. `None` for a syntax that needs a block the table has not.
+/// `None` for a syntax that needs a block the table has not.
 pub(super) fn calls(
     markers: &CallMarkers<'_>,
     tags: &Tags,
@@ -67,14 +47,12 @@ pub(super) fn calls(
         )
     };
     let Some(block) = markers.block.as_ref() else {
-        // No block: the invoke's opener triggers each call.
         return Some(count.triggered(
             vec![markers.call_open.to_string()],
             tools.iter().map(|tool| invoke(tool, "", "")).collect(),
         ));
     };
     if tags.block_per_call {
-        // A block around each call: the block's opener triggers the tag.
         let before = format!("{}\n", block.open);
         return Some(
             count.triggered(
@@ -93,10 +71,6 @@ pub(super) fn calls(
     ]))
 }
 
-/// The calls where the tag's `string` attribute types the value: the block after the template's
-/// text before it, in it one invoke per tool, in an invoke any number of parameter tags, each
-/// `string="true"` with any text up to a closing tag or `string="false"` with any JSON value, each
-/// closed with the template's newline; as many calls as `count` lets the model write.
 fn string_attribute_calls(
     markers: &CallMarkers<'_>,
     tags: &Tags,
@@ -104,41 +78,58 @@ fn string_attribute_calls(
     count: Count<'_>,
 ) -> Option<Grammar> {
     let block = markers.block.as_ref()?;
-    let parameter = Grammar::Tag(Tag::new(
-        tags.parameter_open,
-        Grammar::Sequence(vec![
-            Grammar::Regex("[^\"]+".to_string()),
-            Grammar::ConstString("\" string=\"".to_string()),
-            Grammar::Or(vec![
-                Grammar::Sequence(vec![
-                    Grammar::ConstString("true\">".to_string()),
-                    Grammar::AnyText {
-                        excludes: vec![
-                            tags.parameter_close.to_string(),
-                            markers.call_close.to_string(),
-                            block.close.to_string(),
-                        ],
-                    },
-                ]),
-                Grammar::Sequence(vec![
-                    Grammar::ConstString("false\">".to_string()),
-                    Grammar::JsonSchema {
-                        schema: Arc::new(Value::Bool(true)),
-                        style: None,
-                        excludes: Vec::new(),
-                        whitespace: Whitespace::Free,
-                    },
-                ]),
+    let text = || Grammar::AnyText {
+        excludes: vec![
+            tags.parameter_close.to_string(),
+            markers.call_close.to_string(),
+            block.close.to_string(),
+        ],
+    };
+    let parameter = |begin: String, content: Grammar| {
+        Grammar::Tag(Tag::new(
+            begin,
+            content,
+            format!("{}\n", tags.parameter_close),
+        ))
+    };
+    let any = || {
+        Grammar::Star(Box::new(parameter(
+            tags.parameter_open.to_string(),
+            Grammar::Sequence(vec![
+                Grammar::Regex("[^\"]+".to_string()),
+                Grammar::ConstString("\" string=\"".to_string()),
+                any_value(text()),
             ]),
-        ]),
-        format!("{}\n", tags.parameter_close),
-    ));
+        )))
+    };
+    let ends = Ends {
+        parameter_close: tags.parameter_close,
+        call_exits: &markers.call_exits,
+    };
+    let nothing = || Grammar::ConstString(String::new());
     let invokes = tools
         .iter()
         .map(|tool| {
+            let parameters = tool.function.parameters_schema();
+            let arguments = if tool.function.strict == Some(true) {
+                let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
+                    let value = held_value(Root(parameters), property, definitions, || ends.text());
+                    value.map_or_else(nothing, |value| {
+                        parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
+                    })
+                };
+                schema::arguments(parameters, held, || {
+                    match parameters.get("additionalProperties") {
+                        Some(Value::Bool(false)) => nothing(),
+                        _ => any(),
+                    }
+                })
+            } else {
+                any()
+            };
             Tag::new(
                 format!("{}{}\">\n", markers.call_open, tool.function.name),
-                Grammar::Star(Box::new(parameter.clone())),
+                arguments,
                 format!("{}\n", markers.call_close),
             )
         })
@@ -150,6 +141,77 @@ fn string_attribute_calls(
     ]))
 }
 
+fn typed(string: bool, value: Grammar) -> Grammar {
+    Grammar::Sequence(vec![Grammar::ConstString(format!("{string}\">")), value])
+}
+
+fn any_value(text: Grammar) -> Grammar {
+    Grammar::Or(vec![
+        typed(true, text),
+        typed(false, json(Value::Bool(true))),
+    ])
+}
+
+fn json(schema: Value) -> Grammar {
+    Grammar::JsonSchema {
+        schema: Arc::new(schema),
+        style: None,
+        excludes: Vec::new(),
+        whitespace: Whitespace::Free,
+    }
+}
+
+/// A strict tool's value: a string as text, and any other type as JSON held to the property's schema,
+/// or to its type alone where a `$ref` in it leads outside the definitions. `None` if none is allowed.
+fn held_value(
+    root: Root<'_>,
+    property: &Value,
+    definitions: Definitions<'_>,
+    text: impl Fn() -> Grammar,
+) -> Option<Grammar> {
+    let declared = kind(property, definitions);
+    let resolves = definitions.pointers_resolve(property);
+    let whole = || json(definitions.attached_to(property));
+    let (options, loose) = root.options_loosely(property);
+    if let (Some(kind), Some(_)) = (declared, loose) {
+        let string = kind == "string";
+        let value = typed(string, if string { text() } else { whole() });
+        let nullable = property.get("nullable") == Some(&Value::Bool(true));
+        let null = nullable.then(|| typed(false, json(Kind::Null.any_schema())));
+        return one_of([Some(value), null].into_iter().flatten().collect());
+    }
+    let mut strings = Vec::new();
+    let mut values = Vec::new();
+    let mut held = HashSet::new();
+    for option in options {
+        match (option.kind, option.source) {
+            (Kind::String, _) if declared.is_some_and(|kind| kind != "string") => {}
+            (Kind::String, Source::Literal(Value::String(word))) => {
+                strings.push(Grammar::ConstString(word.clone()));
+            }
+            (Kind::String, _) => strings.push(text()),
+            (kind, source) => {
+                let alone = !resolves || kind == Kind::Null || matches!(source, Source::Any);
+                let alone = alone.then_some(kind);
+                if held.insert(alone) {
+                    values.push(alone.map_or_else(whole, |kind| json(kind.any_schema())));
+                }
+            }
+        }
+    }
+    let written = |string, ways| Some(typed(string, one_of(ways)?));
+    let ways = [written(true, strings), written(false, values)];
+    one_of(ways.into_iter().flatten().collect())
+}
+
+fn one_of(mut ways: Vec<Grammar>) -> Option<Grammar> {
+    if ways.len() > 1 {
+        Some(Grammar::Or(ways))
+    } else {
+        ways.pop()
+    }
+}
+
 /// What ends a value: its own closing tag, and the terminals the table has a row for out of the
 /// arguments state, which the engine takes wherever they stand inside a call.
 struct Ends<'a> {
@@ -158,7 +220,6 @@ struct Ends<'a> {
 }
 
 impl Ends<'_> {
-    /// A value written as it is: any text up to one of the ends.
     fn text(&self) -> Grammar {
         let mut excludes = vec![self.parameter_close.to_string()];
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
@@ -166,8 +227,6 @@ impl Ends<'_> {
     }
 }
 
-/// The arguments the tool's schema asks for: one pair per property, in the schema's order, each
-/// optional unless required; any pairs at all for a schema without properties.
 fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     calls::arguments(
         parameters,
@@ -177,8 +236,6 @@ fn arguments(tags: &Tags, ends: &Ends<'_>, parameters: &Value) -> Grammar {
     )
 }
 
-/// One pair; `value_on_its_own_line` frames the value in newlines, and `tags_on_their_own_lines`
-/// ends the closing tag with one.
 fn argument(tags: &Tags, key: Grammar, value: Grammar) -> Grammar {
     let frame = if tags.value_on_its_own_line { "\n" } else { "" };
     let line = if tags.tags_on_their_own_lines {
@@ -204,16 +261,157 @@ fn any_argument(tags: &Tags, ends: &Ends<'_>) -> Grammar {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json as value;
+    use openai_protocol::common::Tool;
+    use serde_json::{json as value, Value};
 
-    use crate::{formats, testing::tool};
+    use crate::{format::Format, formats, testing::tool};
+
+    fn strict_tool(name: &str, parameters: Value) -> Tool {
+        let mut tool = tool(name, parameters);
+        tool.function.strict = Some(true);
+        tool
+    }
+
+    fn invokes(format: &Format, tools: &[Tool]) -> Value {
+        let grammar = format.grammar(tools, true, false).expect("a grammar");
+        grammar.payload()["format"]["elements"][1]["tags"].take()
+    }
+
+    #[test]
+    fn dsml_holds_only_a_strict_tool_to_its_schema() {
+        let schema = value!({"type": "object", "properties": {
+            "city": {"type": "string"},
+            "days": {"type": "integer"},
+        }, "required": ["city"], "additionalProperties": false});
+        for (format, dsml, block) in [
+            (formats::deepseek_v3_2(), "｜DSML｜", "function_calls"),
+            (formats::deepseek_v4(), "｜DSML｜", "tool_calls"),
+            (formats::deepseek_v4_1(), "｜DSML｜ ", "calls"),
+        ] {
+            let close = format!("</{dsml}parameter>");
+            let parameter = |key: &str, string: &str, content: Value| {
+                value!({
+                    "type": "tag",
+                    "begin": format!("<{dsml}parameter name=\"{key}\" string=\""),
+                    "content": {"type": "sequence", "elements": [
+                        {"type": "const_string", "value": format!("{string}\">")},
+                        content,
+                    ]},
+                    "end": format!("{close}\n"),
+                })
+            };
+            let text = value!({
+                "type": "any_text",
+                "excludes": [
+                    close,
+                    format!("</{dsml}invoke>"),
+                    format!("<{dsml}invoke name=\""),
+                    format!("</{dsml}{block}>"),
+                ],
+            });
+            let days = value!({"type": "json_schema", "json_schema": {"type": "integer"}});
+            let mut expected = invokes(
+                &format,
+                &[tool("a", schema.clone()), tool("b", schema.clone())],
+            );
+            expected[0]["content"] = value!({"type": "sequence", "elements": [
+                parameter("city", "true", text),
+                {"type": "optional", "content": parameter("days", "false", days)},
+            ]});
+            let tools = [strict_tool("a", schema.clone()), tool("b", schema.clone())];
+            assert_eq!(invokes(&format, &tools), expected, "{}", format.name());
+        }
+    }
+
+    #[test]
+    fn a_strict_dsml_value_is_text_for_a_string_and_json_held_to_its_schema_for_the_rest() {
+        let typed = |string: bool, value: Value| {
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": format!("{string}\">")},
+                value,
+            ]})
+        };
+        let word = |word: &str| value!({"type": "const_string", "value": word});
+        let json = |schema: Value| {
+            typed(
+                false,
+                value!({"type": "json_schema", "json_schema": schema}),
+            )
+        };
+        let or = |ways: &[Value]| value!({"type": "or", "elements": ways});
+        let unit = value!({"enum": ["c", "f"]});
+        let nullable = value!({"anyOf": [{"$ref": "#/$defs/Unit"}, {"type": "null"}]});
+        let units = value!({"type": "array", "items": {"$ref": "#/$defs/Unit"}});
+        let mut with_unit = units.clone();
+        with_unit["$defs"] = value!({"Unit": unit});
+        let either =
+            value!({"type": "object", "oneOf": [{"required": ["a"]}, {"required": ["b"]}]});
+        let mixed = value!({"enum": ["c", 1]});
+        let boolean = value!({"type": "boolean", "enum": [true]});
+        let integer =
+            value!({"type": "integer", "anyOf": [{"type": "integer"}, {"type": "string"}]});
+        let date = value!({"type": "string", "nullable": true,
+            "anyOf": [{"format": "date"}, {"format": "date-time"}]});
+        let text = value!({"type": "any_text", "excludes": [
+            "</｜DSML｜ parameter>",
+            "</｜DSML｜ invoke>",
+            "<｜DSML｜ invoke name=\"",
+            "</｜DSML｜ calls>",
+        ]});
+        for (property, expected) in [
+            (
+                value!({"type": "string", "const": "c"}),
+                typed(true, word("c")),
+            ),
+            (
+                nullable,
+                or(&[
+                    typed(true, or(&[word("c"), word("f")])),
+                    json(value!({"type": "null"})),
+                ]),
+            ),
+            (units, json(with_unit)),
+            (mixed.clone(), or(&[typed(true, word("c")), json(mixed)])),
+            (boolean.clone(), json(boolean)),
+            (integer.clone(), json(integer)),
+            (
+                date,
+                or(&[typed(true, text), json(value!({"type": "null"}))]),
+            ),
+            (either.clone(), json(either)),
+            (
+                value!({"$ref": "#/properties/id"}),
+                json(value!({"type": "integer"})),
+            ),
+            (
+                value!({"$ref": "#"}),
+                json(value!({"type": "object", "additionalProperties": true})),
+            ),
+        ] {
+            let parameters = value!({
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "x": property, "never": false},
+                "$defs": {"Unit": unit},
+            });
+            let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("a", parameters)]);
+            let written = &tags[0]["content"]["elements"];
+            assert_eq!(written[1]["content"]["content"], expected, "{property}");
+            assert_eq!(written[2]["content"], word(""));
+        }
+    }
+
+    #[test]
+    fn a_strict_dsml_tool_that_takes_nothing_is_called_with_nothing() {
+        let closed = value!({"type": "object", "properties": {}, "additionalProperties": false});
+        let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("ping", closed)]);
+        assert_eq!(
+            tags[0]["content"],
+            value!({"type": "const_string", "value": ""})
+        );
+    }
 
     #[test]
     fn minimax_m2_writes_its_block_each_invoke_and_each_pair_on_its_own_line() {
-        // MiniMax M2's template: a newline and `<minimax:tool_call>` on its own line, per call
-        // `<invoke name="NAME">` and a newline, each parameter tag, value and closing tag with a
-        // newline, `</invoke>` and a newline, then `</minimax:tool_call>`; a string as it is, the
-        // rest as JSON.
         let tools = [
             tool(
                 "get_weather",
@@ -228,8 +426,6 @@ mod tests {
             .grammar(&tools, true, false)
             .expect("a grammar")
             .payload();
-        // What ends a value is what the table's rows leave the invoke on: its close, a new
-        // invoke's opener, and the block's close.
         let text = value!({
             "type": "any_text",
             "excludes": ["</parameter>", "</invoke>", "<invoke name=\"", "</minimax:tool_call>"],
@@ -290,9 +486,6 @@ mod tests {
 
     #[test]
     fn minicpm5_writes_each_call_as_a_tag_with_nothing_between_its_tags_and_a_newline_after_it() {
-        // MiniCPM5's template: `<function name="NAME">`, each parameter tag, value and closing tag
-        // with nothing between, then `</function>`; calls follow one another on lines of their own.
-        // The table says that newline, so a required turn takes it after a call and no other text.
         let tools = [tool(
             "play",
             value!({"type": "object", "properties": {
@@ -341,9 +534,6 @@ mod tests {
 
     #[test]
     fn dots3_writes_a_block_around_each_call_and_frames_each_value_with_newlines() {
-        // dots3's template: a newline (free text here), `<dots_function_call>`, a newline,
-        // `<invoke name="NAME">`, a newline, each parameter tag, a newline, the value, a newline,
-        // the closing tag and a newline, then `</invoke>`, a newline and the block's close.
         let tools = [tool(
             "play",
             value!({"type": "object", "properties": {

@@ -1,6 +1,5 @@
-//! Dropping a generate stream early may leave the engine scheduling work.
-//! [`AbortOnDropStream`] uses the engine's [`AbortOnDropClient`] to request an explicit abort.
-//! Cleanup drains the stream alongside the abort so the worker can close it without a reset.
+//! Dropping a generate stream early may leave the engine scheduling work, so cleanup sends an abort
+//! and drains the stream so the worker can close it without a reset.
 
 use std::{
     future::Future,
@@ -20,27 +19,23 @@ use crate::request_deadline::RequestDeadline;
 /// Version 1 puts only ranked candidates in vLLM output rows, even short ones.
 pub const RANKED_LOGPROBS_HEADER: &str = "smg-vllm-ranked-logprobs";
 
-/// Maximum wait for the first stream item before attempting an abort, even without a response.
+/// The longest a deferred abort waits for the stream's first item before it aborts anyway.
 pub const DEFERRED_ABORT_MAX_WAIT: Duration = Duration::from_secs(30);
 
-/// A worker that accepts the abort normally ends the stream by its next scheduling step.
-/// Bound the drain so a stuck worker cannot hold the local stream open indefinitely.
 const RELEASE_DRAIN_MAX_WAIT: Duration = Duration::from_secs(30);
 
-/// Clients in this crate whose `abort_request` takes a reason can use
-/// `impl_abort_for_drop_with_reason`. The trtllm client implements the hook directly.
+/// A client that aborts a request by id, which a dropped [`AbortOnDropStream`] calls to cancel its
+/// request.
 pub trait AbortOnDropClient: Clone + Send + Sync + 'static {
-    /// The detached cleanup task awaits this future. Engines may attach a reason
-    /// or omit it when the wire format lacks one.
+    /// Abort `request_id` on the worker; a dropped stream's detached cleanup task awaits it.
     fn abort_for_drop(
         self,
         request_id: String,
     ) -> Pin<Box<dyn Future<Output = Result<(), tonic::Status>> + Send>>;
 }
 
-/// Requests an abort on drop unless [`Self::mark_completed`] suppressed it or a deadline
-/// already claimed it. Keep all state in one allocation so passing the stream through
-/// request contexts and engine enums moves just one pointer.
+/// Keep all state in one allocation so moving the stream through request contexts and engine enums
+/// moves just one pointer.
 pub struct AbortOnDropStream<T: Send + 'static, C: AbortOnDropClient> {
     state: Box<StreamState<T, C>>,
 }
@@ -61,7 +56,8 @@ struct StreamState<T: Send + 'static, C: AbortOnDropClient> {
 }
 
 impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
-    /// Starts without a deadline or abort deferral.
+    /// Wrap `response` so that dropping it before completion aborts `request_id` through `client`;
+    /// it starts without a deadline or abort deferral.
     pub fn new(response: impl Into<Response<Streaming<T>>>, request_id: String, client: C) -> Self {
         debug!("Created AbortOnDropStream for request {}", request_id);
         let response = response.into();
@@ -91,9 +87,8 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
         self.state.ranked_output_logprobs
     }
 
-    /// Until [`Self::mark_completed`], a poll at or past the deadline takes precedence over
-    /// even a ready worker message. The reader gets [`RequestDeadline::status`] once, then
-    /// end of stream. Cleanup follows the same deferral and drain rules as a drop.
+    /// Until [`Self::mark_completed`], a poll at or past the deadline takes precedence over even a
+    /// ready worker message.
     #[must_use]
     pub fn with_deadline(mut self, deadline: RequestDeadline) -> Self {
         self.set_deadline(deadline);
@@ -106,34 +101,22 @@ impl<T: Send + 'static, C: AbortOnDropClient> AbortOnDropStream<T, C> {
     }
 
     /// Limit the drain that runs alongside the abort to `bound` (default 30 s).
-    /// Dropping a still-open stream after the wait resets it.
     #[must_use]
     pub fn with_release_drain_bound(mut self, bound: Duration) -> Self {
         self.state.release_drain_bound = bound;
         self
     }
 
-    /// By default, drop requests an immediate abort. With deferral, dropping before
-    /// the first item delays the abort until data, an error, stream end or timeout.
-    /// The background wait defaults to [`DEFERRED_ABORT_MAX_WAIT`].
-    /// [`Self::mark_completed`] suppresses the abort in either mode.
-    ///
-    /// An early abort can interrupt a prefill peer writing KV state to a decode worker.
-    /// The first generated item confirms the handoff finished.
+    /// An early abort can interrupt a prefill peer writing KV state to a decode worker; the first
+    /// generated item confirms the handoff finished.
     #[must_use]
     pub fn defer_abort_until_first_item(mut self) -> Self {
         self.state.defer_abort_until_first_item = true;
         self
     }
 
-    /// Like [`Self::defer_abort_until_first_item`], with the wait limited to the smaller of
-    /// `bound` and [`DEFERRED_ABORT_MAX_WAIT`]. This bounds the wait before aborting,
-    /// leaving a live reader's stream deadline unchanged.
-    ///
-    /// For non-streaming generation, the first item is the whole answer. To avoid holding
-    /// the worker until then or the cap, the gateway uses the pair's decode bound as a
-    /// handoff estimate when available. It accepts a shorter protection window for that
-    /// case and keeps the full cap when it can wait for a first token.
+    /// Like [`Self::defer_abort_until_first_item`], with the wait limited to the smaller of `bound`
+    /// and [`DEFERRED_ABORT_MAX_WAIT`].
     #[must_use]
     pub fn defer_abort_within(mut self, bound: Duration) -> Self {
         self.state.defer_abort_until_first_item = true;
@@ -156,8 +139,6 @@ impl<T: Send + 'static, C: AbortOnDropClient> Drop for AbortOnDropStream<T, C> {
 }
 
 impl<T: Send + 'static, C: AbortOnDropClient> StreamState<T, C> {
-    /// Drop and deadline expiry share one cleanup task. Only the first release can claim it,
-    /// and a prior `mark_completed` prevents either from doing so.
     fn release(&mut self) {
         if self
             .aborted
@@ -193,7 +174,6 @@ impl<T: Send + 'static, C: AbortOnDropClient> StreamState<T, C> {
                     .await;
                     if first_item.is_err() {
                         if defer_bound < DEFERRED_ABORT_MAX_WAIT {
-                            // Reaching a caller's shorter bound is expected after a disconnect.
                             debug!(
                                 "Deferred abort for request {} reached its bound ({:?}) before the first item",
                                 request_id, defer_bound
@@ -216,11 +196,9 @@ impl<T: Send + 'static, C: AbortOnDropClient> StreamState<T, C> {
     }
 }
 
-/// Read until end, error or timeout. Drop resets only a still-open stream.
-/// h2 remembers up to 50 local resets for one second. A later frame on a forgotten
-/// stream triggers an internal reset. Exceeding 1024 internal resets sends GOAWAY
-/// (`ENHANCE_YOUR_CALM`, `too_many_internal_resets`) and fails all in-flight calls
-/// on the connection.
+/// Drop resets a still-open stream. h2 remembers up to 50 local resets for one second, a later
+/// frame on a forgotten one is an internal reset, and over 1024 of those send GOAWAY
+/// (`ENHANCE_YOUR_CALM`), failing all in-flight calls on the connection.
 async fn release_by_draining<T>(stream: Option<Streaming<T>>, bound: Duration, request_id: &str) {
     let Some(mut stream) = stream else {
         return;
@@ -237,9 +215,8 @@ async fn release_by_draining<T>(stream: Option<Streaming<T>>, bound: Duration, r
     }
 }
 
-/// A worker can answer pings while its abort handler hangs. Callers cannot cancel
-/// detached aborts, so [`crate::ABORT_RPC_DEADLINE`] keeps them from accumulating
-/// indefinitely when many clients disconnect.
+/// A worker can answer pings while its abort handler hangs, so [`crate::ABORT_RPC_DEADLINE`] keeps
+/// detached aborts from accumulating.
 async fn abort_with_deadline<C: AbortOnDropClient>(client: C, request_id: String) {
     abort_within(crate::ABORT_RPC_DEADLINE, client, request_id).await;
 }
@@ -266,13 +243,10 @@ impl<T: Send + 'static, C: AbortOnDropClient> futures::Stream for AbortOnDropStr
     type Item = Result<T, tonic::Status>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        // The box and `Streaming<T>` are `Unpin` for any `T`, so no pin projection is needed.
         let this = &mut *self.state;
-        // Deadline expiry took the stream on the poll that returned its status.
         if this.inner.is_none() {
             return Poll::Ready(None);
         }
-        // Poll the timer first so it wakes us even when the worker sends nothing.
         let completed = this.aborted.load(Ordering::Acquire);
         if let Some((deadline, sleep)) = this.deadline.as_mut().filter(|_| !completed) {
             if sleep.as_mut().poll(cx).is_ready() {
@@ -301,7 +275,6 @@ impl<T: Send + 'static, C: AbortOnDropClient> futures::Stream for AbortOnDropStr
 mod tests {
     use super::*;
 
-    /// Engine integration tests exercise drop and polling against a real gRPC server.
     #[test]
     fn trait_is_implementable_by_simple_client() {
         #[derive(Clone)]
@@ -316,7 +289,6 @@ mod tests {
             }
         }
 
-        // The function pointer in `PhantomData` adds no `Send` or `Sync` requirement on `T`.
         fn assert_send_sync<X: Send + Sync>() {}
         assert_send_sync::<AbortOnDropStream<(), DummyClient>>();
 
@@ -326,7 +298,6 @@ mod tests {
         );
     }
 
-    /// Only the timeout can finish this call. An unbounded await would hang the test.
     #[tokio::test]
     async fn abort_within_gives_up_on_a_hung_backend() {
         #[derive(Clone)]

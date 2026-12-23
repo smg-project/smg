@@ -1,9 +1,3 @@
-//! What the crate's capture tests drive a request through:
-//! - workers at a test's chosen address, and a worker source over them;
-//! - the shared HTTP client, and an address nothing answers at;
-//! - a provider's answer, a stub that sends it whole or cut short, and a body read back as text;
-//! - the counting allocator every unit test of the crate runs under (the allocation pins read it).
-
 use std::{
     fmt,
     net::{Ipv4Addr, SocketAddr},
@@ -21,7 +15,7 @@ use openai_protocol::worker::ProviderType;
 use rustls::crypto::ring::default_provider;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpSocket},
+    net::TcpListener,
 };
 
 use crate::{
@@ -34,15 +28,26 @@ use crate::{
 /// connection, and every line written on the way must show the address as [`MASKED_WORKER_URL`].
 pub(crate) const CREDENTIALED_WORKER_URL: &str = "https://user:secret@127.0.0.1:1";
 
-/// [`CREDENTIALED_WORKER_URL`] as a log line or message shows it.
 pub(crate) const MASKED_WORKER_URL: &str = "https://***@127.0.0.1:1";
 
-/// The tests' HTTP client; installs the process TLS crypto provider first.
+pub(crate) mod realtime_frames {
+    pub(crate) const ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached for realtime-model in organization org-abc123 project proj_xyz789 on tokens per min (TPM): Limit 40000, Used 39500, Requested 1000.","param":null,"event_id":null}}"#;
+
+    pub(crate) const RELAYED_ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached for realtime-model in on tokens per min (TPM): Limit 40000, Used 39500, Requested 1000.","param":null,"event_id":null}}"#;
+
+    pub(crate) const PLAIN_ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_3","error":{"type":"invalid_request_error","code":"invalid_event","message":"The 'type' field is missing.","param":null,"event_id":"event_567"}}"#;
+
+    pub(crate) const TRANSCRIPTION_FAILED_FRAME: &str = r#"{"type":"conversation.item.input_audio_transcription.failed","event_id":"event_4","item_id":"item_2","content_index":0,"error":{"type":"transcription_error","code":"rate_limit_exceeded","message":"Rate limit reached for transcription-model in organization org-abc123 project proj_xyz789 on requests per min (RPM): Limit 50, Used 50, Requested 1.","param":null}}"#;
+
+    pub(crate) const RELAYED_TRANSCRIPTION_FAILED_FRAME: &str = r#"{"type":"conversation.item.input_audio_transcription.failed","event_id":"event_4","item_id":"item_2","content_index":0,"error":{"type":"transcription_error","code":"rate_limit_exceeded","message":"Rate limit reached for transcription-model in on requests per min (RPM): Limit 50, Used 50, Requested 1.","param":null}}"#;
+
+    pub(crate) const DELTA_FRAME: &str = r#"{"type":"response.output_text.delta","event_id":"event_2","response_id":"resp_1","item_id":"item_1","output_index":0,"content_index":0,"delta":"in organization org-abc123 project proj_xyz789"}"#;
+}
+
 pub(crate) fn http_client() -> reqwest::Client {
     http_client_with_deadline(Duration::from_secs(5))
 }
 
-/// The same client with the test's own deadline.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -55,7 +60,6 @@ pub(crate) fn http_client_with_deadline(deadline: Duration) -> reqwest::Client {
         .expect("a client")
 }
 
-/// A provider's answer: `status`, the content type when one is given, and `body`.
 pub(crate) fn upstream(
     status: u16,
     content_type: Option<&str>,
@@ -68,7 +72,6 @@ pub(crate) fn upstream(
     reqwest::Response::from(builder.body(body.into()).expect("a response"))
 }
 
-/// The whole body of `response`, as text.
 pub(crate) async fn text_of(response: Response) -> String {
     let bytes = to_bytes(response.into_body(), usize::MAX)
         .await
@@ -76,8 +79,6 @@ pub(crate) async fn text_of(response: Response) -> String {
     String::from_utf8(bytes.to_vec()).expect("utf-8")
 }
 
-/// A provider stub at its own address. Every request is answered with `status` and `body`; with
-/// `cut_short`, the head declares one byte more than the stub sends, so the body read fails.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -109,7 +110,6 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
     addr
 }
 
-/// A worker at one address, serving model `m`, with no API key of its own.
 pub(crate) struct StubWorker {
     url: String,
     redacted: String,
@@ -118,12 +118,10 @@ pub(crate) struct StubWorker {
 }
 
 impl StubWorker {
-    /// A healthy worker at `url`.
     pub(crate) fn at(url: &str) -> Arc<dyn ExternalWorker> {
         Self::with_client(url, http_client())
     }
 
-    /// A healthy worker at `url` backed by a specific `reqwest::Client`.
     pub(crate) fn with_client(url: &str, client: reqwest::Client) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
@@ -133,7 +131,6 @@ impl StubWorker {
         })
     }
 
-    /// A worker at `url` whose health check has failed.
     #[cfg_attr(
         not(feature = "openai"),
         expect(dead_code, reason = "read by the health answers' tests alone")
@@ -193,7 +190,6 @@ impl ExternalWorker for StubWorker {
     }
 }
 
-/// A worker source over a fixed set of workers; it selects none of them.
 #[cfg_attr(
     not(any(feature = "anthropic", feature = "openai", feature = "gemini")),
     expect(
@@ -229,39 +225,30 @@ impl WorkerSource for StubWorkers {
     }
 }
 
-/// A loopback address nothing answers at, refused while this value lives (the shape of the gRPC
-/// client's `channel::testing::RefusedEndpoint`).
-///
-/// The socket is bound and never listening: the stack refuses every connection, and the port
-/// stays taken so no other test's `bind("127.0.0.1:0")` draws it. (A dropped listener would give
-/// the port back to a neighbouring test's stub.)
-/// Keep the value in a named binding: a `_` pattern or a temporary drops it.
+/// Holds both ends of a connection to the port, so it stays taken while nothing listens there.
 #[must_use = "the address is refused only while this value lives"]
 pub(crate) struct RefusedAddress {
-    _reservation: TcpSocket,
+    _connection: (std::net::TcpStream, std::net::TcpStream),
     addr: SocketAddr,
 }
 
 impl RefusedAddress {
-    /// Reserve a loopback port of the system's choice and refuse it.
     pub(crate) fn reserve() -> Self {
-        let socket = TcpSocket::new_v4().expect("a TCP socket");
-        socket
-            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .expect("a loopback port of the system's choice");
-        let addr = socket.local_addr().expect("the bound address");
+        let addr = listener.local_addr().expect("the bound address");
+        let dialed = std::net::TcpStream::connect(addr).expect("the listener answers");
+        let (accepted, _) = listener.accept().expect("the listener accepts");
         Self {
-            _reservation: socket,
+            _connection: (dialed, accepted),
             addr,
         }
     }
 
-    /// The address, `127.0.0.1:<port>`.
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
     }
 
-    /// The port alone, for a URL built around it.
     pub(crate) fn port(&self) -> u16 {
         self.addr.port()
     }
@@ -269,28 +256,42 @@ impl RefusedAddress {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::ErrorKind,
-        net::{TcpListener, TcpStream},
-    };
+    use std::io::ErrorKind;
+
+    use tokio::net::TcpSocket;
 
     use super::RefusedAddress;
 
-    /// A connection to the address is refused at once, and no other bind
-    /// takes the port while the value lives.
     #[test]
-    fn the_address_refuses_connections_and_keeps_its_port() {
+    fn the_held_port_is_one_a_listener_may_bind_beside() {
         let refused = RefusedAddress::reserve();
-        let error = TcpStream::connect(refused.addr()).expect_err("nothing answers there");
-        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-        let taken = TcpListener::bind(refused.addr()).expect_err("the port is held");
+        let socket = TcpSocket::new_v4().expect("a TCP socket");
+        socket.set_reuseaddr(true).expect("address reuse");
+        socket.bind(refused.addr()).expect(
+            "only a port a bind owns takes this: a dial never picks such a port as its own source",
+        );
+    }
+
+    #[test]
+    fn the_address_keeps_its_port() {
+        let refused = RefusedAddress::reserve();
+        let taken = TcpSocket::new_v4()
+            .expect("a TCP socket")
+            .bind(refused.addr())
+            .expect_err("the port is held");
         assert_eq!(taken.kind(), ErrorKind::AddrInUse, "{taken}");
         assert_eq!(refused.addr().port(), refused.port());
     }
+
+    #[test]
+    fn the_address_refuses_connections() {
+        let refused = RefusedAddress::reserve();
+        let error =
+            std::net::TcpStream::connect(refused.addr()).expect_err("nothing answers there");
+        assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+    }
 }
 
-/// The system allocator with a per-thread count of allocation and reallocation calls, for the
-/// allocation pins. Test builds only.
 pub(crate) mod counting_alloc {
     #![expect(
         unsafe_code,
@@ -303,18 +304,14 @@ pub(crate) mod counting_alloc {
     };
 
     thread_local! {
-        /// Allocation and reallocation calls this thread made.
         static CALLS: Cell<usize> = const { Cell::new(0) };
-        /// Bytes this thread requested, the growth of a reallocation once.
         static BYTES: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Allocation and reallocation calls this thread made so far.
     pub(crate) fn calls() -> usize {
         CALLS.with(Cell::get)
     }
 
-    /// Bytes this thread requested so far (a reallocation's growth counts once).
     pub(crate) fn bytes() -> usize {
         BYTES.with(Cell::get)
     }
@@ -348,8 +345,6 @@ pub(crate) mod counting_alloc {
     #[global_allocator]
     static GLOBAL: Counting = Counting;
 
-    /// The count moves by one per allocation and per reallocation, not per free; the bytes by
-    /// what was requested, a reallocation's growth once.
     #[test]
     fn the_count_follows_this_threads_allocation_calls() {
         let before = calls();

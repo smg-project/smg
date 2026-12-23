@@ -1,6 +1,6 @@
 [package]
 name = "smg-grand-central"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Grand Central: the routing engine (a bounded view, a typed decision, a lifecycle, a filter, score and pick framework under one versioned spec) and the standalone controller's store, election, replication and gRPC API"
 license = "Apache-2.0"
@@ -207,11 +207,6 @@ follower = [
     "tokio/fs",
     "tokio/rt-multi-thread",
 ]
-
-# The gateway's side and the controller together. It is what `client` built
-# before `follower` stood, so a host that names `client` builds what it
-# built.
-client = ["follower", "controller"]
 
 # The Kubernetes Lease backend of the elector.
 kubernetes = ["dep:k8s-openapi", "dep:kube", "tokio/rt"]
@@ -440,7 +435,7 @@ required-features = ["kubernetes"]
 [[test]]
 name = "failover"
 path = "tests/replicas/failover.rs"
-required-features = ["client"]
+required-features = ["follower", "controller"]
 
 [[test]]
 name = "faults"
@@ -449,7 +444,7 @@ required-features = ["controller"]
 [[test]]
 name = "fleet"
 path = "tests/controller/fleet.rs"
-required-features = ["client"]
+required-features = ["follower", "controller"]
 
 [[test]]
 name = "grpc_plugin"
@@ -634,19 +629,19 @@ required-features = ["controller"]
 name = "asked_placing"
 harness = false
 path = "benches/service/asked_placing.rs"
-required-features = ["client"]
+required-features = ["follower", "controller"]
 
 [[bench]]
 name = "asked_answered"
 harness = false
 path = "benches/service/asked_answered.rs"
-required-features = ["client"]
+required-features = ["follower", "controller"]
 
 [[bench]]
 name = "asked_decode"
 harness = false
 path = "benches/service/asked_decode.rs"
-required-features = ["client"]
+required-features = ["follower", "controller"]
 
 [[bench]]
 name = "encode_classes"
@@ -677,13 +672,6 @@ path = "benches/decision/signals.rs"
 name = "has_room"
 harness = false
 path = "benches/decision/has_room.rs"
-
-# A registered scorer's read of a row's report through the view's
-# reading, beside the same scorer reading the row's field.
-[[bench]]
-name = "load_report_reader"
-harness = false
-path = "benches/decision/load_report_reader.rs"
 
 # The in-process engine over a host's worker objects: a binary with switches.
 [[bench]]
