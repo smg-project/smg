@@ -305,6 +305,22 @@ pub(crate) fn rejection(
     response
 }
 
+/// Format a validation error with the same 400 response shape as [`ValidatedJson`].
+#[cfg(feature = "axum")]
+pub fn validation_error_response(error: &ValidationError) -> Response {
+    let param = error
+        .params
+        .get(FIELD_PARAM)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let code = public_code(error);
+    let message = error
+        .message
+        .as_ref()
+        .map_or_else(|| error.to_string(), ToString::to_string);
+    rejection(StatusCode::BAD_REQUEST, &code, param, message)
+}
+
 #[cfg(feature = "axum")]
 const DESERIALIZE_PREFIX: &str = "Failed to deserialize the JSON body into the target type: ";
 
