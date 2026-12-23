@@ -312,6 +312,11 @@ impl Order {
         self.by_size.as_deref()
     }
 
+    #[inline(always)]
+    pub(super) fn by_size_mut(&mut self) -> Option<&mut BySize> {
+        self.by_size.as_deref_mut()
+    }
+
     pub(super) fn first_by_size(&self, tickets: &FxHashMap<u64, Ticket>) -> bool {
         let Some(by_size) = self.by_size.as_deref() else {
             return false;

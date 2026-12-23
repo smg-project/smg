@@ -1119,7 +1119,7 @@ fn stale_rejudge_after_restate_does_not_clear_recycled_sizing_slot() {
         .admitted
         .member_of(&room.load_limits, 0, (room.ids[0], 0))
         .expect("initial member");
-    assert_eq!(old.sizing_slot, 0);
+    assert_eq!(old.sizing_slot.load(SeqCst), 0);
 
     let g1 = WorkerLoadGuard::with_key(Arc::clone(&room.workers[0]), None);
     let g2 = WorkerLoadGuard::with_key(Arc::clone(&room.workers[0]), None);
@@ -1150,7 +1150,11 @@ fn stale_rejudge_after_restate_does_not_clear_recycled_sizing_slot() {
             !Arc::ptr_eq(&next.load, &old_load),
             "rebind must replace WorkerLoad"
         );
-        assert_eq!(next.sizing_slot, 0, "replacement must recycle slot 0");
+        assert_eq!(
+            next.sizing_slot.load(SeqCst),
+            0,
+            "replacement must recycle slot 0"
+        );
         next.load.restating.fetch_add(1, SeqCst);
         next.mark_sizing_dirty();
         *replacement_slot.lock().expect("lock") = Some(next);
