@@ -1971,5 +1971,135 @@ async fn an_unpublished_worker_repeatedly_marked_owed_is_still_removed(
     bed.stop().await
 }
 
+fn parse_flags(args: &[&str]) -> Result<DiscoveryFlags, clap::Error> {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Args {
+        #[command(flatten)]
+        flags: DiscoveryFlags,
+    }
+    Args::try_parse_from(std::iter::once("controller").chain(args.iter().copied()))
+        .map(|args| args.flags)
+}
+
+#[tokio::test]
+async fn a_leading_controller_registers_pd_workers_from_a_file_manifest_with_pd_disaggregation(
+) -> Result<(), Box<dyn Error>> {
+    use crate::engine::view::Role;
+
+    let (prefill_url, _p_stop, _p_engine) = grpc_engine("served").await;
+    let (decode_url, _d_stop, _d_engine) = grpc_engine("served").await;
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish_text(
+        &json!({
+            "version": 1,
+            "workers": [
+                { "url": prefill_url, "worker_type": "prefill", "bootstrap_port": 8998 },
+                { "url": decode_url, "worker_type": "decode" },
+            ]
+        })
+        .to_string(),
+    )?;
+    let path = file.path();
+    let path_str = path.to_str().expect("UTF-8 manifest path");
+    let flags = parse_flags(&[
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        path_str,
+        "--discovery-check-interval-secs",
+        "1",
+        "--pd-disaggregation",
+    ])?;
+    let mut config = valid();
+    config.discovery = flags.configured(|_| None)?;
+    let controller = Controller::bind(config).await?;
+    let workers = controller.workers();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let prefill = until(SERVED, || workers.read_row_under(&prefill_url)).await;
+        let decode = until(SERVED, || workers.read_row_under(&decode_url)).await;
+        let _ = stop.send(());
+        (prefill, decode)
+    };
+    let (served, (prefill, decode)) = tokio::join!(serve, passes);
+    served?;
+    let prefill = prefill.expect("prefill worker registered");
+    let decode = decode.expect("decode worker registered");
+    assert_eq!(prefill.facts.role, Role::Prefill);
+    assert_eq!(prefill.facts.bootstrap_port, Some(8998));
+    assert_eq!(prefill.facts.models, ["served"]);
+    assert_eq!(decode.facts.role, Role::Decode);
+    assert_eq!(decode.facts.bootstrap_port, None);
+    assert_eq!(decode.facts.models, ["served"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_leading_controller_registers_epd_workers_from_a_file_manifest_with_epd_disaggregation(
+) -> Result<(), Box<dyn Error>> {
+    use crate::engine::view::Role;
+
+    let (encode_url, _e_stop, _e_engine) = grpc_engine("served").await;
+    let (prefill_url, _p_stop, _p_engine) = grpc_engine("served").await;
+    let (decode_url, _d_stop, _d_engine) = grpc_engine("served").await;
+    let file = ManifestFile(tempfile::tempdir()?);
+    file.publish_text(
+        &json!({
+            "version": 1,
+            "workers": [
+                { "url": encode_url, "worker_type": "encode", "bootstrap_port": 8997 },
+                { "url": prefill_url, "worker_type": "prefill", "bootstrap_port": 8998 },
+                { "url": decode_url, "worker_type": "decode" },
+            ]
+        })
+        .to_string(),
+    )?;
+    let path = file.path();
+    let path_str = path.to_str().expect("UTF-8 manifest path");
+    let flags = parse_flags(&[
+        "--discovery-provider",
+        "file",
+        "--discovery-file",
+        path_str,
+        "--discovery-check-interval-secs",
+        "1",
+        "--epd-disaggregation",
+    ])?;
+    let mut config = valid();
+    config.discovery = flags.configured(|_| None)?;
+    let controller = Controller::bind(config).await?;
+    let workers = controller.workers();
+
+    let (stop, stopped) = oneshot::channel();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let passes = async {
+        let encode = until(SERVED, || workers.read_row_under(&encode_url)).await;
+        let prefill = until(SERVED, || workers.read_row_under(&prefill_url)).await;
+        let decode = until(SERVED, || workers.read_row_under(&decode_url)).await;
+        let _ = stop.send(());
+        (encode, prefill, decode)
+    };
+    let (served, (encode, prefill, decode)) = tokio::join!(serve, passes);
+    served?;
+    let encode = encode.expect("encode worker registered");
+    let prefill = prefill.expect("prefill worker registered");
+    let decode = decode.expect("decode worker registered");
+    assert_eq!(encode.facts.role, Role::Encode);
+    assert_eq!(encode.facts.bootstrap_port, Some(8997));
+    assert_eq!(prefill.facts.role, Role::Prefill);
+    assert_eq!(prefill.facts.bootstrap_port, Some(8998));
+    assert_eq!(decode.facts.role, Role::Decode);
+    assert_eq!(decode.facts.bootstrap_port, None);
+    Ok(())
+}
+
 mod grpcs_tls;
 mod written_rows;
