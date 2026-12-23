@@ -1920,6 +1920,39 @@ fn keyed_session_pin_shortcut_skips_retired_pinned_owner() {
     assert_eq!(after, vec![live]);
 }
 
+#[test]
+fn sessions_rule_without_healthy_filter_drops_retired_pinned_worker() {
+    use crate::engine::{Constraints, Scratch};
+
+    // The profile lists no `healthy` filter: the sessions rule then checks health ahead of it.
+    let engine = ch_engine(
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-session-id"],"routing_key":{"sources":[{"header":"x-session-id"}]}},"profiles":{"p":{"filter":["not-overloaded"],"score":["consistent-hash"],"pick":"best"}},"sessions":{"sticky":{"ttl_s":60}},"bindings":[{"match":{"model":"*"},"profile":"p","sessions":"sticky"}]}"#,
+    );
+    let rows = vec![candidate(0, 0), candidate(1, 0)];
+    let pool = PoolFacts {
+        pool_size: rows.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = RequestFacts {
+        now_micros: 1_000,
+        ..keyed(23)
+    };
+
+    let retired = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch))[0];
+    let live = rows.iter().find(|r| r.id != retired).expect("live peer").id;
+
+    engine.on_membership(&Membership::Removed(retired));
+    let after = target_ids(&engine.decide(&req, &pool, &rows, &cx, &mut scratch));
+    assert_eq!(
+        after,
+        vec![live],
+        "the session pinned to retired {retired:?} must move to live {live:?}"
+    );
+}
+
 #[cfg(feature = "in-process")]
 #[test]
 fn a_kept_profile_still_fences_a_retired_worker_across_reload() {
@@ -2178,6 +2211,79 @@ fn pair_overload_lift_excludes_retired_prefill_and_decode() {
         "retired idle decode must not be chosen over overloaded live decode"
     );
     assert_eq!(pick.trace.lifted, LiftedVeto::Overload);
+}
+
+#[test]
+fn pair_overload_lift_skips_prefills_whose_only_partner_is_a_retired_decode() {
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{framework::PairPools, view::Role, Constraints, Decision, LiftedVeto, Scratch},
+    };
+
+    let spec = PolicySpec::pair_presets("passthrough", "consistent_hashing").expect("pair presets");
+    let engine = spec.validate().expect("pair spec validates");
+
+    // The prefill side hands out its first `MAX_TARGETS` rows: each pairs with the retiring decode
+    // and no other, and only the row behind them pairs with the live decode.
+    let ahead = MAX_TARGETS as u32;
+    let prefills: Vec<Candidate> = (0..=ahead)
+        .map(|at| Candidate {
+            pair_class: if at < ahead { 1 } else { 2 },
+            ..Candidate::ready(at, WorkerId(1_000 + u64::from(at)), Role::Prefill)
+        })
+        .collect();
+    let mut decodes = [
+        Candidate {
+            pair_class: 1,
+            key: 2_000,
+            ..Candidate::ready(0, WorkerId(2_000), Role::Decode)
+        },
+        Candidate {
+            pair_class: 2,
+            key: 2_001,
+            ..Candidate::ready(1, WorkerId(2_001), Role::Decode)
+        },
+    ];
+    let (retired, live) = (decodes[0].id, decodes[1].id);
+    let pool = PoolFacts {
+        pool_size: prefills.len() as u32,
+        generation: 1,
+        ..PoolFacts::default()
+    };
+    let cx = Constraints::default();
+    let mut scratch = Scratch::new();
+    let req = keyed(59);
+    let pair_of = |decision: &Decision| {
+        let first = decision.pick().and_then(|pick| pick.targets.first());
+        first.map(|target| (target.id, target.pair.map(|pair| pair.decode_id)))
+    };
+
+    let init = engine.decide_pair(
+        &req,
+        &pool,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        &cx,
+        &mut scratch,
+    );
+    assert_eq!(pair_of(&init), Some((prefills[0].id, Some(retired))));
+
+    engine.on_membership(&Membership::Removed(retired));
+    decodes[1].health.overloaded = true;
+    let lifted = engine.decide_pair(
+        &req,
+        &pool,
+        PairPools::of(&prefills, &decodes),
+        &cx,
+        &cx,
+        &mut scratch,
+    );
+    assert_eq!(
+        pair_of(&lifted),
+        Some((prefills[MAX_TARGETS].id, Some(live))),
+        "retired decode {retired:?} must open no prefill ahead of live decode {live:?}: {lifted:?}"
+    );
+    assert_eq!(lifted.trace().lifted, LiftedVeto::Overload);
 }
 
 #[cfg(feature = "in-process")]
