@@ -521,6 +521,20 @@ fn fill_chunk_frames(
     }
 }
 
+fn chunk_shapes_ok(
+    count: usize,
+    out_len: usize,
+    n_mels: usize,
+    filter_rows_len: usize,
+    sums_len: usize,
+) -> bool {
+    n_mels > 0
+        && count <= FRAMES_PER_CHUNK
+        && out_len == count * n_mels
+        && filter_rows_len >= n_mels
+        && sums_len >= n_mels
+}
+
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2+fma"))
@@ -537,12 +551,18 @@ fn power_and_mel_chunk(
     let (frame_chunks, rem) = frames.as_chunks::<N_FFT>();
     let (filter_rows, filter_rem) = filters.as_chunks::<BINS>();
     let count = frame_chunks.len();
-    debug_assert!(rem.is_empty() && filter_rem.is_empty() && filter_rows.len() == n_mels);
-    debug_assert!(count <= FRAMES_PER_CHUNK);
+    let shapes_ok = chunk_shapes_ok(
+        count,
+        out_chunk.len(),
+        n_mels,
+        filter_rows.len(),
+        sums.len(),
+    );
+    debug_assert!(
+        rem.is_empty() && filter_rem.is_empty() && filter_rows.len() == n_mels && shapes_ok
+    );
     let (Some(sums), Some(filter_rows)) = (
-        sums.get_mut(..n_mels).filter(|_| {
-            n_mels > 0 && count <= FRAMES_PER_CHUNK && out_chunk.len() == count * n_mels
-        }),
+        sums.get_mut(..n_mels).filter(|_| shapes_ok),
         filter_rows.get(..n_mels),
     ) else {
         return;
@@ -569,6 +589,9 @@ fn power_and_mel_chunk(
     for mel in 0..n_mels {
         // Full-row fallback keeps `0.0 * inf = NaN` without changing finite lanes.
         let (first, last) = if chunk_finite { bands[mel] } else { (0, BINS) };
+        debug_assert!(first <= last && last <= BINS);
+        // Release clamps keep bin indexing bounds-check-free; an out-of-range band
+        // reads `ln(LOG_ZERO_GUARD)` (empty range) or drops bins >= BINS.
         let last = last.min(BINS);
         let first = first.min(last);
         let filter_row = &filter_rows[mel];
