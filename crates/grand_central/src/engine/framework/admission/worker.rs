@@ -807,7 +807,9 @@ impl Since {
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
         #[cfg(test)]
-        super::tests::run_the_wait_step(self.load.judging.is_locked());
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
         let mut deferred = DeferredPanics::default();
         let _judging = self.load.judging.lock();
         self.crossed_in(None, &mut deferred)
@@ -901,7 +903,9 @@ impl Since {
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
         #[cfg(test)]
-        super::tests::run_the_wait_step(self.load.judging.is_locked());
+        super::tests::run_the_wait_step(
+            self.load.judging.is_locked() && !self.load.judging.is_owned_by_current_thread(),
+        );
         let mut deferred = DeferredPanics::default();
         let _judging = self.load.judging.lock();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
@@ -917,7 +921,8 @@ impl Since {
             net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
             if step.cleared != 0
-                && (self.load.on.past(&self.load.near) || self.load.in_flight_past_near())
+                && (self.load.on.past(&self.load.near)
+                    || self.load.in_flight_past_near_deferred(&mut deferred))
             {
                 recrossed = self.crossed_in(Some(&mut pending), &mut deferred);
                 net_cleared &= !recrossed;
