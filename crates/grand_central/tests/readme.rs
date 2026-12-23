@@ -117,7 +117,7 @@ const SERVICE_COMMANDS: usize = 5;
 
 const REFUSALS: usize = 6;
 
-const FLAGS: usize = 55;
+const FLAGS: usize = 54;
 
 const PARSERS_OWN: [&str; 2] = ["--help", "--version"];
 
