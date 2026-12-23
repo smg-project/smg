@@ -1242,7 +1242,19 @@ where
         std::task::Poll::Ready(stock(bytes))
     } else if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
         poll_fn(bytes)
-    } else if direct_poll_fn::<T>().is_some() || is_fast_direct::<T>() {
+    } else if std::any::TypeId::of::<T>()
+        == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
+        || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::completion::CompletionRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::interactions::InteractionsRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::realtime_session::RealtimeSessionCreateRequest>()
+        || is_fast_direct::<T>()
+    {
         typed_poll_direct(bytes)
     } else {
         typed_poll(bytes)
@@ -1977,6 +1989,7 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
 thread_local! {
     static STOCK_FALLBACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STOCK_FALLBACK_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ON_CHECK_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(feature = "axum")]
@@ -2410,6 +2423,10 @@ pub(crate) fn validation_rejection(validation_errors: &ValidationErrors) -> Resp
 #[cfg(feature = "axum")]
 #[inline(always)]
 pub(crate) fn check<T: Validate + Normalizable + 'static>(data: &mut T) -> Result<(), Response> {
+    #[cfg(test)]
+    if let Some(f) = ON_CHECK_HOOK.get() {
+        f();
+    }
     let validated = if let Some(chat) =
         (data as &mut dyn std::any::Any).downcast_mut::<crate::chat::ChatCompletionRequest>()
     {
@@ -9152,6 +9169,8 @@ mod pool_tests {
             br#"{"model":"m","text":"The capital of France is","sampling_params":{"max_new_tokens":16,"temperature":0}}"#,
             br#"{"text":"no model defaults to unknown","sampling_params":{"temperature":0.7,"max_new_tokens":128}}"#,
             br#"{"sampling_params":{"temperature":0.5,"max_new_tokens":32},"text":"Reversed","model":"m"}"#,
+            br#"{"sampling_params":{"max_new_tokens":8,"top_p":0.9},"text":"hi","stream":true}"#,
+            br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":16,"temperature":0.7,"top_p":0.9,"ignore_eos":true},"stream":true}"#,
             br#"{"model":"m","text":"temp decimal","sampling_params":{"temperature":0.95,"max_new_tokens":0}}"#,
             br#"{"model":"m","text":"hi","sampling_params":{"max_new_tokens":4294967295,"temperature":100.5}}"#,
             br#"{"model":"m","text":"null sp","sampling_params":null}"#,
@@ -9254,6 +9273,7 @@ mod pool_tests {
             b"{broken",
             b"\xff\xfe",
             b"{\"model\":\"m\",\"text\":\"a\xffb\"}",
+            b"{\"model\":\"m\",\"text\":\"\xc3\xa9\xff\"}",
             b"{\"model\":\"m\",\"text\":\"a\x01b\"}",
             b"{\"model\":\"m\",\"text\":\"abcdefg\x01hij\"}",
             br#"{"model":"m","text":"hi","sampling_params":[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[1,2,3]]}"#,
@@ -9295,6 +9315,15 @@ mod pool_tests {
                             "{label} mismatch for {:?}",
                             String::from_utf8_lossy(raw)
                         );
+                        if raw
+                            == br#"{"sampling_params":{"max_new_tokens":8,"top_p":0.9},"text":"hi","stream":true}"#
+                        {
+                            assert_eq!(a.text.as_deref(), Some("hi"));
+                            assert!(a.stream);
+                            let sp = a.sampling_params.as_ref().expect("sampling_params kept");
+                            assert_eq!(sp.max_new_tokens, Some(8));
+                            assert_eq!(sp.top_p, Some(0.9));
+                        }
                     }
                     (Err(a), Err(b)) => {
                         let direct_validation_err = matches!(
@@ -9444,7 +9473,27 @@ mod pool_tests {
 
     #[tokio::test]
     async fn generate_cold_fallback_reuses_original_bytes_without_copy() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
         use crate::generate::GenerateRequest;
+
+        struct TrackedBuf {
+            data: Vec<u8>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl AsRef<[u8]> for TrackedBuf {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+        impl Drop for TrackedBuf {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
 
         let pad = "a".repeat(65_536);
         let cold_err = format!(r#"{{"model":"m","text":"{pad}","rid":1}}"#);
@@ -9482,6 +9531,64 @@ mod pool_tests {
                     (a, b) => panic!("outcome mismatch ({} vs {})", a.is_ok(), b.is_ok()),
                 }
             }
+        }
+
+        thread_local! {
+            static WATCH: std::cell::RefCell<Option<(Arc<AtomicBool>, Option<bool>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        fn record_body_state() {
+            WATCH.with(|w| {
+                if let Some((flag, seen)) = w.borrow_mut().as_mut() {
+                    *seen = Some(flag.load(Ordering::SeqCst));
+                }
+            });
+        }
+        let cold_direct_ok = r#"{"model":"m","text":"hi","stream":true}"#.to_owned();
+        let cold_stop_refusal = format!(
+            r#"{{"model":"m","text":"hi","sampling_params":{{"stop":"{}"}}}}"#,
+            "s".repeat(65_536)
+        );
+        for (name, raw_str, expect_ok, expect_fb) in [
+            ("cold_direct_ok", &cold_direct_ok, true, 0usize),
+            ("cold_stop_refusal", &cold_stop_refusal, false, 0usize),
+            ("inline_cold_fallback", &cold_ok, true, 1usize),
+        ] {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let bytes = Bytes::from_owner(TrackedBuf {
+                data: raw_str.as_bytes().to_vec(),
+                dropped: Arc::clone(&dropped),
+            });
+            let orig_ptr = bytes.as_ptr() as usize;
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            STOCK_FALLBACK_PTR.with(|p| p.set(0));
+            WATCH.with(|w| *w.borrow_mut() = Some((Arc::clone(&dropped), None)));
+            ON_CHECK_HOOK.set(Some(record_body_state));
+            let res = match crate::generate::typed_poll_generate(bytes) {
+                std::task::Poll::Ready(r) => r,
+                std::task::Poll::Pending => panic!("expected Ready"),
+            };
+            ON_CHECK_HOOK.set(None);
+            let seen_dropped = WATCH.with(|w| w.borrow_mut().take().and_then(|(_, s)| s));
+            assert_eq!(res.is_ok(), expect_ok, "{name} ok/err mismatch");
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expect_fb,
+                "{name} fb"
+            );
+            if expect_fb == 1 {
+                assert_eq!(
+                    STOCK_FALLBACK_PTR.with(std::cell::Cell::get),
+                    orig_ptr,
+                    "{name} ptr"
+                );
+            }
+            assert_eq!(
+                seen_dropped,
+                Some(true),
+                "{name}: request body must be dropped before check() runs"
+            );
+            assert!(dropped.load(Ordering::SeqCst));
         }
     }
 
