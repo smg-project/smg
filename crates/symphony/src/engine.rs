@@ -447,8 +447,9 @@ impl Engine {
     }
 
     /// Framing text after the first stop is content, not dropped: the output runs on past the
-    /// model's stop (`ignore_eos`). The stop is the first text of [`Format::stop_tokens`] outside
-    /// a quoted JSON string, whichever tokens spell it.
+    /// model's stop (`ignore_eos`). The stop is the first text of [`Format::stop_tokens`], whichever
+    /// tokens spell it. Only a string of a JSON answer ([`Self::reads_json_answer`]) hides it: a
+    /// stop spelled in a call's arguments counts.
     #[must_use]
     pub fn past_the_end(mut self) -> Self {
         self.past_the_end = true;

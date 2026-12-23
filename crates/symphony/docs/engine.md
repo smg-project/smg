@@ -188,8 +188,9 @@ is a later step).
   terminal with no row from the state and what the scanner held at the end included, is
   `Dropped { Wrapper }` at every finish; the state's rows still move the engine. The exception is
   an output that runs on past the model's stop (`Engine::past_the_end`, for `ignore_eos`): after
-  the first text of `Format::stop_tokens` outside a quoted JSON string, the text of such a state
-  is `Content`. The stop is matched as text, whichever tokens spell it.
+  the first text of `Format::stop_tokens`, the text of such a state is `Content`. The stop is
+  matched as text, whichever tokens spell it. Only a string of a JSON answer hides it: a stop
+  spelled in a call's arguments counts.
 - A terminal with no row from the state is the state's text, as the model wrote it (dropped where
   the template discards the state's text). Where that text is the table's own content, a
   `Malformed { MarkerOutOfPlace }` event of no bytes stands before it, so a reader counts a frame
