@@ -700,11 +700,51 @@ impl ChainIndex {
         map.contains_key(key)
     }
 
+    #[expect(clippy::too_many_arguments)]
+    fn publish_first_child(
+        &self,
+        run_id: u32,
+        run: &Run,
+        writer: &RunWriter,
+        offset: usize,
+        head: u64,
+        child: u32,
+        fresh: u32,
+    ) {
+        let generation = self.slab.run(child).generation();
+        let key = self.child_key(offset, head);
+        // Populate the fresh table with its first child before publishing `run.children`
+        // and `root_nonempty`, so `is_empty()` never reports non-empty before the child is
+        // searchable.
+        run.begin_update();
+        writer.wait_inflight();
+        self.arena.table_put(fresh, key, child, generation);
+        run.children.store(fresh, Ordering::Relaxed);
+        if is_root(run_id) {
+            self.root_nonempty
+                .fetch_or(1u64 << run_id, Ordering::Release);
+        }
+        run.end_update();
+    }
+
+    fn grow_children(&self, run: &Run, writer: &RunWriter) -> Result<(), AtCap> {
+        run.begin_update();
+        writer.wait_inflight();
+        let table = run.children.load(Ordering::Relaxed);
+        let Some(grown) = self.arena.table_grown(table) else {
+            run.end_update();
+            return Err(AtCap);
+        };
+        run.children.store(grown, Ordering::Relaxed);
+        run.end_update();
+        self.arena.free_table(table);
+        Ok(())
+    }
+
     /// `Ok(Some)` when another writer linked a child with this head meanwhile: the caller descends
     /// into that one instead.
     fn link_child(
         &self,
-        run_id: u32,
         run: &Run,
         writer: &RunWriter,
         offset: usize,
@@ -722,8 +762,7 @@ impl ChainIndex {
                 }
                 Claim::Full | Claim::Changed => {}
             }
-            if table != NONE
-                && !self.arena.table_can_grow(table)
+            if !self.arena.table_can_grow(table)
                 && self.arena.table_dead(table) * 8 < self.arena.table_slots(table)
             {
                 return Err(AtCap);
@@ -731,23 +770,6 @@ impl ChainIndex {
             run.begin_update();
             writer.wait_inflight();
             let table = run.children.load(Ordering::Relaxed);
-            if table == NONE {
-                // Populate the fresh table with its first child before publishing `run.children`
-                // and `root_nonempty`, so `is_empty()` never reports non-empty before the child is
-                // searchable.
-                let Some(fresh) = self.arena.alloc_table(MIN_TABLE_SLOTS) else {
-                    run.end_update();
-                    return Err(AtCap);
-                };
-                self.arena.table_put(fresh, key, child, generation);
-                run.children.store(fresh, Ordering::Relaxed);
-                if is_root(run_id) {
-                    self.root_nonempty
-                        .fetch_or(1u64 << run_id, Ordering::Release);
-                }
-                run.end_update();
-                return Ok(None);
-            }
             let Some(grown) = self.arena.table_grown(table) else {
                 let compacted = (self.arena.table_dead(table) * 8 >= self.arena.table_slots(table))
                     .then(|| self.arena.table_compacted(table))
@@ -1627,6 +1649,7 @@ impl ChainIndex {
                 prefetch_read(std::ptr::from_ref(self.slab.run(child)));
                 Plan::Descend(child, generation)
             }
+            None if self.arena.table_at_load(window.children) => Plan::Lock,
             None => Plan::InsertAt(offset),
         }
     }
@@ -1740,14 +1763,24 @@ impl ChainIndex {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
                 return Err(AtCap);
             }
-            let (block, engine) = self
-                .arena
-                .alloc_pair(
-                    remaining.iter().map(|stored| stored.content_hash.0),
-                    remaining.iter().map(|stored| stored.seq_hash.0),
-                    capacity_for(remaining.len()),
-                )
-                .ok_or(AtCap)?;
+            // Reserve or grow the child table before `alloc_pair` so a class-0 bump cannot
+            // exhaust the words needed to link the new child.
+            let reserved = if children == NONE {
+                self.arena.alloc_table(MIN_TABLE_SLOTS).ok_or(AtCap)?
+            } else {
+                if self.arena.table_at_load(children) && self.arena.table_can_grow(children) {
+                    self.grow_children(run, writer)?;
+                }
+                NONE
+            };
+            let Some((block, engine)) = self.arena.alloc_pair(
+                remaining.iter().map(|stored| stored.content_hash.0),
+                remaining.iter().map(|stored| stored.seq_hash.0),
+                capacity_for(remaining.len()),
+            ) else {
+                self.arena.free_table(reserved);
+                return Err(AtCap);
+            };
             let Some(new_id) = self.slab.alloc(
                 run.start() + offset,
                 run_id,
@@ -1762,19 +1795,24 @@ impl ChainIndex {
                 },
             ) else {
                 self.arena.pair_release(block, engine);
+                self.arena.free_table(reserved);
                 return Err(AtCap);
             };
             set(self.slab.coverage(new_id), worker);
-            match self.link_child(run_id, run, writer, offset, head, new_id) {
-                Ok(None) => {}
-                Ok(Some(existing)) => {
-                    self.discard_run(new_id, worker);
-                    return Ok(Some(existing));
+            if reserved == NONE {
+                match self.link_child(run, writer, offset, head, new_id) {
+                    Ok(None) => {}
+                    Ok(Some(existing)) => {
+                        self.discard_run(new_id, worker);
+                        return Ok(Some(existing));
+                    }
+                    Err(AtCap) => {
+                        self.discard_run(new_id, worker);
+                        return Err(AtCap);
+                    }
                 }
-                Err(AtCap) => {
-                    self.discard_run(new_id, worker);
-                    return Err(AtCap);
-                }
+            } else {
+                self.publish_first_child(run_id, run, writer, offset, head, new_id, reserved);
             }
             (new_id, 0)
         };

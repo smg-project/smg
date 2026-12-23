@@ -427,6 +427,17 @@ impl WordArena {
         self.word(table + 1).fetch_sub(1, Ordering::Relaxed) - 1
     }
 
+    /// `true` when `table_claim` cannot claim a fresh slot without rebuilding `table`.
+    #[inline]
+    pub(super) fn table_at_load(&self, table: u32) -> bool {
+        let header = self.word(table).load(Ordering::Relaxed);
+        let (slots, claimed) = (header as u32 as usize, (header >> 32) as usize);
+        claimed >= slots
+            || (slots >= 8
+                && (self.table_live(table).saturating_add(1).saturating_mul(4) > slots * 3
+                    || (claimed + 1) * 8 > slots * 7))
+    }
+
     pub(super) fn table_can_grow(&self, table: u32) -> bool {
         slots_for(self.table_live(table) + 1) <= self.largest_table_slots()
     }

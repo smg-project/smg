@@ -1411,8 +1411,8 @@ fn a_two_array_pairs_engine_twin_is_as_large_as_a_recycled_content_array() {
     );
     assert_eq!(
         engine,
-        block + 224 + 1,
-        "laid as two arrays, a header word of its own ahead of the twin"
+        block + 224 + (2 + 2 * MIN_TABLE_SLOTS) as u32 + 1,
+        "laid as two arrays after the reserved child table, a header word ahead of the twin"
     );
     assert!(
         index.arena.array_capacity(engine) >= index.arena.array_capacity(block),
@@ -1774,6 +1774,7 @@ fn alloc_pair_recycles_within_array_fit_span_and_not_beyond() {
         .expect("span pair");
     arena.pair_release(freed_block, freed_engine);
     assert_eq!(arena.free_words(), 2 * span_cap + 1);
+    let used_before_recycle = arena.used();
     let (recycled_block, recycled_engine) = arena
         .alloc_pair(
             (0..wanted_cap).map(|i| i as u64 + 201),
@@ -1786,6 +1787,7 @@ fn alloc_pair_recycles_within_array_fit_span_and_not_beyond() {
         (freed_block, freed_engine)
     );
     assert_eq!(arena.array_capacity(recycled_block), span_cap);
+    assert_eq!(arena.used(), used_before_recycle);
     assert_eq!(arena.free_words(), 0);
 
     let too_big_cap = class_capacity(2 + ARRAY_FIT_SPAN + 1);
@@ -1957,10 +1959,12 @@ fn alloc_array_class_zero_exact_reuse_fallback_and_larger_span() {
     assert_eq!(arena.free_words(), cap1 + 1);
 
     arena.array_release(arr0);
+    let used_after_free = arena.used();
     let reused0 = arena
         .alloc_array([99u64; 4].into_iter(), 8)
         .expect("reused class-0 array");
     assert_eq!(reused0, arr0);
+    assert_eq!(arena.used(), used_after_free, "exact reuse bumps nothing");
     assert_eq!(arena.free_words(), cap1 + 1);
 
     let arr_span = arena
@@ -1971,11 +1975,17 @@ fn alloc_array_class_zero_exact_reuse_fallback_and_larger_span() {
         .expect("past-span array");
     arena.array_release(arr_span);
     arena.array_release(arr_past);
+    let used_before_reuse1 = arena.used();
     assert_eq!(
         arena
             .alloc_array((0..cap1).map(|i| i as u64 + 1), cap1)
             .expect("takes freed class 1"),
         arr1
+    );
+    assert_eq!(
+        arena.used(),
+        used_before_reuse1,
+        "larger-class reuse bumps nothing"
     );
     let reused_span = arena
         .alloc_array((0..cap1).map(|i| i as u64 + 1), cap1)
@@ -3828,6 +3838,282 @@ fn a_first_child_at_the_end_of_the_arena_is_declined_without_a_table() {
         Err(ApplyError::ArenaCapReached { .. })
     ));
     assert_eq!(index.debug_blocks(), before);
+}
+
+#[test]
+fn first_child_store_reuses_larger_pair_across_exact_remaining_boundaries() {
+    let class1_words = 2 * class_capacity(1) + 1;
+    let first_table_words = 2 + 2 * MIN_TABLE_SLOTS;
+    let class0_words = 2 * class_capacity(0) + 1;
+    let parent: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    let child_chain = [content(1, 0), content(1, 1), content(2, 2)];
+    let spare_chain: Vec<ContentHash> = (0..10).map(|p| content(9, p)).collect();
+
+    let setup = |with_spare: bool, remaining_words: usize| {
+        let index = ChainIndex::with_max_workers(8);
+        let a = index.intern_worker("a").expect("id");
+        let b = index.intern_worker("b").expect("id");
+        let mut map_a = ChainBlockMap::default();
+        let mut map_b = ChainBlockMap::default();
+        index
+            .apply_stored(a, &blocks_of(&parent), None, &mut map_a)
+            .expect("parent");
+        if with_spare {
+            let spare = blocks_of(&spare_chain);
+            index
+                .apply_stored(b, &spare, None, &mut map_b)
+                .expect("spare");
+            let gone: Vec<SequenceHash> = spare.iter().map(|block| block.seq_hash).collect();
+            index.apply_removed(b, &gone, &mut map_b);
+        }
+        for list in &index.arena.free_tables {
+            while list.pop().is_some() {}
+        }
+        index.arena.next.store(
+            (WORD_DIR * WORD_CHUNK - remaining_words) as u64,
+            Ordering::Relaxed,
+        );
+        (index, a, map_a)
+    };
+
+    for remaining_words in [16usize, 17, 22] {
+        let (index, a, mut map_a) = setup(true, remaining_words);
+        assert_eq!(index.arena.free_words(), class1_words);
+        index
+            .apply_stored(a, &blocks_of(&child_chain), None, &mut map_a)
+            .expect("reuses class-1 pair after reserving child table");
+        assert_eq!(scores(&index, &child_chain), vec![(a, 3)]);
+        assert_eq!(
+            index.arena.used(),
+            (WORD_DIR * WORD_CHUNK - remaining_words + first_table_words) as u64
+        );
+        assert_eq!(index.arena.free_words(), 0);
+    }
+
+    let (index, a, mut map_a) = setup(true, first_table_words + class0_words);
+    index
+        .apply_stored(a, &blocks_of(&child_chain), None, &mut map_a)
+        .expect("bumps table and class-0 pair when 23 words remain");
+    assert_eq!(scores(&index, &child_chain), vec![(a, 3)]);
+    assert_eq!(index.arena.used(), (WORD_DIR * WORD_CHUNK) as u64);
+    assert_eq!(index.arena.free_words(), class1_words);
+
+    let (index, a, mut map_a) = setup(true, first_table_words - 1);
+    assert!(matches!(
+        index.apply_stored(a, &blocks_of(&child_chain), None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { placed: 2 })
+    ));
+    assert_eq!(
+        index.arena.used(),
+        (WORD_DIR * WORD_CHUNK - (first_table_words - 1)) as u64
+    );
+    assert_eq!(index.arena.free_words(), class1_words);
+
+    let (index, a, mut map_a) = setup(false, class0_words);
+    assert!(matches!(
+        index.apply_stored(a, &blocks_of(&child_chain), None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { placed: 2 })
+    ));
+    assert_eq!(index.arena.free_words(), first_table_words);
+
+    let (index, a, mut map_a) = setup(false, first_table_words + class0_words);
+    index
+        .slab
+        .next
+        .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+    while index.slab.free.pop().is_some() {}
+    assert!(matches!(
+        index.apply_stored(a, &blocks_of(&child_chain), None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { placed: 2 })
+    ));
+    assert_eq!(index.arena.free_words(), first_table_words + class0_words);
+
+    let root_index = ChainIndex::with_max_workers(8);
+    let a = root_index.intern_worker("a").expect("id");
+    let b = root_index.intern_worker("b").expect("id");
+    let mut map_a = ChainBlockMap::default();
+    let mut map_b = ChainBlockMap::default();
+    let spare = blocks_of(&spare_chain);
+    root_index
+        .apply_stored(b, &spare, None, &mut map_b)
+        .expect("spare");
+    let gone: Vec<SequenceHash> = spare.iter().map(|block| block.seq_hash).collect();
+    root_index.apply_removed(b, &gone, &mut map_b);
+    for list in &root_index.arena.free_tables {
+        while list.pop().is_some() {}
+    }
+    assert!(root_index.is_empty());
+    root_index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 17) as u64, Ordering::Relaxed);
+    let single = [content(1, 0)];
+    root_index
+        .apply_stored(a, &blocks_of(&single), None, &mut map_a)
+        .expect("root first-child reuses class-1 pair at 17 words");
+    assert!(!root_index.is_empty());
+    assert_eq!(scores(&root_index, &single), vec![(a, 1)]);
+    assert_eq!(root_index.arena.free_words(), 0);
+}
+
+#[test]
+fn child_table_growth_reuses_larger_pair_across_exact_remaining_boundaries() {
+    let class1_words = 2 * class_capacity(1) + 1;
+    let first_table_words = 2 + 2 * MIN_TABLE_SLOTS;
+    let grown_table_words = 2 + 2 * (MIN_TABLE_SLOTS * 2);
+    let class0_words = 2 * class_capacity(0) + 1;
+    let parent: Vec<ContentHash> = (0..4).map(|p| content(1, p)).collect();
+    let child_a = [content(1, 0), content(1, 1), content(2, 2)];
+    let child_b = [content(1, 0), content(1, 1), content(3, 2)];
+    let child_c = [content(1, 0), content(1, 1), content(4, 2)];
+    let spare_chain: Vec<ContentHash> = (0..10).map(|p| content(9, p)).collect();
+
+    let setup = |remaining_words: usize| {
+        let index = ChainIndex::with_max_workers(8);
+        let a = index.intern_worker("a").expect("id");
+        let b = index.intern_worker("b").expect("id");
+        let mut map_a = ChainBlockMap::default();
+        let mut map_b = ChainBlockMap::default();
+        index
+            .apply_stored(a, &blocks_of(&parent), None, &mut map_a)
+            .expect("parent");
+        index
+            .apply_stored(a, &blocks_of(&child_a), None, &mut map_a)
+            .expect("child a");
+        index
+            .apply_stored(a, &blocks_of(&child_b), None, &mut map_a)
+            .expect("child b");
+        let spare = blocks_of(&spare_chain);
+        index
+            .apply_stored(b, &spare, None, &mut map_b)
+            .expect("spare");
+        let gone: Vec<SequenceHash> = spare.iter().map(|block| block.seq_hash).collect();
+        index.apply_removed(b, &gone, &mut map_b);
+        for list in &index.arena.free_tables {
+            while list.pop().is_some() {}
+        }
+        index.arena.next.store(
+            (WORD_DIR * WORD_CHUNK - remaining_words) as u64,
+            Ordering::Relaxed,
+        );
+        (index, a, map_a)
+    };
+
+    for remaining_words in [16usize, 17, 26] {
+        let (index, a, mut map_a) = setup(remaining_words);
+        index
+            .apply_stored(a, &blocks_of(&child_c), None, &mut map_a)
+            .expect("grows child table then reuses class-1 pair");
+        assert_eq!(scores(&index, &child_c), vec![(a, 3)]);
+        assert_eq!(
+            index.arena.used(),
+            (WORD_DIR * WORD_CHUNK - remaining_words + grown_table_words) as u64
+        );
+        assert_eq!(index.arena.free_words(), first_table_words);
+    }
+
+    let (index, a, mut map_a) = setup(grown_table_words + class0_words);
+    index
+        .apply_stored(a, &blocks_of(&child_c), None, &mut map_a)
+        .expect("bumps grown table and class-0 pair at 27 words");
+    assert_eq!(scores(&index, &child_c), vec![(a, 3)]);
+    assert_eq!(index.arena.used(), (WORD_DIR * WORD_CHUNK) as u64);
+    assert_eq!(index.arena.free_words(), class1_words + first_table_words);
+
+    let (index, a, mut map_a) = setup(grown_table_words - 1);
+    assert!(matches!(
+        index.apply_stored(a, &blocks_of(&child_c), None, &mut map_a),
+        Err(ApplyError::ArenaCapReached { placed: 2 })
+    ));
+    assert_eq!(
+        index.arena.used(),
+        (WORD_DIR * WORD_CHUNK - (grown_table_words - 1)) as u64
+    );
+    assert_eq!(index.arena.free_words(), class1_words);
+}
+
+#[test]
+fn table_at_load_and_plan_child_match_table_claim_boundaries() {
+    let arena = WordArena::new();
+    let check = |slots: u64, live: u64, claimed: u64, expected: bool| {
+        let table = arena.alloc_table(slots.max(2) as usize).expect("table");
+        arena
+            .word(table)
+            .store(slots | (claimed << 32), Ordering::Relaxed);
+        arena.word(table + 1).store(live, Ordering::Relaxed);
+        assert_eq!(
+            arena.table_at_load(table),
+            expected,
+            "slots={slots} live={live} claimed={claimed}"
+        );
+    };
+    check(0, 0, 1, true);
+    check(2, 0, 0, false);
+    check(2, 1, 1, false);
+    check(2, 2, 2, true);
+    check(2, 1, 2, true);
+    check(4, 3, 3, false);
+    check(4, 4, 4, true);
+    check(8, 2, 2, false);
+    check(8, 5, 5, false);
+    check(8, 6, 6, true);
+    check(8, 2, 5, false);
+    check(8, 2, 6, false);
+    check(8, 2, 7, true);
+    check(16, 11, 13, false);
+    check(16, 12, 12, true);
+    check(16, 4, 14, true);
+
+    let mut index = ChainIndex::with_max_workers(8);
+    index.lower_arena_cap(64);
+    let w = index.intern_worker("w").expect("id");
+    let mut map = ChainBlockMap::default();
+    let parent = content(5, 0);
+    let first_chain = blocks_of(&[parent, content(6, 0)]);
+    index
+        .apply_stored(w, &first_chain, None, &mut map)
+        .expect("parent");
+    let parent_id = map.get(first_chain[0].seq_hash).expect("parent ref").run;
+    let (parent_run, parent_writer) = index.slab.run_and_writer(parent_id);
+    let (window, _) = parent_run.snapshot_full(parent_writer);
+    assert!(matches!(
+        index.plan_child(&window, 1, content(6, 1).0),
+        Plan::Lock
+    ));
+
+    index
+        .apply_stored(w, &blocks_of(&[parent, content(6, 1)]), None, &mut map)
+        .expect("child 1");
+    let (window, _) = parent_run.snapshot_full(parent_writer);
+    assert!(matches!(
+        index.plan_child(&window, 1, content(6, 1).0),
+        Plan::Descend(_, _)
+    ));
+    assert!(matches!(
+        index.plan_child(&window, 1, content(6, 2).0),
+        Plan::InsertAt(1)
+    ));
+
+    index
+        .apply_stored(w, &blocks_of(&[parent, content(6, 2)]), None, &mut map)
+        .expect("child 2");
+    let (window, _) = parent_run.snapshot_full(parent_writer);
+    assert!(matches!(
+        index.plan_child(&window, 1, content(6, 3).0),
+        Plan::Lock
+    ));
+
+    for i in 3..13 {
+        index
+            .apply_stored(w, &blocks_of(&[parent, content(6, i)]), None, &mut map)
+            .expect("fill 16-slot table");
+    }
+    let version_before = parent_run.version.load(Ordering::Relaxed);
+    assert!(matches!(
+        index.apply_stored(w, &blocks_of(&[parent, content(6, 13)]), None, &mut map),
+        Err(ApplyError::ArenaCapReached { .. })
+    ));
+    assert_eq!(parent_run.version.load(Ordering::Relaxed), version_before);
 }
 
 #[test]
