@@ -17,12 +17,12 @@ const ENTRY_OVERHEAD: usize = 96;
 
 /// A relayed batch as the window keeps it: encoded once, decoded by each stream that replays it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedBatch(Bytes);
+pub struct EncodedBatch(pub(crate) Bytes, pub(crate) u64);
 
 impl EncodedBatch {
     /// Encodes `batch` into the bytes the window keeps; call it outside any lock.
     pub fn new(batch: &KvEventBatch) -> Self {
-        Self(Bytes::from(batch.encode_to_vec()))
+        Self(Bytes::from(batch.encode_to_vec()), 0)
     }
 
     fn len(&self) -> usize {
@@ -180,7 +180,7 @@ impl History {
 
     pub(crate) fn fits<'a>(&self, it: impl Iterator<Item = &'a EncodedBatch>) -> Option<()> {
         let (n, b) = it.fold((0, 0), |(n, b), e| (n + 1, b + e.len() + ENTRY_OVERHEAD));
-        (n <= self.max_batches && b <= self.max_bytes).then_some(())
+        (n <= self.max_batches && (b <= self.max_bytes || n <= 1)).then_some(())
     }
 
     pub(crate) fn after(&self, cursor: u64) -> Result<Vec<EncodedBatch>, Window> {

@@ -236,6 +236,14 @@ pub fn request_uses_mcp_routing(tools: &[ResponseTool]) -> bool {
         || !extract_builtin_types(tools).is_empty()
 }
 
+/// The gateway handles explicit MCP tools and built-ins with a configured server.
+/// A built-in without a configured server does not trigger MCP routing.
+pub fn is_gateway_managed(orchestrator: &McpOrchestrator, tool: &ResponseTool) -> bool {
+    matches!(tool, ResponseTool::Mcp(_))
+        || openai_bridge::builtin_type_for_response_tool(tool)
+            .is_some_and(|kind| orchestrator.find_builtin_server(kind).is_some())
+}
+
 /// Function names the request declares itself; a namespace member is `namespace.name`.
 pub fn collect_user_function_names(request: &ResponsesRequest) -> HashSet<String> {
     request
@@ -331,7 +339,7 @@ pub async fn ensure_request_mcp_client(
 }
 
 /// A gateway-managed tool must allow the `direct` caller, else 400; no binding with an `mcp` tool
-/// fails before forwarding (424). `Ok(None)`: built-ins pass through to the model.
+/// fails before forwarding (424). `Ok(None)` means no MCP server was bound.
 pub async fn ensure_request_mcp_routing(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -341,10 +349,7 @@ pub async fn ensure_request_mcp_routing(
         if tool.allows_direct_calls() {
             continue;
         }
-        let gateway_managed = matches!(tool, ResponseTool::Mcp(_))
-            || openai_bridge::builtin_type_for_response_tool(tool)
-                .is_some_and(|kind| mcp_orchestrator.find_builtin_server(kind).is_some());
-        if gateway_managed {
+        if is_gateway_managed(mcp_orchestrator, tool) {
             return Err(error::bad_request(
                 "tool_not_supported",
                 format!(

@@ -3257,3 +3257,43 @@ mod under_controller {
         .await;
     }
 }
+
+#[cfg(feature = "gateway-api")]
+#[tokio::test(start_paused = true)]
+async fn valid_kimi_thinking_keeps_a_carried_timeout_when_the_pool_empties() {
+    use smg_worker::inference_pool::InferencePoolKey;
+    const MODEL: &str = "carried-timeout/kimi-k3";
+    let (url, taken, _go) = holding_worker().await;
+    let worker = worker_of(&url, MODEL);
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let engine = engine_under(&router.worker_registry, &holding_spec(WAIT_MS, false));
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+    let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
+    let caller =
+        TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model":MODEL,"messages":[{"role":"user","content":"hi"}],"thinking":{"effort":"high"}
+    }))
+    .expect("valid chat");
+    let mut request = streamed(&chat);
+    request.extensions_mut().insert(caller);
+    let mut refusal = error::too_many_requests(placement::HOLD_TIMEOUT_CODE, "hold timeout");
+    refusal
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("3"));
+    HandedBack::carry_refusal(&mut request, MODEL, SelectionRefusal::Ready(refusal));
+    let caller = request
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .expect("caller");
+    let answer = router.route_chat(None, caller, Arc::new(chat), MODEL).await;
+    assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&answer),
+        placement::HOLD_TIMEOUT_CODE
+    );
+    assert_eq!(answer.headers()[RETRY_AFTER], "3");
+    assert_eq!(taken.load(Ordering::SeqCst), 0);
+    assert_eq!(engine_rows(&router, "smg_policy_sheds_total{"), 0);
+}

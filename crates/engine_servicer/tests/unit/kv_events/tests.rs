@@ -2009,8 +2009,8 @@ fn emit_batch(relay: &KvEventRelay, batch: &common::KvEventBatch) {
         .unwrap_or(0);
     let wakes = {
         let mut record = relay.shared.rank(index);
-        KvEventRelay::preload_into(&mut record, batch);
-        record.live.send_batch(batch.clone())
+        let order = relay.preload_into(&mut record, batch);
+        record.live.send_batch(batch.clone(), order)
     };
     wake_all(wakes);
 }
@@ -5339,12 +5339,16 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
             None,
         ));
 
-    let first_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
-        .await
-        .expect("stream open")
-        .expect("first frame")
-        .into_data()
-        .expect("data frame");
+    let first_frame = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("first frame timeout")
+    .expect("stream open")
+    .expect("first frame")
+    .into_data()
+    .expect("data frame");
     let first = decode_frame(first_frame);
     assert_eq!(
         first.len(),
@@ -5354,12 +5358,16 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
     assert_eq!(first[0].dp_rank, Some(0));
 
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let second_frame = poll_fn(|cx| body.as_mut().poll_frame(cx))
-        .await
-        .expect("stream open")
-        .expect("second frame")
-        .into_data()
-        .expect("data frame");
+    let second_frame = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("second frame timeout")
+    .expect("stream open")
+    .expect("second frame")
+    .into_data()
+    .expect("data frame");
     let second = decode_frame(second_frame);
     assert_eq!(second.len(), 1);
     assert_eq!(second[0].dp_rank, Some(1));
@@ -5393,12 +5401,16 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
             SingleMessageCompressionOverride::default(),
             None,
         ));
-    let coalesced = poll_fn(|cx| raw_body.as_mut().poll_frame(cx))
-        .await
-        .expect("raw stream open")
-        .expect("coalesced frame")
-        .into_data()
-        .expect("data frame");
+    let coalesced = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| raw_body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("coalesced frame timeout")
+    .expect("raw stream open")
+    .expect("coalesced frame")
+    .into_data()
+    .expect("data frame");
     assert_eq!(
         decode_frame(coalesced).len(),
         2,
@@ -7299,7 +7311,7 @@ async fn eight_ranks_push_and_stream_concurrently_with_unique_event_ids() {
                     .collect();
                 let body = rmp_serde::to_vec_named(&serde_json::json!([seq as f64, events, 0]))
                     .expect("encodes");
-                rlg.relay_live(seq, super::decode(&body, seq), false);
+                rlg.relay_live(seq, super::decode(&body, seq));
             }
         }));
     }
@@ -7380,7 +7392,7 @@ async fn concurrent_eight_rank_push_during_snapshot_cut_and_copy_is_atomic() {
             for seq in (PRELOAD + 1)..=(PRELOAD + LIVE) {
                 let hash = ((r as i64 + 1) << 24) + seq as i64;
                 let body = store_payload(seq as f64, &[hash], None);
-                rlg.relay_live(seq, super::decode(&body, seq), false);
+                rlg.relay_live(seq, super::decode(&body, seq));
                 if seq % 8 == 0 {
                     std::thread::yield_now();
                 }
@@ -8154,13 +8166,7 @@ async fn shutdown_preserves_in_flight_restart_until_publisher_task_exits() {
     read_end(&mut stream).await;
 }
 
-fn relay_live_batch_with(
-    relay: &KvEventRelay,
-    index: usize,
-    seq: u64,
-    payload: &[u8],
-    startup_clear: bool,
-) {
+fn relay_live_batch(relay: &KvEventRelay, index: usize, seq: u64, payload: &[u8]) {
     let mut rlg = Relaying {
         config: &relay.config,
         source: &relay.config.sources[index],
@@ -8170,11 +8176,7 @@ fn relay_live_batch_with(
         progress: &relay.load_source,
         event_ids: (0, 0),
     };
-    rlg.relay_live(seq, super::decode(payload, seq), startup_clear);
-}
-
-fn relay_live_batch(relay: &KvEventRelay, index: usize, seq: u64, payload: &[u8]) {
-    relay_live_batch_with(relay, index, seq, payload, false);
+    rlg.relay_live(seq, super::decode(payload, seq));
 }
 
 #[tokio::test]
@@ -8280,9 +8282,8 @@ async fn waking_with_inline_stream_drop_does_not_deadlock() {
     });
     let close_waker = std::task::Waker::from(Arc::clone(&close_holder));
     let mut cx = std::task::Context::from_waker(&close_waker);
-    let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = LiveRes> + Send>> =
-        Box::pin(async move { rx.recv().await });
-    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    let mut fut = Box::pin(async move { rx.recv().await });
+    assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
     *close_holder
         .value
         .lock()
@@ -8369,72 +8370,82 @@ fn try_poll_all_round_robin_advances_and_wraps_next_rank() {
         rx.poll_all(),
         Some(Ok(Live::Restart { generation: 1 }))
     ));
-    assert_eq!(rx.1, (1, 0));
+    assert_eq!((rx.1[0], rx.1[1]), (1, 0));
     assert!(matches!(
         rx.poll_all(),
         Some(Ok(Live::Restart { generation: 2 }))
     ));
-    assert_eq!(rx.1, (0, 0));
+    assert_eq!((rx.1[0], rx.1[1]), (0, 0));
 
     rx.0[0]
         .1
-        .push_back(Err(EncodedBatch::new(&synthetic_batch_for_rank(0, 0, 1))));
+        .push_back(Live::Refill(EncodedBatch::new(&synthetic_batch_for_rank(
+            0, 0, 1,
+        ))));
     rx.0[1]
         .1
-        .push_back(Err(EncodedBatch::new(&synthetic_batch_for_rank(1, 0, 1))));
-    assert!(matches!(rx.poll_all(), Some(Err(LiveErr::Refill(_)))));
-    assert_eq!(rx.1, (1, 0));
-    assert!(matches!(rx.poll_all(), Some(Err(LiveErr::Refill(_)))));
-    assert_eq!(rx.1, (0, 0));
+        .push_back(Live::Refill(EncodedBatch::new(&synthetic_batch_for_rank(
+            1, 0, 1,
+        ))));
+    assert!(matches!(rx.poll_all(), Some(Ok(Live::Refill(_)))));
+    assert_eq!((rx.1[0], rx.1[1]), (1, 0));
+    assert!(matches!(rx.poll_all(), Some(Ok(Live::Refill(_)))));
+    assert_eq!((rx.1[0], rx.1[1]), (0, 0));
 
     for g in 3..=5 {
         let _ = core.rank(1).live.send(Live::Restart { generation: g });
     }
-    rx.1 .0 = 1;
-    assert!(matches!(rx.poll_all(), Some(Err(LiveErr::Lagged(1, 1)))));
-    assert_eq!(rx.1, (1, 0));
+    rx.1[0] = 1;
+    assert!(matches!(rx.poll_all(), Some(Err(Some((1, 1))))));
+    assert_eq!((rx.1[0], rx.1[1]), (1, 0));
 
-    let live_queued =
-        |r: &LiveReceivers| r.0.iter().flat_map(|s| &s.1).filter(|i| i.is_ok()).count();
+    let live_queued = |r: &LiveReceivers| {
+        r.0.iter()
+            .flat_map(|s| &s.1)
+            .filter(|i| !matches!(i, Live::Refill(_)))
+            .count() as u64
+    };
     let _ = core.rank(0).live.send(Live::Restart { generation: 6 });
     for g in 7..=9 {
         let _ = core.rank(1).live.send(Live::Restart { generation: g });
     }
-    rx.1 .0 = 0;
-    assert!(matches!(rx.poll_all(), Some(Err(LiveErr::Lagged(1, 3)))));
-    assert_eq!(rx.1, (0, 1));
+    rx.1[0] = 0;
+    assert!(matches!(rx.poll_all(), Some(Err(Some((1, 3))))));
+    assert_eq!((rx.1[0], rx.1[1]), (0, 1));
     assert_eq!(live_queued(&rx), 1);
     assert!(matches!(
         rx.poll_all(),
         Some(Ok(Live::Restart { generation: 6 }))
     ));
-    assert_eq!(rx.1, (1, 1));
+    assert_eq!((rx.1[0], rx.1[1]), (1, 1));
     assert_eq!(live_queued(&rx), 1);
     assert!(matches!(
         rx.poll_all(),
         Some(Ok(Live::Restart { generation: 8 }))
     ));
-    assert_eq!(rx.1, (0, 0));
+    assert_eq!((rx.1[0], rx.1[1]), (0, 0));
     assert_eq!(live_queued(&rx), 0);
 
     rx.0[0]
         .1
-        .push_back(Err(EncodedBatch::new(&synthetic_batch_for_rank(0, 1, 1))));
+        .push_back(Live::Refill(EncodedBatch::new(&synthetic_batch_for_rank(
+            0, 1, 1,
+        ))));
     for g in 10..=12 {
         let _ = core.rank(1).live.send(Live::Restart { generation: g });
     }
-    rx.1 .0 = 0;
-    assert!(matches!(rx.poll_all(), Some(Err(LiveErr::Lagged(1, 2)))));
-    assert_eq!(rx.1, (0, 0));
+    rx.1[0] = 0;
+    assert!(matches!(rx.poll_all(), Some(Err(Some((1, 2))))));
+    assert_eq!((rx.1[0], rx.1[1]), (0, 0));
     assert_eq!(live_queued(&rx), 0);
-    assert!(matches!(rx.poll_all(), Some(Err(LiveErr::Refill(_)))));
-    assert_eq!(rx.1, (1, 1));
+    assert!(matches!(rx.poll_all(), Some(Ok(Live::Refill(_)))));
+    assert_eq!((rx.1[0], rx.1[1]), (1, 1));
     assert_eq!(live_queued(&rx), 1);
     assert!(matches!(
         rx.poll_all(),
         Some(Ok(Live::Restart { generation: 11 }))
     ));
-    assert_eq!(rx.1, (0, 0));
+    assert_eq!((rx.1[0], rx.1[1]), (0, 0));
     assert_eq!(live_queued(&rx), 0);
 }
 
@@ -9888,7 +9899,7 @@ async fn subscriber_before_first_publication_refills_startup_clear_above_sequenc
             ..Default::default()
         })
         .expect("sc evict sub");
-    relay_live_batch_with(&relay_evict, 1, 2, &clear, true);
+    relay_live_batch(&relay_evict, 1, 2, &clear);
     for seq in 3..=5 {
         relay_live_batch(
             &relay_evict,
@@ -9908,7 +9919,7 @@ async fn subscriber_before_first_publication_refills_startup_clear_above_sequenc
             ..Default::default()
         })
         .expect("sc hole sub");
-    relay_live_batch_with(&relay_hole, 1, 2, &clear, true);
+    relay_live_batch(&relay_hole, 1, 2, &clear);
     relay_hole.shared.rank(1).history.push_lost(3);
     relay_live_batch(&relay_hole, 1, 4, &store_payload(4.0, &[4], None));
     relay_live_batch(&relay_hole, 1, 5, &store_payload(5.0, &[5], None));
@@ -9945,7 +9956,7 @@ async fn subscriber_before_first_publication_refills_startup_clear_above_sequenc
         })
         .expect("sc late sub");
     relay_live_batch(&relay_late, 1, 2, &store_payload(2.0, &[2], None));
-    relay_live_batch_with(&relay_late, 1, 3, &clear, true);
+    relay_live_batch(&relay_late, 1, 3, &clear);
     relay_live_batch(&relay_late, 1, 4, &store_payload(4.0, &[4], None));
     assert!(!relay_late.shared.rank(1).startup_clear);
     assert_eq!(read_error(&mut s_late).await.code(), tonic::Code::DataLoss);
@@ -9953,7 +9964,7 @@ async fn subscriber_before_first_publication_refills_startup_clear_above_sequenc
     let mut cfg_reset = RelayConfig::for_publisher("ipc:///tmp/unused-sc-reset", None, "kv", 2);
     cfg_reset.history_batches = 3;
     let relay_reset = KvEventRelay::new_with_capacity(cfg_reset, 4);
-    relay_live_batch_with(&relay_reset, 1, 2, &clear, true);
+    relay_live_batch(&relay_reset, 1, 2, &clear);
     assert!(relay_reset.shared.rank(1).startup_clear);
     assert_eq!(relay_reset.shared.restart_rank(1, Some(1)), 1);
     assert!(!relay_reset.shared.rank(1).startup_clear);
@@ -9972,4 +9983,667 @@ async fn subscriber_before_first_publication_refills_startup_clear_above_sequenc
         );
     }
     assert_eq!(read_error(&mut s_reset).await.code(), tonic::Code::DataLoss);
+}
+
+#[tokio::test]
+async fn multi_rank_clear_preserves_publication_order_across_ranks() {
+    let clear = cleared_payload();
+
+    let mut cfg = RelayConfig::for_publisher("ipc:///tmp/unused-clear-order", None, "kv", 2);
+    cfg.history_batches = 8;
+    let relay = KvEventRelay::new_with_capacity(cfg, 8);
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("sub");
+
+    relay_live_batch(&relay, 1, 0, &clear);
+    relay_live_batch(&relay, 0, 0, &store_payload(1.0, &[10], None));
+    let first = read(&mut stream).await;
+    let second = read(&mut stream).await;
+    assert_eq!((first.dp_rank, first.sequence_number), (Some(1), 0));
+    assert!(is_cleared(&first.events[0]), "{first:?}");
+    assert_eq!((second.dp_rank, second.sequence_number), (Some(0), 0));
+    assert_eq!(stored_hashes(&second), vec![(None, vec![10])]);
+
+    relay_live_batch(&relay, 0, 1, &store_payload(2.0, &[20], None));
+    relay_live_batch(&relay, 1, 1, &clear);
+    let third = read(&mut stream).await;
+    let fourth = read(&mut stream).await;
+    assert_eq!((third.dp_rank, third.sequence_number), (Some(0), 1));
+    assert_eq!(stored_hashes(&third), vec![(None, vec![20])]);
+    assert_eq!((fourth.dp_rank, fourth.sequence_number), (Some(1), 1));
+    assert!(is_cleared(&fourth.events[0]), "{fourth:?}");
+
+    let mut hist = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("history sub");
+    let h1 = read(&mut hist).await;
+    let h2 = read(&mut hist).await;
+    let h3 = read(&mut hist).await;
+    let h4 = read(&mut hist).await;
+    assert_eq!(
+        vec![
+            (h1.dp_rank, h1.sequence_number, is_cleared(&h1.events[0])),
+            (h2.dp_rank, h2.sequence_number, is_cleared(&h2.events[0])),
+            (h3.dp_rank, h3.sequence_number, is_cleared(&h3.events[0])),
+            (h4.dp_rank, h4.sequence_number, is_cleared(&h4.events[0])),
+        ],
+        vec![
+            (Some(1), 0, true),
+            (Some(0), 0, false),
+            (Some(0), 1, false),
+            (Some(1), 1, true),
+        ]
+    );
+
+    let mut cfg_lag = RelayConfig::for_publisher("ipc:///tmp/unused-clear-lag", None, "kv", 2);
+    cfg_lag.history_batches = 8;
+    let relay_lag = KvEventRelay::new_with_capacity(cfg_lag, 4);
+    let mut s_lag = relay_lag
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("lag sub");
+    relay_live_batch(&relay_lag, 1, 0, &clear);
+    for seq in 0..=2 {
+        relay_live_batch(
+            &relay_lag,
+            0,
+            seq,
+            &store_payload(seq as f64, &[100 + seq as i64], None),
+        );
+    }
+    let l0 = read(&mut s_lag).await;
+    assert_eq!((l0.dp_rank, l0.sequence_number), (Some(1), 0));
+    assert!(is_cleared(&l0.events[0]), "{l0:?}");
+    for seq in 0..=2 {
+        let b = read(&mut s_lag).await;
+        assert_eq!((b.dp_rank, b.sequence_number), (Some(0), seq));
+    }
+    assert_eq!(relay_lag.counts().subscribers_lagged, 1);
+
+    let mut cfg_lag2 = RelayConfig::for_publisher("ipc:///tmp/unused-clear-lag2", None, "kv", 2);
+    cfg_lag2.history_batches = 8;
+    let relay_lag2 = KvEventRelay::new_with_capacity(cfg_lag2, 4);
+    let mut s_lag2 = relay_lag2
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("lag2 sub");
+    relay_live_batch(&relay_lag2, 0, 0, &store_payload(1.0, &[200], None));
+    relay_live_batch(&relay_lag2, 1, 0, &clear);
+    relay_live_batch(&relay_lag2, 1, 1, &store_payload(2.0, &[201], None));
+    relay_live_batch(&relay_lag2, 1, 2, &store_payload(3.0, &[202], None));
+    let k0 = read(&mut s_lag2).await;
+    let k1 = read(&mut s_lag2).await;
+    assert_eq!((k0.dp_rank, k0.sequence_number), (Some(0), 0));
+    assert_eq!(stored_hashes(&k0), vec![(None, vec![200])]);
+    assert_eq!((k1.dp_rank, k1.sequence_number), (Some(1), 0));
+    assert!(is_cleared(&k1.events[0]), "{k1:?}");
+    for seq in 1..=2 {
+        let b = read(&mut s_lag2).await;
+        assert_eq!((b.dp_rank, b.sequence_number), (Some(1), seq));
+    }
+    assert_eq!(relay_lag2.counts().subscribers_lagged, 1);
+}
+
+#[tokio::test]
+async fn replay_prime_startup_clear_above_sequence_one_refills_without_data_loss() {
+    let mut router = RouterSocket::new();
+    let replay_endpoint = router
+        .bind("tcp://127.0.0.1:0")
+        .await
+        .expect("router binds")
+        .to_string();
+    let cfg = RelayConfig {
+        sources: vec![
+            RankSource {
+                rank: 0,
+                endpoint: "ipc:///tmp/unused-prime-sc-0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            },
+            RankSource {
+                rank: 1,
+                endpoint: "ipc:///tmp/unused-prime-sc-1".to_string(),
+                replay_endpoint: Some(replay_endpoint),
+                topic: None,
+            },
+        ],
+        topic: "kv".to_string(),
+        history_batches: 3,
+        history_bytes: 1 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: DEFAULT_LOAD_TICK,
+        heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+        heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+    };
+    let relay = KvEventRelay::new_with_capacity(cfg, 4);
+    assert_eq!(relay.shared.live_cap, 2);
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("empty sub");
+
+    let replies = vec![
+        (2u64, cleared_payload()),
+        (3u64, store_payload(3.0, &[30], None)),
+        (4u64, store_payload(4.0, &[40], Some(30))),
+    ];
+    let responder = async {
+        let req = timeout(MOCK_DEADLINE, router.recv())
+            .await
+            .expect("replay request in time")
+            .expect("request");
+        let frames = replay_request_frames(&req, 0);
+        for (seq, payload) in replies {
+            let mut reply = ZmqMessage::from(frames[0].clone());
+            reply.push_back(Vec::new().into());
+            reply.push_back(seq.to_be_bytes().to_vec().into());
+            reply.push_back(payload.into());
+            router.send(reply).await.expect("send reply");
+        }
+        let mut end = ZmqMessage::from(frames[0].clone());
+        end.push_back(Vec::new().into());
+        end.push_back((-1i64).to_be_bytes().to_vec().into());
+        end.push_back(Vec::new().into());
+        router.send(end).await.expect("send end");
+    };
+
+    let mut rlg = Relaying {
+        config: &relay.config,
+        source: &relay.config.sources[1],
+        index: 1,
+        shared: &relay.shared,
+        normalizer: Normalizer::new(),
+        progress: &relay.load_source,
+        event_ids: (0, 0),
+    };
+    let ((), primed) = tokio::join!(responder, rlg.prime_from_replay());
+    assert!(primed);
+
+    assert!(relay.shared.rank(1).startup_clear);
+    assert_eq!(relay.shared.rank(1).started_at, Some(2));
+    assert_eq!(relay.shared.rank(1).history.oldest(), Some(2));
+    assert_eq!(relay.shared.rank(1).unknown_before, 0);
+
+    let b2 = read(&mut stream).await;
+    let b3 = read(&mut stream).await;
+    let b4 = read(&mut stream).await;
+    assert_eq!((b2.dp_rank, b2.sequence_number), (Some(1), 2));
+    assert!(is_cleared(&b2.events[0]), "{b2:?}");
+    assert_eq!(
+        vec![
+            (b3.dp_rank, b3.sequence_number),
+            (b4.dp_rank, b4.sequence_number)
+        ],
+        vec![(Some(1), 3), (Some(1), 4)]
+    );
+    assert_eq!(relay.counts().subscribers_lagged, 1);
+}
+
+#[tokio::test]
+async fn single_rank_drains_pending_refill_before_second_lag_refill() {
+    struct StaticLoad;
+    impl LoadSource for StaticLoad {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad::default())
+        }
+    }
+
+    for with_load in [false, true] {
+        let mut cfg = RelayConfig::for_publisher("ipc:///tmp/unused-1rank-refill", None, "kv", 1);
+        cfg.history_batches = 3;
+        cfg.load_tick = Duration::from_secs(60);
+        cfg.heartbeat_interval = Duration::from_secs(60);
+        let relay = KvEventRelay::new_with_capacity(cfg, 2);
+        assert_eq!(relay.shared.live_cap, 2);
+        if with_load {
+            relay.set_load_source(Arc::new(StaticLoad));
+        }
+
+        let mut stream = relay
+            .subscribe(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                ..Default::default()
+            })
+            .expect("sub");
+
+        for seq in 0..=2 {
+            emit_batch(&relay, &synthetic_batch_for_rank(0, seq, 1));
+        }
+        assert_eq!(read(&mut stream).await.sequence_number, 0);
+        assert_eq!(read(&mut stream).await.sequence_number, 1);
+
+        for seq in 3..=5 {
+            emit_batch(&relay, &synthetic_batch_for_rank(0, seq, 1));
+        }
+        for expected in 2..=5 {
+            let batch = read(&mut stream).await;
+            assert_eq!(
+                (batch.dp_rank, batch.sequence_number),
+                (Some(0), expected),
+                "with_load={with_load}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_or_stopped_snapshot_build_takes_precedence_over_lag_data_loss() {
+    for fail_with_error in [true, false] {
+        let mut cfg = RelayConfig::for_publisher("ipc:///tmp/unused-snap-err-lag", None, "kv", 2);
+        cfg.history_batches = 3;
+        let relay = KvEventRelay::new_with_capacity(cfg, 4);
+        assert_eq!(relay.shared.live_cap, 2);
+        for seq in 0..=3 {
+            relay.preload([
+                synthetic_batch_for_rank(0, seq, 1),
+                synthetic_batch_for_rank(1, seq, 1),
+            ]);
+        }
+        let (done, _build, _pending) = {
+            let mut shared = relay.shared.lock_all();
+            let cuts = BTreeMap::from([
+                (
+                    Some(0),
+                    RankCut {
+                        through: 3,
+                        unknown_before: 0,
+                    },
+                ),
+                (
+                    Some(1),
+                    RankCut {
+                        through: 3,
+                        unknown_before: 0,
+                    },
+                ),
+            ]);
+            let (done, built) = watch::channel(None);
+            let build = Arc::new(SnapshotBuild {
+                cuts,
+                generation: shared.generation,
+                timestamp: 0.0,
+                built,
+            });
+            shared.snapshot_build = Arc::downgrade(&build);
+            let pending = PendingCopy {
+                shared: Arc::clone(&relay.shared),
+                copies: shared.begin_snapshots(),
+                build: Arc::downgrade(&build),
+                done: done.clone(),
+                endpoint: "test".to_string(),
+                oldest: shared.oldest(),
+                holes: shared.holes(),
+                unknown_before: shared.unknown_before(),
+            };
+            (done, build, pending)
+        };
+
+        let mut stream = relay
+            .subscribe(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                ..Default::default()
+            })
+            .expect("snapshot sub");
+
+        if fail_with_error {
+            let _ = done.send(Some(Err("injected snapshot failure".to_string())));
+        } else {
+            drop(done);
+            drop(_pending);
+            let _ = &_build;
+        }
+        for seq in 4..=7 {
+            emit_batch(&relay, &synthetic_batch_for_rank(1, seq, 1));
+        }
+        assert_eq!(relay.shared.rank(1).history.oldest(), Some(5));
+
+        let status = read_error(&mut stream).await;
+        assert_eq!(
+            status.code(),
+            tonic::Code::Internal,
+            "fail_with_error={fail_with_error}: {status}"
+        );
+        if fail_with_error {
+            assert!(
+                status.message().contains("injected snapshot failure"),
+                "{status}"
+            );
+        } else {
+            assert!(status.message().contains("its build stopped"), "{status}");
+        }
+        read_end(&mut stream).await;
+    }
+}
+
+#[test]
+fn live_receivers_pop_fast_path_toctou_orders_clear_before_post_clear_store() {
+    let make_clear = |rank: i32, seq: u64| common::KvEventBatch {
+        sequence_number: seq,
+        dp_rank: Some(rank),
+        events: vec![common::KvCacheEvent {
+            data: Some(kv_cache_event::Data::Cleared(
+                common::KvCacheCleared::default(),
+            )),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let core = Arc::new(RelayCore::new(2, 16, 1 << 20, 8));
+    let mut rx = {
+        let mut all = core.lock_all();
+        LiveReceivers::subscribe(&core, &mut all)
+    };
+    assert_eq!((core.order(None), rx.1), (0, [0, 0, 0]));
+    let _ = core.rank(1).live.send_batch(make_clear(1, 0), 1);
+    let _ = core
+        .rank(0)
+        .live
+        .send_batch(synthetic_batch_for_rank(0, 0, 1), 2);
+
+    let Some(Ok(Live::Batch(first))) = rx.poll_all() else {
+        panic!("expected clear batch first");
+    };
+    assert_eq!((first.rank, first.sequence, first.order), (Some(1), 0, 1));
+    assert_eq!((rx.1[0], rx.1[1], rx.1[2]), (0, 1, 1));
+
+    let Some(Ok(Live::Batch(second))) = rx.poll_all() else {
+        panic!("expected post-clear store second");
+    };
+    assert_eq!(
+        (second.rank, second.sequence, second.order),
+        (Some(0), 0, 2)
+    );
+    assert_eq!((rx.1[0], rx.1[1], rx.1[2]), (1, 0, 2));
+    assert!(rx.poll_all().is_none());
+
+    let core_rev = Arc::new(RelayCore::new(2, 16, 1 << 20, 8));
+    let mut rx_rev = {
+        let mut all = core_rev.lock_all();
+        LiveReceivers::subscribe(&core_rev, &mut all)
+    };
+    rx_rev.1[0] = 1;
+    let _ = core_rev
+        .rank(0)
+        .live
+        .send_batch(synthetic_batch_for_rank(0, 0, 1), 0);
+    let _ = core_rev.rank(1).live.send_batch(make_clear(1, 0), 1);
+
+    let Some(Ok(Live::Batch(pre))) = rx_rev.poll_all() else {
+        panic!("expected pre-clear store first");
+    };
+    assert_eq!((pre.rank, pre.sequence, pre.order), (Some(0), 0, 0));
+    assert_eq!((rx_rev.1[1], rx_rev.1[2]), (1, 0));
+
+    let Some(Ok(Live::Batch(clr))) = rx_rev.poll_all() else {
+        panic!("expected clear second");
+    };
+    assert_eq!((clr.rank, clr.sequence, clr.order), (Some(1), 0, 1));
+    assert_eq!((rx_rev.1[1], rx_rev.1[2]), (0, 1));
+
+    let core_refill = Arc::new(RelayCore::new(2, 16, 1 << 20, 8));
+    let mut rx_refill = {
+        let mut all = core_refill.lock_all();
+        LiveReceivers::subscribe(&core_refill, &mut all)
+    };
+    let mut encoded = EncodedBatch::new(&synthetic_batch_for_rank(0, 0, 1));
+    encoded.1 = 2;
+    rx_refill.0[0].1.push_back(Live::Refill(encoded));
+    let _ = core_refill.rank(1).live.send_batch(make_clear(1, 0), 1);
+
+    let Some(Ok(Live::Batch(c))) = rx_refill.poll_all() else {
+        panic!("expected clear before post-clear refill");
+    };
+    assert_eq!((c.rank, c.order), (Some(1), 1));
+    assert_eq!((rx_refill.1[1], rx_refill.1[2]), (0, 1));
+    let Some(Ok(Live::Refill(r))) = rx_refill.poll_all() else {
+        panic!("expected post-clear refill second");
+    };
+    assert_eq!(r.1, 2);
+    assert_eq!((rx_refill.1[1], rx_refill.1[2]), (0, 2));
+}
+
+#[test]
+fn concurrent_multi_rank_relay_from_serializes_clear_against_stores() {
+    let clear = cleared_payload();
+    let cfg = RelayConfig::for_publisher("ipc:///tmp/unused-conc-clear", None, "kv", 2);
+    let relay = KvEventRelay::new_with_capacity(cfg, 64);
+    let mut rx = {
+        let mut all = relay.shared.lock_all();
+        LiveReceivers::subscribe(&relay.shared, &mut all)
+    };
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let finished = Arc::new(AtomicBool::new(false));
+    let rank0_guard = relay.shared.rank(0);
+    std::thread::scope(|scope| {
+        let relay_ref = &relay;
+        let clear_ref = &clear;
+        let entered_t = Arc::clone(&entered);
+        let finished_t = Arc::clone(&finished);
+        scope.spawn(move || {
+            entered_t.store(true, Ordering::Release);
+            relay_live_batch(relay_ref, 1, 0, clear_ref);
+            finished_t.store(true, Ordering::Release);
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        for _ in 0..128 {
+            std::thread::yield_now();
+        }
+        assert!(!finished.load(Ordering::Acquire));
+        assert_eq!(relay.shared.order(None), 0);
+        assert!(rx.poll_all().is_none());
+
+        let w = rank0_guard
+            .live
+            .send_batch(synthetic_batch_for_rank(0, 0, 1), 0);
+        drop(rank0_guard);
+        wake_all(w);
+    });
+    assert!(finished.load(Ordering::Acquire));
+    assert_eq!(relay.shared.order(None), 2);
+
+    relay_live_batch(&relay, 0, 1, &store_payload(2.0, &[20], None));
+    let mut delivered = Vec::new();
+    while let Some(Ok(Live::Batch(b))) = rx.poll_all() {
+        delivered.push((b.rank, b.sequence, b.order));
+    }
+    assert_eq!(
+        delivered,
+        vec![(Some(0), 0, 0), (Some(1), 0, 1), (Some(0), 1, 2)]
+    );
+
+    const STORES: u64 = 600;
+    const CLEARS: u64 = 200;
+    let mut stress_cfg =
+        RelayConfig::for_publisher("ipc:///tmp/unused-conc-clear-stress", None, "kv", 2);
+    stress_cfg.history_batches = 4_096;
+    let stress = KvEventRelay::new_with_capacity(stress_cfg, 4_096);
+    let mut stress_rx = {
+        let mut all = stress.shared.lock_all();
+        LiveReceivers::subscribe(&stress.shared, &mut all)
+    };
+    let store_bytes = store_payload(1.0, &[42], None);
+    let barrier = std::sync::Barrier::new(3);
+
+    std::thread::scope(|scope| {
+        let s0 = &stress;
+        let sb = &store_bytes;
+        let b0 = &barrier;
+        scope.spawn(move || {
+            let mut rlg = Relaying {
+                config: &s0.config,
+                source: &s0.config.sources[0],
+                index: 0,
+                shared: &s0.shared,
+                normalizer: Normalizer::new(),
+                progress: &s0.load_source,
+                event_ids: (0, 0),
+            };
+            b0.wait();
+            for seq in 0..STORES {
+                rlg.relay_live(seq, super::decode(sb, seq));
+            }
+        });
+
+        let s1 = &stress;
+        let cb = &clear;
+        let b1 = &barrier;
+        scope.spawn(move || {
+            let mut rlg = Relaying {
+                config: &s1.config,
+                source: &s1.config.sources[1],
+                index: 1,
+                shared: &s1.shared,
+                normalizer: Normalizer::new(),
+                progress: &s1.load_source,
+                event_ids: (0, 0),
+            };
+            b1.wait();
+            for seq in 0..CLEARS {
+                rlg.relay_live(seq, super::decode(cb, seq));
+            }
+        });
+
+        barrier.wait();
+        let mut max_order = 0u64;
+        let mut last_clear = None::<u64>;
+        let mut next_seq = [0u64; 2];
+        let mut total = 0u64;
+        while total < STORES + CLEARS {
+            let Some(item) = stress_rx.poll_all() else {
+                std::thread::yield_now();
+                continue;
+            };
+            let Ok(Live::Batch(live)) = item else {
+                panic!("unexpected non-batch or lag during concurrent clear stress");
+            };
+            let rank = usize::try_from(live.rank.expect("rank")).expect("rank index");
+            assert_eq!(live.sequence, next_seq[rank]);
+            next_seq[rank] += 1;
+            assert!(
+                live.order >= max_order,
+                "cross-rank clear ordering inverted: order {} after {}",
+                live.order,
+                max_order
+            );
+            max_order = live.order;
+            if rank == 1 {
+                assert_eq!(live.order % 2, 1);
+                if let Some(prev) = last_clear {
+                    assert!(live.order > prev);
+                }
+                last_clear = Some(live.order);
+            } else {
+                assert_eq!(live.order % 2, 0);
+            }
+            total += 1;
+        }
+        assert_eq!(next_seq, [STORES, CLEARS]);
+        assert_eq!(stress.shared.order(None), CLEARS * 2);
+    });
+}
+
+#[tokio::test]
+async fn single_oversized_batch_lag_refill_succeeds_via_history_fits() {
+    let b0 = EncodedBatch::new(&synthetic_batch_for_rank(0, 0, 16));
+    let b1 = EncodedBatch::new(&synthetic_batch_for_rank(0, 1, 16));
+    let tiny = History::new(4, 1);
+    assert!(tiny.fits(std::iter::empty()).is_some());
+    assert!(tiny.fits(std::iter::once(&b0)).is_some());
+    assert!(tiny.fits([&b0, &b1].into_iter()).is_none());
+    assert!(History::new(1, 1 << 20)
+        .fits([&b0, &b1].into_iter())
+        .is_none());
+    assert!(History::new(4, 1 << 20)
+        .fits([&b0, &b1].into_iter())
+        .is_some());
+
+    let mut cfg = RelayConfig::for_publisher("ipc:///tmp/unused-oversized-refill", None, "kv", 1);
+    cfg.history_batches = 4;
+    cfg.history_bytes = 1;
+    let relay = KvEventRelay::new_with_capacity(cfg, 2);
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("sub");
+
+    emit_batch(&relay, &synthetic_batch_for_rank(0, 0, 16));
+    assert_eq!(read(&mut stream).await.sequence_number, 0);
+
+    for _ in 0..2 {
+        let _ = relay
+            .shared
+            .rank(0)
+            .live
+            .send(Live::Restart { generation: 0 });
+    }
+    emit_batch(&relay, &synthetic_batch_for_rank(0, 1, 16));
+    let recovered = read(&mut stream).await;
+    assert_eq!((recovered.dp_rank, recovered.sequence_number), (Some(0), 1));
+    assert_eq!(relay.counts().subscribers_lagged, 1);
+
+    let mut cfg2 =
+        RelayConfig::for_publisher("ipc:///tmp/unused-oversized-refill-2", None, "kv", 2);
+    cfg2.history_batches = 4;
+    cfg2.history_bytes = 1;
+    let relay2 = KvEventRelay::new_with_capacity(cfg2, 4);
+    let mut stream2 = relay2
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            ..Default::default()
+        })
+        .expect("2-rank sub");
+
+    emit_batch(&relay2, &synthetic_batch_for_rank(0, 0, 16));
+    assert_eq!(read(&mut stream2).await.sequence_number, 0);
+
+    emit_batch(&relay2, &synthetic_batch_for_rank(1, 0, 1));
+    for _ in 0..2 {
+        let _ = relay2
+            .shared
+            .rank(0)
+            .live
+            .send(Live::Restart { generation: 0 });
+    }
+    emit_batch(&relay2, &synthetic_batch_for_rank(0, 1, 16));
+    let r1 = read(&mut stream2).await;
+    assert_eq!((r1.dp_rank, r1.sequence_number), (Some(1), 0));
+
+    for _ in 0..2 {
+        let _ = relay2
+            .shared
+            .rank(0)
+            .live
+            .send(Live::Restart { generation: 0 });
+    }
+    emit_batch(&relay2, &synthetic_batch_for_rank(0, 2, 16));
+    let err = read_error(&mut stream2).await;
+    assert_eq!(err.code(), tonic::Code::DataLoss);
+    assert!(
+        err.message()
+            .contains("its refill queue hit the history limit"),
+        "{err}"
+    );
+    read_end(&mut stream2).await;
 }

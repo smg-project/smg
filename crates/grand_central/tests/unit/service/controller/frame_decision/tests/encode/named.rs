@@ -2,14 +2,15 @@ use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 use super::{
     super::{
-        demanding, holder, pair::shadow_kinds, pairs_of, shed_of, staged, Shed, GATEWAY, OTHER,
+        demanding, holder, pair::shadow_kinds, pairs_of, shed_of, staged, stand, Shed, GATEWAY,
+        OTHER,
     },
     decided_on, encode_frame, encoders_of, filed_encode, served_encode,
 };
 use crate::{
-    document::spec::{OverloadSpec, PolicySpec, ShadowSpec},
+    document::spec::{OverloadSpec, Override, PolicySpec, ShadowSpec},
     engine::{
-        decision::{Decision, PairSide, ShedReason, WIRES},
+        decision::{Decision, PairSide, ShedReason, PROFILE_OVERRIDE, WIRES},
         view::{Role, WireModes, WorkerId},
         DemandFacts,
     },
@@ -24,7 +25,7 @@ use crate::{
         proto,
     },
     stages::registry::StageRegistry,
-    store::{LeaseState, MemoryStore},
+    store::{LeaseState, MemoryStore, WorkerStatus},
     tracking::lease::Side,
     worker_host::{Members, Objects},
 };
@@ -852,4 +853,139 @@ fn a_served_encode_request_that_names_its_worker_has_its_side_shadows_counted_to
         let counted = [[1, 0, 0, 0], [1, 0, 0, 0], [0; 4]];
         assert_eq!(shadow_kinds(&store), counted, "{live:?}, {keys} keys");
     }
+}
+
+#[test]
+fn an_unready_or_overloaded_worker_is_skipped_when_counting_a_named_encode_frame() {
+    let store = store_under(RING, RING);
+    let objects = holder(&store);
+    let (_, ahead) = side(
+        &store,
+        &objects,
+        Role::Prefill,
+        ["p0", "p1", "p2"].map(plain),
+    );
+    let (_, behind) = side(
+        &store,
+        &objects,
+        Role::Decode,
+        ["d0", "d1", "d2"].map(plain),
+    );
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    stand(&objects, &store, ahead[0], WorkerStatus::NotReady);
+    objects
+        .object_of(behind[0])
+        .expect("first decode")
+        .set_overloaded(true);
+    let now = Instant::now();
+    let at = |number: u32| naming(encode_frame(1, 1), number);
+
+    assert_eq!(
+        answered(&store, &objects, at(0), now),
+        Ok((vec![(ahead[1], behind[1])], vec![e]))
+    );
+    assert_eq!(
+        answered(&store, &objects, at(1), now),
+        Ok((vec![(ahead[2], behind[2])], vec![e]))
+    );
+    assert_eq!(
+        shed_at(&store, &objects, at(2), now),
+        (MISSED, Some(PairSide::Prefill), false)
+    );
+
+    stand(&objects, &store, ahead[0], WorkerStatus::Ready);
+    assert_eq!(
+        answered(&store, &objects, at(0), now),
+        Ok((vec![(ahead[0], behind[1])], vec![e]))
+    );
+    assert_eq!(
+        answered(&store, &objects, at(1), now),
+        Ok((vec![(ahead[1], behind[2])], vec![e]))
+    );
+    assert_eq!(
+        shed_at(&store, &objects, at(2), now),
+        (MISSED, Some(PairSide::Decode), false)
+    );
+}
+
+#[test]
+fn a_named_encode_frame_with_mixed_keyed_and_unkeyed_items_places_every_item() {
+    let store = store_of(encode_plan_of(RING, RING, RING));
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let (encoders, _) = side(
+        &store,
+        &objects,
+        Role::Encode,
+        ["e0", "e1", "e2"].map(plain),
+    );
+    let now = Instant::now();
+    let mut plain_owners = BTreeSet::new();
+    for n in 1..=6 {
+        let mut frame = naming(encode_frame(n, 0), 1);
+        frame.encode.as_mut().expect("encode items").keys = vec![
+            proto::Identity {
+                form: Some(proto::identity::Form::Plain("img-0".to_owned())),
+            },
+            proto::Identity { form: None },
+            proto::Identity {
+                form: Some(proto::identity::Form::Hash(42)),
+            },
+        ];
+        let (pairs, placed) = answered(&store, &objects, frame, now).expect("a placement");
+        assert_eq!(pairs, [(ahead[1], behind[1])], "frame {n}");
+        assert_eq!(placed.len(), 3, "frame {n}: one encoder per item");
+        assert!(placed.iter().all(|id| encoders.contains(id)), "frame {n}");
+        plain_owners.insert(placed[0]);
+    }
+    assert_eq!(plain_owners.len(), 1, "keyed item keeps its ring owner");
+}
+
+#[test]
+fn a_named_encode_frame_with_a_profile_override_is_judged_by_the_named_profile() {
+    let mut document = encode_plan_of("random", "round_robin", "round_robin");
+    document.generation = 1;
+    let ring_preset = PolicySpec::preset(RING).expect("preset");
+    let ring_profile = ring_preset
+        .profiles
+        .into_values()
+        .next()
+        .expect("consistent-hashing profile");
+    document.profiles.insert("ring".to_owned(), ring_profile);
+    document.view.routing_key = ring_preset.view.routing_key;
+    document.bindings[0].profile_override = Override::Allowed;
+    let catalog = StageRegistry::builtin().naming_profiles();
+    let store = Arc::new(MemoryStore::new());
+    store
+        .apply(staged(&document, &catalog))
+        .expect("above the unbound start");
+    let objects = holder(&store);
+    let (_, ahead) = side(&store, &objects, Role::Prefill, ["p0", "p1"].map(plain));
+    let (_, behind) = side(&store, &objects, Role::Decode, ["d0", "d1"].map(plain));
+    let ([e], _) = side(&store, &objects, Role::Encode, [plain("e0")]);
+    let now = Instant::now();
+    let ask = |n: u8, number: u32, profile: &[u8]| {
+        let mut frame = naming(encode_frame(n, 1), number);
+        frame.named_profile = profile.to_vec();
+        frame
+    };
+
+    for n in 1..=4 {
+        let answer = answered(&store, &objects, ask(n, 1, b"ring"), now);
+        assert_eq!(answer, Ok((vec![(ahead[1], behind[1])], vec![e])));
+    }
+    assert_eq!(
+        shed_at(&store, &objects, ask(5, 9, b"ring"), now),
+        (MISSED, Some(PairSide::Prefill), false)
+    );
+    assert!(
+        answered(&store, &objects, ask(6, 9, b""), now).is_ok(),
+        "binding's own round_robin ignores target number"
+    );
+    let declined = Some((ShedReason::PolicyDeclined, PROFILE_OVERRIDE));
+    assert_eq!(
+        shed_at(&store, &objects, ask(7, 1, b"nobody"), now).0,
+        declined
+    );
 }
