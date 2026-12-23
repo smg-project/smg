@@ -4947,6 +4947,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     fixed: &[Candidate],
     rows: &mut [Candidate],
     write: &mut dyn FnMut(&Candidate, &mut Candidate),
+    on_fallback: &mut dyn FnMut(),
     cx: &Constraints<'_>,
     buf: &mut Buffers,
 ) -> Decision {
@@ -5166,6 +5167,7 @@ fn run_drawn_written<const AGAIN: bool, const IMPLICIT_HEALTHY: bool>(
     }
     #[cfg(test)]
     DRAWN_FALLBACK_SCANS.with(|scans| scans.set(scans.get() + 1));
+    on_fallback();
     let reported = if buf.before_soft.is_empty() && buf.kept.is_empty() {
         let mut reported = true;
         for (row, fixed) in rows.iter_mut().zip(fixed) {
@@ -5981,6 +5983,7 @@ pub struct Engine {
     #[cfg(feature = "in-process")]
     some_stand: [bool; 2],
     seat_flags: u8,
+    canary_places_apart: bool,
     explain_sample: u32,
     #[cfg(feature = "follower")]
     host_holds: bool,
@@ -7481,6 +7484,7 @@ impl Engine {
             #[cfg(feature = "in-process")]
             some_stand: if rows_stand { [false; 2] } else { some_stand },
             seat_flags: u8::from(shadows) * SHADOWS,
+            canary_places_apart: false,
             explain_sample: 0,
             #[cfg(feature = "follower")]
             host_holds: false,
@@ -9422,9 +9426,7 @@ impl Engine {
         self.row_tests[usize::from(drawn.index)].is_some()
     }
 
-    /// The host asks it of no request held to places; it asks `decide` for those, as a debug build
-    /// asserts.
-    #[cfg(feature = "in-process")]
+    #[cfg(all(test, feature = "in-process"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one decision's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
@@ -9437,6 +9439,38 @@ impl Engine {
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Decision {
+        self.decide_drawn_with::<AGAIN>(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            &mut || {},
+            cx,
+            scratch,
+        )
+    }
+
+    /// The host asks it of no request held to places; it asks `decide` for those, as a debug build
+    /// asserts.
+    #[cfg(feature = "in-process")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs, and the host's two halves of a row: the fixed rows, the buffer and the write"
+    )]
+    pub(crate) fn decide_drawn_with<const AGAIN: bool>(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
@@ -9459,6 +9493,7 @@ impl Engine {
             fixed,
             rows,
             write,
+            on_fallback,
             cx,
             &mut scratch.single,
         )
@@ -9512,8 +9547,7 @@ impl Engine {
         )
     }
 
-    #[cfg(feature = "in-process")]
-    #[inline(never)]
+    #[cfg(all(test, feature = "in-process"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one decision's inputs, and the host's two halves of a row, as decide_drawn takes them"
@@ -9526,6 +9560,37 @@ impl Engine {
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        self.decide_claimed_with(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            write,
+            &mut || {},
+            cx,
+            scratch,
+        )
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs, and the host's two halves of a row, as decide_drawn_with takes them"
+    )]
+    pub(crate) fn decide_claimed_with(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Option<Decision> {
@@ -9566,8 +9631,17 @@ impl Engine {
                 write(fixed, row);
             }
         };
-        let mut decision =
-            self.decide_drawn::<false>(drawn, facts, pool, fixed, rows, &mut once, cx, scratch);
+        let mut decision = self.decide_drawn_with::<false>(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            &mut once,
+            on_fallback,
+            cx,
+            scratch,
+        );
         let Decision::Pick(pick) = &mut decision else {
             if rule.ttl_micros.is_none() {
                 self.sessions.unplaced(key, pins, facts.now_micros);
@@ -9701,7 +9775,7 @@ impl Engine {
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "one shadow draw's inputs, as decide_drawn takes them"
+        reason = "one shadow draw's inputs, as decide_drawn_with takes them"
     )]
     pub(crate) fn shadow_drawn(
         &self,
@@ -9712,6 +9786,7 @@ impl Engine {
         fixed: &[Candidate],
         rows: &mut [Candidate],
         write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
     ) -> Decision {
@@ -9761,6 +9836,7 @@ impl Engine {
             fixed,
             rows,
             write,
+            on_fallback,
             cx,
             &mut scratch.single,
         )

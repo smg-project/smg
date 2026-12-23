@@ -59,7 +59,7 @@ pub(super) mod staff_panics;
 mod starting;
 mod window;
 pub(super) use index::run_the_rebind_step;
-pub(super) use interleaved::run_the_crossing_step;
+pub(super) use interleaved::{run_the_crossing_step, run_the_stated_step, run_the_wait_step};
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
