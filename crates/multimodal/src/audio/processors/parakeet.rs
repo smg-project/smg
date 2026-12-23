@@ -1076,8 +1076,8 @@ mod tests {
             }
         }
 
-        // Release guard: an oversized out_chunk on a tail chunk must refuse without touching
-        // output or sums rather than adding padding lanes into sums.
+        // Release guard: oversized or short out_chunk (by a row or an element) must refuse
+        // without touching output or sums.
         let tail_frames = 3_usize;
         let tail_samples = vec![0.2_f32; tail_frames * HOP_LENGTH];
         fill_chunk_frames(
@@ -1090,24 +1090,52 @@ mod tests {
         );
         fe.fft
             .process_with_scratch(&mut sc.frames[..tail_frames * N_FFT], &mut sc.fft_scratch);
-        sc.sums.fill(-0.0);
-        let mut oversized = vec![0.25_f32; (tail_frames + 2) * n_mels];
-        power_and_mel_chunk(
-            &sc.frames[..tail_frames * N_FFT],
-            &mut sc.power,
-            &fe.filters,
-            &fe.bands,
-            &mut oversized,
-            &mut sc.sums,
-        );
-        assert!(
-            oversized.iter().all(|&v| v == 0.25_f32),
-            "oversized out_chunk must not be written"
-        );
-        assert!(
-            sc.sums.iter().all(|&v| v.to_bits() == (-0.0_f64).to_bits()),
-            "oversized out_chunk must not mutate sums"
-        );
+        for (label, bad_len) in [
+            ("oversized", (tail_frames + 2) * n_mels),
+            ("short_by_row", (tail_frames - 1) * n_mels),
+            ("short_by_one", tail_frames * n_mels - 1),
+        ] {
+            sc.sums.fill(-0.0);
+            let mut bad_out = vec![0.25_f32; bad_len];
+            power_and_mel_chunk(
+                &sc.frames[..tail_frames * N_FFT],
+                &mut sc.power,
+                &fe.filters,
+                &fe.bands,
+                &mut bad_out,
+                &mut sc.sums,
+            );
+            assert!(
+                bad_out.iter().all(|&v| v == 0.25_f32),
+                "{label} out_chunk must not be written"
+            );
+            assert!(
+                sc.sums.iter().all(|&v| v.to_bits() == (-0.0_f64).to_bits()),
+                "{label} out_chunk must not mutate sums"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            // Release-only: debug builds enforce filter_rows.len() == n_mels via debug_assert!.
+            sc.sums.fill(-0.0);
+            let mut out = vec![0.25_f32; tail_frames * n_mels];
+            power_and_mel_chunk(
+                &sc.frames[..tail_frames * N_FFT],
+                &mut sc.power,
+                &fe.filters[..(n_mels - 1) * BINS],
+                &fe.bands,
+                &mut out,
+                &mut sc.sums,
+            );
+            assert!(
+                out.iter().all(|&v| v == 0.25_f32),
+                "short filters must not write out_chunk"
+            );
+            assert!(
+                sc.sums.iter().all(|&v| v.to_bits() == (-0.0_f64).to_bits()),
+                "short filters must not mutate sums"
+            );
+        }
 
         // Seed sums at high magnitude (-1e10) so f64 rounding distinguishes
         // strict sequential frame-order accumulation from any pairwise reassociation.
