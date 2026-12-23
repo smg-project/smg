@@ -959,6 +959,7 @@ pub struct WorkerRuntime {
     /// In [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
     last_sibling_contact_ms: AtomicU64,
+    sibling_live: AtomicBool,
     last_waiting_reqs: AtomicI64,
     contact_state: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
@@ -1434,6 +1435,7 @@ impl WorkerRuntime {
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
             last_sibling_contact_ms: AtomicU64::new(0),
+            sibling_live: AtomicBool::new(false),
             last_waiting_reqs: AtomicI64::new(0),
             contact_state: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
@@ -1530,6 +1532,15 @@ impl WorkerRuntime {
                 bump_failure_seq(cur) | FAILURE_QUEUED_BIT
             })
             & CONTACT_EPOCH_MASK
+    }
+
+    pub(crate) fn queue_contact_failure_if_epoch(&self, observed_epoch: u64) -> bool {
+        self.contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
+                    .then_some(bump_failure_seq(cur) | FAILURE_QUEUED_BIT)
+            })
+            .is_ok()
     }
 
     pub(crate) fn note_contact_failure(
@@ -2026,6 +2037,7 @@ impl WorkerRuntime {
     pub fn note_sibling_contact(&self) {
         self.last_sibling_contact_ms
             .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+        self.sibling_live.store(true, Ordering::Release);
     }
 
     pub fn latest_contact_age(&self) -> Duration {
@@ -2034,11 +2046,14 @@ impl WorkerRuntime {
         Self::age_of(primary.max(sibling))
     }
     pub(crate) fn has_live_sibling(&self, stale: Duration) -> bool {
+        if !self.sibling_live.load(Ordering::Acquire) || stale.is_zero() {
+            return false;
+        }
         let s = self.last_sibling_contact_ms.load(Ordering::Relaxed);
-        s != 0 && !stale.is_zero() && Self::age_of(s) < stale
+        s != 0 && Self::age_of(s) < stale
     }
     pub(crate) fn clear_sibling_contact(&self) {
-        self.last_sibling_contact_ms.store(0, Ordering::Relaxed);
+        self.sibling_live.store(false, Ordering::Release);
     }
 
     pub fn note_load_record(&self) {

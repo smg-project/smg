@@ -217,20 +217,25 @@ fn jittered_delay_ms(step_ms: u64, draw: u64) -> u64 {
     floor + offset
 }
 fn kv_contact(w: Option<&Arc<dyn Worker>>, g: Option<&Arc<AtomicU64>>, r: &ArcSwap<EngineRoster>) {
-    use liveness::{is_connection_code, needs_recovery, on_contact, on_probe_failed};
     let Some(g) = g else {
-        return w.into_iter().for_each(on_contact);
+        return w.into_iter().for_each(liveness::on_contact);
     };
     w.inspect(|w| liveness::on_sibling_contact(w));
+    probe_primaries(g, r, false);
+}
+fn probe_primaries(g: &Arc<AtomicU64>, r: &ArcSwap<EngineRoster>, all: bool) {
+    use liveness::{is_connection_code, needs_recovery, on_contact, on_probe_failed};
     let (now, prev) = (liveness::now_ms().max(1), g.load(Ordering::Acquire));
     let snap = r.load();
-    let due = prev != u64::MAX && (prev == 0 || now.saturating_sub(prev) >= 1_000);
+    let due = prev != u64::MAX && (all || prev == 0 || now.saturating_sub(prev) >= 1_000);
     let cas = || g.compare_exchange(prev, u64::MAX, Ordering::AcqRel, Ordering::Relaxed);
-    if !due || !snap.all().iter().any(needs_recovery) || cas().is_err() {
+    if !due || (!all && !snap.all().iter().any(needs_recovery)) || cas().is_err() {
         return;
     }
     let mut targets = snap.all().to_vec();
-    targets.retain(needs_recovery);
+    if !all {
+        targets.retain(needs_recovery);
+    }
     let (g, d) = (Arc::clone(g), SUBSCRIBE_DEADLINE);
     #[expect(clippy::disallowed_methods, reason = "bounded by SUBSCRIBE_DEADLINE")]
     tokio::spawn(async move {
@@ -238,11 +243,13 @@ fn kv_contact(w: Option<&Arc<dyn Worker>>, g: Option<&Arc<AtomicU64>>, r: &ArcSw
             if let Ok(Ok(Some(c))) = tokio::time::timeout(d, w.engine_connection()).await {
                 let had = w.engine_connection_if_initialized().is_some();
                 let ep = w.runtime_state().map(|s| s.contact_epoch());
-                let res = tokio::time::timeout(d, c.get_loads()).await;
+                let res = tokio::time::timeout(d, c.probe_primary_loads()).await;
                 let cur = w.engine_connection_if_initialized();
                 match (had && cur.is_none_or(|x| !Arc::ptr_eq(&x, &c)), res) {
-                    (false, Ok(Ok(_))) => on_contact(&w),
-                    (false, Ok(Err(e))) if is_connection_code(e.code()) => on_probe_failed(&w, ep),
+                    (false, Ok(Some(Ok(_)))) => on_contact(&w),
+                    (false, Ok(Some(Err(e)))) if is_connection_code(e.code()) => {
+                        on_probe_failed(&w, ep);
+                    }
                     _ => {}
                 }
             }
@@ -939,9 +946,13 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if !isolated && liveness::is_connection_code(e.code()) {
-                    for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv subscribe");
+                if liveness::is_connection_code(e.code()) {
+                    if let Some(g) = g.as_ref() {
+                        probe_primaries(g, &sub.roster, true);
+                    } else {
+                        for member in sub.roster.load().all() {
+                            liveness::on_contact_failed(member, "kv subscribe");
+                        }
                     }
                 }
                 warn!(
@@ -1014,9 +1025,13 @@ impl Rounds {
                     backoff.reset();
                     return Round::Again;
                 }
-                if !isolated && liveness::is_connection_code(e.code()) {
-                    for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv stream");
+                if liveness::is_connection_code(e.code()) {
+                    if let Some(g) = g.as_ref() {
+                        probe_primaries(g, &sub.roster, true);
+                    } else {
+                        for member in sub.roster.load().all() {
+                            liveness::on_contact_failed(member, "kv stream");
+                        }
                     }
                 }
                 warn!(
@@ -6311,5 +6326,190 @@ mod tests {
             panic!("expected Ok batch");
         };
         assert_eq!((received_at, sent_by), (untracked_at, untracked_at));
+    }
+
+    #[tokio::test]
+    async fn isolated_unavailable_triggers_primary_get_loads_check_for_dead_engine() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            connection::engine::{AdminAnswer, HealthAnswer},
+            worker::{ProfileOptions, WorkerLoadResponse},
+        };
+
+        #[derive(Debug)]
+        struct EngineDownConn {
+            loads_calls: Arc<AtomicUsize>,
+            loads_fail: bool,
+            script: Mutex<Option<Script>>,
+        }
+
+        #[async_trait::async_trait]
+        impl EngineConnection for EngineDownConn {
+            fn carries_admin_calls(&self) -> bool {
+                false
+            }
+            fn is_alive(&self) -> bool {
+                true
+            }
+            async fn health_answer(&self) -> Result<HealthAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
+                self.loads_calls.fetch_add(1, Ordering::AcqRel);
+                if self.loads_fail {
+                    Err(Status::unavailable("engine is not alive"))
+                } else {
+                    Ok(WorkerLoadResponse::default())
+                }
+            }
+            async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn stop_profile(&self) -> Result<AdminAnswer, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn model_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn server_labels(
+                &self,
+            ) -> Result<std::collections::HashMap<String, String>, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+                Ok(true)
+            }
+            async fn subscribe_kv_events(
+                &self,
+                start_seq: u64,
+            ) -> Result<tonic::Streaming<KvEventBatch>, Status> {
+                let script = self.script.lock().unwrap().take().expect("script");
+                ScriptedEngine::new(script)
+                    .subscribe_kv_events(start_seq)
+                    .await
+            }
+            async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
+                Err(Status::unimplemented("unscripted"))
+            }
+        }
+
+        let sink = Said::default();
+        let avail = parking_lot::Mutex::new(());
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+
+        // Both stream Unavailable and subscribe refusal Unavailable on a recently contacted
+        // isolated worker must probe primary GetLoads and arm transport_failure_pending when the
+        // engine is dead.
+        for (url, script) in [
+            (
+                "grpc://iso-engine-down-stream.invalid:50051",
+                Script::Stream(vec![Err(Status::unavailable("engine is not alive"))]),
+            ),
+            (
+                "grpc://iso-engine-down-refuse.invalid:50051",
+                Script::Refuse(Status::unavailable("engine is not alive")),
+            ),
+        ] {
+            let loads_calls = Arc::new(AtomicUsize::new(0));
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Vllm)
+                    .health_config(no_health_check())
+                    .engine_connection(EngineDownConn {
+                        loads_calls: Arc::clone(&loads_calls),
+                        loads_fail: true,
+                        script: Mutex::new(Some(script)),
+                    })
+                    .build(),
+            );
+            let rt = worker.runtime_state().unwrap();
+            liveness::on_contact(&worker);
+            assert!(!rt.transport_failure_pending());
+
+            let sub = WorkerSubscription {
+                worker: &worker,
+                worker_url: worker.url(),
+                roster: EngineRoster::single_cell(&worker),
+                role: Role::Index {
+                    sink: &sink,
+                    id: 105,
+                },
+                model_id: "m",
+                load_sink: None,
+                wake: None,
+                avail: &avail,
+            };
+            let mut backoff = Backoff::new();
+            assert!(matches!(
+                Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+                Round::Backoff
+            ));
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !rt.transport_failure_pending() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{url}: isolated Unavailable must trigger primary GetLoads and arm transport_failure_pending")
+            });
+            assert!(loads_calls.load(Ordering::Acquire) >= 1);
+        }
+
+        // Converse: when primary GetLoads succeeds, a sibling-only Unavailable leaves liveness clean.
+        let loads_calls = Arc::new(AtomicUsize::new(0));
+        let healthy: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://iso-sibling-only-err.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Vllm)
+                .health_config(no_health_check())
+                .engine_connection(EngineDownConn {
+                    loads_calls: Arc::clone(&loads_calls),
+                    loads_fail: false,
+                    script: Mutex::new(Some(Script::Stream(vec![Err(Status::unavailable(
+                        "sibling reset",
+                    ))]))),
+                })
+                .build(),
+        );
+        let rt = healthy.runtime_state().unwrap();
+        liveness::on_contact(&healthy);
+        let sub = WorkerSubscription {
+            worker: &healthy,
+            worker_url: healthy.url(),
+            roster: EngineRoster::single_cell(&healthy),
+            role: Role::Index {
+                sink: &sink,
+                id: 106,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let mut backoff = Backoff::new();
+        assert!(matches!(
+            Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await,
+            Round::Backoff
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while loads_calls.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("healthy primary check ran");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!rt.transport_failure_pending());
+        assert_eq!(healthy.stall_reason(), None);
     }
 }

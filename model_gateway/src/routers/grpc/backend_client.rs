@@ -389,6 +389,13 @@ impl EngineConnection for BackendClient {
         }
     }
 
+    async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, tonic::Status>> {
+        match self {
+            Self::Grpc(client) => client.probe_primary_loads().await,
+            Self::Zmq(_) => Some(self.get_loads().await),
+        }
+    }
+
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
         let (success, message) = match self {
             Self::Grpc(client) => {
@@ -763,6 +770,10 @@ impl EngineConnection for Fronted {
 
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
         self.front.get_loads().await
+    }
+
+    async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, tonic::Status>> {
+        self.front.probe_primary_loads().await
     }
 
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
@@ -1792,6 +1803,11 @@ mod tests {
             NoEngine.get_loads().await
         }
 
+        async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, tonic::Status>> {
+            self.tell("probe_primary_loads");
+            Some(NoEngine.get_loads().await)
+        }
+
         async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status> {
             self.tell("flush_cache");
             NoEngine.flush_cache(timeout_s).await
@@ -1866,6 +1882,7 @@ mod tests {
         fronted.health_answer().await.ok();
         fronted.health_check().await.ok();
         fronted.get_loads().await.ok();
+        fronted.probe_primary_loads().await;
         fronted.flush_cache(1.0).await.ok();
         fronted.start_profile(&ProfileOptions::default()).await.ok();
         fronted.stop_profile().await.ok();
@@ -1884,6 +1901,7 @@ mod tests {
                 "health_answer",
                 "health_check",
                 "get_loads",
+                "probe_primary_loads",
                 "flush_cache",
                 "start_profile",
                 "stop_profile",

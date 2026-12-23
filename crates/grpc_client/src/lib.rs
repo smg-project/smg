@@ -179,6 +179,14 @@ macro_rules! impl_subscribe_kv_events {
         pub async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
             self.channel.prepare_sibling().await
         }
+        /// Run a primary probe and discard (`None`) completions from superseded HTTP/2 connections.
+        pub async fn probe_primary_transport<F, Fut, T, E>(&self, f: F) -> Option<Result<T, E>>
+        where
+            F: FnOnce() -> Fut,
+            Fut: std::future::Future<Output = Result<T, E>>,
+        {
+            self.channel.same_primary_transport(f).await
+        }
         /// Subscribe to KV cache events from the backend.
         pub async fn subscribe_kv_events(
             &self,

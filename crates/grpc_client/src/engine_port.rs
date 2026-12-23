@@ -251,6 +251,11 @@ impl EngineConnection for SglangSchedulerClient {
         Ok(self.get_loads(load_sections()).await?.into())
     }
 
+    async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, Status>> {
+        self.probe_primary_transport(|| async { Ok(self.get_loads(load_sections()).await?.into()) })
+            .await
+    }
+
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, Status> {
         Ok(flushed(self.flush_cache(timeout_s).await?))
     }
@@ -309,6 +314,11 @@ impl EngineConnection for VllmEngineClient {
         Ok(self.get_loads(load_sections()).await?.into())
     }
 
+    async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, Status>> {
+        self.probe_primary_transport(|| async { Ok(self.get_loads(load_sections()).await?.into()) })
+            .await
+    }
+
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, Status> {
         Ok(flushed(self.flush_cache(timeout_s).await?))
     }
@@ -365,6 +375,11 @@ impl EngineConnection for TrtllmServiceClient {
 
     async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
         Ok(self.get_loads(load_sections()).await?.into())
+    }
+
+    async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, Status>> {
+        self.probe_primary_transport(|| async { Ok(self.get_loads(load_sections()).await?.into()) })
+            .await
     }
 
     async fn flush_cache(&self, _timeout_s: f32) -> Result<AdminAnswer, Status> {
@@ -475,6 +490,11 @@ impl EngineConnection for TokenSpeedSchedulerClient {
 
     async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
         Ok(self.get_loads(load_sections()).await?.into())
+    }
+
+    async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, Status>> {
+        self.probe_primary_transport(|| async { Ok(self.get_loads(load_sections()).await?.into()) })
+            .await
     }
 
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, Status> {

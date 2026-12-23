@@ -2725,3 +2725,272 @@ async fn previous_publisher_stall_clears_when_vip_replaces_with_poll_only_publis
     monitor.stop().await;
     let _ = stop_tx.send(());
 }
+
+#[cfg(feature = "engine-port")]
+#[tokio::test]
+async fn draining_primary_recovery_probe_discarded_after_in_place_h2_redial() {
+    use smg_grpc_client::engine_port::GrpcConnector;
+    use smg_worker::{
+        connection::engine::NoConnector,
+        identity::{basic::Worker, builder::BasicWorkerBuilder},
+        kv_events::{
+            port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+            KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+        },
+        runtime::StallReason,
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+    use tonic::codegen::http::HeaderMap;
+
+    struct CountingSink {
+        admitted: AtomicUsize,
+    }
+    impl KvEventSink for CountingSink {
+        type Batch = common::KvEventBatch;
+        type Id = usize;
+        fn admit(&self, _: usize, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+            self.admitted.fetch_add(1, Ordering::AcqRel);
+            BatchOutcome::Applied
+        }
+        fn reconnected(&self, _: usize) {}
+        fn resync(&self, _: usize, _: Option<u16>, _: ResyncReason) {}
+        fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
+            None
+        }
+        fn removed(&self, _: usize) {}
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn set_block_size(&self, _: &str, _: u32) {}
+    }
+    struct Host(Arc<CountingSink>);
+    impl KvEventHost for Host {
+        type Sink = CountingSink;
+        type Ticket = ();
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+        fn open(&self, (): (), _: &Arc<dyn Worker>, _: &str) -> Option<KvEventFeed<Self::Sink>> {
+            Some((Arc::clone(&self.0), 1))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (probe_entered_tx, probe_entered_rx) = oneshot::channel::<()>();
+    let (release_draining_tx, release_draining_rx) = oneshot::channel::<()>();
+    let (draining_sent_tx, draining_sent_rx) = oneshot::channel::<()>();
+    let probe_entered = Arc::new(Mutex::new(Some(probe_entered_tx)));
+    let release_draining = Arc::new(Mutex::new(Some(release_draining_rx)));
+    let draining_sent = Arc::new(Mutex::new(Some(draining_sent_tx)));
+
+    let encode_grpc = |bytes: &[u8]| {
+        let mut out = Vec::with_capacity(5 + bytes.len());
+        out.push(0);
+        out.extend_from_slice(&(u32::try_from(bytes.len()).expect("len")).to_be_bytes());
+        out.extend_from_slice(bytes);
+        tonic::codegen::Bytes::from(out)
+    };
+    let ok_health_body = {
+        use prost::Message as _;
+        let mut buf = Vec::new();
+        vllm_proto::HealthCheckResponse {
+            healthy: true,
+            message: "ok".to_owned(),
+        }
+        .encode(&mut buf)
+        .expect("encode health");
+        encode_grpc(&buf)
+    };
+    let ok_batch_body = {
+        use prost::Message as _;
+        let mut buf = Vec::new();
+        common::KvEventBatch {
+            sequence_number: 1,
+            load: Some(common::EngineLoad {
+                running_requests: 1,
+                waiting_requests: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode(&mut buf)
+        .expect("encode batch");
+        encode_grpc(&buf)
+    };
+
+    #[expect(clippy::disallowed_methods, reason = "test h2 draining server")]
+    let server_task = tokio::spawn(async move {
+        let mut conn_idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            conn_idx += 1;
+            let probe_entered = Arc::clone(&probe_entered);
+            let release_draining = Arc::clone(&release_draining);
+            let draining_sent = Arc::clone(&draining_sent);
+            let ok_health_body = ok_health_body.clone();
+            let ok_batch_body = ok_batch_body.clone();
+            #[expect(clippy::disallowed_methods, reason = "test h2 conn")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    let path = req.uri().path().to_owned();
+                    if path == "/grpc.health.v1.Health/Check" {
+                        let reply = HttpResponse::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header(INSTANCE_ID_METADATA_KEY, "pod-a")
+                            .header("grpc-status", "0")
+                            .body(())
+                            .expect("health reply");
+                        let _ = respond.send_response(reply, true);
+                    } else if path.ends_with("/HealthCheck") {
+                        let reply = HttpResponse::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("healthcheck reply");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(ok_health_body.clone(), false);
+                            let mut trailers = HeaderMap::new();
+                            trailers.insert("grpc-status", "0".parse().expect("status"));
+                            let _ = send.send_trailers(trailers);
+                        }
+                    } else if path.ends_with("/SubscribeKvEvents") {
+                        let reply = HttpResponse::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("sub reply");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(ok_batch_body.clone(), false);
+                            #[expect(clippy::disallowed_methods, reason = "hold open kv stream")]
+                            tokio::spawn(async move {
+                                let _keep = send;
+                                std::future::pending::<()>().await;
+                            });
+                        }
+                    } else if path.ends_with("/GetLoads") && conn_idx == 1 {
+                        // Send GOAWAY on primary conn 1 so the same EngineConnection Arc redials
+                        // onto conn 3 while this GetLoads stays open and later fails Unavailable.
+                        h2.graceful_shutdown();
+                        if let Some(tx) = probe_entered
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        let release = release_draining
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .take();
+                        let sent = Arc::clone(&draining_sent);
+                        #[expect(clippy::disallowed_methods, reason = "hold draining get_loads")]
+                        tokio::spawn(async move {
+                            if let Some(rx) = release {
+                                let _ = rx.await;
+                            }
+                            let reply = HttpResponse::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "14")
+                                .header("grpc-message", "draining h2 connection")
+                                .body(())
+                                .expect("unavailable reply");
+                            let _ = respond.send_response(reply, true);
+                            if let Some(tx) =
+                                sent.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                let _ = tx.send(());
+                            }
+                        });
+                    } else {
+                        let reply = HttpResponse::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "12")
+                            .body(())
+                            .expect("unimpl");
+                        let _ = respond.send_response(reply, true);
+                    }
+                }
+            });
+        }
+    });
+
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new(format!("grpc://{addr}"))
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .engine_connector(Arc::new(GrpcConnector))
+            .build(),
+    );
+    let runtime = worker.runtime_state().expect("runtime");
+    let conn = worker
+        .engine_connection()
+        .await
+        .expect("connect")
+        .expect("grpc conn");
+    // Open primary conn 1 first via HealthCheck.
+    assert!(conn.health_answer().await.expect("conn 1 health").healthy);
+    // Mark worker Unreachable without TRANSPORT_FAILED_BIT so kv_contact runs GetLoads on conn 1
+    // and we can observe whether draining conn 1's Unavailable re-arms transport_failure_pending.
+    worker.set_stall(Some(StallReason::Unreachable));
+    assert!(!runtime.transport_failure_pending());
+
+    let sink = Arc::new(CountingSink {
+        admitted: AtomicUsize::new(0),
+    });
+    let collector = KvEventCollector::new(Arc::new(Host(Arc::clone(&sink))));
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(5), probe_entered_rx)
+        .await
+        .expect("recovery GetLoads entered draining primary conn 1")
+        .expect("entered");
+
+    // Redial a fresh healthy primary H2 connection (conn 3) inside the SAME EngineConnection Arc
+    // without calling liveness::on_contact (so contact_epoch is unchanged).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if conn.health_answer().await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("in-place H2 redial on same EngineConnection Arc");
+    let current = worker
+        .engine_connection_if_initialized()
+        .expect("cached conn");
+    assert!(
+        Arc::ptr_eq(&conn, &current),
+        "gRPC redial keeps the same EngineConnection Arc"
+    );
+    assert!(!runtime.transport_failure_pending());
+
+    // Release draining conn 1's Unavailable completion; because the primary transport generation
+    // already moved to conn 3, this stale completion must be discarded without re-arming failure.
+    let _ = release_draining_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), draining_sent_rx)
+        .await
+        .expect("draining reply sent")
+        .expect("sent");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    assert!(
+        !runtime.transport_failure_pending(),
+        "stale Unavailable from draining H2 connection after in-place redial must not re-arm transport_failure_pending"
+    );
+
+    collector.stop().await;
+    server_task.abort();
+}

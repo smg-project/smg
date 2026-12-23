@@ -3428,6 +3428,140 @@ async fn pending_sibling_call_refuses_unverified_redial_after_primary_redials() 
     );
 }
 
+#[tokio::test]
+async fn pending_sibling_call_rejects_reverified_new_primary_generation() {
+    let peer = OkPeer::start("127.0.0.1:0").await;
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&peer.url, DEFAULT_CONNECT_TIMEOUT, &dial).expect("channel");
+    assert!(primary.prepare_sibling().await.expect("prepare gen 1"));
+    let mut stale_sibling = primary
+        .kv_channel(Some(true))
+        .await
+        .expect("verified sibling on gen 1");
+
+    // Primary redials behind the same address, then another subscriber re-verifies a fresh
+    // sibling so mode returns to Verified with a live sibling socket on generation 2.
+    peer.connections
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(0)
+        .abort();
+    primary
+        .shared
+        .live()
+        .expect("live primary")
+        .end
+        .closed
+        .store(true, Ordering::Release);
+    if call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .is_err()
+    {
+        call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+            .await
+            .expect("primary redials");
+    }
+    assert!(primary.prepare_sibling().await.expect("re-verify gen 2"));
+
+    // The pending sibling handle from generation 1 must be rejected even though generation 2 is
+    // now Verified with a live sibling socket.
+    let res = call(
+        &mut stale_sibling,
+        request("/s/SubscribeKvEvents", tonic::body::Body::empty()),
+    )
+    .await;
+    assert!(
+        res.is_err(),
+        "stale generation-1 sibling handle must fail so caller retries preparation: {res:?}"
+    );
+}
+
+#[tokio::test]
+async fn prepare_sibling_reports_out_of_range_on_instance_change_even_when_sibling_refused() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let handles: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let handles_srv = Arc::clone(&handles);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test VIP server that refuses sibling on pod B"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            // Conn 1-2: pod-a (primary + sibling). Conn 3: pod-b primary. Conn 4+: refused.
+            if idx >= 4 {
+                drop(io);
+                continue;
+            }
+            let id = if idx <= 2 { "pod-a" } else { "pod-b" };
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            let h = tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+            });
+            handles_srv
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(h);
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    assert!(primary.prepare_sibling().await.expect("prepare pod-a"));
+
+    // Cut pod-a primary so the next primary call redials onto pod-b (conn 3).
+    handles
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(0)
+        .abort();
+    primary
+        .shared
+        .live()
+        .expect("live primary")
+        .end
+        .closed
+        .store(true, Ordering::Release);
+    if call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .is_err()
+    {
+        call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+            .await
+            .expect("primary redials to pod-b");
+    }
+
+    // Even though pod-b refuses sibling connections (conn 4+), prepare_sibling must still report
+    // OutOfRange for the instance change detected on primary so callers retire pod-a state.
+    let err = primary
+        .prepare_sibling()
+        .await
+        .expect_err("instance change must report OutOfRange");
+    assert_eq!(
+        err.code(),
+        tonic::Code::OutOfRange,
+        "sibling refusal must not mask primary instance change OutOfRange: {err:?}"
+    );
+    accept_task.abort();
+}
+
 struct StalledWriteIo {
     dropped: Arc<AtomicBool>,
 }

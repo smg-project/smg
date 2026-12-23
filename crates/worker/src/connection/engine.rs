@@ -151,6 +151,11 @@ pub trait EngineConnection: Any + Send + Sync {
     /// Read the engine's load report.
     async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status>;
 
+    /// Probe primary loads, returning `None` if completed on a superseded transport generation.
+    async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, tonic::Status>> {
+        Some(self.get_loads().await)
+    }
+
     /// Flush the engine's KV cache; `timeout_s` is the wait the engine is asked to honor.
     async fn flush_cache(&self, timeout_s: f32) -> Result<AdminAnswer, tonic::Status>;
 

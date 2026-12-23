@@ -271,6 +271,16 @@ impl GrpcClient {
             Self::Mlx(_) => Ok(false),
         }
     }
+
+    pub async fn probe_primary_loads(&self) -> Option<Result<WorkerLoadResponse, tonic::Status>> {
+        match self {
+            Self::Sglang(c) => c.probe_primary_transport(|| self.get_loads()).await,
+            Self::Vllm(c) => c.probe_primary_transport(|| self.get_loads()).await,
+            Self::Trtllm(c) => c.probe_primary_transport(|| self.get_loads()).await,
+            Self::TokenSpeed(c) => c.probe_primary_transport(|| self.get_loads()).await,
+            Self::Mlx(_) => Some(self.get_loads().await),
+        }
+    }
     /// Asks the servicer for load records before the first batch: the stream reader skips a
     /// `load_only` batch before any sequence check, so a worker's first request is judged like any
     /// later one.

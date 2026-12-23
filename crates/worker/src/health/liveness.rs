@@ -748,6 +748,9 @@ pub(crate) fn on_probe_failed(w: &Arc<dyn Worker>, ep: Option<u64>) {
         return on_contact_failed(w, "primary probe");
     };
     with_live_worker(&rt, w, true, |t| {
+        if !rt.queue_contact_failure_if_epoch(e) {
+            return;
+        }
         let (_l, u) = (rt.liveness_lock(), Some(StallReason::Unreachable));
         rt.note_contact_failure(thresholds().0, e)
             .inspect(|&p| finish_stall(t, Some(&rt), (p, u), "primary probe", true));
@@ -5681,5 +5684,66 @@ mod tests {
             50
         );
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ending_isolated_sibling_preserves_stale_clock_for_idle_worker() {
+        let stall = Duration::from_secs(2);
+        let wedge = Duration::from_secs(30);
+        let stale = Duration::from_secs(15);
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+        rt.note_load_record();
+        on_contact(&w);
+
+        // Idle worker: primary contact ages past stale while isolated sibling delivers a record.
+        tokio::time::advance(stale + Duration::from_secs(5)).await;
+        on_sibling_contact(&w);
+        assert!(rt.has_live_sibling(stale));
+
+        // Ending the isolated sibling marks it not live without erasing the freshness it just
+        // recorded, so the next sweep must not veto the healthy idle worker as Unreachable.
+        on_sibling_ended(&[Arc::clone(&w)], false);
+        assert!(!rt.has_live_sibling(stale));
+        sweep_with(&w, stall, wedge, stale);
+        assert_eq!(
+            w.stall_reason(),
+            None,
+            "ending an isolated sibling must not discard sibling freshness and veto an idle worker"
+        );
+
+        // Once the full stale window actually elapses with no further contact, records_stopped fires.
+        tokio::time::advance(stale).await;
+        sweep_with(&w, stall, wedge, stale);
+        assert_eq!(w.stall_reason(), Some(StallReason::Unreachable));
+    }
+
+    #[test]
+    fn older_health_probe_cannot_erase_newer_recovery_probe_failure() {
+        let w = worker();
+        let rt = w.runtime_state().unwrap();
+        rt.note_transport_failure();
+        w.set_stall(Some(StallReason::Unreachable));
+
+        // Immediate health probe succeeds and captures contact_failure_seq before awaiting PD
+        // engine-ID refresh.
+        let seq = contact_failure_seq(&w).expect("failure seq");
+        let contact_ms = now_ms();
+        let ep = rt.contact_epoch();
+
+        // A concurrent primary recovery GetLoads probe fails while the captured contact epoch
+        // still matches; it must atomically bump failure_seq so the older health probe is rejected.
+        on_probe_failed(&w, Some(ep));
+        on_probe_passed_if_seq(&w, Some((seq, contact_ms)));
+
+        assert_eq!(
+            w.stall_reason(),
+            Some(StallReason::Unreachable),
+            "older health probe completion must not clear Unreachable after a newer recovery probe failure"
+        );
+        assert!(
+            rt.transport_failure_pending(),
+            "older health probe completion must not clear transport_failure_pending after a newer recovery probe failure"
+        );
     }
 }
