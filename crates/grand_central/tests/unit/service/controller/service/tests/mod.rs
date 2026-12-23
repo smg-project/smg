@@ -28,7 +28,7 @@ use crate::{
             config::Scope,
             decision_slots::{tests as bed, DecideCounter, Job, TERM_MARK},
             gateways::tests::PATIENT,
-            policy::generations::{tests::LEAST_LOAD, Format, Unanswered},
+            policy::generations::{tests::LEAST_LOAD, Format},
             principal::{
                 gateway_id,
                 tests::{stating, told, NO_PRINCIPAL},
@@ -1202,23 +1202,24 @@ async fn a_take_that_started_no_term_serves_no_spec_call() {
     control.shared.store.set_term(1);
     standing.send_replace(saw(IDENTITY, 1));
     let stands = control.shared.generations.standing();
-    let answers = [
+    let dry = control
+        .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
+        .await
+        .expect_err("refused");
+    assert_eq!(
+        (dry.code(), dry.message()),
+        (Code::Unavailable, super::NO_TERM_LED)
+    );
+    for write in [
         control
             .apply_policy_spec(apply(proto::ApplyMode::Enforce, RANDOM, "yaml", ""))
             .await,
         control
-            .apply_policy_spec(apply(proto::ApplyMode::DryRun, RANDOM, "yaml", ""))
-            .await,
-        control
             .rollback_policy_spec(from("operator-a", proto::RollbackRequest { generation: 1 }))
             .await,
-    ];
-    for answer in answers {
-        let refused = answer.expect_err("refused");
-        assert_eq!(
-            (refused.code(), refused.message()),
-            (Code::Unavailable, super::NO_TERM_LED)
-        );
+    ] {
+        let refused = write.expect_err("refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
     }
     assert_eq!(control.shared.generations.standing(), stands);
 }

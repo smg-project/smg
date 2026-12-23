@@ -4597,6 +4597,124 @@ async fn pushed_load_uses_queued_tokens_from_same_sample() {
 }
 
 #[tokio::test]
+async fn open_loads_only_stream_terminates_and_rank_load_clears_on_engine_death() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info(), None).await;
+    let _gen = h
+        .client
+        .generate(generate_request("ts-dead", false, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send(
+        &mut h.engine_out,
+        &batch("ts-dead", vec![10], 1, None, Some((2, 1, 10, 100))),
+    )
+    .await;
+    wait_until(|| {
+        h.server
+            .state
+            .rank_load(Some(0))
+            .is_some_and(|load| load.running_requests == 2)
+    })
+    .await;
+
+    let mut stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let initial = next_batch(&mut stream).await;
+    assert_eq!(initial.load.as_ref().map(|l| l.running_requests), Some(2));
+
+    h.engine_out
+        .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .expect("send dead sentinel");
+    wait_until(|| {
+        !h.server
+            .state
+            .shared
+            .engine()
+            .expect("engine set")
+            .is_alive()
+    })
+    .await;
+
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("tokenspeed loads_only resolves after terminal disconnect");
+    match next {
+        Err(status) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(status.message(), "engine is not alive");
+        }
+        other => panic!("tokenspeed loads_only must terminate with Unavailable, got {other:?}"),
+    }
+    assert!(h.server.state.rank_load_with_status(Some(0)).is_none());
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info(), None).await;
+    let _gen = h
+        .client
+        .generate(generate_request("ts-mid-loads", false, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send(
+        &mut h.engine_out,
+        &batch("ts-mid-loads", vec![10], 1, None, Some((2, 1, 10, 100))),
+    )
+    .await;
+    wait_until(|| {
+        h.server
+            .state
+            .rank_load(Some(0))
+            .is_some_and(|load| load.running_requests == 2)
+    })
+    .await;
+
+    let state = Arc::clone(&h.server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            h.engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| {
+                !h.server
+                    .state
+                    .shared
+                    .engine()
+                    .expect("engine set")
+                    .is_alive()
+            })
+            .await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
 async fn get_loads_never_mixes_counts_and_queued_tokens_across_concurrent_batches() {
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 

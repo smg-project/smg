@@ -11,6 +11,7 @@ use crate::{
         IpcNamespace, MockEngine,
     },
     protocol::{
+        cache_hits::{CacheHitSource, CacheHits},
         handshake::EngineCoreReadyResponse,
         kv_transfer::KvTransferStats,
         vllm::{
@@ -486,12 +487,13 @@ async fn scheduler_stats_surface_as_load_signal() {
     assert!(updated_at > received_at);
 }
 
-/// A load report and a transfer sample are kept under the index of an
-/// engine the client holds, never under an index no engine holds.
+/// A load report, a transfer sample and cache hits are kept under the index
+/// of an engine the client holds, never under an index no engine holds.
 #[tokio::test]
 async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
     let (client, mut engine, _ns) = connect().await;
     client.keep_kv_transfer();
+    client.keep_cache_hits();
     let mut stream = client
         .submit(EngineCoreRequest {
             request_id: "r".into(),
@@ -509,6 +511,9 @@ async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
         }),
         kv_transfer: Some(Box::new(
             KvTransferStats::default().with_samples("transfer_duration", vec![0.1]),
+        )),
+        cache_hits: Some(Box::new(
+            CacheHits::default().with(CacheHitSource::Device, running),
         )),
         ..Default::default()
     };
@@ -544,6 +549,10 @@ async fn a_report_under_an_index_no_engine_holds_is_not_kept() {
         .map(|(engine_index, _)| engine_index)
         .collect();
     assert_eq!(taken, [0]);
+    assert_eq!(
+        client.take_cache_hits(),
+        [(0, CacheHits::default().with(CacheHitSource::Device, 3))]
+    );
 }
 
 /// A load reader that handed the client a signal is told of every write it
@@ -1028,8 +1037,21 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
     notice.abort_immediately = true;
     assert!(!VllmProtocol::retains_kv_on_abort(&notice));
     client.inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
-    assert_eq!(report(0, None, 0.5).active_kv_usage, None);
-    assert!(client.inner.routing.lock().ranks.is_empty());
+    dispatcher.route_batch(
+        EngineBatch {
+            load: Some(EngineLoad {
+                num_running: 0,
+                kv_cache_usage: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert_eq!(client.engine_load(0), None);
+    let routing = client.inner.routing.lock();
+    assert!(routing.ranks.is_empty());
+    assert!(routing.load.is_empty());
 }
 
 #[tokio::test]
@@ -5977,6 +5999,69 @@ async fn kv_transfer_samples_fold_for_a_taker_until_taken() {
     assert!(client.take_kv_transfer().is_empty(), "taken once");
 }
 
+#[tokio::test]
+async fn cache_hits_sum_for_a_taker_until_taken() {
+    let (client, mut engine, _ns) = connect().await;
+    let step = |running: u64, hits: Option<CacheHits>| {
+        EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: running,
+                ..Default::default()
+            }),
+            cache_hits: hits.map(Box::new),
+            ..Default::default()
+        })
+    };
+    async fn routed(client: &EngineCoreClient, running: u64) {
+        let deadline = Instant::now() + TIMEOUT;
+        while client.engine_load(0).map(|load| load.num_running) != Some(running) {
+            assert!(
+                Instant::now() < deadline,
+                "the step with {running} running never arrived"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let admitted = CacheHits::default()
+        .with(CacheHitSource::Device, 64)
+        .with(CacheHitSource::Host, 32);
+    // Nobody asked: the hits are not kept.
+    engine
+        .send_output(vec![Bytes::from(
+            encode_msgpack(&step(5, Some(admitted))).unwrap(),
+        )])
+        .await
+        .unwrap();
+    routed(&client, 5).await;
+    assert!(
+        client.take_cache_hits().is_empty(),
+        "without a taker nothing is kept"
+    );
+    // A taker asked: the hits sum until taken, once.
+    client.keep_cache_hits();
+    let disk = CacheHits::default().with(CacheHitSource::Disk, 16);
+    for outputs in [step(6, Some(admitted)), step(7, None), step(8, Some(disk))] {
+        engine
+            .send_output(vec![Bytes::from(encode_msgpack(&outputs).unwrap())])
+            .await
+            .unwrap();
+    }
+    routed(&client, 8).await;
+    let taken = client.take_cache_hits();
+    assert_eq!(
+        taken,
+        vec![(
+            0,
+            CacheHits::default()
+                .with(CacheHitSource::Device, 64)
+                .with(CacheHitSource::Host, 32)
+                .with(CacheHitSource::Disk, 16)
+        )]
+    );
+    assert!(client.take_cache_hits().is_empty(), "taken once");
+}
+
 /// Reservation is atomic at the boundary, and overflow cannot wrap usage.
 #[test]
 fn retained_input_rejects_exhaustion_and_overflow() {
@@ -6302,6 +6387,52 @@ async fn engine_load_sample_idle_until_uses_tokio_clock() {
             .age,
         Duration::from_millis(75)
     );
+}
+
+#[tokio::test]
+async fn terminal_disconnect_clears_cached_loads() {
+    use crate::ENGINE_CORE_DEAD_SENTINEL;
+
+    let (client, mut engine, _ns) = connect().await;
+    let stats = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 3,
+            num_waiting_reqs: 1,
+            kv_cache_usage: 0.5,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&stats).unwrap())])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while client.engine_load(0).is_none() {
+        assert!(Instant::now() < deadline, "load snapshot recorded");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_some());
+
+    engine
+        .send_output(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while client.is_alive() {
+        assert!(Instant::now() < deadline, "client closes");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(client.engine_load(0).is_none());
+    assert!(client.engine_load_observation(0).is_none());
+    assert!(client.engine_load_observations().is_empty());
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_none());
 }
 
 #[tokio::test]

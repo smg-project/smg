@@ -1436,7 +1436,9 @@ mod in_process {
 
     #[test]
     fn publishing_with_a_routing_summary_allocates_nothing() {
-        use smg_grand_central::engine::PublishedList;
+        use smg_grand_central::engine::{FixedFacts, PublishedList};
+        #[cfg(feature = "follower")]
+        use smg_worker::registry::PoolMemberIndex;
         use smg_worker::runtime::PoolRoutingSummary;
 
         for n in [8, 64, 512] {
@@ -1444,10 +1446,45 @@ mod in_process {
                 .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
                 .collect();
             let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
-            let (list, calls) =
-                allocations_during(|| PublishedList::with_summary(workers, Some(summary)));
+            let (list, calls) = allocations_during(|| {
+                PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)))
+            });
             assert_eq!(calls, 0, "publishing {n} workers");
             assert_eq!(list.workers().len(), n);
+
+            let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+            let (stated, calls) = allocations_during(|| {
+                PublishedList::stating_with_summary(
+                    Arc::clone(&workers),
+                    facts,
+                    Some(Arc::clone(&summary)),
+                )
+            });
+            assert_eq!(calls, 0, "publishing stated {n} workers");
+            assert_eq!(stated.workers().len(), n);
+
+            #[cfg(feature = "follower")]
+            {
+                let index = PoolMemberIndex::from_workers(&workers);
+                let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+                let (indexed, calls) = allocations_during(|| {
+                    PublishedList::stating_with_summary(workers, facts, Some(summary))
+                        .with_member_index(Some(index))
+                });
+                assert_eq!(calls, 0, "publishing stated {n} workers with member index");
+                assert_eq!(indexed.workers().len(), n);
+                let (pos, pos_calls) = allocations_during(|| {
+                    indexed
+                        .member_index()
+                        .expect("member index")
+                        .position_of(indexed.workers(), &indexed.workers()[n - 1])
+                });
+                assert_eq!(pos, Some(n - 1));
+                assert_eq!(
+                    pos_calls, 0,
+                    "first position_of on {n} indexed workers allocates nothing"
+                );
+            }
         }
     }
 

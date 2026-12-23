@@ -32,9 +32,7 @@ use super::{
     hello_pages::{self, Asserted, KeysRead, Pages, Pinned, RestoreCounts},
     lifecycle::{self, OwnFailed},
     metrics::Metrics,
-    policy::generations::{
-        Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING, WRITES_WAITING,
-    },
+    policy::generations::{Format, Generations, SpecRejected, Unanswered, DRY_RUNS_WAITING},
     principal::{self, names_a_standby, Layer, Principal, ReplicaIdentity},
     replication::{
         election::{
@@ -57,7 +55,7 @@ use super::{
 };
 use crate::{
     document::{
-        operator::{DryRun, EnforceOutcome, EnforceRefused, NeedsRow},
+        operator::{EnforceRefused, NeedsRow},
         spec::Digest,
     },
     engine::{explain::DecisionRecord, framework::Engine, in_process::Turned, view::WorkerId},
@@ -83,8 +81,6 @@ const NO_TERM_LED: &str =
 
 const TAKE_OVER: &str =
     "this replica's store leads a later term than this call was admitted under: retry";
-
-const LEAD_ENDED: &str = "this replica's lead ended under this call and nothing was entered: retry";
 
 const NOT_SYNCED: &str = "this replica does not lead and is not synced with a leader's log";
 
@@ -1025,17 +1021,6 @@ fn explained(
     answer
 }
 
-fn read_only(generations: &Generations) -> proto::ApplyResult {
-    let (generation, digest) = generations.standing();
-    proto::ApplyResult {
-        accepted: false,
-        generation,
-        digest: digest.map(|digest| digest.to_string()).unwrap_or_default(),
-        read_only: true,
-        ..proto::ApplyResult::default()
-    }
-}
-
 fn verdict(
     (standing, standing_digest): (u64, Option<Digest>),
     outcome: Result<(u64, Digest), SpecRejected>,
@@ -1077,11 +1062,6 @@ fn unanswered(unanswered: Unanswered) -> Status {
             "{DRY_RUNS_WAITING} dry runs wait their turn: ask again later"
         )),
         Unanswered::Unended(join) => Status::internal(format!("the dry run did not end: {join}")),
-        Unanswered::Waiting => Status::resource_exhausted(format!(
-            "{WRITES_WAITING} applies wait their turn: ask again later"
-        )),
-        Unanswered::Unwritten(join) => Status::internal(format!("the apply did not end: {join}")),
-        Unanswered::Unled => Status::unavailable(LEAD_ENDED),
         Unanswered::Manager(EnforceRefused::NotHeld(not_held)) => {
             Status::not_found(not_held.to_string())
         }
@@ -1296,21 +1276,19 @@ impl GrandCentral for Service {
             return self.sourceless(Call::ApplyPolicySpec, &request);
         }
         self.admit(Call::ApplyPolicySpec, &request)?;
-        self.leading(Instant::now())?;
         let apply = request.into_inner();
-        let mode = match proto::ApplyMode::try_from(apply.mode) {
-            Ok(proto::ApplyMode::DryRun) => proto::ApplyMode::DryRun,
-            Ok(proto::ApplyMode::Audit) if generations.takes_audits() => proto::ApplyMode::Audit,
-            Ok(proto::ApplyMode::Enforce) if generations.writable() => proto::ApplyMode::Enforce,
+        match proto::ApplyMode::try_from(apply.mode) {
+            Ok(proto::ApplyMode::DryRun) => {}
             Ok(proto::ApplyMode::Enforce | proto::ApplyMode::Audit) => {
-                return Ok(Response::new(read_only(generations)));
-            }
-            Ok(proto::ApplyMode::Unspecified) | Err(_) => {
-                return Err(Status::invalid_argument(
-                    "mode: a write states its mode, enforce, audit or dry-run",
+                return Err(Status::unimplemented(
+                    "mode: only APPLY_MODE_DRY_RUN is supported; edit --spec-file to change the policy spec",
                 ));
             }
-        };
+            Ok(proto::ApplyMode::Unspecified) | Err(_) => {
+                return Err(Status::invalid_argument("mode: state APPLY_MODE_DRY_RUN"));
+            }
+        }
+        self.leading(Instant::now())?;
         let Some(format) = Format::named(&apply.format) else {
             // A form no one names takes no pass and no turn: the guard, then the form.
             generations
@@ -1320,31 +1298,11 @@ impl GrandCentral for Service {
         };
         // The guard is the door's to read, behind the turn its pass waits.
         let (expected, document) = (apply.expected_digest, apply.document);
-        let answer = if mode == proto::ApplyMode::DryRun {
-            let DryRun {
-                standing,
-                would_run,
-                needs,
-            } = generations
-                .dry_run_in_turn(expected, document, format)
-                .await
-                .map_err(unanswered)?;
-            verdict(standing, would_run, needs, !generations.writable())
-        } else {
-            let written = if mode == proto::ApplyMode::Audit {
-                generations.audit_in_turn(expected, document, format).await
-            } else {
-                generations
-                    .enforce_in_turn(expected, document, format)
-                    .await
-            };
-            let EnforceOutcome {
-                standing,
-                ran,
-                needs,
-            } = written.map_err(unanswered)?;
-            verdict(standing, ran, needs, !generations.writable())
-        };
+        let dry = generations
+            .dry_run_in_turn(expected, document, format)
+            .await
+            .map_err(unanswered)?;
+        let answer = verdict(dry.standing, dry.would_run, dry.needs, true);
         Ok(Response::new(answer))
     }
 
@@ -1367,30 +1325,10 @@ impl GrandCentral for Service {
         &self,
         request: Request<proto::RollbackRequest>,
     ) -> Result<Response<proto::ApplyResult>, Status> {
-        let generations = &self.shared.generations;
-        if !generations.bound() {
-            return self.sourceless(Call::RollbackPolicySpec, &request);
-        }
         self.admit(Call::RollbackPolicySpec, &request)?;
-        self.leading(Instant::now())?;
-        if !generations.writable() {
-            return Ok(Response::new(read_only(generations)));
-        }
-        let wanted = request.get_ref().generation;
-        if wanted == 0 {
-            return Err(Status::invalid_argument(
-                "generation: a rollback names a generation on file",
-            ));
-        }
-        let EnforceOutcome {
-            standing,
-            ran,
-            needs,
-        } = generations
-            .roll_back_in_turn(wanted)
-            .await
-            .map_err(unanswered)?;
-        Ok(Response::new(verdict(standing, ran, needs, false)))
+        Err(Status::unimplemented(
+            "RollbackPolicySpec is not supported; edit --spec-file to change the policy spec",
+        ))
     }
 
     /// No principal is read, since the answer tells a caller where to go before it holds a session.

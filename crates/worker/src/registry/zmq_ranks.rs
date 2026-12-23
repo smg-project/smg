@@ -304,7 +304,7 @@ mod tests {
         use std::time::Duration;
 
         let (registry, id, source) = pending_group();
-        let (reached_rx, resume_tx) = registry.arm_after_removal_publish_pause();
+        let (reached_rx, resume_tx) = registry.arm_before_secondary_deindex_pause();
 
         let ranks = std::thread::scope(|scope| {
             let expand = scope
