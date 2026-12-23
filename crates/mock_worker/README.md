@@ -489,8 +489,8 @@ prefill point table; malformed entries fail loudly instead of being ignored),
 interpolated linearly by the same rule as prefill (the first value below the
 first point, linear between points, and the last segment's slope clamped to at
 least zero beyond the last point) — when present it replaces the utilisation
-polynomial and makes that polynomial optional (the `calibrate` binary does not
-yet write this key); or, without the table, from
+polynomial and makes that polynomial optional (`calibrate --decode-batches`
+writes this key); or, without the table, from
 `decode_fit_vs_utilisation_ms` / `decode_ms` (`{"d","e","f"}` or `[d,e,f]`, ms
 over KV utilisation). A pass whose total modelled time (prefill, decode and
 shared-tier restore combined) is zero still takes the scheduler's 1 ms floor
@@ -1456,9 +1456,32 @@ refuses `0`. For a model whose first generated token is hidden (for example a
 reasoning parser dropping an opening `<think>`), pass `--answer-tokens 1` or
 `--chat-template-kwargs '{"enable_thinking":false}'`.
 
+With `--decode-batches <B1,B2,...>` (at least two distinct positive batch sizes)
+and `--decode-tokens <N>` (default `64`, minimum `4`), `calibrate` also measures
+the decode step time against batch size and writes `decode_table_vs_batch_ms`
+(omitting `decode_fit_vs_utilisation_ms` when the table is written; without
+`--decode-batches`, the decode sweep does not run and output is unchanged). For
+each batch size `b`, it runs `--repeats` waves of `b` concurrent streaming
+requests with unique 16-word prompts (no prefix hit) and `max_tokens` set to
+`--decode-tokens`, adding `repeats * sum(decode_batches)` requests in total.
+Each repeat takes the median inter-token interval strictly inside the overlap
+window where all `b` streams are decoding together (`[max(first_token),
+min(last_token)]`, requiring at least one complete interval per stream), scaling
+chunk gaps by `usage.completion_tokens / visible_chunks` so multi-token chunks
+report per-token time (falling back to one token per chunk with a stderr note
+when `usage` is absent), and takes the median across repeats. Because only
+differences between token timestamps on the same stream are used, constant
+client or network delay cancels out. Any batch size above the endpoint's running
+limit fails the overlap check and is left out with a stderr note rather than
+writing a point measured at lower concurrency; if fewer than two batch sizes
+survive (or fewer than two distinct prefill lengths were measured),
+`decode_table_vs_batch_ms` is omitted with a stderr note and the default decode
+polynomial is kept so the file still loads with `--timing fit:`.
+
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \
-  --lengths 128,512,1024,4096 --repeats 3 --out /tmp/calibration.json
+  --lengths 128,512,1024,4096 --decode-batches 1,2,4,8 --decode-tokens 64 \
+  --repeats 3 --out /tmp/calibration.json
 target/release/mock-worker --engine realistic --http-base-port 9001 --http-count 1 \
   --timing fit:/tmp/calibration.json
 ```
