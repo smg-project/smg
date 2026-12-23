@@ -451,8 +451,20 @@ impl EngineConnection for BackendClient {
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events_at(start_seq, 0).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         match self {
-            Self::Grpc(client) => client.subscribe_kv_events(start_seq).await,
+            Self::Grpc(client) => {
+                client
+                    .subscribe_kv_events_at(start_seq, publisher_incarnation)
+                    .await
+            }
             Self::Zmq(_) => Err(tonic::Status::unimplemented(
                 "SubscribeKvEvents not supported over ZMQ",
             )),
@@ -788,6 +800,16 @@ impl EngineConnection for Fronted {
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         self.front.subscribe_kv_events(start_seq).await
+    }
+
+    async fn subscribe_kv_events_at(
+        &self,
+        start_seq: u64,
+        publisher_incarnation: u64,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.front
+            .subscribe_kv_events_at(start_seq, publisher_incarnation)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {

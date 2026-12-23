@@ -8,11 +8,11 @@
 //! big-endian, msgpack batch]`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{hash_map::RandomState, BTreeMap, BTreeSet, VecDeque},
     future::poll_fn,
     ops::{Deref, DerefMut, RangeInclusive},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
     },
     task::Poll,
@@ -162,6 +162,8 @@ impl RelayConfig {
     }
 
     /// Build a relay config from a base publisher endpoint and contiguous rank count.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
     #[cfg(feature = "test-util")]
     pub fn for_publisher(endpoint: &str, replay: Option<&str>, topic: &str, ranks: u32) -> Self {
         Self::from_sources(rank_sources(endpoint, replay, ranks), topic)
@@ -187,6 +189,8 @@ impl RelayConfig {
     }
 
     /// Build a relay config from explicit per-rank publisher and replay sources.
+    /// `history_batches` and `history_bytes` default from `SMG_KV_EVENT_HISTORY_BATCHES` and
+    /// `SMG_KV_EVENT_HISTORY_BYTES`.
     #[cfg(feature = "test-util")]
     pub fn from_sources(sources: Vec<RankSource>, topic: &str) -> Self {
         Self::build_from_sources(sources, topic)
@@ -628,8 +632,10 @@ impl LoadSample {
         }
     }
 
-    /// Build an unmeasured placeholder load sample that accrues no queue age.
-    pub fn unmeasured(record: common::EngineLoad) -> Self {
+    /// Build an unmeasured placeholder load sample (`dp_rank_count = Some(0)`) that accrues no queue
+    /// age.
+    pub fn unmeasured(mut record: common::EngineLoad) -> Self {
+        record.dp_rank_count = Some(0);
         Self::new(record, None, None)
     }
 
@@ -1056,11 +1062,25 @@ impl PayloadDigest {
     }
 }
 
+fn next_incarnation(previous: u64) -> u64 {
+    use std::hash::BuildHasher;
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let id = RandomState::new().hash_one((seq, previous));
+        if id != 0 && id != previous {
+            return id;
+        }
+    }
+}
+
 #[derive(Default)]
 struct GlobalState {
     state: LiveState,
     /// Counts the publishers' restarts; a rank's sequences compare within one.
     generation: u64,
+    /// Non-zero publisher incarnation stamped on batches; changes on relay start or restart.
+    incarnation: u64,
     counts: RelayCounts,
     failed: Option<String>,
     subscribed: usize,
@@ -1192,7 +1212,10 @@ impl RelayCore {
             )))
         };
         Self {
-            global: CachePadded(parking_lot::Mutex::new(GlobalState::default())),
+            global: CachePadded(parking_lot::Mutex::new(GlobalState {
+                incarnation: next_incarnation(0),
+                ..Default::default()
+            })),
             ranks: (0..ranks).map(make).collect(),
             event_id: CachePadded(AtomicU64::new(0)),
         }
@@ -1227,6 +1250,7 @@ impl RelayCore {
         let mut global = self.global();
         let mut record = self.rank(index);
         global.generation += 1;
+        global.incarnation = next_incarnation(global.incarnation);
         let generation = global.generation;
         record.history.clear();
         record.cursor = None;
@@ -1467,9 +1491,29 @@ impl LoadSourceSlot {
         let at = tokio::time::Instant::now();
         let ok = self.source.set((source, at)).is_ok();
         if ok {
-            let _ = self.installed.send(());
+            self.installed.send_replace(());
         }
         ok
+    }
+}
+
+struct RevocableLoadSource(Arc<dyn LoadSource>, Arc<AtomicBool>);
+
+impl LoadSource for RevocableLoadSource {
+    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load(dp_rank))?
+    }
+
+    fn load_sample(&self, dp_rank: Option<i32>) -> Option<LoadSample> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_sample(dp_rank))?
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn note_engine_progress(&self) {
+        let _ = (!self.1.load(Ordering::Acquire)).then(|| self.0.note_engine_progress());
     }
 }
 
@@ -1482,6 +1526,7 @@ pub struct KvEventRelay {
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     prime_requests: Vec<Arc<Notify>>,
     load_source: Arc<LoadSourceSlot>,
+    load_revoked: Arc<AtomicBool>,
 }
 
 impl Drop for KvEventRelay {
@@ -1548,10 +1593,11 @@ impl KvEventRelay {
             tasks: Mutex::new(Vec::new()),
             prime_requests,
             load_source: Arc::new(LoadSourceSlot::new()),
+            load_revoked: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    #[cfg(not(feature = "test-util"))]
+    #[cfg(all(test, not(feature = "test-util")))]
     pub(crate) fn set_load_source(&self, source: Arc<dyn LoadSource>) {
         let _ = self.load_source.set(source);
     }
@@ -1560,6 +1606,20 @@ impl KvEventRelay {
     #[cfg(feature = "test-util")]
     pub fn set_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
         self.load_source.set(source)
+    }
+
+    pub(crate) fn bind_load_source(&self, source: Arc<dyn LoadSource>) -> bool {
+        let src = Arc::new(RevocableLoadSource(source, Arc::clone(&self.load_revoked)));
+        !self.load_revoked.load(Ordering::Acquire) && self.load_source.set(src)
+    }
+
+    pub(crate) fn revoke_load_source(&self) {
+        self.load_revoked.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_for_test(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.load_source.get()?.load(dp_rank)
     }
 
     pub(crate) fn for_publisher(
@@ -1584,6 +1644,10 @@ impl KvEventRelay {
 
     pub fn counts(&self) -> RelayCounts {
         self.shared.counts()
+    }
+
+    pub fn incarnation(&self) -> u64 {
+        self.shared.global().incarnation
     }
 
     #[cfg(test)]
@@ -1685,19 +1749,37 @@ impl KvEventRelay {
         }
         self.start();
         let cursor = request.start_sequence_number;
+        let requested_incarnation = request.publisher_incarnation;
         let records_before_first_batch = request.load_records_before_first_batch;
         let label = self.config.label();
         // Declared before the lock's guard, so dropped after it.
         let mut rejected_build = None;
-        let (rx, generation, serve) = {
+        let (rx, generation, incarnation, serve) = {
             let mut shared = self.shared.lock_all();
             if let Some(error) = &shared.failed {
                 return Err(relay_down(label, error));
+            }
+            if requested_incarnation != 0 && requested_incarnation != shared.incarnation {
+                shared.counts.out_of_range += 1;
+                let message = format!(
+                    "SubscribeKvEvents: publisher incarnation {requested_incarnation} does not \
+                     match current incarnation {} at {label}: the publisher restarted; \
+                     resubscribe from zero",
+                    shared.incarnation
+                );
+                info!(
+                    counts = ?shared.total_counts(),
+                    window = shared.window(),
+                    holes = shared.holes(),
+                    "{message}"
+                );
+                return Err(Status::out_of_range(message));
             }
             // Subscribed under the lock that relays: no batch lands between the history read below
             // and the live stream, and every later batch counts this receiver.
             let rx = self.live.subscribe();
             let generation = shared.generation;
+            let incarnation = shared.incarnation;
             let serve = if cursor == 0 {
                 if shared.complete_from_start() {
                     shared.counts.served_from_history += 1;
@@ -1836,7 +1918,7 @@ impl KvEventRelay {
                     }
                 }
             };
-            (rx, generation, serve)
+            (rx, generation, incarnation, serve)
         };
         let (replay, sent, snapshot) = match serve {
             Serve::History { batches, last_sent } => {
@@ -1876,6 +1958,7 @@ impl KvEventRelay {
             replay: replay.into(),
             rx,
             generation,
+            incarnation,
             sent,
             ranks: self
                 .config
@@ -2130,6 +2213,7 @@ struct Subscriber {
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
     generation: u64,
+    incarnation: u64,
     sent: BTreeMap<Option<i32>, u64>,
     ranks: Vec<i32>,
     shared: Arc<RelayCore>,
@@ -2187,6 +2271,7 @@ impl Subscriber {
         let (sampled_at, measured_at) = current.as_ref().map_or((None, None), |sample| {
             (sample.sampled_at, sample.measured_at)
         });
+        batch.publisher_incarnation = self.incarnation;
         batch.load = current.map(|sample| self.record(rank, sample.record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
         if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
@@ -2266,6 +2351,7 @@ impl Subscriber {
                 dp_rank: Some(rank),
                 snapshot: None,
                 load: Some(record),
+                publisher_incarnation: self.incarnation,
             };
             self.due.push_back((batch, sample.measured_at));
         }

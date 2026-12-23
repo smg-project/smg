@@ -25,10 +25,10 @@ use super::{
 use crate::{
     app_context::{
         worker_follower_tests::{
-            after_answer_wait, controller_config, counted_in, each_side_is_shadowed,
-            gateway_no_controller_answers, hold_controller, placed_without_controller,
-            proven_from_its_first_lead, shadowed_pair, shadows_in, side_shadows_in, tell_over,
-            until_one_waits, Refusal, ANSWER_WAIT_MS, SIDES,
+            after_answer_wait, controller_config, controller_shutdown, counted_in,
+            each_side_is_shadowed, gateway_no_controller_answers, hold_controller,
+            placed_without_controller, proven_from_its_first_lead, shadowed_pair, shadows_in,
+            side_shadows_in, tell_over, until_one_waits, Refusal, ANSWER_WAIT_MS, SIDES,
         },
         AppContext,
     },
@@ -154,9 +154,7 @@ async fn served_behind(document: PolicySpec, ahead: fn(&Controller)) -> Served {
                 bound.send(parts).is_ok(),
                 "the case waits for the controller"
             );
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
             served.await.expect("the controller stops clean");
         });
     });
@@ -1950,9 +1948,7 @@ async fn a_request_its_controller_holds_waits_past_the_bound(mode: WorkerSelecti
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2071,9 +2067,7 @@ async fn a_gateway_that_starts_again_gives_back_the_request_it_left(mode: Worker
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -2194,9 +2188,7 @@ async fn a_gateway_that_starts_again_gives_back_the_decode_a_sessions_rule_kept(
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateways = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
