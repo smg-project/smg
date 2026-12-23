@@ -92,13 +92,12 @@ fn block_of_invokes(
             excludes: vec![block.open.to_string(), bare.to_string()],
         };
         let calls = Tag::new(open, count.separated(invokes), count.end(block.close));
-        let calls = Grammar::Tag(calls);
-        let rest = if count.one {
-            Grammar::Optional(Box::new(calls))
+        let calls = Grammar::Sequence(vec![text.clone(), Grammar::Tag(calls)]);
+        if count.one {
+            Grammar::Or(vec![calls, text])
         } else {
-            Grammar::Star(Box::new(Grammar::Sequence(vec![calls, text.clone()])))
-        };
-        Grammar::Sequence(vec![text, rest])
+            Grammar::Sequence(vec![Grammar::Star(Box::new(calls)), text])
+        }
     } else {
         let mut outside = bare.map_or_else(Vec::new, |_| invokes.clone());
         outside.push(Tag::new(open, count.separated(invokes), block.close));
@@ -304,6 +303,7 @@ mod tests {
         format::Format,
         formats,
         grammar::{
+            AddedTokens,
             GrammarStart::{AfterReasoning, Unknown},
             Options,
         },
@@ -332,7 +332,7 @@ mod tests {
             (formats::deepseek_v4_1(), Some("<｜DSML｜ invoke name=\"")),
         ] {
             for one_call in [false, true] {
-                let payload = |at_least_one, reasoning_open, start| {
+                let grammar = |at_least_one, reasoning_open, start| {
                     let options = Options {
                         at_least_one,
                         reasoning_open,
@@ -340,8 +340,10 @@ mod tests {
                         start,
                         ..Options::default()
                     };
-                    let grammar = format.grammar_for(&tools, options).expect("a grammar");
-                    grammar.payload()["format"].take()
+                    format.grammar_for(&tools, options).expect("a grammar")
+                };
+                let payload = |at_least_one, reasoning_open, start| {
+                    grammar(at_least_one, reasoning_open, start).payload()["format"].take()
                 };
                 let owed = &payload(true, false, Unknown)["elements"];
                 let begin = owed[0]["value"].as_str().expect("the opener").trim_start();
@@ -370,12 +372,18 @@ mod tests {
                 }
                 if bare.is_some() {
                     let text = value!({"type": "any_text", "excludes": triggers});
-                    let rest = if one_call {
-                        value!({"type": "optional", "content": block})
+                    let calls = value!({"type": "sequence", "elements": [text, block]});
+                    expected = if one_call {
+                        value!({"type": "or", "elements": [calls, text]})
                     } else {
-                        value!({"type": "star", "content": {"type": "sequence", "elements": [block, text]}})
+                        value!({"type": "sequence", "elements": [{"type": "star", "content": calls}, text]})
                     };
-                    expected = value!({"type": "sequence", "elements": [text, rest]});
+                    let lark = grammar(false, true, Unknown)
+                        .to_lark(&AddedTokens::default())
+                        .expect("a Lark spelling");
+                    let opener = format!("{begin:?}");
+                    let mut lazy = lark.text.lines().filter(|line| line.contains("[lazy]"));
+                    assert!(lazy.any(|line| line.ends_with(&opener)), "{}", lark.text);
                 }
                 assert_eq!(payload(false, true, Unknown), expected, "{}", format.name());
             }
