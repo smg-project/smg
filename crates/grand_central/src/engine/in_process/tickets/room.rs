@@ -36,18 +36,14 @@ impl Room for LoadLimits {
         }
     }
 
-    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
-        let entries = self.entries();
-        let level = entries.level_of(band);
-        if entries.sizes(band) {
-            self.fits_checked(Under { part, level }, pools)
-        } else {
-            Some(Self::candidate(self, Under { part, level }))
+    fn try_band(&self, part: Part, pools: u8, band: i32, book: bool) -> Option<bool> {
+        let (sizes, level) = (self.entries().sizes(band), self.entries().level_of(band));
+        let part = Under { part, level };
+        if sizes && !self.fits_checked(part, pools)? {
+            return Some(false);
         }
-    }
-
-    fn sizing_turn(&self) -> u32 {
-        Self::sizing_turn(self)
+        let booked = book && Self::book(self, part, pools);
+        Some(booked || (!book && (sizes || Self::candidate(self, part))))
     }
 
     fn arrives(&self, part: Part, _: u8, band: i32) -> bool {

@@ -5,9 +5,10 @@ use std::{
     future::Future,
     panic::{catch_unwind, AssertUnwindSafe},
     pin::pin,
+    slice,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        mpsc, Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
+        mpsc, Arc, Mutex,
     },
     task::{Context, Poll, Waker},
     thread,
@@ -18,14 +19,16 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::Worker,
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
-    test_support::{ready_worker, WorkerMonitor, WorkerRegistry},
+    test_support::{
+        panicking_reads, ready_worker, WorkerMonitor, WorkerRegistry, PANIC_ROUTING_STATE,
+    },
     worker::WorkerStatus,
 };
 
 use super::{
     clear_set_step, load_limit, look, on_set_step, worker_id, Admitted, BandEntries, DecisionClock,
     DispatchCredit, Hold, IncrementalSink, Key, LoadLimitRule, LoadLimits, Part, QueuedSample,
-    SentSettings, Target, WorkerId, DECODES, FIRST, MODEL, QUEUED,
+    SentSettings, Target, WorkerId, DECODES, FIRST, MAX_AGE, MODEL, QUEUED,
 };
 use crate::{
     document::{
@@ -74,45 +77,85 @@ pub(crate) fn on_restate_worker(step: impl FnMut((WorkerId, u16)) + 'static) -> 
 
 struct MidGate {
     enter_tx: mpsc::SyncSender<()>,
-    exit_rx: mpsc::Receiver<()>,
+    exit_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    failed: Arc<AtomicBool>,
 }
 
 struct MidWaiter {
     enter_rx: mpsc::Receiver<()>,
     exit_tx: mpsc::SyncSender<()>,
+    failed: Arc<AtomicBool>,
 }
 
 fn mid_gate() -> (MidGate, MidWaiter) {
     let (enter_tx, enter_rx) = mpsc::sync_channel(0);
     let (exit_tx, exit_rx) = mpsc::sync_channel(0);
+    let failed = Arc::new(AtomicBool::new(false));
     (
-        MidGate { enter_tx, exit_rx },
-        MidWaiter { enter_rx, exit_tx },
+        MidGate {
+            enter_tx,
+            exit_rx: Mutex::new(Some(exit_rx)),
+            failed: Arc::clone(&failed),
+        },
+        MidWaiter {
+            enter_rx,
+            exit_tx,
+            failed,
+        },
     )
 }
 
 impl MidGate {
     fn pause(&self) {
-        if self.enter_tx.send(()).is_ok() {
-            let _ = self.exit_rx.recv_timeout(Duration::from_secs(5));
+        self.pause_within(Duration::from_secs(5));
+    }
+
+    fn pause_within(&self, timeout: Duration) {
+        if self.enter_tx.send(()).is_err() {
+            self.failed.store(true, SeqCst);
+            return;
+        }
+        let mut guard = self.exit_rx.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = guard
+            .as_ref()
+            .is_some_and(|rx| rx.recv_timeout(timeout).is_ok());
+        if !ok {
+            self.failed.store(true, SeqCst);
+            // Drop receiver immediately so a stalled waiter's release send fails without blocking.
+            guard.take();
         }
     }
 }
 
 impl MidWaiter {
     fn run<T>(self, f: impl FnOnce() -> T) -> Option<T> {
-        let Self { enter_rx, exit_tx } = self;
-        enter_rx.recv_timeout(Duration::from_secs(5)).ok()?;
-        struct Release(Option<mpsc::SyncSender<()>>);
+        let Self {
+            enter_rx,
+            exit_tx,
+            failed,
+        } = self;
+        if enter_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+            failed.store(true, SeqCst);
+            return None;
+        }
+        struct Release(Option<mpsc::SyncSender<()>>, Arc<AtomicBool>);
         impl Drop for Release {
             fn drop(&mut self) {
                 if let Some(tx) = self.0.take() {
-                    let _ = tx.send(());
+                    if tx.send(()).is_err() {
+                        self.1.store(true, SeqCst);
+                    }
                 }
             }
         }
-        let _release = Release(Some(exit_tx));
-        Some(f())
+        let mut release = Release(Some(exit_tx), Arc::clone(&failed));
+        let out = f();
+        let ok = release.0.take().is_some_and(|tx| tx.send(()).is_ok());
+        if !ok || failed.load(SeqCst) {
+            failed.store(true, SeqCst);
+            return None;
+        }
+        Some(out)
     }
 }
 
@@ -1751,4 +1794,683 @@ fn uncaught_sweep_unwind_does_not_publish_staged_prefill_against_unready_decoder
     let _ = admitted.swept(&clock, now);
     assert_eq!(free_at(&limits, 0, 0), 1);
     assert_eq!(free_at(&limits, 1, 0), 1);
+}
+
+/// Filling published peer B while A is staged must decrement published free rather than canceling A's staged credit.
+#[test]
+fn concurrent_pick_filling_published_peer_does_not_cancel_staged_worker() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        pd_sent_rules(1.0),
+        pd_hold(BandEntries::NONE),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let ((_, d0, d0_id), (_, p1, p1_id), (_, p0, p0_id)) =
+        ordered_triple("peer-decode", "peer-prefill-b", "peer-prefill-a", true);
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p1), Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+            Some((0, (&prefill_list, None, &[p1_id, p0_id], None, 0))),
+        ],
+        None,
+        (&clock, now),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+
+    // Start with A (p0) closed and B (p1) the sole published prefiller; decoder d0 is open.
+    p0.set_status(WorkerStatus::NotReady);
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+
+    // A reopens while decoder d0 goes NotReady; pass visits A before d0.
+    p0.set_status(WorkerStatus::Ready);
+    d0.set_status(WorkerStatus::NotReady);
+
+    let (gate, waiter) = mid_gate();
+    let t_adm = Arc::clone(&admitted);
+    let t_lim = Arc::clone(&limits);
+    let picker = thread::spawn(move || {
+        waiter.run(|| {
+            let b = Target {
+                id: p1_id,
+                ..Target::default()
+            };
+            let recorded = t_adm.record(Key::Seed(1), &t_lim, Part::default(), FIRST, &b);
+            let booked = t_lim.book(Part::default(), FIRST | DECODES);
+            if booked {
+                t_lim.unbook(FIRST | DECODES);
+            }
+            (
+                recorded,
+                free_at(&t_lim, 0, 0),
+                t_lim.open(),
+                t_lim.candidate(Part::default()),
+                booked,
+            )
+        })
+    });
+
+    let saw_p0_before_d0 = Arc::new(AtomicBool::new(false));
+    let saw_d0 = Arc::new(AtomicBool::new(false));
+    let h_saw_p0 = Arc::clone(&saw_p0_before_d0);
+    let h_saw_d0 = Arc::clone(&saw_d0);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == d0_id {
+            h_saw_d0.store(true, SeqCst);
+        } else if id == p0_id && !h_saw_d0.load(SeqCst) {
+            h_saw_p0.store(true, SeqCst);
+            gate.pause();
+        }
+    });
+
+    let _ = admitted.swept(&clock, now);
+    drop(_hook);
+    let (recorded, mid_free0, mid_open, mid_cand, mid_book) = picker
+        .join()
+        .expect("picker joins")
+        .expect("picker ran mid-restate");
+
+    assert!(saw_p0_before_d0.load(SeqCst));
+    assert!(recorded);
+    assert_eq!(
+        mid_free0, 0,
+        "filling published peer B must decrement free[0] instead of canceling A's staged credit"
+    );
+    assert!(!mid_open, "pool must close once published peer B fills");
+    assert!(!mid_cand, "candidate() must stay false against unready d0");
+    assert!(
+        !mid_book,
+        "book() must not expose staged A against unready d0"
+    );
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+    assert!(!limits.open());
+}
+
+/// Filling and immediately unpicking staged worker A outside the pass must keep A's credit staged until pass ends.
+#[test]
+fn concurrent_fill_and_unpick_of_staged_worker_stays_staged_until_pass_ends() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        pd_sent_rules(1.0),
+        pd_hold(BandEntries::NONE),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let ((_, p0, p0_id), (_, d0, d0_id)) = ordered_pair("reopen-prefill", "reopen-decode");
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        None,
+        (&clock, now),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+
+    p0.set_status(WorkerStatus::NotReady);
+    let _ = admitted.swept(&clock, now);
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+
+    p0.set_status(WorkerStatus::Ready);
+    d0.set_status(WorkerStatus::NotReady);
+
+    let (gate, waiter) = mid_gate();
+    let t_adm = Arc::clone(&admitted);
+    let t_lim = Arc::clone(&limits);
+    let picker = thread::spawn(move || {
+        waiter.run(|| {
+            let a = Target {
+                id: p0_id,
+                ..Target::default()
+            };
+            let recorded = t_adm.record(Key::Seed(1), &t_lim, Part::default(), FIRST, &a);
+            t_adm.unbook(Key::Seed(1), FIRST);
+            let booked = t_lim.book(Part::default(), FIRST | DECODES);
+            if booked {
+                t_lim.unbook(FIRST | DECODES);
+            }
+            (recorded, free_at(&t_lim, 0, 0), t_lim.open(), booked)
+        })
+    });
+
+    let saw_p0_before_d0 = Arc::new(AtomicBool::new(false));
+    let saw_d0 = Arc::new(AtomicBool::new(false));
+    let h_saw_p0 = Arc::clone(&saw_p0_before_d0);
+    let h_saw_d0 = Arc::clone(&saw_d0);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == d0_id {
+            h_saw_d0.store(true, SeqCst);
+        } else if id == p0_id && !h_saw_d0.load(SeqCst) {
+            h_saw_p0.store(true, SeqCst);
+            gate.pause();
+        }
+    });
+
+    let _ = admitted.swept(&clock, now);
+    drop(_hook);
+    let (recorded, mid_free0, mid_open, mid_book) = picker
+        .join()
+        .expect("picker joins")
+        .expect("picker ran mid-restate");
+
+    assert!(saw_p0_before_d0.load(SeqCst));
+    assert!(recorded);
+    assert_eq!(
+        mid_free0, 0,
+        "unpicking staged worker A outside pass must not publish its +1 to free[0] before pass ends"
+    );
+    assert!(!mid_open);
+    assert!(!mid_book);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 0);
+    assert!(!limits.open());
+}
+
+/// Multi-pool sized fits() must not straddle (100,10) -> (10,10) -> (10,100) across two single-pool restates.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn sized_fits_does_not_straddle_two_single_pool_restates() {
+    let entries = BandEntries::of([BandTerms {
+        bands: (-100, -1),
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    }]);
+    let mut admitted = Admitted::new(1);
+    let p_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let d_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tok_rule = |role, index, pool, sent: &Arc<DispatchCredit>| LoadLimitRule {
+        role,
+        index,
+        pool,
+        reopen: 100,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)],
+            100.0,
+            Some(sent),
+        )
+    };
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        vec![
+            tok_rule("prefill", 0, 0, &p_tally),
+            tok_rule("decode", 1, 1, &d_tally),
+        ],
+        pd_hold(entries),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let (p0_url, p0, p0_id) = (
+        "http://straddle-prefill:8000",
+        ready_worker("http://straddle-prefill:8000", MODEL),
+        worker_id(&*ready_worker("http://straddle-prefill:8000", MODEL)),
+    );
+    let (d0_url, d0, d0_id) = (
+        "http://straddle-decode:8000",
+        ready_worker("http://straddle-decode:8000", MODEL),
+        worker_id(&*ready_worker("http://straddle-decode:8000", MODEL)),
+    );
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&p0)).is_some());
+    assert!(registry.register(Arc::clone(&d0)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    // Initial capacity: (prefill=100, decode=10) — both under limit (free=1 on both pools).
+    monitor.apply_pushed_load(&p0, 0, &QueuedSample(0), t0);
+    monitor.apply_pushed_load(&d0, 0, &QueuedSample(90), t0);
+    monitor.flush_pushed_for_test();
+    let snap0 = monitor.load_snapshot();
+
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        Some(&snap0),
+        (&clock, t0),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(admitted.reported(&snap0, &clock, t0), 0);
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+
+    let ask50 = Part {
+        tokens: 50,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(
+        !limits.fits(ask50, FIRST | DECODES),
+        "before straddle: (100, 10) must reject 50 tokens"
+    );
+    let (gate, waiter) = mid_gate();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let h_calls = Arc::clone(&calls);
+    let t_lim = Arc::clone(&limits);
+    let reader = thread::spawn(move || {
+        struct ClearSetStep;
+        impl Drop for ClearSetStep {
+            fn drop(&mut self) {
+                clear_set_step();
+            }
+        }
+        let _clear = ClearSetStep;
+        on_set_step(move || {
+            if h_calls.fetch_add(1, SeqCst) == 1 {
+                gate.pause();
+            }
+        });
+        t_lim.fits(ask50, FIRST | DECODES)
+    });
+
+    // While fits() is paused after reading prefill=100, run two single-pool restates:
+    // (100,10) -> (10,10) -> (10,100). Neither crosses the free threshold.
+    let ran = waiter
+        .run(|| {
+            let t1 = t0 + Duration::from_secs(1);
+            monitor.apply_pushed_load(&p0, 0, &QueuedSample(90), t1);
+            monitor.flush_pushed_for_test();
+            assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t1), 0);
+
+            let t2 = t0 + Duration::from_secs(2);
+            monitor.apply_pushed_load(&d0, 0, &QueuedSample(0), t2);
+            monitor.flush_pushed_for_test();
+            assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t2), 0);
+        })
+        .is_some();
+    let fits = reader.join().expect("reader joins");
+
+    assert!(
+        ran,
+        "fits() must pause between prefill and decode pool reads"
+    );
+    assert!(calls.load(SeqCst) >= 2);
+    assert!(
+        !fits,
+        "50-token fits() must not combine prefill=100 with decode=100 across single-pool restates ({p0_url}, {d0_url})"
+    );
+    assert!(
+        !limits.fits(ask50, FIRST | DECODES),
+        "after straddle: (10, 100) must reject 50 tokens"
+    );
+}
+
+/// Recovery Sweep after an aborted load publication must replay latest_heard to the unvisited decoder.
+#[test]
+fn aborted_load_publication_sweep_replays_latest_snapshot_to_unvisited_decoder() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        pd_queued_and_sent_rules(1.0),
+        pd_hold(BandEntries::NONE),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let ((p0_url, p0, p0_id), (d0_url, d0, d0_id)) =
+        ordered_pair("replay-prefill", "replay-decode");
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+    let snap0 = snapshot_of(&[(&p0_url, 1), (&d0_url, 0)], t0);
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        Some(&snap0),
+        (&clock, t0),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(admitted.reported(&snap0, &clock, t0), 0);
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+
+    // Snapshot 1 changes (prefill=0, decode=1) -> (1, 0), then unwinds after staging prefill.
+    let t1 = t0 + Duration::from_secs(1);
+    let snap1 = snapshot_of(&[(&p0_url, 0), (&d0_url, 1)], t1);
+    let saw_p0 = Arc::new(AtomicBool::new(false));
+    let h_saw_p0 = Arc::clone(&saw_p0);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == p0_id {
+            h_saw_p0.store(true, SeqCst);
+            panic!("mid-publication unwind before unvisited decoder");
+        }
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _ = admitted.reported(&snap1, &clock, t1);
+    }));
+    drop(_hook);
+
+    assert!(unwound.is_err());
+    assert!(saw_p0.load(SeqCst));
+    assert!(!limits.open());
+
+    // Next whole Sweep must replay latest_heard (snap1) to d0 before clearing RESTATE_CLOSED.
+    let _ = admitted.swept(&clock, t1);
+    assert_eq!(
+        free_at(&limits, 1, 0),
+        0,
+        "unvisited decoder must apply latest_heard snap1 (decode=0) during recovery sweep"
+    );
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert!(
+        !limits.open(),
+        "recovery must publish (1,0), never stale (1,1)"
+    );
+}
+
+/// Update::Refresh must only hold sizing_restating for models with due workers, leaving other models unblocked.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn refresh_only_holds_sizing_for_due_model_and_skips_unrelated_models() {
+    use crate::load::signals::SignalColumn;
+
+    let entries = BandEntries::of([BandTerms {
+        bands: (-100, -1),
+        queue_order: QueueOrder::FirstFit,
+        ..BandTerms::default()
+    }]);
+    let mut admitted = Admitted::new(1);
+    let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+    admitted.name_signals(slice::from_ref(&held));
+    let p_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let d_tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mk_rule = |role, index, pool, sent: &Arc<DispatchCredit>| LoadLimitRule {
+        role,
+        index,
+        pool,
+        signals: [(held.clone(), 1.0)].into_iter().collect(),
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentTokens, 1.0)],
+            100.0,
+            Some(sent),
+        )
+    };
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        vec![
+            mk_rule("prefill", 0, 0, &p_tally),
+            mk_rule("decode", 1, 1, &d_tally),
+        ],
+        pd_hold(entries),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let lim_a = admitted.load_limits(0, "model-a").expect("model-a room");
+    let lim_b = admitted.load_limits(0, "model-b").expect("model-b room");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let pa = ready_worker("http://ref-a-p:8000", "model-a");
+    let da = ready_worker("http://ref-a-d:8000", "model-a");
+    let pb = ready_worker("http://ref-b-p:8000", "model-b");
+    let db = ready_worker("http://ref-b-d:8000", "model-b");
+    let (pa_id, da_id, pb_id, db_id) = (
+        worker_id(&*pa),
+        worker_id(&*da),
+        worker_id(&*pb),
+        worker_id(&*db),
+    );
+    let registry = Arc::new(WorkerRegistry::new());
+    for w in [&pa, &da, &pb, &db] {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    // Model A gets a sample at t0 (expires at t0 + MAX_AGE); Model B gets a fresher sample at t0 + 10s.
+    monitor.apply_pushed_load(&pa, 0, &QueuedSample(0), t0);
+    monitor.apply_pushed_load(&da, 0, &QueuedSample(0), t0);
+    monitor.flush_pushed_for_test();
+    let snap_a = monitor.load_snapshot();
+    let t_b = t0 + Duration::from_secs(10);
+    monitor.apply_pushed_load(&pb, 0, &QueuedSample(0), t_b);
+    monitor.apply_pushed_load(&db, 0, &QueuedSample(0), t_b);
+    monitor.flush_pushed_for_test();
+    let snap_b = monitor.load_snapshot();
+
+    let mut drops = DeferredDrops::default();
+    let pa_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pa)]);
+    let da_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&da)]);
+    let pb_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&pb)]);
+    let db_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&db)]);
+    admitted.staffed_into_pools(
+        &lim_a,
+        &[
+            Some((0, (&pa_list, None, &[pa_id], None, 0))),
+            Some((1, (&da_list, None, &[da_id], None, 0))),
+        ],
+        Some(&snap_a),
+        (&clock, t0),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+    admitted.staffed_into_pools(
+        &lim_b,
+        &[
+            Some((0, (&pb_list, None, &[pb_id], None, 0))),
+            Some((1, (&db_list, None, &[db_id], None, 0))),
+        ],
+        Some(&snap_b),
+        (&clock, t_b),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+    assert!(lim_b.fits(
+        Part {
+            tokens: 10,
+            uncached: 0,
+            output: 0
+        },
+        FIRST | DECODES
+    ));
+
+    let (gate, waiter) = mid_gate();
+    let t_lim_b = Arc::clone(&lim_b);
+    let reader = thread::spawn(move || {
+        waiter.run(|| {
+            t_lim_b.fits_checked(
+                Part {
+                    tokens: 10,
+                    uncached: 0,
+                    output: 0,
+                },
+                FIRST | DECODES,
+            )
+        })
+    });
+
+    let fired = Arc::new(AtomicBool::new(false));
+    let h_fired = Arc::clone(&fired);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == pa_id && !h_fired.swap(true, SeqCst) {
+            gate.pause();
+        }
+    });
+
+    let t_refresh = t0 + MAX_AGE + Duration::from_millis(1);
+    let _ = admitted.refresh(&clock, t_refresh);
+    drop(_hook);
+    let mid_fits_b = reader
+        .join()
+        .expect("reader joins")
+        .expect("reader observed mid-refresh");
+
+    assert!(fired.load(SeqCst));
+    assert_eq!(
+        mid_fits_b,
+        Some(true),
+        "Update::Refresh for expired model-a must not take sizing_restating hold on non-due model-b"
+    );
+}
+
+/// A failed non-whole full-scan publication after a FIFO abort must not keep the room closed through the next clean sweep.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn failed_partial_publication_after_fifo_abort_does_not_block_next_clean_sweep() {
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        pd_queued_and_sent_rules(2.0),
+        pd_hold(BandEntries::NONE),
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pd room");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let ((_, p0, p0_id), (_, d0_raw, d0_id)) = ordered_pair("keep-prefill", "keep-decode");
+    let d0_mask = Arc::new(AtomicU8::new(0));
+    let d0: Arc<dyn Worker> = panicking_reads(Arc::clone(&d0_raw), Arc::clone(&d0_mask));
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d0)]);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&p0)).is_some());
+    assert!(registry.register(Arc::clone(&d0)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    monitor.apply_pushed_load(&p0, 0, &QueuedSample(2), t0);
+    monitor.apply_pushed_load(&d0, 0, &QueuedSample(0), t0);
+    monitor.flush_pushed_for_test();
+    let snap0 = monitor.load_snapshot();
+
+    let mut drops = DeferredDrops::default();
+    admitted.staffed_into_pools(
+        &limits,
+        &[
+            Some((0, (&prefill_list, None, &[p0_id], None, 0))),
+            Some((1, (&decode_list, None, &[d0_id], None, 0))),
+        ],
+        Some(&snap0),
+        (&clock, t0),
+        &mut drops,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(free_at(&limits, 0, 0), 0);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+
+    // 1. Trigger a FIFO abort by unwinding after staging prefill +1 during Publication.
+    let t1 = t0 + Duration::from_secs(1);
+    monitor.apply_pushed_load(&p0, 0, &QueuedSample(0), t1);
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    let saw_p0 = Arc::new(AtomicBool::new(false));
+    let h_saw_p0 = Arc::clone(&saw_p0);
+    let _hook = on_restate_worker(move |(id, _)| {
+        if id == p0_id {
+            h_saw_p0.store(true, SeqCst);
+            panic!("fifo abort after staging prefill");
+        }
+    });
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _ = admitted.reported(&snap1, &clock, t1);
+    }));
+    drop(_hook);
+    assert!(res.is_err());
+    assert!(saw_p0.load(SeqCst));
+    assert!(limits.unbooking_closed(), "FIFO room must close on unwind");
+
+    // 2. Run a non-whole full-scan Update::Publication where d0 fails without staging anything.
+    let t2 = t0 + Duration::from_secs(2);
+    monitor.apply_pushed_load(&d0, 0, &QueuedSample(1), t2);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    d0_mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert!(admitted.reported(&snap2, &clock, t2) > 0);
+    assert!(limits.unbooking_closed());
+
+    // 3. Heal d0 and run a clean whole Sweep: recovery must succeed on this very sweep.
+    d0_mask.store(0, SeqCst);
+    let t3 = t0 + Duration::from_secs(3);
+    let _ = admitted.swept(&clock, t3);
+    assert!(
+        !limits.unbooking_closed(),
+        "clean whole sweep after failed partial publication must clear RESTATE_CLOSED"
+    );
+    assert!(limits.open());
+    assert_eq!(free_at(&limits, 0, 0), 1);
+    assert_eq!(free_at(&limits, 1, 0), 1);
+}
+
+#[test]
+fn mid_gate_timeout_fails_rendezvous() {
+    let (gate, waiter) = mid_gate();
+    let failed = Arc::clone(&gate.failed);
+    let (done_tx, done_rx) = mpsc::sync_channel(0);
+    let reader = thread::spawn(move || {
+        waiter.run(|| {
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            true
+        })
+    });
+    gate.pause_within(Duration::from_millis(20));
+    assert!(
+        failed.load(SeqCst),
+        "timed-out MidGate::pause must record failed rendezvous"
+    );
+    let _ = done_tx.send(());
+    let observed = reader.join().expect("reader joins without blocking");
+    assert!(
+        observed.is_none(),
+        "stalled waiter must observe failed rendezvous (None) instead of silently passing"
+    );
 }

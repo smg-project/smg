@@ -78,11 +78,10 @@ pub(crate) trait Room {
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
-    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
-        Some(self.candidate(part, pools, band))
-    }
-    fn sizing_turn(&self) -> u32 {
-        0
+    /// [`Self::book`] if `book`, else [`Self::candidate`]: `None` while a sizing restate defers it.
+    fn try_band(&self, part: Part, pools: u8, band: i32, book: bool) -> Option<bool> {
+        let booked = book && self.book(part, pools, Some(band));
+        Some(booked || (!book && self.candidate(part, pools, band)))
     }
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
@@ -142,12 +141,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).candidate(part, pools, band)
     }
 
-    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
-        (**self).candidate_checked(part, pools, band)
-    }
-
-    fn sizing_turn(&self) -> u32 {
-        (**self).sizing_turn()
+    fn try_band(&self, part: Part, pools: u8, band: i32, book: bool) -> Option<bool> {
+        (**self).try_band(part, pools, band, book)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -249,12 +244,10 @@ impl Room for Handed<'_> {
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
-    fn candidate_checked(&self, part: Part, pools: u8, band: i32) -> Option<bool> {
-        Some(self.left.get() && Room::candidate_checked(self.room, part, pools, band)?)
-    }
-
-    fn sizing_turn(&self) -> u32 {
-        Room::sizing_turn(self.room)
+    fn try_band(&self, part: Part, pools: u8, band: i32, book: bool) -> Option<bool> {
+        let went = self.left.get() && Room::try_band(self.room, part, pools, band, book)?;
+        self.left.set(self.left.get() && !(book && went));
+        Some(went)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -795,6 +788,8 @@ struct Told {
     orders: Arc<Notify>,
     owed: OwedOrders,
     owed_all: bool,
+    /// Set when the last pass gave way to a sizing restate: no turn by arrival follows it.
+    deferred_pass: bool,
 }
 
 impl Told {
@@ -1768,6 +1763,8 @@ impl File {
                     let waiting = (&mut *order, &mut *waiting);
                     if Self::chosen(tickets, turned, waiting, room, now) {
                         passed = Some(band);
+                    } else if turned.deferred_pass {
+                        return;
                     } else {
                         held_back = order.first().map(|at| at.1);
                     }
@@ -1834,6 +1831,7 @@ impl File {
         room: &dyn Room,
         now: Instant,
     ) -> bool {
+        turned.deferred_pass = false;
         let Some(&(Reverse(band), id)) = waiting.0.first() else {
             return false;
         };
@@ -1932,12 +1930,15 @@ impl File {
                     continue;
                 }
                 Look::End => break,
+                Look::Deferred => {
+                    turned.deferred_pass = true;
+                    return false;
+                }
             };
-            let turn = room.sizing_turn();
-            let booked = room.book(ticket.part, ticket.pools, Some(band));
-            if !booked && (turn & 1 != 0 || room.sizing_turn() != turn) {
-                break;
-            }
+            let Some(booked) = room.try_band(ticket.part, ticket.pools, band, true) else {
+                turned.deferred_pass = true;
+                return false;
+            };
             if booked {
                 ticket.turn(now, TurnBooking::Room(room.number()));
                 Self::tell(turned, ticket, at.1);

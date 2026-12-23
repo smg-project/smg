@@ -1035,11 +1035,8 @@ impl LoadLimits {
             now_lacking == lacking && self.gives(listed, (lacking, untaken()), level, arrival)
         };
         let Some(out) = list.put_out_held(floor, band, serves, holds) else {
-            return if deferred.get()
-                || self.has_staged_free()
-                || self.unbooking_closed()
-                || self.free_gen.load(SeqCst) != gen
-            {
+            let moved = self.free_gen.load(SeqCst) != gen;
+            return if deferred.get() || self.seek_deferred_hold() || moved {
                 PutOut::Deferred
             } else {
                 PutOut::None

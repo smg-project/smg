@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 
 use super::{
     order::{Asks, Chooses, Key, Look, Order, Starved, REACH},
-    Part, Room, Ticket,
+    Measure, Part, Room, Ticket,
 };
 
 #[derive(Clone, Copy)]
@@ -118,6 +118,9 @@ impl Chooses for BestFit {
             return Look::End;
         }
         let measure = room.measure(band);
+        if measure == Measure::DEFERRED {
+            return Look::Deferred;
+        }
         if measure.full() {
             return Look::End;
         }
@@ -133,10 +136,11 @@ impl Chooses for BestFit {
             if left >= least {
                 continue;
             }
-            match room.candidate_checked(read.part, read.pools, band) {
-                Some(true) => (least, best) = (left, Some((at, read.id))),
-                Some(false) => {}
-                None => return Look::End,
+            let Some(fits) = room.try_band(read.part, read.pools, band, false) else {
+                return Look::Deferred;
+            };
+            if fits {
+                (least, best) = (left, Some((at, read.id)));
             }
         }
         let Some((at, id)) = best else {

@@ -155,8 +155,8 @@ impl LoadLimits {
     fn steady_free<T>(&self, mut read: impl FnMut(Option<u32>) -> Option<T>) -> T {
         let multi = self.enforced_queue_pools().count_ones() > 1;
         loop {
-            if let Some(res) = read(multi.then(|| self.free_gen.load(SeqCst))) {
-                return res;
+            if let Some(result) = read(multi.then(|| self.free_gen.load(SeqCst))) {
+                return result;
             }
         }
     }
@@ -164,10 +164,10 @@ impl LoadLimits {
     /// The turn is counted before it is judged, so two tickets woken together never take the one
     /// worker with room; a failed turn sets the latch from the counts as they stand, never blind.
     pub(crate) fn book(&self, part: impl Booked, pools: u8) -> bool {
-        self.steady_free(|g| self.book_once(part, pools, g))
+        self.steady_free(|gen| self.book_once(part, pools, gen))
     }
 
-    fn book_once(&self, part: impl Booked, pools: u8, g: Option<u32>) -> Option<bool> {
+    fn book_once(&self, part: impl Booked, pools: u8, gen: Option<u32>) -> Option<bool> {
         let level = part.level();
         let enforced = self.enforced_queue_pools();
         let on = pools & enforced & (FIRST | DECODES);
@@ -188,34 +188,32 @@ impl LoadLimits {
             let free = room.free.get(level).map_or(0, |free| free.load(SeqCst));
             stands &= !unbooking && i64::from(free) > i64::from(out);
         }
-        let torn = stands && g.is_some_and(|g| self.free_gen.load(SeqCst) != g);
-        if stands && !torn && self.before_count() {
+        let torn = stands && gen.is_some_and(|gen| self.free_gen.load(SeqCst) != gen);
+        stands &= !torn;
+        if stands && self.before_count() {
             stands = self.first.take(self.number);
         }
         for (pool, room) in self.pools.iter().enumerate() {
             if on & (1 << pool) == 0 {
                 continue;
             }
-            if stands && !torn {
+            if stands {
                 self.close(pool);
             } else {
                 room.turns_out.fetch_sub(1, SeqCst);
             }
         }
-        if torn {
-            return None;
-        }
-        if !stands {
+        if !stands && !torn {
             self.latched();
         }
-        Some(stands)
+        (!torn).then_some(stands)
     }
 
     #[inline(never)]
     pub(crate) fn candidate(&self, part: impl Booked) -> bool {
         self.steady_free(|gen| {
             let ok = self.candidate_once(part);
-            (!ok || gen.is_none_or(|g| self.free_gen.load(SeqCst) == g)).then_some(ok)
+            (!ok || gen.is_none_or(|gen| self.free_gen.load(SeqCst) == gen)).then_some(ok)
         })
     }
 
@@ -304,6 +302,10 @@ impl Measure {
 
     pub(crate) const FULL: Self = Self {
         pool: u8::MAX,
+        ..Self::NONE
+    };
+    pub(crate) const DEFERRED: Self = Self {
+        pool: u8::MAX - 1,
         ..Self::NONE
     };
 
@@ -518,24 +520,24 @@ impl LoadLimits {
         Some((most / mark, measure))
     }
 
+    /// A read of sizes no restate crossed; `fallback` while a pass holds the turn and owes a wake.
     fn steady_sizing<T>(&self, fallback: T, mut read: impl FnMut() -> T) -> T {
         loop {
             let turn = self.sizing_restating.load(SeqCst);
-            if turn & 1 != 0 && self.leave_to_sizing_restate(turn) {
-                return fallback;
+            let held = turn & 1 != 0;
+            if held {
+                self.restate_flags.fetch_or(super::RESTATE_RECHECK, SeqCst);
             }
-            if turn & 1 == 0 {
-                let result = read();
-                if self.sizing_restating.load(SeqCst) == turn {
-                    return result;
-                }
+            let result = if held { None } else { Some(read()) };
+            if self.sizing_restating.load(SeqCst) == turn {
+                return result.unwrap_or(fallback);
             }
         }
     }
 
     #[inline(never)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
-        self.steady_sizing(Measure::FULL, || self.measure_steady(level))
+        self.steady_sizing(Measure::DEFERRED, || self.measure_steady(level))
     }
 
     fn measure_steady(&self, level: usize) -> Measure {
@@ -571,6 +573,8 @@ impl LoadLimits {
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
+        #[cfg(test)]
+        super::tests::run_the_set_step();
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
