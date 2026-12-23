@@ -252,6 +252,9 @@ fn get_epoch() -> u64 {
     EPOCH_COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Ceiling on restored snapshot epochs adopted into `EPOCH_COUNTER`, leaving headroom for local stamps.
+const MAX_ADOPTED_EPOCH: u64 = u64::MAX / 4;
+
 /// Prime period (<= 8) so alternating lookups cannot alias out of sampled touches.
 const TOUCH_SAMPLE_PERIOD: u8 = 7;
 
@@ -1157,7 +1160,7 @@ impl Tree {
         }
         let _mutation = enter();
         if let Some(mut e) = node.tenant_last_access_time.get_mut(t) {
-            *e = get_epoch();
+            *e = (*e).max(get_epoch());
         }
     }
 
@@ -1243,13 +1246,16 @@ impl Tree {
 
         let curr = prev;
 
+        if !curr.tenant_last_access_time.contains_key(&tenant_id) {
+            return take_chars(text, matched_chars);
+        }
         #[cfg(test)]
         if let Some(hook) = BEFORE_LOOKUP_TOUCH_HOOK.with(|cell| cell.borrow_mut().take()) {
             hook();
         }
         let _mutation = self.enter_mutation();
         if let Some(mut entry) = curr.tenant_last_access_time.get_mut(&tenant_id) {
-            *entry = get_epoch();
+            *entry = (*entry).max(get_epoch());
         }
 
         take_chars(text, matched_chars)
@@ -2218,10 +2224,12 @@ impl Tree {
 
         let nodes = &snapshot.nodes;
         let mut idx = 0usize;
+        let mut max_next_epoch = 0u64;
         #[expect(clippy::expect_used, reason = "a fresh tree's root is unshared")]
         let root = Arc::get_mut(&mut tree.root).expect("a fresh tree's root is unshared");
         root.text = RwLock::new(NodeText::new(&nodes[0].edge));
-        let root_children = tree.populate_restored_node(&tree.root, &nodes[idx]);
+        let root_children =
+            tree.populate_restored_node(&tree.root, &nodes[idx], &mut max_next_epoch);
         idx += 1;
 
         let mut stack: Vec<(NodeRef, u32)> = Vec::new();
@@ -2257,7 +2265,8 @@ impl Tree {
                 tree.release_tenant_counts(&replaced);
             }
 
-            let child_count = tree.populate_restored_node(&child_node, child_snap);
+            let child_count =
+                tree.populate_restored_node(&child_node, child_snap, &mut max_next_epoch);
             idx += 1;
 
             if child_count > 0 {
@@ -2265,20 +2274,30 @@ impl Tree {
             }
         }
 
+        EPOCH_COUNTER.fetch_max(max_next_epoch, Ordering::Relaxed);
         tree
     }
 
-    fn populate_restored_node(&self, target: &NodeRef, snap_node: &SnapshotNode) -> u32 {
+    fn populate_restored_node(
+        &self,
+        target: &NodeRef,
+        snap_node: &SnapshotNode,
+        max_next_epoch: &mut u64,
+    ) -> u32 {
         let edge_chars = target.text.read().char_count();
         for (tenant_str, epoch) in &snap_node.tenants {
+            let epoch = *epoch;
             let tenant_id = intern_tenant(tenant_str);
             let listed_before = target
                 .tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), *epoch)
+                .insert(TenantKey::clone(&tenant_id), epoch)
                 .is_some();
 
             if !listed_before {
                 self.add_tenant_chars(&tenant_id, edge_chars + self.weight_of(target));
+            }
+            if epoch < MAX_ADOPTED_EPOCH {
+                *max_next_epoch = (*max_next_epoch).max(epoch + 1);
             }
         }
 

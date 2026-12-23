@@ -6483,10 +6483,18 @@ fn match_and_insert_completes_sampled_touch_before_select_callback() {
             let t = tenant("T");
             tree.insert_text("a", "T");
             let na_before = Arc::clone(tree.root.children.get(&'a').unwrap().value());
+            let mutations_before = tree.quiesce.mutations_started.load(Ordering::Acquire);
 
             let res = tree.match_and_insert_with("a", |matched| {
                 assert_eq!(matched.matched_char_count, 1);
                 assert_eq!(matched.tenant.as_ref(), "T");
+                let started = tree.quiesce.mutations_started.load(Ordering::Acquire);
+                let finished = tree.quiesce.mutations_finished.load(Ordering::Acquire);
+                assert_eq!(
+                    started, finished,
+                    "sampled touch must drop its MutationGuard before select runs"
+                );
+                assert_eq!(started, mutations_before + 1);
                 let _ = tree.snapshot();
                 tree.evict_by_tenant(&t, 0);
                 assert_eq!(tree.tenant_char_size(&t), 0);
@@ -6627,23 +6635,88 @@ fn single_namespace_epochs_preserve_snapshot_merge_lookup_and_eviction_invariant
         size_of::<Node>()
     );
 
-    let high_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 100_000;
+    let ordinary_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
     let restored = Tree::from_snapshot(&snap_of(
-        &[("T", high_base)],
-        &[("a", "T", high_base), ("b", "T", high_base + 1)],
+        &[("T", ordinary_base)],
+        &[("a", "T", ordinary_base), ("b", "T", ordinary_base + 1)],
     ));
-    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < high_base);
-    for _ in 0..TOUCH_SAMPLE_PERIOD {
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) > ordinary_base + 1);
+    for _ in 0..(2 * TOUCH_SAMPLE_PERIOD) {
         let _ = restored.match_prefix_with_counts("b");
     }
-    for _ in 0..TOUCH_SAMPLE_PERIOD {
-        let _ = restored.match_prefix_with_counts("a");
-    }
-    assert!(read_ts(&restored, 'a', "T") > read_ts(&restored, 'b', "T"));
+    assert_eq!(read_ts(&restored, 'a', "T"), ordinary_base);
+    assert!(read_ts(&restored, 'b', "T") > ordinary_base + 1);
     restored.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
-    assert_eq!(restored.prefix_match_tenant("a", "T"), "a");
-    assert_eq!(restored.prefix_match_tenant("b", "T"), "");
+    assert_eq!(restored.prefix_match_tenant("a", "T"), "");
+    assert_eq!(restored.prefix_match_tenant("b", "T"), "b");
     assert_tenant_counts_match(&restored);
+
+    let older_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
+    let older_hit = Tree::from_snapshot(&snap_of(
+        &[("T", older_base)],
+        &[("a", "T", older_base), ("b", "T", older_base + 1)],
+    ));
+    for _ in 0..TOUCH_SAMPLE_PERIOD {
+        let _ = older_hit.match_prefix_with_counts("a");
+    }
+    assert_eq!(read_ts(&older_hit, 'b', "T"), older_base + 1);
+    assert!(read_ts(&older_hit, 'a', "T") > older_base + 1);
+    older_hit.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(older_hit.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(older_hit.prefix_match_tenant("b", "T"), "");
+    assert_tenant_counts_match(&older_hit);
+
+    let insert_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
+    let post_insert = Tree::from_snapshot(&snap_of(
+        &[("T", insert_base)],
+        &[("a", "T", insert_base), ("b", "T", insert_base + 1)],
+    ));
+    post_insert.insert_text("c", "T");
+    assert_eq!(read_ts(&post_insert, 'a', "T"), insert_base);
+    assert_eq!(read_ts(&post_insert, 'b', "T"), insert_base + 1);
+    assert!(read_ts(&post_insert, 'c', "T") > insert_base + 1);
+    let has_tenant = |tree: &Tree, ch: char, who: &str| {
+        tree.root
+            .children
+            .get(&ch)
+            .is_some_and(|n| n.value().tenant_last_access_time.contains_key(who))
+    };
+    post_insert.evict_by_tenant(&tenant("T"), 2 * (1 + NODE_WEIGHT));
+    assert!(!has_tenant(&post_insert, 'a', "T"));
+    assert!(has_tenant(&post_insert, 'b', "T"));
+    assert!(has_tenant(&post_insert, 'c', "T"));
+    post_insert.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert!(!has_tenant(&post_insert, 'b', "T"));
+    assert_eq!(post_insert.prefix_match_tenant("c", "T"), "c");
+    assert_tenant_counts_match(&post_insert);
+
+    let mixed_base = EPOCH_COUNTER.load(Ordering::Relaxed) + 10_000_000;
+    let mixed_cap = Tree::from_snapshot(&snap_of(
+        &[("T", mixed_base), ("U", m)],
+        &[("a", "T", mixed_base), ("z", "U", m)],
+    ));
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) > mixed_base);
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < MAX_ADOPTED_EPOCH);
+    mixed_cap.insert_text("b", "T");
+    assert!(read_ts(&mixed_cap, 'b', "T") > mixed_base);
+    assert_eq!(read_ts(&mixed_cap, 'z', "U"), m);
+
+    let cap_base = MAX_ADOPTED_EPOCH;
+    let capped = Tree::from_snapshot(&snap_of(
+        &[("T", cap_base)],
+        &[("a", "T", cap_base), ("b", "T", cap_base + 1)],
+    ));
+    assert!(EPOCH_COUNTER.load(Ordering::Relaxed) < cap_base);
+    for _ in 0..(2 * TOUCH_SAMPLE_PERIOD) {
+        let _ = capped.match_prefix_with_counts("b");
+    }
+    assert_eq!(read_ts(&capped, 'a', "T"), cap_base);
+    assert_eq!(read_ts(&capped, 'b', "T"), cap_base + 1);
+    capped.evict_by_tenant(&tenant("T"), 1 + NODE_WEIGHT);
+    assert_eq!(capped.prefix_match_tenant("a", "T"), "");
+    assert_eq!(capped.prefix_match_tenant("b", "T"), "b");
+    assert_eq!(read_ts(&capped, 'b', "T"), cap_base + 1);
+    assert_tenant_counts_match(&capped);
 
     let local_snap = snap_of(&[("T", 0)], &[("a", "T", m - 2), ("b", "T", m - 1)]);
     let remote_snap = snap_of(&[("T", 0)], &[("a", "T", m)]);
@@ -6727,4 +6800,26 @@ fn single_namespace_epochs_preserve_snapshot_merge_lookup_and_eviction_invariant
     assert_eq!(live_local.prefix_match_tenant("a", "T"), "a");
     assert_eq!(live_local.prefix_match_tenant("b", "T"), "");
     assert_tenant_counts_match(&live_local);
+}
+
+#[test]
+fn prefix_match_tenant_missing_tenant_miss_does_not_register_mutation() {
+    let tree = Tree::new();
+    tree.insert_text("a", "T");
+    let before = tree.quiesce.mutations_started.load(Ordering::Acquire);
+    assert_eq!(tree.prefix_match_tenant("a", "U"), "");
+    assert_eq!(tree.prefix_match_tenant("", "U"), "");
+    assert_eq!(
+        tree.quiesce.mutations_started.load(Ordering::Acquire),
+        before
+    );
+    let captured =
+        Tree::capture_remote_tree(&tree.root, Some((&*tree.quiesce.mutations_started, before)));
+    assert!(captured.is_some());
+
+    assert_eq!(tree.prefix_match_tenant("a", "T"), "a");
+    assert_eq!(
+        tree.quiesce.mutations_started.load(Ordering::Acquire),
+        before + 1
+    );
 }
