@@ -3181,20 +3181,16 @@ mod fast_tools {
     }
 
     #[inline(never)]
-    fn parse_param_obj_rest<'a>(
-        obj_start: &'a str,
-        mut s: &'a str,
-        rem: u8,
+    fn parse_param_obj_rest(
+        mut s: &str,
+        sub: u8,
         first: [(String, Value); 3],
-    ) -> Option<(Value, &'a str)> {
+    ) -> Option<(Value, &str)> {
         let mut out = Map::with_capacity(4);
         out.extend(first);
         loop {
             let (k, r) = read_str_val(s)?;
-            if k.starts_with("$serde_json::private::") {
-                return parse_sentinel_obj(obj_start, rem);
-            }
-            let (v, r) = parse_param_val(ws(ws(r).strip_prefix(':')?), rem - 1)?;
+            let (v, r) = parse_param_val(ws(ws(r).strip_prefix(':')?), sub)?;
             out.insert(k, v);
             let r = ws(r);
             let Some(next) = r.strip_prefix(',') else {
@@ -3214,9 +3210,9 @@ mod fast_tools {
             return Some((Value::Object(Map::new()), r));
         }
         macro_rules! step {
-            ($s:expr, $n:expr; $($pk:expr => $pv:expr),*) => {{
+            ($s:expr, $n:expr, $chk:expr; $($pk:expr => $pv:expr),*) => {{
                 let (k, r) = read_str_val($s)?;
-                if k.starts_with("$serde_json::private::") { return parse_sentinel_obj(obj_start, rem); }
+                if $chk && k.starts_with("$serde_json::private::") { return parse_sentinel_obj(obj_start, rem); }
                 let (v, r) = parse_param_val(ws(ws(r).strip_prefix(':')?), sub)?;
                 let r = ws(r);
                 match r.strip_prefix(',') {
@@ -3225,10 +3221,10 @@ mod fast_tools {
                 }
             }};
         }
-        let (e0, s) = step!(s, 1;);
-        let (e1, s) = step!(s, 2; e0.0 => e0.1);
-        let (e2, s) = step!(s, 3; e0.0 => e0.1, e1.0 => e1.1);
-        parse_param_obj_rest(obj_start, s, rem, [e0, e1, e2])
+        let (e0, s) = step!(s, 1, true;);
+        let (e1, s) = step!(s, 2, false; e0.0 => e0.1);
+        let (e2, s) = step!(s, 3, false; e0.0 => e0.1, e1.0 => e1.1);
+        parse_param_obj_rest(s, sub, [e0, e1, e2])
     }
 
     #[inline(always)]
@@ -3272,12 +3268,12 @@ mod fast_tools {
             .into_iter()
             .find_map(|(p, n)| s.strip_prefix(p).map(|x| (Cow::Borrowed(n), ws(x))))
             .or_else(|| read_key_cow(s))?;
-            match &*k {
-                "name" if seen & 1 == 0 => {
+            match super::function_field(&k) {
+                Some(0) if seen & 1 == 0 => {
                     seen |= 1;
                     (f.name, s) = read_str_val(r)?;
                 }
-                "description" if seen & 2 == 0 => {
+                Some(1) if seen & 2 == 0 => {
                     seen |= 2;
                     if let Some(x) = r.strip_prefix("null") {
                         s = x;
@@ -3286,12 +3282,12 @@ mod fast_tools {
                         (f.description, s) = (Some(v), x);
                     }
                 }
-                "parameters" if seen & 4 == 0 => {
+                Some(2) if seen & 4 == 0 => {
                     seen |= 4;
                     let (v, x) = parse_param_val(r, 124)?;
                     (f.parameters, s) = ((!v.is_null()).then_some(v), x);
                 }
-                "strict" if seen & 8 == 0 => {
+                Some(3) if seen & 8 == 0 => {
                     seen |= 8;
                     (f.strict, s) = r
                         .strip_prefix("true")
@@ -3299,8 +3295,8 @@ mod fast_tools {
                         .or_else(|| r.strip_prefix("false").map(|x| (Some(false), x)))
                         .or_else(|| r.strip_prefix("null").map(|x| (None, x)))?;
                 }
-                "name" | "description" | "parameters" | "strict" => return None,
-                _ => s = parse_function_extra(k, r, &mut f.extra)?,
+                Some(_) => return None,
+                None => s = parse_function_extra(k, r, &mut f.extra)?,
             }
             s = ws(s);
             let Some(next) = s.strip_prefix(',') else {
@@ -6752,6 +6748,10 @@ mod tests {
             "[".repeat(130),
             "]".repeat(130)
         );
+        let non_leading_sentinel_over_248 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"s8","parameters":{{"pad":"{}","a":1,"b":2,"c":3,"$serde_json::private::RawValue":"[]"}}}}}}]}}"#,
+            "x".repeat(260)
+        );
         let ten_tools = {
             let items = (0..10)
                 .map(|i| {
@@ -6773,7 +6773,7 @@ mod tests {
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f1","strict":true,"description":null,"parameters":{"type":"object","properties":{},"additionalProperties":false}}},{"type":"function","function":{"name":"f2","strict":false,"parameters":null}},{"type":"function","function":{"name":"f3","strict":null,"parameters":{}}}]}"#,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"nums","parameters":{"z":0,"neg_z":-0,"pos":42,"neg":-17,"big":18446744073709551615,"min":-9223372036854775808,"flt":0.25,"sci":1e-5,"arr":[1,2,3,4,5],"obj":{"a":1,"b":2,"c":3,"d":4,"e":5}}}}]}"#,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"esc","description":"line1\n\"quoted\"\t\\slash \u00e9 \ud83d\ude80 \u0000","parameters":{"type":"object","properties":{"k\ud83d\ude80a":{"type":"string","enum":["a\nb","c\"d"]}}}}}]}"#,
-            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"ty\u0070e":"function","func\u0074ion":{"na\u006de":"reord","para\u006deters":{"a":1,"a":2}}}]}"#,
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"ty\u0070e":"function","func\u0074ion":{"na\u006de":"reordered","para\u006deters":{"a":1,"a":2}}}]}"#,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"function":{"strict":true,"parameters":{"type":"object"},"description":"d","name":"rev"},"type":"function"}]}"#,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ext","parameters":{"type":"object"},"response":{"type":"object","properties":{"id":{"type":"integer"}}},"vendor":"v1","$serde_json::private::RawValue":"[]"}}]}"#,
             r#"{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"ign"},"cache_control":{"type":"ephemeral"}}]}"#,
@@ -6788,6 +6788,7 @@ mod tests {
             &depth_123_ok,
             &depth_obj_122_ok,
             &unknown_tool_depth_130,
+            &non_leading_sentinel_over_248,
             &ten_tools,
         ];
 
@@ -6813,8 +6814,8 @@ mod tests {
                     stock.normalize();
                     stock.validate().expect("stock validate");
                     assert_eq!(
-                        serde_json::to_value(&fast.0).ok(),
-                        serde_json::to_value(&stock).ok(),
+                        serde_json::to_string(&fast.0).ok(),
+                        serde_json::to_string(&stock).ok(),
                         "parity mismatch on {raw}"
                     );
                 }
@@ -6934,8 +6935,8 @@ mod tests {
             serde_json::from_slice(body).expect("stock multi-frame deserialize");
         st.normalize();
         assert_eq!(
-            serde_json::to_value(&mf.0).ok(),
-            serde_json::to_value(&st).ok()
+            serde_json::to_string(&mf.0).ok(),
+            serde_json::to_string(&st).ok()
         );
     }
 }

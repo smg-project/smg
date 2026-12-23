@@ -2602,6 +2602,28 @@ mod fast_json {
         let r = de.deserialize_map(ChatPollVisitor(slot)).ok();
         r.filter(|_| de.end().is_ok())
     }
+
+    #[cfg(test)]
+    pub(super) fn parse_inner_direct(t: &str) -> Option<(ChatCompletionRequest, bool)> {
+        let mut cur = Cursor(t, t.len(), false, PD::<()>);
+        let mut slot = ChatPollSlot {
+            messages: Vec::new(),
+            model: String::new(),
+            cold: Poll::Pending,
+        };
+        let is_hot = parse_inner(&mut cur, &mut slot)?;
+        let req = if is_hot {
+            let mut req = wire_default_chat_request();
+            (req.messages, req.model) = (slot.messages, slot.model);
+            req
+        } else {
+            match slot.cold {
+                Poll::Ready(Ok(ValidatedJson(req))) => req,
+                _ => return None,
+            }
+        };
+        Some((req, cur.2))
+    }
 }
 
 /// Hand-written `Deserialize` for [`ChatCompletionRequest`]: initializes one
@@ -6247,6 +6269,43 @@ mod content_tests {
                     "expected `{needle}` in `{err}` (derived: `{derived_err}`) for {msg}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn fast_json_parse_inner_handles_large_tools_and_non_leading_sentinel_directly() {
+        use super::fast_json;
+        use crate::validated::Normalizable;
+        let ten_tools = {
+            let items = (0..10)
+                .map(|i| {
+                    format!(
+                        r#"{{"type":"function","function":{{"name":"t{i}","description":"d{i}","parameters":{{"type":"object","properties":{{"a":{{"type":"integer","minimum":0,"maximum":10}},"b":{{"type":"number","default":-0.5}},"c":{{"type":"boolean"}},"d":{{"type":"string","enum":["x","y","z","w"]}}}},"required":["a","b"]}},"strict":true}}}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{items}]}}"#
+            )
+        };
+        let non_leading_sentinel_over_248 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"s8","parameters":{{"pad":"{}","a":1,"b":2,"c":3,"$serde_json::private::RawValue":"[]"}}}}}}]}}"#,
+            "x".repeat(260)
+        );
+        for body in [&ten_tools, &non_leading_sentinel_over_248] {
+            let (mut direct, spilled) = fast_json::parse_inner_direct(body)
+                .unwrap_or_else(|| panic!("parse_inner bailed before visitor fallback: {body}"));
+            assert!(!spilled, "parse_inner unexpectedly set spill flag");
+            direct.normalize();
+            let mut stock: ChatCompletionRequest =
+                serde_json::from_str(body).expect("stock deserialize");
+            stock.normalize();
+            assert_eq!(
+                serde_json::to_string(&direct).ok(),
+                serde_json::to_string(&stock).ok()
+            );
         }
     }
 }
