@@ -58,16 +58,6 @@ impl Generations {
     pub(crate) fn source_writes(&self) -> bool {
         self.lead().is_some()
     }
-
-    /// Assumes the caller has the turn and the replica leads with a document. No digest guard.
-    pub(crate) fn audit_now(
-        &self,
-        document: impl Into<Vec<u8>>,
-    ) -> Result<(u64, Digest), SpecRejected> {
-        self.audited("", document.into(), Format::Yaml)
-            .expect("no guard, a lead and a standing document")
-            .ran
-    }
 }
 
 fn generations() -> (Arc<MemoryStore>, Generations) {

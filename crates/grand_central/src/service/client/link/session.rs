@@ -33,7 +33,7 @@ use super::{
     records::{ended, Held, Id, Keys, Pins, Unanswered},
     states_demand, DecideLane, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued,
     State, Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
-    TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    TICKET_KEPT, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -66,9 +66,8 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct Shared {
     state: Mutex<State>,
-    // `State::session` while it is open or seated, else 0: updated under `state`'s lock on
-    // seat, unseat and close (`State::close` zeroes it before detaching `open`); read unlocked.
-    current_session: AtomicU64,
+    // Active session id (`open` or `seated`), else 0; shared with `State::current_session` and read unlocked.
+    current_session: Arc<AtomicU64>,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
     // Mirrors `State::gateways` outside the state lock (`Self::publish_gateways`).
@@ -204,6 +203,7 @@ impl Shared {
     pub(super) fn new() -> Arc<Self> {
         // No session is seated: who waits for one's end returns at once.
         let (_, stopped) = watch::channel(());
+        let current_session = Arc::new(AtomicU64::new(0));
         Arc::new(Self {
             state: Mutex::new(State {
                 floor: 0,
@@ -212,6 +212,7 @@ impl Shared {
                 ended: None,
                 cut: 0,
                 session: 0,
+                current_session: Arc::clone(&current_session),
                 welcome: Arc::default(),
                 gateways: 0,
                 spec: None,
@@ -233,11 +234,14 @@ impl Shared {
                 tickets: FxHashMap::default(),
                 unfiled: VecDeque::new(),
                 unfiled_until: None,
-                turned: Vec::new(),
+                turned: FxHashMap::default(),
                 gone: VecDeque::new(),
+                gone_ids: FxHashMap::default(),
+                gone_seq: 0,
                 roomless: BTreeSet::new(),
+                prev_window: None,
             }),
-            current_session: AtomicU64::new(0),
+            current_session,
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             gateways: watch::Sender::new(0),
@@ -363,15 +367,16 @@ impl Shared {
     }
 
     fn fail_on_panic(
-        self: &Arc<Self>,
+        self: Arc<Self>,
         session: u64,
         welcome: Option<Arc<Welcome>>,
         panic: Box<dyn Any + Send>,
     ) -> ! {
-        contained(|| self.end(self.state.lock(), session, Error::LinkEnded));
+        contained(|| Self::end(self.state.lock(), session, Error::LinkEnded));
         if let Some(welcome) = welcome {
             contained(|| self.schedule_alone(welcome));
         }
+        contained(move || drop(self));
         resume_unwind(panic);
     }
 
@@ -393,19 +398,18 @@ impl Shared {
         self.keys.lock().rows(listed);
     }
 
-    fn sync_current(&self, state: &State) {
-        let on = state.open.is_some() || state.seated.is_some();
-        self.current_session
-            .store(if on { state.session } else { 0 }, Ordering::Release);
+    fn session_is_current(current: &AtomicU64, session: u64) -> bool {
+        session != 0 && current.load(Ordering::Acquire) == session
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_current_session(&self, session: u64) -> bool {
+        Self::session_is_current(&self.current_session, session)
     }
 
     pub(super) fn raise_floor(&self, floor: u64) {
         let mut state = self.state.lock();
         state.floor = state.floor.max(floor);
-    }
-
-    pub(super) fn is_current_session(&self, session: u64) -> bool {
-        session != 0 && self.current_session.load(Ordering::Acquire) == session
     }
 
     pub(super) fn seat(
@@ -416,10 +420,7 @@ impl Shared {
     ) -> (SessionPlace<'_>, u64) {
         let (stop, stopped) = watch::channel(());
         let mut state = self.state.lock();
-        let before = (
-            state.close(&self.current_session, Error::Redialed),
-            state.seated.take(),
-        );
+        let before = (state.close(Error::Redialed), state.seated.take());
         if self.says_breaker.load(Ordering::Relaxed) {
             let breaker = gateway_veto::Kind::Breaker;
             state.vetoes.retain(|(_, kind), _| *kind != breaker);
@@ -437,14 +438,14 @@ impl Shared {
             _stop: stop,
             retired: Marks::default(),
         });
-        self.sync_current(&state);
+        state.sync_current();
         let (session, floor) = (state.session, state.floor);
         drop(state);
         let seat = SessionPlace {
             shared: self,
             session,
         };
-        drop_opens([before.0, before.1], None);
+        Open::drop_pair(before);
         (seat, floor)
     }
 
@@ -455,9 +456,11 @@ impl Shared {
         } else {
             None
         };
-        self.sync_current(&state);
+        state.sync_current();
         drop(state);
-        drop_opens([seated], None);
+        if let Some(seated) = seated {
+            seated.drop_contained();
+        }
     }
 
     pub(super) fn session_frames(
@@ -478,14 +481,13 @@ impl Shared {
     }
 
     pub(super) fn decide_requests(
-        self: &Arc<Self>,
+        &self,
         session: u64,
         queued: mpsc::UnboundedReceiver<DecideRequest>,
     ) -> impl Stream<Item = DecideRequest> + use<> {
-        let shared = Arc::downgrade(self);
+        let current = Arc::clone(&self.current_session);
         UnboundedReceiverStream::new(queued).map_while(move |request| {
-            let current = shared.upgrade()?.is_current_session(session);
-            current.then_some(request)
+            Self::session_is_current(&current, session).then_some(request)
         })
     }
 
@@ -560,21 +562,25 @@ impl Shared {
                 }
                 state.left(lease, &mut retired);
             }
-            let credit = if term >= state.floor {
+            let mut credit = 0;
+            if term >= state.floor {
                 state.floor = term;
-                welcome.decide_window
-            } else {
-                0
-            };
+                credit = welcome.decide_window;
+            }
             open.lanes = senders
                 .into_iter()
-                .map(|requests| DecideLane { requests, credit })
+                .map(|r| DecideLane {
+                    requests: r,
+                    credit,
+                })
                 .collect();
             let welcome = Arc::new(welcome);
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
             state.open = Some(open);
+            state.sync_current();
             state.ended = None;
+            state.retire_obsolete_turns(Instant::now());
             state.asks_again(&mut wakes);
             (state.stopped.clone(), line, welcome)
         };
@@ -591,26 +597,14 @@ impl Shared {
             }
         }
         if let Some(panic) = first {
-            self.fail_on_panic(session, Some(welcome), panic);
+            Arc::clone(self).fail_on_panic(session, Some(welcome), panic);
         }
         let mut readers = Vec::with_capacity(1 + decisions.len());
-        readers.push(self.reader(
-            session,
-            stopped.clone(),
-            controller,
-            Self::read_session,
-            SESSION_ENDED,
-            Some(welcome),
-        ));
+        let (s0, ctl) = (stopped.clone(), Self::read_session);
+        readers.push(self.reader(session, s0, controller, ctl, SESSION_ENDED, Some(welcome)));
         for (lane, stream) in decisions.into_iter().enumerate() {
-            readers.push(self.reader(
-                session,
-                stopped.clone(),
-                stream,
-                move |shared, session, frame| shared.read_decide_lane(session, lane, frame),
-                DECIDE_ENDED,
-                None,
-            ));
+            let read = move |sh: &Self, ses, f| sh.read_decide_lane(ses, lane, f);
+            readers.push(self.reader(session, stopped.clone(), stream, read, DECIDE_ENDED, None));
         }
         Some(readers)
     }
@@ -668,9 +662,9 @@ impl Shared {
     }
 
     /// The end that takes the queues writes why: a later end finds none, and its cause is dropped.
-    pub(super) fn end(&self, mut state: MutexGuard<'_, State>, session: u64, why: Error) {
+    pub(super) fn end(mut state: MutexGuard<'_, State>, session: u64, why: Error) {
         let open = if state.session == session {
-            state.close(&self.current_session, why)
+            state.close(why)
         } else {
             None
         };
@@ -842,13 +836,10 @@ impl Shared {
         if !matches!(sent, Err(mpsc::error::TrySendError::Full(_))) {
             return Ok(());
         }
-        let gone = (
-            state.close(&self.current_session, Error::FrameQueueFull),
-            state.seated.take(),
-        );
-        self.sync_current(&state);
+        let gone = (state.close(Error::FrameQueueFull), state.seated.take());
+        state.sync_current();
         drop(state);
-        drop_opens([gone.0, gone.1], None);
+        Open::drop_pair(gone);
         Ok(())
     }
 
@@ -884,19 +875,20 @@ impl Shared {
             return;
         };
         if let Err(mpsc::error::TrySendError::Full(_)) = open.reports.try_send((frame, None)) {
-            let full = state.close(&self.current_session, Error::FrameQueueFull);
+            let full = state.close(Error::FrameQueueFull);
             drop(state);
-            drop_opens([full], None);
+            if let Some(open) = full {
+                open.drop_contained();
+            }
         }
     }
 
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
         let mut retired = Marks::default();
-        self.report_locked(self.state.lock(), frame, single, &mut retired);
+        Self::report_locked(self.state.lock(), frame, single, &mut retired);
     }
 
     fn report_locked(
-        &self,
         mut state: MutexGuard<'_, State>,
         mut frame: gateway_frame::Frame,
         single: bool,
@@ -937,10 +929,12 @@ impl Shared {
         match open.reports.try_send((frame, single.then(Instant::now))) {
             Ok(()) => state.left(lease, retired),
             Err(mpsc::error::TrySendError::Full((frame, _))) => {
-                let full = state.close(&self.current_session, Error::FrameQueueFull);
+                let full = state.close(Error::FrameQueueFull);
                 state.wait(frame, single, retired);
                 drop(state);
-                drop_opens([full], Some(retired));
+                if let Some(open) = full {
+                    open.drop_contained();
+                }
             }
             Err(mpsc::error::TrySendError::Closed((frame, _))) => {
                 state.wait(frame, single, retired);
@@ -1066,7 +1060,7 @@ impl Shared {
         clippy::disallowed_methods,
         reason = "a dropped link wakes all readers, and the one that waits on holds no link"
     )]
-    fn reader<T: Send + 'static, F: Fn(&Self, u64, T) + Send + 'static>(
+    fn reader<T, F>(
         self: &Arc<Self>,
         session: u64,
         mut stopped: watch::Receiver<()>,
@@ -1074,7 +1068,11 @@ impl Shared {
         read: F,
         clean_end: &'static str,
         welcome: Option<Arc<Welcome>>,
-    ) -> JoinHandle<()> {
+    ) -> JoinHandle<()>
+    where
+        T: Send + 'static,
+        F: Fn(&Self, u64, T) + Send + 'static,
+    {
         let shared = Arc::downgrade(self);
         tokio::spawn(async move {
             // The stream lives as long as its reading: the wait behind it
@@ -1103,7 +1101,7 @@ impl Shared {
                         None => Status::ok(clean_end),
                     };
                     if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
-                        shared.end(shared.state.lock(), session, status.into());
+                        Self::end(shared.state.lock(), session, status.into());
                     })) {
                         shared.fail_on_panic(session, welcome, panic);
                     }
@@ -1146,7 +1144,7 @@ impl Shared {
         }
         let (term, floor) = (frame.term, state.floor);
         if state.observe(term).is_none() {
-            self.end(state, session, Error::BelowFloor { term, floor });
+            Self::end(state, session, Error::BelowFloor { term, floor });
             return;
         }
         // A controller tells a moved count in any frame; a build that knows no count states none,
@@ -1155,8 +1153,7 @@ impl Shared {
         let mut closed = None;
         let effect = match frame.frame {
             Some(controller_frame::Frame::NotLeader(not_leader)) => {
-                let why = Error::NotLeader(not_leader.leader_address);
-                closed = state.close(&self.current_session, why);
+                closed = state.close(Error::NotLeader(not_leader.leader_address));
                 Effect::None
             }
             Some(controller_frame::Frame::Spec(push)) => {
@@ -1170,10 +1167,11 @@ impl Shared {
             // kept here go with this one.
             Some(controller_frame::Frame::Turns(turns)) => {
                 let now = Instant::now();
-                let mut turn = |id| state.turn(id, now, &mut wakes);
+                let mut pruned = false;
+                let mut turn = |id| state.turn(id, now, &mut pruned, &mut wakes);
                 if !turns.tickets.into_iter().all(&mut turn) {
                     state.turned.clear();
-                    closed = state.close(&self.current_session, Error::FrameQueueFull);
+                    closed = state.close(Error::FrameQueueFull);
                 }
                 Effect::None
             }
@@ -1199,7 +1197,7 @@ impl Shared {
             }),
         }
         if let Some(open) = closed {
-            catching(&mut first, move || open.drop_contained());
+            open.drop_into(&mut first);
         }
         if let Some(panic) = wakes.flush() {
             if first.is_some() {
@@ -1231,7 +1229,7 @@ impl Shared {
         }
         let (term, floor) = (frame.term, state.floor);
         let Some(open) = state.observe(term) else {
-            self.end(state, session, Error::BelowFloor { term, floor });
+            Self::end(state, session, Error::BelowFloor { term, floor });
             return;
         };
         let answer = match frame.answer {
@@ -1249,12 +1247,12 @@ impl Shared {
                 Answer::Busy(busy)
             }
             Some(decide_answer::Answer::Busy(_)) => {
-                self.end(state, session, Error::NotLeader(String::new()));
+                Self::end(state, session, Error::NotLeader(String::new()));
                 return;
             }
             None => {
                 let nothing = "an answer of the decide stream carries nothing";
-                self.end(state, session, Error::NoDecision(nothing.to_owned()));
+                Self::end(state, session, Error::NoDecision(nothing.to_owned()));
                 return;
             }
         };
@@ -1331,11 +1329,11 @@ impl Shared {
             if provisional.is_for(lease.id) {
                 let mut retired = Marks::default();
                 let mut state = self.state.lock();
-                // Undo `read_decide_lane`'s provisional entry; a new lease leaves Hello even while
-                // its release waits in `line` (never dispatched). A decode call's release is
-                // skipped once session close, `again`, a dispatch, or decode end retired it.
+                // Undo `read_decide`'s provisional entry; a new lease leaves the Hello even while
+                // its release waits in `line`, as it was never dispatched. A decode call's release
+                // is skipped once session close, `again`, a dispatch, or decode end retired it.
                 if state.rollback(mem::take(&mut provisional), ended(&frame), &mut retired) {
-                    self.report_locked(state, frame, side == Side::Single, &mut retired);
+                    Self::report_locked(state, frame, side == Side::Single, &mut retired);
                 }
             } else {
                 self.report(frame, side == Side::Single);
@@ -1400,17 +1398,39 @@ impl Shared {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
-        state.turned.retain(|(turn, _)| *turn != id);
-        state.gone.push_front(id);
-        state.gone.truncate(TURNS);
+        state.turned.remove(&id);
+        state.remember_gone(id);
         if let Some(frame) = frame {
-            self.report_locked(state, frame, false, &mut retired);
+            Self::report_locked(state, frame, false, &mut retired);
         } else {
             drop(state);
         }
         drop(retired);
         #[cfg(test)]
         test_hook::after_lets_go(id);
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        let open = state.open.take();
+        let seated = state.seated.take();
+        state.sync_current();
+        let spec = mem::replace(&mut self.spec, watch::Sender::new(None));
+        let gateways = mem::replace(&mut self.gateways, watch::Sender::new(0));
+        let mut first = None;
+        if let Some(open) = open {
+            catching(&mut first, move || open.drop_contained());
+        }
+        if let Some(seated) = seated {
+            catching(&mut first, move || seated.drop_contained());
+        }
+        catching(&mut first, move || drop(spec));
+        catching(&mut first, move || drop(gateways));
+        if let Some(panic) = first {
+            resume_unwind(panic);
+        }
     }
 }
 
@@ -1524,19 +1544,6 @@ impl<S: Deref<Target = Shared>> Drop for Pending<S> {
         if let Some((decision, provisional)) = release {
             self.shared.release_decision(decision, provisional);
         }
-    }
-}
-
-fn drop_opens(opens: impl IntoIterator<Item = Option<Open>>, retired: Option<&mut Marks>) {
-    let mut first = None;
-    for open in opens.into_iter().flatten() {
-        catching(&mut first, move || open.drop_contained());
-    }
-    if let Some(retired) = retired {
-        retired.drop_into(&mut first);
-    }
-    if let Some(panic) = first {
-        resume_unwind(panic);
     }
 }
 

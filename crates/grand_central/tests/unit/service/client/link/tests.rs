@@ -4,14 +4,17 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     mem,
+    panic::panic_any,
     pin::{pin, Pin},
     rc::Rc,
-    task::{Context, Poll, Waker},
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashSet;
 use tokio::{
+    sync::Notify,
     task::JoinHandle,
     time::{advance, timeout},
 };
@@ -39,8 +42,10 @@ mod asked_again;
 mod breaker_tells;
 mod channel_sends;
 mod counts;
+mod detached_open;
 mod documents;
 mod sessions;
+mod shared_drop;
 mod tells;
 mod vetoes;
 
@@ -60,7 +65,7 @@ pub(crate) struct Peer {
     pub(crate) requests: Pin<Box<dyn Stream<Item = DecideRequest>>>,
     controller: Option<mpsc::UnboundedSender<Result<ControllerFrame, Status>>>,
     decide: Option<mpsc::UnboundedSender<Result<DecideAnswer, Status>>>,
-    readers: Vec<JoinHandle<()>>,
+    readers: [JoinHandle<()>; 2],
     floor: u64,
 }
 
@@ -137,7 +142,7 @@ impl Peer {
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
         shared.welcomed(number, WELCOME_TERM.max(floor), gateways, &told.hashing);
-        let readers = shared
+        let readers: [JoinHandle<()>; 2] = shared
             .start(
                 number,
                 told,
@@ -146,7 +151,9 @@ impl Peer {
                 vec![(request, UnboundedReceiverStream::new(decisions))],
                 None,
             )
-            .expect("the seated session starts");
+            .expect("the seated session starts")
+            .try_into()
+            .expect("controller and decide");
         drop(seat);
         Self {
             link,
@@ -170,7 +177,7 @@ impl Peer {
         window: u32,
         session: mpsc::UnboundedReceiver<Result<ControllerFrame, Status>>,
         decisions: mpsc::UnboundedReceiver<Result<DecideAnswer, Status>>,
-    ) -> Option<Vec<JoinHandle<()>>> {
+    ) -> Option<[JoinHandle<()>; 2]> {
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let shared = &self.link.shared;
@@ -181,14 +188,16 @@ impl Peer {
         let _reports = shared.session_frames(number, first, reports);
         let _requests = shared.decide_requests(number, requests);
         shared.welcomed(number, WELCOME_TERM.max(floor), Some(0), &told.hashing);
-        shared.start(
-            number,
-            told,
-            WELCOME_TERM.max(floor),
-            UnboundedReceiverStream::new(session),
-            vec![(request, UnboundedReceiverStream::new(decisions))],
-            None,
-        )
+        shared
+            .start(
+                number,
+                told,
+                WELCOME_TERM.max(floor),
+                UnboundedReceiverStream::new(session),
+                vec![(request, UnboundedReceiverStream::new(decisions))],
+                None,
+            )
+            .map(|r| r.try_into().expect("controller and decide"))
     }
 
     pub(crate) fn redial_speaking(&mut self, window: u32, protocol: u32) -> Self {
@@ -324,7 +333,7 @@ impl Peer {
         assert!(matches!(first.frame, Some(gateway_frame::Frame::Hello(_))));
     }
 
-    async fn readers_end(readers: Vec<JoinHandle<()>>) {
+    async fn readers_end(readers: impl IntoIterator<Item = JoinHandle<()>>) {
         for reader in readers {
             within(reader).await.expect("the reader ends cleanly");
         }
@@ -339,8 +348,7 @@ impl Peer {
     }
 
     async fn join_panicked_pair(self, controller_failed: bool, expected: &str) {
-        let [controller, decide]: [JoinHandle<()>; 2] =
-            self.readers.try_into().expect("controller and decide");
+        let [controller, decide] = self.readers;
         let (failed, sibling) = if controller_failed {
             (controller, decide)
         } else {
@@ -369,6 +377,66 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 
 pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+struct FnWaker<F: Fn() + Send + Sync> {
+    ran: AtomicBool,
+    done: Notify,
+    f: F,
+}
+
+impl<F: Fn() + Send + Sync + 'static> Wake for FnWaker<F> {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        (self.f)();
+        self.done.notify_one();
+    }
+}
+
+fn fn_waker<F: Fn() + Send + Sync + 'static>(f: F) -> (Arc<FnWaker<F>>, Waker) {
+    let state = Arc::new(FnWaker {
+        ran: AtomicBool::new(false),
+        done: Notify::new(),
+        f,
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+struct PanicWaker {
+    msg: &'static str,
+    ran: AtomicBool,
+}
+
+impl Wake for PanicWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        panic_any(self.msg);
+    }
+}
+
+fn panic_waker(msg: &'static str) -> (Arc<PanicWaker>, Waker) {
+    let state = Arc::new(PanicWaker {
+        msg,
+        ran: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+fn panic_str(payload: &(dyn Any + Send)) -> Option<&str> {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
@@ -904,6 +972,7 @@ async fn an_ask_hands_where_an_encode_requests_items_go() {
     let placed = EncodePlaced {
         encoders: vec![encoder(9), encoder(4)],
         one: false,
+        overload_lifted: true,
     };
     let pair = [Side::Prefill, Side::Decode];
     let mut asked = Box::pin(peer.link.ask(request(1), WAIT));

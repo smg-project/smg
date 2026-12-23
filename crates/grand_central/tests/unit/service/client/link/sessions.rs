@@ -2,8 +2,8 @@ use std::{
     convert::Infallible,
     future::{ready, Ready},
     net::{Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicBool, AtomicUsize},
-    task::Wake,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::atomic::AtomicUsize,
 };
 
 use axum::{
@@ -171,7 +171,7 @@ async fn what_an_ended_session_left_behind_reaches_nothing_of_the_next() {
         ..ControllerFrame::default()
     };
     shared.read_session(first, above);
-    shared.end(shared.state(), first, Error::LinkEnded);
+    Shared::end(shared.state(), first, Error::LinkEnded);
     assert!(link.stands() && link.ended().is_none());
     assert_eq!(link.term_floor(), WELCOME_TERM);
     assert!(poll(asked.as_mut()).is_pending());
@@ -204,6 +204,431 @@ async fn two_dials_at_once_take_their_turns() {
     assert!(matches!(second, Err(Error::NoAnswer { .. })), "{second:?}");
     assert_eq!(started.elapsed(), 2 * ANSWER_WAIT);
     assert!(link.stands());
+}
+
+#[test]
+fn is_current_session_tracks_seat_start_unseat_and_close() {
+    channel_sends::block_in_thread("decide_requests during close", || async {
+        let link = Link::idle();
+        let shared = &link.shared;
+        assert!(!shared.is_current_session(0));
+        assert!(!shared.is_current_session(1));
+
+        let seat = seated(&link);
+        let first = seat.session();
+        assert!(shared.is_current_session(first));
+        drop(seat);
+        assert!(!shared.is_current_session(first));
+
+        let mut peer = Peer::new(1);
+        let peer_shared = Arc::clone(&peer.link.shared);
+        let active = peer_shared.state().session;
+        assert!(peer_shared.is_current_session(active));
+        assert!(!peer_shared.is_current_session(active + 1));
+        peer.end_session().await;
+        assert!(!peer_shared.is_current_session(active));
+
+        let mut peer = Peer::new(1);
+        peer.read_hello().await;
+        let session = peer.link.shared.state().session;
+        assert!(peer.link.shared.is_current_session(session));
+        let mut buffered = Box::pin(peer.link.ask(request(1), WAIT));
+        assert!(poll(buffered.as_mut()).is_pending());
+        for _ in 0..FRAME_QUEUE {
+            peer.link.queue_frame(gone(7));
+        }
+        let ended_at_close = Rc::new(Cell::new(None));
+        let observed = Rc::clone(&ended_at_close);
+        let mut requests = peer.requests;
+        AT_THE_CLOSE.with(|at| {
+            *at.borrow_mut() = Some(Box::new(move || {
+                observed.set(Some(matches!(
+                    poll(pin!(requests.next())),
+                    Poll::Ready(None)
+                )));
+            }));
+        });
+        closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
+        assert_eq!(
+            ended_at_close.get(),
+            Some(true),
+            "decide_requests ended before hand_back"
+        );
+        assert!(!peer.link.shared.is_current_session(session));
+        assert!(matches!(
+            within(buffered).await,
+            Err(DecisionUnavailable::Ended)
+        ));
+
+        let mut peer = Peer::patient(1);
+        peer.read_hello().await;
+        let session = peer.link.shared.state().session;
+        assert!(peer.link.shared.is_current_session(session));
+        for _ in 0..FRAME_QUEUE {
+            peer.link.queue_frame(gone(7));
+        }
+        closes(&peer.link, || peer.link.spec_ack(7, Ok(()))).await;
+        assert!(!peer.link.shared.is_current_session(session));
+
+        let mut peer = Peer::patient(1);
+        peer.read_hello().await;
+        let session = peer.link.shared.state().session;
+        for _ in 0..FRAME_QUEUE {
+            peer.link.queue_frame(gone(7));
+        }
+        closes(&peer.link, || {
+            let _ = peer.link.veto(
+                WorkerId(7),
+                gateway_veto::Kind::Breaker,
+                Duration::from_secs(30),
+            );
+        })
+        .await;
+        assert!(!peer.link.shared.is_current_session(session));
+
+        let mut peer = Peer::new(1);
+        let old_session = peer.link.shared.state().session;
+        let mut redialed_ask = Box::pin(peer.link.ask(request(2), WAIT));
+        assert!(poll(redialed_ask.as_mut()).is_pending());
+        let next_seat = seated(&peer.link);
+        assert!(!peer.link.shared.is_current_session(old_session));
+        assert!(peer.link.shared.is_current_session(next_seat.session()));
+        assert!(matches!(
+            poll(pin!(peer.requests.next())),
+            Poll::Ready(None)
+        ));
+        assert!(matches!(
+            within(redialed_ask).await,
+            Err(DecisionUnavailable::Ended)
+        ));
+        drop(next_seat);
+        assert!(!peer.link.shared.is_current_session(old_session + 1));
+
+        let mut peer = Peer::new(1);
+        drop(
+            peer.link
+                .shared
+                .begin(request(9), None, 0)
+                .expect("queued request"),
+        );
+        let mut requests = peer.requests;
+        let controller = peer.controller.take();
+        let decide = peer.decide.take();
+        let readers = peer.readers;
+        let weak = Arc::downgrade(&peer.link.shared);
+        drop(peer.link);
+        assert!(weak.upgrade().is_none());
+        assert!(matches!(poll(pin!(requests.next())), Poll::Ready(None)));
+        drop(controller);
+        drop(decide);
+        Peer::readers_end(readers).await;
+    });
+}
+
+async fn assert_close_contains_waker_panics(
+    fill_queue: bool,
+    trigger: impl FnOnce(&Link, u64) + std::panic::UnwindSafe,
+) {
+    let mut peer = Peer::new(1);
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+
+    let (ask_waker, waker1) = panic_waker("pending ask waker panic");
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut asked = pin!(link.ask(request(1), WAIT));
+    assert!(asked.as_mut().poll(&mut cx1).is_pending());
+
+    let (closed_waker, waker2) = panic_waker("closed waker panic");
+    let mut cx2 = Context::from_waker(&waker2);
+    let mut closed = pin!(link.closed());
+    assert!(closed.as_mut().poll(&mut cx2).is_pending());
+
+    if fill_queue {
+        for _ in 0..FRAME_QUEUE {
+            link.queue_frame(gone(7));
+        }
+    }
+
+    let err = catch_unwind(AssertUnwindSafe(|| trigger(&link, session)))
+        .expect_err("first waker panic resumes");
+    assert_eq!(panic_str(err.as_ref()), Some("pending ask waker panic"));
+    assert!(ask_waker.ran.load(Ordering::SeqCst));
+    assert!(closed_waker.ran.load(Ordering::SeqCst));
+    assert!(!link.stands());
+    assert!(poll(pin!(link.closed())).is_ready());
+    assert!(link.shared.state().seated.is_none());
+    assert!(!link.shared.is_current_session(session));
+    assert!(!link.shared.is_current_session(session + 1));
+
+    peer.close_streams();
+    Peer::readers_end(peer.readers).await;
+}
+
+#[tokio::test]
+async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
+    assert_close_contains_waker_panics(false, |link, session| {
+        Shared::end(link.shared.state(), session, Error::LinkEnded);
+    })
+    .await;
+    assert_close_contains_waker_panics(true, |link, _| {
+        link.queue_frame(gone(8));
+    })
+    .await;
+    assert_close_contains_waker_panics(true, |link, _| {
+        link.spec_ack(7, Ok(()));
+    })
+    .await;
+    assert_close_contains_waker_panics(true, |link, _| {
+        let _ = link.veto(
+            WorkerId(7),
+            gateway_veto::Kind::Breaker,
+            Duration::from_secs(30),
+        );
+    })
+    .await;
+    assert_close_contains_waker_panics(false, |link, _| {
+        let _seat = seated(link);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_turns_deduplicate_prune_and_refresh_gone() {
+    let mut peer = Peer::new(1);
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+    let send_turns = |tickets: Vec<u64>| {
+        link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: WELCOME_TERM,
+                frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
+                ..ControllerFrame::default()
+            },
+        );
+    };
+
+    let bound = u64::try_from(TURNS).expect("TURNS fits in u64");
+    send_turns((1..=bound / 2).collect());
+    advance(DISPATCH_TTL - Duration::from_secs(1)).await;
+    let second_wave = Instant::now();
+    send_turns((bound / 2 + 1..=bound).collect());
+    assert!(link.stands());
+    assert_eq!(link.shared.state().turned.len(), TURNS);
+
+    advance(Duration::from_millis(100)).await;
+    let replayed_at = Instant::now();
+    send_turns(vec![1, bound / 2, bound / 2, bound]);
+    assert!(link.stands());
+    assert_eq!(link.shared.state().turned.len(), TURNS);
+    assert_eq!(link.shared.state().turned.get(&1), Some(&replayed_at));
+    assert_eq!(
+        link.shared.state().turned.get(&(bound / 2)),
+        Some(&replayed_at)
+    );
+    assert_eq!(
+        link.shared.state().turned.get(&(bound / 2 + 1)),
+        Some(&second_wave)
+    );
+
+    advance(Duration::from_millis(900)).await;
+    send_turns((bound + 1..=bound + bound / 2 - 2).collect());
+    assert!(link.stands());
+    assert_eq!(link.shared.state().turned.len(), TURNS);
+    assert!(!link.shared.state().turned.contains_key(&2));
+    assert!(link.shared.state().turned.contains_key(&1));
+    assert!(link.shared.state().turned.contains_key(&(bound / 2 + 1)));
+    assert!(link.shared.state().turned.contains_key(&(bound + 1)));
+
+    for id in 10_000..10_000 + bound {
+        link.lets_go(id);
+    }
+    link.lets_go(10_000);
+    link.lets_go(10_000 + bound);
+    {
+        let state = link.shared.state();
+        assert_eq!(state.gone_ids.len(), TURNS);
+        assert!(state.gone_ids.contains_key(&10_000));
+        assert!(!state.gone_ids.contains_key(&10_001));
+        assert!(state.gone_ids.contains_key(&(10_000 + bound)));
+    }
+    send_turns(vec![10_000, 10_000 + bound - 1]);
+    assert!(link.stands());
+    assert!(!link.shared.state().turned.contains_key(&10_000));
+
+    let need = 2 * TURNS - link.shared.state().gone.len();
+    for _ in 0..need {
+        link.lets_go(10_000);
+    }
+    assert_eq!(link.shared.state().gone.len(), 2 * TURNS);
+    link.lets_go(10_000);
+    {
+        let state = link.shared.state();
+        assert_eq!(state.gone_ids.len(), TURNS);
+        assert_eq!(state.gone.len(), TURNS);
+        assert!(state.gone.capacity() <= 2 * TURNS);
+    }
+
+    send_turns(vec![10_001]);
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    assert!(link.shared.state().turned.is_empty());
+    assert!(!link.shared.is_current_session(session));
+    peer.close_streams();
+    Peer::readers_end(peer.readers).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn early_turn_survives_redial_for_unfiled_queued_ticket() {
+    let mut peer = Peer::patient(8);
+    peer.read_hello().await;
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+
+    let mut asked = Box::pin(link.ask(request(1), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(request(1)));
+    let queued = decide_answer::Answer::Decision(Decision {
+        outcome: Some(decision::Outcome::Queue(Queue {
+            ticket: 77,
+            max_wait_micros: 30_000_000,
+        })),
+        ..Decision::default()
+    });
+    peer.answer(1, WELCOME_TERM, queued);
+    within(asked).await.expect("queued answer");
+
+    link.shared.read_session(
+        session,
+        ControllerFrame {
+            term: WELCOME_TERM,
+            frame: Some(controller_frame::Frame::Turns(Turns { tickets: vec![77] })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(link.shared.state().turned.contains_key(&77));
+
+    let mut old = peer.redial(8);
+    old.close_streams();
+    Peer::readers_end(old.readers).await;
+    peer.read_hello().await;
+    assert!(link.stands());
+    assert!(link.shared.state().turned.contains_key(&77));
+
+    let waiter = Waiter::for_test((Instant::now() + WAIT).into_std());
+    link.file_waiter(77, &waiter);
+    assert!(!link.shared.state().turned.contains_key(&77));
+    assert!(!waiter.mark_turned());
+
+    let next_session = link.shared.state().session;
+    link.shared.read_session(
+        next_session,
+        ControllerFrame {
+            term: WELCOME_TERM,
+            frame: Some(controller_frame::Frame::Turns(Turns { tickets: vec![78] })),
+            ..ControllerFrame::default()
+        },
+    );
+    peer.end_session().await;
+    assert!(link.shared.state().turned.contains_key(&78));
+}
+
+#[tokio::test(start_paused = true)]
+async fn filed_and_gone_turns_skip_early_turn_pruning() {
+    let mut peer = Peer::new(1);
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+    let send_turns = |tickets: Vec<u64>| {
+        link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: WELCOME_TERM,
+                frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
+                ..ControllerFrame::default()
+            },
+        );
+    };
+
+    send_turns(vec![81]);
+    let waiter = Waiter::for_test((Instant::now() + WAIT).into_std());
+    link.file_waiter(82, &waiter);
+    link.lets_go(83);
+
+    advance(DISPATCH_TTL).await;
+    send_turns(vec![82, 83]);
+    assert!(!waiter.mark_turned());
+    assert!(link.shared.state().turned.contains_key(&81));
+
+    send_turns(vec![84]);
+    assert!(!link.shared.state().turned.contains_key(&81));
+    assert!(link.shared.state().turned.contains_key(&84));
+
+    peer.end_session().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn files_consumes_early_turn_and_leaves_unturned_waiter_unmarked() {
+    let mut peer = Peer::new(1);
+    let link = peer.link.clone();
+    let session = link.shared.state().session;
+    let deadline = (Instant::now() + WAIT).into_std();
+    let send_turns = |tickets: Vec<u64>| {
+        link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: WELCOME_TERM,
+                frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
+                ..ControllerFrame::default()
+            },
+        );
+    };
+
+    send_turns(vec![41, 42]);
+    assert!(link.shared.state().turned.contains_key(&41));
+    assert!(link.shared.state().turned.contains_key(&42));
+
+    let early_waiter = Waiter::for_test(deadline);
+    let plain_waiter = Waiter::for_test(deadline);
+    {
+        let mut state = link.shared.state();
+        assert!(state.files(41, &early_waiter));
+        assert!(!state.turned.contains_key(&41));
+        assert!(state.tickets.contains_key(&41));
+        assert!(!early_waiter.mark_turned());
+
+        assert!(!state.files(43, &plain_waiter));
+        assert!(state.tickets.contains_key(&43));
+        assert!(state.turned.contains_key(&42));
+    }
+    assert!(plain_waiter.mark_turned());
+
+    let filed_early = Waiter::for_test(deadline);
+    let filed_plain = Waiter::for_test(deadline);
+    link.file_waiter(42, &filed_early);
+    assert!(!link.shared.state().turned.contains_key(&42));
+    assert!(!filed_early.mark_turned());
+
+    link.file_waiter(44, &filed_plain);
+    assert!(link.shared.state().tickets.contains_key(&44));
+    send_turns(vec![44]);
+    assert!(!link.shared.state().turned.contains_key(&44));
+    assert!(!filed_plain.mark_turned());
+
+    send_turns(vec![44]);
+    let replacement = Waiter::for_test(deadline);
+    assert!(link.shared.state().files(44, &replacement));
+    assert!(!replacement.mark_turned());
+
+    send_turns(vec![45]);
+    assert!(link.shared.state().turned.contains_key(&45));
+    link.lets_go(45);
+    assert!(!link.shared.state().turned.contains_key(&45));
+    assert!(link.shared.state().gone_ids.contains_key(&45));
+
+    peer.end_session().await;
 }
 
 #[test]
@@ -343,87 +768,6 @@ async fn striped_decide_streams_distribute_spill_credit_and_end_together() {
     Peer::readers_end(readers).await;
     drop(controller);
     drop(answer_txs);
-}
-
-#[tokio::test]
-async fn is_current_session_tracks_seat_start_unseat_and_close() {
-    let link = Link::idle();
-    let shared = &link.shared;
-    assert!(!shared.is_current_session(0));
-    assert!(!shared.is_current_session(1));
-
-    let seat = seated(&link);
-    let first = seat.session();
-    assert!(shared.is_current_session(first));
-    drop(seat);
-    assert!(!shared.is_current_session(first));
-
-    let mut peer = Peer::new(1);
-    let peer_shared = Arc::clone(&peer.link.shared);
-    let active = peer_shared.state().session;
-    assert!(peer_shared.is_current_session(active));
-    assert!(!peer_shared.is_current_session(active + 1));
-    peer.end_session().await;
-    assert!(!peer_shared.is_current_session(active));
-
-    let mut peer = Peer::new(1);
-    peer.read_hello().await;
-    let session = peer.link.shared.state().session;
-    assert!(peer.link.shared.is_current_session(session));
-    let mut buffered = Box::pin(peer.link.ask(request(1), WAIT));
-    assert!(poll(buffered.as_mut()).is_pending());
-    for _ in 0..FRAME_QUEUE {
-        peer.link.queue_frame(gone(7));
-    }
-    let ended_at_close = Rc::new(Cell::new(None));
-    let observed = Rc::clone(&ended_at_close);
-    let mut requests = peer.requests;
-    AT_THE_CLOSE.with(|at| {
-        *at.borrow_mut() = Some(Box::new(move || {
-            observed.set(Some(matches!(
-                poll(pin!(requests.next())),
-                Poll::Ready(None)
-            )));
-        }));
-    });
-    closes(&peer.link, || peer.link.queue_frame(gone(8))).await;
-    assert_eq!(
-        ended_at_close.get(),
-        Some(true),
-        "decide_requests ended before hand_back"
-    );
-    assert!(!peer.link.shared.is_current_session(session));
-    assert!(matches!(
-        within(buffered).await,
-        Err(DecisionUnavailable::Ended)
-    ));
-
-    let mut peer = Peer::patient(1);
-    peer.read_hello().await;
-    let session = peer.link.shared.state().session;
-    assert!(peer.link.shared.is_current_session(session));
-    for _ in 0..FRAME_QUEUE {
-        peer.link.queue_frame(gone(7));
-    }
-    closes(&peer.link, || peer.link.spec_ack(7, Ok(()))).await;
-    assert!(!peer.link.shared.is_current_session(session));
-
-    let mut peer = Peer::new(1);
-    let old_session = peer.link.shared.state().session;
-    let mut redialed_ask = Box::pin(peer.link.ask(request(2), WAIT));
-    assert!(poll(redialed_ask.as_mut()).is_pending());
-    let next_seat = seated(&peer.link);
-    assert!(!peer.link.shared.is_current_session(old_session));
-    assert!(peer.link.shared.is_current_session(next_seat.session()));
-    assert!(matches!(
-        poll(pin!(peer.requests.next())),
-        Poll::Ready(None)
-    ));
-    assert!(matches!(
-        within(redialed_ask).await,
-        Err(DecisionUnavailable::Ended)
-    ));
-    drop(next_seat);
 }
 
 #[tokio::test(start_paused = true)]
@@ -609,7 +953,7 @@ async fn striped_total_credit_has_room_and_file_waiter_for_credit_wake_waiters()
             }))
             .expect("credit grant sent");
     };
-    grant(0, WELCOME_TERM + 1, 1);
+    grant(1, WELCOME_TERM + 1, 1);
     within(async {
         while link.term_floor() < WELCOME_TERM + 1 {
             tokio::task::yield_now().await;
@@ -630,6 +974,10 @@ async fn striped_total_credit_has_room_and_file_waiter_for_credit_wake_waiters()
     })
     .await;
     assert_eq!(total_credit(), 2);
+    assert_eq!(
+        shared.state().open.as_ref().expect("open").lanes[0].credit,
+        0
+    );
     assert_eq!(poll(turn2.as_mut()), Poll::Ready(Turn::Now));
     assert_eq!(poll(turn3.as_mut()), Poll::Ready(Turn::Now));
     assert!(shared.state().roomless.is_empty());
@@ -721,18 +1069,19 @@ async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
 
     {
         let mut state = shared.state();
-        assert_eq!(state.turn_limit(), 4 * TURNS);
+        let now = Instant::now();
+        assert_eq!(state.turn_limit(now), 4 * TURNS);
         let saved = Arc::clone(&state.welcome);
         state.welcome = Arc::new(Welcome {
             decide_window: 2_048,
             ..(*saved).clone()
         });
-        assert_eq!(state.turn_limit(), 8_192);
+        assert_eq!(state.turn_limit(now), 8_192);
         state.welcome = Arc::new(Welcome {
             decide_window: u32::MAX,
             ..(*saved).clone()
         });
-        assert_eq!(state.turn_limit(), UNANSWERED);
+        assert_eq!(state.turn_limit(now), UNANSWERED);
         state.welcome = saved;
     }
 
@@ -852,6 +1201,719 @@ async fn striped_early_turns_fit_aggregate_lane_window_across_two_frames() {
     drop(req_streams);
 }
 
+#[tokio::test(start_paused = true)]
+async fn four_to_one_lane_reconnect_retires_obsolete_dedupes_replays_and_keeps_standing_turns() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let start_lanes = |lanes: usize, base_term: u64| {
+        let (report, reports) = mpsc::channel(FRAME_QUEUE);
+        let (controller, session) = mpsc::unbounded_channel();
+        let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+        let number = seat.session();
+        let first = shared.hello(GATEWAY, floor, 3);
+        let reports = Box::pin(shared.session_frames(number, first, reports));
+        let mut told = welcome(1_024, Duration::ZERO);
+        told.protocol = 3;
+        told.max_decide_streams = if lanes > 1 { 256 } else { 1 };
+        shared.welcomed(number, base_term, Some(0), &[]);
+        let mut req_streams = Vec::new();
+        let mut answer_txs = Vec::new();
+        let mut decides = Vec::new();
+        for _ in 0..lanes {
+            let (req_tx, req_rx) = mpsc::unbounded_channel();
+            let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+            req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+            answer_txs.push(ans_tx);
+            decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+        }
+        let readers = shared
+            .start(
+                number,
+                told,
+                base_term,
+                UnboundedReceiverStream::new(session),
+                decides,
+                None,
+            )
+            .expect("session starts");
+        drop(seat);
+        (
+            number,
+            reports,
+            controller,
+            answer_txs,
+            req_streams,
+            readers,
+        )
+    };
+
+    let (s0, _rep0, ctl0, ans0, reqs0, readers0) = start_lanes(4, WELCOME_TERM);
+    for (i, chunk) in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        shared.read_session(
+            s0,
+            ControllerFrame {
+                term: WELCOME_TERM + u64::try_from(i).expect("idx"),
+                frame: Some(controller_frame::Frame::Turns(Turns {
+                    tickets: chunk.to_vec(),
+                })),
+                ..ControllerFrame::default()
+            },
+        );
+    }
+    assert_eq!(shared.state().turned.len(), 2_048);
+
+    advance(Duration::from_secs(1)).await;
+    let (s1, _rep1, ctl1, ans1, reqs1, readers1) = start_lanes(1, WELCOME_TERM + 5);
+    drop((ctl0, ans0));
+    Peer::readers_end(readers0).await;
+    drop(reqs0);
+    assert!(shared.state().turned.is_empty());
+    shared.read_session(
+        s1,
+        ControllerFrame {
+            term: WELCOME_TERM + 5,
+            frame: Some(controller_frame::Frame::Turns(Turns {
+                tickets: vec![4_000],
+            })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 1);
+
+    let (s2, _rep2, ctl2, ans2, mut reqs2, readers2) = start_lanes(4, WELCOME_TERM + 10);
+    drop((ctl1, ans1));
+    Peer::readers_end(readers1).await;
+    drop(reqs1);
+
+    let engine = holding_engine();
+    let objects: Objects<Members> = Objects::new(Arc::new(WorkerRegistry::new()));
+    let list = PublishedList::new(Arc::from([]));
+    let standing_req = PlaceRequest {
+        request_id: Some("standing-1"),
+        ..PlaceRequest::of("m", WorkerLists::Single(list.lent()))
+    };
+    let lane_1 = lane_of(fingerprint(b"standing-1"), 4);
+    let mut standing_ask = Box::pin(engine.place_asked(&link, &objects, &standing_req, WAIT));
+    assert!(poll(standing_ask.as_mut()).is_pending());
+    let sent_1 = within(reqs2[lane_1].next())
+        .await
+        .expect("standing-1 sent on home lane");
+    ans2[lane_1]
+        .send(Ok(DecideAnswer {
+            request_id: sent_1.request_id,
+            term: WELCOME_TERM + 10,
+            answer: Some(decide_answer::Answer::Decision(Decision {
+                outcome: Some(decision::Outcome::Queue(Queue {
+                    ticket: 1,
+                    max_wait_micros: 30_000_000,
+                })),
+                ..Decision::default()
+            })),
+            encode: None,
+        }))
+        .expect("standing-1 queue answer sent");
+    let standing_asked = within(standing_ask).await;
+    assert!(standing_asked.unavailable().is_none());
+
+    let now = Instant::now();
+    {
+        let mut state = shared.state();
+        for id in 2..=2_048u64 {
+            state.answered(id, now + Duration::from_secs(30), now);
+        }
+    }
+    for (i, chunk) in (1..=2_560u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        shared.read_session(
+            s2,
+            ControllerFrame {
+                term: WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+                frame: Some(controller_frame::Frame::Turns(Turns {
+                    tickets: chunk.to_vec(),
+                })),
+                ..ControllerFrame::default()
+            },
+        );
+    }
+    assert_eq!(shared.state().turned.len(), 2_560);
+
+    advance(Duration::from_secs(1)).await;
+    let (s3, _rep3, ctl3, ans3, reqs3, readers3) = start_lanes(1, WELCOME_TERM + 20);
+    drop((ctl2, ans2));
+    Peer::readers_end(readers2).await;
+    drop(reqs2);
+
+    assert_eq!(shared.state().turned.len(), 2_048);
+    assert!(!shared.state().turned.contains_key(&2_049));
+
+    for chunk in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS) {
+        shared.read_session(
+            s3,
+            ControllerFrame {
+                term: WELCOME_TERM + 20,
+                frame: Some(controller_frame::Frame::Turns(Turns {
+                    tickets: chunk.to_vec(),
+                })),
+                ..ControllerFrame::default()
+            },
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 2_048);
+
+    shared.read_session(
+        s3,
+        ControllerFrame {
+            term: WELCOME_TERM + 21,
+            frame: Some(controller_frame::Frame::Turns(Turns {
+                tickets: (5_001..=6_024).collect(),
+            })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 3_072);
+
+    let Err(Unplaced::Held(t1)) = standing_asked.place(&standing_req) else {
+        panic!("expected held standing ticket 1");
+    };
+    assert_eq!(t1.id, 1);
+    assert_eq!(poll(pin!(engine.turn(t1))), Poll::Ready(Turn::Now));
+    for id in 2..=2_048u64 {
+        shared.lets_go(id);
+    }
+    assert!(shared.state().unfiled.is_empty());
+    assert_eq!(shared.state().turned.len(), 1_024);
+
+    advance(DISPATCH_TTL).await;
+    shared.read_session(
+        s3,
+        ControllerFrame {
+            term: WELCOME_TERM + 22,
+            frame: Some(controller_frame::Frame::Turns(Turns {
+                tickets: (7_001..=8_024).collect(),
+            })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), TURNS);
+
+    shared.read_session(
+        s3,
+        ControllerFrame {
+            term: WELCOME_TERM + 23,
+            frame: Some(controller_frame::Frame::Turns(Turns {
+                tickets: vec![9_999],
+            })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+
+    drop((ctl3, ans3));
+    Peer::readers_end(readers3).await;
+    drop(reqs3);
+}
+
+struct LaneSession {
+    number: u64,
+    _reports: Pin<Box<dyn Stream<Item = GatewayFrame>>>,
+    controller: mpsc::UnboundedSender<Result<ControllerFrame, Status>>,
+    answer_txs: Vec<mpsc::UnboundedSender<Result<DecideAnswer, Status>>>,
+    req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>>,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl LaneSession {
+    async fn end(self) {
+        drop((self.controller, self.answer_txs));
+        Peer::readers_end(self.readers).await;
+        drop(self.req_streams);
+    }
+}
+
+fn start_lanes(shared: &Arc<Shared>, lanes: usize, base_term: u64) -> LaneSession {
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let number = seat.session();
+    let first = shared.hello(GATEWAY, floor, 3);
+    let reports = Box::pin(shared.session_frames(number, first, reports));
+    let mut told = welcome(1_024, Duration::ZERO);
+    told.protocol = 3;
+    told.max_decide_streams = if lanes > 1 { 256 } else { 1 };
+    shared.welcomed(number, base_term, Some(0), &[]);
+    let mut req_streams: Vec<Pin<Box<dyn Stream<Item = DecideRequest>>>> = Vec::new();
+    let mut answer_txs = Vec::new();
+    let mut decides = Vec::new();
+    for _ in 0..lanes {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+        answer_txs.push(ans_tx);
+        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+    }
+    let readers = shared
+        .start(
+            number,
+            told,
+            base_term,
+            UnboundedReceiverStream::new(session),
+            decides,
+            None,
+        )
+        .expect("session starts");
+    drop(seat);
+    LaneSession {
+        number,
+        _reports: reports,
+        controller,
+        answer_txs,
+        req_streams,
+        readers,
+    }
+}
+
+fn read_turns(shared: &Arc<Shared>, session: u64, term: u64, tickets: Vec<u64>) {
+    shared.read_session(
+        session,
+        ControllerFrame {
+            term,
+            frame: Some(controller_frame::Frame::Turns(Turns { tickets })),
+            ..ControllerFrame::default()
+        },
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn prev_window_drains_turns_accepted_or_refreshed_before_accept_until() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s2 = start_lanes(shared, 4, WELCOME_TERM);
+    let now = Instant::now();
+    {
+        let mut state = shared.state();
+        for id in 1..=2_048u64 {
+            state.answered(id, now + Duration::from_secs(30), now);
+        }
+    }
+    for (i, chunk) in (1..=2_560u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s2.number,
+            WELCOME_TERM + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert_eq!(shared.state().turned.len(), 2_560);
+
+    advance(Duration::from_secs(1)).await;
+    let s3 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    s2.end().await;
+    assert_eq!(shared.state().turned.len(), 2_048);
+
+    advance(Duration::from_millis(50)).await;
+    for chunk in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS) {
+        read_turns(shared, s3.number, WELCOME_TERM + 10, chunk.to_vec());
+    }
+    read_turns(
+        shared,
+        s3.number,
+        WELCOME_TERM + 11,
+        (5_001..=6_024).collect(),
+    );
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 3_072);
+
+    for id in 1..=2_048u64 {
+        shared.lets_go(id);
+    }
+    assert!(shared.state().unfiled.is_empty());
+    assert_eq!(shared.state().turned.len(), TURNS);
+
+    advance(DISPATCH_TTL - Duration::from_millis(50)).await;
+    read_turns(
+        shared,
+        s3.number,
+        WELCOME_TERM + 12,
+        (7_001..=8_024).collect(),
+    );
+    assert!(link.stands());
+    assert!(link.ended().is_none());
+    assert_eq!(shared.state().turned.len(), 2 * TURNS);
+
+    advance(Duration::from_millis(50)).await;
+    read_turns(shared, s3.number, WELCOME_TERM + 13, vec![9_999]);
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    s3.end().await;
+
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let now = Instant::now();
+    {
+        let mut state = shared.state();
+        for id in 1..=2_048u64 {
+            state.answered(id, now + Duration::from_secs(2), now);
+        }
+    }
+    for (i, chunk) in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s0.number,
+            WELCOME_TERM + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    advance(Duration::from_secs(1)).await;
+    let s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    s0.end().await;
+    assert_eq!(shared.state().turned.len(), 2_048);
+
+    advance(Duration::from_millis(50)).await;
+    for chunk in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS) {
+        read_turns(shared, s1.number, WELCOME_TERM + 10, chunk.to_vec());
+    }
+    advance(DISPATCH_TTL - Duration::from_millis(50)).await;
+    read_turns(shared, s1.number, WELCOME_TERM + 11, vec![9_001]);
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 2_049);
+
+    advance(Duration::from_millis(50)).await;
+    read_turns(shared, s1.number, WELCOME_TERM + 12, vec![9_002]);
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 2);
+    assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
+    s1.end().await;
+
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    advance(Duration::from_secs(1)).await;
+    let s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    s0.end().await;
+    advance(Duration::from_millis(50)).await;
+    read_turns(shared, s1.number, WELCOME_TERM + 10, vec![1]);
+    advance(DISPATCH_TTL - Duration::from_millis(50)).await;
+    assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
+    s1.end().await;
+
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    advance(Duration::from_secs(1)).await;
+    let s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    s0.end().await;
+    advance(DISPATCH_TTL - Duration::from_millis(1)).await;
+    read_turns(shared, s1.number, WELCOME_TERM + 10, (1..=1_024).collect());
+    advance(Duration::from_millis(1)).await;
+    read_turns(
+        shared,
+        s1.number,
+        WELCOME_TERM + 11,
+        (2_001..=3_024).collect(),
+    );
+    assert!(link.stands());
+    advance(DISPATCH_TTL).await;
+    assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
+    s1.end().await;
+}
+
+async fn send_queue_reply(
+    link: &Link,
+    req_stream: &mut Pin<Box<dyn Stream<Item = DecideRequest>>>,
+    ans_tx: &mpsc::UnboundedSender<Result<DecideAnswer, Status>>,
+    req_id: u8,
+    term: u64,
+    ticket: u64,
+) {
+    let pending = link
+        .shared
+        .begin(request(req_id), None, 0)
+        .expect("ask queued");
+    let sent = within(req_stream.next()).await.expect("ask sent");
+    ans_tx
+        .send(Ok(DecideAnswer {
+            request_id: sent.request_id,
+            term,
+            answer: Some(decide_answer::Answer::Decision(Decision {
+                outcome: Some(decision::Outcome::Queue(Queue {
+                    ticket,
+                    max_wait_micros: 30_000_000,
+                })),
+                ..Decision::default()
+            })),
+            encode: None,
+        }))
+        .expect("queue reply sent");
+    assert!(matches!(
+        within(pending.wait()).await,
+        Ok(Answer::Decision(_, _))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_limit_stays_monotonic_on_unfiled_overflow_and_post_prev_window_queue_reply() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let mut s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let now = Instant::now();
+    let expiry = now + TICKET_KEPT + Duration::from_secs(30);
+    {
+        let mut state = shared.state();
+        for id in 1..=u64::try_from(4 * TURNS).expect("window fits u64") {
+            state.answered(id, expiry, now);
+        }
+    }
+    assert_eq!(shared.state().unfiled.len(), 4 * TURNS);
+    assert!(shared.state().unfiled_until.is_none());
+
+    let lane = lane_of(fingerprint(&[1]), 4);
+    send_queue_reply(
+        &link,
+        &mut s0.req_streams[lane],
+        &s0.answer_txs[lane],
+        1,
+        WELCOME_TERM,
+        4_097,
+    )
+    .await;
+    assert_eq!(shared.state().unfiled.len(), 4 * TURNS);
+    assert!(shared.state().unfiled_until.is_some());
+
+    advance(Duration::from_secs(1)).await;
+    let mut s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    s0.end().await;
+    advance(DISPATCH_TTL).await;
+    assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
+    assert_eq!(shared.state().turn_limit(Instant::now()), 5 * TURNS);
+
+    send_queue_reply(
+        &link,
+        &mut s1.req_streams[0],
+        &s1.answer_txs[0],
+        2,
+        WELCOME_TERM + 10,
+        4_098,
+    )
+    .await;
+    assert_eq!(shared.state().unfiled.len(), TURNS);
+    assert_eq!(shared.state().turn_limit(Instant::now()), 5 * TURNS);
+
+    for (i, chunk) in (1..=u64::try_from(5 * TURNS).expect("cap fits u64"))
+        .collect::<Vec<_>>()
+        .chunks(TURNS)
+        .enumerate()
+    {
+        read_turns(
+            shared,
+            s1.number,
+            WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 5 * TURNS);
+
+    read_turns(shared, s1.number, WELCOME_TERM + 20, vec![99_999]);
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+    s1.end().await;
+
+    let link = Link::idle();
+    let shared = &link.shared;
+    let s0 = start_lanes(shared, 4, WELCOME_TERM);
+    let t0 = Instant::now();
+    let standing_expiry = t0 + TICKET_KEPT + Duration::from_secs(30);
+    {
+        let mut state = shared.state();
+        for id in 1..=2_500u64 {
+            state.answered(id, standing_expiry, t0);
+        }
+    }
+    assert_eq!(shared.state().unfiled.len(), 2_500);
+    assert!(shared.state().unfiled_until.is_none());
+
+    advance(Duration::from_secs(1)).await;
+    let mut s1 = start_lanes(shared, 1, WELCOME_TERM + 10);
+    s0.end().await;
+    advance(DISPATCH_TTL).await;
+    assert_eq!(shared.state().window_limit(Instant::now()), TURNS);
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_500);
+
+    for (i, chunk) in (1..=2_500u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        read_turns(
+            shared,
+            s1.number,
+            WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+            chunk.to_vec(),
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 2_500);
+
+    send_queue_reply(
+        &link,
+        &mut s1.req_streams[0],
+        &s1.answer_txs[0],
+        3,
+        WELCOME_TERM + 15,
+        9_001,
+    )
+    .await;
+    assert_eq!(shared.state().unfiled.len(), TURNS);
+    assert!(shared.state().unfiled_until.is_some());
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_500);
+
+    read_turns(
+        shared,
+        s1.number,
+        WELCOME_TERM + 16,
+        (10_001..=11_024).collect(),
+    );
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 2_500 + TURNS);
+
+    send_queue_reply(
+        &link,
+        &mut s1.req_streams[0],
+        &s1.answer_txs[0],
+        4,
+        WELCOME_TERM + 17,
+        9_002,
+    )
+    .await;
+    assert_eq!(shared.state().turn_limit(Instant::now()), TURNS + 2_500);
+
+    advance(standing_expiry.saturating_duration_since(Instant::now())).await;
+    {
+        let mut state = shared.state();
+        let now = Instant::now();
+        state.prune_turned(now);
+        assert!(state.unfiled_until.is_none());
+        assert_eq!(state.unfiled.len(), 2);
+        assert_eq!(state.turn_limit(now), TURNS + 2);
+    }
+    advance(Duration::from_secs(10)).await;
+    {
+        let mut state = shared.state();
+        let now = Instant::now();
+        state.prune_turned(now);
+        assert!(state.unfiled.is_empty());
+        assert_eq!(state.turn_limit(now), TURNS);
+    }
+    s1.end().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn striped_released_ticket_history_covers_aggregate_window_of_cancellations() {
+    let link = Link::idle();
+    let shared = &link.shared;
+    let (report, reports) = mpsc::channel(FRAME_QUEUE);
+    let (controller, session) = mpsc::unbounded_channel();
+    let (seat, floor) = shared.seat(stub(Endpoint::from_static(NOWHERE)), LEADER_TERM, report);
+    let number = seat.session();
+    let first = shared.hello(GATEWAY, floor, 3);
+    let _reports = Box::pin(shared.session_frames(number, first, reports));
+    let mut told = welcome(1_024, Duration::ZERO);
+    told.protocol = 3;
+    told.max_decide_streams = 256;
+    shared.welcomed(number, WELCOME_TERM, Some(0), &[]);
+
+    let mut req_streams = Vec::new();
+    let mut answer_txs = Vec::new();
+    let mut decides = Vec::new();
+    for _ in 0..4 {
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (ans_tx, ans_rx) = mpsc::unbounded_channel();
+        req_streams.push(Box::pin(shared.decide_requests(number, req_rx)));
+        answer_txs.push(ans_tx);
+        decides.push((req_tx, UnboundedReceiverStream::new(ans_rx)));
+    }
+    let readers = shared
+        .start(
+            number,
+            told,
+            WELCOME_TERM,
+            UnboundedReceiverStream::new(session),
+            decides,
+            None,
+        )
+        .expect("striped session starts");
+    drop(seat);
+
+    for ticket in 1..=3_072u64 {
+        shared.lets_go(ticket);
+    }
+
+    for (i, chunk) in (1..=2_048u64).collect::<Vec<_>>().chunks(TURNS).enumerate() {
+        shared.read_session(
+            number,
+            ControllerFrame {
+                term: WELCOME_TERM + u64::try_from(i).expect("idx"),
+                frame: Some(controller_frame::Frame::Turns(Turns {
+                    tickets: chunk.to_vec(),
+                })),
+                ..ControllerFrame::default()
+            },
+        );
+    }
+    assert!(link.stands());
+    assert!(shared.state().turned.is_empty());
+
+    for (i, chunk) in (10_001..=14_096u64)
+        .collect::<Vec<_>>()
+        .chunks(TURNS)
+        .enumerate()
+    {
+        shared.read_session(
+            number,
+            ControllerFrame {
+                term: WELCOME_TERM + 10 + u64::try_from(i).expect("idx"),
+                frame: Some(controller_frame::Frame::Turns(Turns {
+                    tickets: chunk.to_vec(),
+                })),
+                ..ControllerFrame::default()
+            },
+        );
+    }
+    assert!(link.stands());
+    assert_eq!(shared.state().turned.len(), 4 * TURNS);
+
+    shared.read_session(
+        number,
+        ControllerFrame {
+            term: WELCOME_TERM + 20,
+            frame: Some(controller_frame::Frame::Turns(Turns {
+                tickets: vec![20_000],
+            })),
+            ..ControllerFrame::default()
+        },
+    );
+    assert!(!link.stands());
+    assert!(matches!(
+        link.ended().as_deref(),
+        Some(Error::FrameQueueFull)
+    ));
+
+    drop(controller);
+    drop(answer_txs);
+    Peer::readers_end(readers).await;
+    drop(req_streams);
+}
+
 #[derive(Clone)]
 struct FixedLeader(LeaderInfo);
 
@@ -940,6 +2002,11 @@ enum DialBehavior {
         extra_seen: Arc<Notify>,
         frames: mpsc::UnboundedSender<GatewayFrame>,
     },
+    LimitedPermits {
+        cap: usize,
+        extra_seen: Arc<Notify>,
+        before_primary_reserved: Arc<AtomicUsize>,
+    },
 }
 
 struct MockServer {
@@ -1026,6 +2093,9 @@ async fn start_dial_server(
                             extra_seen.notify_one();
                             std::future::pending::<()>().await;
                         }
+                        DialBehavior::LimitedPermits { extra_seen, .. } => {
+                            extra_seen.notify_one();
+                        }
                         DialBehavior::Normal => {}
                     }
                 }
@@ -1085,7 +2155,23 @@ async fn start_dial_server(
                             primary_seen.notify_one();
                             release_primary.notified().await;
                         }
+                        DialBehavior::LimitedPermits {
+                            extra_seen,
+                            before_primary_reserved,
+                            ..
+                        } => {
+                            extra_seen.notified().await;
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            before_primary_reserved
+                                .store(decides.load(Ordering::SeqCst), Ordering::SeqCst);
+                        }
                         DialBehavior::Normal => {}
+                    }
+                }
+                if let DialBehavior::LimitedPermits { cap, .. } = behavior.as_ref() {
+                    if lane > u64::try_from(*cap).expect("cap fits u64") {
+                        return Status::resource_exhausted("stream cap reached")
+                            .into_http::<Body>();
                     }
                 }
                 return Grpc::new(
@@ -1477,91 +2563,46 @@ async fn concurrent_primary_and_extra_decide_dial_keeps_completion_within_grace(
     assert_eq!(report.frame, Some(completed(1)));
 }
 
-struct PanicWaker {
-    msg: &'static str,
-    ran: AtomicBool,
-}
-
-impl Wake for PanicWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.ran.store(true, Ordering::SeqCst);
-        panic!("{}", self.msg);
-    }
-}
-
-async fn assert_close_contains_waker_panics(
-    fill_queue: bool,
-    trigger: impl FnOnce(&Link, u64) + std::panic::UnwindSafe,
-) {
-    let mut peer = Peer::new(1);
-    let link = peer.link.clone();
-    let session = link.shared.state().session;
-
-    let ask_waker = Arc::new(PanicWaker {
-        msg: "pending ask waker panic",
-        ran: AtomicBool::new(false),
-    });
-    let waker1 = Waker::from(Arc::clone(&ask_waker));
-    let mut cx1 = Context::from_waker(&waker1);
-    let mut asked = pin!(link.ask(request(1), WAIT));
-    assert!(asked.as_mut().poll(&mut cx1).is_pending());
-
-    let closed_waker = Arc::new(PanicWaker {
-        msg: "closed waker panic",
-        ran: AtomicBool::new(false),
-    });
-    let waker2 = Waker::from(Arc::clone(&closed_waker));
-    let mut cx2 = Context::from_waker(&waker2);
-    let mut closed = pin!(link.closed());
-    assert!(closed.as_mut().poll(&mut cx2).is_pending());
-
-    if fill_queue {
-        for _ in 0..FRAME_QUEUE {
-            link.queue_frame(gone(7));
-        }
-    }
-
-    let err = catch_unwind(AssertUnwindSafe(|| trigger(&link, session)))
-        .expect_err("first waker panic resumes");
-    assert_eq!(
-        err.downcast_ref::<String>().map(String::as_str),
-        Some("pending ask waker panic")
-    );
-    assert!(ask_waker.ran.load(Ordering::SeqCst));
-    assert!(closed_waker.ran.load(Ordering::SeqCst));
-    assert!(!link.stands());
-    assert!(poll(pin!(link.closed())).is_ready());
-    assert!(link.shared.state().seated.is_none());
-    assert!(!link.shared.is_current_session(session + 1));
-
-    peer.close_streams();
-    Peer::readers_end(peer.readers).await;
-}
-
 #[tokio::test]
-async fn open_drop_contained_isolates_multiple_waker_panics_on_close() {
-    assert_close_contains_waker_panics(false, |link, session| {
-        link.shared
-            .end(link.shared.state(), session, Error::LinkEnded);
-    })
-    .await;
-    assert_close_contains_waker_panics(true, |link, _| {
-        link.queue_frame(gone(8));
-    })
-    .await;
-    assert_close_contains_waker_panics(true, |link, _| {
-        link.spec_ack(7, Ok(()));
-    })
-    .await;
-    assert_close_contains_waker_panics(true, |link, _| {
-        let _ = link.veto(WorkerId(7), BREAKER, HALF_MINUTE);
-    })
-    .await;
-    assert_close_contains_waker_panics(false, |link, _| {
-        let _seat = seated(link);
-    })
-    .await;
+async fn primary_decide_reserves_permit_before_optional_extra_decide_streams() {
+    let leader = |_: usize| LeaderInfo {
+        controller_id: "ctrl-1".to_owned(),
+        is_leader: true,
+        term: WELCOME_TERM,
+        protocol_max: 3,
+        ..LeaderInfo::default()
+    };
+
+    for (cap, expected_lanes, expect_extra) in [(3usize, 3usize, true), (1usize, 1usize, false)] {
+        let seen_before = Arc::new(AtomicUsize::new(0));
+        let server = start_dial_server(
+            5,
+            "ctrl-1",
+            256,
+            leader,
+            DialBehavior::LimitedPermits {
+                cap,
+                extra_seen: Arc::new(Notify::new()),
+                before_primary_reserved: Arc::clone(&seen_before),
+            },
+        )
+        .await;
+        let endpoint = Endpoint::from_shared(format!("http://{}", server.address)).expect("URI");
+        let link = Link::idle();
+        within(link.redial(endpoint, GATEWAY))
+            .await
+            .expect("dial succeeds without extras stealing primary permit");
+        assert_eq!(seen_before.load(Ordering::SeqCst), 1);
+        assert!(link.stands());
+        {
+            let state = link.shared.state();
+            let open = state.open.as_ref().expect("open session");
+            assert_eq!(open.lanes.len(), expected_lanes);
+            assert_eq!(open.extra_stub.is_some(), expect_extra);
+        }
+        let (dec, _) = within(link.ask(request(1), WAIT))
+            .await
+            .expect("ask answered");
+        assert!(!dec.leases.is_empty());
+    }
 }

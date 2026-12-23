@@ -13,7 +13,7 @@ use gateway_perf::{
 
 use crate::{
     bars::{self, Bars},
-    scaling::{growth_markdown, width, Growth, GrowthRow, Scaling},
+    scaling::{self, growth_markdown, width, Growth, GrowthRow, Scaling},
 };
 
 pub const GATES: &str = include_str!("../gates.toml");
@@ -628,8 +628,8 @@ fn failures(
     if !grown.is_empty() {
         page.push(String::new());
         page.push(format!(
-            "Growth gate ({} over bound; fails the run regardless of --fail-on):",
-            grown.len()
+            "Growth gate ({}; fails the run regardless of --fail-on):",
+            scaling::failure_label(growth)
         ));
         page.extend(grown);
     }

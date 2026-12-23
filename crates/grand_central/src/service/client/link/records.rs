@@ -577,13 +577,13 @@ impl Unanswered {
                 self.ids.remove(&oldest);
             }
         }
-        self.next_seq += 1;
-        self.ids.insert(id.clone(), self.next_seq);
-        self.oldest_first.push_back((self.next_seq, id.clone()));
-        if self.oldest_first.len() > 2 * UNANSWERED {
+        if self.oldest_first.len() >= 2 * UNANSWERED {
             self.oldest_first
                 .retain(|(seq, id)| self.ids.get(id) == Some(seq));
         }
+        self.next_seq += 1;
+        self.ids.insert(id.clone(), self.next_seq);
+        self.oldest_first.push_back((self.next_seq, id.clone()));
     }
 
     pub(super) fn forget(&mut self, id: &[u8]) {
