@@ -561,3 +561,72 @@ async fn a_decision_expires_only_the_older_signal_between_sweeps() {
     assert_eq!([decide(past), decide(past)], [1, 1]);
     assert_eq!(held(engine).0, [2.0]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_overload_vetoed_worker_holds_requests_and_clearing_the_veto_wakes_them() {
+    let engine = engine_of(single(&[limit(4, &["load.running", "sent.requests"])]));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (feed, channel) = monitor(&stating_queued_and_running(&[(0, 0), (0, 4)]));
+    engine.set_loads(channel);
+    let task = spawned(engine.run()).await;
+    let place = |ticket: Option<Ticket>| {
+        let request = request(-100, 0, ticket, WorkerLists::Single(members.lent()));
+        engine.place(&request)
+    };
+    let read_limit = || {
+        let mut out = None;
+        engine.admission_load_limits(|l| out = Some((l.used, l.ceiling, l.workers)));
+        out.expect("one load limit")
+    };
+
+    drop(place(None).expect("worker 0 has room initially"));
+    assert_eq!(read_limit(), (4.0, 8.0, 2));
+
+    assert!(list[0].set_overloaded(true));
+    engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(1));
+    assert_eq!(read_limit(), (4.0, 4.0, 1));
+
+    let ticket = match place(None).map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => {
+            panic!("overload-vetoed worker must not pass a request onto full worker 1: {other:?}")
+        }
+    };
+    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+    assert!(!turned(ticket));
+
+    assert!(list[0].set_overloaded(false));
+    engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(2));
+    assert_eq!(read_limit(), (4.0, 8.0, 2));
+    assert!(
+        turned(ticket),
+        "clearing overload veto on upkeep wakes the held ticket"
+    );
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let placed = place(Some(ticket)).expect("turn places on recovered worker 0");
+    assert!(Arc::ptr_eq(&placed.worker, &list[0]));
+    drop(placed);
+
+    assert!(list[0].set_overloaded(true));
+    feed.publish(&stating_queued_and_running(&[(0, 0), (0, 4)]));
+    settle().await;
+    assert_eq!(read_limit(), (4.0, 4.0, 1));
+    let ticket2 = match place(None).map(|_| ()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("overload veto seen via publication must hold request: {other:?}"),
+    };
+    assert!(!turned(ticket2));
+
+    assert!(list[0].set_overloaded(false));
+    feed.publish(&stating_queued_and_running(&[(0, 0), (0, 4)]));
+    settle().await;
+    assert_eq!(read_limit(), (4.0, 8.0, 2));
+    assert!(
+        turned(ticket2),
+        "clearing overload veto via publication wakes the held ticket"
+    );
+    assert_eq!(engine.turn(ticket2).await, Turn::Now);
+    drop(place(Some(ticket2)).expect("second turn places on worker 0"));
+    task.abort();
+}

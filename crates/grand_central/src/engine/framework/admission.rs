@@ -1737,10 +1737,7 @@ fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Optio
 }
 
 fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
-    caught(
-        || object_stated(worker).0.routable_ignoring_overload(),
-        payloads,
-    )
+    caught(|| object_stated(worker).0.routable(), payloads)
 }
 
 fn park_due(held: &mut Held, now_micros: u64) -> u64 {
@@ -1913,7 +1910,7 @@ impl Held {
     /// Read the old marks before removing sends from the tally. Then read and publish the
     /// parts before rereading the tally and replacing the verdict. A send between removal
     /// and the part read can count twice until the next restate, but cannot slip between them.
-    /// Workers unroutable before the overload veto have no room. For missing inputs see
+    /// Unroutable workers (including overload-vetoed ones) have no room. For missing inputs see
     /// [`LoadLimitRule::part`] and the controller exception in [`LoadLimits::counts_nothing`].
     fn restate(
         &mut self,
@@ -2151,8 +2148,14 @@ impl Held {
             if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
                 record_panicked(&mut member.last_in_flight);
                 let late_cleared = since.stabilize(false);
+                let now_over = load.over.load(SeqCst);
+                let queue_open = load_limits.enforced_queue_pools() & (1 << pool) != 0
+                    && (0..entries.levels())
+                        .any(|level| has_room(now_over & load_limits.queue_rules, level));
                 cleared = late_cleared
-                    || (cleared && was & !load.over.load(SeqCst) & !(UNCOUNTED | UNREPORTED) != 0);
+                    || (cleared
+                        && (was & !now_over & !(UNCOUNTED | UNREPORTED) != 0
+                            || (was & UNCOUNTED != 0 && queue_open)));
                 reads_full = load_limits
                     .readings(load)
                     .zip(&member.parts)
@@ -2193,7 +2196,7 @@ impl Held {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
-                m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+                let _ = m.since.load_limits.moved(m.pool, was, was | NOT_READY);
             }
         }
     }
@@ -3572,7 +3575,7 @@ impl Admitted {
                 let old = held.valid_through;
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
                 let (until, woke, _) =
-                    held.step_update(key, (None, published), ctx, (pend, false, pend), out);
+                    held.step_update(key, (None, published), ctx, (pend, true, pend), out);
                 update_expiry(expiries, key, old, until);
                 reopened |= woke;
             };
@@ -3609,7 +3612,7 @@ impl Admitted {
                 let old = held.valid_through;
                 let pend = !refresh && retry.contains(&key);
                 let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
-                let flags = (force_all || pend, is_sweep, pend);
+                let flags = (force_all || pend, !refresh, pend);
                 let out = (&mut *retry, &mut cleared, &mut *payloads);
                 let (until, woke, ok) = held.step_update(key, (given, pub_snap), ctx, flags, out);
                 if !ok {

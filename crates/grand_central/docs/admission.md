@@ -471,7 +471,7 @@ The scheduler uses only those that count sends.
   A report that lists a worker's old and new rank IDs together, while its ranks are renumbered, states a window for itself alone: later partial reports keep the window from before.
 
 - **Which workers.**
-  A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
+  A load limit counts usable workers: ready, with no open breaker, no liveness veto, and no worker overload veto.
   Of these it counts the ones with a value of every `load.` name and a fresh value of every signal it reads.
 
 - **Under labels.**
@@ -709,7 +709,7 @@ For `first-fit` and `best-fit`, the size check locks the list of workers in each
 **A load limit is no second count of the regime frame.**
 A controller already sums each model's workers for autoscalers: by zone, over every role, once a tick.
 A load limit reads one side's pool, by the names its spec picks, at each event and in any host.
-It starts from the workers that frame counts.
+It starts from those workers and leaves out any with a worker overload veto.
 
 **The worker's own overload flag.**
 When the admission lists limits for a role, they supply the verdict for that role in place of the worker's flag.

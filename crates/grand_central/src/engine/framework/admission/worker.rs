@@ -390,7 +390,9 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
+    /// Answers whether any queue level gained a free worker.
+    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+        let mut reopened = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let free = self.pools[pool].free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
@@ -398,10 +400,12 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    reopened |= has;
                 }
             }
         }
         self.moved_counted(pool, was, is);
+        reopened
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -845,7 +849,7 @@ impl Since {
         let should_close = match pending {
             Some(pending) => pending.apply_closing(was, was | marks),
             None => {
-                load_limits.moved(self.pool, was, was | marks);
+                let _ = load_limits.moved(self.pool, was, was | marks);
                 true
             }
         };
@@ -1079,10 +1083,11 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let cleared_over = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut cleared = cleared_over;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
-                        if cleared {
+                        cleared |= self.load_limits.moved(self.pool, was, next);
+                        if cleared_over {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
                         }
@@ -1106,7 +1111,7 @@ impl Since {
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
-        self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        let _ = self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }
 

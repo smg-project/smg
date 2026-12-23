@@ -1,0 +1,117 @@
+shows: Under a controller a worker vetoed as overloaded leaves a load limit's worker count and capacity, holding a new request while the other worker is full, and clearing the veto restores its count and capacity.
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: Under count-only no request is held, so `behind` answers 200 immediately instead of timing out with 429.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # Wait up to the flag ceiling so the gateway does not decide locally.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Prime in band -100 so the controller's load limit counts both workers.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 2
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Eight waiting requests put `a` at the controller's overload threshold while
+  # `b` sits at the load limit of 1 running request.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8, num_running_reqs: 0 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 0, num_running_reqs: 1 } }
+  - until:
+      metric: { of: lead, name: smg_grand_central_overload_flips_total, is: 1 }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # No usable worker has room: the controller holds `behind` until its timeout.
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+  # Clear `a`'s overload veto: its count and capacity return so `recovered` passes on `a`.
+  - state_load: { worker: a, load: { num_waiting_reqs: 0, num_running_reqs: 0 } }
+  - until:
+      metric: { of: lead, name: smg_grand_central_overload_flips_total, is: 2 }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 2
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  - send:
+      as: recovered
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  - answers:
+      of: behind
+      status: 429
+      code: policy_hold_timeout
+      headers:
+        retry-after: { min: 1, max: 5 }
+      took_ms: { min: 1500 }
+  - answers:
+      of: recovered
+      status: 200
+      worker: { a: 1 }
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: waited }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_admission_load_limit_workers
+      labels: { admission: gate }
+      is: 2

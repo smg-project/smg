@@ -1,0 +1,24 @@
+# Each worker may carry one running request; the scheduler holds requests when
+# no usable worker has room. Under a controller, eight waiting requests raise
+# the worker's overload veto, excluding that worker from this load limit.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: load.running }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 10
+          timeout_ms: 1500
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: gate
