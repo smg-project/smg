@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::{cell::Cell, num::NonZeroU16};
 
 use super::*;
 use crate::engine::RefusalBlock;
@@ -72,12 +72,14 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
         }))
     };
 
+    let retry_after = NonZeroU16::new(7);
     let cases = [
         (
             proto::ShedReason::FlowLimit,
             ADMISSION_LIMIT,
             proto::LimitAmount::Requests,
             wire_block(403, "x-busy", "budget"),
+            Some(Refusal::Limit { retry_after }),
             Some((403, 1)),
             Some(LimitAmount::Requests),
         ),
@@ -86,6 +88,7 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
             ADMISSION,
             proto::LimitAmount::Unspecified,
             wire_block(503, "x-busy", "queue"),
+            Some(Refusal::Full { retry_after }),
             Some((503, 1)),
             None,
         ),
@@ -94,6 +97,7 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
             "has-capacity",
             proto::LimitAmount::Unspecified,
             wire_block(529, "x-busy", "workers"),
+            None,
             Some((529, 1)),
             None,
         ),
@@ -102,6 +106,7 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
             ADMISSION_CLOSED,
             proto::LimitAmount::Unspecified,
             wire_block(503, "x-busy", "ignored"),
+            Some(Refusal::Closed { retry_after }),
             None,
             None,
         ),
@@ -110,6 +115,7 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
             ADMISSION_PREEMPTED,
             proto::LimitAmount::Unspecified,
             wire_block(503, "x-busy", "ignored"),
+            Some(Refusal::Preempted { retry_after }),
             None,
             None,
         ),
@@ -118,12 +124,13 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
             ADMISSION_LIMIT,
             proto::LimitAmount::Requests,
             None,
+            Some(Refusal::Limit { retry_after }),
             None,
             Some(LimitAmount::Requests),
         ),
     ];
 
-    for (reason, name, amount, block, expected_block, expected_amount) in cases {
+    for (reason, name, amount, block, expected_refusal, expected_block, expected_amount) in cases {
         let kept = Cell::new(None);
         let lacked = Cell::new(None);
         let mut request = host.request();
@@ -141,7 +148,8 @@ async fn a_controllers_wire_refusal_block_populates_the_requests_cell() {
             ..proto::Decision::default()
         });
         let (_, asked) = host.asked(&mut peer, &request, told).await;
-        assert!(asked.place(&request).is_err());
+        let unplaced = asked.place(&request).expect_err("controller shed");
+        assert_eq!(unplaced.refusal(), expected_refusal, "{name}");
         assert_eq!(read(&kept), expected_block, "{name}");
         assert_eq!(lacked.get(), expected_amount, "{name}");
     }
