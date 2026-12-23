@@ -447,6 +447,16 @@ mod tests {
         worker::{HealthCheckConfig, WorkerStatus},
     };
 
+    impl PoolPeerIndex {
+        pub(crate) fn lock_state_for_test(&self) -> impl Drop + '_ {
+            self.state.lock()
+        }
+
+        pub(crate) fn has_pending_slots_for_test(&self) -> bool {
+            self.has_pending.load(Ordering::Acquire) || !self.is_ready()
+        }
+    }
+
     fn peer_worker(url: &str, entry: PeerEntry, models: &[&str]) -> Arc<dyn Worker> {
         let cards: Vec<_> = models.iter().map(|m| ModelCard::new(*m)).collect();
         let w: Arc<dyn Worker> = Arc::new(

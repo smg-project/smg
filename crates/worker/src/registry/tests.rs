@@ -8933,14 +8933,31 @@ fn extra_model_peer_indexes_reports_incomplete_during_same_row_replacement() {
 
 #[test]
 fn model_peer_indexes_follow_atomic_batch_flush() {
+    use tokio::time::Instant;
+
     use super::ExtraModelPeerIndexes;
     use crate::runtime::PeerEntry;
 
     let registry = WorkerRegistry::new();
     let peer = |url: &str, row: u64, models: Vec<ModelCard>| -> Arc<dyn Worker> {
-        let builder = BasicWorkerBuilder::new(url).models(models);
-        Arc::new(builder.peer_entry(PeerEntry(row, 0b001, None)).build())
+        let builder = BasicWorkerBuilder::new(url)
+            .models(models)
+            .health_config(no_health_check());
+        let worker: Arc<dyn Worker> =
+            Arc::new(builder.peer_entry(PeerEntry(row, 0b001, None)).build());
+        worker.set_status(WorkerStatus::Ready);
+        worker
     };
+    let ptr = |w: &Arc<dyn Worker>| Arc::as_ptr(w).cast::<()>().addr();
+    let m1_index = |multi: &Arc<dyn Worker>| match registry.extra_model_peer_indexes(multi.as_ref())
+    {
+        ExtraModelPeerIndexes::Complete(indexes) => {
+            assert_eq!(indexes.len(), 2);
+            indexes
+        }
+        other => panic!("expected Complete(2), got {other:?}"),
+    };
+
     let both = vec![ModelCard::new("m1"), ModelCard::new("m2")];
     let multi = peer("http://batch-multi:8000", 1, both);
     let other = peer("http://batch-m1:8000", 2, vec![ModelCard::new("m1")]);
@@ -8948,17 +8965,129 @@ fn model_peer_indexes_follow_atomic_batch_flush() {
         registry.register_or_replace(Arc::clone(&multi));
         registry.register_or_replace(Arc::clone(&other));
     });
-    assert!(matches!(
-        registry.extra_model_peer_indexes(multi.as_ref()),
-        ExtraModelPeerIndexes::Complete(ref indexes) if indexes.len() == 2
-    ));
+    let now = Instant::now();
+    let indexes = m1_index(&multi);
+    assert_eq!(
+        indexes[0].find_peer((0b001, None, 1, now)),
+        Some((2, ptr(&other))),
+        "m1 lookup excluding row 1 must return row 2's pointer"
+    );
+    assert_eq!(indexes[1].find_peer((0b001, None, 1, now)), None);
+
+    let other_v2 = peer("http://batch-m1:8000", 2, vec![ModelCard::new("m1")]);
+    assert_ne!(ptr(&other_v2), ptr(&other));
+    let before_replace = Arc::clone(&indexes[0]);
+    registry.batch_membership_atomic(2, || {
+        registry.register_or_replace(Arc::clone(&other_v2));
+    });
+    let indexes = m1_index(&multi);
+    assert!(!Arc::ptr_eq(&before_replace, &indexes[0]));
+    assert_eq!(
+        indexes[0].find_peer((0b001, None, 1, now)),
+        Some((2, ptr(&other_v2))),
+        "atomic replacement of row 2 must update the returned pointer"
+    );
+
+    let before_remove = Arc::clone(&indexes[0]);
+    registry.batch_membership_atomic(2, || {
+        assert!(registry.remove_by_url(other_v2.url()).is_some());
+    });
+    let indexes = m1_index(&multi);
+    assert!(!Arc::ptr_eq(&before_remove, &indexes[0]));
+    assert_eq!(
+        indexes[0].find_peer((0b001, None, 1, now)),
+        None,
+        "non-empty removal must drop row 2 while retaining multi"
+    );
 
     registry.batch_membership_atomic(2, || {
         assert!(registry.remove_by_url(multi.url()).is_some());
-        assert!(registry.remove_by_url(other.url()).is_some());
     });
     assert!(
         !registry.drop_model_peer_index_for_test("m1", WorkerType::Regular),
         "a model's index leaves with its last worker"
     );
+    assert!(
+        !registry.drop_model_peer_index_for_test("m2", WorkerType::Regular),
+        "every emptied model index leaves with its last worker"
+    );
+}
+
+#[test]
+fn model_peer_index_swap_does_not_queue_batch_slots_onto_active_find_peer() {
+    use tokio::time::Instant;
+
+    use super::ExtraModelPeerIndexes;
+    use crate::runtime::PeerEntry;
+
+    let registry = WorkerRegistry::new();
+    let peer = |url: &str, row: u64, models: Vec<ModelCard>| -> Arc<dyn Worker> {
+        let builder = BasicWorkerBuilder::new(url)
+            .models(models)
+            .health_config(no_health_check());
+        let worker: Arc<dyn Worker> =
+            Arc::new(builder.peer_entry(PeerEntry(row, 0b001, None)).build());
+        worker.set_status(WorkerStatus::Ready);
+        worker
+    };
+    let get_m1 = |multi: &Arc<dyn Worker>| match registry.extra_model_peer_indexes(multi.as_ref()) {
+        ExtraModelPeerIndexes::Complete(mut indexes) => indexes.swap_remove(0),
+        other => panic!("expected Complete, got {other:?}"),
+    };
+
+    let multi = peer(
+        "http://swap-multi:8000",
+        1,
+        vec![ModelCard::new("m1"), ModelCard::new("m2")],
+    );
+    let initial = peer("http://swap-0:8000", 2, vec![ModelCard::new("m1")]);
+    registry.batch_membership_atomic(2, || {
+        registry.register_or_replace(Arc::clone(&multi));
+        registry.register_or_replace(Arc::clone(&initial));
+    });
+
+    let old_m1 = get_m1(&multi);
+    initial.set_status(WorkerStatus::NotReady);
+    let guard = old_m1.lock_state_for_test();
+    let batch: Vec<Arc<dyn Worker>> = (0..8u64)
+        .map(|i| {
+            peer(
+                &format!("http://swap-batch-{i}:8000"),
+                10 + i,
+                vec![ModelCard::new("m1")],
+            )
+        })
+        .collect();
+    registry.batch_membership_atomic(batch.len(), || {
+        for worker in &batch {
+            registry.register_or_replace(Arc::clone(worker));
+        }
+    });
+    assert!(
+        !old_m1.has_pending_slots_for_test(),
+        "atomic batch must swap a fresh peer index instead of queuing slots onto an active find_peer"
+    );
+    let swapped_m1 = get_m1(&multi);
+    assert!(
+        !Arc::ptr_eq(&old_m1, &swapped_m1),
+        "atomic batch must install a fresh Arc<PoolPeerIndex>"
+    );
+    assert!(swapped_m1.is_ready());
+    let now = Instant::now();
+    let found = swapped_m1
+        .find_peer((0b001, None, 1, now))
+        .expect("swapped index must serve the newly added batch workers");
+    assert!((10..18).contains(&found.0));
+    drop(guard);
+
+    let guard = swapped_m1.lock_state_for_test();
+    let single = peer("http://swap-single:8000", 99, vec![ModelCard::new("m1")]);
+    registry.register_or_replace(Arc::clone(&single));
+    assert!(
+        !swapped_m1.has_pending_slots_for_test(),
+        "single-worker write must also swap a fresh peer index instead of queuing onto an active find_peer"
+    );
+    let after_single = get_m1(&multi);
+    assert!(!Arc::ptr_eq(&swapped_m1, &after_single));
+    drop(guard);
 }

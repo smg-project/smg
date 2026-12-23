@@ -3280,7 +3280,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 new_workers.push(worker.clone());
                 self.settle_model_retry(model_id, &new_workers, Some((&worker, origin)));
                 let next = Self::model_value(model_id, Arc::from(new_workers.into_boxed_slice()));
-                self.record_group_index_add(model_id, &worker, &evicted);
+                self.record_group_index_add(model_id, &worker, &evicted, next.members());
                 // An entry a removal emptied and has not evicted yet takes its first worker again.
                 if existing.members().is_empty() {
                     self.indexed_models.fetch_add(1, Ordering::Relaxed);
@@ -3294,7 +3294,7 @@ impl<G: Generation> WorkerRegistry<G> {
                     Some((&worker, origin)),
                 );
                 let first = Self::model_value(model_id, Arc::from([Arc::clone(&worker)]));
-                self.record_group_index_add(model_id, &worker, &[]);
+                self.record_group_index_add(model_id, &worker, &[], first.members());
                 self.indexed_models.fetch_add(1, Ordering::Relaxed);
                 first
             });
@@ -3306,6 +3306,7 @@ impl<G: Generation> WorkerRegistry<G> {
         model_id: &str,
         added: &Arc<dyn Worker>,
         evicted: &[&Arc<dyn Worker>],
+        members: &[Arc<dyn Worker>],
     ) {
         let added_group = (*added.worker_type(), *added.connection_mode());
         let added_override = added.metadata().spec.load_monitor_interval_secs;
@@ -3325,16 +3326,27 @@ impl<G: Generation> WorkerRegistry<G> {
                 }
             }
         }
+        let mut roles = Vec::new();
+        Self::push_peer_role(&mut roles, added.as_ref());
         for old in evicted {
             if !Arc::ptr_eq(old, added) {
                 self.untrack_worker_indexed_model(old, model_id);
+                Self::push_peer_role(&mut roles, old.as_ref());
             }
         }
-        self.record_peer_index_add(model_id, added, evicted);
+        for role in roles {
+            self.rebuild_model_peer_index(model_id, role, members);
+        }
         self.track_worker_indexed_model(added, model_id);
     }
 
-    fn record_group_index_remove(&self, model_id: &str, worker: &Arc<dyn Worker>, count: usize) {
+    fn record_group_index_remove(
+        &self,
+        model_id: &str,
+        worker: &Arc<dyn Worker>,
+        count: usize,
+        members: &[Arc<dyn Worker>],
+    ) {
         let group = (*worker.worker_type(), *worker.connection_mode());
         let override_secs = worker.metadata().spec.load_monitor_interval_secs;
         let mut remove_model = false;
@@ -3351,39 +3363,38 @@ impl<G: Generation> WorkerRegistry<G> {
                 .remove_if(model_id, |_, groups| groups.is_empty());
         }
         self.untrack_worker_indexed_model(worker, model_id);
-        self.record_peer_index_remove(model_id, worker);
-    }
-
-    fn record_peer_index_add(
-        &self,
-        model: &str,
-        added: &Arc<dyn Worker>,
-        evicted: &[&Arc<dyn Worker>],
-    ) {
-        if basic_peer_entry(added.as_ref()).is_some() {
-            let key = (model.to_string(), *added.worker_type());
-            let index = Arc::clone(self.model_peer_indexes.entry(key).or_default().value());
-            index.insert_worker(added);
-        }
-        for old in evicted.iter().filter(|old| !Arc::ptr_eq(old, added)) {
-            self.record_peer_index_remove(model, old);
+        if basic_peer_entry(worker.as_ref()).is_some() {
+            self.rebuild_model_peer_index(model_id, *worker.worker_type(), members);
         }
     }
 
-    fn record_peer_index_remove(&self, model: &str, worker: &Arc<dyn Worker>) {
-        if let Some((basic, entry)) = basic_peer_entry(worker.as_ref()) {
-            let key = (model.to_string(), *worker.worker_type());
-            if let Some(index) = self
-                .model_peer_indexes
-                .get(&key)
-                .map(|e| Arc::clone(e.value()))
-            {
-                index.remove_worker(entry.0, std::ptr::from_ref(basic).addr());
-                if index.is_empty() {
-                    self.model_peer_indexes
-                        .remove_if(&key, |_, c| Arc::ptr_eq(c, &index) && c.is_empty());
-                }
+    fn push_peer_role(roles: &mut Vec<WorkerType>, worker: &dyn Worker) {
+        if basic_peer_entry(worker).is_some() {
+            let role = *worker.worker_type();
+            if !roles.contains(&role) {
+                roles.push(role);
             }
+        }
+    }
+
+    /// Build a fresh peer index on the writer and swap it into `model_peer_indexes` so an in-flight
+    /// `find_peer` on the old `Arc` never drains replacement slots.
+    fn rebuild_model_peer_index(
+        &self,
+        model_id: &str,
+        role: WorkerType,
+        members: &[Arc<dyn Worker>],
+    ) {
+        let role_members: Vec<Arc<dyn Worker>> = members
+            .iter()
+            .filter(|w| *w.worker_type() == role && basic_peer_entry(w.as_ref()).is_some())
+            .cloned()
+            .collect();
+        let key = (model_id.to_owned(), role);
+        if let Some(index) = PoolPeerIndex::from_workers(&role_members) {
+            self.model_peer_indexes.insert(key, index);
+        } else {
+            self.model_peer_indexes.remove(&key);
         }
     }
 
@@ -3487,9 +3498,13 @@ impl<G: Generation> WorkerRegistry<G> {
     ) {
         if new_members.is_empty() {
             self.model_group_summaries.remove(model_id);
+            let mut roles = Vec::new();
             for old in old_members {
                 self.untrack_worker_indexed_model(old, model_id);
-                self.record_peer_index_remove(model_id, old);
+                Self::push_peer_role(&mut roles, old.as_ref());
+            }
+            for role in roles {
+                self.model_peer_indexes.remove(&(model_id.to_owned(), role));
             }
             return;
         }
@@ -3504,20 +3519,24 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         self.model_group_summaries
             .insert(model_id.to_owned(), groups);
+        let mut changed_roles = Vec::new();
         let mut old_ptrs = FxHashSet::with_capacity_and_hasher(old_members.len(), FxBuildHasher);
         for old in old_members {
             let ptr = Arc::as_ptr(old).addr();
             old_ptrs.insert(ptr);
             if !new_ptrs.contains(&ptr) {
                 self.untrack_worker_indexed_model(old, model_id);
-                self.record_peer_index_remove(model_id, old);
+                Self::push_peer_role(&mut changed_roles, old.as_ref());
             }
         }
         for member in new_members {
             if !old_ptrs.contains(&Arc::as_ptr(member).addr()) {
                 self.track_worker_indexed_model(member, model_id);
-                self.record_peer_index_add(model_id, member, &[]);
+                Self::push_peer_role(&mut changed_roles, member.as_ref());
             }
+        }
+        for role in changed_roles {
+            self.rebuild_model_peer_index(model_id, role, new_members);
         }
     }
 
@@ -4204,7 +4223,7 @@ impl<G: Generation> WorkerRegistry<G> {
             let is_empty = new_workers.is_empty();
             let next = Self::model_value(model_id, Arc::from(new_workers.into_boxed_slice()));
             if removed_count > 0 {
-                self.record_group_index_remove(model_id, worker, removed_count);
+                self.record_group_index_remove(model_id, worker, removed_count, next.members());
             }
             let replaced = std::mem::replace(&mut *entry, next);
             if is_empty {
