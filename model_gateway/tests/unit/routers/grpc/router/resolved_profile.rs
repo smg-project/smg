@@ -1498,6 +1498,73 @@ async fn a_changed_profile_keeps_the_missing_decode_refusal_during_content_valid
 }
 
 #[tokio::test]
+async fn media_plan_refusals_check_whether_the_canonical_tools_would_have_worked() {
+    use crate::routers::grpc::testing::tools_message_tokenizer;
+
+    const FAST: &str = "image-tools/fast";
+    const PROD: &str = "image-tools/prod";
+    ProviderProfile::register_model_aliases([(PROD, "image-tools/deepseek-v4-pro")]);
+    assert_eq!(ProviderProfile::for_model(PROD), ProviderProfile::DeepSeek);
+    assert_eq!(
+        ProviderProfile::for_resolved_model(FAST, Some(PROD)),
+        ProviderProfile::Generic
+    );
+    let ctx = grpc_ctx(pd_routing_mode()).await;
+    let tokenizer = tools_message_tokenizer();
+    ctx.tokenizer_registry
+        .load(PROD, PROD, "mock", || async move { Ok(tokenizer) })
+        .await
+        .expect("tokenizer");
+    let seen = Seen::default();
+    let register = |port, role| {
+        register_worker(
+            &ctx,
+            &format!("grpc://127.0.0.1:{port}"),
+            role,
+            ModelCard::new(PROD).with_alias(FAST),
+        );
+    };
+    register(
+        spawn_recording_engine(Arc::clone(&seen), None).await,
+        WorkerType::Prefill,
+    );
+    let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for paired in [false, true] {
+        if paired {
+            register(
+                spawn_recording_engine(Arc::clone(&seen), None).await,
+                WorkerType::Decode,
+            );
+        }
+        for choice in ["auto", "none"] {
+            let chat = validated::<ChatCompletionRequest>(json!({
+                "model":FAST, "tool_choice":choice, "tools":[tool("lookup")],
+                "messages":[
+                    {"role":"developer", "content":[{"type":"text","text":"Be brief."},
+                        {"type":"image_url","image_url":{"url":"https://example.com/1.png"}}]},
+                    {"role":"user", "content":[{"type":"image_url","image_url":{"url":"https://example.com/2.png"}},
+                        {"type":"text","text":"Describe it."}]}
+                ]
+            })).await;
+            let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+            if !paired && choice == "none" {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    error::extract_error_code_from_response(&response),
+                    "no_available_workers"
+                );
+                assert!(response.headers().contains_key(RETRY_AFTER));
+            } else {
+                assert!(!response.headers().contains_key(RETRY_AFTER));
+                assert_chat_error(response, "unsupported_content_part").await;
+            }
+            assert!(prompt_sent(&seen).is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn encoder_only_media_is_retryable_before_and_after_tokenizer_loading() {
     use llm_tokenizer::traits::Tokenizer;
 
