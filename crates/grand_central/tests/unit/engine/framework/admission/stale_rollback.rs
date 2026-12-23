@@ -612,7 +612,7 @@ fn stale_rollback_drain_holds_slots_lock_across_overflow_page_growth() {
     let member = admitted
         .member_of(&room, 0, (ids[0], 0))
         .expect("ovf member");
-    assert!(member.stale_slot >= 8192);
+    assert!(member.stale_slot.load(SeqCst) >= 8192);
     assert!(admitted.record(
         Key::Seed(30),
         &room,
@@ -638,7 +638,7 @@ fn stale_rollback_retired_booking_does_not_rejudge_recycled_slot_replacement() {
 
     let (workers, ids) = staff_fleet(&admitted, &room, "old", MODEL, 2, &clock, t0);
     let old_w0 = admitted.member_of(&room, 0, (ids[0], 0)).expect("old w0");
-    let recycled_slot = old_w0.stale_slot;
+    let recycled_slot = old_w0.stale_slot.load(SeqCst);
 
     old_w0.gone();
     let new_w0 = ready_worker(&url_of("rep", 0), MODEL);
@@ -658,10 +658,10 @@ fn stale_rollback_retired_booking_does_not_rejudge_recycled_slot_replacement() {
     let rep_since = admitted
         .member_of(&room, 0, (new_id, 0))
         .expect("replacement");
-    assert_eq!(rep_since.stale_slot, recycled_slot);
+    assert_eq!(rep_since.stale_slot.load(SeqCst), recycled_slot);
 
     // Late mark from the retired booking after the slot was recycled to the replacement.
-    room.mark_stale_member(old_w0.stale_slot);
+    room.mark_stale_member(recycled_slot);
     assert!(room.needs_unobservable_recheck());
 
     let rep_reads = Arc::new(AtomicUsize::new(0));
