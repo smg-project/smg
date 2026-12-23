@@ -52,7 +52,7 @@ Then use the service:
 
 - [The controller's wire test](../tests/controller_cases/decisions.rs) is a complete local example of registration and the decision stream.
 
-- The [deployment chart](../../../deploy/helm/smg/README.md#grand-central) can mount `grandCentral.spec` as a file or `grandCentral.specStoreClaim` as a store.
+- The [deployment chart](../../../deploy/helm/smg/README.md#grand-central) mounts `grandCentral.spec` as a watched spec file.
 
 The tables below list the flags by purpose.
 [Worker discovery](#worker-discovery) has its own flags.
@@ -63,16 +63,12 @@ The tables below list the flags by purpose.
 |---|---|---|
 | `--help`, `--version` | none | Show help or the version, and exit. |
 | `--controller-id` | the value of `HOSTNAME` | The controller's name. Use letters, digits, `.`, `_` and `-`. |
-| `--spec-file` | none | The policy spec as a watched YAML or JSON file. |
-| `--spec-store` | none | The policy spec as an existing directory, managed through the spec calls. |
+| `--spec-file` | none (required) | The policy spec as a watched YAML or JSON file. |
 
-Choose exactly one of `--spec-file` and `--spec-store`.
+Pass `--spec-file` on every start.
 
-- A spec store works with one controller alone: the start refuses it with `--lease-file` or `--lease-name`.
-
-- A store with no generation on file is a source too.
-  The controller starts, and its `/readiness` answers 200.
-  Until the first apply it answers each request `Busy` with an unspecified reason, and the request's gateway decides it, or holds it and asks again.
+- A controller that holds no spec yet answers each request `Busy` with an unspecified reason.
+  The request's gateway decides it, or holds it and asks again.
   `smg_grand_central_decide_no_decision_total{cause="document_awaited"}` counts those answers.
 
 ### Listeners
@@ -591,6 +587,7 @@ It builds the protocol and the clients, and no part of the controller.
 - `--grand-central-address` puts the SMG gateway under the service.
   It needs `--grand-central on`.
   The start refuses the address together with `--worker-urls`, `--encode`, `--prefill`, `--decode`, `--service-discovery` or `--discovery-provider`.
+  It also refuses ZMQ worker settings: `ipc://` or `tcp://` URLs, a ZMQ connection mode, `--zmq-engine-count`, `--decode-zmq-engine-count` or `--zmq-startup-timeout-secs`.
 
 - The gateway follows the service's worker list.
   It registers, discovers and probes no worker of its own.
@@ -709,7 +706,7 @@ It builds the protocol and the clients, and no part of the controller.
   A decode the gateway's own engine placed asks the service nothing.
 
 - An encode request that names a LoRA adapter, or asks for selected-token scores, is held to the one runtime that serves it, and is asked under that hold.
-  One with an item that names its worker is not asked.
+  One with an item that names its worker is asked too.
   A retry selects its pair alone and is asked too.
 
 - With no session, no answer in time or no target it can send to, the gateway's own engine decides over the followed list, under the policy spec the service pushes.
@@ -962,7 +959,7 @@ It handles reconnection too, unless it starts a [`LinkKeeper`](#a-keeper-of-the-
 | Control | `PatchWorker`, `DeregisterWorker` | Guard by worker ID and revision. |
 | Control | `GetSnapshot` | The leader's redacted `SLICE_WORKERS`, `SLICE_HEALTH`, `SLICE_LOADS`, `SLICE_SESSIONS`, `SLICE_LEASES`, `SLICE_SPEC`, `SLICE_PLUGINS`, `SLICE_KV_INDEX` and `SLICE_GATEWAYS`. A synced standby answers `SLICE_WORKERS`, `SLICE_SPEC`, `SLICE_PLUGINS` and `SLICE_KV_INDEX`. |
 | Control | `Explain` | Read a sampled decision by gateway and request ID on the leader. |
-| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read, preview, apply or roll back a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). |
+| Control | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | [Read and preview a spec](run-as-a-service.md#5-change-the-spec) with `smg spec` under the [update rules](guarantees.md#updating-a-spec). Enforce, audit and rollback return `UNIMPLEMENTED`. |
 | Control | `StepDown` | The leader hands its lease over, after a bounded wait for a synced standby, or for the one a caller names. |
 | Control | `WatchRegime` | The leader's overload word and counts for each model and zone, at an interval. |
 | Replication | `Replicate` | A standby follows the leader's term. It replays retained events or restores a snapshot. |
@@ -1949,8 +1946,7 @@ let placement = asked.place(&request)?;
 - Each call sends the controller one request with its hard demands.
   The gateway checks the answer against its local rules.
 
-- The call asks for a single request, for a pair and for an encode request.
-  The host's engine decides an encode request that names its worker.
+- The call asks for a single request, for a pair and for an encode request, including one that names its worker.
 
 - A request with items beside facts or classes of another length than their list is not asked.
   The host's engine declines it.

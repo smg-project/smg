@@ -479,13 +479,17 @@ fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     let one = kept(store);
     about(spent("acme"), 15.0);
     about(spent("zeta"), 40.0);
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    let of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
     let unnamed = kept(store);
     assert_eq!(
         [both, one, unnamed],
-        [2, 1, 1],
-        "a word a tenant's frame, and none for a frame of no tenant"
+        [2, 1, 2],
+        "a word a tenant's frame, and one for a frame of no tenant"
     );
+    say_ended(store, &hand, &good(&of_no_tenant, 10, 5));
+    about(spent_of(store, 0), 15.0);
+    about(spent("acme"), 15.0);
+    about(spent("zeta"), 40.0);
 }
 
 #[test]
@@ -599,8 +603,8 @@ fn a_frame_that_faults_ahead_of_its_filing_leaves_no_word_for_the_next() {
     let (decision, _unfiled) = decided.expect("the engine decides");
     assert!(decision.pick().is_some(), "{decision:?}");
     faulted();
-    // Use a tenantless frame so a leaked record cannot hide behind a fresh one.
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    // Use an uncharged retry so a leaked record cannot hide behind a fresh one.
+    let _uncharged = leased(&bed, sized(frame_for(MODEL, 3, 3), 0, 1), GATEWAY);
     assert_eq!(kept(store), 0, "the fault took the word");
     about(spent_of(store, fingerprint(b"acme")), 40.0);
 }
