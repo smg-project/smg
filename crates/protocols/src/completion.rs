@@ -714,7 +714,7 @@ impl<'de> Deserialize<'de> for CompletionRequest {
 pub(crate) use fast_json::typed_poll_completion;
 
 #[cfg(feature = "axum")]
-mod fast_json {
+pub(crate) mod fast_json {
     use std::task::Poll;
 
     use super::{CompletionRequestField as F, *};
@@ -1037,7 +1037,7 @@ mod fast_json {
     }
 
     #[inline(always)]
-    fn skip_ws_b(b: &[u8]) -> &[u8] {
+    pub(crate) fn skip_ws_b(b: &[u8]) -> &[u8] {
         if b.first().is_some_and(|&c| c <= b' ') {
             skip_ws_b_slow(b)
         } else {
@@ -1052,7 +1052,7 @@ mod fast_json {
 
     #[cold]
     #[inline(never)]
-    fn skip_ws_b_slow(b: &[u8]) -> &[u8] {
+    pub(crate) fn skip_ws_b_slow(b: &[u8]) -> &[u8] {
         &b[b.iter()
             .position(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
             .unwrap_or(b.len())..]
@@ -1135,12 +1135,12 @@ mod fast_json {
         Err(false)
     }
 
-    type QStr<'a> = Option<Result<(&'a [u8], &'a [u8]), bool>>;
+    pub(crate) type QStr<'a> = Option<Result<(&'a [u8], &'a [u8]), bool>>;
 
     /// Scans a plain JSON string (after `:`) via 16-byte SIMD mask (2 inline
     /// chunks, tail in [`scan_str_long`], non-ASCII in [`scan_str_utf8`]).
     #[inline(always)]
-    fn scan_qstr(a: &[u8]) -> QStr<'_> {
+    pub(crate) fn scan_qstr(a: &[u8]) -> QStr<'_> {
         let b = if let Some(b) = a.strip_prefix(b"\"") {
             b
         } else if a.first().is_some_and(|&c| c <= b' ') {

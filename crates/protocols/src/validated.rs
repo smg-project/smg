@@ -1242,19 +1242,7 @@ where
         std::task::Poll::Ready(stock(bytes))
     } else if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
         poll_fn(bytes)
-    } else if std::any::TypeId::of::<T>()
-        == std::any::TypeId::of::<crate::chat::ChatCompletionRequest>()
-        || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::completion::CompletionRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::interactions::InteractionsRequest>()
-        || std::any::TypeId::of::<T>()
-            == std::any::TypeId::of::<crate::realtime_session::RealtimeSessionCreateRequest>()
-        || is_fast_direct::<T>()
-    {
+    } else if direct_poll_fn::<T>().is_some() || is_fast_direct::<T>() {
         typed_poll_direct(bytes)
     } else {
         typed_poll(bytes)
@@ -1542,9 +1530,7 @@ where
         if let Some(poll_fn) = direct_poll_messages_fn::<T>() {
             return poll_fn(bytes);
         }
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
-            || is_fast_direct::<T>()
-        {
+        if is_fast_direct::<T>() {
             return typed_poll_direct(bytes);
         }
         typed_poll(bytes)
@@ -1987,40 +1973,6 @@ fn parse_permits() -> &'static tokio::sync::Semaphore {
     })
 }
 
-#[cfg(feature = "axum")]
-#[inline(always)]
-fn try_fill_poll_in_place<T, W, D>(
-    bytes: Bytes,
-    slot: &mut std::task::Poll<Result<ValidatedJson<T>, Response>>,
-    wire_default: W,
-    deserialize_into: D,
-) -> Result<(), Bytes>
-where
-    T: DeserializeOwned + Validate + Normalizable + 'static,
-    W: FnOnce() -> T,
-    D: FnOnce(&str, &mut T) -> Option<()>,
-{
-    use crate::generate::fast_json;
-
-    if let Ok(text) = std::str::from_utf8(&bytes) {
-        if !fast_json::has_object_bounds(text) {
-            return Err(bytes);
-        }
-        *slot = std::task::Poll::Ready(Ok(ValidatedJson(wire_default())));
-        if let std::task::Poll::Ready(Ok(ValidatedJson(data))) = slot {
-            if deserialize_into(text, data).is_some() {
-                drop(bytes);
-                if let Err(err) = check(data) {
-                    *slot = std::task::Poll::Ready(Err(err));
-                }
-                return Ok(());
-            }
-        }
-        *slot = std::task::Poll::Pending;
-    }
-    Err(bytes)
-}
-
 #[cfg(all(feature = "axum", test))]
 thread_local! {
     static STOCK_FALLBACK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2066,6 +2018,10 @@ fn direct_poll_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
         )
     {
         *slot = Some(crate::realtime_session::typed_poll_realtime_session);
+    } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::generate::GenerateRequest>>>()
+    {
+        *slot = Some(crate::generate::typed_poll_generate);
     }
     out
 }
@@ -2156,10 +2112,10 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
 }
 
 /// Direct `Poll::Ready` fill path for `ChatCompletionRequest`, `CompletionRequest`,
-/// `ResponsesRequest`, `InteractionsRequest`, `RealtimeSessionCreateRequest` (via
-/// `direct_poll_fn`), `GenerateRequest` (in-place `wire_default` +
-/// `fast_json::try_deserialize`), and `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` /
-/// `ClassifyRequest` / `DecisionsRequest` / `SystemOneRequest` (`&str` fast path).
+/// `ResponsesRequest`, `InteractionsRequest`, `RealtimeSessionCreateRequest`, and
+/// `GenerateRequest` (via `direct_poll_fn`), plus `RerankRequest` / `TokenizeRequest` /
+/// `EmbeddingRequest` / `ClassifyRequest` / `DecisionsRequest` / `SystemOneRequest`
+/// (`&str` fast path).
 #[cfg(feature = "axum")]
 #[inline(always)]
 fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
@@ -2206,23 +2162,6 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
             return out;
         }
         return poll_stock_ready(bytes);
-    }
-    let mut out: PollRes<T> = std::task::Poll::Pending;
-    if let Some(gen_out) = (&mut out as &mut dyn std::any::Any)
-        .downcast_mut::<PollRes<crate::generate::GenerateRequest>>()
-    {
-        use crate::generate::{fast_json, GenerateRequest};
-        return match try_fill_poll_in_place(
-            bytes,
-            gen_out,
-            #[expect(clippy::redundant_closure, reason = "inline wire_default")]
-            #[inline(always)]
-            || GenerateRequest::wire_default(),
-            fast_json::try_deserialize,
-        ) {
-            Ok(()) => out,
-            Err(bytes) => poll_stock_ready(bytes),
-        };
     }
     poll_stock_ready(bytes)
 }
@@ -2372,10 +2311,7 @@ fn typed_poll<T: DeserializeOwned + Validate + Normalizable + 'static>(
 fn typed<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
-    if is_fast_direct::<T>()
-        || std::any::TypeId::of::<T>() == std::any::TypeId::of::<crate::generate::GenerateRequest>()
-        || direct_poll_fn::<T>().is_some()
-    {
+    if is_fast_direct::<T>() || direct_poll_fn::<T>().is_some() {
         let fallback = bytes.clone();
         return match typed_poll_direct(bytes) {
             std::task::Poll::Ready(res) => res,
@@ -2443,6 +2379,7 @@ async fn json_type_taken(content_type: Option<HeaderValue>) -> Result<(), JsonRe
 }
 
 #[cfg(feature = "axum")]
+#[inline(never)]
 fn stock<T: DeserializeOwned + Validate + Normalizable + 'static>(
     bytes: Bytes,
 ) -> Result<ValidatedJson<T>, Response> {
