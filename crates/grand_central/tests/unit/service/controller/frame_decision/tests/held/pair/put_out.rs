@@ -1152,7 +1152,6 @@ fn a_late_fallback_decode_replay_that_panics_on_issue_does_not_bind_first_worker
                 "decode": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "size": 8,
                 "queues": [
@@ -1657,7 +1656,6 @@ fn a_chosen_decode_replay_that_panics_on_prefill_issue_keeps_another_requests_cr
                 "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
             },
             "scheduler": {
-                "mode": "enforce",
                 "retry_after_s": { "min": 1, "max": 2 },
                 "size": 8,
                 "queues": [

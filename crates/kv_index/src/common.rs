@@ -6,7 +6,7 @@ use std::{
     hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
     ops::Deref,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, OnceLock,
     },
 };
@@ -434,6 +434,51 @@ pub(super) fn credit_size_row(rows: &SizeMap, tenant: &TenantKey, amount: usize)
     rows.entry(SizeKey::from(TenantKey::clone(tenant)))
         .and_modify(|size| *size += amount)
         .or_insert(amount);
+}
+
+pub(super) const LEAF_EVICTING: u32 = 1 << 31;
+
+#[cold]
+#[inline(never)]
+pub(super) fn lock_leaf_state(state: &AtomicU32, step: impl Fn(u32) -> Option<u32>) -> u32 {
+    let mut spins = 0u32;
+    loop {
+        if let Ok(prev) = state.try_update(Ordering::Acquire, Ordering::Relaxed, &step) {
+            return prev;
+        }
+        if spins < 16 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[inline]
+pub(super) fn acquire_leaf_state(state: &AtomicU32) {
+    let cas = state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed);
+    if cas.is_err() {
+        lock_leaf_state(state, |s| (s < !LEAF_EVICTING).then_some(s + 1));
+    }
+}
+
+/// Exclusive leaf-eviction guard; never lock a parent's `children` shard while held.
+pub(super) struct EvictGuard<'a>(&'a AtomicU32);
+impl<'a> EvictGuard<'a> {
+    pub(super) fn lock(state: &'a AtomicU32) -> Self {
+        let prev = lock_leaf_state(state, |s| (s < LEAF_EVICTING).then_some(s | LEAF_EVICTING));
+        let guard = Self(state);
+        if prev != 0 {
+            lock_leaf_state(state, |s| (s == LEAF_EVICTING).then_some(s));
+        }
+        guard
+    }
+}
+impl Drop for EvictGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_and(!LEAF_EVICTING, Ordering::Release);
+    }
 }
 
 /// Prefix match results of both the string-based and the token-based radix tree.

@@ -953,17 +953,35 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
 }
 
 pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
+    retire_engine_stall_if(worker, None, false, cause);
+}
+
+pub(crate) fn retire_engine_stall_if(
+    worker: &Arc<dyn Worker>,
+    expected_seq: Option<u64>,
+    clear_pushed: bool,
+    cause: &'static str,
+) -> bool {
     let Some(state) = worker.runtime_state() else {
-        return;
+        return expected_seq.is_none_or(|seq| seq == 0);
     };
     let _liveness = state.liveness_lock();
-    if is_superseded(worker) || !state.engine_stalled() {
-        return;
+    if is_superseded(worker) {
+        return false;
     }
-    state.note_engine_stall(false);
-    if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
-        set(worker, Some(&state), None, cause);
+    if expected_seq.is_some_and(|seq| state.load_record_seq() != seq) {
+        return false;
     }
+    if clear_pushed {
+        state.forget_load_records();
+    }
+    if state.engine_stalled() {
+        state.note_engine_stall(false);
+        if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+            set(worker, Some(&state), None, cause);
+        }
+    }
+    true
 }
 
 pub(crate) fn retire_stream_stalls(workers: &[Arc<dyn Worker>]) {
@@ -1072,8 +1090,11 @@ fn on_load_report_on(
         ),
         Silence::Poll => (false, state.is_some_and(WorkerRuntime::engine_stalled)),
     };
-    if let Some(state) = state.filter(|_| pushed) {
-        state.note_engine_stall(engine_stalled);
+    if pushed {
+        if let Some(state) = state {
+            state.note_pushed_load_report();
+            state.note_engine_stall(engine_stalled);
+        }
     }
     match stall_reason_of(worker, state) {
         Some(StallReason::Wedged) => {
