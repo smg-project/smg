@@ -2394,6 +2394,8 @@ A spec that [matches on a fact of the request](#what-a-match-on-the-request-chan
 - A target entry is taken with the block.
   The number is read by the spec's one entry, whichever binding takes the request, and holds the request where that binding's profile reads it.
 
+- A `single` binding's canary whose profile reads the number reads it too: for the requests it takes by `header` or `tenants`, and for every request under `percent`.
+
 - Where a binding of the spec matches by `match.uncached_tokens`, the number is read ahead of the request's estimate, under the binding that the request's whole prompt finds.
 
 - A request that names its worker by the number takes no estimate there: each of its decisions is matched by its whole prompt.

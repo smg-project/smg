@@ -1221,6 +1221,124 @@ fn a_target_source_beside_an_estimate_checks_canary_target_eligibility() {
 
 #[cfg(feature = "in-process")]
 #[test]
+fn a_target_source_narrows_canary_coverage_to_shared_match_predicates() {
+    const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .stating_tenants();
+    let numbered =
+        r#"{"sources":[{"header":"x-routing-key"},{"header":"x-target","target":true}]}"#;
+    let ring = r#"{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}"#;
+    let refused = SpecError::NotInBuild {
+        path: "view.routing_key.sources[1].target".to_owned(),
+        what: CHOSEN,
+    };
+    let checked = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned(), "x-other".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
+    let binding = |matcher: &str, profile: &str, canary: &str| {
+        if canary.is_empty() {
+            format!(r#"{{"match":{matcher},"profile":"{profile}"}}"#)
+        } else {
+            format!(
+                r#"{{"match":{matcher},"profile":"{profile}","canary":{{"profile":"ring",{canary}}}}}"#
+            )
+        }
+    };
+    let m_hdr_a =
+        r#"{"model":"m","uncached_tokens":{"min":64},"header":{"name":"x-can","values":["a"]}}"#;
+    let m_hdr_ab = r#"{"model":"m","uncached_tokens":{"min":64},"header":{"name":"x-can","values":["a","b"]}}"#;
+    let m_hdr_ac = r#"{"model":"m","header":{"name":"x-can","values":["a","c"]}}"#;
+    let m_ten_1 = r#"{"model":"m","uncached_tokens":{"min":64},"tenant":"t1"}"#;
+    let m_any = r#"{"model":"m"}"#;
+    let c_a = r#""header":{"name":"x-can","values":["a"]}"#;
+    let c_b = r#""header":{"name":"x-can","values":["b"]}"#;
+    let c_ab = r#""header":{"name":"x-can","values":["a","b"]}"#;
+    let c_ac = r#""header":{"name":"x-can","values":["a","c"]}"#;
+    let c_any = r#""header":{"name":"x-can"}"#;
+    let c_t1 = r#""tenants":["t1"]"#;
+    let c_t2 = r#""tenants":["t2"]"#;
+    let c_t12 = r#""tenants":["t1","t2"]"#;
+    for (b0, b1, lacks) in [
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "second", c_ab),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_any, "second", c_ab),
+            true,
+        ),
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "second", c_any),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_hdr_ac, "second", c_ac),
+            false,
+        ),
+        (
+            binding(m_hdr_a, "second", ""),
+            binding(m_any, "second", c_b),
+            false,
+        ),
+        (
+            binding(m_hdr_a, "second", c_a),
+            binding(m_any, "ring", ""),
+            false,
+        ),
+        (
+            binding(m_hdr_ab, "second", c_a),
+            binding(m_any, "ring", ""),
+            true,
+        ),
+        (
+            binding(m_ten_1, "second", c_t1),
+            binding(m_any, "second", c_t12),
+            false,
+        ),
+        (
+            binding(m_ten_1, "second", c_t2),
+            binding(m_any, "second", c_t12),
+            true,
+        ),
+        (
+            binding(m_ten_1, "second", ""),
+            binding(m_any, "second", c_t2),
+            false,
+        ),
+        (
+            binding(m_ten_1, "second", c_t1),
+            binding(m_any, "ring", ""),
+            false,
+        ),
+    ] {
+        let bindings = format!("{b0},{b1}");
+        assert_eq!(
+            checked(&bindings).as_ref(),
+            lacks.then_some(&refused),
+            "{bindings}"
+        );
+    }
+    let max_a =
+        r#"{"model":"m","uncached_tokens":{"max":64},"header":{"name":"x-can","values":["a"]}}"#;
+    assert_eq!(checked(&binding(max_a, "second", c_b)), None);
+    assert_eq!(
+        checked(&binding(max_a, "second", c_a)).as_ref(),
+        Some(&refused)
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
 fn a_target_source_stands_over_two_bindings_that_share_no_request() {
     const CHOSEN: &str = "a target source chosen by a request's estimated uncached tokens";
     let placing = StageRegistry::builtin().asking_by_placing_calls();

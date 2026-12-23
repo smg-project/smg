@@ -275,6 +275,7 @@ Each refusal that prints "is not in this build" has an item here.
 
 - A target source that a request's estimate could choose where its whole prompt would not find it, in a document a binding of which matches by `match.uncached_tokens`.
   The number is read under the binding that the request's whole prompt finds, where that binding's profile reads it.
+  A `single` binding's canary whose profile reads the number reads it too: for the requests it takes by `header` or `tenants`, and for every request under `percent`.
   A request that names its worker takes no estimate, and one that names none is decided by its one estimate.
   The validator refuses the source where the estimate can choose a binding that reads the number and the whole prompt finds one that reads none, or no binding.
   Every host that states the estimate refuses it at `view.routing_key.sources[M].target`.

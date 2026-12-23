@@ -1165,10 +1165,8 @@ fn check_estimated_alike(
             || matches!((a, b), (Some((i, r1)), Some((j, r2))) if i == j || r1.alike(r2))
     };
     let canary_ring = |b: &BindingSpec| {
-        if overriding {
-            return None;
-        }
-        let second = b.canary.as_ref()?.profile.one().and_then(ring)?;
+        let name = (!overriding).then(|| b.canary.as_ref()?.profile.one())??;
+        let second = ring(name)?;
         (*second.1 != RingRead::Apart && !rings_alike(binding_ring(b), Some(second)))
             .then_some(second)
     };
@@ -1178,20 +1176,18 @@ fn check_estimated_alike(
             continue;
         };
         let own = sources.of_binding(earlier);
-        let (first_ring, first_encode, first_canary) = (
-            binding_ring(earlier),
-            encode_ring(earlier),
-            canary_ring(earlier),
-        );
+        let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
+        let first_canary = canary_ring(earlier);
         if most != u32::MAX && beside.leaves_to_none(first) {
             let key = own.as_ref().map(|_| "view.routing_key".to_owned());
-            let at = At::new(format!("bindings[{first}]"));
-            let ring_path = if first_ring.is_some() || first_encode.is_some() {
-                Some(at.field("profile"))
-            } else {
-                first_canary.map(|_| at.sub("canary").field("profile"))
-            };
-            check_estimated_alone(key, ring_path)?;
+            check_estimated_alone(first, key, first_ring.is_some() || first_encode.is_some())?;
+            if first_canary.is_some() {
+                let path = format!("bindings[{first}].canary.profile");
+                return Err(SpecError::NotInBuild {
+                    path,
+                    what: RING_BY_ESTIMATE,
+                });
+            }
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
         let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
@@ -1213,25 +1209,30 @@ fn check_estimated_alike(
                 return differs(at.field("profile"), RING_BY_ESTIMATE);
             }
             if !rings_alike(first_canary, canary_ring(later)) {
-                let path = if later.canary.is_some() {
-                    at.sub("canary").field("profile")
+                let field = if later.canary.is_some() {
+                    "canary.profile"
                 } else {
-                    at.field("profile")
+                    "profile"
                 };
-                return differs(path, RING_BY_ESTIMATE);
+                return differs(at.field(field), RING_BY_ESTIMATE);
             }
         }
     }
     Ok(())
 }
 
-fn check_estimated_alone(key: Option<String>, ring_path: Option<String>) -> Result<(), SpecError> {
+fn check_estimated_alone(
+    first: usize,
+    key: Option<String>,
+    reads_ring: bool,
+) -> Result<(), SpecError> {
+    let at = At::new(format!("bindings[{first}]"));
     let lost = |path, what| Err(SpecError::NotInBuild { path, what });
     if let Some(path) = key {
         return lost(path, KEY_BY_ESTIMATE);
     }
-    if let Some(path) = ring_path {
-        return lost(path, RING_BY_ESTIMATE);
+    if reads_ring {
+        return lost(at.field("profile"), RING_BY_ESTIMATE);
     }
     Ok(())
 }
@@ -1247,26 +1248,47 @@ fn target_of(view: &ViewSpec) -> Option<usize> {
 enum TargetRead<'a> {
     No,
     Every,
-    By(&'a super::CanarySpec),
+    Tenants(&'a [String]),
+    Header(&'a HeaderMatch),
 }
 
-fn target_covered(given: TargetRead<'_>, found: Option<TargetRead<'_>>) -> bool {
-    match (given, found) {
-        (TargetRead::No, _) | (_, Some(TargetRead::Every)) => true,
-        (TargetRead::By(g), Some(TargetRead::By(f)))
-            if !g.tenants.is_empty() && !f.tenants.is_empty() =>
-        {
-            g.tenants.iter().all(|t| f.tenants.contains(t))
+fn target_covered(given: TargetRead<'_>, found: TargetRead<'_>, pair: [&super::Match; 2]) -> bool {
+    let sub = |a: &[String], b: &[String]| a.iter().all(|v| b.contains(v));
+    let ten = pair[0].tenant.as_ref().or(pair[1].tenant.as_ref());
+    let tenants = |g: Option<&[String]>, f: Option<&[String]>| match ten {
+        Some(t) => !g.is_none_or(|g| g.contains(t)) || f.is_some_and(|f| f.contains(t)),
+        None => g.zip(f).is_some_and(|(g, f)| sub(g, f)),
+    };
+    let headers = |name: &str, g: Option<&HeaderMatch>, f: Option<&HeaderMatch>| {
+        let has = |h: Option<&HeaderMatch>, v: &str| {
+            h.is_none_or(|h| h.values.is_empty() || h.values.iter().any(|x| x == v))
+        };
+        let [h0, h1] = pair.map(|m| m.header.as_ref().filter(|h| h.name == name));
+        let base = h0
+            .filter(|h| !h.values.is_empty())
+            .or_else(|| h1.filter(|h| !h.values.is_empty()));
+        if let Some(base) = base {
+            let mut vals = base.values.iter().filter(|v| has(h0, v) && has(h1, v));
+            return vals.all(|v| !has(g, v) || (f.is_some() && has(f, v)));
         }
-        (TargetRead::By(g), Some(TargetRead::By(f))) => match (&g.header, &f.header) {
-            (Some(g), Some(f)) => {
-                g.name == f.name
-                    && (f.values.is_empty()
-                        || (!g.values.is_empty() && g.values.iter().all(|v| f.values.contains(v))))
-            }
+        match (g, f) {
+            (_, Some(f)) if f.values.is_empty() => h0.is_some() || h1.is_some() || g.is_some(),
+            (Some(g), Some(f)) => !g.values.is_empty() && sub(&g.values, &f.values),
             _ => false,
-        },
+        }
+    };
+    let one = |r: TargetRead<'_>, want: bool| match r {
+        TargetRead::Tenants(t) => tenants((!want).then_some(t), want.then_some(t)),
+        TargetRead::Header(h) => headers(&h.name, (!want).then_some(h), want.then_some(h)),
         _ => false,
+    };
+    match (given, found) {
+        (TargetRead::No, _) | (_, TargetRead::Every) => true,
+        (TargetRead::Tenants(g), TargetRead::Tenants(f)) => tenants(Some(g), Some(f)),
+        (TargetRead::Header(g), TargetRead::Header(f)) if g.name == f.name => {
+            headers(&g.name, Some(g), Some(f))
+        }
+        (g, f) => one(g, false) || one(f, true),
     }
 }
 
@@ -1276,27 +1298,25 @@ fn reads_number<'a>(
     positions: &BTreeMap<&str, u16>,
     plain: &[bool],
 ) -> TargetRead<'a> {
-    let is_plain = |profile: u16| plain.get(usize::from(profile)).copied().unwrap_or(false);
+    let is_plain = |p: u16| plain.get(usize::from(p)).copied().unwrap_or(false);
     let decode = binding
         .decode_profile
         .filter(|_| binding.plan != Plan::Single);
     if is_plain(binding.profile) || decode.is_some_and(is_plain) {
         return TargetRead::Every;
     }
-    let canary = spec
+    let named = |n: &str| positions.get(n).copied().is_some_and(is_plain);
+    let Some(c) = spec
         .canary
         .as_ref()
-        .filter(|_| binding.plan == Plan::Single);
-    let taken = canary.filter(|c| {
-        c.profile
-            .one()
-            .and_then(|name| positions.get(name).copied())
-            .is_some_and(is_plain)
-    });
-    match taken {
-        Some(c) if c.percent.is_some() => TargetRead::Every,
-        Some(c) => TargetRead::By(c),
-        None => TargetRead::No,
+        .filter(|c| binding.plan == Plan::Single && c.profile.one().is_some_and(named))
+    else {
+        return TargetRead::No;
+    };
+    match (&c.header, c.tenants.as_slice()) {
+        (Some(header), _) => TargetRead::Header(header),
+        (None, []) => TargetRead::Every,
+        (None, tenants) => TargetRead::Tenants(tenants),
     }
 }
 
@@ -1304,13 +1324,18 @@ fn check_estimated_targets<'a>(
     document: &PolicySpec,
     beside: &BesideAPair<'_>,
     asked: &[RequestMatch],
+    override_at: Option<usize>,
     reads: impl Fn(usize) -> TargetRead<'a>,
 ) -> Result<(), SpecError> {
     let Some(source) = target_of(&document.view) else {
         return Ok(());
     };
-    let unfound =
-        |given: usize, found: Option<usize>| !target_covered(reads(given), found.map(&reads));
+    let unfound = |given: usize, found: Option<usize>| {
+        let m = |i: usize| &document.bindings[i].matcher;
+        let pair = [m(given), m(found.unwrap_or(given))];
+        override_at.is_none_or(|at| at == given)
+            && !target_covered(reads(given), found.map_or(TargetRead::No, &reads), pair)
+    };
     let refused = || SpecError::NotInBuild {
         path: format!("view.routing_key.sources[{source}].target"),
         what: TARGET_BY_ESTIMATE,
@@ -1731,7 +1756,11 @@ impl PolicySpec {
         let (mut ring_ahead, mut lone_ahead) = (false, false);
         // Override variants displace a binding's profile after the base document checked its
         // sent timing.
-        let overriding = matches!(purpose, BuildFor::Override);
+        let override_at = match &purpose {
+            BuildFor::Override(at) => Some(*at),
+            _ => None,
+        };
+        let overriding = override_at.is_some();
         for (name, profile) in &self.profiles {
             let (built, by_key, asked) = check_profile(
                 name,
@@ -1889,15 +1918,9 @@ impl PolicySpec {
                 let second = || second_ring_of(self, &positions, &beside, &rings);
                 rings_apart = by_request && second().is_some();
             }
-            let reads = |at: usize| {
-                bindings
-                    .get(at)
-                    .zip(self.bindings.get(at))
-                    .map_or(TargetRead::No, |(binding, spec)| {
-                        reads_number(binding, spec, &positions, &plain)
-                    })
-            };
-            check_estimated_targets(self, &beside, &asked, reads)?;
+            let reads =
+                |at: usize| reads_number(&bindings[at], &self.bindings[at], &positions, &plain);
+            check_estimated_targets(self, &beside, &asked, override_at, reads)?;
             // The ring profiles are checked ahead of the rules below; a host that states the
             // deciding profile's places is not asked here.
             if !by_request {

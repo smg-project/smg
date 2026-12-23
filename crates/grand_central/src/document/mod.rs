@@ -46,7 +46,7 @@ enum BuildFor<'a, T> {
     Validation,
     Application(&'a mut NamedBuilds<T>),
     /// A variant of a document whose own build already held every profile to its sent timing.
-    Override,
+    Override(usize),
 }
 
 /// An override that affects validation must be installed from that same

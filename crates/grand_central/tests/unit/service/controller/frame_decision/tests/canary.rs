@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     document::spec::{ShadowSpec, SpecError},
     engine::{
+        decision::PROFILE_OVERRIDE,
         decision_engine::Decided,
         fingerprint,
         in_process::{lists::PublishedList, InProcess},
@@ -1342,5 +1343,92 @@ fn estimated_bindings_accept_multi_depth_canary_without_separate_ring_positions(
             what: "a reading of a hash ring chosen by a request's estimated uncached tokens",
             other: 0,
         })
+    );
+}
+
+#[test]
+fn estimated_bindings_with_canary_target_allow_non_ring_profile_override() {
+    let catalog = Controller::served_catalog(StageRegistry::builtin());
+    let spec_for = |bound: &str, canary: &str| {
+        let canary_field = if canary.is_empty() {
+            String::new()
+        } else {
+            format!(r#", "canary": {canary}"#)
+        };
+        let text = format!(
+            r#"{{
+              "apiVersion": "smg.policy/v1",
+              "generation": 1,
+              "view": {{
+                "routing_key": {{
+                  "sources": [
+                    {{ "header": "x-session" }},
+                    {{ "header": "x-target", "target": true }}
+                  ]
+                }}
+              }},
+              "profiles": {{
+                "live": {{ "filter": ["healthy"], "pick": "round-robin" }},
+                "other": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                "plain": {{ "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" }}
+              }},
+              "bindings": [
+                {{
+                  "match": {{ "model": "{MODEL}", "uncached_tokens": {{ {bound} }} }},
+                  "profile": "live",
+                  "override": "allowed"{canary_field}
+                }},
+                {{
+                  "match": {{ "model": "{MODEL}" }},
+                  "profile": "live",
+                  "override": "allowed"{canary_field}
+                }}
+              ]
+            }}"#
+        );
+        serde_json::from_str::<PolicySpec>(&text).expect("spec")
+    };
+    let share = r#"{ "profile": "plain", "percent": 5 }"#;
+    let now = Instant::now();
+    for bound in [r#""min": 64"#, r#""max": 64"#] {
+        let doc = spec_for(bound, share);
+        let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validates");
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        fleet(&store, &objects);
+        store.apply(applied).expect("apply");
+        for (id, tokens, target) in [(1, 128, None), (2, 32, None), (3, 128, Some(1))] {
+            let mut req = frame_for(MODEL, id, u64::from(id));
+            req.facts.as_mut().expect("facts").prompt_tokens = tokens;
+            req.named_profile = b"other".to_vec();
+            req.named_worker = target;
+            let decision = served(&store, &objects, req, GATEWAY, (now, now), None);
+            assert_eq!(
+                shed_of(&decision),
+                None,
+                "{bound} tokens={tokens} target={target:?} must not decline {PROFILE_OVERRIDE}"
+            );
+            assert_eq!(decision.trace().made_under(), Some(1), "{bound} uses other");
+        }
+    }
+
+    let placing = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let has_plain_on_fallback = |canary: &str| {
+        let doc = spec_for(r#""min": 64"#, canary);
+        let mut applied = AppliedSpec::validate_in(&doc, &placing, &[]).expect("validates");
+        applied
+            .take_named()
+            .iter()
+            .any(|n| n.binding == 1 && &*n.name == "plain" && n.spec.is_some())
+    };
+    assert!(
+        !has_plain_on_fallback(""),
+        "fallback plain override must still be refused when whole-prompt binding reads no target"
+    );
+    assert!(
+        has_plain_on_fallback(share),
+        "fallback plain override is safe when whole-prompt binding's percent canary reads target"
     );
 }
