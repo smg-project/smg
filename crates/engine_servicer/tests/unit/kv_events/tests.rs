@@ -2947,7 +2947,7 @@ async fn a_late_subscriber_joins_the_snapshot_and_gets_the_windows_since_its_cut
 async fn the_windows_since_a_snapshots_cut_are_marked_replayed() {
     let mut lab = start_rank_lab(2, 50).await;
     lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
-    let _first = lab.subscribe(0).expect("a snapshot");
+    let mut first = lab.subscribe(0).expect("a snapshot");
     for seq in 101..=102 {
         lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
             .await;
@@ -2955,18 +2955,97 @@ async fn the_windows_since_a_snapshots_cut_are_marked_replayed() {
     wait_relayed(&lab.relay, 2 + 200 + 2).await;
     let mut late = lab.subscribe(0).expect("the same snapshot");
     assert_eq!(lab.relay.counts().snapshots_built, 1);
+    for stream in [&mut first, &mut late] {
+        loop {
+            let batch = read(stream).await;
+            assert!(!batch.replayed, "a chunk carries its own marker");
+            let chunk = batch.snapshot.expect("a chunk");
+            if chunk.index + 1 == chunk.count {
+                break;
+            }
+        }
+        assert_eq!(marks(stream, 2).await, [(101, true), (102, true)]);
+    }
+    lab.publish(0, 103, &store_payload(103.0, &[-103], None))
+        .await;
+    for stream in [&mut first, &mut late] {
+        assert_eq!(marks(stream, 1).await, [(103, false)]);
+    }
+}
+
+#[tokio::test]
+async fn a_rank_quiet_during_a_snapshot_build_emits_its_first_live_batch_unmarked() {
+    let mut lab = start_rank_lab(2, 50).await;
+    lab.prime_then_preload(ranked_batches(2, 100, 4)).await;
+    let mut first = lab.subscribe(0).expect("a snapshot");
+    for seq in 101..=102 {
+        lab.publish(0, seq, &store_payload(seq as f64, &[-(seq as i64)], None))
+            .await;
+    }
+    wait_relayed(&lab.relay, 2 + 200 + 2).await;
     loop {
-        let batch = read(&mut late).await;
+        let batch = read(&mut first).await;
         assert!(!batch.replayed, "a chunk carries its own marker");
         let chunk = batch.snapshot.expect("a chunk");
         if chunk.index + 1 == chunk.count {
             break;
         }
     }
-    assert_eq!(marks(&mut late, 2).await, [(101, true), (102, true)]);
-    lab.publish(0, 103, &store_payload(103.0, &[-103], None))
+    assert_eq!(marks(&mut first, 2).await, [(101, true), (102, true)]);
+
+    lab.publish(1, 101, &store_payload(101.0, &[-10_101], None))
         .await;
-    assert_eq!(marks(&mut late, 1).await, [(103, false)]);
+    let quiet_rank = read(&mut first).await;
+    assert_eq!(
+        (
+            quiet_rank.dp_rank,
+            quiet_rank.sequence_number,
+            quiet_rank.replayed
+        ),
+        (Some(1), 101, false),
+        "a rank quiet during the build emits its first live batch unmarked"
+    );
+
+    let unprimed = rank_lab(
+        2,
+        50,
+        [
+            DEFAULT_LOAD_TICK,
+            DEFAULT_HEARTBEAT_INTERVAL,
+            DEFAULT_HEARTBEAT_BACKOFF,
+        ],
+    )
+    .await;
+    unprimed.relay.preload((0..=100).map(|seq| {
+        let mut batch = synthetic_batch(seq, 4);
+        batch.dp_rank = Some(0);
+        batch
+    }));
+    let mut starter = unprimed.subscribe(0).expect("a snapshot");
+    for seq in 101..=102 {
+        let mut batch = synthetic_batch(seq, 4);
+        batch.dp_rank = Some(0);
+        emit_batch(&unprimed.relay, &batch);
+    }
+    loop {
+        let batch = read(&mut starter).await;
+        assert!(!batch.replayed, "a chunk carries its own marker");
+        let chunk = batch.snapshot.expect("a chunk");
+        if chunk.index + 1 == chunk.count {
+            break;
+        }
+    }
+    assert_eq!(marks(&mut starter, 2).await, [(101, true), (102, true)]);
+
+    let mut rank1_first = synthetic_batch(0, 4);
+    rank1_first.dp_rank = Some(1);
+    emit_batch(&unprimed.relay, &rank1_first);
+    let got = read(&mut starter).await;
+    assert_eq!(
+        (got.dp_rank, got.sequence_number, got.replayed),
+        (Some(1), 0, false),
+        "a rank with no cursor during the build emits its first live batch unmarked"
+    );
 }
 
 /// A subscriber that goes away before its snapshot is ready leaves no work

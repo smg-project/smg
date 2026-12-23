@@ -199,7 +199,7 @@ fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_publishes_no
         replayed_batch.timestamp = STAMPED_AT;
         replayed_batch.replayed = true;
         assert_eq!(
-            sink.admit(f.row, 0, life(1, 8), &replayed_batch),
+            sink.admit(f.row, 0, life(6, 8), &replayed_batch),
             BatchOutcome::Applied
         );
         let restarts = &["reason=\"publisher_restart\""];
@@ -217,7 +217,7 @@ fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_publishes_no
         let mut live_batch = wide(3, 32);
         live_batch.timestamp = STAMPED_AT;
         assert_eq!(
-            sink.admit(f.row, 0, life(2, 8), &live_batch),
+            sink.admit(f.row, 0, life(7, 8), &live_batch),
             BatchOutcome::Applied
         );
         assert_eq!(

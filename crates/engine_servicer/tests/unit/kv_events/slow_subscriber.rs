@@ -251,14 +251,12 @@ async fn slow_subscriber_lagging_past_live_channel_only_recovers_via_history_ref
     }
 
     for expected in &burst {
-        assert_batch_eq(
-            read(&mut slow).await,
-            &common::KvEventBatch {
-                replayed: true,
-                ..expected.clone()
-            },
-            &lab.relay,
+        let got = read(&mut slow).await;
+        assert!(
+            !got.replayed,
+            "a lag refill carries no mark: its age is the subscriber's own delay"
         );
+        assert_batch_eq(got, expected, &lab.relay);
     }
     assert!(futures::poll!(slow.next()).is_pending());
 
@@ -386,14 +384,12 @@ async fn unpolled_slow_subscriber_within_history_is_refilled_from_sequence_zero(
     }
 
     for expected in &burst {
-        assert_batch_eq(
-            read(&mut slow).await,
-            &common::KvEventBatch {
-                replayed: true,
-                ..expected.clone()
-            },
-            &lab.relay,
+        let got = read(&mut slow).await;
+        assert!(
+            !got.replayed,
+            "a lag refill carries no mark: its age is the subscriber's own delay"
         );
+        assert_batch_eq(got, expected, &lab.relay);
     }
     assert!(futures::poll!(slow.next()).is_pending());
 

@@ -330,7 +330,7 @@ fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_observes_no_
         old_life.publisher_incarnation = 7;
         assert_eq!(sim.feed(&old_life), BatchOutcome::Applied);
 
-        let mut replayed = batch(1, None, vec![stored(None, &[4, 5])]);
+        let mut replayed = batch(6, None, vec![stored(None, &[4, 5])]);
         replayed.timestamp = STAMPED_AT;
         replayed.publisher_incarnation = 8;
         replayed.replayed = true;
@@ -348,7 +348,7 @@ fn a_replayed_batch_of_a_new_publisher_life_clears_the_old_life_and_observes_no_
             "a replayed batch of a new life must not observe smg_kv_event_lag_seconds"
         );
 
-        let mut live = batch(2, None, vec![stored(Some(5), &[6])]);
+        let mut live = batch(7, None, vec![stored(Some(5), &[6])]);
         live.timestamp = STAMPED_AT;
         live.publisher_incarnation = 8;
         assert_eq!(sim.feed(&live), BatchOutcome::Applied);
