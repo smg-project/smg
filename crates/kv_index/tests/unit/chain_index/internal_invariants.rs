@@ -263,12 +263,12 @@ fn nested_partial_table_growth_keeps_one_seqlock_version_step() {
     let run = index.slab.run(run_id);
     index
         .apply_stored(w2, &blocks[..2], None, &mut maps[2])
-        .expect("w2 fills slot 1");
+        .expect("w2 stored inline");
     index
         .apply_stored(w3, &blocks[..2], None, &mut maps[3])
-        .expect("w3 fills slot 2");
+        .expect("w3 promotes to 2-slot table");
     let before = run.version.load(Ordering::Relaxed);
-    assert_eq!(before, 2);
+    assert_eq!(before, 4);
     let tail = [blocks[2].seq_hash, blocks[3].seq_hash];
     index.apply_removed(w1, &tail, &mut maps[1]);
     assert_eq!(

@@ -570,8 +570,12 @@ fn forwards_grown_doubles_headroom_at_two_three_and_eight_records() {
 fn partials_from_sizes_tables_with_exact_double_headroom() {
     let arena = WordArena::new();
     assert_eq!(arena.partials_from(&[]), Some(NONE));
+    let one = arena.partials_from(&[(0, 1)]).expect("inline partial");
+    assert!(is_inline_partial(one));
+    assert_eq!(arena.partial_live(one), 1);
+    assert_eq!(arena.partial_entries(one), vec![(0, 1)]);
 
-    for (count, expected_slots) in [(1usize, 2usize), (2, 4), (4, 8), (5, 16), (6, 16), (8, 16)] {
+    for (count, expected_slots) in [(2usize, 4usize), (4, 8), (5, 16), (6, 16), (8, 16)] {
         let entries: Vec<(u32, u32)> = (0..count as u32).map(|i| (i, i + 1)).collect();
         let table = arena.partials_from(&entries).expect("partials");
         assert_eq!(

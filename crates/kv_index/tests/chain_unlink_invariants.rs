@@ -178,7 +178,8 @@ fn unlinking_one_child_keeps_a_non_empty_child_table_live_until_emptied() {
     assert_eq!(final_stats.blocks_live, 0);
     assert_eq!(
         final_stats.arena_bytes - final_stats.arena_free_bytes,
-        empty_arena_bytes
+        empty_arena_bytes + size_of::<u64>(),
+        "word 0 plus the 1-word even-alignment pad before the parent's partial table"
     );
 }
 

@@ -158,6 +158,7 @@ impl Run {
         // SeqCst against the inserters' `inflight` increment: either they see the odd version and
         // back off, or the writer sees their count and waits (see `wait_inflight`).
         let v = self.version.load(Ordering::Relaxed);
+        debug_assert!(v & 1 == 0, "a version step opened inside another");
         let lo = v as u32;
         let next = v
             .wrapping_sub(u64::from(lo))

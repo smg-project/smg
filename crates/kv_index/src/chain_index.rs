@@ -224,6 +224,7 @@ impl Default for ChainIndex {
 #[derive(Clone, Copy)]
 enum Holding {
     Full,
+    Inline(usize),
     Partial { slot: usize, cutoff: usize },
     None,
 }
@@ -233,7 +234,7 @@ impl Holding {
     fn held(self, len: usize) -> usize {
         match self {
             Self::Full => len,
-            Self::Partial { cutoff, .. } => cutoff,
+            Self::Inline(cutoff) | Self::Partial { cutoff, .. } => cutoff,
             Self::None => 0,
         }
     }
@@ -898,6 +899,14 @@ impl ChainIndex {
         if state.partials == NONE {
             return Holding::None;
         }
+        if is_inline_partial(state.partials) {
+            let (held, cutoff) = decode_inline_partial(state.partials);
+            return if held == worker {
+                Holding::Inline(cutoff as usize)
+            } else {
+                Holding::None
+            };
+        }
         match self.arena.partial_find(state.partials, worker) {
             Some((slot, cutoff)) => Holding::Partial {
                 slot,
@@ -943,9 +952,13 @@ impl ChainIndex {
         if cutoff == state.len {
             match current {
                 Holding::Full => {}
+                Holding::Inline(_) => {
+                    set(state.coverage, worker);
+                    self.drop_partial(state.run, state.partials, None);
+                }
                 Holding::Partial { slot, .. } => {
                     set(state.coverage, worker);
-                    self.drop_partial(state.run, state.partials, slot);
+                    self.drop_partial(state.run, state.partials, Some(slot));
                 }
                 Holding::None => set(state.coverage, worker),
             }
@@ -953,12 +966,24 @@ impl ChainIndex {
         } else if cutoff == 0 {
             match current {
                 Holding::Full => clear(state.coverage, worker),
-                Holding::Partial { slot, .. } => self.drop_partial(state.run, state.partials, slot),
+                Holding::Inline(_) => self.drop_partial(state.run, state.partials, None),
+                Holding::Partial { slot, .. } => {
+                    self.drop_partial(state.run, state.partials, Some(slot));
+                }
                 Holding::None => {}
             }
             true
         } else {
             match current {
+                Holding::Inline(_) => {
+                    state.run.begin_update();
+                    state.run.partials.store(
+                        encode_inline_partial(worker, cutoff as u32),
+                        Ordering::Relaxed,
+                    );
+                    state.run.end_update();
+                    true
+                }
                 Holding::Partial { slot, .. } => {
                     self.arena
                         .partial_set(state.partials, slot, worker, cutoff as u32);
@@ -978,45 +1003,71 @@ impl ChainIndex {
         }
     }
 
-    fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) -> bool {
-        let grown = if table == NONE {
-            self.arena.alloc_partials(MIN_TABLE_SLOTS)
-        } else if self.arena.partial_put(table, worker, cutoff) {
-            return true;
-        } else {
-            self.arena.partials_grown(table, 1)
-        };
-        let Some(grown) = grown else {
-            return false;
-        };
-        let placed = self.arena.partial_put(grown, worker, cutoff);
-        debug_assert!(placed);
+    fn store_partials(run: &Run, next: u32) {
         let nested = run.version.load(Ordering::Relaxed) & 1 == 1;
         if !nested {
             run.begin_update();
         }
-        run.partials.store(grown, Ordering::Relaxed);
+        run.partials.store(next, Ordering::Relaxed);
         if !nested {
             run.end_update();
         }
-        if table != NONE {
-            self.arena.free_partials(table);
+    }
+
+    fn add_partial(&self, run: &Run, partials: u32, worker: u32, cutoff: u32) -> bool {
+        if partials == NONE {
+            Self::store_partials(run, encode_inline_partial(worker, cutoff));
+            return true;
         }
+        if is_inline_partial(partials) {
+            let (first_worker, first_cutoff) = decode_inline_partial(partials);
+            let Some(table) = self.arena.alloc_partials(MIN_TABLE_SLOTS) else {
+                return false;
+            };
+            let first = self.arena.partial_put(table, first_worker, first_cutoff);
+            let second = self.arena.partial_put(table, worker, cutoff);
+            debug_assert!(first && second);
+            Self::store_partials(run, table);
+            return true;
+        }
+        if self.arena.partial_put(partials, worker, cutoff) {
+            return true;
+        }
+        let Some(grown) = self.arena.partials_grown(partials, 1) else {
+            return false;
+        };
+        let placed = self.arena.partial_put(grown, worker, cutoff);
+        debug_assert!(placed);
+        Self::store_partials(run, grown);
+        self.arena.free_partials(partials);
         true
     }
 
-    fn drop_partial(&self, run: &Run, table: u32, slot: usize) {
-        if self.arena.partial_remove(table, slot) == 0 {
-            run.begin_update();
-            run.partials.store(NONE, Ordering::Relaxed);
-            run.end_update();
-            self.arena.free_partials(table);
+    fn drop_partial(&self, run: &Run, partials: u32, slot: Option<usize>) {
+        match slot {
+            None => {
+                debug_assert!(
+                    is_inline_partial(partials),
+                    "`None` drops an inline word only"
+                );
+                run.begin_update();
+                run.partials.store(NONE, Ordering::Relaxed);
+                run.end_update();
+            }
+            Some(slot) => {
+                if self.arena.partial_remove(partials, slot) == 0 {
+                    run.begin_update();
+                    run.partials.store(NONE, Ordering::Relaxed);
+                    run.end_update();
+                    self.arena.free_partials(partials);
+                }
+            }
         }
     }
 
     #[inline]
     fn cap_prefix_holders(&self, run_id: u32, run: &Run, meta: &mut RunMeta, table: u32) {
-        if self.arena.table_live(table) > PARTIAL_CAP {
+        if self.arena.partial_live(table) > PARTIAL_CAP {
             self.split_prefix_holders(run_id, run, meta, table);
         }
     }
@@ -1606,12 +1657,10 @@ impl ChainIndex {
     fn held_in(&self, coverage: Coverage<'_>, window: &Window, worker: u32) -> usize {
         if has(coverage, worker) {
             window.len as usize
-        } else if window.partials == NONE {
-            0
         } else {
             self.arena
-                .partial_find(window.partials, worker)
-                .map_or(0, |(_, cutoff)| cutoff as usize)
+                .partial_cutoff(window.partials, worker)
+                .unwrap_or(0) as usize
         }
     }
 
@@ -2215,7 +2264,7 @@ impl ChainIndex {
             stats.runs_live += 1;
             stats.blocks_live += run.len();
             let (window, _) = run.snapshot();
-            let partials = self.arena.partial_entries(window.partials).len();
+            let partials = self.arena.partial_live(window.partials);
             stats.partial_entries += partials;
             stats.max_partials = stats.max_partials.max(partials);
             if window.children != NONE {
