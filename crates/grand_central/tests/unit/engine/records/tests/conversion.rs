@@ -694,12 +694,33 @@ fn decaying_snapshot(
 
 #[test]
 fn write_held_rebases_only_held_places_without_url_lookups() {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     use smg_worker::test_support::counting_url_reads;
 
+    #[derive(Debug)]
+    struct SwapReported<'a> {
+        swapped: AtomicBool,
+        pool: &'a PoolRecords,
+        workers: &'a [Arc<dyn Worker>],
+        live: Live<'a>,
+    }
+
+    impl WorkerVerdict for SwapReported<'_> {
+        fn overloaded(&self, _: Role, _: (WorkerId, u16)) -> Option<bool> {
+            if !self.swapped.swap(true, Ordering::Relaxed) {
+                let before = RECORDS_WRITTEN.with(Cell::get);
+                let mut other = Vec::new();
+                let _ = self.pool.write(self.workers, &self.live, &mut other);
+                RECORDS_WRITTEN.with(|w| w.set(before));
+            }
+            None
+        }
+    }
+
     const PLACES: [u32; 2] = [1, 4];
     const OTHER_PLACES: [u32; 2] = [0, 3];
+    const RACE_PLACES: [u32; 2] = [3, 5];
     let spec = applied("least_load");
     let clock = DecisionClock::new();
     let plain = fleet(6);
@@ -710,6 +731,7 @@ fn write_held_rebases_only_held_places_without_url_lookups() {
         .collect();
     let t0 = Instant::now();
     let t1 = t0 + Duration::from_secs(1);
+    let t_race = t0 + Duration::from_millis(1_500);
     let t2 = t0 + Duration::from_secs(2);
     let loads0 = decaying_snapshot(
         &plain,
@@ -719,7 +741,7 @@ fn write_held_rebases_only_held_places_without_url_lookups() {
             (5_000.0, None),
             (8_000.0, Some(4_000.0)),
             (10_000.0, Some(10_000.0)),
-            (10_000.0, Some(10_000.0)),
+            (10_000.0, Some(5_000.0)),
         ],
         t0,
     );
@@ -738,10 +760,15 @@ fn write_held_rebases_only_held_places_without_url_lookups() {
 
     for with_summary in [false, true] {
         let pool = if with_summary {
-            pool_records(&workers, &spec, &clock)
+            pool_records(&plain, &spec, &clock)
         } else {
             PoolRecords::new(&workers, &spec, &clock)
         };
+        assert_eq!(
+            pool.counted().is_some(),
+            with_summary,
+            "summary={with_summary}: PoolRoutingSummary must activate counted path"
+        );
         let (mut rows, mut stands) = (Vec::new(), Standing::default());
         let live0 = Live::at(spec.engine(), &clock, t0, Some(&loads0), None);
         let (written0, _) = pool.write_held(&workers, &live0, &mut rows, &mut stands, &PLACES);
@@ -798,13 +825,142 @@ fn write_held_rebases_only_held_places_without_url_lookups() {
             "summary={with_summary}: untouched place 5 must keep t0 value"
         );
 
-        let mut other = Vec::new();
-        let live2 = Live::at(spec.engine(), &clock, t2, Some(&loads1), None);
-        let _ = pool.write(&plain, &live2, &mut other);
-        assert_eq!(pool.conversions(), 2);
-        let (written_after, _) = pool.write_held(&workers, &live1, &mut rows, &mut stands, &PLACES);
-        assert_eq!(written_after[1].load.expect("w1").running_prefill_tokens, 0);
-        assert_eq!(written_after[4].load.expect("w4").running_prefill_tokens, 0);
+        let swapper = SwapReported {
+            swapped: AtomicBool::new(false),
+            pool: &pool,
+            workers: &plain,
+            live: Live::at(spec.engine(), &clock, t2, Some(&loads1), None),
+        };
+        let live_race = Live::at(spec.engine(), &clock, t_race, Some(&loads0), None)
+            .judged_by(Role::Single, Some(&swapper));
+        url_reads.store(0, Ordering::Relaxed);
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let (written_after, _) =
+            pool.write_held(&workers, &live_race, &mut rows, &mut stands, &RACE_PLACES);
+        assert!(
+            swapper.swapped.load(Ordering::Relaxed),
+            "summary={with_summary}: swap must fire during held-row refresh"
+        );
+        assert_eq!(pool.conversions(), 2, "summary={with_summary}");
+        assert!(
+            held(&pool).is_some_and(|r| r.is_of(&loads1)),
+            "summary={with_summary}: cache must now hold loads1"
+        );
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "summary={with_summary}: mid-refresh replacement must stay on held guard"
+        );
+        assert_eq!(RECORDS_WRITTEN.with(Cell::get), 2, "summary={with_summary}");
+        assert_eq!(
+            written_after[3].load.expect("w3").running_prefill_tokens,
+            2_000,
+            "summary={with_summary}: must decay from original loads0 report"
+        );
+        assert_eq!(
+            written_after[5].load.expect("w5").running_prefill_tokens,
+            2_500,
+            "summary={with_summary}: must decay from original loads0 report"
+        );
+        assert_eq!(
+            written_after[2].load.expect("w2").running_prefill_tokens,
+            5_000,
+            "summary={with_summary}: untouched place 2 must keep loads0 value"
+        );
+    }
+}
+
+#[test]
+fn reported_prefill_decay_indexes_directly_by_position_for_write_held_and_singly() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::counting_url_reads;
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let plain = fleet(6);
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = plain
+        .iter()
+        .map(|w| counting_url_reads(Arc::clone(w), Arc::clone(&url_reads)))
+        .collect();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+
+    let flat = decaying_snapshot(
+        &plain,
+        &[
+            (1_000.0, None),
+            (2_000.0, None),
+            (3_000.0, None),
+            (4_000.0, None),
+            (5_000.0, None),
+            (6_000.0, None),
+        ],
+        t0,
+    );
+    let flat_pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let live_flat = Live::at(spec.engine(), &clock, t0, Some(&flat), None);
+    let _ = flat_pool.write(&workers, &live_flat, &mut rows);
+    assert!(held(&flat_pool)
+        .expect("flat converted")
+        .prefill_decay
+        .is_empty());
+
+    let sparse = decaying_snapshot(
+        &plain,
+        &[
+            (5_000.0, None),
+            (10_000.0, Some(6_000.0)),
+            (7_000.0, None),
+            (8_000.0, Some(4_000.0)),
+            (9_000.0, Some(9_000.0)),
+            (3_000.0, None),
+        ],
+        t0,
+    );
+    let pool = pool_records(&plain, &spec, &clock);
+    let live0 = Live::at(spec.engine(), &clock, t0, Some(&sparse), None);
+    let (mut rows, mut stands) = (Vec::new(), Standing::default());
+    let _ = pool.write_held(&workers, &live0, &mut rows, &mut stands, &[1, 2]);
+    let rep = held(&pool).expect("sparse converted");
+    assert_eq!(
+        rep.prefill_decay.len(),
+        rep.rows.len(),
+        "prefill_decay must be directly indexed by worker position"
+    );
+    let occupied: Vec<bool> = rep.prefill_decay.iter().map(Option::is_some).collect();
+    assert_eq!(occupied, [false, true, false, true, true, false]);
+
+    url_reads.store(0, Ordering::Relaxed);
+    RECORDS_WRITTEN.with(|w| w.set(0));
+    let live1 = Live::at(spec.engine(), &clock, t1, Some(&sparse), None);
+    let (held_rows, _) = pool.write_held(&workers, &live1, &mut rows, &mut stands, &[1, 2]);
+    assert_eq!(url_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(RECORDS_WRITTEN.with(Cell::get), 2);
+    assert_eq!(held_rows[1].load.expect("w1").running_prefill_tokens, 4_000);
+    assert_eq!(held_rows[2].load.expect("w2").running_prefill_tokens, 7_000);
+    assert_eq!(held_rows[3].load.expect("w3").running_prefill_tokens, 8_000);
+    assert_eq!(held_rows[4].load.expect("w4").running_prefill_tokens, 9_000);
+
+    let expected = [5_000, 4_000, 7_000, 4_000, 0, 3_000];
+    for rest in [false, true] {
+        url_reads.store(0, Ordering::Relaxed);
+        let live_read = Live {
+            rest,
+            ..Live::at(spec.engine(), &clock, t1, Some(&sparse), None)
+        };
+        for (pos, &want) in expected.iter().enumerate() {
+            let got = pool
+                .read(&workers, &live_read, pos as u32)
+                .expect("row")
+                .load
+                .expect("load")
+                .running_prefill_tokens;
+            assert_eq!(got, want, "Singly::write_as rest={rest} place {pos}");
+        }
+        assert_eq!(url_reads.load(Ordering::Relaxed), 0, "rest={rest}");
     }
 }
 
