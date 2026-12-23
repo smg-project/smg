@@ -19,7 +19,7 @@ use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::{
-            mcp_utils::prepare_hosted_dispatch_args,
+            mcp_utils::{is_gateway_managed, prepare_hosted_dispatch_args},
             openai_bridge::{self, ResponseFormat},
         },
         error,
@@ -96,12 +96,10 @@ impl ResponsesCallContext {
         // tools we are about to bind, before a connection or the first tool turn.
         let tools = loaded.request.tools.as_deref();
         if scope_of_meta(Some(&self.tenant_request_meta)).is_some()
-            && tools.unwrap_or_default().iter().any(|tool| {
-                matches!(tool, responses::ResponseTool::Mcp(_))
-                    || openai_bridge::builtin_type_for_response_tool(tool).is_some_and(|kind| {
-                        ctx.mcp_orchestrator.find_builtin_server(kind).is_some()
-                    })
-            })
+            && tools
+                .unwrap_or_default()
+                .iter()
+                .any(|tool| is_gateway_managed(&ctx.mcp_orchestrator, tool))
         {
             self.check_pool(ctx)?;
         }
