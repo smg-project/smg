@@ -1155,12 +1155,10 @@ impl Admitted {
         load_limits: &Arc<LoadLimits>,
         pools: u8,
         picked: &Target,
-    ) -> [Option<Weak<WorkerLoad>>; 2] {
+    ) -> [Option<Weak<Since>>; 2] {
         let senders = self.senders.load();
-        let member = |pool, named| {
-            member_among(&senders, load_limits, pool, named)
-                .map(|member| Arc::downgrade(&member.load))
-        };
+        let member =
+            |pool, named| member_among(&senders, load_limits, pool, named).map(Arc::downgrade);
         let first = if pools & FIRST_POOL == 0 {
             None
         } else {

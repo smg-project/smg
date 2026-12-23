@@ -19,8 +19,8 @@ use parking_lot::{Mutex, MutexGuard};
 
 use super::{
     booked::{Booked, Left, DECODES, FIRST},
-    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, WorkerLoad,
-    WAITS,
+    fits, has_room, over_bit, Admitted, BandEntries, LoadLimitRule, LoadLimits, Part, Since,
+    WorkerLoad, WAITS,
 };
 use crate::{
     document::spec::QueuePreemptible,
@@ -185,7 +185,8 @@ pub(crate) enum Handoff {
 
 #[derive(Debug)]
 struct DecodeState {
-    on: Option<Weak<WorkerLoad>>,
+    on: Option<Weak<Since>>,
+    pin: Option<Arc<Since>>,
     tokens: Option<u32>,
 }
 
@@ -202,10 +203,15 @@ pub(crate) struct Listed {
     sent: AtomicU8,
     in_flight_sent: AtomicU8,
     live_guards: [AtomicU32; 2],
+    #[cfg(test)]
+    peak_live_guards: [AtomicU32; 2],
     handoff: Mutex<Handoff>,
-    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive.
-    on: Option<Weak<WorkerLoad>>,
-    /// Active decode membership and token credit (`None` when not holding) under one lock.
+    /// Pool 0 membership; `Weak` avoids keeping a departed worker alive once its guards drop.
+    on: Option<Weak<Since>>,
+    /// Strong hold on pool 0's membership while at least one pool-0 `GuardHold` is live.
+    first_pin: Mutex<Option<Arc<Since>>>,
+    /// Active decode membership, live-guard pin, and token credit (`None` when not holding) under
+    /// one lock.
     decode: Mutex<DecodeState>,
     class: u8,
     shard: u8,
@@ -261,19 +267,61 @@ impl Listed {
     }
 
     pub(crate) fn guard_added(&self, pool: usize) {
-        if let Some(guards) = self.live_guards.get(pool) {
-            guards.fetch_add(1, SeqCst);
+        match pool {
+            0 => {
+                let mut pin = self.first_pin.lock();
+                let prev = self.live_guards[0].fetch_add(1, SeqCst);
+                #[cfg(test)]
+                self.peak_live_guards[0].fetch_max(prev + 1, SeqCst);
+                if prev == 0 {
+                    *pin = self.on.as_ref().and_then(Weak::upgrade);
+                }
+            }
+            1 => {
+                let mut decode = self.decode.lock();
+                let prev = self.live_guards[1].fetch_add(1, SeqCst);
+                #[cfg(test)]
+                self.peak_live_guards[1].fetch_max(prev + 1, SeqCst);
+                if prev == 0 {
+                    decode.pin = decode.on.as_ref().and_then(Weak::upgrade);
+                }
+            }
+            _ => {}
         }
     }
 
     pub(crate) fn guard_removed(&self, pool: usize) {
-        if let Some(guards) = self.live_guards.get(pool) {
-            guards.fetch_sub(1, SeqCst);
-        }
+        let released = match pool {
+            0 => {
+                let mut pin = self.first_pin.lock();
+                if self.live_guards[0].fetch_sub(1, SeqCst) == 1 {
+                    pin.take()
+                } else {
+                    None
+                }
+            }
+            1 => {
+                let mut decode = self.decode.lock();
+                if self.live_guards[1].fetch_sub(1, SeqCst) == 1 {
+                    decode.pin.take()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        drop(released);
     }
 
     pub(crate) fn live_guards_on(&self, pool: usize) -> u32 {
         self.live_guards.get(pool).map_or(0, |g| g.load(SeqCst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_live_guards_on(&self, pool: usize) -> u32 {
+        self.peak_live_guards
+            .get(pool)
+            .map_or(0, |g| g.load(SeqCst))
     }
 
     pub(crate) fn total_live_guards(&self) -> u32 {
@@ -360,7 +408,11 @@ impl Listed {
         };
         (
             [1, tokens.into(), 0],
-            decode.on.as_ref().and_then(Weak::upgrade),
+            decode
+                .on
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|since| Arc::clone(&since.load)),
         )
     }
 
@@ -398,7 +450,31 @@ impl Listed {
                 on
             });
             let tokens = Some(SendSize::stated(tokens).tokens());
-            *self.decode.lock() = DecodeState { on, tokens };
+            let old_pin = {
+                let mut decode = self.decode.lock();
+                let on = on.or_else(|| {
+                    admitted?;
+                    let pair = placed.pair?;
+                    decode
+                        .on
+                        .as_ref()
+                        .filter(|prev| {
+                            prev.upgrade().is_some_and(|since| {
+                                let (id, first, ranks) = since.worker;
+                                id == pair.decode_id
+                                    && pair.decode_dp_rank >= first
+                                    && pair.decode_dp_rank - first < ranks
+                            })
+                        })
+                        .cloned()
+                });
+                let pin = (self.live_guards[1].load(SeqCst) > 0)
+                    .then(|| on.as_ref().and_then(Weak::upgrade))
+                    .flatten();
+                let prev = std::mem::replace(&mut *decode, DecodeState { on, pin, tokens });
+                prev.pin
+            };
+            drop(old_pin);
         }
     }
 
@@ -500,7 +576,7 @@ impl List {
     fn list_as(
         &self,
         (part, pools, band): (Part, u8, i32),
-        on: [Option<Weak<WorkerLoad>>; 2],
+        on: [Option<Weak<Since>>; 2],
         mark: Mark,
         carried: Option<Carried>,
         sent: impl FnOnce(&Listed),
@@ -527,9 +603,13 @@ impl List {
             sent: AtomicU8::new(pools & DECODES),
             in_flight_sent: AtomicU8::new(0),
             live_guards: [AtomicU32::new(0), AtomicU32::new(0)],
+            #[cfg(test)]
+            peak_live_guards: [AtomicU32::new(0), AtomicU32::new(0)],
             handoff: Mutex::new(Handoff::Pending),
+            first_pin: Mutex::new(None),
             decode: Mutex::new(DecodeState {
                 on: decode,
+                pin: None,
                 tokens: (pools & DECODES != 0).then_some(part.tokens),
             }),
             on: first,
@@ -983,7 +1063,11 @@ impl LoadLimits {
         if listed.holding.load(Acquire) & FIRST == 0 {
             return ([0; 3], None);
         }
-        let on = listed.on.as_ref().and_then(Weak::upgrade);
+        let on = listed
+            .on
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|since| Arc::clone(&since.load));
         let part = listed.first_part();
         let frees = if self.sized() {
             let whole = Left(part).whole();

@@ -577,8 +577,20 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
 
     let [_, on_a] = admitted.members_of(&limits, DECODES, &target_a);
     let [_, on_b] = admitted.members_of(&limits, DECODES, &target_b);
-    let worker_a = on_a.as_ref().and_then(Weak::upgrade).expect("worker A");
-    let worker_b = on_b.as_ref().and_then(Weak::upgrade).expect("worker B");
+    let worker_a = Arc::clone(
+        &on_a
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("worker A")
+            .load,
+    );
+    let worker_b = Arc::clone(
+        &on_b
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .expect("worker B")
+            .load,
+    );
     let assert_decode = |item: &Listed, expected: &Arc<WorkerLoad>, tokens: i64, msg: &str| {
         let (frees, on) = limits.frees_on(item, 1);
         assert_eq!(frees, [1, tokens, 0], "{msg}");
@@ -589,6 +601,7 @@ fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
     };
     *listed.decode.lock() = DecodeState {
         on: on_b,
+        pin: None,
         tokens: Some(90),
     };
     assert!(

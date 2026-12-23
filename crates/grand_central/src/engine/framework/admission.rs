@@ -1661,7 +1661,7 @@ impl AheadState {
         }))
     }
 
-    pub(super) fn ptr_eq(&self, other: &Self) -> bool {
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
@@ -2514,27 +2514,21 @@ impl Held {
         pool: usize,
         key: Key,
         unobservable: bool,
-        rejoin: Option<(&Workers, &ParkedMap)>,
+        parked: Option<&ParkedMap>,
     ) -> Option<(Arc<Since>, ParkedKey)> {
-        let (workers, parked) = rejoin?;
-        let pk = (
-            load_limits.number(),
-            pool,
-            key,
-            list_addr(Arc::as_ptr(workers)),
-        );
+        let parked = parked?;
+        let pk = (load_limits.number(), pool, key, self.object().addr());
         let entry = parked.get(&pk)?;
-        let same_list = entry
-            .list
-            .upgrade()
-            .is_some_and(|l| Arc::ptr_eq(&l, workers));
         let same_worker = entry
             .worker
             .upgrade()
             .is_some_and(|w| Arc::ptr_eq(&w, &self.worker));
         let since = entry.since.upgrade()?;
         let retired = since.load.over.load(SeqCst) & RETIRED != 0;
-        (same_list && same_worker && retired && since.unobservable == unobservable)
+        (same_worker
+            && retired
+            && since.worker.2 == self.ranks
+            && since.unobservable == unobservable)
             .then_some((since, pk))
     }
 
@@ -2544,7 +2538,7 @@ impl Held {
         pool: usize,
         (id, first): Key,
         wake: Option<&InFlightWake>,
-        rejoin: Option<(&Workers, &ParkedMap)>,
+        parked: Option<&ParkedMap>,
     ) -> Option<Option<ParkedKey>> {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
@@ -2555,7 +2549,7 @@ impl Held {
             let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let recheck = pool == 0 && unobservable;
-            let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
+            let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, parked);
             let (since, resumed_key) = match resumed {
                 Some((since, pk)) => (since, Some(pk)),
                 None => {
@@ -2700,25 +2694,17 @@ fn listed_upgrade((workers, token, ..): &Listed) -> Option<Workers> {
     workers.upgrade()
 }
 
-type WeakWorkers = Weak<[Arc<dyn Worker>]>;
-
-fn list_addr(ptr: *const [Arc<dyn Worker>]) -> usize {
-    ptr.cast::<()>() as usize
-}
-
 type ParkedKey = (u64, usize, Key, usize);
 
 #[derive(Debug)]
 struct ParkedSince {
-    list: WeakWorkers,
     worker: Weak<dyn Worker>,
     since: Weak<Since>,
 }
 
 impl ParkedSince {
     fn live(&self) -> bool {
-        self.list.strong_count() != 0
-            && self.worker.strong_count() != 0
+        self.worker.strong_count() != 0
             && self
                 .since
                 .upgrade()
@@ -3752,8 +3738,7 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some((workers, parked)))
-            {
+            if let Some(resumed) = held.join(load_limits, pool, key, wake, Some(parked)) {
                 mark_dirty(dirty, key, held.ranks);
                 if let Some(pk) = resumed {
                     resumed_parked.push(pk);
@@ -4011,8 +3996,7 @@ impl Admitted {
         };
         if let Some((deferred_workers, deferred_reopened)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
-            let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
-                FxHashMap::default();
+            let mut park_expired = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
@@ -4024,12 +4008,9 @@ impl Admitted {
                         if listed_live(entry) {
                             return true;
                         }
-                        if entry.0.strong_count() != 0 {
+                        if entry.1.is_some() {
                             for &(_, key) in &entry.3 {
-                                expired_lists
-                                    .entry((number, pool, key))
-                                    .or_default()
-                                    .push(Weak::clone(&entry.0));
+                                park_expired.insert((number, pool, key));
                             }
                         }
                         false
@@ -4069,17 +4050,14 @@ impl Admitted {
                         unindex_unobservable(unobservable, number, *key);
                     }
                     member.since.gone();
-                    if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
-                        for list in lists {
-                            parked.insert(
-                                (number, member.pool, *key, list_addr(list.as_ptr())),
-                                ParkedSince {
-                                    list: Weak::clone(list),
-                                    worker: Arc::downgrade(&held.worker),
-                                    since: Arc::downgrade(&member.since),
-                                },
-                            );
-                        }
+                    if park_expired.contains(&(number, member.pool, *key)) {
+                        parked.insert(
+                            (number, member.pool, *key, held.object().addr()),
+                            ParkedSince {
+                                worker: Arc::downgrade(&held.worker),
+                                since: Arc::downgrade(&member.since),
+                            },
+                        );
                     }
                 }
                 if !named.contains(&held.object()) {

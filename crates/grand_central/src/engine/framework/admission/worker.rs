@@ -1361,7 +1361,17 @@ impl Since {
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
-        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        let mut was = self.load.over.load(SeqCst);
+        loop {
+            let next = (was & OVER_MASK) | UNCOUNTED | UNREPORTED;
+            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.load_limits.moved_over(was, next);
+                    break;
+                }
+                Err(now) => was = now,
+            }
+        }
         self.memberships.store(2, SeqCst);
     }
 

@@ -554,6 +554,24 @@ impl Preemptible {
             Held::Named(_) => PREEMPTED,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn live_guards_on(&self, pool: usize) -> u32 {
+        match &self.held {
+            Held::Listed { listed, .. } => listed.live_guards_on(pool),
+            #[cfg(feature = "follower")]
+            Held::Named(_) => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_live_guards_on(&self, pool: usize) -> u32 {
+        match &self.held {
+            Held::Listed { listed, .. } => listed.peak_live_guards_on(pool),
+            #[cfg(feature = "follower")]
+            Held::Named(_) => 0,
+        }
+    }
 }
 
 impl Drop for Preemptible {
@@ -989,6 +1007,22 @@ impl GuardHold {
 
     pub(crate) const fn pool(&self) -> usize {
         self.pool
+    }
+
+    pub(crate) fn matches_target(
+        &self,
+        door: &'static InProcess,
+        worker: WorkerId,
+        dp_rank: u16,
+        lease: u64,
+        pool: usize,
+    ) -> bool {
+        !self.released
+            && ptr::addr_eq(self.door, door)
+            && self.target.id == worker
+            && self.target.dp_rank == dp_rank
+            && self.lease == lease
+            && self.pool == pool
     }
 
     /// Decrements `Listed::live_guards` immediately before `WorkerLoadGuard`

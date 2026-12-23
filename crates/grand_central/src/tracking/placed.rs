@@ -1372,6 +1372,18 @@ impl ByEngine {
         let existing = ahead
             .kept_ref::<AheadGuard<InProcess>>()
             .map(AheadGuard::state);
+        let plain_target = target.map(|(door, wr, lease, _)| (door, wr, lease));
+        let matching_hold = target.is_some_and(|(door, (worker_id, rank), lease, pool)| {
+            let pool_idx = usize::from(pool == booked::DECODE_POOL);
+            lease.is_some_and(|id| {
+                ahead.has_kept::<GuardHold>(|h| {
+                    h.matches_target(door, worker_id, rank, id, pool_idx)
+                })
+            })
+        });
+        let reusable_kept = ahead
+            .kept_ref::<AheadGuard<InProcess>>()
+            .is_some_and(|ag| ag.matches_target(plain_target) && (!ag.has_hold() || matching_hold));
         let door = booking
             .map(|(door, ..)| door)
             .or_else(|| target.map(|(door, ..)| door));
@@ -1406,12 +1418,22 @@ impl ByEngine {
                 transfer,
             ),
             None => (
-                transfer(existing.is_none_or(|state| !state.carries_unit())),
+                transfer(existing.as_ref().is_none_or(|state| !state.carries_unit())),
                 None,
             ),
         };
-        let guard = Self::attach_ahead_guard(guard, paired, target);
-        drop((old_kept, stale_ahead));
+        let guard = match (old_kept, existing, paired) {
+            (Some(kept), Some(prev), Some(state)) if reusable_kept && prev.ptr_eq(&state) => {
+                guard.keeping_with_release(kept)
+            }
+            (Some(kept), None, None) if matching_hold => guard.keeping_with_release(kept),
+            (old_kept, _, paired) => {
+                let guard = Self::attach_ahead_guard(guard, paired, target);
+                drop(old_kept);
+                guard
+            }
+        };
+        drop(stale_ahead);
         guard
     }
 
