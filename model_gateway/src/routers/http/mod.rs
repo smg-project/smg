@@ -11,24 +11,49 @@ pub(crate) mod tenant_rate_limit;
 pub(crate) mod test_support;
 pub(crate) mod usage;
 
+use std::sync::Arc;
+
 use axum::response::Response;
 use openai_protocol::{chat::ChatCompletionRequest, profile::ProviderProfile};
 use serde_json::Value;
 
-use crate::routers::error;
+use crate::routers::{common::snapshot::WorkerRegistry, error};
 
-/// The chat request as the upstream reads it. Both HTTP routers forward the
-/// typed request to a server that renders the prompt itself (the external
-/// OpenAI-compatible router does the same in its chat path), so a field the
-/// vendor's API reads through an alias (DeepSeek's `minimal`, `medium`,
-/// `xhigh` and `ultra` efforts) goes out as the level it reads, because an
-/// upstream that renders with the model's own encoder knows only the levels;
-/// a chat-template kwarg goes out as sent. This is applied once, where the
-/// request is committed to an HTTP upstream. The profile is the one request
-/// validation selected, from the model the client asked for.
-pub(crate) fn chat_for_upstream(mut body: ChatCompletionRequest) -> ChatCompletionRequest {
-    ProviderProfile::for_model(&body.model).normalize_chat_for_upstream(&mut body);
-    body
+/// Validation, policy selection and the outbound body must use the same live resolution.
+struct ResolvedModel<'a> {
+    requested: &'a str,
+    canonical: Option<Arc<str>>,
+}
+
+impl<'a> ResolvedModel<'a> {
+    fn new(registry: &WorkerRegistry, requested: &'a str) -> Self {
+        Self {
+            requested,
+            canonical: registry.resolve_model_alias(requested),
+        }
+    }
+
+    fn id(&self) -> &str {
+        self.canonical.as_deref().unwrap_or(self.requested)
+    }
+
+    /// Keep the alias in the typed body for the stream wire. Serialization writes the worker id.
+    fn prepare_chat(&self, body: &mut ChatCompletionRequest) -> Result<(), Response> {
+        let canonical = self.canonical.as_deref();
+        let provider = if canonical.is_some() {
+            ProviderProfile::for_resolved_model(self.requested, canonical)
+        } else {
+            ProviderProfile::for_model(&body.model)
+        };
+        // A registered K3.1 mapping may have been shadowed by a directly served K3 id.
+        if canonical.is_some() || (provider == ProviderProfile::Kimi && body.thinking.is_some()) {
+            provider
+                .prepare_resolved_chat(body, self.requested, canonical)
+                .map_err(|err| openai_protocol::validated::validation_error_response(&err))?;
+        }
+        provider.normalize_chat_for_upstream(body);
+        Ok(())
+    }
 }
 
 /// Rewrite the `model` field of an outbound request body.

@@ -53,7 +53,9 @@ use crate::{
     routers::{
         common::{
             pair_index::PdWire,
-            prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+            prefill_admission::{
+                PrefillAdmission, PrefillAdmissionAttempt, PrefillAdmissionRejection,
+            },
             retry::is_retryable_response,
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -2780,6 +2782,82 @@ fn the_refusal_line_writes_the_callers_model_name_quoted() {
         "{:?}",
         lines[0]
     );
+}
+
+#[test]
+fn early_role_logs_use_snapshot_lengths_and_the_shared_throttle() {
+    let _clock = refusal_log_clock();
+    for (wire, prefill, decode) in [
+        (
+            ConnectionMode::Http,
+            RoutingPool::HttpPrefill,
+            RoutingPool::HttpDecode,
+        ),
+        (
+            ConnectionMode::Grpc,
+            RoutingPool::GrpcPrefill,
+            RoutingPool::GrpcDecode,
+        ),
+    ] {
+        let registry = WorkerRegistry::new();
+        let model = format!("one-side-{wire:?}");
+        let mut workers = Vec::new();
+        for port in 9200..9232 {
+            let worker = BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                .model(ModelCard::new(&model))
+                .worker_type(WorkerType::Prefill)
+                .connection_mode(wire)
+                .health_config(no_health_check())
+                .build();
+            let tracked = Arc::new(VetoLiftsAfterARead {
+                worker,
+                reads_left: Mutex::new(0),
+            });
+            registry.register(tracked.clone()).expect("prefill");
+            workers.push(tracked);
+        }
+        for worker in &workers {
+            *worker.reads_left.lock().unwrap() = 1;
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+        let site = RefusalSite {
+            function: "early_chat_refusal",
+            mode: "PrefillDecode",
+            pools: &[("prefill", prefill), ("decode", decode)],
+            canonical: true,
+        };
+        for _ in 0..=REFUSAL_LINES_PER_SECOND {
+            let response = report_role_refusal(
+                &registry,
+                site,
+                None,
+                &model,
+                no_available_workers("missing decode"),
+            );
+            assert!(response.extensions().get::<ReportedRefusal>().is_some());
+        }
+        // The early replies have used up the ordinary placement log allowance too.
+        report_refusal(
+            &registry,
+            site,
+            None,
+            &model,
+            no_available_workers("missing decode"),
+        );
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), REFUSAL_LINES_PER_SECOND as usize);
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.contains("pool=prefill 32, decode 0")
+                    && !line.contains("available=")),
+            "{lines:?}"
+        );
+        assert!(workers
+            .iter()
+            .all(|worker| *worker.reads_left.lock().unwrap() == 1));
+    }
 }
 
 #[test]
@@ -7484,7 +7562,7 @@ async fn a_traced_pair_of_the_engine_records_both_picks_each_under_its_sides_pol
     }
 }
 
-fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
+pub(crate) fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
     let mut counted = BTreeMap::new();
     for line in rendered.lines() {
         let Some(sample) = line.strip_prefix("smg_worker_selection_total{") else {

@@ -5267,3 +5267,6 @@ fn is_empty_never_tears_across_stripes_when_nonempty() {
         (rounds + 1) << ROOT_STRIPE_BITS
     );
 }
+
+mod arena_and_slab_invariants;
+mod internal_invariants;
