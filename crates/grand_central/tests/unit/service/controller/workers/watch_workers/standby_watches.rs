@@ -218,6 +218,11 @@ async fn a_watch_reconnecting_after_a_same_position_restore_gets_snapshot_requir
     standby.follows(&leader_a);
     let at = leader_a.head();
 
+    // Leader A advances past this standby's head before the standby restores B at `at`.
+    leader_a.register(1, 1, "model-a");
+    let a_ahead = leader_a.head();
+    assert_eq!((a_ahead.seq, a_ahead.term), (at.seq + 1, at.term));
+
     let leader_b = leader();
     leader_b.register(99, 1, "model-a");
     assert_eq!(leader_b.head(), at);
@@ -244,6 +249,22 @@ async fn a_watch_reconnecting_after_a_same_position_restore_gets_snapshot_requir
         "expected SnapshotRequired, got {word:?}"
     );
     assert!(reconnected.next().await.is_none());
+    drop(reconnected);
+
+    // A gateway holding A's (T, n+1) before B writes n+1 must not park waiting to attach to B.
+    let mut before_b_writes = standby.watch(Start::After(a_ahead), &[]);
+    assert!(!before_b_writes.caught_up());
+    let word = time::timeout(BRIEF, before_b_writes.next())
+        .await
+        .expect("stale cursor ahead of reused floor must emit SnapshotRequired instead of parking")
+        .expect("word")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(before_b_writes.next().await.is_none());
+    drop(before_b_writes);
 
     // Taking a fresh snapshot delivers B's rows and still tails subsequent writes from B's floor.
     let mut fresh = standby.watch(Start::Snapshot, &[]);
@@ -266,14 +287,87 @@ async fn a_watch_reconnecting_after_a_same_position_restore_gets_snapshot_requir
     };
     assert_eq!(row.id, added.0);
 
-    // Positions written strictly past the reused position resume normally.
+    // Once B writes its own (T, n+1), A's unverified (T, n+1) cursor must still get
+    // SnapshotRequired rather than reporting caught_up over B's different rows.
     let after = leader_b.head();
-    assert!(after.seq > at.seq && after.term == at.term);
-    let resumed = standby.watch(Start::After(after), &[]);
+    assert_eq!(after, a_ahead);
+    let mut stale_after = standby.watch(Start::After(a_ahead), &[]);
+    assert!(
+        !stale_after.caught_up(),
+        "cursor past local restore high-water mark under a reused term must not report caught_up"
+    );
+    let word = time::timeout(BRIEF, stale_after.next())
+        .await
+        .expect("stale cursor under reused term must emit SnapshotRequired")
+        .expect("word")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(stale_after.next().await.is_none());
+    drop(stale_after);
+
+    // Once a higher non-reused term lands, resumes under that term work normally.
+    leader_b.store.set_term(at.term + 1);
+    standby.follows(&leader_b);
+    let next_term = leader_b.head();
+    assert_eq!(next_term.term, at.term + 1);
+    let resumed = standby.watch(Start::After(next_term), &[]);
     assert!(
         resumed.caught_up(),
-        "position strictly past reused floor must resume normally"
+        "position under a later non-reused term must resume normally"
     );
+}
+
+#[tokio::test]
+async fn a_same_term_rollback_does_not_park_a_stale_watch_before_or_after_restore() {
+    let leader_a = leader();
+    leader_a.register(0, 1, "model-a");
+    leader_a.register(1, 1, "model-a");
+    let standby = standby();
+    standby.follows(&leader_a);
+    let ahead = leader_a.head();
+
+    // Case 1: watch admitted at A's (T, n+1) before standby rolls back to B's (T, n).
+    let mut admitted = standby.watch(Start::After(ahead), &[]);
+    assert!(admitted.caught_up(), "caught up before rollback");
+
+    let leader_b = leader();
+    leader_b.register(99, 1, "model-a");
+    let rolled_back = leader_b.head();
+    assert_eq!(rolled_back.term, ahead.term);
+    assert!(rolled_back.seq < ahead.seq);
+    let cut_b = leader_b.objects.checkpoint(&leader_b.store);
+    assert!(matches!(
+        standby.follower.restore(cut_b, None, Default::default()),
+        Ok(true)
+    ));
+
+    let word = time::timeout(BRIEF, admitted.next())
+        .await
+        .expect("admitted watch must not park after same-term rollback")
+        .expect("word")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(admitted.next().await.is_none());
+
+    // Case 2: watch reconnecting with A's (T, n+1) after the rollback must also not park.
+    let mut reconnected = standby.watch(Start::After(ahead), &[]);
+    assert!(!reconnected.caught_up());
+    let word = time::timeout(BRIEF, reconnected.next())
+        .await
+        .expect("reconnected watch must not park after same-term rollback")
+        .expect("word")
+        .expect("ok event");
+    assert!(
+        matches!(word.event, Some(Event::SnapshotRequired(_))),
+        "expected SnapshotRequired, got {word:?}"
+    );
+    assert!(reconnected.next().await.is_none());
 }
 
 #[tokio::test]

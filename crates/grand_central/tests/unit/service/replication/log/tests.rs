@@ -1735,11 +1735,46 @@ fn a_same_term_restart_rejects_reused_positions_in_holds_while_reading_from_the_
 
     apply(&log, at(3, 3), 3);
     assert!(!log.holds(at(2, 3)), "reused floor stays ambiguous");
-    assert!(log.holds(at(3, 3)), "writes past the reused position hold");
+    assert!(
+        !log.holds(at(3, 3)),
+        "later writes under a reused term must also be rejected by holds"
+    );
     assert_eq!(log.read(at(2, 3), 8, &mut out), Ok(()));
     assert_eq!(places(&out), [at(3, 3)]);
 
+    // A later non-reused term holds its own writes while the reused term stays unheld.
+    apply(&log, at(4, 4), 4);
+    assert!(
+        !log.holds(at(3, 3)),
+        "reused term stays unheld after a later term starts"
+    );
+    assert!(log.holds(at(4, 4)), "writes under a later term hold");
+
     // A restart under a higher term does not collide with prior-term positions.
-    log.restart(at(3, 4)).expect("higher-term restart");
-    assert!(log.holds(at(3, 4)));
+    log.restart(at(4, 5)).expect("higher-term restart");
+    assert!(log.holds(at(4, 5)));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_same_term_restart_excludes_reused_term_positions_from_behind() {
+    let log = Log::new(16);
+    apply(&log, at(1, 3), 1);
+    apply(&log, at(2, 3), 2);
+    apply(&log, at(3, 3), 3);
+    assert!(log.behind(at(4, 3)));
+
+    log.restart(at(2, 3)).expect("same-term rollback");
+    assert!(
+        !log.behind(at(3, 3)),
+        "rolled-back position under reused term must not count as behind"
+    );
+    assert!(
+        !log.behind(at(4, 3)),
+        "higher position under reused term must not count as behind"
+    );
+    assert!(
+        log.behind(at(3, 4)),
+        "higher non-reused term ahead of head still counts as behind"
+    );
 }

@@ -238,7 +238,8 @@ struct Ring {
     adoptions: u32,
     landed: Option<u32>,
     restarts: u64,
-    reused: (u64, u64),
+    /// Term of the last restart under the log's own term (see [`Log::holds`]).
+    reused: u64,
     #[cfg(feature = "controller")]
     retired: u64,
     leads: bool,
@@ -342,7 +343,7 @@ impl Log {
                 adoptions: 0,
                 landed: None,
                 restarts: 0,
-                reused: (0, 0),
+                reused: 0,
                 #[cfg(feature = "controller")]
                 retired: 0,
                 leads: false,
@@ -459,16 +460,18 @@ impl Log {
 
     /// Whether a reader that another store's history left at `at` can continue here: the log holds
     /// that position under that term and retains every event after it.
+    /// False under a same-term restart's term, even at the floor (another take); reads still work.
     pub fn holds(&self, at: Position) -> bool {
-        let ring = self.ring.lock();
-        let reused = at.term != 0 && ring.reused.0 == at.term && at.seq <= ring.reused.1;
-        (at.term != 0 || at.seq == 0) && !reused && ring.continues(at)
+        let r = self.ring.lock();
+        (at == Position::default() || (at.term != 0 && r.reused != at.term)) && r.continues(at)
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn behind(&self, at: Position) -> bool {
-        let head = self.ring.lock().head;
+        let ring = self.ring.lock();
+        let head = ring.head;
         at.term != 0
+            && at.term != ring.reused
             && at.term >= head.term
             && at
                 .seq
@@ -596,9 +599,7 @@ impl Log {
             }
         }
         self.append(&mut ring, at, event);
-        if lands.is_some() {
-            ring.landed = Some(ring.adoptions);
-        }
+        ring.landed = lands.map(|_| ring.adoptions);
         true
     }
 
@@ -753,8 +754,7 @@ impl Log {
             return Err(LogPositionLost);
         }
         if at.term == term {
-            let prev = (ring.reused.0 == term).then_some(ring.reused.1);
-            ring.reused = (term, prev.unwrap_or(0).max(ring.head.seq).max(at.seq));
+            ring.reused = term;
         }
         ring.watched.restart(at);
         ring.head = at;

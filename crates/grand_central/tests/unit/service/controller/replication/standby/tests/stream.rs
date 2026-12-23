@@ -423,13 +423,13 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
     follow(&standby.follower, &leader.1, now);
     let place = standby.follower.place();
     assert!(place.seq > 0 && place.term == 1, "{place:?}");
-    let holds = bed.holds("leader-1", 7);
+    let holds = bed.holds("leader-1", 1);
     let writer = take(&holds.holder, 11);
     standby
         .follower
         .log
         .note_take(1, None, true, writer.clone());
-    standing.send_replace(holds);
+    standing.send_take(holds, &writer);
     let named = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
     let script = async {
@@ -437,7 +437,7 @@ async fn the_hello_names_the_standbys_place_and_each_batch_of_events_is_acknowle
         let hello = proto::ReplicaHello {
             replica_id: "standby-0".to_owned(),
             last_applied_seq: place.seq,
-            term_seen: 7,
+            term_seen: 1,
             max_backlog: 0,
             last_applied_term: 1,
             settings_digest: standby.shared.replica_digest(place.seq),
