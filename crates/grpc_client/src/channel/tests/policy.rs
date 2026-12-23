@@ -23,7 +23,7 @@ async fn a_call_waiting_for_a_connection_rechecks_plaintext_before_sending() {
         let dial = EngineDial::for_key(key).with_policy_guard(Some(guard));
         let channel = Channel::unconnected_with(&url, DEFAULT_CONNECT_TIMEOUT, &dial)
             .expect("a plaintext channel");
-        let held = channel.shared.dial_gate.lock().await;
+        let held = channel.shared.dial.lock().await;
         let mut send = channel
             .clone()
             .call(request("/service/Abort", Body::empty()));

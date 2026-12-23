@@ -621,6 +621,14 @@ fn local_dial_abort_is_excluded_from_worker_breaker_accounting() {
     )));
     assert_eq!(bare_interrupted.breaker_status(), Some(503));
 
+    let mut unmarked_io_other =
+        tonic::Status::unavailable("127.0.0.1:1: dial ended without an outcome");
+    unmarked_io_other.set_source(std::sync::Arc::new(io::Error::new(
+        io::ErrorKind::Interrupted,
+        io::Error::other("127.0.0.1:1: dial ended without an outcome"),
+    )));
+    assert_eq!(unmarked_io_other.breaker_status(), Some(503));
+
     for wire_msg in [
         "dial ended without an outcome",
         "dial produced a connection on another runtime",

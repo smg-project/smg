@@ -1606,6 +1606,15 @@ async fn apply_probe_completion<G: Generation>(
 
     let probe_ok = match probe_result {
         Ok(()) => true,
+        Err(WorkerError::HealthCheckFailed { ref reason, .. })
+            if reason == liveness::LOCAL_DIAL_ABORT_PROBE_SKIP =>
+        {
+            debug!(worker_url = %worker.redacted_url(), "Health probe skipped");
+            return registry
+                .snapshot_for_probe(&worker_id)
+                .filter(|s| s.revision == expected_revision && Arc::ptr_eq(&s.worker, &worker))
+                .map_or(ProbeAnswer::Stale, |s| ProbeAnswer::Stood(s.status));
+        }
         Err(err) => {
             warn!(
                 worker_url = %worker.redacted_url(),
@@ -3126,3 +3135,217 @@ impl WorkerManager {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod local_dial_abort_tests {
+    use super::*;
+    use crate::{
+        common_proto::KvEventBatch,
+        connection::engine::{HealthAnswer, LoadRecordStream, NoConnector, ZmqLink},
+        identity::builder::BasicWorkerBuilder,
+        registry::{RoutingSnapshot, WorkerRegistry},
+    };
+
+    #[derive(Debug)]
+    struct ScriptedHealthEngine(tonic::Status);
+
+    #[async_trait::async_trait]
+    impl EngineConnection for ScriptedHealthEngine {
+        fn carries_admin_calls(&self) -> bool {
+            false
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn health_answer(&self) -> Result<HealthAnswer, tonic::Status> {
+            Err(self.0.clone())
+        }
+        async fn get_loads(&self) -> Result<WorkerLoadResponse, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+        async fn flush_cache(&self, _: f32) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+        async fn start_profile(&self, _: &ProfileOptions) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+        async fn stop_profile(&self) -> Result<AdminAnswer, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+        async fn model_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+        async fn server_labels(&self) -> Result<HashMap<String, String>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+        async fn subscribe_kv_events(
+            &self,
+            _: u64,
+        ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+        async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
+            Err(tonic::Status::unimplemented("unscripted"))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnector for ScriptedHealthEngine {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            Ok(Arc::new(Self(self.0.clone())))
+        }
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("grpc only".into())
+        }
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn make_worker(url: &str, status: tonic::Status, initial: WorkerStatus) -> Arc<dyn Worker> {
+        let w = Arc::new(
+            BasicWorkerBuilder::<NoConnector>::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .health_config(HealthCheckConfig {
+                    failure_threshold: 1,
+                    timeout_secs: 5,
+                    ..Default::default()
+                })
+                .engine_connector(Arc::new(ScriptedHealthEngine(status)))
+                .build(),
+        );
+        w.set_status(initial);
+        w
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_dial_abort_health_probe_is_skipped_and_preserves_counters_and_status() {
+        let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+        let abort =
+            liveness::local_dial_abort_status("127.0.0.1:1", "dial ended without an outcome");
+        let ready = make_worker(
+            "grpc://abort-ready.invalid:50051",
+            abort.clone(),
+            WorkerStatus::Ready,
+        );
+        let ready_id = registry.register(Arc::clone(&ready)).expect("register");
+        let ready_rev = ready.revision();
+
+        let probe_result = ready.check_health_async().await;
+        let answer = apply_probe_completion(
+            &registry,
+            registry.as_ref(),
+            ProbeCompletion {
+                worker_id: ready_id.clone(),
+                worker: Arc::clone(&ready),
+                expected_revision: ready_rev,
+                launched_status: WorkerStatus::Ready,
+                launched_at: tokio::time::Instant::now(),
+                probe_result,
+                probe_contact: None,
+                http2_downgraded: false,
+            },
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(answer, ProbeAnswer::Stood(WorkerStatus::Ready));
+        assert_eq!(ready.status(), WorkerStatus::Ready);
+        assert_eq!(ready.runtime_state().unwrap().consecutive_failures(), 0);
+
+        let stale = apply_probe_completion(
+            &registry,
+            registry.as_ref(),
+            ProbeCompletion {
+                worker_id: ready_id.clone(),
+                worker: Arc::clone(&ready),
+                expected_revision: ready_rev + 1,
+                launched_status: WorkerStatus::Ready,
+                launched_at: tokio::time::Instant::now(),
+                probe_result: ready.check_health_async().await,
+                probe_contact: None,
+                http2_downgraded: false,
+            },
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(stale, ProbeAnswer::Stale);
+
+        let pending = make_worker(
+            "grpc://abort-pending.invalid:50051",
+            abort,
+            WorkerStatus::Pending,
+        );
+        let pending_id = registry.register(Arc::clone(&pending)).expect("register");
+        let pending_ans = apply_probe_completion(
+            &registry,
+            registry.as_ref(),
+            ProbeCompletion {
+                worker_id: pending_id,
+                worker: Arc::clone(&pending),
+                expected_revision: pending.revision(),
+                launched_status: WorkerStatus::Pending,
+                launched_at: tokio::time::Instant::now(),
+                probe_result: pending.check_health_async().await,
+                probe_contact: None,
+                http2_downgraded: false,
+            },
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(pending_ans, ProbeAnswer::Stood(WorkerStatus::Pending));
+        assert_eq!(pending.status(), WorkerStatus::Pending);
+        assert_eq!(pending.runtime_state().unwrap().total_pending_probes(), 0);
+
+        let msg = "127.0.0.1:1: dial ended without an outcome";
+        let mut unmarked = tonic::Status::unavailable(msg);
+        unmarked.set_source(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            std::io::Error::other(msg),
+        )));
+        for (url, status) in [
+            (
+                "grpc://wire-fail.invalid:50051",
+                tonic::Status::unavailable(msg),
+            ),
+            ("grpc://unmarked-fail.invalid:50051", unmarked),
+        ] {
+            let w = make_worker(url, status, WorkerStatus::Ready);
+            let id = registry.register(Arc::clone(&w)).expect("register");
+            let ans = apply_probe_completion(
+                &registry,
+                registry.as_ref(),
+                ProbeCompletion {
+                    worker_id: id,
+                    worker: Arc::clone(&w),
+                    expected_revision: w.revision(),
+                    launched_status: WorkerStatus::Ready,
+                    launched_at: tokio::time::Instant::now(),
+                    probe_result: w.check_health_async().await,
+                    probe_contact: None,
+                    http2_downgraded: false,
+                },
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(
+                ans,
+                ProbeAnswer::Moved {
+                    old: WorkerStatus::Ready,
+                    new: WorkerStatus::NotReady,
+                },
+                "{url} must still demote ready worker"
+            );
+            assert_eq!(w.status(), WorkerStatus::NotReady);
+        }
+    }
+}

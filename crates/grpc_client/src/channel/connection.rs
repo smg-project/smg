@@ -411,7 +411,7 @@ where
         ended.closed.store(true, Ordering::Release);
         fence(Ordering::SeqCst);
         if let Some(shared) = owner.and_then(|w| w.upgrade()) {
-            shared.notify(Some(&ended), TransportState::Failed);
+            shared.notify(&ended, TransportState::Failed);
         }
     });
     Ok(current_connection(requests, end))

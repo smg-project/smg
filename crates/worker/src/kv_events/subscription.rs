@@ -3321,11 +3321,8 @@ mod tests {
             }
         }
 
-        let mut local_abort = Status::unavailable("dp-abort:9000: dial ended without an outcome");
-        local_abort.set_source(Arc::new(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            std::io::Error::other("dial ended without an outcome"),
-        )));
+        let local_abort =
+            liveness::local_dial_abort_status("dp-abort:9000", "dial ended without an outcome");
         let abort_engine: Arc<dyn EngineConnector> = Arc::new(LocalAbortEngine(local_abort));
         let aborted: Vec<Arc<dyn Worker>> = (0..4)
             .map(|rank| {

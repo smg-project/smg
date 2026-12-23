@@ -1277,7 +1277,7 @@ async fn cancelled_caller_does_not_abort_in_flight_dial() {
     });
 
     let mut ch = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
-    let held = ch.shared.dial_gate.lock().await;
+    let held = ch.shared.dial.lock().await;
     let mut ch_first = ch.clone();
     let mut first = Box::pin(call(
         &mut ch_first,
@@ -1338,7 +1338,7 @@ fn unpolled_cancelled_dial_task_does_not_wedge_surviving_channel() {
         let rt = tokio::runtime::Handle::current().id();
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .push(Arc::new(channel.shared.spawn_dial(rt)));
@@ -1347,7 +1347,7 @@ fn unpolled_cancelled_dial_task_does_not_wedge_surviving_channel() {
 
     assert!(channel
         .shared
-        .dial
+        .slots
         .lock()
         .unwrap()
         .first()
@@ -1361,7 +1361,7 @@ fn unpolled_cancelled_dial_task_does_not_wedge_surviving_channel() {
             .expect("surviving channel discards dead dial task and connects on new runtime");
         assert_eq!(resp.status(), http::StatusCode::OK);
     });
-    assert!(channel.shared.dial.lock().unwrap().is_empty());
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
 
     rt2.block_on(peer.stop());
 }
@@ -1397,7 +1397,7 @@ fn parked_runtime_dial_does_not_block_other_runtime() {
     let parked_slot = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -1486,7 +1486,7 @@ fn migrated_rpc_rejoins_acquisition_and_uses_local_timer_on_new_runtime() {
     let parked_slot = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -1516,7 +1516,7 @@ fn migrated_rpc_rejoins_acquisition_and_uses_local_timer_on_new_runtime() {
         .expect("rt2_paused");
     let connect_timeout = Duration::from_millis(200);
     let gated = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("gated channel");
-    let held = rt1.block_on(Arc::clone(&gated.shared.dial_gate).lock_owned());
+    let held = rt1.block_on(Arc::clone(&gated.shared.dial).lock_owned());
     let mut g_dialer = gated.clone();
     let mut g_waiter = gated.clone();
     let mut dialer = Box::pin(call(
@@ -1590,7 +1590,7 @@ fn slower_current_thread_dial_preserves_published_multi_thread_connection() {
     let ct_slot = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -1616,7 +1616,7 @@ fn slower_current_thread_dial_preserves_published_multi_thread_connection() {
     assert_eq!(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .iter()
@@ -1634,7 +1634,7 @@ fn slower_current_thread_dial_preserves_published_multi_thread_connection() {
         .await
         .expect("slower current-thread dial completes");
     });
-    assert!(channel.shared.dial.lock().unwrap().is_empty());
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
     assert!(
         Arc::ptr_eq(
             &channel
@@ -1691,7 +1691,7 @@ fn slower_current_thread_dial_preserves_published_multi_thread_connection() {
 async fn expired_dial_slot_is_evicted_and_never_clobbers_replacement() {
     let connect_timeout = Duration::from_millis(300);
     let channel = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
-    let held = Arc::clone(&channel.shared.dial_gate).lock_owned().await;
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
 
     let mut ch1 = channel.clone();
     let mut first = Box::pin(call(
@@ -1702,7 +1702,7 @@ async fn expired_dial_slot_is_evicted_and_never_clobbers_replacement() {
     let slot1 = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -1721,7 +1721,7 @@ async fn expired_dial_slot_is_evicted_and_never_clobbers_replacement() {
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
     let active_ids: Vec<u64> = channel
         .shared
-        .dial
+        .slots
         .lock()
         .unwrap()
         .iter()
@@ -1790,7 +1790,7 @@ fn parked_runtime_after_publication_does_not_wedge_other_runtime() {
         Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
     let mut ch_after_1 = ch_after.clone();
     rt1.block_on(async {
-        let held = ch_after.shared.dial_gate.lock().await;
+        let held = ch_after.shared.dial.lock().await;
         let mut first = Box::pin(call(
             &mut ch_after_1,
             request("/health", tonic::body::Body::empty()),
@@ -1833,7 +1833,7 @@ fn parked_runtime_after_publication_does_not_wedge_other_runtime() {
         Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
     let mut ch_waiting_1 = ch_waiting.clone();
     let mut ch_waiting_2 = ch_waiting.clone();
-    let held = rt1.block_on(Arc::clone(&ch_waiting.shared.dial_gate).lock_owned());
+    let held = rt1.block_on(Arc::clone(&ch_waiting.shared.dial).lock_owned());
     rt1.block_on(async {
         let mut first = Box::pin(call(
             &mut ch_waiting_1,
@@ -1922,7 +1922,7 @@ async fn concurrent_callers_share_pre_spawn_deadline_and_bound_total_wait() {
     )
     .expect("grpcs channel");
 
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
     let started = tokio::time::Instant::now();
     let mut ch_a = channel.clone();
     let mut ch_b = channel.clone();
@@ -1957,7 +1957,7 @@ async fn concurrent_callers_share_pre_spawn_deadline_and_bound_total_wait() {
     peer.await.expect("silent peer stopped");
 
     let stalled = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
-    let held_forever = Arc::clone(&stalled.shared.dial_gate).lock_owned().await;
+    let held_forever = Arc::clone(&stalled.shared.dial).lock_owned().await;
     let started_stalled = tokio::time::Instant::now();
     let mut s_a = stalled.clone();
     let mut s_b = stalled.clone();
@@ -2017,7 +2017,7 @@ async fn delayed_dial_waiter_uses_newer_live_connection_after_replacement() {
     });
 
     let channel = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
     let mut ch_1 = channel.clone();
     let mut ch_delayed = channel.clone();
     let mut caller_1 = Box::pin(call(
@@ -2083,7 +2083,7 @@ async fn evicted_stale_dial_does_not_clobber_live_or_deliver_stale_conn() {
 
     let channel =
         Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
     let mut ch_waiter = channel.clone();
     let mut waiter = Box::pin(call(
         &mut ch_waiter,
@@ -2093,7 +2093,7 @@ async fn evicted_stale_dial_does_not_clobber_live_or_deliver_stale_conn() {
 
     let evicted = channel
         .shared
-        .dial
+        .slots
         .lock()
         .unwrap()
         .pop()
@@ -2156,7 +2156,7 @@ async fn evicted_stale_dial_does_not_clobber_live_or_deliver_stale_conn() {
 async fn dropping_last_channel_aborts_in_flight_dial_task() {
     let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
         .expect("unconnected channel");
-    let held = Arc::clone(&channel.shared.dial_gate).lock_owned().await;
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
     let mut ch = channel.clone();
     let mut pending = Box::pin(call(
         &mut ch,
@@ -2166,7 +2166,7 @@ async fn dropping_last_channel_aborts_in_flight_dial_task() {
     let slot = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -2196,7 +2196,7 @@ async fn preface_h2_error_preserves_transport_failure_across_callers() {
         drop(server_io);
         Ok(client_io)
     });
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
     let mut ch_a = channel.clone();
     let mut ch_b = channel.clone();
     let mut caller_a = Box::pin(call(
@@ -2230,7 +2230,7 @@ async fn preface_h2_error_preserves_transport_failure_across_callers() {
 async fn premature_dial_task_exits_report_aborted_not_timeout() {
     let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
         .expect("unconnected channel");
-    let held = Arc::clone(&channel.shared.dial_gate).lock_owned().await;
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
     let mut ch = channel.clone();
     let mut caller = Box::pin(call(
         &mut ch,
@@ -2241,7 +2241,7 @@ async fn premature_dial_task_exits_report_aborted_not_timeout() {
     let slot1 = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -2257,7 +2257,7 @@ async fn premature_dial_task_exits_report_aborted_not_timeout() {
     let slot2 = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -2324,7 +2324,7 @@ async fn delayed_dial_waiter_redials_when_published_connection_died_before_resum
     });
 
     let channel = Channel::unconnected(&url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
     let mut ch_1 = channel.clone();
     let mut ch_delayed_1 = channel.clone();
     let mut ch_delayed_2 = channel.clone();
@@ -2418,7 +2418,7 @@ fn three_concurrent_current_thread_runtimes_each_dial_locally() {
 
     let channel =
         Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
-    let held = rt_a.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
 
     let mut ch_a = channel.clone();
     let mut ch_b = channel.clone();
@@ -2451,7 +2451,7 @@ fn three_concurrent_current_thread_runtimes_each_dial_locally() {
         assert!(futures::poll!(&mut call_c1).is_pending());
         assert!(futures::poll!(&mut call_c2).is_pending());
     });
-    assert_eq!(channel.shared.dial.lock().unwrap().len(), 3);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 3);
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
 
     drop(held);
@@ -2489,7 +2489,7 @@ fn three_concurrent_current_thread_runtimes_each_dial_locally() {
     });
     assert_eq!(peer.connections(), 3);
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 3);
-    assert!(channel.shared.dial.lock().unwrap().is_empty());
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
 
     drop(channel);
     drop(ch_a);
@@ -2542,7 +2542,7 @@ async fn detached_dial_terminates_at_deadline_after_all_waiters_cancel() {
         Some(tls),
     )
     .expect("grpcs channel");
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
     let mut ch = channel.clone();
     let mut caller = Box::pin(call(
         &mut ch,
@@ -2552,7 +2552,7 @@ async fn detached_dial_terminates_at_deadline_after_all_waiters_cancel() {
     let slot = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -2577,7 +2577,7 @@ async fn detached_dial_terminates_at_deadline_after_all_waiters_cancel() {
     })
     .await
     .expect("detached dial task exited at deadline");
-    assert!(channel.shared.dial.lock().unwrap().is_empty());
+    assert!(channel.shared.slots.lock().unwrap().is_empty());
     assert!(channel.shared.live().is_none());
     peer.await.expect("peer finished");
 }
@@ -2609,7 +2609,7 @@ async fn delayed_failed_dial_waiter_adopts_newer_live_connection() {
     let task = tokio::spawn(async move {
         let _ = release_rx.await;
         if let Some(shared) = weak.upgrade() {
-            let mut current = super::unpoison(&shared.dial);
+            let mut current = super::unpoison(&shared.slots);
             if let Some(pos) = current.iter().position(|entry| entry.id == 1) {
                 current.swap_remove(pos);
                 let err = super::DialFailure::timed_out(&"127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT);
@@ -2629,7 +2629,7 @@ async fn delayed_failed_dial_waiter_adopts_newer_live_connection() {
         runtime: tokio::runtime::Handle::current().id(),
         timed_out: AtomicBool::new(false),
     });
-    channel.shared.dial.lock().unwrap().push(Arc::clone(&slot));
+    channel.shared.slots.lock().unwrap().push(Arc::clone(&slot));
 
     let mut ch = channel.clone();
     let mut waiter = Box::pin(call(
@@ -2685,14 +2685,15 @@ fn migrated_waiter_exhausting_foreign_runtime_dials_reports_clear_error() {
         request("/health", tonic::body::Body::empty()),
     ));
 
-    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     rt_a.block_on(async {
         assert!(futures::poll!(&mut caller).is_pending());
     });
     drop(held_a);
     rt_a.block_on(async {
         tokio::time::timeout(Duration::from_secs(2), async {
-            while channel.shared.live().is_none() || !channel.shared.dial.lock().unwrap().is_empty()
+            while channel.shared.live().is_none()
+                || !channel.shared.slots.lock().unwrap().is_empty()
             {
                 tokio::task::yield_now().await;
             }
@@ -2702,7 +2703,7 @@ fn migrated_waiter_exhausting_foreign_runtime_dials_reports_clear_error() {
     });
     let conn_a = channel.shared.live().expect("conn_a live");
 
-    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     rt_b.block_on(async {
         assert!(futures::poll!(&mut caller).is_pending());
     });
@@ -2713,7 +2714,7 @@ fn migrated_waiter_exhausting_foreign_runtime_dials_reports_clear_error() {
                 .shared
                 .live()
                 .is_none_or(|c| Arc::ptr_eq(&c.end, &conn_a.end))
-                || !channel.shared.dial.lock().unwrap().is_empty()
+                || !channel.shared.slots.lock().unwrap().is_empty()
             {
                 tokio::task::yield_now().await;
             }
@@ -2776,14 +2777,15 @@ fn migrated_waiter_returning_to_original_runtime_reuses_retained_connection() {
         request("/health", tonic::body::Body::empty()),
     ));
 
-    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     rt_a.block_on(async {
         assert!(futures::poll!(&mut caller).is_pending());
     });
     drop(held_a);
     rt_a.block_on(async {
         tokio::time::timeout(Duration::from_secs(2), async {
-            while channel.shared.live().is_none() || !channel.shared.dial.lock().unwrap().is_empty()
+            while channel.shared.live().is_none()
+                || !channel.shared.slots.lock().unwrap().is_empty()
             {
                 tokio::task::yield_now().await;
             }
@@ -2793,7 +2795,7 @@ fn migrated_waiter_returning_to_original_runtime_reuses_retained_connection() {
     });
     let conn_a_end = Arc::clone(&channel.shared.live().expect("conn_a live").end);
 
-    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     rt_b.block_on(async {
         assert!(futures::poll!(&mut caller).is_pending());
     });
@@ -2804,7 +2806,7 @@ fn migrated_waiter_returning_to_original_runtime_reuses_retained_connection() {
                 .shared
                 .live()
                 .is_none_or(|c| Arc::ptr_eq(&c.end, &conn_a_end))
-                || !channel.shared.dial.lock().unwrap().is_empty()
+                || !channel.shared.slots.lock().unwrap().is_empty()
             {
                 tokio::task::yield_now().await;
             }
@@ -2889,14 +2891,15 @@ fn migrated_waiter_consumes_published_preface_failure_across_runtimes() {
         request("/health", tonic::body::Body::empty()),
     ));
 
-    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held_a = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     rt_a.block_on(async {
         assert!(futures::poll!(&mut caller).is_pending());
     });
     drop(held_a);
     rt_a.block_on(async {
         tokio::time::timeout(Duration::from_secs(2), async {
-            while channel.shared.live().is_none() || !channel.shared.dial.lock().unwrap().is_empty()
+            while channel.shared.live().is_none()
+                || !channel.shared.slots.lock().unwrap().is_empty()
             {
                 tokio::task::yield_now().await;
             }
@@ -2905,14 +2908,14 @@ fn migrated_waiter_consumes_published_preface_failure_across_runtimes() {
         .expect("rt_a publishes conn_a");
     });
 
-    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held_b = rt_b.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     rt_b.block_on(async {
         assert!(futures::poll!(&mut caller).is_pending());
     });
     let slot_b = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -2980,7 +2983,7 @@ fn migrated_waiter_reuses_usable_multi_thread_slot_without_consuming_retry() {
 
     let channel =
         Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
-    let held = rt_a.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     let mut ch = channel.clone();
     let mut caller = Box::pin(call(
         &mut ch,
@@ -2992,7 +2995,7 @@ fn migrated_waiter_reuses_usable_multi_thread_slot_without_consuming_retry() {
     });
     let slot_id = channel
         .shared
-        .dial
+        .slots
         .lock()
         .unwrap()
         .first()
@@ -3010,7 +3013,7 @@ fn migrated_waiter_reuses_usable_multi_thread_slot_without_consuming_retry() {
         assert!(futures::poll!(&mut caller).is_pending());
     });
     {
-        let slots = channel.shared.dial.lock().unwrap();
+        let slots = channel.shared.slots.lock().unwrap();
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].id, slot_id);
     }
@@ -3034,7 +3037,7 @@ fn migrated_waiter_reuses_usable_multi_thread_slot_without_consuming_retry() {
         .expect("rt_paused");
     let gated =
         Channel::unconnected("http://127.0.0.1:1", Duration::from_secs(2)).expect("gated channel");
-    let held_gated = rt_a.block_on(Arc::clone(&gated.shared.dial_gate).lock_owned());
+    let held_gated = rt_a.block_on(Arc::clone(&gated.shared.dial).lock_owned());
     let mut g_ch = gated.clone();
     let mut g_caller = Box::pin(call(
         &mut g_ch,
@@ -3082,7 +3085,7 @@ async fn expired_slot_in_grace_is_excluded_from_new_acquisitions_but_serves_exis
     let peer = OkPeer::start("127.0.0.1:0").await;
     let connect_timeout = Duration::from_millis(300);
     let channel = Channel::unconnected(&peer.url, connect_timeout).expect("unconnected channel");
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
 
     let mut ch1 = channel.clone();
     let mut first = Box::pin(call(
@@ -3105,7 +3108,7 @@ async fn expired_slot_in_grace_is_excluded_from_new_acquisitions_but_serves_exis
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
     let active_ids: Vec<u64> = channel
         .shared
-        .dial
+        .slots
         .lock()
         .unwrap()
         .iter()
@@ -3120,13 +3123,13 @@ async fn expired_slot_in_grace_is_excluded_from_new_acquisitions_but_serves_exis
         .expect("fresh caller spawns new dial instead of inheriting expired slot");
     assert_eq!(resp.status(), http::StatusCode::OK);
     for _ in 0..1024 {
-        if channel.shared.dial.lock().unwrap().is_empty() {
+        if channel.shared.slots.lock().unwrap().is_empty() {
             break;
         }
         tokio::task::yield_now().await;
     }
     assert!(
-        channel.shared.dial.lock().unwrap().is_empty(),
+        channel.shared.slots.lock().unwrap().is_empty(),
         "both slots drain"
     );
     assert_eq!(peer.connections(), 1);
@@ -3134,7 +3137,7 @@ async fn expired_slot_in_grace_is_excluded_from_new_acquisitions_but_serves_exis
 
     let grace_channel =
         Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("grace channel");
-    let held_grace = grace_channel.shared.dial_gate.lock().await;
+    let held_grace = grace_channel.shared.dial.lock().await;
     let started = tokio::time::Instant::now();
     let mut g_ch = grace_channel.clone();
     let mut existing = Box::pin(call(
@@ -3179,7 +3182,7 @@ fn migrated_rpc_rejoins_pending_compatible_slot_across_current_thread_runtimes()
 
     let channel =
         Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("unconnected channel");
-    let held = rt_a.block_on(Arc::clone(&channel.shared.dial_gate).lock_owned());
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
     let mut ch = channel.clone();
     let mut caller = Box::pin(call(
         &mut ch,
@@ -3204,7 +3207,7 @@ fn migrated_rpc_rejoins_pending_compatible_slot_across_current_thread_runtimes()
         assert!(futures::poll!(&mut caller).is_pending());
     });
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
-    assert_eq!(channel.shared.dial.lock().unwrap().len(), 2);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 2);
 
     drop(held);
     let resp = rt_a.block_on(async {
@@ -3217,7 +3220,7 @@ fn migrated_rpc_rejoins_pending_compatible_slot_across_current_thread_runtimes()
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
 
     let gated = Channel::unconnected(&peer.url, DEFAULT_CONNECT_TIMEOUT).expect("gated channel");
-    let held_gated = rt_a.block_on(Arc::clone(&gated.shared.dial_gate).lock_owned());
+    let held_gated = rt_a.block_on(Arc::clone(&gated.shared.dial).lock_owned());
     let mut g_ch = gated.clone();
     let mut g_caller = Box::pin(call(
         &mut g_ch,
@@ -3305,7 +3308,7 @@ fn current_thread_waiter_adopts_globally_published_multi_thread_connection() {
     channel.shared.dials.store(1, Ordering::Release);
     channel
         .shared
-        .dial
+        .slots
         .lock()
         .unwrap()
         .push(Arc::clone(&ct_slot));
@@ -3439,7 +3442,7 @@ fn current_thread_waiter_on_stalled_connector_adopts_multi_thread_connection() {
     let ct_slot = Arc::clone(
         channel
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -3490,7 +3493,7 @@ async fn expired_single_flight_slot_never_invokes_one_shot_connector() {
             )))
         }
     });
-    let held = channel.shared.dial_gate.lock().await;
+    let held = channel.shared.dial.lock().await;
     let mut ch = channel.clone();
     let mut expired = Box::pin(call(
         &mut ch,
@@ -3523,7 +3526,7 @@ async fn expired_single_flight_slot_never_invokes_one_shot_connector() {
             )
         }
     });
-    let held2 = one_shot_channel.shared.dial_gate.lock().await;
+    let held2 = one_shot_channel.shared.dial.lock().await;
     let mut ch1 = one_shot_channel.clone();
     let mut stale = Box::pin(call(
         &mut ch1,
@@ -3549,13 +3552,13 @@ async fn expired_single_flight_slot_never_invokes_one_shot_connector() {
         .expect("replacement receives preserved one-shot stream");
     assert_eq!(resp.status(), http::StatusCode::OK);
     for _ in 0..1024 {
-        if one_shot_channel.shared.dial.lock().unwrap().is_empty() {
+        if one_shot_channel.shared.slots.lock().unwrap().is_empty() {
             break;
         }
         tokio::task::yield_now().await;
     }
     assert!(
-        one_shot_channel.shared.dial.lock().unwrap().is_empty(),
+        one_shot_channel.shared.slots.lock().unwrap().is_empty(),
         "one-shot slots drain"
     );
     assert_eq!(one_shot_invocations.load(Ordering::SeqCst), 1);
@@ -5029,17 +5032,25 @@ async fn transport_hook_does_not_report_connected_after_failed_for_dead_connecti
     }
     assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
 
-    ch.shared.notify(Some(&dead_end), TransportState::Connected);
+    ch.shared.notify(&dead_end, TransportState::Connected);
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
         "delayed Connected for a closed/failed connection must not undo Failed"
     );
-    ch.shared.notify(Some(&dead_end), TransportState::Failed);
+    ch.shared.notify(&dead_end, TransportState::Failed);
     assert_eq!(
         *events.lock().expect("events"),
         [TransportState::Failed],
         "duplicate Failed for the same live connection must fire once"
+    );
+    let stale_end = Arc::new(End::default());
+    ch.shared.notify(&stale_end, TransportState::Connected);
+    ch.shared.notify(&stale_end, TransportState::Failed);
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "notifications for non-live connections must be ignored"
     );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
@@ -5839,7 +5850,7 @@ async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_li
     let connect_timeout = Duration::from_millis(300);
     let ch = Channel::unconnected_with(&peer.url, connect_timeout, &dial).expect("channel");
 
-    let live_gen_1 = ch.shared.live_gen();
+    let live_gen_1 = ch.shared.live_snapshot().0;
     let deadline_1 = crate::RequestDeadline::after(connect_timeout);
     let dial_deadline_1 = deadline_1.at();
     let (tx1, rx1) = watch::channel(None);
@@ -5858,7 +5869,7 @@ async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_li
             Some(Arc::downgrade(&shared1)),
         )
         .await;
-        let mut current = super::unpoison(&shared1.dial);
+        let mut current = super::unpoison(&shared1.slots);
         if let Some(pos) = current.iter().position(|entry| entry.id == 1) {
             current.swap_remove(pos);
             let res = outcome
@@ -5870,7 +5881,7 @@ async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_li
     });
     ch.shared.dials.store(1, Ordering::Release);
     ch.shared
-        .dial
+        .slots
         .lock()
         .unwrap()
         .push(Arc::new(super::DialSlot {
@@ -5896,7 +5907,7 @@ async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_li
     assert_eq!(ch.shared.dials.load(Ordering::Acquire), 2);
     let active_ids = || -> Vec<u64> {
         ch.shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .iter()
@@ -5920,12 +5931,12 @@ async fn transport_hook_overlapping_grace_window_dial_failure_preserves_newer_li
 
     let _ = release_tx.send(());
     for _ in 0..1024 {
-        if ch.shared.dial.lock().unwrap().is_empty() {
+        if ch.shared.slots.lock().unwrap().is_empty() {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert!(ch.shared.dial.lock().unwrap().is_empty(), "slot 1 drains");
+    assert!(ch.shared.slots.lock().unwrap().is_empty(), "slot 1 drains");
     assert!(
         matches!(rx1.borrow().as_ref(), Some(Err(_))),
         "slot 1 must finish with its timeout failure after conn_2 published"
@@ -5970,7 +5981,7 @@ async fn transport_hook_stalled_slot_eviction_reports_failed_once_across_concurr
     let connect_timeout = Duration::from_millis(300);
     let stalled =
         Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial).expect("channel");
-    let held = Arc::clone(&stalled.shared.dial_gate).lock_owned().await;
+    let held = Arc::clone(&stalled.shared.dial).lock_owned().await;
     let started = tokio::time::Instant::now();
     let mut s_a = stalled.clone();
     let mut s_b = stalled.clone();
@@ -6014,7 +6025,7 @@ fn multi_thread_eviction_and_late_publication_never_deadlock() {
         for iter in 0..48_u64 {
             let connect_timeout = Duration::from_micros(200 * (iter % 4));
             let ch = Channel::unconnected(&peer.url, connect_timeout).expect("channel");
-            let held = Arc::clone(&ch.shared.dial_gate).lock_owned().await;
+            let held = Arc::clone(&ch.shared.dial).lock_owned().await;
             let yields = usize::try_from(iter % 5).expect("small");
             #[expect(clippy::disallowed_methods, reason = "test-only gate release task")]
             let releaser = tokio::spawn(async move {
@@ -6058,7 +6069,7 @@ async fn transport_hook_retain_eviction_reports_failed_once_with_surviving_waite
     let connect_timeout = Duration::from_millis(300);
     let ch =
         Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial).expect("channel");
-    let held = Arc::clone(&ch.shared.dial_gate).lock_owned().await;
+    let held = Arc::clone(&ch.shared.dial).lock_owned().await;
 
     let mut ch1 = ch.clone();
     let mut first = Box::pin(call(
@@ -6210,14 +6221,22 @@ fn migrated_waiter_returning_to_original_runtime_propagates_published_failure() 
     rt_a.block_on(async {
         assert!(futures::poll!(&mut rpc).is_pending());
     });
-    let slot_a = Arc::clone(channel.shared.dial.lock().unwrap().first().expect("slot_a"));
+    let slot_a = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("slot_a"),
+    );
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
 
     rt_b.block_on(async {
         assert!(futures::poll!(&mut rpc).is_pending());
     });
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
-    assert_eq!(channel.shared.dial.lock().unwrap().len(), 2);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 2);
 
     let _ = fail_a_tx.send(());
     rt_a.block_on(async {
@@ -6233,7 +6252,7 @@ fn migrated_waiter_returning_to_original_runtime_propagates_published_failure() 
         slot_a.rx.borrow().as_ref().is_some_and(Result::is_err),
         "slot_a must have published its preface error"
     );
-    assert_eq!(channel.shared.dial.lock().unwrap().len(), 1);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 1);
 
     let err = rt_a.block_on(async {
         tokio::time::timeout(Duration::from_secs(2), rpc)
@@ -6270,7 +6289,7 @@ async fn premature_dial_aborts_classify_consistently_across_early_and_late_waite
     let connect_timeout = Duration::from_millis(300);
     let channel = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial)
         .expect("unconnected channel");
-    let held = Arc::clone(&channel.shared.dial_gate).lock_owned().await;
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
 
     let mut ch_early = channel.clone();
     let mut ch_late = channel.clone();
@@ -6285,7 +6304,7 @@ async fn premature_dial_aborts_classify_consistently_across_early_and_late_waite
     assert!(futures::poll!(&mut early).is_pending());
     assert!(futures::poll!(&mut late).is_pending());
 
-    let slot1 = Arc::clone(channel.shared.dial.lock().unwrap().first().expect("slot1"));
+    let slot1 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot1"));
     slot1.task.abort();
     while !slot1.task.is_finished() {
         tokio::task::yield_now().await;
@@ -6295,7 +6314,7 @@ async fn premature_dial_aborts_classify_consistently_across_early_and_late_waite
     assert!(futures::poll!(&mut late).is_pending());
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
 
-    let slot2 = Arc::clone(channel.shared.dial.lock().unwrap().first().expect("slot2"));
+    let slot2 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot2"));
     assert_ne!(slot1.id, slot2.id);
     slot2.task.abort();
     while !slot2.task.is_finished() {
@@ -6338,9 +6357,7 @@ async fn premature_dial_aborts_classify_consistently_across_early_and_late_waite
 
     let ch_only_late = Channel::unconnected_with("http://127.0.0.1:1", connect_timeout, &dial)
         .expect("second channel");
-    let held2 = Arc::clone(&ch_only_late.shared.dial_gate)
-        .lock_owned()
-        .await;
+    let held2 = Arc::clone(&ch_only_late.shared.dial).lock_owned().await;
     let mut ch3 = ch_only_late.clone();
     let mut solo = Box::pin(call(
         &mut ch3,
@@ -6350,7 +6367,7 @@ async fn premature_dial_aborts_classify_consistently_across_early_and_late_waite
     let s1 = Arc::clone(
         ch_only_late
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -6364,7 +6381,7 @@ async fn premature_dial_aborts_classify_consistently_across_early_and_late_waite
     let s2 = Arc::clone(
         ch_only_late
             .shared
-            .dial
+            .slots
             .lock()
             .unwrap()
             .first()
@@ -6425,7 +6442,7 @@ async fn ready_bounds_redial_after_consecutive_immediately_dead_connections() {
         }
     });
 
-    let held1 = channel.shared.dial_gate.lock().await;
+    let held1 = channel.shared.dial.lock().await;
     let mut ch = channel.clone();
     let mut rpc = Box::pin(call(
         &mut ch,
@@ -6453,7 +6470,7 @@ async fn ready_bounds_redial_after_consecutive_immediately_dead_connections() {
     .await
     .expect("first connection observed EOF");
 
-    let held2 = channel.shared.dial_gate.lock().await;
+    let held2 = channel.shared.dial.lock().await;
     assert!(futures::poll!(&mut rpc).is_pending());
     assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
     drop(held2);
@@ -6491,4 +6508,356 @@ async fn ready_bounds_redial_after_consecutive_immediately_dead_connections() {
     drop(conn2);
     drop(ch);
     drop(channel);
+}
+
+#[test]
+fn transport_hook_parked_connection_buffered_reply_cannot_undo_failed_redial() {
+    use http_body_util::BodyExt as _;
+
+    let rt_peer = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("rt_peer");
+    let peer = rt_peer.block_on(OkPeer::start("127.0.0.1:0"));
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt1");
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt2");
+
+    let events = Arc::new(Mutex::new(Vec::<TransportState>::new()));
+    let seen = Arc::clone(&events);
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(move |state| {
+        seen.lock().expect("events").push(state);
+    })));
+    let ch =
+        Channel::unconnected_with(&peer.url, Duration::from_millis(500), &dial).expect("channel");
+
+    let mut ch1 = ch.clone();
+    let mut body = rt1.block_on(async {
+        let resp = call(&mut ch1, request("/s/m", tonic::body::Body::empty()))
+            .await
+            .expect("rt1 connects and receives response headers");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        let follow_up = call(&mut ch1, request("/health", tonic::body::Body::empty()))
+            .await
+            .expect("second response proves first response data and trailers arrived");
+        assert_eq!(follow_up.status(), http::StatusCode::OK);
+        let mut body = resp.into_body();
+        let data = body
+            .frame()
+            .await
+            .expect("buffered data frame")
+            .expect("ok data frame");
+        assert!(data.is_data());
+        body
+    });
+    assert!(
+        events.lock().expect("events").is_empty(),
+        "unconfirmed response must not emit Connected before trailers are drained"
+    );
+
+    rt_peer.block_on(peer.stop());
+
+    let mut ch2 = ch.clone();
+    let err = rt2.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            call(&mut ch2, request("/s/m", tonic::body::Body::empty())),
+        )
+        .await
+        .expect("rt2 redial fails promptly")
+        .expect_err("stopped peer fails rt2 redial")
+    });
+    assert_eq!(
+        tonic::Status::from_error(err).code(),
+        tonic::Code::Unavailable
+    );
+    assert_eq!(*events.lock().expect("events"), [TransportState::Failed]);
+
+    rt2.block_on(async {
+        let trailers = body
+            .frame()
+            .await
+            .expect("buffered trailers arrive without driving rt1")
+            .expect("ok trailers");
+        assert!(trailers.is_trailers());
+    });
+    assert_eq!(
+        *events.lock().expect("events"),
+        [TransportState::Failed],
+        "draining buffered reply from parked connection must not emit Connected and undo Failed"
+    );
+
+    drop(body);
+    drop(ch1);
+    drop(ch2);
+    drop(ch);
+    drop(rt1);
+    drop(rt2);
+    drop(rt_peer);
+}
+
+#[test]
+fn migrated_waiter_returning_to_original_runtime_replays_recorded_timeout() {
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_b");
+
+    let connect_timeout = Duration::from_millis(200);
+    let channel = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    let mut ch = channel.clone();
+    let mut rpc = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    let slot_a = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .first()
+            .expect("slot_a"),
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    rt_b.block_on(async {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 2);
+
+    let err = rt_a.block_on(async {
+        tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+        tokio::time::timeout(Duration::from_secs(2), rpc)
+            .await
+            .expect("returning waiter completes immediately on evicted rt_a timeout")
+            .expect_err("returning waiter must replay rt_a timeout")
+    });
+    assert!(slot_a.timed_out.load(Ordering::Acquire));
+    assert!(slot_a.rx.borrow().is_none());
+    assert_eq!(channel.shared.slots.lock().unwrap().len(), 1);
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(has_connect_error_in(&status), "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::TimedOut),
+        "{status:?}"
+    );
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 200ms"),
+        "{status:?}"
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(held);
+    drop(slot_a);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+}
+
+#[test]
+fn migrated_waiter_during_timeout_yield_consumes_published_failure() {
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_a");
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_b");
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("rt_c");
+
+    let connect_timeout = Duration::from_millis(200);
+    let channel = Channel::unconnected("http://127.0.0.1:1", connect_timeout).expect("channel");
+    let held = rt_a.block_on(Arc::clone(&channel.shared.dial).lock_owned());
+    let mut ch = channel.clone();
+    let mut rpc = Box::pin(call(
+        &mut ch,
+        request("/health", tonic::body::Body::empty()),
+    ));
+
+    rt_a.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 1);
+
+    rt_b.block_on(async {
+        assert!(futures::poll!(&mut rpc).is_pending());
+    });
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+    let slot_b = Arc::clone(
+        channel
+            .shared
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.id == 2)
+            .expect("slot_b"),
+    );
+
+    rt_b.block_on(async {
+        tokio::time::advance(connect_timeout + super::DIAL_SLOT_GRACE).await;
+        assert!(
+            futures::poll!(&mut rpc).is_pending(),
+            "poll past evict_at must enter yield_now while slot_b is still alive"
+        );
+    });
+    assert!(slot_b.rx.borrow().is_none());
+
+    drop(held);
+    rt_b.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !slot_b.task.is_finished() || slot_b.rx.borrow().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("slot_b publishes its timeout before waiter resumes on rt_c");
+    });
+    assert!(slot_b.rx.borrow().as_ref().is_some_and(Result::is_err));
+
+    let err = rt_c.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), rpc)
+            .await
+            .expect("resumed waiter on rt_c completes immediately")
+            .expect_err("resumed waiter must return published timeout from slot_b")
+    });
+    let status = tonic::Status::from_error(err);
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    assert!(has_connect_error_in(&status), "{status:?}");
+    assert_eq!(
+        io_error_kind_in(&status),
+        Some(io::ErrorKind::TimedOut),
+        "{status:?}"
+    );
+    assert_eq!(
+        dial_failure_without_peer(&status),
+        Some("no connection within 200ms"),
+        "{status:?}"
+    );
+    assert_eq!(channel.shared.dials.load(Ordering::Acquire), 2);
+
+    drop(slot_b);
+    drop(ch);
+    drop(channel);
+    drop(rt_a);
+    drop(rt_b);
+    drop(rt_c);
+}
+
+#[cfg(feature = "engine-port")]
+#[tokio::test]
+async fn premature_dial_abort_produces_skipped_basic_worker_health_probe() {
+    use smg_worker::{
+        connection::engine::{EngineConnection, EngineConnector, NoConnector, ZmqLink},
+        identity::{basic::Worker, builder::BasicWorkerBuilder, error::WorkerError},
+        worker::{ConnectionMode, HealthCheckConfig, RuntimeType, WorkerType},
+    };
+
+    struct SharedChannelConnector(Channel);
+
+    impl std::fmt::Debug for SharedChannelConnector {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SharedChannelConnector")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineConnector for SharedChannelConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, String> {
+            let client = crate::SglangSchedulerClient::from_channel(
+                self.0.clone(),
+                Arc::new(NoopTraceInjector),
+            );
+            Ok(Arc::new(client))
+        }
+        async fn connect_zmq(&self, _: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            Err("grpc only".into())
+        }
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let channel = Channel::unconnected("http://127.0.0.1:1", DEFAULT_CONNECT_TIMEOUT)
+        .expect("unconnected channel");
+    let held = Arc::clone(&channel.shared.dial).lock_owned().await;
+    let worker = Arc::new(
+        BasicWorkerBuilder::<NoConnector>::new("grpc://127.0.0.1:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(HealthCheckConfig {
+                failure_threshold: 1,
+                timeout_secs: 5,
+                ..Default::default()
+            })
+            .engine_connector(Arc::new(SharedChannelConnector(channel.clone())))
+            .build(),
+    );
+
+    let mut probe = Box::pin(worker.check_health_async());
+    assert!(futures::poll!(&mut probe).is_pending());
+
+    let slot1 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot1"));
+    slot1.task.abort();
+    while !slot1.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(futures::poll!(&mut probe).is_pending());
+    let slot2 = Arc::clone(channel.shared.slots.lock().unwrap().first().expect("slot2"));
+    slot2.task.abort();
+    while !slot2.task.is_finished() {
+        tokio::task::yield_now().await;
+    }
+
+    let err = tokio::time::timeout(Duration::from_secs(2), probe)
+        .await
+        .expect("aborted health probe completes immediately")
+        .expect_err("skipped health probe returns marker error");
+    match err {
+        WorkerError::HealthCheckFailed { reason, .. } => {
+            assert_eq!(reason, "health probe skipped: local dial abort");
+        }
+        other => panic!("expected skipped HealthCheckFailed, got {other:?}"),
+    }
+
+    drop(slot1);
+    drop(slot2);
+    drop(held);
 }

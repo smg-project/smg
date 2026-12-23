@@ -13061,12 +13061,8 @@ mod native_loads_tests {
             )
         };
 
-        let mut local_abort =
-            tonic::Status::unavailable("abort:50051: dial ended without an outcome");
-        local_abort.set_source(Arc::new(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            std::io::Error::other("dial ended without an outcome"),
-        )));
+        let local_abort =
+            liveness::local_dial_abort_status("abort:50051", "dial ended without an outcome");
         let abort_worker = make_worker("grpc://abort-load.invalid:50051", local_abort);
         let res = WorkerMonitor::fetch_backend_load(&[Arc::clone(&abort_worker)]).await;
         assert_eq!(res.unwrap_err(), FetchFailure::Client);
