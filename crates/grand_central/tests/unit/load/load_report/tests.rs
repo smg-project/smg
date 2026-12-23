@@ -99,7 +99,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
         for (rank, id) in report.loads.iter_mut().zip(order) {
             rank.dp_rank = id;
         }
-        assert_eq!(report_samples(&report, at, &mut samples), step == 0);
+        assert_eq!(report_samples(&report, at, 0, &mut samples), step == 0);
         let expected = order.map(|id| ReportSample::Rank {
             id,
             at: None,
@@ -107,7 +107,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
         });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
-        assert!(!report_samples(&report, at, &mut samples));
+        assert!(!report_samples(&report, at, 0, &mut samples));
         assert_eq!(samples.as_ptr(), storage);
     }
 }
@@ -555,12 +555,17 @@ fn report_samples_notices_a_verdict_exclusion_change() {
     let mut excluded = live.clone();
     excluded.verdict_excluded = true;
     let mut previous = Vec::new();
-    assert!(report_samples(&report(vec![live]), at, &mut previous));
+    assert!(report_samples(&report(vec![live]), at, 0, &mut previous));
     assert!(
-        report_samples(&report(vec![excluded.clone()]), at, &mut previous),
+        report_samples(&report(vec![excluded.clone()]), at, 0, &mut previous),
         "flipping verdict_excluded changes the sample"
     );
-    assert!(!report_samples(&report(vec![excluded]), at, &mut previous));
+    assert!(!report_samples(
+        &report(vec![excluded]),
+        at,
+        0,
+        &mut previous
+    ));
 }
 
 #[test]
@@ -1124,4 +1129,83 @@ fn fleet_loads_hop_preserves_kv_pressure_scores_for_placeholder_reports() {
     );
     assert!(!zero_hopped.kv_unmeasured);
     assert_eq!(score_two(&spread, holder_040, zero_hopped), [0.0, 0.5]);
+}
+
+#[tokio::test]
+async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::monitor::WorkerMonitor,
+        test_support::{BasicWorkerBuilder, LoadReaders, WorkerRegistry},
+        worker::{ConnectionMode, RuntimeType, WorkerStatus},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://burst-revision.invalid:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&worker)).expect("register");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let burst_start = Instant::now();
+    let rec1 = EngineLoad {
+        running_requests: 1,
+        age_ms: 0,
+        load_only: true,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(
+        &worker,
+        0,
+        &rec1,
+        burst_start + Duration::from_millis(20),
+        burst_start,
+    );
+    monitor.flush_pushed_for_test();
+    let snap1 = monitor.load_snapshot();
+    let (r1, at1, rev1, _) = snap1
+        .report_with_revision(worker.url())
+        .expect("first report");
+
+    let mut previous = Vec::new();
+    assert!(report_samples(r1, at1, rev1, &mut previous));
+    assert!(!report_samples(r1, at1, rev1, &mut previous));
+
+    let rec2 = EngineLoad {
+        running_requests: 5,
+        age_ms: 0,
+        load_only: true,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load_sent_by(
+        &worker,
+        0,
+        &rec2,
+        burst_start + Duration::from_millis(80),
+        burst_start,
+    );
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    let (r2, at2, rev2, _) = snap2
+        .report_with_revision(worker.url())
+        .expect("second report");
+
+    assert_eq!(at1, at2, "conservative sampled_at stays anchored");
+    assert_ne!(rev1, rev2, "distinct burst push carries a new revision");
+    assert!(
+        report_samples(r2, at2, rev2, &mut previous),
+        "equal-age report with new running count must not be deduplicated"
+    );
+    assert_eq!(r2.loads[0].num_running_reqs, 5);
 }

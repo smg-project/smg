@@ -42,7 +42,7 @@ use crate::{
     document::operator::SerialTurn,
     engine::{
         explain::shadow::{ShadowCount, ShadowsRead, POLICY_SHADOW_DECISIONS_HELP},
-        POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
+        CacheAwareBranch, SelectionOutcome, POLICY_FAULTS_HELP, POLICY_FAULT_KINDS,
     },
     store::{MemoryStore, StoreStats},
     worker_host::{Members, Objects},
@@ -86,6 +86,8 @@ pub(crate) const DECIDE_BUDGET_OUTLASTED_TOTAL: &str =
     "smg_grand_central_decide_budget_outlasted_total";
 pub(crate) const DECIDE_SECONDS: &str = "smg_grand_central_decide_seconds";
 pub(crate) const CACHE_AWARE_MATCH_RATIO: &str = "smg_cache_aware_match_ratio";
+pub(crate) const CACHE_AWARE_POLICY_BRANCH_TOTAL: &str = "smg_cache_aware_policy_branch_total";
+pub(crate) const SELECTION_DECISIONS_TOTAL: &str = "smg_selection_decisions_total";
 pub(crate) const MEMBERS_OUTSIDE_LIST: &str = "smg_grand_central_members_outside_list";
 pub(crate) const OVERLOAD_FLIPS_TOTAL: &str = "smg_grand_central_overload_flips_total";
 pub(crate) const LIFECYCLE_FAULTS_TOTAL: &str = "smg_grand_central_lifecycle_faults_total";
@@ -314,7 +316,7 @@ impl HeldKv {
             ),
             (
                 KV_EVENT_RESYNCS_TOTAL,
-                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot)",
+                "KV event rank resyncs by worker and reason (out_of_range, data_loss, publisher_restart, gap_cleared, snapshot, member_joined)",
             ),
             (
                 KV_EVENT_GAPS_TOTAL,
@@ -406,6 +408,18 @@ impl HeldKv {
                         count,
                     );
                 }
+            }
+            // Seeded for parity with `init_kv_event_counters`: nothing here resyncs in place (the
+            // controller's sink has no `take_resync`) and `KvEventTotals` has no slot to count it.
+            if seeded {
+                set_counter(
+                    KV_EVENT_RESYNCS_TOTAL,
+                    vec![
+                        address.clone(),
+                        Label::from_static_parts("reason", "member_joined"),
+                    ],
+                    0,
+                );
             }
             for (outcome, count) in KvGapOutcome::ALL.into_iter().zip(totals.gaps) {
                 if count > 0 || seeded {
@@ -965,6 +979,7 @@ impl Metrics {
         let mut page = self.handle.render();
         write_decide_seconds(decides, &mut page);
         write_match_ratio(decides, &mut page);
+        write_selection_series(decides, &mut page);
         if let Some(held) = self.held_loads.get() {
             held.render(&mut page, sample.leads);
         }
@@ -1149,6 +1164,41 @@ fn write_match_ratio(counts: &DecideStats, page: &mut String) {
     let sum = scaled as f64 / MATCH_RATIO_SCALE as f64;
     let _ = writeln!(page, "{name}_sum{{selection=\"engine\"}} {sum}");
     let _ = writeln!(page, "{name}_count{{selection=\"engine\"}} {under}");
+}
+
+fn write_selection_series(counts: &DecideStats, page: &mut String) {
+    let branches = counts.selection_branches();
+    if branches.iter().any(|&count| count != 0) {
+        let name = CACHE_AWARE_POLICY_BRANCH_TOTAL;
+        let help =
+            "Cache-aware selection branch of the policy engine's picks under selection=\"engine\"";
+        let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} counter");
+        for (branch, count) in CacheAwareBranch::ALL.into_iter().zip(branches) {
+            if count != 0 {
+                let branch = branch.as_str();
+                let _ = writeln!(
+                    page,
+                    "{name}{{selection=\"engine\",branch=\"{branch}\"}} {count}"
+                );
+            }
+        }
+    }
+    let outcomes = counts.selection_outcomes();
+    if outcomes.iter().any(|&count| count != 0) {
+        let name = SELECTION_DECISIONS_TOTAL;
+        let help =
+            "Cache-aware picks of the policy engine by prefix outcome under selection=\"engine\"";
+        let _ = writeln!(page, "\n# HELP {name} {help}\n# TYPE {name} counter");
+        for (outcome, count) in SelectionOutcome::ALL.into_iter().zip(outcomes) {
+            if count != 0 {
+                let outcome = outcome.as_str();
+                let _ = writeln!(
+                    page,
+                    "{name}{{selection=\"engine\",outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

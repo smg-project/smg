@@ -5,6 +5,8 @@ use std::{collections::VecDeque, time::Instant};
 use rustc_hash::FxHashMap;
 
 use super::{FirstSaid, Key};
+#[cfg(feature = "controller")]
+use crate::engine::framework::admission::booked::KeptOffer;
 use crate::{
     store::{
         leases::{LeaseState, Sides},
@@ -39,6 +41,19 @@ struct Tables {
     /// A place whose lease left since names none in `leases`, or one a later end kept under the
     /// same key: its instant tells the two apart.
     order: VecDeque<(Instant, Key)>,
+    #[cfg(feature = "controller")]
+    offers: FxHashMap<Key, KeptOffer>,
+}
+
+impl Tables {
+    fn remove(&mut self, key: &Key) -> Option<Box<Kept>> {
+        let kept = self.leases.remove(key)?;
+        #[cfg(feature = "controller")]
+        if !self.offers.is_empty() {
+            self.offers.remove(key);
+        }
+        Some(kept)
+    }
 }
 
 /// The aged places one end lets go at most ([`Remembered::keep`]): two for the one it adds, so
@@ -73,6 +88,10 @@ impl Remembered {
             held_tokens,
             ended,
         };
+        #[cfg(feature = "controller")]
+        if !tables.offers.is_empty() {
+            tables.offers.remove(&key);
+        }
         tables.leases.insert(key, Box::new(kept));
         first
     }
@@ -81,7 +100,7 @@ impl Remembered {
         let tables = self.0.as_mut()?;
         let aged = aged(tables.leases.get(key)?.ended, now);
         if aged {
-            tables.leases.remove(key);
+            tables.remove(key);
             return None;
         }
         tables.leases.get(key).map(|kept| &**kept)
@@ -110,12 +129,37 @@ impl Remembered {
         tables.leases.insert(key, Box::new(kept));
     }
 
+    #[cfg(feature = "controller")]
+    pub(super) fn contains(&self, key: &Key) -> bool {
+        self.0
+            .as_deref()
+            .is_some_and(|tables| tables.leases.contains_key(key))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn keep_offer(&mut self, key: Key, offer: KeptOffer) {
+        if let Some(tables) = &mut self.0 {
+            if tables.leases.contains_key(&key) {
+                tables.offers.insert(key, offer);
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn take_offer(&mut self, key: &Key) -> Option<KeptOffer> {
+        let tables = self.0.as_mut()?;
+        if tables.offers.is_empty() {
+            return None;
+        }
+        tables.offers.remove(key)
+    }
+
     /// Checks no side's state: the caller never takes a kept lease whose side still reads
     /// dispatched while no lease stands on file, but forgets it and files nothing
     /// (`Leases::filed_again`).
     pub(super) fn take(&mut self, key: &Key) -> Option<Kept> {
         let tables = self.0.as_mut()?;
-        let kept = tables.leases.remove(key)?;
+        let kept = tables.remove(key)?;
         if tables.order.is_empty() && tables.leases.is_empty() {
             self.clear();
         }
@@ -124,7 +168,7 @@ impl Remembered {
 
     pub(super) fn forget(&mut self, key: &Key) {
         if let Some(tables) = &mut self.0 {
-            tables.leases.remove(key);
+            tables.remove(key);
         }
     }
 
@@ -168,6 +212,12 @@ impl Remembered {
         if let Some(tables) = &mut self.0 {
             let leases = &mut tables.leases;
             leases.retain(|(gateway, _), _| gone.binary_search(gateway).is_err());
+            #[cfg(feature = "controller")]
+            if !tables.offers.is_empty() {
+                tables
+                    .offers
+                    .retain(|(gateway, _), _| gone.binary_search(gateway).is_err());
+            }
         }
     }
 
@@ -180,9 +230,12 @@ impl Remembered {
             return;
         };
         if let Some((ended, key)) = tables.order.pop_front() {
-            let leases = &mut tables.leases;
-            if leases.get(&key).is_some_and(|kept| kept.ended == ended) {
-                leases.remove(&key);
+            if tables
+                .leases
+                .get(&key)
+                .is_some_and(|kept| kept.ended == ended)
+            {
+                tables.remove(&key);
             }
         }
         if tables.order.is_empty() && tables.leases.is_empty() {

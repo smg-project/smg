@@ -6,7 +6,7 @@ use std::{
 
 use smg_worker::{
     identity::running_window::{StatedWindow, WindowAccumulator},
-    worker::{NamedValue, WorkerLoadResponse},
+    worker::{NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
 use crate::{
@@ -166,6 +166,7 @@ pub(crate) enum ReportSample {
     Report {
         width: i32,
         at: Instant,
+        revision: u64,
     },
     Rank {
         id: i32,
@@ -174,16 +175,18 @@ pub(crate) enum ReportSample {
     },
 }
 
-/// Returns whether `report` at `at` differs from `previous` (always, when `previous` is empty), and
-/// leaves `previous` holding its samples.
+/// Returns whether `report` at `at` and `revision` differs from `previous` (always, when
+/// `previous` is empty), and leaves `previous` holding its samples.
 pub(crate) fn report_samples(
     report: &WorkerLoadResponse,
     at: Instant,
+    revision: u64,
     previous: &mut Vec<ReportSample>,
 ) -> bool {
     let header = ReportSample::Report {
         width: report.dp_rank_count,
         at,
+        revision,
     };
     let ranks = || {
         report.loads.iter().map(|rank| ReportSample::Rank {
@@ -220,16 +223,32 @@ pub fn signal_values(
     report: &WorkerLoadResponse,
     columns: &[SignalColumn],
     sampled_at: Instant,
+    each: impl FnMut(&SignalColumn, &str, f64, Instant),
+) {
+    signal_values_with_freshness(report, columns, sampled_at, None, each);
+}
+
+pub(crate) fn signal_values_with_freshness(
+    report: &WorkerLoadResponse,
+    columns: &[SignalColumn],
+    sampled_at: Instant,
+    rank_fresh_at: Option<&[Option<Instant>]>,
     mut each: impl FnMut(&SignalColumn, &str, f64, Instant),
 ) {
     // A rank out of the current ones states no value, so no name has every rank.
     if columns.is_empty() || report.current_ranks().count() < report.loads.len() {
         return;
     }
+    let own_at = |i: usize, rank: &SchedulerLoadSnapshot| {
+        rank_fresh_at
+            .and_then(|fresh| fresh.get(i).copied().flatten())
+            .or(rank.sampled_at)
+            .unwrap_or(sampled_at)
+    };
     let ranks = match report.loads.as_slice() {
         [] => return,
         [rank] if columns.len() <= u64::BITS as usize => {
-            let own = rank.sampled_at.unwrap_or(sampled_at);
+            let own = own_at(0, rank);
             let mut read = 0u64;
             for stated in rank.named_values() {
                 let Some(at) = column_of(columns, &stated.name) else {
@@ -248,7 +267,7 @@ pub fn signal_values(
     };
     let mut made: Vec<Option<Made>> = vec![None; columns.len()];
     for (nth, rank) in (0u32..).zip(ranks) {
-        let own = rank.sampled_at.unwrap_or(sampled_at);
+        let own = own_at(nth as usize, rank);
         for stated in rank.named_values() {
             let Some(at) = column_of(columns, &stated.name) else {
                 continue;

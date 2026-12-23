@@ -5790,3 +5790,6 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert_tenant_counts_match(&local);
     }
 }
+
+#[path = "internal_invariants.rs"]
+mod internal_invariants;
