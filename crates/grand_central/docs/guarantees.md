@@ -346,9 +346,13 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A shared lease keeps a ring of watched events for replication.
   Load reports are not replicated.
 
-- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies`.
-  The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
-  Older peers can still follow without copies.
+- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies` and changed-only deltas with the request header `x-smg-rate-limit-deltas` set to `1`.
+  The leader confirms with `x-smg-rate-limit-copies` and `x-smg-rate-limit-deltas` set to `1`.
+  Older peers still follow with whole-table copies (`base_seq` zero) or without copies.
+
+- Live per-tenant deltas set `RateLimitCopy.base_seq` to the standby's installed sequence for that limit.
+  Omitted keyed tenants keep spending, zero amounts remove one, and mismatches or gaps send a whole-table copy (`base_seq` zero).
+  Deltas repeat both fallback rows in full whenever nonzero; omitting them resets both budgets to zero.
 
 - On reconnect, the optional request header `x-smg-rate-limit-through-bin` gives the generation followed by one position per limit in policy order.
   Each field is a big-endian 64-bit integer.

@@ -1326,6 +1326,7 @@ fn a_rate_limit_copy_pins_each_amount_and_its_number() {
         ("replacement_seq", 12, Type::Uint64),
         ("tenant_fingerprints", 13, Type::Fixed64),
         ("spent", 14, Type::Double),
+        ("base_seq", 15, Type::Uint64),
     ]
     .map(|(name, number, kind)| {
         let repeated = matches!(name, "tenant_fingerprints" | "spent");
