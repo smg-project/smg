@@ -125,21 +125,19 @@ impl ChainIndex {
             loop {
                 let (run, coverage) = self.slab.run_and_coverage(run_id);
                 let (window, version) = run.snapshot();
-                if (version >> 32) as u32 != expected {
+                if (version.0 >> 32) as u32 != expected {
                     break;
                 }
+                let v = version.0;
                 let len = window.len as usize;
                 let available = len.min(content_hashes.len() - position);
                 let hashes = self.arena.words(window.block + window.base, available);
-                let matched = content_hashes[position..position + available]
-                    .iter()
-                    .zip(hashes)
-                    .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
-                    .count();
+                let matched = match_prefix(&content_hashes[position..], hashes, &hash_of);
                 let mut held = [0u64; MAX_WORDS];
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
                 }
+                (v & HOT_DIRECT != 0).then(|| self.or_hot(run_id, v, &mut held));
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
                 // entry, so the coverage word is read again after the partial table and a bit seen
                 // either time counts.
@@ -162,6 +160,7 @@ impl ChainIndex {
                     for (index, word) in held[..words].iter_mut().enumerate() {
                         *word |= coverage.word(index);
                     }
+                    (v & HOT_DIRECT != 0).then(|| self.or_hot(run_id, v, &mut held));
                 }
                 let next = if position + matched < content_hashes.len() {
                     self.arena.table_find(
@@ -239,6 +238,19 @@ impl ChainIndex {
             walked
         })
     }
+}
+
+#[inline(never)]
+fn match_prefix<T>(req: &[T], hashes: &[AtomicU64], hash_of: &impl Fn(&T) -> u64) -> usize {
+    // Unrolled by hand and bounded by `n`: an iterator form keeps bounds checks in the pair loop.
+    let (mut i, n) = (0, req.len().min(hashes.len()));
+    while i + 1 < n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed) {
+        if hash_of(&req[i + 1]) != hashes[i + 1].load(Ordering::Relaxed) {
+            return i + 1;
+        }
+        i += 2;
+    }
+    i + usize::from(i + 1 == n && hash_of(&req[i]) == hashes[i].load(Ordering::Relaxed))
 }
 
 /// Every word of one score comes before the next score or the next single worker.

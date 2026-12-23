@@ -17,15 +17,14 @@
 //!   there for that worker only: holes are exact.
 //! - A **lookup** walks from the root comparing the request's hashes against each run (one
 //!   compare loop per run) and ANDing the alive set with the run's coverage; a worker that drops
-//!   out scores the position where it dropped. Readers take no locks, allocate nothing but the
-//!   result map and write no memory: runs, hash arrays and child tables live in an arena
-//!   addressed by integer ids, and a run's window `(hash array, base, length, children)` is read
-//!   under a seqlock version checked again after the hashes, coverage and child entry are read,
-//!   so a split, growth, unlink or reuse of the run is atomic to a reader.
-//! - **Writers** (the event lanes, one per engine worker) lock one run at a time, plus its
-//!   parent while unlinking an empty run. A decode extension of the worker's own leaf appends in
-//!   place. A split shares the hash array between prefix and suffix and leaves a forwarding
-//!   record, so map entries written before it still resolve and other lanes' maps stay untouched.
+//!   out scores the position where it dropped. Readers take no locks, allocate only the result
+//!   map, and write at most a relaxed hot-run mode hint: runs, arrays and child tables live in an
+//!   arena of integer ids, and each run window is seqlock-checked so changes are atomic.
+//! - **Writers** (one event lane per worker) lock one run at a time, plus its parent when
+//!   unlinking. A decode extension of the worker's own leaf appends in place; a split shares the
+//!   hash array and leaves a forwarding record so other lanes' maps stay untouched. On a hot run
+//!   (`hot.rs`), whole-run joins and non-witness leaves skip `meta`, so `meta` alone does not
+//!   freeze coverage: a version step or witness gate plus `drain_hot` does.
 //! - **Memory is recycled**: headers, hash arrays (reference-counted across the runs a split
 //!   leaves sharing one) and child tables return to free lists; a run id carries a generation so
 //!   a stale child entry or forwarding record to a reused id is recognised. Children are an
@@ -94,6 +93,7 @@ use crate::{
 };
 
 mod arena;
+mod hot;
 mod pair;
 mod slab;
 #[cfg(test)]
@@ -102,6 +102,7 @@ pub(crate) mod tests;
 mod walk;
 
 use arena::*;
+use hot::*;
 use pair::*;
 use slab::*;
 
@@ -198,8 +199,11 @@ pub struct ChainIndex {
     worker_to_id: DashMap<Arc<str>, u32, FxBuildHasher>,
     registry: Mutex<WorkerRegistry>,
     ids_reused: AtomicU64,
+    interned: AtomicUsize,
     worker_blocks: Box<[CachePadded<AtomicUsize>]>,
     distinct_blocks: Box<[CachePadded<AtomicIsize>]>,
+    active_runs: Box<[CachePadded<AtomicU32>]>,
+    hot_misses: [AtomicU64; 64],
     engine_conflicts: AtomicUsize,
     cap_refusals: AtomicUsize,
     landing_mismatches: AtomicUsize,
@@ -241,7 +245,7 @@ impl Holding {
 
 #[derive(Clone, Copy)]
 struct RunState<'a> {
-    run: &'a Run,
+    run: RunAt<'a>,
     coverage: Coverage<'a>,
     len: usize,
     partials: u32,
@@ -249,7 +253,7 @@ struct RunState<'a> {
 
 impl<'a> RunState<'a> {
     #[inline]
-    fn read(run: &'a Run, coverage: Coverage<'a>) -> Self {
+    fn read(run: RunAt<'a>, coverage: Coverage<'a>) -> Self {
         Self {
             run,
             coverage,
@@ -424,12 +428,15 @@ impl ChainIndex {
             worker_to_id: DashMap::with_hasher(FxBuildHasher),
             registry: Mutex::new(WorkerRegistry::default()),
             ids_reused: AtomicU64::new(0),
+            interned: AtomicUsize::new(0),
             worker_blocks: (0..max_workers)
                 .map(|_| CachePadded::new(AtomicUsize::new(0)))
                 .collect(),
             distinct_blocks: (0..max_workers)
                 .map(|_| CachePadded::new(AtomicIsize::new(0)))
                 .collect(),
+            active_runs: Box::from_iter((0..max_workers).map(|_| AtomicU32::new(GONE).into())),
+            hot_misses: std::array::from_fn(|_| AtomicU64::new(0)),
             engine_conflicts: AtomicUsize::new(0),
             cap_refusals: AtomicUsize::new(0),
             landing_mismatches: AtomicUsize::new(0),
@@ -479,6 +486,7 @@ impl ChainIndex {
                         self.slab
                             .live_words
                             .fetch_max(id as usize / 64 + 1, Ordering::Release);
+                        self.interned.fetch_max(id as usize + 1, Ordering::SeqCst);
                         id
                     }
                     None => return Err(WorkerIdExhausted),
@@ -588,7 +596,7 @@ impl ChainIndex {
     }
 
     #[inline]
-    fn hash_at(&self, run: &Run, offset: usize) -> u64 {
+    fn hash_at(&self, run: RunAt<'_>, offset: usize) -> u64 {
         let data = run.block.load(Ordering::Relaxed) + run.base.load(Ordering::Relaxed);
         self.arena
             .word(data + offset as u32)
@@ -639,7 +647,7 @@ impl ChainIndex {
             }
             let (run, writer) = self.slab.run_and_writer(at.run);
             let (window, version) = run.snapshot_full(writer);
-            let generation = (version >> 32) as u32;
+            let generation = (version.0 >> 32) as u32;
             if expected.is_some_and(|wanted| wanted != generation)
                 || (!is_root(at.run) && window.len == 0)
             {
@@ -705,7 +713,7 @@ impl ChainIndex {
     fn link_child(
         &self,
         run_id: u32,
-        run: &Run,
+        run: RunAt<'_>,
         writer: &RunWriter,
         offset: usize,
         head: u64,
@@ -767,7 +775,7 @@ impl ChainIndex {
         }
     }
 
-    fn unlink_child(&self, run_id: u32, run: &Run, writer: &RunWriter, child: u32) {
+    fn unlink_child(&self, run_id: u32, run: RunAt<'_>, writer: &RunWriter, child: u32) {
         let table = run.children.load(Ordering::Relaxed);
         if table == NONE {
             return;
@@ -811,7 +819,7 @@ impl ChainIndex {
         child: u32,
         offset: usize,
         head: u64,
-        planned: u64,
+        planned: (u64, u64),
     ) -> Claim {
         let (run, writer) = self.slab.run_and_writer(run_id);
         loop {
@@ -819,10 +827,9 @@ impl ChainIndex {
             let version = run.version.load(Ordering::SeqCst);
             if version & 1 == 1 {
                 writer.inflight.fetch_sub(1, Ordering::SeqCst);
-                std::hint::spin_loop();
-                continue;
+                return Claim::Changed;
             }
-            if version != planned {
+            if (version, self.slab.wraps.load(Ordering::Relaxed)) != planned {
                 writer.inflight.fetch_sub(1, Ordering::SeqCst);
                 return Claim::Changed;
             }
@@ -875,7 +882,7 @@ impl ChainIndex {
         run.children.store(NONE, Ordering::Relaxed);
         run.partials.store(NONE, Ordering::Relaxed);
         writer.forwards.store(NONE, Ordering::Relaxed);
-        run.end_update();
+        self.end_kill(run_id, run, run.version.load(Ordering::Relaxed));
         self.arena.pair_release(block, engine);
         if forwards != NONE {
             self.arena.free_table(forwards);
@@ -892,7 +899,7 @@ impl ChainIndex {
 
     #[inline]
     fn holding_of(&self, state: RunState<'_>, worker: u32) -> Holding {
-        if has(state.coverage, worker) {
+        if self.has_cov(state.coverage, worker) {
             return Holding::Full;
         }
         if state.partials == NONE {
@@ -914,7 +921,7 @@ impl ChainIndex {
 
     #[inline]
     fn held_len_of(&self, len: usize, coverage: Coverage<'_>, partials: u32) -> usize {
-        if !coverage_is_empty(coverage, self.coverage_words()) {
+        if !self.is_empty_cov(coverage) {
             len
         } else if partials == NONE {
             0
@@ -923,9 +930,8 @@ impl ChainIndex {
         }
     }
 
-    fn has_holders(&self, run: &Run, coverage: Coverage<'_>) -> bool {
-        !coverage_is_empty(coverage, self.coverage_words())
-            || run.partials.load(Ordering::Relaxed) != NONE
+    fn has_holders(&self, run: RunAt<'_>, coverage: Coverage<'_>) -> bool {
+        !self.is_empty_cov(coverage) || run.partials.load(Ordering::Relaxed) != NONE
     }
 
     /// Readers treat the coverage bit as the truth when both forms are visible, so a worker gains
@@ -940,6 +946,8 @@ impl ChainIndex {
         cutoff: usize,
     ) -> bool {
         debug_assert!(cutoff <= state.len);
+        let set = |c, w| self.apply_hot(state.run.2, c, Some((w, true)), false);
+        let clear = |c, w| self.apply_hot(state.run.2, c, Some((w, false)), false);
         if cutoff == state.len {
             match current {
                 Holding::Full => {}
@@ -978,7 +986,7 @@ impl ChainIndex {
         }
     }
 
-    fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) -> bool {
+    fn add_partial(&self, run: RunAt<'_>, table: u32, worker: u32, cutoff: u32) -> bool {
         let grown = if table == NONE {
             self.arena.alloc_partials(MIN_TABLE_SLOTS)
         } else if self.arena.partial_put(table, worker, cutoff) {
@@ -1005,7 +1013,7 @@ impl ChainIndex {
         true
     }
 
-    fn drop_partial(&self, run: &Run, table: u32, slot: usize) {
+    fn drop_partial(&self, run: RunAt<'_>, table: u32, slot: usize) {
         if self.arena.partial_remove(table, slot) == 0 {
             run.begin_update();
             run.partials.store(NONE, Ordering::Relaxed);
@@ -1015,7 +1023,7 @@ impl ChainIndex {
     }
 
     #[inline]
-    fn cap_prefix_holders(&self, run_id: u32, run: &Run, meta: &mut RunMeta, table: u32) {
+    fn cap_prefix_holders(&self, run_id: u32, run: RunAt<'_>, meta: &mut RunMeta, table: u32) {
         if self.arena.table_live(table) > PARTIAL_CAP {
             self.split_prefix_holders(run_id, run, meta, table);
         }
@@ -1023,7 +1031,7 @@ impl ChainIndex {
 
     #[cold]
     #[inline(never)]
-    fn split_prefix_holders(&self, run_id: u32, run: &Run, meta: &mut RunMeta, table: u32) {
+    fn split_prefix_holders(&self, run_id: u32, run: RunAt<'_>, meta: &mut RunMeta, table: u32) {
         let mut cutoffs: Vec<u32> = self
             .arena
             .partial_entries(table)
@@ -1058,12 +1066,15 @@ impl ChainIndex {
             .map(|&(worker, cutoff)| (worker, cutoff - at as u32))
             .collect();
         let words = self.coverage_words();
-        let suffix_held = !coverage_is_empty(coverage, words) || !beyond.is_empty();
+        #[cfg(test)]
+        wait_split_pause(run_id);
         // The forwarding record is how a removal past `at` reaches the suffix: its room is taken
         // before anything changes, so a split that could not be recorded is not made.
         let grown_forwards = self.forwards_room(writer).ok_or(AtCap)?;
         run.begin_update();
         writer.wait_inflight();
+        self.drain_hot(run_id, run.version.load(Ordering::Relaxed));
+        let suffix_held = !self.is_empty_cov(coverage) || !beyond.is_empty();
         let start = run.start();
         let mut kept: Vec<(u64, u32, u32)> = Vec::new();
         let mut moved: Vec<(u64, u32, u32)> = Vec::new();
@@ -1104,7 +1115,9 @@ impl ChainIndex {
                     },
                     |suffix_coverage| {
                         self.arena.array_retain(block);
-                        coverage.copy_into(suffix_coverage, words);
+                        let f = || coverage.copy_into(suffix_coverage, words);
+                        let g = |h| self.copy_hot(h, suffix_coverage);
+                        self.slab.hot_get(cov_ver(coverage)).map_or_else(f, g);
                     },
                 ),
                 _ => None,
@@ -1138,6 +1151,7 @@ impl ChainIndex {
             self.arena.free_table(children);
             suffix_id
         };
+        self.apply_hot(run_id, coverage, None, false);
         // Done after the truncation so no reader sees a bit for the whole old run.
         for (worker, cutoff) in partials {
             if cutoff as usize >= at {
@@ -1178,7 +1192,7 @@ impl ChainIndex {
 
     fn add_forward(
         &self,
-        run: &Run,
+        run: RunAt<'_>,
         writer: &RunWriter,
         grown: u32,
         at: u32,
@@ -1352,10 +1366,9 @@ impl ChainIndex {
             }
         };
         let mut remaining = blocks;
-        let mut force_lock = false;
         loop {
             let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
-            let (window, version) = run.snapshot_full(writer);
+            let (window, rev @ (version, _)) = run.snapshot_full(writer);
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
                 return Walk::Restart;
             }
@@ -1364,14 +1377,12 @@ impl ChainIndex {
                 return Walk::Restart;
             }
             let block_start = blocks.len() - remaining.len();
-            let plan = if force_lock {
-                force_lock = false;
-                Plan::Lock
-            } else if offset != len {
+            let mut hj = None;
+            let plan = if offset < len {
                 let held = self.held_in(coverage, &window, worker);
                 if held < offset {
                     Plan::Lock
-                } else if held == offset {
+                } else if held == offset && hot_slot(version).is_none() {
                     let head = remaining[0].content_hash.0;
                     if offset != 0
                         && self
@@ -1396,15 +1407,20 @@ impl ChainIndex {
                     } else if matched == 0 && offset > 0 {
                         self.plan_child(&window, offset, remaining[0].content_hash.0)
                     } else {
+                        hj = ((held, matched, window.partials) == (0, len, 0)).then_some(conflicts);
                         Plan::Lock
                     }
                 }
             } else {
                 self.plan_child(&window, len, remaining[0].content_hash.0)
             };
-            if !run.confirm(version) {
+            if !run.confirm(rev) {
                 continue;
             }
+            (version & HOT_DIRECT != 0 && self.slab.hot_get(version).is_some_and(|h| h.hinted()))
+                .then(|| self.switch_hot(run_id, false));
+            let f = || self.try_hot_flip(worker, run_id, rev, len, true);
+            let plan = Option::map_or(hj.filter(|_| f()), plan, |c| Plan::Skip(len, c));
             match plan {
                 Plan::InsertAt(at) => {
                     if !self.arena.array_fits(capacity_for(remaining.len())) {
@@ -1437,7 +1453,10 @@ impl ChainIndex {
                         return Walk::AtCap(0);
                     };
                     set(self.slab.coverage(new_id), worker);
-                    match self.insert_child(run_id, new_id, at, head, version) {
+                    let mut c = self.insert_child(run_id, new_id, at, head, rev);
+                    let f = || self.claim_locked(worker, run_id, expected, at, new_id, head);
+                    matches!(c, Claim::Changed | Claim::Full).then(|| c = f());
+                    match c {
                         Claim::Inserted => {
                             pending.push(Placed {
                                 run: new_id,
@@ -1458,7 +1477,7 @@ impl ChainIndex {
                         }
                         Claim::Full => {
                             self.discard_run(new_id, worker);
-                            force_lock = true;
+                            return Walk::AtCap(0);
                         }
                         Claim::Changed => {
                             self.discard_run(new_id, worker);
@@ -1486,7 +1505,8 @@ impl ChainIndex {
                     offset = 0;
                 }
                 Plan::Lock => {
-                    let mut meta = writer.meta.lock();
+                    let meta = writer.meta.try_lock();
+                    let mut meta = meta.unwrap_or_else(|| self.lock_slow(run_id, expected));
                     if meta.dead || run.generation() != expected || offset > run.len() {
                         return Walk::Restart;
                     }
@@ -1604,7 +1624,7 @@ impl ChainIndex {
 
     #[inline]
     fn held_in(&self, coverage: Coverage<'_>, window: &Window, worker: u32) -> usize {
-        if has(coverage, worker) {
+        if self.has_cov(coverage, worker) {
             window.len as usize
         } else if window.partials == NONE {
             0
@@ -1624,7 +1644,7 @@ impl ChainIndex {
             .table_find(window.children, self.child_key(offset, head))
         {
             Some((child, generation)) => {
-                prefetch_read(std::ptr::from_ref(self.slab.run(child)));
+                prefetch_read(std::ptr::from_ref(&*self.slab.run(child)));
                 Plan::Descend(child, generation)
             }
             None => Plan::InsertAt(offset),
@@ -1636,7 +1656,7 @@ impl ChainIndex {
         &self,
         worker: u32,
         run_id: u32,
-        run: &Run,
+        run: RunAt<'_>,
         writer: &RunWriter,
         coverage: Coverage<'_>,
         meta: &mut RunMeta,
@@ -1732,9 +1752,8 @@ impl ChainIndex {
             && !is_root(run_id)
             && children == NONE
             && writer.forwards.load(Ordering::Relaxed) == NONE
-            && covered_only_by(coverage, worker, self.coverage_words());
+            && self.grow(RunState::read(run, coverage), worker, remaining)?;
         let (target, first) = if own_leaf {
-            self.append(run, writer, remaining)?;
             (run_id, len)
         } else {
             if !self.arena.array_fits(capacity_for(remaining.len())) {
@@ -1790,7 +1809,8 @@ impl ChainIndex {
         Ok(None)
     }
 
-    fn append(&self, run: &Run, writer: &RunWriter, blocks: &[StoredBlock]) -> Result<(), AtCap> {
+    fn append(&self, i: u32, blocks: &[StoredBlock]) -> Result<(), AtCap> {
+        let (run, writer) = self.slab.run_and_writer(i);
         let block = run.block.load(Ordering::Relaxed);
         let engine = writer.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed) as usize;
@@ -1867,7 +1887,7 @@ impl ChainIndex {
         while let Some((first, tail)) = rest.split_first() {
             let run = first.run;
             if run != GONE {
-                prefetch_read(std::ptr::from_ref(self.slab.run(run)));
+                prefetch_read(std::ptr::from_ref(&*self.slab.run(run)));
             }
             let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
                 (tail, &[][..])
@@ -1927,6 +1947,10 @@ impl ChainIndex {
             return false;
         }
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
+        let v = run.version.load(Ordering::Relaxed);
+        if hot_slot(v).is_some() && self.try_leave_hot(worker, run_id, generation, offsets) {
+            return false;
+        }
         let mut meta = writer.meta.lock();
         if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
             return false;
@@ -1948,6 +1972,7 @@ impl ChainIndex {
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, &mut meta, freed);
         }
+        self.apply_hot(run_id, coverage, None, false);
         forgot
     }
 
@@ -2098,6 +2123,7 @@ impl ChainIndex {
             }
         }
         while let Some((run_id, mut prefix)) = stack.pop() {
+            self.switch_hot(run_id, true);
             let run = self.slab.run(run_id);
             let (window, _) = run.snapshot();
             let start = run.start();
@@ -2160,6 +2186,7 @@ impl ChainIndex {
                 .map(|(_, child, _)| child)
                 .collect();
             if let [only] = children[..] {
+                let _ = (self.switch_hot(run_id, true), self.switch_hot(only, true));
                 let (child_window, _) = self.slab.run(only).snapshot();
                 let parent_words = self.slab.coverage(run_id).to_words();
                 let child_words = self.slab.coverage(only).to_words();
@@ -2195,7 +2222,7 @@ impl ChainIndex {
             arena_chunk_bytes: self.arena.chunk_bytes(),
             header_bytes: allocated
                 * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>()),
-            slab_bytes: self.slab.chunk_bytes(),
+            slab_bytes: self.slab.chunk_bytes() + self.slab.hot.get().map_or(0, |p| hot_bytes(p)),
             engine_conflicts: self.engine_conflicts.load(Ordering::Relaxed),
             cap_refusals: self.cap_refusals.load(Ordering::Relaxed),
             landing_mismatches: self.landing_mismatches.load(Ordering::Relaxed),

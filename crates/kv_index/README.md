@@ -30,7 +30,7 @@ Cache-Aware Policy / Grand Central
   88-block shared batches (`92%–98%` linear scaling).
 - **20 GiB RSS capacity:** up to `370M` live distinct blocks (`373M` fleet memberships; `1,779` /
   `7,118 TiB` equivalent 70B HBM) on long runs.
-- **Lock-free readers:** lookups take no locks, write no shared memory, and allocate
+- **Lock-free readers:** lookups take no locks, mutate no index structure, and allocate
   nothing via `score_into` using seqlock-validated, bounds-checked arena reads.
 
 ## Contents
@@ -105,8 +105,9 @@ Lookups walk from the root, compare request content hashes against each run (one
 run, not one probe per block), and AND the alive set with run coverage. Each worker scores the
 position where it drops out, applying its partial cutoff when present.
 
-- **Zero locks and zero shared writes:** readers take no locks, store to no shared memory, and
-  allocate only the result map (or nothing at all through `score_into`).
+- **Zero locks and no structural writes:** readers take no locks, allocate only the result map (or
+  nothing at all through `score_into`), and mutate no index structure—at most setting a one-time
+  relaxed hint flag on a newly promoted hot run so writers switch it to contiguous coverage.
 - **Seqlock-validated arena reads:** run headers, hash arrays, and child tables live in an arena
   addressed by integer IDs. Readers load a run's window (hash array, base, length, coverage,
   partial table, child entry) under a seqlock version re-checked after the reads, so a split,
@@ -122,6 +123,10 @@ or new child).
 
 - **Lock-free child publication:** a new child is claimed in the child table by compare-and-swap
   and published with a release store, so a new chain takes no lock on the root.
+- **Adaptive hot runs (`src/chain_index/hot.rs`):** contended runs promote to striped coverage
+  (`HOT_DIRECT`), switching to flat-combined contiguous words once a reader visits. Whole-run joins
+  and non-witness leaves skip `meta`, so `meta` alone does not freeze coverage: a version step (or
+  witness gate) followed by `drain_hot` does.
 - **Retry on split:** a walk whose plan is invalidated by a concurrent split gives up and restarts
   from the parent block.
 - **Window matching:** a run is matched by the engine hash at the end of a window, bisecting to the
@@ -170,6 +175,8 @@ the lanes assigned to it.
 - **Run slab:** `48 B` slab slot (`32 B` reader-hot `Run` header + `16 B` writer-side `RunWriter`
   in parallel arrays) plus coverage words (`1` word while `<= 64` workers are interned, expanding
   new and touched slab chunks to `max_workers.div_ceil(64)` words from worker 65).
+- **Hot-run pool:** lazily allocated `~8.6 KiB` per promoted slot (up to `~550 KiB` per index at
+  the `64`-slot cap, counted in `stats().slab_bytes`).
 - **Child tables:** one open-addressing table per branching run, allocated in the word arena.
 - **Removal map:** `12 B` compact (`16 B` wide) `ChainBlockMap` slot kept by each lane per held
   block.

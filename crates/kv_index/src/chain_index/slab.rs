@@ -31,7 +31,8 @@ pub(super) struct Window {
 
 /// Reader-hot run header, kept separate from writer locks and fields.
 pub(super) struct Run {
-    /// Generation in the high half, seqlock in the low half: odd while an update is in flight.
+    /// Generation in bits 32..64, hot tag in bits 24..32 (`HOT_MASK | HOT_DIRECT`),
+    /// and a 24-bit wrapping seqlock in bits 0..24 (odd while an update is in flight).
     pub(super) version: AtomicU64,
     pub(super) start: AtomicU32,
     pub(super) block: AtomicU32,
@@ -104,19 +105,31 @@ impl Run {
     pub(super) fn generation(&self) -> u32 {
         (self.version.load(Ordering::Relaxed) >> 32) as u32
     }
+}
 
+#[derive(Clone, Copy)]
+pub(super) struct RunAt<'a>(pub(super) &'a Run, &'a AtomicU64, pub(super) u32);
+
+impl std::ops::Deref for RunAt<'_> {
+    type Target = Run;
+    fn deref(&self) -> &Run {
+        self.0
+    }
+}
+
+impl RunAt<'_> {
     #[inline(always)]
-    fn read_stable<T>(&self, read: impl Fn() -> T) -> (T, u64) {
+    fn read_stable<T>(&self, read: impl Fn() -> T) -> (T, (u64, u64)) {
         loop {
+            let wraps = self.1.load(Ordering::Acquire);
             let before = self.version.load(Ordering::Acquire);
             if before & 1 == 1 {
                 std::hint::spin_loop();
                 continue;
             }
             let value = read();
-            fence(Ordering::Acquire);
-            if self.version.load(Ordering::Relaxed) == before {
-                return (value, before);
+            if self.confirm((before, wraps)) {
+                return (value, (before, wraps));
             }
         }
     }
@@ -124,7 +137,7 @@ impl Run {
     /// An in-place append only grows `len`, published by release after its hashes, and needs no
     /// version; every other window change goes through `begin_update`.
     #[inline]
-    pub(super) fn snapshot(&self) -> (ReadWindow, u64) {
+    pub(super) fn snapshot(&self) -> (ReadWindow, (u64, u64)) {
         self.read_stable(|| ReadWindow {
             block: self.block.load(Ordering::Relaxed),
             base: self.base.load(Ordering::Relaxed),
@@ -136,7 +149,7 @@ impl Run {
 
     /// Full window including writer-side `engine` and `forwards`, under this run's seqlock.
     #[inline]
-    pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, u64) {
+    pub(super) fn snapshot_full(&self, writer: &RunWriter) -> (Window, (u64, u64)) {
         self.read_stable(|| Window {
             block: self.block.load(Ordering::Relaxed),
             base: self.base.load(Ordering::Relaxed),
@@ -149,9 +162,9 @@ impl Run {
     }
 
     #[inline]
-    pub(super) fn confirm(&self, version: u64) -> bool {
+    pub(super) fn confirm(&self, rev: (u64, u64)) -> bool {
         fence(Ordering::Acquire);
-        self.version.load(Ordering::Relaxed) == version
+        self.version.load(Ordering::Acquire) == rev.0 && self.1.load(Ordering::Relaxed) == rev.1
     }
 
     pub(super) fn begin_update(&self) {
@@ -169,12 +182,15 @@ impl Run {
     }
 
     pub(super) fn end_update(&self) {
-        let v = self.version.load(Ordering::Relaxed);
-        let lo = v as u32;
-        let next = v
-            .wrapping_sub(u64::from(lo))
-            .wrapping_add(u64::from(lo.wrapping_add(1)));
-        self.version.store(next, Ordering::Release);
+        self.end_update_flags(0, 0);
+    }
+
+    /// Closes a seqlock step and updates bits 24..32; callers must hold `meta`.
+    pub(super) fn end_update_flags(&self, clear: u64, set: u64) {
+        let (ver, v) = (&self.version, self.version.load(Ordering::Relaxed));
+        let seq = (v + 1) & SEQ_MASK;
+        (seq == 0).then(|| self.1.fetch_add(1, Ordering::AcqRel));
+        ver.store((v & !(SEQ_MASK + clear)) + set + seq, Ordering::Release);
     }
 
     pub(super) fn reincarnate(
@@ -237,7 +253,7 @@ impl<'a> Coverage<'a> {
     }
 
     #[inline]
-    fn cell(self, index: usize) -> Option<&'a AtomicU64> {
+    pub(super) fn cell(self, index: usize) -> Option<&'a AtomicU64> {
         debug_assert!(index < self.words);
         let base = self.chunk.base.len() >> RUN_CHUNK_BITS;
         if index < base {
@@ -251,7 +267,7 @@ impl<'a> Coverage<'a> {
     }
 
     #[inline]
-    fn cell_or_make(self, index: usize) -> &'a AtomicU64 {
+    pub(super) fn cell_or_make(self, index: usize) -> &'a AtomicU64 {
         debug_assert!(index < self.words);
         let base = self.chunk.base.len() >> RUN_CHUNK_BITS;
         if index < base {
@@ -298,6 +314,8 @@ pub(super) struct RunSlab {
     pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
+    pub(super) hot: OnceLock<Box<HotPool>>,
+    pub(super) wraps: CachePadded<AtomicU64>,
 }
 
 impl RunSlab {
@@ -309,6 +327,8 @@ impl RunSlab {
             free: SegQueue::new(),
             words,
             live_words: AtomicUsize::new(0),
+            hot: OnceLock::new(),
+            wraps: CachePadded::new(AtomicU64::new(0)),
         }
     }
 
@@ -345,9 +365,10 @@ impl RunSlab {
     }
 
     #[inline]
-    pub(super) fn run(&self, id: u32) -> &Run {
+    pub(super) fn run(&self, id: u32) -> RunAt<'_> {
         let id = id as usize;
-        &self.chunk(id >> RUN_CHUNK_BITS).arrays.runs[id & (RUN_CHUNK - 1)]
+        let r = &self.chunk(id >> RUN_CHUNK_BITS).arrays.runs[id & (RUN_CHUNK - 1)];
+        RunAt(r, &self.wraps, id as u32)
     }
 
     #[inline]
@@ -357,11 +378,12 @@ impl RunSlab {
     }
 
     #[inline]
-    pub(super) fn run_and_writer(&self, id: u32) -> (&Run, &RunWriter) {
+    pub(super) fn run_and_writer(&self, id: u32) -> (RunAt<'_>, &RunWriter) {
         let id = id as usize;
         let arrays = &*self.chunk(id >> RUN_CHUNK_BITS).arrays;
         let slot = id & (RUN_CHUNK - 1);
-        (&arrays.runs[slot], &arrays.writers[slot])
+        let r = RunAt(&arrays.runs[slot], &self.wraps, id as u32);
+        (r, &arrays.writers[slot])
     }
 
     #[inline]
@@ -375,7 +397,7 @@ impl RunSlab {
     }
 
     #[inline]
-    pub(super) fn run_and_coverage(&self, id: u32) -> (&Run, Coverage<'_>) {
+    pub(super) fn run_and_coverage(&self, id: u32) -> (RunAt<'_>, Coverage<'_>) {
         let id = id as usize;
         let chunk = self.chunk(id >> RUN_CHUNK_BITS);
         let slot = id & (RUN_CHUNK - 1);
@@ -384,11 +406,12 @@ impl RunSlab {
             slot,
             words: self.words,
         };
-        (&chunk.arrays.runs[slot], coverage)
+        let r = RunAt(&chunk.arrays.runs[slot], &self.wraps, id as u32);
+        (r, coverage)
     }
 
     #[inline]
-    pub(super) fn run_writer_and_coverage(&self, id: u32) -> (&Run, &RunWriter, Coverage<'_>) {
+    pub(super) fn run_writer_and_coverage(&self, id: u32) -> (RunAt<'_>, &RunWriter, Coverage<'_>) {
         let id = id as usize;
         let chunk = self.chunk(id >> RUN_CHUNK_BITS);
         let slot = id & (RUN_CHUNK - 1);
@@ -398,7 +421,8 @@ impl RunSlab {
             slot,
             words: self.words,
         };
-        (&arrays.runs[slot], &arrays.writers[slot], coverage)
+        let r = RunAt(&arrays.runs[slot], &self.wraps, id as u32);
+        (r, &arrays.writers[slot], coverage)
     }
 
     pub(super) fn alloc(&self, start: usize, parent: u32, window: Window) -> Option<u32> {
@@ -463,6 +487,14 @@ impl RunSlab {
             })
             .sum()
     }
+
+    pub(super) fn hot_get(&self, v: u64) -> Option<&HotCoverage> {
+        hot_slot(v).and_then(|s| Some(&**self.hot.get()?.0[s].get()?))
+    }
+}
+
+pub(super) fn cov_ver(c: Coverage<'_>) -> u64 {
+    c.chunk.arrays.runs[c.slot].version.load(Ordering::Relaxed)
 }
 
 #[inline]
