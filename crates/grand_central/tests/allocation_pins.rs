@@ -1436,7 +1436,9 @@ mod in_process {
 
     #[test]
     fn publishing_with_a_routing_summary_allocates_nothing() {
-        use smg_grand_central::engine::PublishedList;
+        use smg_grand_central::engine::{FixedFacts, PublishedList};
+        #[cfg(feature = "follower")]
+        use smg_worker::registry::PoolMemberIndex;
         use smg_worker::runtime::PoolRoutingSummary;
 
         for n in [8, 64, 512] {
@@ -1444,10 +1446,45 @@ mod in_process {
                 .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
                 .collect();
             let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
-            let (list, calls) =
-                allocations_during(|| PublishedList::with_summary(workers, Some(summary)));
+            let (list, calls) = allocations_during(|| {
+                PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)))
+            });
             assert_eq!(calls, 0, "publishing {n} workers");
             assert_eq!(list.workers().len(), n);
+
+            let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+            let (stated, calls) = allocations_during(|| {
+                PublishedList::stating_with_summary(
+                    Arc::clone(&workers),
+                    facts,
+                    Some(Arc::clone(&summary)),
+                )
+            });
+            assert_eq!(calls, 0, "publishing stated {n} workers");
+            assert_eq!(stated.workers().len(), n);
+
+            #[cfg(feature = "follower")]
+            {
+                let index = PoolMemberIndex::from_workers(&workers);
+                let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+                let (indexed, calls) = allocations_during(|| {
+                    PublishedList::stating_with_summary(workers, facts, Some(summary))
+                        .with_member_index(Some(index))
+                });
+                assert_eq!(calls, 0, "publishing stated {n} workers with member index");
+                assert_eq!(indexed.workers().len(), n);
+                let (pos, pos_calls) = allocations_during(|| {
+                    indexed
+                        .member_index()
+                        .expect("member index")
+                        .position_of(indexed.workers(), &indexed.workers()[n - 1])
+                });
+                assert_eq!(pos, Some(n - 1));
+                assert_eq!(
+                    pos_calls, 0,
+                    "first position_of on {n} indexed workers allocates nothing"
+                );
+            }
         }
     }
 
@@ -2057,6 +2094,61 @@ mod in_process {
         let document = PolicySpec::pair_presets("round_robin", "round_robin");
         let engine = engine_under(document.expect("the pair presets"), "decode", None);
         assert_eq!(pairs(engine, true), 0, "a pair that holds no lease");
+    }
+
+    #[test]
+    fn a_steady_ticket_give_up_allocates_nothing_across_room_tiers() {
+        use serde_json::json;
+        use smg_grand_central::{document::Admission, engine::Unplaced};
+
+        let mut document = PolicySpec::preset("round_robin").expect("preset");
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let mut pools = Vec::new();
+        for target in [1usize, 4, 12] {
+            while pools.len() < target {
+                let idx = pools.len();
+                let model = format!("alloc-room-{idx}");
+                let list: Arc<[Arc<dyn Worker>]> =
+                    Arc::from([ready_worker(&format!("http://alloc-w{idx}:8000"), &model)]);
+                pools.push((model, list, ListCell::default()));
+            }
+            for (model, list, cell) in &pools {
+                let mut req =
+                    PlaceRequest::of(model, WorkerLists::Single(LentList::of(list, cell)));
+                req.priority = -100;
+                let filled = engine.place(&req).expect("first fills limit");
+                for round in 0..4 {
+                    let ticket = match engine.place(&req) {
+                        Err(Unplaced::Held(t)) => t,
+                        other => panic!("expected held ticket for {model}, got {other:?}"),
+                    };
+                    let ((), allocations) = allocations_during(|| {
+                        engine.give_up(ticket, ReleaseReason::Abandoned);
+                    });
+                    if round > 0 {
+                        assert_eq!(
+                            allocations, 0,
+                            "steady give_up for {model} with {target} rooms allocated"
+                        );
+                    }
+                }
+                drop(filled);
+            }
+        }
     }
 }
 

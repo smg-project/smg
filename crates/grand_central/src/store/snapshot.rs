@@ -168,11 +168,15 @@ impl GatewayVetoes<'_> {
         self.run.map(|run| PinnedRun(Arc::clone(run)))
     }
 
-    /// Read at an instant it equals what `standing_among` hands, only while the run and the list's
-    /// ids are the ones joined.
-    pub(crate) fn kept_among(self, listed: &[(WorkerId, u32)]) -> Kept {
+    /// Read at an instant it equals the subset of what `standing_among` hands that `takes` keeps,
+    /// only while the run and the list's ids are the ones joined.
+    pub(crate) fn kept_among(
+        self,
+        listed: &[(WorkerId, u32)],
+        takes: impl Fn(u32) -> bool,
+    ) -> Kept {
         let mut kept = Vec::new();
-        let handed = |ends: &VetoEnds, place| Some((place, *ends));
+        let handed = |ends: &VetoEnds, place| takes(place).then_some((place, *ends));
         let each = |(), veto| kept.push(veto);
         StandingAmong::joined(self.vetoes(), listed, handed, (), each);
         kept.sort_unstable_by_key(|&(place, _)| place);

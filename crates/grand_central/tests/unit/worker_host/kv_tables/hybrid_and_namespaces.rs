@@ -1230,7 +1230,6 @@ fn deepest_sharded_heap_avoids_rescan_on_ascending_depths() {
             maps.push(m);
         }
     }
-    let _ = overlap::take_sharded_peak_candidates();
     let (mut asked, mut kept) = (Vec::new(), Vec::new());
     overlap::deepest_sharded_within_groups(
         &idx,
@@ -1247,14 +1246,18 @@ fn deepest_sharded_heap_avoids_rescan_on_ascending_depths() {
         },
         &mut kept,
     );
-    let (peak, steps) = (
-        overlap::take_sharded_peak_candidates(),
-        overlap::take_sharded_heap_steps(),
-    );
+    let stats = overlap::take_lookup_stats();
     kept.sort_unstable();
     let want: Vec<(u32, u32)> = (960..1_024u32).map(|w| (w, w + 1)).collect();
     assert_eq!((asked, kept), (vec![], want));
-    assert!(peak <= 64 && steps < 10_000, "peak={peak} steps={steps}");
+    assert!(
+        stats.peak_buffer <= 64
+            && stats.peak_heap <= 64
+            && stats.candidate_visits == 1_024
+            && stats.heap_steps > 0
+            && stats.heap_steps < 10_000,
+        "{stats:?}"
+    );
 
     // State-capped ascending depths and cutoff ties across 8 shards.
     let (cap_idx, cap_groups) = (ShardedChainIndex::new(8, 128), GroupViews::new());
@@ -1308,9 +1311,15 @@ fn deepest_sharded_heap_avoids_rescan_on_ascending_depths() {
         },
         &mut kept,
     );
-    let steps = overlap::take_sharded_heap_steps();
+    let stats = overlap::take_lookup_stats();
     assert_eq!(asked, vec![20, 19, 18, 17]);
-    assert!(steps < 1_000, "steps={steps}");
+    assert!(
+        stats.peak_buffer <= 12
+            && stats.peak_heap <= 12
+            && stats.candidate_visits == 128
+            && stats.heap_steps < 1_000,
+        "{stats:?}"
+    );
     kept.sort_unstable();
     let mut want_cap: Vec<(u32, u32)> = (0..8u32)
         .map(|i| {
@@ -1422,4 +1431,110 @@ fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
         },
     );
     assert_eq!((ec, asked.len(), kept), (2 + 2 * 15, 1, vec![(0, 2)]));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn group_aware_tie_break_drops_read_guard_before_below() {
+    use kv_index::{ChainBlockMap, ChainIndex, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    let blks = [11u64, 22].map(|h| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    });
+    let (plain, sharded, groups) = (
+        ChainIndex::with_max_workers(16),
+        ShardedChainIndex::new(2, 128),
+        GroupViews::new(),
+    );
+    for (i, name) in ["w0", "w1"].into_iter().enumerate() {
+        let wp = plain.intern_worker(name).expect(name);
+        plain
+            .apply_stored(wp, &blks, None, &mut ChainBlockMap::new())
+            .expect("plain");
+        let ws = sharded.intern_worker_in(i, name).expect(name);
+        sharded
+            .apply_stored(ws, &blks, None, &mut ChainBlockMap::new())
+            .expect("sharded");
+    }
+
+    let _ = groups.get_or_create(9);
+    let (mut asked, mut kept) = (Vec::new(), Vec::new());
+    overlap::deepest_within_groups(
+        &plain,
+        &groups,
+        &[11, 22],
+        4,
+        &[0b11],
+        1,
+        &mut |n| {
+            asked.push(n);
+            groups.remove(9);
+            1
+        },
+        &mut kept,
+    );
+    assert_eq!(
+        (asked, kept, groups.is_empty()),
+        (vec![2], vec![(1, 2)], true)
+    );
+
+    let _ = groups.get_or_create(9);
+    let (mut s_asked, mut s_kept) = (Vec::new(), Vec::new());
+    overlap::deepest_sharded_within_groups(
+        &sharded,
+        2,
+        &groups,
+        |_| (0, false),
+        &[11, 22],
+        4,
+        &[1, 0, 1, 0],
+        1,
+        &mut |n| {
+            s_asked.push(n);
+            groups.remove(9);
+            1
+        },
+        &mut s_kept,
+    );
+    assert_eq!(
+        (s_asked, s_kept, groups.is_empty()),
+        (vec![2], vec![(128, 2)], true)
+    );
+
+    #[cfg(feature = "test-util")]
+    {
+        let _ = groups.get_or_create(9);
+        let (mut o_asked, mut o_kept) = (Vec::new(), Vec::new());
+        overlap::deepest_of_within_groups(
+            [(0, 2), (1, 2)],
+            &groups,
+            &[11, 22],
+            4,
+            &[0b11],
+            1,
+            &mut |n| {
+                o_asked.push(n);
+                groups.remove(9);
+                1
+            },
+            &mut o_kept,
+        );
+        let stats = overlap::take_lookup_stats();
+        assert_eq!(
+            (o_asked, o_kept, groups.is_empty()),
+            (vec![2], vec![(1, 2)], true)
+        );
+        assert_eq!(
+            (
+                stats.peak_buffer,
+                stats.peak_heap,
+                stats.candidate_visits,
+                stats.heap_steps,
+            ),
+            (2, 1, 4, 0)
+        );
+    }
 }

@@ -154,6 +154,8 @@ pub fn deepest_within_groups(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
+    #[cfg(all(test, feature = "controller"))]
+    let _ = take_lookup_stats();
     if groups.is_empty() {
         index.deepest_into(block_hashes, |hash| *hash, within, cap, below, kept);
         return;
@@ -166,6 +168,11 @@ pub fn deepest_within_groups(
         |worker, depth| {
             if is_set(within, worker as usize) {
                 kept.push((worker, depth));
+                #[cfg(all(test, feature = "controller"))]
+                note_stats(|s| {
+                    s.candidate_visits += 1;
+                    s.peak_buffer = s.peak_buffer.max(kept.len());
+                });
             }
         },
     );
@@ -176,12 +183,40 @@ pub fn deepest_within_groups(
 type ProbeHook = Box<dyn FnOnce(usize)>;
 
 #[cfg(all(test, feature = "controller"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LookupStats {
+    pub(crate) scans: usize,
+    pub(crate) peak_buffer: usize,
+    pub(crate) peak_heap: usize,
+    pub(crate) candidate_visits: usize,
+    pub(crate) heap_steps: usize,
+}
+
+#[cfg(all(test, feature = "controller"))]
+impl LookupStats {
+    const ZERO: Self = Self {
+        scans: 0,
+        peak_buffer: 0,
+        peak_heap: 0,
+        candidate_visits: 0,
+        heap_steps: 0,
+    };
+}
+
+#[cfg(all(test, feature = "controller"))]
 thread_local! {
     static SHARDED_SCAN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static SHARD_PROBE_HOOK: RefCell<Option<ProbeHook>> = const { RefCell::new(None) };
-    static SHARDED_PEAK_CANDIDATES: Cell<usize> = const { Cell::new(0) };
-    static SHARDED_SCANS: Cell<usize> = const { Cell::new(0) };
-    static SHARDED_HEAP_STEPS: Cell<usize> = const { Cell::new(0) };
+    static LOOKUP_STATS: Cell<LookupStats> = const { Cell::new(LookupStats::ZERO) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn note_stats(update: impl FnOnce(&mut LookupStats)) {
+    LOOKUP_STATS.with(|stats| {
+        let mut s = stats.get();
+        update(&mut s);
+        stats.set(s);
+    });
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -195,18 +230,8 @@ pub(crate) fn on_after_shard_probe(hook: impl FnOnce(usize) + 'static) {
 }
 
 #[cfg(all(test, feature = "controller"))]
-pub(crate) fn take_sharded_peak_candidates() -> usize {
-    SHARDED_PEAK_CANDIDATES.with(|peak| peak.replace(0))
-}
-
-#[cfg(all(test, feature = "controller"))]
-pub(crate) fn take_sharded_scans() -> usize {
-    SHARDED_SCANS.with(|scans| scans.replace(0))
-}
-
-#[cfg(all(test, feature = "controller"))]
-pub(crate) fn take_sharded_heap_steps() -> usize {
-    SHARDED_HEAP_STEPS.with(|steps| steps.replace(0))
+pub(crate) fn take_lookup_stats() -> LookupStats {
+    LOOKUP_STATS.with(|stats| stats.replace(LookupStats::ZERO))
 }
 
 #[cfg(feature = "controller")]
@@ -263,7 +288,10 @@ impl Top {
 
     fn push(&mut self, above: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
         #[cfg(all(test, feature = "controller"))]
-        SHARDED_HEAP_STEPS.with(|n| n.set(n.get() + 1));
+        note_stats(|s| {
+            s.candidate_visits += 1;
+            s.peak_buffer = s.peak_buffer.max(above.len());
+        });
         if d == 0 || d < self.cut {
             return;
         }
@@ -278,12 +306,15 @@ impl Top {
         self.len = i + 1;
         while i > 0 && above[(i - 1) / 2].1 > above[i].1 {
             #[cfg(all(test, feature = "controller"))]
-            SHARDED_HEAP_STEPS.with(|n| n.set(n.get() + 1));
+            note_stats(|s| s.heap_steps += 1);
             above.swap(i, (i - 1) / 2);
             i = (i - 1) / 2;
         }
         #[cfg(all(test, feature = "controller"))]
-        SHARDED_PEAK_CANDIDATES.with(|p| p.set(p.get().max(self.len)));
+        note_stats(|s| {
+            s.peak_buffer = s.peak_buffer.max(above.len());
+            s.peak_heap = s.peak_heap.max(self.len);
+        });
         if self.len == cap {
             self.cut = above[0].1;
             self.clear_ties();
@@ -294,7 +325,7 @@ impl Top {
                 above[0] = above[len];
                 while 2 * i + 1 < len {
                     #[cfg(all(test, feature = "controller"))]
-                    SHARDED_HEAP_STEPS.with(|n| n.set(n.get() + 1));
+                    note_stats(|s| s.heap_steps += 1);
                     let mut c = 2 * i + 1;
                     c += usize::from(c + 1 < len && above[c + 1].1 < above[c].1);
                     if above[i].1 <= above[c].1 {
@@ -327,6 +358,8 @@ impl Top {
                 r -= ones;
             }
         }
+        #[cfg(all(test, feature = "controller"))]
+        note_stats(|s| s.peak_buffer = s.peak_buffer.max(out.len()));
     }
 }
 
@@ -349,9 +382,7 @@ pub(crate) fn deepest_sharded_within_groups(
 ) {
     debug_assert!(words_per_shard > 0 && index.shards() <= 64);
     #[cfg(test)]
-    SHARDED_SCANS.with(|n| n.set(0));
-    #[cfg(test)]
-    SHARDED_HEAP_STEPS.with(|n| n.set(0));
+    let _ = take_lookup_stats();
     let (mut within_mask, limit) = (0u64, index.shards().min(64));
     for (s, c) in within.chunks(words_per_shard).take(limit).enumerate() {
         within_mask |= u64::from(c.iter().any(|&w| w != 0)) << s;
@@ -368,7 +399,7 @@ pub(crate) fn deepest_sharded_within_groups(
     p.clear();
     loop {
         #[cfg(test)]
-        SHARDED_SCANS.with(|n| n.set(n.get() + 1));
+        note_stats(|s| s.scans += 1);
         #[cfg(test)]
         if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
             hook();
@@ -415,8 +446,6 @@ pub(crate) fn deepest_sharded_within_groups(
     }
     let _ = PREFIXES.try_with(|list| list.set(p));
     top.finish(cap, below, kept);
-    #[cfg(test)]
-    SHARDED_PEAK_CANDIDATES.with(|p| p.set(p.get().max(kept.len())));
 }
 
 /// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
@@ -437,9 +466,16 @@ pub fn deepest_of_within_groups(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
+    #[cfg(all(test, feature = "controller"))]
+    let _ = take_lookup_stats();
     kept.clear();
     let holders = holders.into_iter();
     kept.extend(holders.filter(|&(worker, _)| is_set(within, worker as usize)));
+    #[cfg(all(test, feature = "controller"))]
+    note_stats(|s| {
+        s.candidate_visits += kept.len();
+        s.peak_buffer = s.peak_buffer.max(kept.len());
+    });
     let groups = (!groups.is_empty()).then_some(groups);
     keep_within_groups(groups, block_hashes, block_size, cap, below, kept);
 }
@@ -456,6 +492,8 @@ fn keep_within_groups(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
+    #[cfg(all(test, feature = "controller"))]
+    note_stats(|s| s.peak_buffer = s.peak_buffer.max(kept.len()));
     if cap == 0 || kept.is_empty() {
         return kept.clear();
     }
@@ -476,6 +514,7 @@ fn keep_within_groups(
         }
         top.push(kept, cap, worker, depth);
     }
+    drop(table);
     let _ = PREFIXES.try_with(|list| list.set(prefixes));
     top.finish(cap, below, kept);
 }

@@ -395,7 +395,6 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
     let mut winners: Vec<_> = (0..4u32)
         .map(|pick| {
             let (mut one, mut asked) = (Vec::new(), Vec::new());
-            let _ = overlap::take_sharded_peak_candidates();
             index.deepest_into(
                 &[11, 22, 33],
                 4,
@@ -407,14 +406,17 @@ fn multi_shard_event_index_lookup_and_reuse_stay_dense_across_shards() {
                 },
                 &mut one,
             );
+            let stats = overlap::take_lookup_stats();
             assert_eq!(
                 (
                     asked,
                     one.len(),
                     one[0].1,
-                    overlap::take_sharded_peak_candidates()
+                    stats.peak_buffer,
+                    stats.peak_heap,
+                    stats.candidate_visits
                 ),
-                (vec![4], 1, 3, 1)
+                (vec![4], 1, 3, 1, 1, 72)
             );
             one[0].0
         })
@@ -1297,7 +1299,7 @@ fn deepest_sharded_validates_partial_full_and_appearing_groups() {
             },
             move || {
                 let k = sharded_deepest(ir, gr, &[11, 22], within, 2, |_| (0, false));
-                assert_eq!((k, overlap::take_sharded_scans()), (vec![(0, 1)], 2));
+                assert_eq!((k, overlap::take_lookup_stats().scans), (vec![(0, 1)], 2));
             },
         );
     }
@@ -1352,7 +1354,7 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
                 (0, false)
             });
             let (wd, ws) = if mode == 2 { (1, 2) } else { (2, 1) };
-            let scans = overlap::take_sharded_scans();
+            let scans = overlap::take_lookup_stats().scans;
             assert_eq!(
                 (gen_calls, d, k, scans, groups.is_empty()),
                 (0, 1, vec![(first, wd)], ws, mode == 0)
@@ -1371,7 +1373,7 @@ fn single_shard_discarded_pass_never_advances_rng_when_group_view_appears() {
         },
         || {
             assert_eq!(draw1(&single, 0, &mut |_| (0, false)), (vec![(0, 1)], 1));
-            assert_eq!(overlap::take_sharded_scans(), 2);
+            assert_eq!(overlap::take_lookup_stats().scans, 2);
         },
     );
     let (both, mut g_calls) = ([1u64, 0, 1u64, 0], 0usize);
@@ -1477,7 +1479,7 @@ fn appearing_group_view_respects_16_pass_bound_on_early_and_final_passes() {
         );
         k.sort_unstable();
         assert_eq!(
-            (calls, overlap::take_sharded_scans(), a.len(), k),
+            (calls, overlap::take_lookup_stats().scans, a.len(), k),
             (32, 16, 0, want),
             "after_probe={after_probe} trig={trig} target={target}"
         );
@@ -1512,32 +1514,37 @@ fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
         .flat_map(|s| fill_shard(&full, s, 128, &[blk(11), blk(22)]))
         .collect();
     let all = [u64::MAX; 16];
-    let q_peak = |g, hs: &[u64], cap, p: &mut dyn FnMut(u32) -> u32| {
-        let _ = overlap::take_sharded_peak_candidates();
+    let st =
+        |s: overlap::LookupStats| [s.peak_buffer, s.peak_heap, s.candidate_visits, s.heap_steps];
+    let q_st = |g, hs: &[u64], cap, p: &mut dyn FnMut(u32) -> u32| {
         let res = q(&full, g, hs, &all, cap, p);
-        (res, overlap::take_sharded_peak_candidates())
+        (res, st(overlap::take_lookup_stats()))
     };
     for g in [&empty_g, &unrel_g] {
         for pick in [0u32, 127, 128, 513, 1023] {
-            let (res, peak) = q_peak(g, &[11, 22], 1, &mut |_| pick);
-            assert_eq!((res, peak), ((vec![1024], vec![(pick, 2)]), 1));
+            let want = ((vec![1024], vec![(pick, 2)]), [1, 1, 1_024, 0]);
+            assert_eq!(q_st(g, &[11, 22], 1, &mut |_| pick), want);
         }
     }
     let mut seq = [513u32, 513].into_iter();
-    let (res2, peak2) = q_peak(&empty_g, &[11, 22], 2, &mut |_| seq.next().expect("d"));
+    let want2 = (
+        (vec![1024, 1023], vec![(513, 2), (514, 2)]),
+        [2, 2, 1_024, 0],
+    );
     assert_eq!(
-        (res2, peak2),
-        ((vec![1024, 1023], vec![(513, 2), (514, 2)]), 2)
+        q_st(&empty_g, &[11, 22], 2, &mut |_| seq.next().expect("d")),
+        want2
     );
 
     let last64: Vec<(u32, u32)> = (0..64).map(|i| (1023 - i, 2)).collect();
     let asked64: Vec<u32> = (0..64).map(|i| 1024 - i).collect();
+    let s64 = [64, 64, 1_024, 62];
     for g in [&empty_g, &unrel_g] {
-        let (res, peak) = q_peak(g, &[11, 22], 64, &mut |n| n - 1);
-        assert_eq!((res, peak), ((asked64.clone(), last64.clone()), 64));
+        let w1 = ((asked64.clone(), last64.clone()), s64);
+        assert_eq!(q_st(g, &[11, 22], 64, &mut |n| n - 1), w1);
         let mut d = crate::Draw::new(77);
-        let (res, peak) = q_peak(g, &[11, 22], 64, &mut |n| draw_below(&mut d, n));
-        assert_eq!((res, peak), ((asked64.clone(), seeded_ref(77, 64)), 64));
+        let w2 = ((asked64.clone(), seeded_ref(77, 64)), s64);
+        assert_eq!(q_st(g, &[11, 22], 64, &mut |n| draw_below(&mut d, n)), w2);
     }
 
     let unsharded = kv_index::ChainIndex::with_max_workers(1_024);
@@ -1579,22 +1586,10 @@ fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
         u_ask(&[11, 22], 64, &mut |n| draw_below(&mut d, n)),
         (asked64, seeded_ref(99, 64))
     );
-    // Gateway group-aware cap-1 tie break runs in a single pass with peak 1 and no extra scans.
-    let _ = (
-        overlap::take_sharded_peak_candidates(),
-        overlap::take_sharded_heap_steps(),
-    );
-    assert_eq!(
-        u_ask(&[11, 22], 1, &mut |_| 513),
-        (vec![1024], vec![(513, 2)])
-    );
-    assert_eq!(
-        (
-            overlap::take_sharded_peak_candidates(),
-            overlap::take_sharded_heap_steps(),
-        ),
-        (1, 1_024)
-    );
+    // Unsharded group lookup buffers all 1,024 holders before `Top` visits them with heap peak 1.
+    let u1 = (vec![1024], vec![(513, 2)]);
+    assert_eq!(u_ask(&[11, 22], 1, &mut |_| 513), u1);
+    assert_eq!(st(overlap::take_lookup_stats()), [1_024, 1, 2_048, 0]);
 
     for s in [0usize, 2, 4, 6] {
         let ((id, m), (uid, um)) = (&mut maps[s * 128], &mut u_maps[s * 128]);
@@ -1605,18 +1600,19 @@ fn multi_shard_tie_selection_matches_dense_order_and_resolves_from_pass1() {
     }
     let top4 = vec![(0, 3), (256, 3), (512, 3), (768, 3)];
     for g in [&empty_g, &unrel_g] {
-        let ((a4, mut k4), peak) = q_peak(g, &[11, 22, 33], 4, &mut |_| panic!("room == 0"));
+        let ((a4, mut k4), [b4, h4, v4, _]) =
+            q_st(g, &[11, 22, 33], 4, &mut |_| panic!("room == 0"));
         k4.sort_unstable();
-        assert!(peak <= 4 && a4.is_empty() && k4 == top4);
+        assert!(b4 <= 4 && h4 <= 4 && v4 == 1_024 && a4.is_empty() && k4 == top4);
     }
     for cap in [0usize, 4] {
         let (a, mut k) = u_ask(&[11, 22, 33], cap, &mut |_| panic!("room == 0"));
         k.sort_unstable();
         assert!(a.is_empty() && k == if cap == 0 { vec![] } else { top4.clone() });
     }
-    let ((ap, mut kp), p1) = q_peak(&empty_g, &[11, 22, 33], 6, &mut |n| n - 1);
-    let ((au, mut ku), p2) = q_peak(&unrel_g, &[11, 22, 33], 6, &mut |n| n - 1);
-    assert!(p1 <= 6 && p2 <= 6);
+    let ((ap, mut kp), [b1, h1, _, _]) = q_st(&empty_g, &[11, 22, 33], 6, &mut |n| n - 1);
+    let ((au, mut ku), [b2, h2, _, _]) = q_st(&unrel_g, &[11, 22, 33], 6, &mut |n| n - 1);
+    assert!(b1 <= 6 && h1 <= 6 && b2 <= 6 && h2 <= 6);
     assert_eq!(
         (&ap, &kp[4..], &ku[4..]),
         (&vec![1020, 1019], &[(1023, 2), (1022, 2)][..], &kp[4..])

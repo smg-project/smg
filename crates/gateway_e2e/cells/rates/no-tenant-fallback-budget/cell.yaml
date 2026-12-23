@@ -1,0 +1,55 @@
+shows: Enforced per-tenant rate limits refuse excess no-tenant requests once their shared fallback budget of the parent limit's size fills, while named tenants keep their own isolated budgets.
+
+not_under:
+  - file: not-under-count-only.yaml
+    why: Under count-only mode, excess no-tenant probes pass with 200 instead of 429.
+
+gateway:
+  args: [--trust-tenant-header]
+
+workers:
+  - name: p
+    role: prefill
+  - name: d
+    role: decode
+
+script:
+  # GET /health_generate in PD mode resolves no tenant and reaches Grand
+  # Central with tenant hash 0 (no-tenant).
+  - send: { as: no-tenant, path: /health_generate, method: GET, count: 4 }
+  - send: { as: vip, count: 6, headers: { x-smg-tenant-id: vip } }
+  - send: { as: plain, count: 3, headers: { x-smg-tenant-id: plain } }
+
+expect:
+  - answers:
+      of: no-tenant
+      status: { 200: 2, 429: 2 }
+  - answers:
+      of: no-tenant
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 25, max: 30 }
+  - answers:
+      of: vip
+      status: { 200: 5, 429: 1 }
+  - answers:
+      of: plain
+      status: { 200: 2, 429: 1 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, rate_limit: "0", result: no-tenant }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, rate_limit: "0", result: passed }
+      is: 7
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, rate_limit: "0", result: refused, amount: requests }
+      is: 4
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: rpm, rate_limit: "0" }
+      is: 2
