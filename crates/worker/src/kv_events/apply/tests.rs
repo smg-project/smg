@@ -1,7 +1,7 @@
 use kv_index::{
-    compute_content_hash, compute_request_content_hashes, salt::namespaced_request_content_hashes,
-    ChainBlockMap, ChainIndex, ContentHash, GroupViews, OverlapScores, WorkerIdExhausted,
-    XXH3_SEED,
+    compute_content_hash, compute_request_content_hashes, request_prefix_hashes,
+    salt::namespaced_request_content_hashes, ChainBlockMap, ChainIndex, ContentHash, GroupViews,
+    OverlapScores, WorkerIdExhausted, XXH3_SEED,
 };
 
 use super::*;
@@ -138,7 +138,7 @@ fn a_chained_store_extends_its_parent() {
 }
 
 #[test]
-fn a_store_with_an_unknown_parent_starts_a_new_chain() {
+fn a_store_with_an_unknown_parent_is_counted_and_not_indexed() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://new-worker:8000").unwrap();
     let mut wb = WorkerIndexState::default();
@@ -149,7 +149,9 @@ fn a_store_with_an_unknown_parent_starts_a_new_chain() {
         ..Default::default()
     };
     apply_stored(&stored, w1, &indexer, &mut wb);
-    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(indexer.current_size(), 0);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 1);
 }
 
 #[test]
@@ -690,9 +692,8 @@ fn store_a_full_table(indexer: &KvIndex, worker: u32, wb: &mut WorkerIndexState<
     assert_eq!(wb.counters.cap_refused_stores, 0);
 }
 
-/// A store the index declines at a cap counts copies for the blocks the
-/// index took alone: the blocks it left out stand in no index and open no
-/// entry, under a parent the worker holds and on the retry from the root.
+/// A store the index declines at a cap or for a missing parent counts copies for placed or held
+/// blocks alone.
 #[test]
 fn a_store_the_index_declines_counts_no_copy_of_the_blocks_it_left_out() {
     let indexer = KvIndex::chain();
@@ -707,16 +708,30 @@ fn a_store_the_index_declines_counts_no_copy_of_the_blocks_it_left_out() {
     assert_eq!(wb.counters.cap_refused_blocks, 1);
     assert_eq!(wb.copies.len(), 0);
 
-    let mut orphan = child(CHILDREN + 1);
-    orphan.blocks.insert(0, block(1, &TOKENS));
-    orphan.parent_block_hash = Some(-1);
-    orphan.tier = Some(KvCacheTier::Host as i32);
-    apply_stored(&orphan, w1, &indexer, &mut wb);
+    let mut root_over = child(CHILDREN + 1);
+    root_over.blocks.insert(0, block(1, &TOKENS));
+    root_over.parent_block_hash = None;
+    root_over.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&root_over, w1, &indexer, &mut wb);
     assert_eq!(wb.counters.cap_refused_blocks, 2);
     assert_eq!(wb.copies.len(), 1);
     assert_eq!(
         wb.copies[&SequenceHash::from(1i64)],
         Copies { device: 1, host: 1 }
+    );
+
+    let mut orphan = child(CHILDREN + 2);
+    orphan.blocks.insert(0, block(1, &TOKENS));
+    orphan.parent_block_hash = Some(-1);
+    orphan.tier = Some(KvCacheTier::Host as i32);
+    apply_stored(&orphan, w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_blocks, 2);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 2);
+    assert_eq!(wb.copies.len(), 1);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(1i64)],
+        Copies { device: 1, host: 2 }
     );
 
     let mut from_host = removed_event(child_hash(CHILDREN + 1));
@@ -737,7 +752,7 @@ fn a_block_the_worker_holds_keeps_the_copy_a_declined_store_announces() {
     let held = block(HELD, &[7, 7, 7, 7]);
     let early = KvBlocksStored {
         blocks: vec![held.clone()],
-        parent_block_hash: Some(child_hash(CHILDREN)),
+        parent_block_hash: None,
         ..Default::default()
     };
     apply_stored(&early, w1, &indexer, &mut wb);
@@ -1549,4 +1564,869 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
             "only the live batch should observe smg_kv_event_lag_seconds"
         );
     });
+}
+
+fn main_store_in(group: u32, hash: i64, tokens: &[u32]) -> KvCacheEvent {
+    let mut stored = stored_event(hash, tokens);
+    stored.group_idx = Some(group);
+    stored.kv_cache_spec_kind = Some("full_attention".to_string());
+    store_event(stored)
+}
+
+fn kindless_store(group: u32, hash: i64, tokens: &[u32]) -> KvCacheEvent {
+    let mut stored = stored_event(hash, tokens);
+    stored.group_idx = Some(group);
+    store_event(stored)
+}
+
+#[test]
+fn groups_shown_uses_inline_u64_bitmasks_below_64() {
+    assert_eq!(size_of::<GroupsShown>(), 32);
+
+    let mut shown = GroupsShown::default();
+    for group in [0, 1, 15, 16, 17, 63, 64, u32::MAX - 1] {
+        assert!(!shown.knows_group(group));
+        assert!(!shown.is_main_signal(group));
+    }
+    assert!(shown.overflow.is_none());
+
+    shown.unshow_group(0);
+    assert_eq!(shown, GroupsShown::default());
+
+    for group in 0..64 {
+        shown.show_group(group);
+        shown.show_group(group);
+        assert!(shown.knows_group(group));
+    }
+    assert!(shown.overflow.is_none());
+    assert!(!shown.knows_group(64));
+    assert!(!shown.knows_group(u32::MAX - 1));
+    assert!(shown.overflow.is_none());
+
+    shown.unshow_group(0);
+    shown.unshow_group(63);
+    assert!(!shown.knows_group(0));
+    assert!(!shown.knows_group(63));
+    assert!(shown.knows_group(1));
+    assert!(shown.knows_group(62));
+
+    let mut signals = GroupsShown::default();
+    for group in 0..64 {
+        signals.main_signal(group);
+        signals.main_signal(group);
+        assert!(signals.is_main_signal(group));
+    }
+    assert!(signals.overflow.is_none());
+    assert!(!signals.is_main_signal(64));
+    assert!(!signals.is_main_signal(u32::MAX - 1));
+    assert_eq!(signals.main_group_shown(), Some((0, 64)));
+    assert!(signals.overflow.is_none());
+    for group in 0..64 {
+        assert!(signals.knows_group(group));
+        assert!(!signals.is_main_signal(group));
+    }
+}
+
+#[test]
+fn groups_shown_boundary_indices_and_canonical_overflow_cleanup() {
+    let mut expected_main_only = GroupsShown::default();
+    assert_eq!(
+        expected_main_only.admit(Some("full_attention"), None, true, None, None),
+        Admission::Main
+    );
+
+    for group in [0, 1, 15, 16, 17, 63, 64, u32::MAX - 1] {
+        let mut shown = GroupsShown::default();
+        assert_eq!(
+            shown.admit(Some("mamba"), Some(group), false, None, None),
+            Admission::Group(group)
+        );
+        assert!(shown.knows_group(group));
+        assert!(!shown.knows_group(u32::from(group == 0)));
+        assert_eq!(shown.overflow.is_some(), group >= 64);
+
+        assert_eq!(
+            shown.admit(Some("full_attention"), Some(group), true, None, None),
+            Admission::Main
+        );
+        assert!(!shown.knows_group(group));
+        assert!(shown.overflow.is_none());
+        assert_eq!(shown, expected_main_only);
+    }
+
+    let mut multi = GroupsShown::default();
+    multi.unshow_group(99);
+    assert!(multi.overflow.is_none());
+    multi.show_group(64);
+    multi.show_group(65);
+    multi.unshow_group(64);
+    assert!(multi.overflow.is_some());
+    assert!(!multi.knows_group(64));
+    assert!(multi.knows_group(65));
+    multi.unshow_group(65);
+    assert!(multi.overflow.is_none());
+    assert_eq!(multi, GroupsShown::default());
+
+    let mut mixed = GroupsShown::default();
+    mixed.show_group(64);
+    mixed.main_signal(65);
+    mixed.unshow_group(64);
+    assert!(mixed.overflow.is_some());
+    assert!(!mixed.knows_group(64));
+    assert!(mixed.is_main_signal(65));
+}
+
+#[test]
+fn groups_shown_tracks_exact_first_signal_and_count_across_inline_and_overflow() {
+    let mut inline_first = GroupsShown::default();
+    inline_first.show_group(5);
+    inline_first.main_signal(5);
+    inline_first.main_signal(64);
+    inline_first.main_signal(u32::MAX - 1);
+    assert_eq!(inline_first.main_group_shown(), Some((5, 3)));
+    assert!(inline_first.knows_group(5));
+    assert!(inline_first.knows_group(64));
+    assert!(inline_first.knows_group(u32::MAX - 1));
+    assert!(!inline_first.is_main_signal(5));
+    assert!(!inline_first.is_main_signal(64));
+    assert!(!inline_first.is_main_signal(u32::MAX - 1));
+
+    let mut direct = GroupsShown::default();
+    direct.admit(Some("full_attention"), None, true, None, None);
+    direct.show_group(5);
+    direct.show_group(64);
+    direct.show_group(u32::MAX - 1);
+    assert_eq!(inline_first, direct);
+
+    let mut overflow_first = GroupsShown::default();
+    overflow_first.main_signal(64);
+    overflow_first.main_signal(5);
+    overflow_first.main_signal(200);
+    assert_eq!(overflow_first.main_group_shown(), Some((64, 3)));
+
+    let mut non_main_overflow_only = GroupsShown::default();
+    non_main_overflow_only.show_group(70);
+    non_main_overflow_only.main_signal(5);
+    assert_eq!(non_main_overflow_only.main_group_shown(), Some((5, 1)));
+    assert!(non_main_overflow_only.knows_group(5));
+    assert!(non_main_overflow_only.knows_group(70));
+
+    let mut zero_first = GroupsShown::default();
+    zero_first.main_signal(0);
+    zero_first.main_signal(5);
+    zero_first.main_signal(64);
+    assert_eq!(zero_first.main_group_shown(), Some((0, 3)));
+
+    let mut overflow_only = GroupsShown::default();
+    overflow_only.main_signal(64);
+    assert_eq!(overflow_only.main_group_shown(), Some((64, 1)));
+
+    let mut already_shown = GroupsShown::default();
+    already_shown.admit(Some("sliding_window"), Some(5), true, None, None);
+    already_shown.admit(Some("full_attention"), Some(1), true, None, None);
+    assert_eq!(already_shown.main_group_shown(), None);
+    assert!(already_shown.is_main_signal(5));
+}
+
+#[test]
+fn overflow_main_transition_and_fallback_restart_stay_exact() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let overflow_windows: Vec<KvCacheEvent> = (64..=79)
+        .map(|group| window_only_store(group, i64::from(group), None, &[group, 20, 30, 40]))
+        .collect();
+    apply_events(&overflow_windows, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 16);
+    assert!(!wb.shown.main_shown);
+
+    apply_events(&[main_store_in(200, 1000, &SECOND)], w1, &indexer, &mut wb);
+    assert!(wb.shown.main_shown);
+    assert_eq!(wb.counters.main_signal_dropped, 16);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!wb.shown.knows_group(200));
+    for group in 64..=79 {
+        assert!(wb.shown.knows_group(group));
+        assert!(!wb.shown.is_main_signal(group));
+    }
+    apply_events(&[removal_in(64, 1000)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(wb.counters.group_removals, 1);
+    apply_events(&[removal_in(200, 1000)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    let mut fallback: Vec<KvCacheEvent> = (64..=79)
+        .map(|group| kindless_store(group, i64::from(group), &[group, 20, 30, 40]))
+        .collect();
+    fallback.push(window_only_store(80, 80, None, &SECOND));
+    apply_events(&fallback, w2, &indexer, &mut wb2);
+    assert_eq!(indexer.current_size(), 17);
+    assert!(wb2.shown.is_main_signal(80));
+
+    apply_events(&[main_store_in(0, 1000, &THIRD)], w2, &indexer, &mut wb2);
+    assert!(wb2.shown.main_shown);
+    assert_eq!(wb2.counters.main_signal_dropped, 17);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(wb2.shown.knows_group(80));
+    apply_events(&[removal_in(80, 1000)], w2, &indexer, &mut wb2);
+    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(wb2.counters.group_removals, 1);
+}
+
+#[test]
+fn promoting_a_preseeded_group_preserves_copies_and_drops_tokenless_stores() {
+    let one = compute_request_content_hashes(&TOKENS, 4);
+    for group in [1u32, 64u32] {
+        let indexer = KvIndex::chain();
+        let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(
+            &[
+                main_store_in(0, 1, &TOKENS),
+                group_store(group, Some("mamba"), None, &[99]),
+            ],
+            w1,
+            &indexer,
+            &mut wb,
+        );
+        apply_events(
+            &[
+                kindless_store(group, 1, &TOKENS),
+                main_store_in(group, 8, &SECOND),
+            ],
+            w1,
+            &indexer,
+            &mut wb,
+        );
+        assert!(!wb.shown.knows_group(group));
+        assert_eq!(wb.counters.duplicate_copies, 1);
+        assert_eq!(indexer.current_size(), 2);
+
+        apply_events(&[removal_in(group, 1)], w1, &indexer, &mut wb);
+        assert!(routable(&indexer, w1, &one));
+        assert_eq!(indexer.current_size(), 2);
+
+        apply_events(&[removal_in(0, 1)], w1, &indexer, &mut wb);
+        assert!(!routable(&indexer, w1, &one));
+        assert_eq!(indexer.current_size(), 1);
+    }
+
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    apply_events(
+        &[
+            main_store_in(0, 1, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("the view");
+    assert_eq!(view.retained_blocks(), 1);
+
+    apply_events(
+        &[
+            group_store(1, None, None, &[8]),
+            removal_in(1, 8),
+            main_store_in(1, 8, &SECOND),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert!(!wb.shown.knows_group(1));
+    assert_eq!(wb.counters.tokenless_stores, 1);
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(view.retained_blocks(), 1);
+}
+
+#[test]
+fn overflow_kindless_duplicate_survives_rewritten_removal() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let one = compute_request_content_hashes(&TOKENS, 4);
+
+    let mut setup = vec![main_store_in(0, 1, &TOKENS)];
+    for group in 64..=79 {
+        setup.push(group_store(
+            group,
+            Some("mamba"),
+            None,
+            &[100 + i64::from(group)],
+        ));
+    }
+    apply_events(&setup, w1, &indexer, &mut wb);
+
+    apply_events(&[kindless_store(80, 1, &TOKENS)], w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.duplicate_copies, 1);
+    apply_events(
+        &[group_store(80, Some("sliding_window"), Some(64), &[2])],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert!(wb.shown.knows_group(80));
+
+    apply_events(&[remove_event(removed_event(1))], w1, &indexer, &mut wb);
+    assert!(routable(&indexer, w1, &one));
+    assert_eq!(indexer.current_size(), 1);
+
+    apply_events(&[removal_in(0, 1)], w1, &indexer, &mut wb);
+    assert!(!routable(&indexer, w1, &one));
+    assert_eq!(indexer.current_size(), 0);
+    assert!(wb.copies.is_empty());
+}
+
+#[test]
+fn overflow_signals_and_main_groups_stay_isolated_across_many_ids() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let signal_ids: Vec<u32> = (64..=69).chain(99..=103).collect();
+    let signal_stores: Vec<KvCacheEvent> = signal_ids
+        .iter()
+        .map(|&group| window_only_store(group, i64::from(group), None, &[group, 20, 30, 40]))
+        .collect();
+    apply_events(&signal_stores, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), signal_ids.len());
+    for &group in &signal_ids {
+        assert!(wb.shown.is_main_signal(group));
+    }
+    assert!(!wb.shown.is_main_signal(80));
+    let signal_removals: Vec<KvCacheEvent> = signal_ids
+        .iter()
+        .map(|&group| removal_in(group, i64::from(group)))
+        .collect();
+    apply_events(&signal_removals, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+    assert_eq!(wb.counters.window_only_removals, signal_ids.len() as u64);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    let mut pinned = vec![
+        main_store_in(200, 8, &TOKENS),
+        main_store_in(200, 10, &SECOND),
+    ];
+    for group in 201..=220 {
+        pinned.push(group_store(
+            group,
+            Some("sliding_window"),
+            Some(64),
+            &[i64::from(group)],
+        ));
+    }
+    apply_events(&pinned, w2, &indexer, &mut wb2);
+    assert!(!wb2.shown.knows_group(200));
+    for group in 201..=220 {
+        assert!(wb2.shown.knows_group(group));
+    }
+    let non_main_removals: Vec<KvCacheEvent> =
+        (201..=220).map(|group| removal_in(group, 8)).collect();
+    apply_events(&non_main_removals, w2, &indexer, &mut wb2);
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(wb2.counters.group_removals, 20);
+    apply_events(
+        &[removal_in(200, 8), removal_in(200, 10)],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(indexer.current_size(), 0);
+
+    let w3 = indexer.intern_worker("http://w3:8000").unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    let six_signals: Vec<KvCacheEvent> = (64..=69)
+        .map(|group| window_only_store(group, i64::from(group), None, &[group, 20, 30, 40]))
+        .collect();
+    apply_events(&six_signals, w3, &indexer, &mut wb3);
+    apply_events(
+        &[
+            group_store(64, Some("sliding_window"), Some(64), &[10]),
+            main_store_in(200, 10, &SECOND),
+        ],
+        w3,
+        &indexer,
+        &mut wb3,
+    );
+    assert!(wb3.shown.main_shown);
+    assert_eq!(wb3.counters.main_signal_dropped, 6);
+    assert_eq!(indexer.current_size(), 1);
+    for group in 64..=69 {
+        assert!(wb3.shown.knows_group(group));
+        assert!(!wb3.shown.is_main_signal(group));
+    }
+    apply_events(&[removal_in(64, 10)], w3, &indexer, &mut wb3);
+    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(wb3.counters.group_removals, 1);
+    apply_events(&[removal_in(200, 10)], w3, &indexer, &mut wb3);
+    assert_eq!(indexer.current_size(), 0);
+}
+
+#[test]
+fn narrow_descendants_of_dropped_parent_are_not_rerooted() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let second_root = compute_request_content_hashes(&SECOND, 4);
+    let third_root = compute_request_content_hashes(&THIRD, 4);
+
+    apply_stored(&stored_event(10, &TOKENS), w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+
+    let child = KvBlocksStored {
+        parent_block_hash: Some(11),
+        ..stored_event(12, &SECOND)
+    };
+    apply_stored(&child, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!routable(&indexer, w1, &second_root));
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 1);
+
+    let grandchild = KvBlocksStored {
+        parent_block_hash: Some(12),
+        ..stored_event(13, &THIRD)
+    };
+    apply_stored(&grandchild, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!routable(&indexer, w1, &third_root));
+    assert_eq!(wb.counters.parentless_stores, 2);
+    assert_eq!(wb.counters.parentless_blocks, 2);
+
+    let sibling = KvBlocksStored {
+        parent_block_hash: Some(10),
+        ..stored_event(14, &THIRD)
+    };
+    apply_stored(&sibling, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    let chained: Vec<u32> = TOKENS.iter().chain(THIRD.iter()).copied().collect();
+    assert_eq!(
+        overlap(&indexer, w1, &compute_request_content_hashes(&chained, 4)),
+        2
+    );
+    assert!(!routable(&indexer, w1, &third_root));
+}
+
+#[test]
+fn parentless_store_on_cold_worker_is_not_rerooted_and_root_chains_work() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer
+        .intern_worker("http://cold:8000")
+        .expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let second_root = compute_request_content_hashes(&SECOND, 4);
+    let third_root = compute_request_content_hashes(&THIRD, 4);
+
+    let child = KvBlocksStored {
+        parent_block_hash: Some(10),
+        ..stored_event(11, &SECOND)
+    };
+    apply_stored(&child, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+    assert!(!routable(&indexer, w1, &second_root));
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 1);
+
+    let grandchild = KvBlocksStored {
+        parent_block_hash: Some(11),
+        ..stored_event(12, &THIRD)
+    };
+    apply_stored(&grandchild, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+    assert!(!routable(&indexer, w1, &third_root));
+    assert_eq!(wb.counters.parentless_stores, 2);
+    assert_eq!(wb.counters.parentless_blocks, 2);
+
+    apply_stored(&stored_event(20, &TOKENS), w1, &indexer, &mut wb);
+    let next = KvBlocksStored {
+        parent_block_hash: Some(20),
+        ..stored_event(21, &SECOND)
+    };
+    apply_stored(&next, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    let full: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    assert_eq!(
+        overlap(&indexer, w1, &compute_request_content_hashes(&full, 4)),
+        2
+    );
+    assert_eq!(wb.counters.parentless_stores, 2);
+}
+
+#[test]
+fn parentless_store_counts_held_copies_keeps_group_view_and_reattaches_later() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer
+        .intern_worker("http://hybrid:8000")
+        .expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let second_root = compute_request_content_hashes(&SECOND, 4);
+
+    let mut root_main = stored_event(1, &TOKENS);
+    root_main.group_idx = Some(0);
+    root_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(
+        &[
+            store_event(root_main),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("hybrid group view");
+    assert!(view.is_complete());
+    assert_eq!(view.named_blocks(), 1);
+
+    let orphan_host = KvBlocksStored {
+        blocks: vec![block(1, &TOKENS), block(2, &SECOND)],
+        parent_block_hash: Some(999),
+        tier: Some(KvCacheTier::Host as i32),
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        ..Default::default()
+    };
+    apply_events(&[store_event(orphan_host)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!routable(&indexer, w1, &second_root));
+    assert_eq!(wb.copies.len(), 1);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(1i64)],
+        Copies { device: 1, host: 1 }
+    );
+    assert_eq!(wb.counters.duplicate_copies, 0);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 2);
+    assert!(view.is_complete());
+    assert_eq!(view.named_blocks(), 1);
+
+    let reattached = KvBlocksStored {
+        blocks: vec![block(1, &TOKENS), block(2, &SECOND)],
+        parent_block_hash: None,
+        group_idx: Some(0),
+        kv_cache_spec_kind: Some("full_attention".to_string()),
+        ..Default::default()
+    };
+    apply_events(&[store_event(reattached)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    let full: Vec<u32> = TOKENS.iter().chain(SECOND.iter()).copied().collect();
+    assert_eq!(
+        overlap(&indexer, w1, &compute_request_content_hashes(&full, 4)),
+        2
+    );
+    assert!(!routable(&indexer, w1, &second_root));
+
+    let mut host_removal = removal_in(0, 1);
+    if let Some(kv_cache_event::Data::Removed(removed)) = &mut host_removal.data {
+        removed.tier = Some(KvCacheTier::Host as i32);
+    }
+    apply_events(
+        &[removal_in(0, 1), removal_in(0, 1), removal_in(0, 2)],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(
+        wb.copies[&SequenceHash::from(1i64)],
+        Copies { device: 0, host: 1 }
+    );
+    apply_events(&[host_removal], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+    assert!(wb.copies.is_empty());
+}
+
+#[test]
+fn missing_parent_store_counts_duplicate_copy_of_still_held_block() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let third_root = compute_request_content_hashes(&THIRD, 4);
+    let full: Vec<u32> = TOKENS
+        .iter()
+        .chain(SECOND.iter())
+        .chain(THIRD.iter())
+        .copied()
+        .collect();
+    let full_hashes = compute_request_content_hashes(&full, 4);
+
+    apply_stored(&stored_event(1, &TOKENS), w1, &indexer, &mut wb);
+    let block_b = KvBlocksStored {
+        parent_block_hash: Some(1),
+        ..stored_event(2, &SECOND)
+    };
+    apply_stored(&block_b, w1, &indexer, &mut wb);
+    let block_c = KvBlocksStored {
+        parent_block_hash: Some(2),
+        ..stored_event(3, &THIRD)
+    };
+    apply_stored(&block_c, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 3);
+    assert_eq!(overlap(&indexer, w1, &full_hashes), 3);
+
+    apply_removed(&removed_event(2), w1, &indexer, &mut wb);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(2i64)));
+    assert!(wb.blocks.contains_key(SequenceHash::from(3i64)));
+
+    apply_stored(&block_c, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 2);
+    assert!(!routable(&indexer, w1, &third_root));
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 1);
+    assert_eq!(
+        wb.copies.get(&SequenceHash::from(3i64)).copied(),
+        Some(Copies { device: 2, host: 0 })
+    );
+    assert_eq!(wb.counters.duplicate_copies, 1);
+
+    apply_stored(&block_b, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 3);
+    assert_eq!(overlap(&indexer, w1, &full_hashes), 3);
+
+    apply_removed(&removed_event(3), w1, &indexer, &mut wb);
+    assert!(wb.blocks.contains_key(SequenceHash::from(3i64)));
+    assert_eq!(indexer.current_size(), 3);
+    assert_eq!(overlap(&indexer, w1, &full_hashes), 3);
+    assert_eq!(
+        wb.copies.get(&SequenceHash::from(3i64)).copied(),
+        Some(Copies { device: 1, host: 0 })
+    );
+
+    apply_removed(&removed_event(3), w1, &indexer, &mut wb);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(3i64)));
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(overlap(&indexer, w1, &full_hashes), 2);
+    assert!(wb.copies.is_empty());
+}
+
+#[test]
+fn stale_parent_error_from_index_is_not_rerooted_and_counts_held_copies() {
+    use std::cell::Cell;
+
+    struct StaleIndex {
+        calls: Cell<usize>,
+        groups: GroupViews,
+    }
+
+    impl BlockIndex for StaleIndex {
+        type Held = Marks;
+
+        fn apply_stored(
+            &self,
+            _: u32,
+            _: &[StoredBlock],
+            parent: Option<SequenceHash>,
+            held: &mut Marks,
+        ) -> Result<(), ApplyError> {
+            self.calls.set(self.calls.get() + 1);
+            if let Some(parent) = parent {
+                held.0.retain(|&mark| SequenceHash::from(mark) != parent);
+                Err(ApplyError::ParentBlockNotFound)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn apply_removed(&self, _: u32, _: &[SequenceHash], _: &mut Marks) {}
+
+        fn apply_cleared(&self, _: u32, _: &mut Marks) {}
+
+        fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+            self.groups.get_or_create(worker)
+        }
+    }
+
+    let indexer = StaleIndex {
+        calls: Cell::new(0),
+        groups: GroupViews::new(),
+    };
+    let mut wb = WorkerIndexState {
+        blocks: Marks(vec![1, 3]),
+        ..Default::default()
+    };
+    let stored = KvBlocksStored {
+        blocks: vec![block(1, &TOKENS), block(3, &THIRD), block(2, &SECOND)],
+        parent_block_hash: Some(1),
+        tier: Some(KvCacheTier::Host as i32),
+        ..Default::default()
+    };
+    apply_stored(&stored, 0, &indexer, &mut wb);
+    assert_eq!(indexer.calls.get(), 1);
+    assert_eq!(wb.copies.len(), 1);
+    assert_eq!(
+        wb.copies.get(&SequenceHash::from(3i64)).copied(),
+        Some(Copies { device: 1, host: 1 })
+    );
+    assert_eq!(wb.counters.duplicate_copies, 0);
+    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(wb.counters.parentless_blocks, 3);
+}
+
+struct EmptyingCapIndex {
+    inner: KvIndex,
+    empty_next: std::cell::Cell<bool>,
+}
+
+impl BlockIndex for EmptyingCapIndex {
+    type Held = ChainBlockMap;
+
+    fn apply_stored(
+        &self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        held: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        if self.empty_next.replace(false) {
+            self.inner.apply_cleared(worker, held);
+            return Err(ApplyError::ArenaCapReached { placed: 0 });
+        }
+        self.inner.apply_stored(worker, blocks, parent, held)
+    }
+
+    fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], held: &mut ChainBlockMap) {
+        self.inner.apply_removed(worker, hashes, held);
+    }
+
+    fn apply_cleared(&self, worker: u32, held: &mut ChainBlockMap) {
+        self.inner.apply_cleared(worker, held);
+    }
+
+    fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+        BlockIndex::groups(&self.inner, worker)
+    }
+}
+
+#[test]
+fn cap_refusal_that_empties_worker_map_clears_copies_and_restarts_groups() {
+    use std::cell::Cell;
+
+    let indexer = EmptyingCapIndex {
+        inner: KvIndex::chain(),
+        empty_next: Cell::new(false),
+    };
+    let w1 = indexer
+        .inner
+        .intern_worker("http://cap-empty:8000")
+        .expect("worker id");
+    let mut wb = WorkerIndexState::default();
+    let tokens_content = compute_request_content_hashes(&TOKENS, 4);
+    let tokens_prefixes = request_prefix_hashes(&tokens_content);
+
+    let mut root_main = stored_event(1, &TOKENS);
+    root_main.group_idx = Some(0);
+    root_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(
+        &[
+            store_event(root_main.clone()),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("hybrid group view");
+    assert_eq!(indexer.inner.current_size(), 1);
+    assert!(wb.blocks.contains_key(SequenceHash::from(1i64)));
+    assert_eq!(view.named_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    let initial = overlap(&indexer.inner, w1, &tokens_content);
+    assert_eq!(initial, 1);
+    assert_eq!(view.cap(&tokens_prefixes, initial, 4).depth, 1);
+    assert_eq!(wb.block_of_record(), Some(4));
+    assert!(wb.copies.is_empty());
+
+    apply_events(&[store_event(root_main.clone())], w1, &indexer, &mut wb);
+    assert_eq!(
+        wb.copies.get(&SequenceHash::from(1i64)),
+        Some(&Copies { device: 2, host: 0 })
+    );
+
+    indexer.empty_next.set(true);
+    let mut refused_host = root_main.clone();
+    refused_host.tier = Some(KvCacheTier::Host as i32);
+    apply_events(&[store_event(refused_host)], w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.cap_refused_stores, 1);
+    assert_eq!(wb.counters.cap_refused_blocks, 1);
+    assert_eq!(wb.blocks.len(), 0);
+    assert_eq!(wb.copies.len(), 0);
+    assert_eq!(view.named_blocks(), 0);
+    assert_eq!(view.retained_blocks(), 0);
+    assert_eq!(view.pending_blocks(), 1);
+    assert!(view.is_complete());
+    assert_eq!(wb.block_of_record(), Some(4));
+
+    apply_events(&[store_event(root_main)], w1, &indexer, &mut wb);
+    assert!(wb.blocks.contains_key(SequenceHash::from(1i64)));
+    assert_eq!(indexer.inner.current_size(), 1);
+    assert!(wb.copies.is_empty());
+    assert_eq!(view.named_blocks(), 1);
+    assert_eq!(view.retained_blocks(), 1);
+    assert_eq!(view.pending_blocks(), 0);
+    let restored = overlap(&indexer.inner, w1, &tokens_content);
+    assert_eq!(restored, 1);
+    assert_eq!(view.cap(&tokens_prefixes, restored, 4).depth, 1);
+
+    apply_events(&[removal_in(0, 1)], w1, &indexer, &mut wb);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1i64)));
+    assert_eq!(indexer.inner.current_size(), 0);
+    assert!(wb.copies.is_empty());
+    assert_eq!(wb.counters.unknown_copy, 0);
+}
+
+#[test]
+fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_full() {
+    use std::cell::Cell;
+
+    let indexer = EmptyingCapIndex {
+        inner: KvIndex::chain(),
+        empty_next: Cell::new(false),
+    };
+    let w1 = indexer
+        .inner
+        .intern_worker("http://cap-empty-full-pending:8000")
+        .expect("worker id");
+    let mut wb = WorkerIndexState::default();
+
+    let mut root_main = stored_event(1, &TOKENS);
+    root_main.group_idx = Some(0);
+    root_main.kv_cache_spec_kind = Some("full_attention".to_string());
+    apply_events(
+        &[
+            store_event(root_main.clone()),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("hybrid group view");
+    assert_eq!(wb.counters.group_dropped, 0);
+    assert_eq!(view.dropped_blocks(), 0);
+
+    // Fill the group view's pending queue to PENDING_CAP (1 << 20) with unrelated hashes so
+    // view.restarted() must drop block 1 when emptying the worker map.
+    let pending_cap = 1usize << 20;
+    let filler: Vec<SequenceHash> = (10_000..10_000 + pending_cap as u64)
+        .map(SequenceHash)
+        .collect();
+    assert_eq!(view.waiting(1u16 << 1, &filler), pending_cap);
+    assert_eq!(view.pending_blocks(), pending_cap);
+    assert_eq!(view.dropped_blocks(), 0);
+
+    indexer.empty_next.set(true);
+    let mut refused_host = root_main;
+    refused_host.tier = Some(KvCacheTier::Host as i32);
+    apply_events(&[store_event(refused_host)], w1, &indexer, &mut wb);
+
+    assert_eq!(wb.blocks.len(), 0);
+    assert_eq!(view.dropped_blocks(), 1);
+    assert_eq!(
+        wb.counters.group_dropped, 1,
+        "cap-emptied restart must refresh counters.group_dropped immediately"
+    );
 }
