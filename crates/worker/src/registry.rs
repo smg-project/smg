@@ -2617,10 +2617,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // Compared behind the gate: an atomic batch can take back the cards that this call matches.
         let _drain = DrainPromotionsGuard::new(self);
         #[cfg(test)]
-        {
-            let pause = self.transition_test_hooks.lock().before_refresh_gate.take();
-            Self::pause_hook(pause);
-        }
+        self.pause_at_hook(|h| &mut h.before_refresh_gate);
         let _write = self.atomic_gate.enter_write();
         if worker.models() == models {
             let publication = self.global_routing_update.lock();
