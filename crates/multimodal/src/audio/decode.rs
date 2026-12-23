@@ -440,6 +440,7 @@ thread_local! {
     static DIRECT_WAV_DEADLINE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_WAV_EXPIRE_ON_CHECK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DIRECT_WAV_RESERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PCM16_STEREO_AVX2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn check_direct_wav_deadline(started: Instant, timeout: Duration) -> Result<(), TransformError> {
@@ -638,11 +639,11 @@ fn decode_pcm16_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
     );
 }
 
-#[cfg_attr(
-    target_arch = "x86_64",
-    multiversion::multiversion(targets("x86_64+avx2"))
-)]
-fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+const PCM16_STEREO_STAGE_VECS: usize = 4;
+
+#[inline(always)]
+fn decode_pcm16_stereo_chunk_scalar(data: &[u8], out: &mut Vec<f32>) {
     // Exact power-of-two scale: `(i16 * 2^-15 + i16 * 2^-15) * 0.5 == (i32(l) + i32(r)) * 2^-16`.
     const STEREO_SCALE: f32 = 1.0 / 65536.0;
     out.extend(data.as_chunks::<4>().0.iter().map(|quad| {
@@ -650,6 +651,75 @@ fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
         let r = i16::from_le_bytes([quad[2], quad[3]]);
         (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
     }));
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        multiversion::target::match_target! {
+            "x86_64+avx2" => decode_pcm16_stereo_chunk_avx2(data, out),
+            _ => decode_pcm16_stereo_chunk_scalar(data, out),
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        decode_pcm16_stereo_chunk_scalar(data, out);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn decode_pcm16_stereo_chunk_avx2(data: &[u8], out: &mut Vec<f32>) {
+    use core::arch::x86_64::{
+        __m256i, _mm256_cvtepi32_ps, _mm256_madd_epi16, _mm256_mul_ps, _mm256_set1_epi16,
+        _mm256_set1_ps,
+    };
+
+    #[cfg(test)]
+    PCM16_STEREO_AVX2_CALLS.with(|c| c.set(c.get() + 1));
+
+    const STEREO_SCALE: f32 = 1.0 / 65536.0;
+    let ones = _mm256_set1_epi16(1);
+    let scale = _mm256_set1_ps(STEREO_SCALE);
+
+    // Stage 32-frame blocks (`4 x 8` f32) on the stack so `extend_from_slice` stores directly
+    // into `out` without zero-filling output memory.
+    let (vecs, tail) = data.as_chunks::<32>();
+    let (full, rem) = vecs.as_chunks::<PCM16_STEREO_STAGE_VECS>();
+    for quad in full {
+        let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
+        for (slot, chunk) in stage.iter_mut().zip(quad) {
+            let v: __m256i = bytemuck::must_cast(*chunk);
+            let sums = _mm256_madd_epi16(v, ones);
+            *slot = bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale));
+        }
+        out.extend_from_slice(stage.as_flattened());
+    }
+    if !rem.is_empty() {
+        let mut stage = [[0.0_f32; 8]; PCM16_STEREO_STAGE_VECS];
+        for (slot, chunk) in stage.iter_mut().zip(rem) {
+            let v: __m256i = bytemuck::must_cast(*chunk);
+            let sums = _mm256_madd_epi16(v, ones);
+            *slot = bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale));
+        }
+        out.extend_from_slice(stage[..rem.len()].as_flattened());
+    }
+
+    let (tail_frames, _) = tail.as_chunks::<4>();
+    if !tail_frames.is_empty() {
+        let mut stage = [0.0_f32; 8];
+        let tail_buf = &mut stage[..tail_frames.len()];
+        for (slot, quad) in tail_buf.iter_mut().zip(tail_frames) {
+            let l = i16::from_le_bytes([quad[0], quad[1]]);
+            let r = i16::from_le_bytes([quad[2], quad[3]]);
+            *slot = (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE;
+        }
+        out.extend_from_slice(tail_buf);
+    }
 }
 
 fn decode_f32_mono_chunk(data: &[u8], out: &mut Vec<f32>) {
