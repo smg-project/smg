@@ -1309,6 +1309,91 @@ fn a_non_draw_policy_does_not_register_a_report_refused_bitmap() {
     }
 }
 
+#[test]
+fn a_retry_first_ask_on_a_fresh_list_still_registers_a_report_refused_bitmap() {
+    use crate::engine::in_process::admitted::DrawnVerdicts;
+
+    let variant = |verdicts: DrawnVerdicts<'_>| match verdicts {
+        DrawnVerdicts::None => "None",
+        DrawnVerdicts::AllClear => "AllClear",
+        DrawnVerdicts::Refused(_) => "Refused",
+        DrawnVerdicts::Fallback => "Fallback",
+    };
+
+    let engine = hosted(engine_of(&report_only_spec(false)));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    let list = pool(8);
+    let tried = [worker_id(list[0].as_ref())];
+    let members = PublishedList::new(Arc::clone(&list));
+    let retried = PlaceRequest {
+        attempt: 1,
+        tried: &tried,
+        ..stated(&members, Prompt::NONE)
+    };
+    let placed = engine.place(&retried).expect("retry places on fresh list");
+    assert_ne!(placed.id(), tried[0]);
+
+    let loaded = engine.loaded();
+    let own = loaded.members_of(members.lent());
+    let facts = RequestFacts {
+        model: MODEL,
+        ..RequestFacts::default()
+    };
+    assert_eq!(
+        variant(loaded.drawn_verdicts(&facts, own, None, Instant::now())),
+        "AllClear",
+        "retry-initialized single slot must answer AllClear when no worker is vetoed"
+    );
+
+    let vetoed = worker_id(list[2].as_ref());
+    let reports: HashMap<_, _> = (0..8)
+        .map(|i| {
+            let kv = if i == 2 { 0.95 } else { 0.2 };
+            (list[i].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+        })
+        .collect();
+    engine.reported(&snapshot_of(&reports), Instant::now());
+    match loaded.drawn_verdicts(&facts, own, None, Instant::now()) {
+        DrawnVerdicts::Refused(set) => {
+            assert!(
+                set.is_refused(2),
+                "retry-initialized RefusedSet must reflect report veto on worker 2"
+            );
+            assert!(!set.is_refused(0));
+        }
+        other => panic!("expected Refused, got {}", variant(other)),
+    }
+    for _ in 0..32 {
+        let placed = engine
+            .place(&stated(&members, Prompt::NONE))
+            .expect("plain draw places healthy worker");
+        assert_ne!(placed.id(), vetoed);
+    }
+
+    let members_b = PublishedList::new(Arc::clone(&list));
+    let retried_b = PlaceRequest {
+        attempt: 1,
+        tried: &tried,
+        ..stated(&members_b, Prompt::NONE)
+    };
+    let placed_b = engine
+        .place(&retried_b)
+        .expect("retry places on fresh list under existing veto");
+    assert_ne!(placed_b.id(), tried[0]);
+    assert_ne!(placed_b.id(), vetoed);
+    let own_b = loaded.members_of(members_b.lent());
+    match loaded.drawn_verdicts(&facts, own_b, None, Instant::now()) {
+        DrawnVerdicts::Refused(set) => {
+            assert!(
+                set.is_refused(2),
+                "retry-initialized list joining under existing veto must sync worker 2"
+            );
+            assert!(!set.is_refused(0));
+        }
+        other => panic!("expected Refused on members_b, got {}", variant(other)),
+    }
+}
+
 #[derive(Debug)]
 struct Seeded;
 

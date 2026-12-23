@@ -15,7 +15,7 @@ use smg_worker::load::state::LoadSnapshot;
 #[cfg(feature = "follower")]
 use super::overlap::ToldBlockSizes;
 use super::{
-    document::InForce,
+    document::{InForce, SingleFirst},
     hold,
     lists::LentList,
     made::{first_ask, Made},
@@ -224,7 +224,7 @@ impl<'d> Loaded<'_, 'd> {
         let place = (facts.model, facts.phase);
         let found = match members.cached_limits(0, place) {
             Some(found) => found,
-            None => self.staff_pools_first((place, now), (&[members], None), loads, true),
+            None => self.staff_pools_first((place, now), (&[members], None), loads),
         };
         let Some((limits, every, refused)) = found else {
             return DrawnVerdicts::None;
@@ -360,7 +360,7 @@ impl<'d> Loaded<'_, 'd> {
             }
         }
         if uncached {
-            return self.staff_pools_first((place, now), (pools, encoders), loads, false);
+            return self.staff_pools_first((place, now), (pools, encoders), loads);
         }
         found
     }
@@ -372,7 +372,6 @@ impl<'d> Loaded<'_, 'd> {
         (place, now): ((&str, Phase), Instant),
         (pools, encoders): Pools<'m, '_>,
         loads: Option<&Arc<LoadSnapshot>>,
-        want_refused: bool,
     ) -> Option<CachedLimits<'m>> {
         let spec = &self.document.spec;
         let engine = spec.engine();
@@ -436,6 +435,8 @@ impl<'d> Loaded<'_, 'd> {
                 }
                 let _ = batch[p].load_limits[slot].set((place.0.into(), word));
             };
+            let want_refused =
+                place.1 == Phase::Single && self.document.single_first == SingleFirst::Drawn;
             admitted.staffed_into_pools_refused(
                 &load_limits,
                 &joins,
