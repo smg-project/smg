@@ -19,7 +19,7 @@ use tracing::debug;
 use super::{
     common::{
         ensure_root_rows, intern_tenant, MatchResult, SizeKey, SizeMap, TenantBitset,
-        TenantHashBuilder, TenantId, TenantKey, TenantMap, MATCHED_TENANTS_CAP,
+        TenantHashBuilder, TenantId, TenantKey, TenantMap, WalkPath, MATCHED_TENANTS_CAP,
     },
     RadixTree,
 };
@@ -1899,8 +1899,7 @@ impl TokenTree {
 
         let mut matched_tokens = 0usize;
         let mut remaining = tokens;
-        let mut path: Vec<ReplayStep> = Vec::with_capacity(16);
-        let mut current: Option<usize> = None;
+        let mut path: WalkPath<ReplayStep> = WalkPath::new();
         let mut last_full: Option<usize> = None;
         let mut partial: Option<(NodeRef, TenantKey)> = None;
         let mut match_frozen = false;
@@ -1925,10 +1924,7 @@ impl TokenTree {
                 Some(page) if page_size == PAGE_SIZE => default_page_key(page),
                 _ => page_key_of(remaining, page_size),
             };
-            let current_node = match current {
-                Some(i) => &path[i].node,
-                None => &self.root,
-            };
+            let current_node = path.last().map_or(&self.root, |step| &step.node);
 
             let step = match current_node.children.get(&page_key) {
                 None => MatchStep::Stop,
@@ -1997,14 +1993,13 @@ impl TokenTree {
                         key: page_key,
                     });
                     remaining = &remaining[advance..];
-                    current = Some(path.len() - 1);
                 }
             }
         }
 
-        let (matched_key, matched_tenants) = match (&partial, last_full) {
+        let (matched_key, matched_tenants) = match (&partial, last_full.and_then(|i| path.get(i))) {
             (Some((node, t)), _) => (Some(TenantKey::clone(t)), node.matched_tenants()),
-            (None, Some(i)) => (path[i].stamped.clone(), path[i].node.matched_tenants()),
+            (None, Some(step)) => (step.stamped.clone(), step.node.matched_tenants()),
             (None, None) => (None, Vec::new()),
         };
         let tenant = match &matched_key {
@@ -2041,12 +2036,13 @@ impl TokenTree {
         let mut lost_edge = false;
         let mut replayed_len = 0usize;
         let mut terminal_locked = false;
+        let mut parent: Option<&NodeRef> = None;
         for (i, step) in path.iter().enumerate() {
             let acquire_guard = need_terminal_guard && i + 1 == path_len;
             let mut guard = acquire_guard.then(|| ExtendRef::lock(&step.node));
             match replay_owned_step(
                 &step.node,
-                || i.checked_sub(1).map_or(&self.root, |p| &path[p].node),
+                || parent.unwrap_or(&self.root),
                 step.stamped.as_ref(),
                 &tenant_id,
                 ts,
@@ -2067,7 +2063,6 @@ impl TokenTree {
                 ReplayOwned::Missing => {
                     // Release child guard before locking parent's leaf guard and children shard.
                     drop(guard);
-                    let parent = i.checked_sub(1).map(|p| &path[p].node);
                     let keep = acquire_guard.then_some(&mut terminal_locked);
                     if !self.replay_attach_step(
                         parent, &step.node, step.key, &tenant_id, ts, track_lfu, keep,
@@ -2078,6 +2073,7 @@ impl TokenTree {
                     }
                 }
             }
+            parent = Some(&step.node);
         }
         if !lost_edge {
             if let Some(last) = path.pop() {
@@ -2116,8 +2112,10 @@ impl TokenTree {
             }
         } else {
             before_record();
-            let end = held_leaf.as_deref().unwrap_or(&self.root);
-            self.record_hash(end, path_hash);
+            if path_hash.is_some() {
+                let end = held_leaf.as_deref().unwrap_or(&self.root);
+                self.record_hash(end, path_hash);
+            }
         }
 
         result

@@ -3,9 +3,12 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::HashMap,
 };
 
-use kv_index::{ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock};
+use kv_index::{
+    ChainBlockMap, ChainIndex, ContentHash, SequenceHash, StoredBlock, TokenTree, Tree,
+};
 
 const LARGE: usize = 1024;
 
@@ -396,5 +399,179 @@ fn a_lookup_sizes_its_score_map_once() {
     assert_eq!(
         counted(|| drop(partials.find_matches(&request[..16], true))).0,
         1
+    );
+}
+
+#[test]
+fn a_fused_walk_of_a_warm_token_tree_allocates_no_path_list() {
+    const TENANTS: usize = 8;
+    const DEEP_LEVELS: usize = 16;
+    let tree = TokenTree::new();
+    let page_size = tree.page_size();
+    let empty_page = vec![7u32; page_size];
+    let _ = tree.match_and_insert_with(&empty_page, |_| None);
+    let empty_calls = counted(|| {
+        let _ = tree.match_and_insert_with(&empty_page, |_| None);
+    })
+    .0;
+    assert_eq!(
+        empty_calls, 0,
+        "empty token tree fused walk asked the heap {empty_calls} times"
+    );
+
+    let tenants: Vec<String> = (0..TENANTS)
+        .map(|i| format!("http://alloc-pin-token-{i:03}:8000"))
+        .collect();
+    let shared: Vec<u32> = (0..512u32).map(|i| mix(u64::from(i)) as u32).collect();
+    let prompts: Vec<Vec<u32>> = (0..TENANTS)
+        .map(|t| {
+            let mut tokens = shared.clone();
+            tokens.extend((0..64u32).map(|i| mix(((t as u64 + 1) << 20) | u64::from(i)) as u32));
+            tokens
+        })
+        .collect();
+    for (prompt, tenant) in prompts.iter().zip(&tenants) {
+        tree.insert_tokens(prompt, tenant);
+    }
+    for prompt in &prompts {
+        let res = tree.match_prefix_with_counts(prompt);
+        assert!(res.matched_token_count >= shared.len());
+    }
+    let names: HashMap<&str, &str> = tenants.iter().map(|t| (t.as_str(), t.as_str())).collect();
+    let next_names: HashMap<&str, &str> = tenants
+        .iter()
+        .zip(tenants.iter().cycle().skip(1))
+        .map(|(t, next)| (t.as_str(), next.as_str()))
+        .collect();
+
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let calls = counted(|| {
+            let res = tree.match_and_insert_with(prompt, |r| names.get(r.tenant.as_ref()).copied());
+            assert!(res.matched_token_count >= shared.len());
+        })
+        .0;
+        assert!(
+            calls <= 3,
+            "warm token tree same-owner walk {idx} asked the heap {calls} times (expected <= 3)"
+        );
+    }
+    let mut min_other = u64::MAX;
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let calls = counted(|| {
+            let res =
+                tree.match_and_insert_with(prompt, |r| next_names.get(r.tenant.as_ref()).copied());
+            assert!(res.matched_token_count >= shared.len());
+        })
+        .0;
+        assert!(
+            calls <= 4,
+            "warm token tree other-owner walk {idx} asked the heap {calls} times (expected <= 4)"
+        );
+        min_other = min_other.min(calls);
+    }
+    assert!(
+        min_other <= 3,
+        "warm token tree other-owner walks all asked the heap > 3 times (min {min_other})"
+    );
+
+    let deep_tree = TokenTree::new();
+    let owner = tenants[0].as_str();
+    let mut chain = Vec::with_capacity(DEEP_LEVELS * 64);
+    for level in 0..DEEP_LEVELS {
+        let base = 100_000 + (level as u32) * 1_000;
+        chain.extend(base..base + 64);
+        let mut fork = chain.clone();
+        let fork_base = 1_000_000 + (level as u32) * 1_000;
+        fork.extend(fork_base..fork_base + 64);
+        deep_tree.insert_tokens(&fork, owner);
+    }
+    deep_tree.insert_tokens(&chain, owner);
+    let _ = deep_tree.match_prefix_with_counts(&chain);
+    let deep_calls = counted(|| {
+        let res = deep_tree.match_and_insert_with(&chain, |_| Some(owner));
+        assert_eq!(res.matched_token_count, chain.len());
+    })
+    .0;
+    assert!(
+        deep_calls <= 3,
+        "16-level warm token tree walk asked the heap {deep_calls} times (expected <= 3)"
+    );
+}
+
+#[test]
+fn a_fused_walk_of_a_warm_string_tree_allocates_no_path_lists() {
+    const TENANTS: usize = 8;
+    const DEEP_LEVELS: usize = 16;
+    let tree = Tree::new();
+    let tenants: Vec<String> = (0..TENANTS)
+        .map(|i| format!("http://alloc-pin-string-{i:03}:8000"))
+        .collect();
+    let shared = "system prompt ".repeat(128);
+    let prompts: Vec<String> = (0..TENANTS)
+        .map(|t| format!("{shared}turn-{t}-{}", "x".repeat(64)))
+        .collect();
+    for (prompt, tenant) in prompts.iter().zip(&tenants) {
+        tree.insert_text(prompt, tenant);
+    }
+    for prompt in &prompts {
+        let res = tree.match_prefix_with_counts(prompt);
+        assert!(res.matched_char_count >= shared.len());
+    }
+    let names: HashMap<&str, &str> = tenants.iter().map(|t| (t.as_str(), t.as_str())).collect();
+    let next_names: HashMap<&str, &str> = tenants
+        .iter()
+        .zip(tenants.iter().cycle().skip(1))
+        .map(|(t, next)| (t.as_str(), next.as_str()))
+        .collect();
+
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let calls = counted(|| {
+            let res = tree.match_and_insert_with(prompt, |r| names.get(r.tenant.as_ref()).copied());
+            assert!(res.matched_char_count >= shared.len());
+        })
+        .0;
+        assert!(
+            calls <= 3,
+            "warm string tree same-owner walk {idx} asked the heap {calls} times (expected <= 3)"
+        );
+    }
+    let mut min_other = u64::MAX;
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let calls = counted(|| {
+            let res =
+                tree.match_and_insert_with(prompt, |r| next_names.get(r.tenant.as_ref()).copied());
+            assert!(res.matched_char_count >= shared.len());
+        })
+        .0;
+        assert!(
+            calls <= 4,
+            "warm string tree other-owner walk {idx} asked the heap {calls} times (expected <= 4)"
+        );
+        min_other = min_other.min(calls);
+    }
+    assert!(
+        min_other <= 3,
+        "warm string tree other-owner walks all asked the heap > 3 times (min {min_other})"
+    );
+
+    let deep_tree = Tree::new();
+    let owner = tenants[0].as_str();
+    let mut chain = String::with_capacity(DEEP_LEVELS * 64);
+    for level in 0..DEEP_LEVELS {
+        let seg = if level % 2 == 0 { "a" } else { "b" }.repeat(64);
+        chain.push_str(&seg);
+        let fork = format!("{chain}z");
+        deep_tree.insert_text(&fork, owner);
+    }
+    deep_tree.insert_text(&chain, owner);
+    let _ = deep_tree.match_prefix_with_counts(&chain);
+    let deep_calls = counted(|| {
+        let res = deep_tree.match_and_insert_with(&chain, |_| Some(owner));
+        assert_eq!(res.matched_char_count, chain.len());
+    })
+    .0;
+    assert!(
+        deep_calls <= 3,
+        "16-level warm string tree walk asked the heap {deep_calls} times (expected <= 3)"
     );
 }

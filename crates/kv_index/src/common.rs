@@ -462,6 +462,12 @@ pub trait MatchResult {
 /// discriminate, small enough to bound the per-match allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
 
+pub(super) const WALK_PATH_INLINE: usize = 16;
+
+/// Stack-backed walk path for fused match-and-insert: holds `WALK_PATH_INLINE` steps inline and
+/// spills deeper walks to the heap while keeping slice access throughout.
+pub(super) type WalkPath<T> = smallvec::SmallVec<[T; WALK_PATH_INLINE]>;
+
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]
 mod tests;

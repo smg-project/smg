@@ -3727,6 +3727,7 @@ dependencies = [
  "rustc-hash",
  "serde",
  "serde_json",
+ "smallvec",
  "tokio",
  "tracing",
  "tracing-test",
