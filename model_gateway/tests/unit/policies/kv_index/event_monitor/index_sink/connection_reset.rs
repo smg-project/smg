@@ -504,6 +504,7 @@ pub(super) fn assert_replay_recovered(
             applied: 6,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(!host.is_rank_degraded(0));
@@ -708,6 +709,7 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
             applied: 11,
             replay_pending: false,
             degraded: true,
+            publisher_incarnation: 0,
         })
     );
     assert!(host.is_rank_degraded(0));
@@ -800,6 +802,7 @@ async fn expired_cursor_after_transport_drop_clears_blocks_and_marks_partial_sna
             applied: 15,
             replay_pending: false,
             degraded: false,
+            publisher_incarnation: 0,
         })
     );
     assert!(!host.is_rank_degraded(0));

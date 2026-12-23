@@ -39,6 +39,14 @@ impl RequestMaker for Handed<'_> {
         self.0.shadow_ring(spec, shadow)
     }
 
+    fn canary_ring<'w>(
+        &'w self,
+        spec: &'w AppliedSpec,
+        canary: u16,
+    ) -> Option<(&'w dyn LentRing, &'w [u64])> {
+        self.0.canary_ring(spec, canary)
+    }
+
     fn plain(&self) -> Option<Plain> {
         self.0.plain()
     }

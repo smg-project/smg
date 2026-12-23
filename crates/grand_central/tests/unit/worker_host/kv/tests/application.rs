@@ -791,7 +791,8 @@ fn the_facts_and_the_outcome_cross_as_they_are() {
             Some(KvCursor {
                 applied: sequence,
                 degraded: unknown_before,
-                replay_pending: false
+                replay_pending: false,
+                publisher_incarnation: 0,
             })
         );
     }
@@ -839,6 +840,7 @@ fn a_cursor_reads_as_the_stores() {
             snapshot: Some(SnapshotChunk {
                 unknown_before: true,
             }),
+            publisher_incarnation: 0,
         },
         &mut |_| {},
     );

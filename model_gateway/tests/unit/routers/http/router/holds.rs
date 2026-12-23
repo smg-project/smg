@@ -629,7 +629,7 @@ async fn holding_rpm_on(router: &Router, rpm: u32) {
     tokio::task::yield_now().await;
 }
 
-fn place_ahead_for(router: &Router, tenant: &str) -> placement::Placed {
+fn place_ahead_for_model(router: &Router, model: &str, tenant: &str) -> placement::Placed {
     let (workers, policies) = (&router.worker_registry, &router.policy_registry);
     let caller = TenantRequestMeta::new(TenantKey::new(tenant));
     let stated = policies
@@ -639,13 +639,17 @@ fn place_ahead_for(router: &Router, tenant: &str) -> placement::Placed {
         .select_single(
             workers,
             policies,
-            "m",
+            model,
             RoutingPool::HttpRegular,
             None,
             PlacementInputs::default(),
             || stated,
         )
         .expect("the load limit has room")
+}
+
+fn place_ahead_for(router: &Router, tenant: &str) -> placement::Placed {
+    place_ahead_for_model(router, "m", tenant)
 }
 
 async fn wait_and_hand_back(
@@ -988,6 +992,400 @@ async fn a_placement_handed_back_is_dropped_when_the_body_names_another_or_unser
 }
 
 #[tokio::test]
+async fn cross_model_handback_preserves_paid_admission_and_enforces_target_load_limit() {
+    let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
+    let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
+
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url_m, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let mut chat_other = asking("hello", false);
+    chat_other.model = "other".to_owned();
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&chat_other),
+        "/v1/chat/completions",
+        "auth:cross-live",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of(&url_other, "other")));
+        },
+    )
+    .await;
+
+    let ahead_other = place_ahead_for_model(&router, "other", "auth:ahead-other");
+    let chat_other: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let mut route_fut =
+        std::pin::pin!(router.route_chat(None, &caller, Arc::new(chat_other), "other"));
+    let answer = tokio::select! {
+        biased;
+        ans = &mut route_fut => ans,
+        () = until("other model enforces its own scheduler hold", || {
+            counted(&router).1 == 2
+        }) => {
+            drop(ahead_other);
+            route_fut.await
+        }
+    };
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(
+        counted(&router).1,
+        2,
+        "other model must enforce its own scheduler hold"
+    );
+    let _ = answer.into_body().collect().await.expect("the answer body");
+    assert!(seen_m.lock().is_empty());
+    assert_eq!(seen_other.lock().len(), 1);
+    until("both rooms release", || {
+        line(&router).iter().all(|&(used, _)| used == 0.0)
+    })
+    .await;
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:cross-live"));
+    let mut second_chat = asking("second", false);
+    second_chat.model = "other".to_owned();
+    let second = router
+        .route_chat(None, &second_caller, Arc::new(second_chat), "other")
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+}
+
+#[tokio::test]
+async fn cross_model_handback_charges_different_admission_on_target_model() {
+    let (url_m, seen_m) = capturing_worker(StatusCode::OK).await;
+    let (url_other, seen_other) = capturing_worker(StatusCode::OK).await;
+
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url_m, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "gate_a": {
+                "share": 1.0,
+                "load_limits": { "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] },
+                "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }],
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 3, "max": 3 },
+                    "queues": [{ "priority": 0, "size": 1, "timeout_ms": 60_000 }],
+                },
+            },
+            "gate_b": {
+                "share": 1.0,
+                "rate_limits": [{ "by": "tenant", "requests_per_minute": 1, "mode": "enforce" }],
+            },
+        },
+        "bindings": [
+            { "match": { "model": "m" }, "profile": "p", "admission": "gate_a" },
+            { "match": { "model": "other" }, "profile": "p", "admission": "gate_b" },
+        ],
+    }))
+    .expect("two-admission policy spec");
+    let engine = engine_under(&router.worker_registry, &spec);
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+
+    let mut chat_other = asking("hello", false);
+    chat_other.model = "other".to_owned();
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&chat_other),
+        "/v1/chat/completions",
+        "auth:diff-ok",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of(&url_other, "other")));
+        },
+    )
+    .await;
+    let parsed: ChatCompletionRequest = serde_json::from_slice(&body).expect("chat body");
+    let answer = router
+        .route_chat(None, &caller, Arc::new(parsed), "other")
+        .await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let _ = answer.into_body().collect().await.expect("answer body");
+    assert!(seen_m.lock().is_empty());
+    assert_eq!(seen_other.lock().len(), 1);
+
+    let second_other = router
+        .route_chat(
+            None,
+            &TenantRequestMeta::new(TenantKey::new("auth:diff-ok")),
+            Arc::new(chat_other.clone()),
+            "other",
+        )
+        .await;
+    assert_eq!(second_other.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second_other),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+
+    let second_m = router
+        .route_chat(
+            None,
+            &TenantRequestMeta::new(TenantKey::new("auth:diff-ok")),
+            Arc::new(asking("second-m", false)),
+            "m",
+        )
+        .await;
+    assert_eq!(second_m.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let mut router_spent = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&url_m, "m"), worker_of(&url_other, "other")],
+    );
+    router_spent.retry_config.max_retries = 1;
+    let engine_spent = engine_under(&router_spent.worker_registry, &spec);
+    router_spent.policy_registry.set_engine(engine_spent);
+    tokio::task::yield_now().await;
+
+    let spent_caller = TenantRequestMeta::new(TenantKey::new("auth:diff-spent"));
+    let prime_b = router_spent
+        .route_chat(None, &spent_caller, Arc::new(chat_other.clone()), "other")
+        .await;
+    assert_eq!(prime_b.status(), StatusCode::OK);
+    let _ = prime_b.into_body().collect().await.expect("prime body");
+    assert!(router_spent
+        .worker_registry
+        .remove_by_url(&url_other)
+        .is_some());
+
+    let (caller_spent, body_spent, _) = wait_and_hand_back(
+        &router_spent,
+        streamed(&chat_other),
+        "/v1/chat/completions",
+        "auth:diff-spent",
+        || {
+            router_spent
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of(&url_other, "other")));
+        },
+    )
+    .await;
+    let parsed_spent: ChatCompletionRequest =
+        serde_json::from_slice(&body_spent).expect("chat body");
+    let refused_b = router_spent
+        .route_chat(None, &caller_spent, Arc::new(parsed_spent), "other")
+        .await;
+    assert_eq!(refused_b.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&refused_b),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
+}
+
+#[tokio::test]
+async fn cross_model_handback_preserves_paid_admission_after_buffering_preemption_and_keeps_target_preemptible(
+) {
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+    use tower::ServiceExt;
+
+    use crate::middleware::scheduler::HEADER_X_SMG_PREEMPTED;
+
+    for preempt_target in [false, true] {
+        let (url_m, taken_m, let_go_m) = holding_worker().await;
+        let (url_other, taken_other, let_go_other) = holding_worker().await;
+        let PreemptingIgwApp {
+            app,
+            ctx,
+            engine,
+            registry,
+            entered_buffer,
+            ..
+        } = preempting_igw_app_with_rpm(&url_m, false, Some(1)).await;
+
+        let ahead = placement::OwnPlacer(ctx.policy_registry.engine())
+            .select_single(
+                &ctx.worker_registry,
+                &ctx.policy_registry,
+                "m",
+                RoutingPool::HttpRegular,
+                None,
+                PlacementInputs::default(),
+                placement::Stated::nothing,
+            )
+            .expect("ahead slot");
+
+        let tenant = if preempt_target {
+            "auth:cross-preempt-target"
+        } else {
+            "auth:cross-preempt-ok"
+        };
+        let mut chat = asking("hello", false);
+        chat.model = "other".to_owned();
+        let full_body = serde_json::to_vec(&chat).expect("chat bytes");
+        let split = full_body.len() / 2;
+        let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, Infallible>>();
+        tx.send(Ok(Bytes::copy_from_slice(&full_body[..split])))
+            .expect("first chunk");
+        let mut low_req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, full_body.len())
+            .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+            .expect("slow request");
+        low_req
+            .extensions_mut()
+            .insert(TenantRequestMeta::new(TenantKey::new(tenant)));
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent request driven by this test"
+        )]
+        let low = tokio::spawn({
+            let app = app.clone();
+            async move { app.oneshot(low_req).await.expect("low response") }
+        });
+
+        let held_once = || {
+            let mut held = 0;
+            engine.admission_counts(|c| {
+                if c.result == AdmissionResult::Held {
+                    held += c.count;
+                }
+            });
+            held == 1
+        };
+        until("low request held in queue", held_once).await;
+        registry.register_or_replace(Arc::new(worker_of(&url_other, "other")));
+        drop(ahead);
+
+        tokio::time::timeout(Duration::from_secs(5), entered_buffer.notified())
+            .await
+            .expect("low request enters buffering");
+        tokio::task::yield_now().await;
+
+        let mut high_m_req = streamed_chat();
+        high_m_req
+            .headers_mut()
+            .insert("x-smg-priority", HeaderValue::from_static("interactive"));
+        high_m_req
+            .extensions_mut()
+            .insert(TenantRequestMeta::new(TenantKey::new("auth:high-m")));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "concurrent request driven by this test"
+        )]
+        let high_m = tokio::spawn({
+            let app = app.clone();
+            async move { app.oneshot(high_m_req).await.expect("high-m response") }
+        });
+
+        until("high-m preempts m placement", || {
+            taken_m.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        let_go_m.notify_waiters();
+        let_go_m.notify_one();
+        let high_m_ans = tokio::time::timeout(Duration::from_secs(5), high_m)
+            .await
+            .expect("high-m finishes")
+            .expect("high-m task");
+        assert_eq!(high_m_ans.status(), StatusCode::OK);
+
+        tx.send(Ok(Bytes::copy_from_slice(&full_body[split..])))
+            .expect("tail chunk");
+        drop(tx);
+
+        if preempt_target {
+            until("low reaches other worker", || {
+                taken_other.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let mut high_other_req = streamed(&chat);
+            high_other_req
+                .headers_mut()
+                .insert("x-smg-priority", HeaderValue::from_static("interactive"));
+            high_other_req
+                .extensions_mut()
+                .insert(TenantRequestMeta::new(TenantKey::new("auth:high-other")));
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "concurrent request driven by this test"
+            )]
+            let high_other = tokio::spawn({
+                let app = app.clone();
+                async move {
+                    app.oneshot(high_other_req)
+                        .await
+                        .expect("high-other response")
+                }
+            });
+
+            let low_ans = tokio::time::timeout(Duration::from_secs(5), low)
+                .await
+                .expect("low preempted on other")
+                .expect("low task");
+            assert_eq!(low_ans.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                low_ans.headers().get(HEADER_X_SMG_PREEMPTED),
+                Some(&HeaderValue::from_static("true"))
+            );
+            until("high-other reaches other worker", || {
+                taken_other.load(Ordering::SeqCst) == 2
+            })
+            .await;
+            let_go_other.notify_waiters();
+            let_go_other.notify_one();
+            let high_other_ans = tokio::time::timeout(Duration::from_secs(5), high_other)
+                .await
+                .expect("high-other finishes")
+                .expect("high-other task");
+            assert_eq!(high_other_ans.status(), StatusCode::OK);
+        } else {
+            let mut low = low;
+            let low_ans = tokio::select! {
+                biased;
+                res = &mut low => res.expect("low task"),
+                () = until("low reaches other worker", || {
+                    taken_other.load(Ordering::SeqCst) == 1
+                }) => {
+                    let_go_other.notify_waiters();
+                    let_go_other.notify_one();
+                    tokio::time::timeout(Duration::from_secs(5), low)
+                        .await
+                        .expect("low completes on other")
+                        .expect("low task")
+                }
+            };
+            assert_eq!(low_ans.status(), StatusCode::OK);
+
+            let mut second_req = streamed(&chat);
+            second_req
+                .extensions_mut()
+                .insert(TenantRequestMeta::new(TenantKey::new(tenant)));
+            let second_ans = app.clone().oneshot(second_req).await.expect("second");
+            assert_eq!(second_ans.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                extract_error_code_from_response(&second_ans),
+                placement::POLICY_RATE_LIMIT_CODE
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback() {
     let (ext_url, seen_ext) = capturing_worker(StatusCode::OK).await;
     let (reg_url, seen_reg) = capturing_worker(StatusCode::OK).await;
@@ -1001,7 +1399,7 @@ async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback
         );
         router.retry_config.max_retries = 1;
         router.enable_igw = true;
-        holding_rpm_on(&router, 2).await;
+        holding_rpm_on(&router, 1).await;
 
         let external = BasicWorkerBuilder::new(&ext_url)
             .worker_type(WorkerType::Regular)
@@ -1051,9 +1449,71 @@ async fn an_external_worker_placement_in_igw_mode_is_not_carried_across_handback
         let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
         let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
         assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("answer body");
+
+        let second_caller = TenantRequestMeta::new(TenantKey::new("auth:igw"));
+        let second = router
+            .route_chat(None, &second_caller, Arc::new(asking("second", false)), "m")
+            .await;
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            extract_error_code_from_response(&second),
+            placement::POLICY_RATE_LIMIT_CODE
+        );
     }
     assert!(seen_ext.lock().is_empty());
     assert_eq!(seen_reg.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn carried_handback_preserves_paid_admission_after_outcome_taken() {
+    let (worker_url, seen) = capturing_worker(StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024 * 1024,
+        vec![worker_of(&worker_url, "m")],
+    );
+    router.retry_config.max_retries = 1;
+    holding_rpm_on(&router, 1).await;
+
+    let (caller, body, _) = wait_and_hand_back(
+        &router,
+        streamed(&asking("hello", false)),
+        "/v1/chat/completions",
+        "auth:taken-outcome",
+        || {
+            router
+                .worker_registry
+                .register_or_replace(Arc::new(worker_of("http://127.0.0.1:10", "other")));
+        },
+    )
+    .await;
+
+    assert!(take_handback(
+        &router.worker_registry,
+        None,
+        &caller,
+        "m",
+        "/v1/messages",
+        false,
+    )
+    .is_none());
+
+    let chat: ChatCompletionRequest = serde_json::from_slice(&body).expect("the chat body");
+    let answer = router.route_chat(None, &caller, Arc::new(chat), "m").await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let _ = answer.into_body().collect().await.expect("answer body");
+    assert_eq!(seen.lock().len(), 1);
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:taken-outcome"));
+    let second = router
+        .route_chat(None, &second_caller, Arc::new(asking("second", false)), "m")
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
 }
 
 #[tokio::test]
@@ -1181,6 +1641,14 @@ fn engine_lines(engine: &smg_grand_central::engine::InProcess) -> Vec<(f64, f64)
 }
 
 async fn preempting_igw_app(http_url: &str, with_grpc_stub: bool) -> PreemptingIgwApp {
+    preempting_igw_app_with_rpm(http_url, with_grpc_stub, None).await
+}
+
+async fn preempting_igw_app_with_rpm(
+    http_url: &str,
+    with_grpc_stub: bool,
+    rpm: Option<u32>,
+) -> PreemptingIgwApp {
     use axum::{extract::FromRequest, routing::post};
     use openai_protocol::validated::ValidatedJson;
 
@@ -1208,26 +1676,29 @@ async fn preempting_igw_app(http_url: &str, with_grpc_stub: bool) -> PreemptingI
         .register(Arc::new(worker_of(http_url, "m")))
         .expect("register m worker");
     let ctx = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    let mut gate = json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 1 },
+            "queues": [
+                { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
+                { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
+            ]
+        }
+    });
+    if let Some(rpm) = rpm {
+        gate["rate_limits"] =
+            json!([{ "by": "tenant", "requests_per_minute": rpm, "mode": "enforce" }]);
+    }
     let document: PolicySpec = serde_json::from_value(json!({
         "apiVersion": "smg.policy/v1",
         "generation": 1,
         "tenants": { "*": { "max_priority": 100 } },
         "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
-        "admissions": {
-            "gate": {
-                "load_limits": {
-                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
-                },
-                "scheduler": {
-                    "mode": "enforce",
-                    "retry_after_s": { "min": 1, "max": 1 },
-                    "queues": [
-                        { "priority": 0, "size": 4, "timeout_ms": 20_000, "preemptible": "before_first_byte" },
-                        { "size": 4, "timeout_ms": 20_000, "can_preempt": true }
-                    ]
-                }
-            }
-        },
+        "admissions": { "gate": gate },
         "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "gate" }]
     }))
     .expect("preemption spec");
@@ -1580,20 +2051,38 @@ async fn a_stale_or_unready_carried_worker_is_released_and_reselected_without_do
 #[tokio::test]
 async fn igw_releases_http_handback_before_dispatching_to_another_router_family() {
     use axum::{extract::FromRequest, routing::post};
+    use llm_tokenizer::registry::TokenizerRegistry;
     use openai_protocol::validated::ValidatedJson;
     use tower::ServiceExt;
 
     use crate::{
         app_context::testing::app_context_for_tests,
         config::{RetryConfig, RouterConfig, RoutingMode},
-        routers::{factory::router_ids, gateway::Gateway, RouterTrait},
+        routers::{
+            factory::router_ids,
+            gateway::Gateway,
+            grpc::{
+                common::stages::{WorkerSelectionMode, WorkerSelectionStage},
+                context::{PreparationOutput, RequestContext, SharedComponents, WorkerSelection},
+                regular::symphony::template::Templates,
+                utils,
+            },
+            RouterTrait,
+        },
         server::ServerConfig,
     };
 
-    #[derive(Debug)]
     struct BlockingGrpcRouter {
         entered: Arc<Notify>,
         release: Arc<Notify>,
+        registry: Arc<WorkerRegistry>,
+        stage: WorkerSelectionStage,
+    }
+
+    impl std::fmt::Debug for BlockingGrpcRouter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BlockingGrpcRouter").finish_non_exhaustive()
+        }
     }
 
     #[async_trait]
@@ -1608,13 +2097,38 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
 
         async fn route_chat(
             &self,
-            _headers: Option<&HeaderMap>,
-            _tenant_meta: &TenantRequestMeta,
-            _body: Arc<ChatCompletionRequest>,
-            _model_id: &str,
+            headers: Option<&HeaderMap>,
+            tenant_meta: &TenantRequestMeta,
+            body: Arc<ChatCompletionRequest>,
+            model_id: &str,
         ) -> Response {
             self.entered.notify_one();
             self.release.notified().await;
+            let components = Arc::new(SharedComponents {
+                templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
+                tokenizer_registry: Arc::new(TokenizerRegistry::new()),
+                worker_registry: Arc::clone(&self.registry),
+                parser_resolver: utils::ParserResolver::disabled(),
+                multimodal: None,
+                tokenizer_autoload: true,
+                tokenizer_load_failures: Arc::default(),
+            });
+            let mut req_ctx =
+                RequestContext::for_chat(body, headers.cloned(), model_id.to_owned(), components);
+            req_ctx.state.preparation = Some(PreparationOutput::Generate {
+                original_text: None,
+                token_ids: vec![1, 2, 3],
+            });
+            req_ctx.input.tenant_request_meta = Some(tenant_meta.clone());
+            if let Err(refusal) = self.stage.execute(&mut req_ctx).await {
+                return refusal;
+            }
+            match req_ctx.state.workers {
+                Some(WorkerSelection::Single { ref worker }) => {
+                    assert_eq!(worker.worker().url(), "grpc://127.0.0.1:50051");
+                }
+                _ => panic!("expected regular gRPC worker selection"),
+            }
             (
                 StatusCode::OK,
                 [(CONTENT_TYPE, "application/json")],
@@ -1658,6 +2172,13 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
         Arc::new(BlockingGrpcRouter {
             entered: Arc::clone(&entered_grpc),
             release: Arc::clone(&release_grpc),
+            registry: Arc::clone(&registry),
+            stage: WorkerSelectionStage::new(
+                Arc::clone(&registry),
+                Arc::clone(&ctx.policy_registry),
+                WorkerSelectionMode::Regular,
+                None,
+            ),
         }),
     );
 
@@ -1684,7 +2205,13 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
                 }
             }),
         )
-        .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
+        .route_layer(
+            StreamBodyState::new(
+                Arc::clone(&gateway) as Arc<dyn RouterTrait>,
+                Arc::clone(&ctx),
+            )
+            .layer(),
+        );
 
     let ahead = place_ahead_for(&http_router, "auth:ahead");
     let mut chat = asking("hello", false);
@@ -1723,6 +2250,17 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
     release_grpc.notify_one();
     let answer = inflight.await.expect("task");
     assert_eq!(answer.status(), StatusCode::OK);
+
+    let second_caller = TenantRequestMeta::new(TenantKey::new("auth:cross-family"));
+    release_grpc.notify_one();
+    let second = gateway
+        .route_chat(None, &second_caller, Arc::new(chat), "grpc-only")
+        .await;
+    assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        extract_error_code_from_response(&second),
+        placement::POLICY_RATE_LIMIT_CODE
+    );
 }
 
 #[tokio::test]
@@ -2342,6 +2880,7 @@ async fn a_handed_back_preemption_records_unavailable_overload_shed_on_http_and_
         &mut req_http,
         "m",
         HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+        None,
     );
     let caller_http = req_http
         .extensions()
@@ -2376,6 +2915,7 @@ async fn a_handed_back_preemption_records_unavailable_overload_shed_on_http_and_
         &mut req_igw,
         "m",
         HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+        None,
     );
     let caller_igw = req_igw
         .extensions()

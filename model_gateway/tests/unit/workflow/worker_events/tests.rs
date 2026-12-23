@@ -54,7 +54,9 @@ use zip::{write::SimpleFileOptions, ZipWriter};
 use super::{is_standing_ready_import, spawn_worker_event_reactions};
 use crate::{
     app_context::{
-        testing::app_context_for_tests, worker_follower_tests::controller_config, AppContext,
+        testing::app_context_for_tests,
+        worker_follower_tests::{controller_config, controller_shutdown},
+        AppContext,
     },
     config::RouterConfig,
     middleware::{test_support::json_of, TenantRequestMeta},
@@ -484,9 +486,7 @@ async fn register_worker_grpc_with_empty_labels_loads_tokenizer_from_model_id() 
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let model_id = dir.path().to_str().expect("utf-8 path").to_owned();
     let unserved = RefusedAddress::reserve();
@@ -530,9 +530,7 @@ async fn register_worker_grpc_with_empty_labels_fetches_tokenizer_via_get_tokeni
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let bundle = bundle_from_dir(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -594,9 +592,7 @@ async fn register_worker_grpc_with_unresolvable_model_id_records_load_failure() 
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let unserved = RefusedAddress::reserve();
     let worker_url = format!("grpc://{}", unserved.addr());
 
@@ -665,9 +661,7 @@ async fn register_worker_grpc_precedence_and_wildcard_behavior() {
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let source = dir.path().to_str().expect("utf-8 path").to_owned();
     let (w1, w2, w3) = (
@@ -750,9 +744,7 @@ async fn register_worker_grpc_multi_model_loads_serves_and_releases_every_model(
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir_a = chat_tokenizer_dir();
     let dir_b = chat_tokenizer_dir();
     let model_a = dir_a.path().to_str().expect("utf-8 path").to_owned();
@@ -829,9 +821,7 @@ async fn register_worker_grpc_multi_model_holds_readiness_until_secondary_model_
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir_a = chat_tokenizer_dir();
     let model_a = dir_a.path().to_str().expect("utf-8 path").to_owned();
     let unserved = RefusedAddress::reserve();
@@ -967,9 +957,7 @@ async fn register_worker_grpc_recovers_failed_tokenizer_when_worker_becomes_read
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir_a = chat_tokenizer_dir();
     let model_a = dir_a.path().to_str().expect("utf-8 path").to_owned();
     let bundle = bundle_from_dir(&dir_a);
@@ -1065,9 +1053,7 @@ async fn status_changed_to_ready_skips_removed_in_flight_and_deregistered_import
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let model_id = dir.path().to_str().expect("utf-8 path").to_owned();
 
@@ -1152,9 +1138,7 @@ async fn failed_untracked_load_via_note_tokenizer_load_outcome_submits_ready_rec
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let model_id = dir.path().to_str().expect("utf-8 path").to_owned();
 
@@ -1291,9 +1275,7 @@ async fn status_changed_to_ready_while_load_in_flight_retries_once_on_final_fail
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let bundle = bundle_from_dir(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1386,9 +1368,7 @@ async fn reconciliation_preserves_distinct_source_and_template_candidates_across
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let good_dir = dir.path().to_str().expect("utf-8 path").to_owned();
     let tpl_dir = tempfile::tempdir().expect("template dir");
@@ -1571,9 +1551,7 @@ async fn in_flight_ready_recovery_rechecks_worker_and_removal_and_retries_only_o
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
 
     let run = async {
         assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
@@ -1722,9 +1700,7 @@ async fn controller_pending_grpc_worker_retries_failed_get_tokenizer_on_pending_
     let (controller, gateway_addr, control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let bundle = bundle_from_dir(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1838,9 +1814,7 @@ async fn status_changed_to_ready_replaces_sibling_no_source_keeps_sourceless_and
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let model_id = dir.path().to_str().expect("utf-8 path").to_owned();
     let bundle = bundle_from_dir(&dir);
@@ -2099,9 +2073,7 @@ async fn broadcast_lag_during_in_flight_pending_load_retries_once_for_standing_r
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let bundle = bundle_from_dir(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2202,9 +2174,7 @@ async fn broadcast_lag_during_handoff_retry_does_not_arm_third_attempt() {
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
     let dir = chat_tokenizer_dir();
     let bundle = bundle_from_dir(&dir);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2315,9 +2285,7 @@ async fn reconcile_walk_skips_sourceless_grpc_worker_and_preserves_existing_fail
     let (controller, gateway_addr, _control_addr) = bind_test_controller().await;
     let mut leads = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(controller_shutdown(stopped));
 
     let run = async {
         assert_eq!(leads.wait_for(State::Leader).await, Some(State::Leader));
