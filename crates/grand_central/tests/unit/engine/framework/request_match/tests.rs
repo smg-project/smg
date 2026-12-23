@@ -1404,8 +1404,9 @@ fn a_target_source_validates_large_header_lists_without_rescanning() {
     );
     let fallbacks = (0..300)
         .map(|i| {
+            let vals = if i == 0 { r#""a","v2""# } else { r#""a""# };
             format!(
-                r#"{{"match":{{"model":"m{i}","header":{{"name":"x-can","values":["a"]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
+                r#"{{"match":{{"model":"m{i}","header":{{"name":"x-can","values":[{vals}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
             )
         })
         .collect::<Vec<_>>()
