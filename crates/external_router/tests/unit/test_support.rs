@@ -1,7 +1,7 @@
 use std::{
     fmt,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -10,6 +10,8 @@ use axum::{
     body::to_bytes,
     http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
     response::Response,
+    routing::any,
+    Router,
 };
 use openai_protocol::worker::ProviderType;
 use rustls::crypto::ring::default_provider;
@@ -58,6 +60,59 @@ pub(crate) fn http_client_with_deadline(deadline: Duration) -> reqwest::Client {
         .timeout(deadline)
         .build()
         .expect("a client")
+}
+
+#[cfg_attr(
+    not(feature = "openai"),
+    expect(dead_code, reason = "read by the OpenAI header-resolution tests alone")
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test binary's client factory; the process TLS crypto provider is installed first"
+)]
+pub(crate) fn http_client_resolving(host: &str, addr: SocketAddr) -> reqwest::Client {
+    let _ = default_provider().install_default();
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .no_proxy()
+        .resolve(host, addr)
+        .build()
+        .expect("a client")
+}
+
+#[cfg_attr(
+    not(feature = "openai"),
+    expect(dead_code, reason = "read by the OpenAI header-resolution tests alone")
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub upstream capturing request headers; aborted at test end"
+)]
+pub(crate) async fn recording_upstream(
+    content_type: &'static str,
+    body: &'static str,
+) -> (
+    SocketAddr,
+    Arc<Mutex<Vec<HeaderMap>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&recorded);
+    let app = Router::new().fallback(any(move |headers: HeaderMap| {
+        let seen = Arc::clone(&seen);
+        async move {
+            seen.lock().expect("header recorder").push(headers);
+            (StatusCode::OK, [(CONTENT_TYPE, content_type)], body)
+        }
+    }));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("stub serves");
+    });
+    (addr, recorded, handle)
 }
 
 pub(crate) fn upstream(
@@ -113,6 +168,9 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
 pub(crate) struct StubWorker {
     url: String,
     redacted: String,
+    api_key: Option<String>,
+    default_provider: Option<ProviderType>,
+    model_provider: Option<ProviderType>,
     healthy: bool,
     client: Arc<reqwest::Client>,
 }
@@ -126,6 +184,44 @@ impl StubWorker {
         Arc::new(Self {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
+            api_key: None,
+            default_provider: None,
+            model_provider: None,
+            healthy: true,
+            client: Arc::new(client),
+        })
+    }
+
+    #[cfg_attr(
+        not(feature = "openai"),
+        expect(dead_code, reason = "read by the OpenAI header-resolution tests alone")
+    )]
+    pub(crate) fn with_provider(
+        url: &str,
+        client: reqwest::Client,
+        api_key: Option<&str>,
+        default_provider: Option<ProviderType>,
+    ) -> Arc<dyn ExternalWorker> {
+        Self::with_providers(url, client, api_key, default_provider, None)
+    }
+
+    #[cfg_attr(
+        not(feature = "openai"),
+        expect(dead_code, reason = "read by the OpenAI header-resolution tests alone")
+    )]
+    pub(crate) fn with_providers(
+        url: &str,
+        client: reqwest::Client,
+        api_key: Option<&str>,
+        default_provider: Option<ProviderType>,
+        model_provider: Option<ProviderType>,
+    ) -> Arc<dyn ExternalWorker> {
+        Arc::new(Self {
+            url: url.to_string(),
+            redacted: worker::redacted_url(url).into_owned(),
+            api_key: api_key.map(str::to_string),
+            default_provider,
+            model_provider,
             healthy: true,
             client: Arc::new(client),
         })
@@ -139,6 +235,9 @@ impl StubWorker {
         Arc::new(Self {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
+            api_key: None,
+            default_provider: None,
+            model_provider: None,
             healthy: false,
             client: Arc::new(http_client()),
         })
@@ -164,7 +263,7 @@ impl ExternalWorker for StubWorker {
     }
 
     fn api_key(&self) -> Option<&String> {
-        None
+        self.api_key.as_ref()
     }
 
     fn model_id(&self) -> &str {
@@ -175,8 +274,12 @@ impl ExternalWorker for StubWorker {
         self.healthy
     }
 
+    fn default_provider(&self) -> Option<&ProviderType> {
+        self.default_provider.as_ref()
+    }
+
     fn provider_for_model(&self, _model_id: &str) -> Option<&ProviderType> {
-        None
+        self.model_provider.as_ref()
     }
 
     fn record_outcome(&self, _status_code: u16) {}

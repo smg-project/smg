@@ -86,6 +86,10 @@ impl ExternalWorker for GatewayWorker {
         self.0.is_healthy()
     }
 
+    fn default_provider(&self) -> Option<&ProviderType> {
+        self.0.default_provider()
+    }
+
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
         self.0.provider_for_model(model_id)
     }
@@ -139,6 +143,10 @@ impl ExternalWorker for PlacedWorker {
 
     fn is_healthy(&self) -> bool {
         self.worker.is_healthy()
+    }
+
+    fn default_provider(&self) -> Option<&ProviderType> {
+        self.worker.default_provider()
     }
 
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {

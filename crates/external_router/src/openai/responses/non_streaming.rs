@@ -10,11 +10,12 @@ use tracing::warn;
 use super::utils::{patch_response_with_request_metadata, restore_original_tools};
 use crate::{
     error,
-    header_utils::{extract_forwardable_request_headers, ApiProvider},
+    header_utils::extract_forwardable_request_headers,
     mcp_utils::{ensure_request_mcp_routing, request_uses_mcp_routing},
     openai::{
         context::{PayloadState, RequestContext, ResponsesPayloadState},
         mcp::{execute_tool_loop, prepare_mcp_tools_as_functions, ToolLoopExecutionContext},
+        router::resolve_api_provider,
     },
     openai_bridge,
     persistence_utils::{persist_conversation_items, PersistStep},
@@ -127,7 +128,7 @@ pub async fn handle_non_streaming_response(mut ctx: RequestContext) -> Response 
     } else {
         let client = worker.http_client();
         let mut request_builder = client.post(&url).json(&payload);
-        let provider = ApiProvider::from_url(&url);
+        let provider = resolve_api_provider(worker.as_ref(), &url);
         let auth_header = provider.extract_auth_header(ctx.headers(), worker.api_key());
         request_builder = provider.apply_headers(request_builder, auth_header.as_ref());
 

@@ -18,6 +18,10 @@ pub trait ExternalWorker: Send + Sync + Debug {
     fn api_key(&self) -> Option<&String>;
     fn model_id(&self) -> &str;
     fn is_healthy(&self) -> bool;
+    /// The worker's declared provider, if any; `None` lets callers classify from its URL.
+    fn default_provider(&self) -> Option<&ProviderType> {
+        None
+    }
     fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType>;
     /// Report the upstream status so health and circuit state follow it.
     fn record_outcome(&self, status_code: u16);

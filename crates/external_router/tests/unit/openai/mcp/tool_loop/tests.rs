@@ -1595,3 +1595,101 @@ async fn a_session_call_under_a_declared_name_does_not_stay_beside_a_client_call
     assert_eq!(rounds, 1, "the call waits for the client: {items:?}");
     assert_eq!(items, ["mcp_call/ask_wiki", "function_call/app_fn"]);
 }
+
+#[tokio::test]
+async fn execute_tool_loop_uses_default_provider_override_and_falls_back_to_url() {
+    use openai_protocol::worker::ProviderType;
+
+    use crate::test_support::{http_client_resolving, recording_upstream};
+
+    const ANSWER: &str =
+        r#"{"id":"resp_1","object":"response","status":"completed","model":"m","output":[]}"#;
+    let (addr, recorded, server) = recording_upstream("application/json", ANSWER).await;
+    let proxy_base = format!("http://{addr}");
+    let vendor_base = format!("http://api.anthropic.com:{}", addr.port());
+    let (orchestrator, bindings) = function_tool_session().await;
+    let session = McpToolSession::new(&orchestrator, bindings, "test-request");
+    let registry = FormatRegistry::new();
+    let body: ResponsesRequest =
+        serde_json::from_value(json!({"model": "m", "input": "q"})).expect("a request");
+
+    let cases = [
+        (
+            proxy_base.as_str(),
+            http_client(),
+            Some(ProviderType::Anthropic),
+            "proxy-key",
+            Some("proxy-key"),
+            Some("2023-06-01"),
+            None,
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            Some(ProviderType::OpenAI),
+            "openai-key",
+            None,
+            None,
+            Some("Bearer openai-key"),
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            None,
+            "fallback-key",
+            Some("fallback-key"),
+            Some("2023-06-01"),
+            None,
+        ),
+        (
+            proxy_base.as_str(),
+            http_client(),
+            None,
+            "generic-key",
+            None,
+            None,
+            Some("Bearer generic-key"),
+        ),
+    ];
+
+    for (base, client, provider, key, want_x_api_key, want_version, want_auth) in cases {
+        let worker = StubWorker::with_provider(base, client, Some(key), provider.clone());
+        let url = format!("{base}/v1/responses");
+        super::execute_tool_loop(
+            worker.as_ref(),
+            &url,
+            None,
+            json!({"model": "m", "input": "q"}),
+            super::ToolLoopExecutionContext {
+                original_body: &body,
+                existing_mcp_list_tools_labels: &[],
+                session: &session,
+                format_registry: &registry,
+            },
+        )
+        .await
+        .expect("the loop answers");
+        let sent = recorded
+            .lock()
+            .expect("recorder")
+            .pop()
+            .expect("recorded headers");
+        assert_eq!(
+            sent.get("x-api-key").and_then(|v| v.to_str().ok()),
+            want_x_api_key,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("anthropic-version").and_then(|v| v.to_str().ok()),
+            want_version,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("authorization").and_then(|v| v.to_str().ok()),
+            want_auth,
+            "{base} {provider:?}"
+        );
+    }
+
+    server.abort();
+}

@@ -26,9 +26,12 @@ The gateway hands each router an `ExternalContext`: the request timeout, retry p
 conversation storage, the realtime registry, WebRTC settings, and `workers`, a
 `WorkerSource`. The source selects a worker for a request, reports per-model
 retry policy and fleet stats, and lists the provider-backed workers. A selected
-worker is an `ExternalWorker` handle: URL, API key, model, health, provider for
-a model, outcome recording, its HTTP client, and a load hold for long-lived
-sessions.
+worker is an `ExternalWorker` handle: URL, API key, model, health, default
+provider, provider for a model, outcome recording, its HTTP client, and a load
+hold for long-lived sessions. The OpenAI-compatible chat and Responses paths
+resolve `ApiProvider` from `default_provider()` with URL fallback and extract
+auth credentials in provider order (`x-api-key` for Anthropic and
+`x-goog-api-key` for Gemini before `Authorization` and the worker's API key).
 
 Selection carries the selecting router (`SelectWorkerRequest::router`), so in a
 mixed-provider registry a router only reaches the workers it takes and a

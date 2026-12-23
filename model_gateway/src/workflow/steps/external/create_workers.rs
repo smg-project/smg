@@ -1,7 +1,10 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use openai_protocol::{model_card::ModelCard, worker::HealthCheckConfig};
+use openai_protocol::{
+    model_card::ModelCard,
+    worker::{HealthCheckConfig, ProviderType, WorkerSpec},
+};
 use smg_worker::{
     connection::{engine::EngineConnector, http_client::LazyHttpClient},
     health::{
@@ -33,6 +36,7 @@ fn normalize_external_url(url: &str) -> String {
 struct ExternalWorkerParts<'a> {
     /// The endpoint, normalized to `https://`.
     url: &'a str,
+    provider: Option<&'a ProviderType>,
     engine_connector: Arc<dyn EngineConnector>,
     /// The discovered models; none for a wildcard worker, which accepts any
     /// model and forwards the user's auth.
@@ -51,7 +55,9 @@ struct ExternalWorkerParts<'a> {
 
 fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     // No cards is the wildcard worker: the builder reads an empty list so.
-    let mut builder = BasicWorkerBuilder::new(parts.url)
+    let mut spec = WorkerSpec::new(parts.url);
+    spec.provider = parts.provider.cloned();
+    let mut builder = BasicWorkerBuilder::from_spec(spec)
         .engine_connector(parts.engine_connector)
         .models(parts.model_cards.to_vec())
         .worker_type(WorkerType::Regular)
@@ -157,6 +163,7 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
 
         let worker = Arc::new(build_external_worker(ExternalWorkerParts {
             url: &normalized_url,
+            provider: config.provider.as_ref(),
             engine_connector: app_context.engine_connector(),
             model_cards,
             api_key: config.api_key.as_deref(),

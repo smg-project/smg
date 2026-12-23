@@ -2699,3 +2699,212 @@ async fn a_stream_that_breaks_behind_a_waiting_call_ends_the_turn_not_the_reques
         a_turn_cut_behind_its_first_call(Cut::EmptyCallThenBreak, http_client()).await;
     assert_served_from_the_first_call(&requests, &text);
 }
+
+fn minimal_streaming_request(url: String) -> StreamingRequest {
+    use smg_data_connector::{
+        MemoryConversationItemStorage, MemoryConversationStorage, MemoryResponseStorage,
+    };
+
+    use crate::openai::context::StorageHandles;
+
+    let request: ResponsesRequest = serde_json::from_value(
+        json!({"model": "m", "input": "hi", "stream": true, "store": false}),
+    )
+    .expect("a request");
+    StreamingRequest {
+        url,
+        payload: json!({"model": "m", "input": "hi", "stream": true}),
+        original_body: request,
+        previous_response_id: None,
+        existing_mcp_list_tools_labels: Vec::new(),
+        storage: StorageHandles {
+            response: Arc::new(MemoryResponseStorage::new()),
+            conversation: Arc::new(MemoryConversationStorage::new()),
+            conversation_item: Arc::new(MemoryConversationItemStorage::new()),
+            request_context: None,
+            tenant: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn streaming_passthrough_uses_default_provider_override_and_falls_back_to_url() {
+    use openai_protocol::worker::ProviderType;
+
+    use crate::test_support::{http_client, http_client_resolving, recording_upstream, StubWorker};
+
+    const SSE: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\"output\":[]}}\n\n";
+    let (addr, recorded, server) = recording_upstream("text/event-stream", SSE).await;
+    let proxy_base = format!("http://{addr}");
+    let vendor_base = format!("http://api.anthropic.com:{}", addr.port());
+
+    let cases = [
+        (
+            proxy_base.as_str(),
+            http_client(),
+            Some(ProviderType::Anthropic),
+            "proxy-key",
+            Some("proxy-key"),
+            Some("2023-06-01"),
+            None,
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            Some(ProviderType::OpenAI),
+            "openai-key",
+            None,
+            None,
+            Some("Bearer openai-key"),
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            None,
+            "fallback-key",
+            Some("fallback-key"),
+            Some("2023-06-01"),
+            None,
+        ),
+        (
+            proxy_base.as_str(),
+            http_client(),
+            None,
+            "generic-key",
+            None,
+            None,
+            Some("Bearer generic-key"),
+        ),
+    ];
+
+    for (base, client, provider, key, want_x_api_key, want_version, want_auth) in cases {
+        let worker = StubWorker::with_provider(base, client.clone(), Some(key), provider.clone());
+        let req = minimal_streaming_request(format!("{base}/v1/responses"));
+        let response = handle_simple_streaming_passthrough(&client, &worker, None, req).await;
+        assert_eq!(response.status(), StatusCode::OK, "{base} {provider:?}");
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("stream body");
+        let sent = recorded
+            .lock()
+            .expect("recorder")
+            .pop()
+            .expect("recorded headers");
+        assert_eq!(
+            sent.get("x-api-key").and_then(|v| v.to_str().ok()),
+            want_x_api_key,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("anthropic-version").and_then(|v| v.to_str().ok()),
+            want_version,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("authorization").and_then(|v| v.to_str().ok()),
+            want_auth,
+            "{base} {provider:?}"
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn streaming_tool_interception_uses_default_provider_override_and_falls_back_to_url() {
+    use openai_protocol::worker::ProviderType;
+    use smg_mcp::McpConfig;
+
+    use crate::{
+        openai_bridge::FormatRegistry,
+        test_support::{http_client, http_client_resolving, recording_upstream, StubWorker},
+    };
+
+    const SSE: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":0,\"response\":{\"id\":\"resp_1\",\"object\":\"response\",\"created_at\":1,\"model\":\"m\",\"status\":\"completed\",\"output\":[]}}\n\n";
+    let (addr, recorded, server) = recording_upstream("text/event-stream", SSE).await;
+    let proxy_base = format!("http://{addr}");
+    let vendor_base = format!("http://api.anthropic.com:{}", addr.port());
+    let orchestrator = Arc::new(
+        McpOrchestrator::new(McpConfig::default())
+            .await
+            .expect("orchestrator"),
+    );
+
+    let cases = [
+        (
+            proxy_base.as_str(),
+            http_client(),
+            Some(ProviderType::Gemini),
+            "gemini-key",
+            Some("gemini-key"),
+            None,
+            None,
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            Some(ProviderType::OpenAI),
+            "openai-key",
+            None,
+            None,
+            Some("Bearer openai-key"),
+        ),
+        (
+            vendor_base.as_str(),
+            http_client_resolving("api.anthropic.com", addr),
+            None,
+            "fallback-key",
+            None,
+            Some("fallback-key"),
+            None,
+        ),
+        (
+            proxy_base.as_str(),
+            http_client(),
+            None,
+            "generic-key",
+            None,
+            None,
+            Some("Bearer generic-key"),
+        ),
+    ];
+
+    for (base, client, provider, key, want_goog_key, want_x_api_key, want_auth) in cases {
+        let worker = StubWorker::with_provider(base, client, Some(key), provider.clone());
+        let req = minimal_streaming_request(format!("{base}/v1/responses"));
+        let response = handle_streaming_with_tool_interception(
+            worker,
+            None,
+            req,
+            &orchestrator,
+            FormatRegistry::new(),
+            Vec::new(),
+        );
+        assert_eq!(response.status(), StatusCode::OK, "{base} {provider:?}");
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("stream body");
+        let sent = recorded
+            .lock()
+            .expect("recorder")
+            .pop()
+            .expect("recorded headers");
+        assert_eq!(
+            sent.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
+            want_goog_key,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("x-api-key").and_then(|v| v.to_str().ok()),
+            want_x_api_key,
+            "{base} {provider:?}"
+        );
+        assert_eq!(
+            sent.get("authorization").and_then(|v| v.to_str().ok()),
+            want_auth,
+            "{base} {provider:?}"
+        );
+    }
+
+    server.abort();
+}

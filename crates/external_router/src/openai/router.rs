@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     error::bad_request,
-    header_utils::extract_auth_header,
+    header_utils::{extract_auth_header, ApiProvider},
     known,
     metrics::{metrics_labels, Metrics},
     realtime::{
@@ -43,6 +43,20 @@ use crate::{
 };
 
 const WEBRTC_REQUEST_BODY_LIMIT: usize = 10 * 1024 * 1024;
+
+pub(in crate::openai) fn resolve_api_provider(
+    worker: &dyn ExternalWorker,
+    url: &str,
+) -> ApiProvider {
+    match worker.default_provider() {
+        Some(ProviderType::Anthropic) => ApiProvider::Anthropic,
+        Some(ProviderType::XAI) => ApiProvider::Xai,
+        Some(ProviderType::OpenAI) => ApiProvider::OpenAi,
+        Some(ProviderType::Gemini) => ApiProvider::Gemini,
+        Some(ProviderType::Custom(_)) => ApiProvider::Generic,
+        None => ApiProvider::from_url(url),
+    }
+}
 
 pub(super) fn resolve_provider(
     registry: &ProviderRegistry,
@@ -316,3 +330,7 @@ impl ExternalRouter for OpenAIRouter {
         "openai"
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/openai/router/tests.rs"]
+mod tests;

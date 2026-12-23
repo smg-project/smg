@@ -1,4 +1,59 @@
-use super::redacted_url;
+use std::sync::Arc;
+
+use axum::http::HeaderMap;
+use openai_protocol::worker::ProviderType;
+
+use super::{redacted_url, ExternalWorker, LoadHold};
+use crate::test_support::http_client;
+
+#[derive(Debug)]
+struct MinimalWorker {
+    client: Arc<reqwest::Client>,
+}
+
+impl ExternalWorker for MinimalWorker {
+    fn url(&self) -> &str {
+        "http://127.0.0.1:8000"
+    }
+
+    fn redacted_url(&self) -> &str {
+        "http://127.0.0.1:8000"
+    }
+
+    fn api_key(&self) -> Option<&String> {
+        None
+    }
+
+    fn model_id(&self) -> &str {
+        "m"
+    }
+
+    fn is_healthy(&self) -> bool {
+        true
+    }
+
+    fn provider_for_model(&self, _model_id: &str) -> Option<&ProviderType> {
+        None
+    }
+
+    fn record_outcome(&self, _status_code: u16) {}
+
+    fn http_client(&self) -> Arc<reqwest::Client> {
+        Arc::clone(&self.client)
+    }
+
+    fn hold_load(&self, _headers: Option<&HeaderMap>) -> LoadHold {
+        Box::new(())
+    }
+}
+
+#[test]
+fn external_worker_default_provider_defaults_to_none() {
+    let worker = MinimalWorker {
+        client: Arc::new(http_client()),
+    };
+    assert_eq!(worker.default_provider(), None);
+}
 
 #[test]
 fn a_plain_url_reads_byte_for_byte() {
