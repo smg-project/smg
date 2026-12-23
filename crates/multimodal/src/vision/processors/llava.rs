@@ -1701,9 +1701,10 @@ fn resize_and_pad_image(
 }
 
 fn check_pixel_limit(size: (u32, u32), pixel_bytes: u64, what: &str) -> Result<(), TransformError> {
-    if let Some((bytes, limit)) =
+    if let Some((_, limit)) =
         buffer_over_decoder_limit(u64::from(size.0), u64::from(size.1), pixel_bytes)
     {
+        let bytes = u128::from(size.0) * u128::from(size.1) * u128::from(pixel_bytes);
         return Err(TransformError::ShapeError(format!(
             "{what} ({}x{}) needs {bytes} bytes, above the {limit} bytes decoder limit",
             size.0, size.1
