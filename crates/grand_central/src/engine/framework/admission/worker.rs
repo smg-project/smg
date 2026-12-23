@@ -131,17 +131,22 @@ impl Held {
         now: u64,
         (columns, floor): (&[SignalColumn], &AtomicU64),
         (changed, url_faulted): (bool, bool),
-        payloads: &mut DeferredPayloads,
-    ) -> Option<(u64, bool)> {
+        (reopened, payloads): (&mut bool, &mut DeferredPayloads),
+    ) -> Option<u64> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
-            return Some((self.valid_through, false));
+            return Some(self.valid_through);
         }
         let planned = self.next_valid_through(now, columns);
         if planned < floor.load(Relaxed) {
             floor.store(planned, Release);
         }
-        let reopened = self.restate(key, (now, planned), (true, url_faulted), payloads)?;
-        Some((self.valid_through, reopened))
+        self.restate(
+            key,
+            (now, planned),
+            (true, url_faulted),
+            (reopened, payloads),
+        )?;
+        Some(self.valid_through)
     }
 
     pub(super) fn next_valid_through(&self, now: u64, columns: &[SignalColumn]) -> u64 {

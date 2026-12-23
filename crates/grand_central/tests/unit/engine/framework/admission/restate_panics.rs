@@ -6487,26 +6487,27 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
     assert_eq!(uses, [(7.0, 2)]);
 }
 
-fn with_no_window_panic_hook(f: impl FnOnce()) -> (bool, bool) {
+fn with_tracing_panic_hook(needle: &'static str, f: impl FnOnce()) -> (bool, bool) {
     use tracing::{
         subscriber::{self, NoSubscriber},
         Dispatch,
     };
 
-    struct NoWindowPanic;
+    struct TracingHookPanic;
 
-    struct PanicOnNoWindow {
+    struct PanicOnLog {
         armed: Arc<AtomicBool>,
+        needle: &'static str,
         buf: String,
     }
 
-    impl io::Write for PanicOnNoWindow {
+    impl io::Write for PanicOnLog {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
             if self.armed.load(SeqCst) {
                 self.buf.push_str(&String::from_utf8_lossy(bytes));
-                if self.buf.contains("states no running window") {
+                if self.buf.contains(self.needle) {
                     self.armed.store(false, SeqCst);
-                    panic_any(NoWindowPanic);
+                    panic_any(TracingHookPanic);
                 }
             }
             Ok(bytes.len())
@@ -6520,19 +6521,25 @@ fn with_no_window_panic_hook(f: impl FnOnce()) -> (bool, bool) {
     let armed = Arc::new(AtomicBool::new(true));
     let writer_flag = Arc::clone(&armed);
     let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
-        .with_writer(move || PanicOnNoWindow {
+        .with_writer(move || PanicOnLog {
             armed: Arc::clone(&writer_flag),
+            needle,
             buf: String::new(),
         })
         .finish();
     let _beside = Dispatch::new(NoSubscriber::default());
     let unwound = match catch_unwind(AssertUnwindSafe(|| subscriber::with_default(subscriber, f))) {
         Ok(()) => false,
-        Err(err) if err.is::<NoWindowPanic>() && !armed.load(SeqCst) => true,
+        Err(err) if err.is::<TracingHookPanic>() && !armed.load(SeqCst) => true,
         Err(err) => resume_unwind(err),
     };
     (unwound, !armed.load(SeqCst))
+}
+
+fn with_no_window_panic_hook(f: impl FnOnce()) -> (bool, bool) {
+    with_tracing_panic_hook("states no running window", f)
 }
 
 fn with_panic_on_no_window(f: impl FnOnce()) -> bool {
@@ -7183,5 +7190,334 @@ async fn join_deferred_warn_unwind_still_wakes_sibling_admission_fifo_ticket() {
         engine
             .place(&req_of("model-b", &list_b1, Some(ticket_b)))
             .expect("woken FIFO ticket in B must place immediately"),
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn decode_only_publication_with_expired_prefill_does_not_expose_mid_pass_owed_wake() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill = ready_worker(&url_of(0), MODEL);
+    let decode = ready_worker(&url_of(1), MODEL);
+    assert!(registry.register(Arc::clone(&prefill)).is_some());
+    assert!(registry.register(Arc::clone(&decode)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&prefill, 0, &QueuedSample(0), t0);
+    monitor.apply_pushed_load(&decode, 0, &QueuedSample(10), t0);
+    monitor.flush_pushed_for_test();
+    let initial = monitor.load_snapshot();
+
+    let mut admitted = Admitted::new(1);
+    let rule_p = LoadLimitRule {
+        role: "prefill",
+        index: 0,
+        pool: 0,
+        ..expiring_queued_and_sent(&mut admitted, 5.0)
+    };
+    let rule_d = LoadLimitRule {
+        role: "decode",
+        index: 0,
+        pool: 1,
+        ..queued_and_sent(5.0)
+    };
+    admitted.admit(
+        "pair",
+        (i32::MIN, -1),
+        vec![rule_p, rule_d],
+        Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        },
+        [0],
+    );
+    let admitted = Arc::new(admitted);
+    let limits = admitted.load_limits(0, MODEL).expect("pair");
+    let p_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+    let d_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+    let p_ids = [worker_id(&*prefill)];
+    let d_ids = [worker_id(&*decode)];
+    admitted.staffed(
+        &limits,
+        0,
+        (&p_list, &p_ids, None),
+        Some(&initial),
+        &clock,
+        t0,
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&d_list, &d_ids, None),
+        Some(&initial),
+        &clock,
+        t0,
+    );
+    assert_eq!(admitted.reported(&initial, &clock, t0), 0);
+    assert!(!limits.open(), "decode starts overloaded");
+    limits.waits(true);
+    assert!(!admitted.takes_owed());
+
+    let t_exp = t0 + MAX_AGE + Duration::from_secs(1);
+    monitor.apply_pushed_load(&decode, 0, &QueuedSample(0), t_exp);
+    monitor.flush_pushed_for_test();
+    let decode_only = monitor.load_snapshot();
+
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_limits = Arc::clone(&limits);
+    let saw_mid_pass = Arc::new(AtomicBool::new(false));
+    let saw_owed = Arc::new(AtomicBool::new(false));
+    let booked_expired = Arc::new(AtomicBool::new(false));
+    let mid_flag = Arc::clone(&saw_mid_pass);
+    let owed_flag = Arc::clone(&saw_owed);
+    let booked_flag = Arc::clone(&booked_expired);
+    super::after_restated(move || {
+        look::at_the_look(move || {
+            mid_flag.store(true, SeqCst);
+            let owed = hook_admitted.takes_owed();
+            owed_flag.store(owed, SeqCst);
+            if owed {
+                let booked = hook_limits.book(Part::default(), FIRST | DECODES);
+                booked_flag.store(booked, SeqCst);
+                if booked {
+                    hook_limits.unbook(FIRST | DECODES);
+                }
+            }
+        });
+    });
+
+    assert_eq!(admitted.reported(&decode_only, &clock, t_exp), 0);
+    assert!(
+        saw_mid_pass.load(SeqCst),
+        "restate_expired must run prefill after decode-only publication"
+    );
+    assert!(
+        !saw_owed.load(SeqCst),
+        "decode-only publication must not expose takes_owed() before restate_expired removes expired prefill"
+    );
+    assert!(
+        !booked_expired.load(SeqCst),
+        "mid-pass wake must not book a FIFO pair against expired prefill capacity"
+    );
+    assert!(
+        !limits.open(),
+        "expired prefill must keep pair latch closed"
+    );
+    assert!(!limits.book(Part::default(), FIRST | DECODES));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn join_edge_log_panic_still_latches_later_admission_and_wakes_fifo_ticket() {
+    use std::{
+        future::Future,
+        pin::{pin, Pin},
+        task::{Context, Poll, Waker},
+    };
+
+    use serde_json::json;
+
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::{
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            DecisionRefused, PlaceRequest, Ticket, Turn, Unplaced,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    let poll_once = |fut: Pin<&mut dyn Future<Output = Turn>>| {
+        let mut cx = Context::from_waker(Waker::noop());
+        fut.poll(&mut cx)
+    };
+    let mut document = PolicySpec::preset("round_robin").expect("preset");
+    let make_adm = |mode: Option<&str>| -> Admission {
+        let mut scheduler = json!({
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 500 }],
+        });
+        if let Some(mode) = mode {
+            scheduler["mode"] = json!(mode);
+        }
+        serde_json::from_value(json!({
+            "load_limits": {
+                "single": [{
+                    "limit": 2,
+                    "metrics": [{ "name": "sent.requests" }],
+                }],
+            },
+            "scheduler": scheduler,
+        }))
+        .expect("admission")
+    };
+    document.generation = 1;
+    document
+        .admissions
+        .insert("adm_a".to_owned(), make_adm(None));
+    document
+        .admissions
+        .insert("adm_b".to_owned(), make_adm(Some("enforce")));
+    document
+        .admissions
+        .insert("adm_c".to_owned(), make_adm(Some("enforce")));
+    let make_binding = |model: &str, admission: &str| {
+        let mut binding = document.bindings[0].clone();
+        model.clone_into(&mut binding.matcher.model);
+        binding.admission = Some(admission.to_owned());
+        binding
+    };
+    document.bindings = vec![
+        make_binding("model-a", "adm_a"),
+        make_binding("model-b", "adm_b"),
+        make_binding("model-c", "adm_c"),
+    ];
+
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let admitted = applied.engine().admitted().cloned().expect("admitted");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let worker = <BasicWorkerBuilder>::new(url_of(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .models(vec![
+            ModelCard::new("model-a"),
+            ModelCard::new("model-b"),
+            ModelCard::new("model-c"),
+        ])
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::NotReady);
+    let worker: Arc<dyn Worker> = Arc::new(worker);
+
+    let list_a1 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    let list_b1 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    let list_c1 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    fn req_of<'a>(
+        model: &'static str,
+        list: &'a PublishedList,
+        priority: i32,
+        ticket: Option<Ticket>,
+    ) -> PlaceRequest<'a> {
+        PlaceRequest {
+            priority,
+            ticket,
+            ..PlaceRequest::of(model, WorkerLists::Single(list.lent()))
+        }
+    }
+
+    assert!(engine
+        .place(&req_of("model-a", &list_a1, -100, None))
+        .is_err());
+    let Err(Unplaced::Held(ticket_b)) = engine
+        .place(&req_of("model-b", &list_b1, -100, None))
+        .map(|_| ())
+    else {
+        panic!("NotReady worker in B must hold FIFO ticket after staffing");
+    };
+    assert!(engine.place(&req_of("model-c", &list_c1, 0, None)).is_err());
+
+    let limits_c = admitted.load_limits(2, "model-c").expect("adm_c");
+    assert!(!limits_c.open(), "adm_c latch must start closed");
+
+    let mut wait_b = pin!(engine.turn(ticket_b));
+    assert_eq!(poll_once(wait_b.as_mut()), Poll::Pending);
+
+    worker.set_status(WorkerStatus::Ready);
+    let list_a2 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    let mut join_result = None;
+    let (unwound, fired) = with_tracing_panic_hook("counts a worker again", || {
+        join_result = Some(
+            engine
+                .place(&req_of("model-a", &list_a2, -100, None))
+                .map(|_| ()),
+        );
+    });
+    assert!(
+        !unwound && fired,
+        "edge log panic must fire inside InProcess::place and be caught as an engine fault"
+    );
+    assert_eq!(
+        join_result,
+        Some(Err(Unplaced::Refused(DecisionRefused::Faulted))),
+        "edge log unwind during join must fault the joining request"
+    );
+    assert!(
+        limits_c.open(),
+        "later admission latch must be updated before edge logging runs"
+    );
+    assert_eq!(
+        poll_once(wait_b.as_mut()),
+        Poll::Ready(Turn::Now),
+        "B's queued FIFO ticket must wake immediately via StaffWake even when A's edge log panics"
+    );
+    drop(
+        engine
+            .place(&req_of("model-b", &list_b1, -100, Some(ticket_b)))
+            .expect("woken FIFO ticket in B must place immediately"),
+    );
+}
+
+#[test]
+fn non_join_edge_log_panic_still_latches_later_admission_and_preserves_owed_wake() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let worker = ready_worker(&url_of(0), MODEL);
+    worker.set_status(WorkerStatus::NotReady);
+
+    let mut admitted = Admitted::new(2);
+    admitted.admit(
+        "adm_a",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, None)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "adm_b",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::SentRequests, 1.0)], 2.0, None)],
+        Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        },
+        [1],
+    );
+    let limits_a = admitted.load_limits(0, MODEL).expect("adm_a");
+    let limits_b = admitted.load_limits(1, MODEL).expect("adm_b");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let ids = [worker_id(&*worker)];
+    admitted.staffed(&limits_a, 0, (&list, &ids, None), None, &clock, t0);
+    admitted.staffed(&limits_b, 0, (&list, &ids, None), None, &clock, t0);
+    assert!(!limits_b.open());
+    limits_b.waits(true);
+    assert!(!admitted.takes_owed());
+
+    worker.set_status(WorkerStatus::Ready);
+    let target = Target {
+        id: ids[0],
+        dp_rank: 0,
+        ..Target::default()
+    };
+    let (unwound, fired) = with_tracing_panic_hook("counts a worker again", || {
+        let _ = admitted.restated_of(&target, &clock, t0 + Duration::from_millis(10));
+    });
+    assert!(
+        unwound && fired,
+        "restated_of must unwind on edge log panic"
+    );
+    limits_b.waits(false);
+    assert!(
+        limits_b.open(),
+        "later admission latch must be updated before edge logging panics"
+    );
+    assert!(
+        admitted.takes_owed(),
+        "non-join edge log unwind must preserve the reopened wake in owes"
     );
 }

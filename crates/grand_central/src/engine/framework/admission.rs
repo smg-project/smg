@@ -2224,8 +2224,13 @@ impl Held {
         ),
         (clock, now, columns, valid_through): (&DecisionClock, u64, &[SignalColumn], &AtomicU64),
         (force, check_ready, was_pending): (bool, bool, bool),
-        (retry, cleared, payloads): (&mut RetryMap, &mut Vec<Key>, &mut DeferredPayloads),
-    ) -> (u64, bool, bool) {
+        (retry, cleared, reopened, payloads): (
+            &mut RetryMap,
+            &mut Vec<Key>,
+            &mut bool,
+            &mut DeferredPayloads,
+        ),
+    ) -> (u64, bool) {
         let read = self.read(
             [given.map(Arc::as_ref), published, retained],
             clock,
@@ -2247,19 +2252,19 @@ impl Held {
                 now,
                 (columns, valid_through),
                 (changed, !read_ok),
-                payloads,
+                (reopened, payloads),
             )
         })();
-        let Some((until, woke)) = step else {
+        let Some(until) = step else {
             retain_retry(retry, key, self, (!read_ok).then_some(given).flatten());
-            return (park_due(self, now, payloads), false, false);
+            return (park_due(self, now, payloads), false);
         };
         if was_pending && read_ok {
             cleared.push(key);
         } else if !read_ok {
             retain_retry(retry, key, self, given);
         }
-        (until, woke, true)
+        (until, true)
     }
 
     /// Read the old marks before removing sends from the tally. Then read and publish the
@@ -2272,8 +2277,8 @@ impl Held {
         (id, first): Key,
         (now_micros, planned): (u64, u64),
         (wake_sized, mut url_faulted): (bool, bool),
-        payloads: &mut DeferredPayloads,
-    ) -> Option<bool> {
+        (reopened, payloads): (&mut bool, &mut DeferredPayloads),
+    ) -> Option<()> {
         payloads.meta_panicked = false;
         let ready = self.ready(payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
@@ -2298,7 +2303,6 @@ impl Held {
             None
         };
         let cells = self.cells.row(0).unwrap_or_default();
-        let mut reopened_for_waiters = false;
         let mut applied_window = false;
         let mut pending_warns = Vec::new();
         for (idx, member) in self.of.iter_mut().enumerate() {
@@ -2541,8 +2545,7 @@ impl Held {
                 || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
-                load_limits.owe();
-                reopened_for_waiters = true;
+                *reopened = true;
             }
             if to_warn != 0 {
                 pending_warns.push((idx, to_warn));
@@ -2556,7 +2559,7 @@ impl Held {
         for (idx, to_warn) in pending_warns {
             self.of[idx].warn_unbound(to_warn, &*self.worker, &mut url_faulted, payloads);
         }
-        Some(reopened_for_waiters)
+        Some(())
     }
 
     fn applied_valid_through(&self) -> u64 {
@@ -4420,8 +4423,14 @@ impl Admitted {
                 let old = held.valid_through;
                 let was_pending = pend.is_some();
                 let retained = pend.flatten().filter(|_| !no_report);
+                let mut step_reopened = false;
                 let step = || {
-                    let out = (&mut *retry, &mut cleared, &mut *payloads);
+                    let out = (
+                        &mut *retry,
+                        &mut cleared,
+                        &mut step_reopened,
+                        &mut *payloads,
+                    );
                     held.step_update(
                         key,
                         (None, published, retained.as_deref()),
@@ -4430,7 +4439,7 @@ impl Admitted {
                         out,
                     )
                 };
-                let (until, woke, _) = match catch_unwind(AssertUnwindSafe(step)) {
+                let (until, _) = match catch_unwind(AssertUnwindSafe(step)) {
                     Ok(res) => res,
                     Err(panic) => {
                         sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
@@ -4439,7 +4448,7 @@ impl Admitted {
                     }
                 };
                 update_expiry(expiries, key, old, until);
-                reopened |= woke;
+                reopened |= step_reopened;
             };
             for url in changed_urls {
                 if let Some(keys) = by_url.get(url) {
@@ -4482,16 +4491,23 @@ impl Admitted {
                     .filter(|_| !no_report);
                 let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
                 let flags = (force_all || pend, is_sweep, pend);
+                let mut step_reopened = false;
                 let step = || {
-                    let out = (&mut *retry, &mut cleared, &mut *payloads);
+                    let out = (
+                        &mut *retry,
+                        &mut cleared,
+                        &mut step_reopened,
+                        &mut *payloads,
+                    );
                     held.step_update(key, (given, pub_snap, retained.as_deref()), ctx, flags, out)
                 };
-                let (until, woke, ok) = match catch_unwind(AssertUnwindSafe(step)) {
+                let (until, ok) = match catch_unwind(AssertUnwindSafe(step)) {
                     Ok(res) => res,
                     Err(panic) => {
                         let (synced, applied) =
                             sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
                         if let Some(slot) = first_panic.as_deref_mut() {
+                            reopened |= step_reopened;
                             if slot.is_none() {
                                 *slot = Some(panic);
                             } else {
@@ -4520,7 +4536,7 @@ impl Admitted {
                     }
                 }
                 through = through.min(until);
-                reopened |= woke;
+                reopened |= step_reopened;
             }
             if !whole {
                 if let Some(loads) = published {
@@ -4534,16 +4550,19 @@ impl Admitted {
                 reopened = true;
             }
         }
-        self.latched_with_deadline(known, through);
         for key in cleared {
             retry.remove(&key);
         }
+        self.latched_with_deadline(known, through);
         let woke = reopened | self.takes_owed();
-        if let Some((_, deferred_reopened)) = deferred {
+        let ret = if let Some((_, deferred_reopened)) = deferred {
             *deferred_reopened |= woke;
-            return *deferred_reopened;
-        }
-        woke
+            *deferred_reopened
+        } else {
+            woke
+        };
+        self.say_edges(known, ret, first_panic, payloads);
+        ret
     }
 
     fn restate_expired(
@@ -4580,20 +4599,21 @@ impl Admitted {
             }
             zeros.expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
+                let mut step_reopened = false;
                 let step = || {
-                    let Some((until, woke)) = held.refresh_until(
+                    let Some(until) = held.refresh_until(
                         key,
                         now_micros,
                         (&self.columns, &self.valid_through),
                         (false, false),
-                        payloads,
+                        (&mut step_reopened, payloads),
                     ) else {
                         retry.entry(key).or_insert(None);
-                        return (park_due(held, now_micros, payloads), false);
+                        return park_due(held, now_micros, payloads);
                     };
-                    (until, woke)
+                    until
                 };
-                let (until, woke) = match catch_unwind(AssertUnwindSafe(step)) {
+                let until = match catch_unwind(AssertUnwindSafe(step)) {
                     Ok(res) => res,
                     Err(panic) => {
                         sync_unwind_expiry(
@@ -4612,37 +4632,67 @@ impl Admitted {
                 } else if until != u64::MAX {
                     zeros.expiries.insert((until, key));
                 }
-                reopened |= woke;
+                reopened |= step_reopened;
             }
         }
         drop(zeros);
         reopened
     }
 
-    fn latched_with_deadline(&self, known: &mut [Known], next: u64) {
+    fn latched_with_deadline(&self, known: &[Known], next: u64) {
         let cur = self.valid_through.load(Relaxed);
         if next < cur {
             self.valid_through.store(next, Release);
         }
-        self.latched(known);
-        if next > cur {
-            self.valid_through.store(next, Release);
-        }
-    }
-
-    /// Keep the restate lock through logging to preserve transition order.
-    fn latched(&self, known: &mut [Known]) {
         #[cfg(test)]
         tests::run_the_latch_step();
         for known in known {
             known.load_limits.latched();
             #[cfg(test)]
             tests::run_after_latch_step();
-            if let Some(admission) = self.admissions.get(known.admission) {
-                let (load_limits, said) = (&known.load_limits, &mut known.said);
+        }
+        if next > cur {
+            self.valid_through.store(next, Release);
+        }
+    }
+
+    /// Keep the restate lock through logging to preserve transition order.
+    fn say_edges(
+        &self,
+        known: &mut [Known],
+        woke: bool,
+        mut first_panic: Option<&mut Option<Box<dyn Any + Send>>>,
+        payloads: &mut DeferredPayloads,
+    ) {
+        struct OweOnUnwind<'a>(&'a Admitted, bool);
+        impl Drop for OweOnUnwind<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.owes.0.store(true, SeqCst);
+                }
+            }
+        }
+        let mut owe = OweOnUnwind(self, woke && first_panic.is_none());
+        for known in known {
+            let Some(admission) = self.admissions.get(known.admission) else {
+                continue;
+            };
+            let (load_limits, said) = (&known.load_limits, &mut known.said);
+            if let Some(slot) = first_panic.as_deref_mut() {
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                    load_limits.say(said, &admission.name, &known.model);
+                })) {
+                    if slot.is_none() {
+                        *slot = Some(panic);
+                    } else {
+                        payloads.payloads.push(panic);
+                    }
+                }
+            } else {
                 load_limits.say(said, &admission.name, &known.model);
             }
         }
+        owe.1 = false;
     }
 
     /// As with reports and upkeep, release `kept` before taking the tickets lock.
@@ -4707,19 +4757,20 @@ impl Admitted {
                         self.valid_through.store(planned, Release);
                         lowered = true;
                     }
+                    let mut step_reopened = false;
                     let step = || match held.restate(
                         key,
                         (now_micros, planned),
                         (wake_sized, false),
-                        defer.sink(),
+                        (&mut step_reopened, defer.sink()),
                     ) {
-                        Some(reopened) => (planned, reopened),
+                        Some(()) => planned,
                         None => {
                             retry.entry(key).or_insert(None);
-                            (park_due(held, now_micros, defer.sink()), false)
+                            park_due(held, now_micros, defer.sink())
                         }
                     };
-                    let (until, reopened) = match catch_unwind(AssertUnwindSafe(step)) {
+                    let until = match catch_unwind(AssertUnwindSafe(step)) {
                         Ok(res) => res,
                         Err(panic) => {
                             sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
@@ -4727,7 +4778,7 @@ impl Admitted {
                             resume_unwind(panic);
                         }
                     };
-                    reopened_for_waiters |= reopened;
+                    reopened_for_waiters |= step_reopened;
                     if until != old {
                         update_expiry(expiries, key, old, until);
                         earliest = earliest.min(until);
@@ -4743,10 +4794,12 @@ impl Admitted {
             before
         };
         self.latched_with_deadline(known, next);
+        let woke = reopened_for_waiters | self.takes_owed();
+        self.say_edges(known, woke, None, defer.sink());
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);
-        (reopened_for_waiters | self.takes_owed(), faults)
+        (woke, faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
