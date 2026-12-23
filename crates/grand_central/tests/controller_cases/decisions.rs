@@ -62,9 +62,7 @@ async fn a_present_gateway_is_answered_which_worker_on_its_decide_stream() {
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let addr = addresses
@@ -256,9 +254,7 @@ async fn a_worker_added_over_the_wire_is_decided_for_a_present_gateway() {
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let gateway = addresses
@@ -529,9 +525,7 @@ async fn a_served_dispatch_and_an_issue_feed_a_registered_scorer_without_lifecyc
         .expect("the gateway listener");
     let (stop, stopped) = oneshot::channel::<()>();
     let (served, ()) = tokio::join!(
-        controller.serve(async {
-            let _ = stopped.await;
-        }),
+        controller.serve(crate::shutdown::requested(stopped)),
         async {
             timeout(PATIENCE, async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -753,9 +747,7 @@ bindings:
         .expect("the gateway listener");
     let (stop, stopped) = oneshot::channel::<()>();
     let (served, ()) = tokio::join!(
-        controller.serve(async {
-            let _ = stopped.await;
-        }),
+        controller.serve(crate::shutdown::requested(stopped)),
         async {
             timeout(PATIENCE, async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -973,9 +965,7 @@ async fn a_bucket_document_places_a_prefill_by_size_and_hears_its_issue() {
             assert_ne!(placed[0], placed[1], "the first lease's booking was heard");
         };
         let (served, asked) = tokio::join!(
-            controller.serve(async {
-                let _ = stopped.await;
-            }),
+            controller.serve(crate::shutdown::requested(stopped)),
             async {
                 let asked = timeout(PATIENCE, asks).await;
                 stop.send(()).expect("the serve is listening for the stop");
@@ -1022,9 +1012,7 @@ async fn a_served_decisions_lease_is_told_in_a_snapshot() {
     store.apply(spec).expect("above the unbound start");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let gateway = addresses
@@ -1250,9 +1238,7 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
     let worker = ready(&holder, &store, stated).expect("a ready worker");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
         let gw_addr = addresses
@@ -1526,9 +1512,7 @@ async fn a_remote_gateway_hashes_with_the_controllers_learned_block_size_from_we
     store.apply(ctrl_spec).expect("apply gen 1");
 
     let (stop, stopped) = oneshot::channel::<()>();
-    let serve = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let serve = controller.serve(crate::shutdown::requested(stopped));
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
 
@@ -1813,9 +1797,7 @@ bindings:
         assert_eq!(WorkerId(pick.expect("warm pick")[0]), p_warm);
     };
     let (served, asked) = tokio::join!(
-        controller.serve(async {
-            let _ = stopped.await;
-        }),
+        controller.serve(crate::shutdown::requested(stopped)),
         async {
             let asked = timeout(PATIENCE, asks).await;
             stop.send(()).expect("the serve is listening for the stop");
