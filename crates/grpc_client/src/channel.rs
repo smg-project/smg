@@ -73,6 +73,7 @@ use tonic::{
 use tracing::{debug, info};
 
 use self::connection::{Connection, DialFailure, End, KeepAliveTimeout, TlsDial, ALPN_H2};
+use crate::RequestDeadline;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -472,7 +473,7 @@ pub fn normalize_grpc_endpoint(endpoint: &str) -> String {
 #[cfg(feature = "test-util")]
 type CustomDial = Arc<
     dyn Fn(
-            Duration,
+            RequestDeadline,
             Option<Weak<Shared>>,
         ) -> Pin<Box<dyn Future<Output = Result<Connection, BoxError>> + Send>>
         + Send
@@ -522,11 +523,11 @@ impl Channel {
         let origin = Uri::from_static("http://in-memory.invalid");
         let peer = peer_of(&origin);
         let connector = Arc::new(connector);
-        let custom_dial: CustomDial = Arc::new(move |timeout, owner| {
+        let custom_dial: CustomDial = Arc::new(move |deadline, owner| {
             let connector = Arc::clone(&connector);
             let peer = peer.clone();
             Box::pin(
-                async move { connection::connect_with(&*connector, &peer, timeout, owner).await },
+                async move { connection::connect_with(&*connector, &peer, deadline, owner).await },
             )
         });
         let shared = Arc::new(Shared {
@@ -920,17 +921,18 @@ impl Shared {
     /// Dials the origin and publishes the connection to the clones.
     async fn dial(self: &Arc<Self>) -> Result<Connection, BoxError> {
         let owner = self.transport_hook.is_some().then(|| Arc::downgrade(self));
+        let dial_deadline = RequestDeadline::after(self.connect_timeout);
         let (o, tls, is_sib) = (&self.origin, self.tls.as_ref(), self.primary.is_some());
         let get_pin = || self.primary_live_peer().ok_or("primary down");
         let pin = is_sib.then(get_pin).transpose()?;
         #[cfg(feature = "test-util")]
         let dialled = if let Some(custom_dial) = &self.custom_dial {
-            custom_dial(self.connect_timeout, owner).await
+            custom_dial(dial_deadline, owner).await
         } else {
-            connection::connect(o, self.connect_timeout, tls, pin, owner).await
+            connection::connect(o, dial_deadline, tls, pin, owner).await
         };
         #[cfg(not(feature = "test-util"))]
-        let dialled = connection::connect(o, self.connect_timeout, tls, pin, owner).await;
+        let dialled = connection::connect(o, dial_deadline, tls, pin, owner).await;
         let connection = dialled.inspect_err(|_| self.notify(None, TransportState::Failed))?;
         let previous = self
             .live
