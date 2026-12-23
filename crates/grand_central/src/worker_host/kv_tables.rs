@@ -9,7 +9,7 @@ use std::{
     hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc,
+        Arc, Weak,
     },
 };
 
@@ -18,7 +18,8 @@ pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, 
 use kv_index::{ChainIndex, GroupViews};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
-use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
+use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason, ResyncWatch};
+use tokio::sync::watch;
 
 use super::kv_cursor::{BatchAdmission, RankCursor};
 use crate::{engine::view::WorkerId, store::workers::WorkerRow};
@@ -350,11 +351,116 @@ pub(crate) fn indexed_under(row: &WorkerRow) -> Option<&String> {
     facts.models.first().filter(|_| facts.signals.events)
 }
 
+struct StreamResync {
+    tx: watch::Sender<u64>,
+    applied: u64,
+    seen_ranks: Vec<u16>,
+}
+
+impl StreamResync {
+    fn new() -> Self {
+        Self {
+            tx: watch::channel(0).0,
+            applied: 0,
+            seen_ranks: Vec::new(),
+        }
+    }
+}
+
+pub(super) enum ResyncPlan {
+    Idle(ResyncWatch),
+    Apply(u64),
+}
+
+/// Leaf-locked per-stream resync watches for late upper-rank registrations.
+#[derive(Default)]
+pub(super) struct ResyncBook {
+    streams: Mutex<FxHashMap<WorkerId, StreamResync>>,
+}
+
+impl ResyncBook {
+    pub(super) fn open(&self, id: WorkerId) {
+        self.streams
+            .lock()
+            .entry(id)
+            .or_insert_with(StreamResync::new);
+    }
+
+    pub(super) fn close(&self, id: WorkerId) {
+        self.streams.lock().remove(&id);
+    }
+
+    pub(super) fn record_seen_rank(&self, id: WorkerId, rank: u16) -> bool {
+        let mut streams = self.streams.lock();
+        let Some(entry) = streams.get_mut(&id) else {
+            return false;
+        };
+        if !entry.seen_ranks.contains(&rank) {
+            entry.seen_ranks.push(rank);
+        }
+        true
+    }
+
+    pub(super) fn clear_seen_ranks(&self, id: WorkerId) {
+        if let Some(entry) = self.streams.lock().get_mut(&id) {
+            entry.seen_ranks.clear();
+        }
+    }
+
+    pub(super) fn upper_rank_registered(&self, rank0s: &[WorkerId], rank: u16) {
+        let mut streams = self.streams.lock();
+        for id in rank0s {
+            let Some(entry) = streams.get_mut(id) else {
+                continue;
+            };
+            if let Some(pos) = entry.seen_ranks.iter().position(|&seen| seen == rank) {
+                entry.seen_ranks.swap_remove(pos);
+                entry.tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+            }
+        }
+    }
+
+    pub(super) fn plan_resync(&self, id: WorkerId) -> Option<ResyncPlan> {
+        let mut streams = self.streams.lock();
+        let entry = streams.get_mut(&id)?;
+        let requested = *entry.tx.borrow();
+        if requested == entry.applied {
+            return Some(ResyncPlan::Idle(ResyncWatch {
+                changes: entry.tx.subscribe(),
+                applied: entry.applied,
+                resynced: false,
+            }));
+        }
+        entry.seen_ranks.clear();
+        Some(ResyncPlan::Apply(requested))
+    }
+
+    pub(super) fn finish_resync(
+        &self,
+        id: WorkerId,
+        requested: u64,
+    ) -> Option<(ResyncWatch, bool)> {
+        let mut streams = self.streams.lock();
+        let entry = streams.get_mut(&id)?;
+        let fresh = entry.applied != requested;
+        entry.applied = requested;
+        Some((
+            ResyncWatch {
+                changes: entry.tx.subscribe(),
+                applied: entry.applied,
+                resynced: true,
+            },
+            fresh,
+        ))
+    }
+}
+
 /// The worker host's KV tables: the lanes, the indexes they write and the block sizes of record.
 #[derive(Default)]
 pub struct KvTables {
     table: Mutex<Table>,
     resyncs: [AtomicU64; REASONS],
+    resync_books: Mutex<Vec<Weak<ResyncBook>>>,
     /// Bumped inside `table` lock on every `block_sizes` change so [`super::kv::KvAdapter`] skips
     /// `learn()` and [`Self::block_sizes`] reads `(epoch, sizes)` atomically.
     block_sizes_epoch: AtomicU32,
@@ -463,6 +569,37 @@ impl KvTables {
         let entry = table.lanes.get(&id)?;
         rank.is_none_or(|rank| rank == entry.rank)
             .then(|| Arc::clone(&entry.lane))
+    }
+
+    pub(super) fn has_lane(&self, id: WorkerId, rank: u16) -> bool {
+        self.lane(id, Some(rank)).is_some()
+    }
+
+    pub(super) fn attach_resync(&self, book: &Arc<ResyncBook>) {
+        let mut books = self.resync_books.lock();
+        books.retain(|weak| weak.strong_count() > 0);
+        books.push(Arc::downgrade(book));
+    }
+
+    pub(super) fn upper_rank_registered(&self, rank0s: &[WorkerId], rank: u16) {
+        if rank0s.is_empty() || rank == 0 {
+            return;
+        }
+        let live: Vec<Arc<ResyncBook>> = {
+            let mut books = self.resync_books.lock();
+            let mut live = Vec::with_capacity(books.len());
+            books.retain(|weak| match weak.upgrade() {
+                Some(book) => {
+                    live.push(book);
+                    true
+                }
+                None => false,
+            });
+            live
+        };
+        for book in live {
+            book.upper_rank_registered(rank0s, rank);
+        }
     }
 
     #[cfg(feature = "controller")]
@@ -586,6 +723,22 @@ impl KvTables {
             0
         };
         self.note(reason);
+        pending
+    }
+
+    /// Resets a lane's cursor and blocks for an in-place stream resync without counting a
+    /// `ResyncReason` slot.
+    pub(super) fn resync_in_place(&self, id: WorkerId) -> u64 {
+        let Some(lane) = self.lane(id, None) else {
+            return 0;
+        };
+        let mut lane = lane.lock();
+        let pending = lane.cursor.pending_gap();
+        lane.cursor.reset();
+        lane.degraded.store(false, Ordering::Relaxed);
+        if let Some(held) = &mut lane.held {
+            held.cleared();
+        }
         pending
     }
 

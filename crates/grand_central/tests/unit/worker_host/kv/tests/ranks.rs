@@ -1500,3 +1500,167 @@ fn a_take_publishes_its_written_snapshot_only_after_clearing_the_lane() {
     assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
     assert_eq!(sink.held(lower), 2);
 }
+
+#[test]
+fn late_upper_rank_after_skipped_batch_schedules_in_place_resync_once() {
+    let f = Ranked::new();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let snapshot_facts = |sequence| BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(sequence)
+    };
+
+    let watch = f
+        .sink
+        .take_resync(f.lower)
+        .expect("rank-0 feed exposes an in-place resync watch");
+    assert!(!watch.resynced);
+    assert_eq!(watch.applied, 0);
+    assert_eq!(*watch.changes.borrow(), 0);
+
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 0, snapshot_facts(10), &batch([store(1)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(10), &batch([store(2)])),
+        BatchOutcome::Skipped
+    );
+    assert_eq!(*watch.changes.borrow(), 0);
+
+    let upper = f.upper();
+    assert_eq!(
+        *watch.changes.borrow(),
+        1,
+        "late upper-rank registration advances the resync watch"
+    );
+
+    let applied = f.sink.take_resync(f.lower).expect("resync watch");
+    assert!(applied.resynced);
+    assert_eq!(applied.applied, 1);
+    assert_eq!(*applied.changes.borrow(), 1);
+    assert_eq!(f.sink.cursor(f.lower, 0).map(|c| c.applied), Some(0));
+    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 0);
+
+    let second = f.sink.take_resync(f.lower).expect("resync watch");
+    assert!(!second.resynced, "second take_resync is a no-op");
+    assert_eq!(second.applied, 1);
+
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(11), &batch([store(2)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
+
+    // Shadowed duplicate row at rank 1 must not trigger a spurious resync.
+    let _shadow = f.write(rank_facts("http://a:8000#1-shadow", URL, 1));
+    assert_eq!(*second.changes.borrow(), 1);
+}
+
+#[test]
+fn competing_rank_zero_preserves_existing_upper_rank_lanes_on_late_registration() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let beside = f.beside();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let snapshot_facts = |sequence| BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(sequence)
+    };
+
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 1, snapshot_facts(10), &batch([store(1)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.admit(1, 11, store(2)), BatchOutcome::Applied);
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 2);
+    assert_eq!(f.stream_of(upper), Some((f.lower, 1)));
+
+    // Only `beside` skips rank 2 before `third` registers.
+    assert_eq!(
+        f.sink
+            .admit(beside, 0, snapshot_facts(10), &batch([store(3)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink
+            .admit(beside, 2, snapshot_facts(10), &batch([store(4)])),
+        BatchOutcome::Skipped
+    );
+
+    let third = f.write(rank_facts(THIRD, URL, 2));
+
+    let lower_watch = f.sink.take_resync(f.lower).expect("lower rank-0 watch");
+    assert!(
+        !lower_watch.resynced,
+        "competing rank-0 stream that did not skip rank 2 must not resync"
+    );
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 2);
+    assert_eq!(f.stream_of(upper), Some((f.lower, 1)));
+
+    let beside_watch = f.sink.take_resync(beside).expect("beside rank-0 watch");
+    assert!(beside_watch.resynced);
+    assert_eq!(f.sink.cursor(beside, 0).map(|c| c.applied), Some(0));
+    assert_eq!(
+        f.tables.indexed_blocks(upper, 1),
+        2,
+        "resync on competing rank-0 must not clear upper lane owned by live sibling"
+    );
+    assert_eq!(f.stream_of(upper), Some((f.lower, 1)));
+
+    // Fresh snapshot on `beside` must not steal `upper` from `f.lower`, while populating `third`.
+    assert_eq!(
+        f.sink
+            .admit(beside, 1, snapshot_facts(12), &batch([store(99)])),
+        BatchOutcome::Skipped
+    );
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 2);
+    assert_eq!(f.stream_of(upper), Some((f.lower, 1)));
+    assert_eq!(
+        f.sink
+            .admit(beside, 2, snapshot_facts(12), &batch([store(4)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.indexed_blocks(third, 2), 1);
+    assert_eq!(f.stream_of(third), Some((beside, 1)));
+
+    // Even when BOTH rank-0 streams skip a late rank 3 and both resync, each preserves ownership
+    // of its own existing upper-rank lane.
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 3, snapshot_facts(13), &batch([store(5)])),
+        BatchOutcome::Skipped
+    );
+    assert_eq!(
+        f.sink
+            .admit(beside, 3, snapshot_facts(13), &batch([store(5)])),
+        BatchOutcome::Skipped
+    );
+    let rank3 = f.write(rank_facts("http://a:8000#3", URL, 3));
+    assert!(f.sink.take_resync(f.lower).expect("lower watch").resynced);
+    assert!(f.sink.take_resync(beside).expect("beside watch").resynced);
+    assert_eq!(f.stream_of(upper), Some((f.lower, 1)));
+    assert_eq!(f.stream_of(third), Some((beside, 1)));
+    assert_eq!(
+        f.sink
+            .admit(beside, 1, snapshot_facts(14), &batch([store(88)])),
+        BatchOutcome::Skipped,
+        "beside cannot steal upper while lower is reconnecting"
+    );
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 2, snapshot_facts(14), &batch([store(77)])),
+        BatchOutcome::Skipped,
+        "lower cannot steal third while beside is reconnecting"
+    );
+    assert_eq!(
+        f.sink
+            .admit(f.lower, 3, snapshot_facts(14), &batch([store(5)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(f.tables.indexed_blocks(rank3, 3), 1);
+}

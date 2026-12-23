@@ -409,16 +409,14 @@ impl HeldKv {
                     );
                 }
             }
-            // Seeded for parity with `init_kv_event_counters`: nothing here resyncs in place (the
-            // controller's sink has no `take_resync`) and `KvEventTotals` has no slot to count it.
-            if seeded {
+            if totals.member_joined_resyncs > 0 || seeded {
                 set_counter(
                     KV_EVENT_RESYNCS_TOTAL,
                     vec![
                         address.clone(),
                         Label::from_static_parts("reason", "member_joined"),
                     ],
-                    0,
+                    totals.member_joined_resyncs,
                 );
             }
             for (outcome, count) in KvGapOutcome::ALL.into_iter().zip(totals.gaps) {

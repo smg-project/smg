@@ -163,12 +163,35 @@ struct Held {
 }
 
 impl Held {
-    fn state(&mut self, row: &WorkerRow) {
+    fn state(&mut self, row: &WorkerRow) -> Option<(Arc<KvTables>, Vec<WorkerId>, u16)> {
+        let engine = dial_address(&row.facts);
+        let same_place = self.objects.get(&row.id).is_some_and(|(_, laid)| {
+            engine_of(laid.object.as_ref()) == engine && laid.remainder.dp_rank == row.facts.dp_rank
+        });
         self.unrank(row.id);
         self.rank(row.id, &row.facts);
-        if let Some(tables) = &self.tables {
-            tables.member(row);
+        let tables = self.tables.as_ref()?;
+        let new_lane = tables.member(row).is_some();
+        if row.facts.dp_rank == 0 || (!new_lane && same_place) {
+            return None;
         }
+        if !new_lane && !tables.has_lane(row.id, row.facts.dp_rank) {
+            return None;
+        }
+        let rows = self.ranks.get(engine)?;
+        let active = rows
+            .iter()
+            .find(|&&(rank, _)| rank == row.facts.dp_rank)
+            .is_some_and(|&(_, id)| id == row.id);
+        if !active {
+            return None;
+        }
+        let rank0s: Vec<WorkerId> = rows
+            .iter()
+            .filter(|&&(rank, _)| rank == 0)
+            .map(|&(_, id)| id)
+            .collect();
+        (!rank0s.is_empty()).then(|| (Arc::clone(tables), rank0s, row.facts.dp_rank))
     }
 
     fn rank(&mut self, row: WorkerId, facts: &WorkerFacts) {
@@ -1039,7 +1062,7 @@ impl<G: Generation> Objects<G> {
 
     fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
-        let held = &mut *self.held.write();
+        let mut held = self.held.write();
         let standing = held.objects.get(&row.id);
         let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
             return;
@@ -1050,8 +1073,10 @@ impl<G: Generation> Objects<G> {
             ..standing
         };
         held.replace(row.id, Some((id, laid)));
-        if dialed {
-            held.state(row);
+        let notify = dialed.then(|| held.state(row)).flatten();
+        drop(held);
+        if let Some((tables, rank0s, rank)) = notify {
+            tables.upper_rank_registered(&rank0s, rank);
         }
     }
 
@@ -1205,10 +1230,11 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).as_ref().map(host_count::of)
         };
+        let notify;
         let standing = {
             let mut entries = self.held.write();
             // The ranks first: a row laid again leaves the rank its standing object dials.
-            entries.state(row);
+            notify = entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
             let count = entries.rows.get(&id).map(|standing| &standing.count);
@@ -1222,6 +1248,9 @@ impl<G: Generation> Objects<G> {
             };
             entries.replace(row.id, Some((id.clone(), first)))
         };
+        if let Some((tables, rank0s, rank)) = notify {
+            tables.upper_rank_registered(&rank0s, rank);
+        }
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();

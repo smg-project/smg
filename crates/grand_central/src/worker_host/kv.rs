@@ -21,7 +21,7 @@ use smg_worker::{
     identity::basic::Worker,
     kv_events::{
         apply::{apply_batch_measured, BlockIndex, HeldBlocks, WorkerIndexState},
-        port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+        port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason, ResyncWatch},
         KvBatchDisposition, KvEventFeed, KvEventHost, KvGapOutcome,
     },
     metrics::writers::Metrics,
@@ -31,8 +31,8 @@ use smg_worker::{
 
 use super::{
     kv_tables::{
-        ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, SequenceHash, StoredBlock,
-        WorkerGroups,
+        ApplyError, CachedLane, ChainBlockMap, KvTables, LaneWriter, ResyncBook, ResyncPlan,
+        SequenceHash, StoredBlock, WorkerGroups,
     },
     Objects,
 };
@@ -49,6 +49,7 @@ pub struct KvAdapter {
     /// held, nothing waits for another lock of the adapter, tables or holder, or writes a series.
     feeds: Mutex<FxHashMap<WorkerId, Arc<Feed>>>,
     feeds_view: ArcSwap<FxHashMap<WorkerId, Arc<Feed>>>,
+    resyncs: Arc<ResyncBook>,
     ranks: Option<Arc<dyn Ranks>>,
     tables: Arc<KvTables>,
 }
@@ -288,6 +289,8 @@ struct Feed {
 
 impl KvAdapter {
     fn over(tables: Arc<KvTables>, ranks: Option<Arc<dyn Ranks>>) -> Self {
+        let resyncs = Arc::new(ResyncBook::default());
+        tables.attach_resync(&resyncs);
         Self {
             rows: Mutex::new(Rows::default()),
             written_view: ArcSwap::from_pointee(FxHashMap::default()),
@@ -295,6 +298,7 @@ impl KvAdapter {
             sizes: Mutex::new(HashMap::new()),
             feeds: Mutex::new(FxHashMap::default()),
             feeds_view: ArcSwap::from_pointee(FxHashMap::default()),
+            resyncs,
             ranks,
             tables,
         }
@@ -588,6 +592,8 @@ impl KvAdapter {
         };
         feeds.insert(row, Arc::new(feed));
         self.feeds_view.store(Arc::new(feeds.clone()));
+        drop(feeds);
+        self.resyncs.open(row);
     }
 
     fn model_left(&self, model: &str) {
@@ -671,6 +677,7 @@ impl KvAdapter {
         let mut record = None;
         let mut stats = None;
         let mut row_blocks = 0usize;
+        let mut newly_seen = false;
         // Held from this read through the admission: a release behind the
         // read waits for it, and its clear takes what the batch stored.
         let mut locked = applied.state.lock();
@@ -687,6 +694,7 @@ impl KvAdapter {
             self.tables
                 .admit_noted_cached(row, rank, cached_lane, facts, &mut |lane| {
                     if *emptied != Some(lane.emptied()) {
+                        newly_seen = true;
                         state.index_emptied_in(&Lane(lane), lane.worker());
                     }
                     let worker = lane.worker();
@@ -710,6 +718,9 @@ impl KvAdapter {
             BatchOutcome::Applied => {
                 if !kept {
                     self.keep(id, Arc::clone(applied));
+                }
+                if rank > 0 && newly_seen {
+                    self.resyncs.record_seen_rank(id, rank);
                 }
                 if let Some(reason) = note.resync {
                     Metrics::record_kv_event_resync(url, reason.as_str());
@@ -795,6 +806,12 @@ impl KvEventSink for KvAdapter {
         batch: &KvEventBatch,
     ) -> BatchOutcome {
         let Some(row) = self.routed(id, rank) else {
+            if rank > 0
+                && self.resyncs.record_seen_rank(id, rank)
+                && self.routed(id, rank).is_some()
+            {
+                self.resyncs.upper_rank_registered(&[id], rank);
+            }
             return BatchOutcome::Skipped;
         };
         let feeds = self.feeds_view.load();
@@ -866,6 +883,7 @@ impl KvEventSink for KvAdapter {
                     }
                     missed += self.tables.resync(row, None, reason);
                 }
+                self.resyncs.clear_seen_ranks(id);
             }
         }
         if let Some(feed) = feed {
@@ -885,6 +903,40 @@ impl KvEventSink for KvAdapter {
         }
     }
 
+    fn take_resync(&self, id: WorkerId) -> Option<ResyncWatch> {
+        let target = match self.resyncs.plan_resync(id)? {
+            ResyncPlan::Idle(watch) => return Some(watch),
+            ResyncPlan::Apply(target) => target,
+        };
+        let feed = self.feeds.lock().get(&id).cloned();
+        let mut missed = 0;
+        for (row, applied) in self.written_by(id) {
+            let locked = applied.state.lock();
+            if locked.released {
+                continue;
+            }
+            missed += self.tables.resync_in_place(row);
+            applied.blocks.store(0, Ordering::Release);
+        }
+        let (watch, fresh) = self.resyncs.finish_resync(id, target)?;
+        if let Some(feed) = feed {
+            if missed > 0 {
+                Metrics::record_kv_event_missed_batches(&feed.url, missed);
+                if let Some(runtime) = &feed.runtime {
+                    runtime.record_kv_event_missed_batches(missed);
+                }
+            }
+            if fresh {
+                Metrics::record_kv_event_resync(&feed.url, "member_joined");
+                Metrics::set_kv_index_blocks(&feed.url, 0);
+                if let Some(runtime) = &feed.runtime {
+                    runtime.record_kv_event_member_joined_resync();
+                }
+            }
+        }
+        Some(watch)
+    }
+
     fn cursor(&self, id: WorkerId, rank: u16) -> Option<KvCursor> {
         let row = self.routed(id, rank)?;
         self.tables.cursor(row, rank)
@@ -892,6 +944,7 @@ impl KvEventSink for KvAdapter {
 
     fn removed(&self, id: WorkerId) {
         self.leave(id, None, |rows| {
+            let mut closed = false;
             {
                 let mut feeds = self.feeds.lock();
                 let stays = |feed: &Arc<Feed>| feed.open.fetch_sub(1, Ordering::Relaxed) > 1;
@@ -900,7 +953,11 @@ impl KvEventSink for KvAdapter {
                 }
                 if feeds.remove(&id).is_some() {
                     self.feeds_view.store(Arc::new(feeds.clone()));
+                    closed = true;
                 }
+            }
+            if closed {
+                self.resyncs.close(id);
             }
             let own = rows
                 .written

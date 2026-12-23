@@ -185,6 +185,7 @@ pub struct KvEventTotals {
     pub unavailable: bool,
     pub batches: [u64; 5],
     pub resyncs: [u64; 6],
+    pub member_joined_resyncs: u64,
     pub gaps: [u64; 3],
     pub missed_batches: u64,
     pub stream_errors: [u64; 17],
@@ -196,6 +197,7 @@ pub(crate) struct KvEventStats {
     unavailable: AtomicBool,
     batches: [AtomicU64; 5],
     resyncs: [AtomicU64; 6],
+    member_joined_resyncs: AtomicU64,
     gaps: [AtomicU64; 3],
     missed_batches: AtomicU64,
     stream_errors: [AtomicU64; 17],
@@ -224,6 +226,10 @@ impl KvEventStats {
         self.resyncs[resync_slot(reason)].fetch_add(1, Relaxed);
     }
 
+    pub(crate) fn record_member_joined_resync(&self) {
+        self.member_joined_resyncs.fetch_add(1, Relaxed);
+    }
+
     pub(crate) fn record_gap(&self, outcome: KvGapOutcome, missed: u64) {
         self.gaps[outcome as usize].fetch_add(1, Relaxed);
         self.record_missed_batches(missed);
@@ -245,6 +251,7 @@ impl KvEventStats {
             unavailable: self.unavailable.load(Relaxed),
             batches: self.batches.each_ref().map(|c| c.load(Relaxed)),
             resyncs: self.resyncs.each_ref().map(|c| c.load(Relaxed)),
+            member_joined_resyncs: self.member_joined_resyncs.load(Relaxed),
             gaps: self.gaps.each_ref().map(|c| c.load(Relaxed)),
             missed_batches: self.missed_batches.load(Relaxed),
             stream_errors: self.stream_errors.each_ref().map(|c| c.load(Relaxed)),

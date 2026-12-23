@@ -2072,6 +2072,10 @@ impl WorkerRuntime {
         self.kv_stats().record_resync(reason);
     }
 
+    pub fn record_kv_event_member_joined_resync(&self) {
+        self.kv_stats().record_member_joined_resync();
+    }
+
     pub fn record_kv_event_gap(&self, outcome: KvGapOutcome, missed: u64) {
         self.kv_stats().record_gap(outcome, missed);
     }
