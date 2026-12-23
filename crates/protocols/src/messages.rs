@@ -280,6 +280,12 @@ macro_rules! create_message_optional_fields {
                 if matches!(field, CreateMessageField::Stream) {
                     return read.opt_bool().map(|v| self.stream = v);
                 }
+                if matches!(field, CreateMessageField::System) {
+                    if let Some(s) = read.0.strip_prefix('"').and_then(|b| read.read_str_body(b)) {
+                        self.system = Some(SystemContent::String(s.to_owned()));
+                        return Some(());
+                    }
+                }
                 match field {
                     $( CreateMessageField::$variant => write_fresh_field(&mut self.$field, read.resume(fast_json::ROOT_VALUE_DEPTH, fast_json::stream_one)?), )*
                     _ => return None,
@@ -403,18 +409,47 @@ create_message_optional_fields! {
 #[cfg(feature = "axum")]
 pub(crate) mod fast_json {
     use super::*;
+    use crate::{
+        decisions::fast_json::{mark, Cursor as DecCursor},
+        kind_read::Strict,
+        rerank::fast_json::unescape_json_str,
+    };
 
     // `serde_json` caps nesting at 128 levels; subtract open containers around resumed values.
     pub(super) const ROOT_VALUE_DEPTH: usize = 127;
     const ARRAY_ELEM_DEPTH: usize = 126;
-    const MAX_RESUME_BYTES: usize = 2048;
+    const BLOCK_ELEM_DEPTH: usize = 124;
+    pub(super) const MAX_RESUME_BYTES: usize = 2048;
+
+    const COLD: u8 = 1;
+    const GIVE_UP: u8 = 2;
+    const NO_DEFER: u8 = 3;
+    const DEFERRED: u8 = 4;
+
+    #[derive(PartialEq, Eq)]
+    enum DepthScan {
+        Ok,
+        TooDeep,
+        TooBig,
+    }
+
+    macro_rules! de_wrap {
+        ($($n:ident($t:ty, $f:expr);)*) => {$(
+            struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { $f(d).map(Self) } }
+        )*};
+    }
+    de_wrap! {
+        InputVal(Value, |d| de::DeserializeSeed::deserialize(InputValueSeed, d));
+        OneBlock(InputContentBlock, crate::kind_read::one);
+        StrictCc(Option<CacheControl>, |d| de::DeserializeSeed::deserialize(Strict(PhantomData), d));
+    }
 
     #[inline(always)]
     fn swar_zero(v: u64) -> u64 {
         v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
         let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
         Some((stream.next()?.ok()?, stream.byte_offset()))
@@ -428,7 +463,7 @@ pub(crate) mod fast_json {
         m.push(msg);
     }
 
-    pub(super) struct Cursor<'a>(&'a str, usize, bool);
+    pub(super) struct Cursor<'a>(pub(super) &'a str, usize, u8);
 
     impl<'a> Cursor<'a> {
         #[inline(always)]
@@ -459,7 +494,7 @@ pub(crate) mod fast_json {
         }
 
         #[inline(always)]
-        fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
+        pub(super) fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
             for (i, &b) in rest.as_bytes().iter().take(16).enumerate() {
                 if b == b'"' {
                     let (s, tail) = rest.split_at(i);
@@ -520,6 +555,238 @@ pub(crate) mod fast_json {
             u32::try_from(val).ok()
         }
 
+        fn read_str_owned(&mut self) -> Option<String> {
+            if let Some(s) = self.read_str_body(self.0.strip_prefix('"')?) {
+                return Some(s.to_owned());
+            }
+            let (v, rest) = unescape_json_str(self.0)?;
+            self.0 = rest;
+            Some(v)
+        }
+
+        fn str_field(&mut self, seen: &mut u8, bit: u8, dst: &mut Option<String>) -> Option<()> {
+            mark(seen, bit)
+                .map(|()| *dst = self.read_str_owned())
+                .filter(|()| dst.is_some())
+        }
+
+        fn lit<R>(&mut self, p: &str, v: R) -> Option<R> {
+            self.0 = self.0.strip_prefix(p)?;
+            Some(v)
+        }
+
+        fn read_obj(&mut self, mut f: impl FnMut(&mut Self, &'a str) -> Option<()>) -> Option<()> {
+            loop {
+                let rest = self.0.strip_prefix('"')?;
+                let k = self.read_str_body(rest).or_else(|| self.cold())?;
+                self.sep(b':')?;
+                f(self, k)?;
+                if !self.next_or_end(b'}')? {
+                    return Some(());
+                }
+            }
+        }
+
+        fn read_seq<T>(&mut self, mut one: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+            self.sep(b'[')?;
+            if self.lit("]", ()).is_some() {
+                return Some(Vec::new());
+            }
+            let a = one(self)?;
+            if !self.next_or_end(b']')? {
+                return Some(vec![a]);
+            }
+            let b = one(self)?;
+            if !self.next_or_end(b']')? {
+                return Some(vec![a, b]);
+            }
+            let mut v = Vec::with_capacity(4);
+            v.extend([a, b]);
+            loop {
+                v.push(one(self)?);
+                if !self.next_or_end(b']')? {
+                    return Some(v);
+                }
+            }
+        }
+
+        fn cold<T>(&mut self) -> Option<T> {
+            self.2 = COLD;
+            None
+        }
+
+        fn opt_cc(&mut self, s: &mut u8, b: u8, d: usize) -> Option<Option<CacheControl>> {
+            mark(s, b)?;
+            self.lit(r#"{"type":"ephemeral"}"#, Some(CacheControl::Ephemeral))
+                .or_else(|| self.lit("null", None))
+                .or_else(|| {
+                    self.2 = NO_DEFER;
+                    self.resume(d, stream_one::<StrictCc>).map(|v| v.0)
+                })
+        }
+
+        fn read_text(&mut self, mut text: Option<String>, d: usize) -> Option<TextBlock> {
+            let (mut s, mut cache_control) = (u8::from(text.is_some()), None);
+            self.read_obj(|c, k| match k {
+                "text" => c.str_field(&mut s, 1, &mut text),
+                "cache_control" => c.opt_cc(&mut s, 2, d).map(|v| cache_control = v),
+                "citations" => {
+                    mark(&mut s, 4).and_then(|()| c.lit("null", ()).or_else(|| c.cold()))
+                }
+                "type" => None,
+                _ => c.cold(),
+            })?;
+            Some(TextBlock {
+                text: text?,
+                cache_control,
+                citations: None,
+            })
+        }
+
+        #[inline(always)]
+        fn compact_text(&mut self, d: usize) -> Option<TextBlock> {
+            self.0 = self.0.strip_prefix(r#"{"type":"text","text":"#)?;
+            self.skip_ws();
+            let text = self.read_str_owned()?;
+            if self.lit("}", ()).is_none() && self.next_or_end(b'}')? {
+                return self.read_text(Some(text), d);
+            }
+            Some(TextBlock {
+                text,
+                cache_control: None,
+                citations: None,
+            })
+        }
+
+        fn read_block_fast(&mut self) -> Option<InputContentBlock> {
+            const CC: usize = BLOCK_ELEM_DEPTH - 1;
+            use InputContentBlock as B;
+            if self.0.starts_with(r#"{"type":"text","text":"#) {
+                return self.compact_text(CC).map(B::Text);
+            }
+            let tag = self
+                .0
+                .strip_prefix(r#"{"type":""#)
+                .and_then(|a| self.read_str_body(a))
+                .filter(|t| matches!(*t, "text" | "tool_use" | "tool_result" | "thinking"))
+                .or_else(|| self.cold())?;
+            self.next_or_end(b'}')?.then_some(())?;
+            match tag {
+                "text" => self.read_text(None, CC).map(B::Text),
+                "tool_use" => {
+                    let (mut s, mut id, mut name, mut input, mut cc) = (0, None, None, None, None);
+                    self.read_obj(|c, k| match k {
+                        "id" => c.str_field(&mut s, 1, &mut id),
+                        "name" => c.str_field(&mut s, 2, &mut name),
+                        "input" => mark(&mut s, 4).and_then(|()| {
+                            let mut d = DecCursor(c.0);
+                            let ok = !matches!(c.0.as_bytes().get(..3), Some(b"{\"$" | b"{\"\\"));
+                            input = ok.then(|| d.value(CC - 1).inspect(|_| c.0 = d.0)).flatten();
+                            if input.is_none() {
+                                c.2 = NO_DEFER;
+                                input = Some(c.resume(CC, stream_one::<InputVal>)?.0);
+                            }
+                            Some(())
+                        }),
+                        "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
+                        "type" => None,
+                        _ => c.cold(),
+                    })?;
+                    Some(B::ToolUse(ToolUseBlock {
+                        id: id?,
+                        name: name?,
+                        input: input?,
+                        cache_control: cc,
+                    }))
+                }
+                "tool_result" => {
+                    let (mut s, mut uid, mut body, mut e, mut cc) = (0, None, None, None, None);
+                    use ToolResultContent as Tc;
+                    use ToolResultContentBlock::Text as Tb;
+                    self.read_obj(|c, k| match k {
+                        "tool_use_id" => c.str_field(&mut s, 1, &mut uid),
+                        "content" => mark(&mut s, 2).and_then(|()| {
+                            body = match *c.0.as_bytes().first()? {
+                                b'"' => Some(Tc::String(c.read_str_owned()?)),
+                                b'n' => c.lit("null", None)?,
+                                b'[' => {
+                                    let p = c.0;
+                                    let v = c.read_seq(|x| x.compact_text(CC - 2).map(Tb));
+                                    Some(Tc::Blocks(v.or_else(|| {
+                                        c.0 = p;
+                                        c.cold()
+                                    })?))
+                                }
+                                _ => return None,
+                            };
+                            Some(())
+                        }),
+                        "is_error" => mark(&mut s, 4).and_then(|()| c.opt_bool().map(|v| e = v)),
+                        "cache_control" => c.opt_cc(&mut s, 8, CC).map(|v| cc = v),
+                        "type" => None,
+                        _ => c.cold(),
+                    })?;
+                    Some(B::ToolResult(ToolResultBlock {
+                        tool_use_id: uid?,
+                        content: body,
+                        is_error: e,
+                        cache_control: cc,
+                    }))
+                }
+                "thinking" => {
+                    let (mut s, mut thinking, mut sig) = (0, None, None);
+                    self.read_obj(|c, k| match k {
+                        "thinking" => c.str_field(&mut s, 1, &mut thinking),
+                        "signature" => mark(&mut s, 2)
+                            .and_then(|()| {
+                                c.lit("null", String::new()).or_else(|| c.read_str_owned())
+                            })
+                            .map(|v| sig = Some(v)),
+                        "type" => None,
+                        _ => c.cold(),
+                    })?;
+                    Some(B::Thinking(ThinkingBlock {
+                        thinking: thinking?,
+                        signature: sig.unwrap_or_default(),
+                    }))
+                }
+                _ => None,
+            }
+        }
+
+        #[inline(never)]
+        fn finish_blocks_msg(&mut self, role: Role, m: &mut Vec<InputMessage>) -> Option<()> {
+            let first_msg = m.is_empty();
+            let blocks = self.read_seq(|cur| {
+                let start = cur.0;
+                cur.2 = 0;
+                cur.read_block_fast().or_else(|| {
+                    (cur.2 == COLD).then_some(())?;
+                    if first_msg && start.len() > MAX_RESUME_BYTES && start.len() >= cur.1 {
+                        cur.2 = DEFERRED;
+                        return None;
+                    }
+                    (cur.2, cur.0) = (NO_DEFER, start);
+                    cur.resume(BLOCK_ELEM_DEPTH, stream_one::<OneBlock>)
+                        .map(|o| o.0)
+                })
+            });
+            let Some(blocks) = blocks.filter(|_| self.sep(b'}').is_some()) else {
+                if self.2 != DEFERRED {
+                    self.2 = GIVE_UP;
+                }
+                return None;
+            };
+            if m.capacity() == 0 {
+                let c = 4 << (usize::from(self.0.len() >= 256) + usize::from(self.0.len() >= 4096));
+                let cap = if self.0.starts_with(']') { 1 } else { c };
+                write_fresh_field(m, Vec::with_capacity(cap));
+            }
+            let content = InputContent::Blocks(blocks);
+            push_input_message(m, InputMessage { role, content });
+            Some(())
+        }
+
         #[inline(always)]
         fn try_plain_input_message(&mut self, messages: &mut Vec<InputMessage>) -> Option<()> {
             let after = self.0.strip_prefix(r#"{"role":""#)?;
@@ -530,12 +797,18 @@ pub(crate) mod fast_json {
                 _ => return None,
             };
             let quoted = rest.strip_prefix(r#"","content":"#)?;
-            let s = match self.read_str_body(quoted.strip_prefix('"')?) {
-                Some(s) => s.to_owned(),
-                None => {
-                    self.0 = quoted;
-                    self.resume(ROOT_VALUE_DEPTH, stream_one)?
-                }
+            let Some(body) = quoted.strip_prefix('"') else {
+                self.0 = quoted;
+                return quoted
+                    .starts_with('[')
+                    .then(|| self.finish_blocks_msg(role, messages))?;
+            };
+            let s = if let Some(s) = self.read_str_body(body) {
+                s.to_owned()
+            } else {
+                let (v, r) = unescape_json_str(quoted)?;
+                self.0 = r;
+                v
             };
             self.skip_ws();
             self.0 = self.0.strip_prefix('}')?;
@@ -550,18 +823,29 @@ pub(crate) mod fast_json {
             limit: usize,
             read: impl FnOnce(&'a str) -> Option<(R, usize)>,
         ) -> Option<R> {
+            let defer = std::mem::take(&mut self.2) != NO_DEFER;
             let (start, bytes) = (self.0, self.0.as_bytes());
             let big = bytes.len() > MAX_RESUME_BYTES;
-            if big && bytes.len() >= self.1 {
-                self.2 = true;
+            let obj = matches!(bytes.first(), Some(b'[' | b'{'));
+            if defer && big && bytes.len() >= self.1 {
+                let scan = if obj && limit == ROOT_VALUE_DEPTH {
+                    exceeds_depth(bytes, limit, true)
+                } else {
+                    DepthScan::TooBig
+                };
+                if scan == DepthScan::TooBig {
+                    self.2 = DEFERRED;
+                }
+                (scan == DepthScan::Ok).then_some(())?;
+            } else if obj && big && exceeds_depth(bytes, limit, false) != DepthScan::Ok {
                 return None;
             }
-            let obj = matches!(bytes.first(), Some(b'[' | b'{'));
-            (!(obj && big) || !exceeds_depth(bytes, limit)).then_some(())?;
             let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
             let (val, offset) = read(start)?;
             let slice = bytes.get(..offset)?;
-            (!(obj && !big && offset >= limit * 2) || !exceeds_depth(slice, limit)).then_some(())?;
+            (!(obj && !big && offset >= limit * 2)
+                || exceeds_depth(slice, limit, false) == DepthScan::Ok)
+                .then_some(())?;
             self.0 = start.get(offset..)?;
             Some(val)
         }
@@ -579,21 +863,33 @@ pub(crate) mod fast_json {
     }
 
     #[inline(never)]
-    fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
+    fn exceeds_depth(slice: &[u8], limit: usize, bound: bool) -> DepthScan {
         let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let ok = |m: u8, &b: &u8| m.max((b | 0x20).wrapping_sub(0x2B));
+        let q = |s: &[u8]| s.iter().fold(0u8, ok) <= 0x4F;
         let (chunks, rem) = slice.as_chunks::<224>();
-        if slice.len() <= MAX_RESUME_BYTES
+        if !bound
+            && slice.len() <= MAX_RESUME_BYTES
             && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
         {
-            return false;
+            return DepthScan::Ok;
         }
+        let end = [slice.len(), MAX_RESUME_BYTES + 1][usize::from(bound)].min(slice.len());
         let (mut depth, mut i) = (0usize, 0usize);
         while let Some(&b) = slice.get(i) {
+            if bound && i > MAX_RESUME_BYTES {
+                return DepthScan::TooBig;
+            }
             i += 1;
             match b {
                 b'"' => loop {
+                    let s = slice.get(i..end).unwrap_or(&[]);
+                    if s.len() >= 512 && q(&s[..16]) {
+                        let c = s.as_chunks::<512>().0;
+                        i += c.iter().take_while(|b| q(*b)).count() * 512;
+                    }
                     #[cfg(target_endian = "little")]
-                    for &c in slice.get(i..).unwrap_or(&[]).as_chunks::<8>().0 {
+                    for &c in slice.get(i..end).unwrap_or(&[]).as_chunks::<8>().0 {
                         let w = u64::from_le_bytes(c);
                         let m = swar_zero(w ^ 0x2222_2222_2222_2222)
                             | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
@@ -603,22 +899,25 @@ pub(crate) mod fast_json {
                         }
                         i += 8;
                     }
+                    if bound && i > MAX_RESUME_BYTES {
+                        return DepthScan::TooBig;
+                    }
                     let Some(&c) = slice.get(i) else {
-                        return false;
+                        return DepthScan::Ok;
                     };
                     i += 1 + usize::from(c == b'\\');
                     if c == b'"' {
                         break;
                     }
                 },
-                b'{' | b'[' if depth + 1 >= limit => return true,
+                b'{' | b'[' if depth + 1 >= limit => return DepthScan::TooDeep,
                 b'{' | b'[' => depth += 1,
-                b'}' | b']' if depth <= 1 => return false,
+                b'}' | b']' if depth <= 1 => return DepthScan::Ok,
                 b'}' | b']' => depth -= 1,
                 _ => {}
             }
         }
-        false
+        DepthScan::Ok
     }
 
     #[inline(never)]
@@ -628,8 +927,7 @@ pub(crate) mod fast_json {
             | CreateMessageField::Messages.bit()
             | CreateMessageField::MaxTokens.bit();
 
-        let (mut cur, mut seen, mut model_slice) =
-            (Cursor(text, text.len() / 2, false), 0u32, None);
+        let (mut cur, mut seen, mut model_slice) = (Cursor(text, text.len() / 2, 0), 0u32, None);
         let mark = |seen: &mut u32, f: CreateMessageField| {
             (*seen & f.bit() == 0).then(|| *seen |= f.bit())
         };
@@ -680,6 +978,9 @@ pub(crate) mod fast_json {
                             loop {
                                 let elem = cur.0;
                                 if cur.try_plain_input_message(&mut req.messages).is_none() {
+                                    if matches!(cur.2, GIVE_UP | DEFERRED) {
+                                        return None;
+                                    }
                                     if req.messages.is_empty() {
                                         cur.0 = list_start;
                                         let msgs = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
@@ -717,7 +1018,9 @@ pub(crate) mod fast_json {
             }
             Some(())
         })();
-        parsed.map(|()| true).or_else(|| cur.2.then_some(false))
+        parsed
+            .map(|()| true)
+            .or_else(|| (cur.2 == DEFERRED).then_some(false))
     }
 
     #[cfg(test)]
@@ -733,12 +1036,24 @@ pub(crate) mod fast_json {
                 "]".repeat(ROOT_VALUE_DEPTH),
             );
             assert!(tail.len() > MAX_RESUME_BYTES);
-            let mut cur = Cursor(&tail, tail.len() + 1, false);
-            let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
-                panic!("reader must not run when oversized container exceeds depth");
-            });
-            assert!(res.is_none());
-            assert!(!cur.2);
+            for (state, half) in [(0, tail.len() + 1), (NO_DEFER, tail.len() / 2)] {
+                let mut cur = Cursor(&tail, half, state);
+                let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
+                    panic!("reader must not run when oversized container exceeds depth");
+                });
+                assert!(res.is_none());
+                assert_ne!(cur.2, DEFERRED);
+            }
+        }
+
+        #[test]
+        fn bounded_depth_probe_stops_inside_large_quoted_string() {
+            let big_img = format!(
+                r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}"#,
+                "A".repeat(MAX_RESUME_BYTES * 8),
+            );
+            assert!(exceeds_depth(big_img.as_bytes(), BLOCK_ELEM_DEPTH, true) == DepthScan::TooBig);
+            assert!(exceeds_depth(big_img.as_bytes(), BLOCK_ELEM_DEPTH, false) == DepthScan::Ok);
         }
     }
 }

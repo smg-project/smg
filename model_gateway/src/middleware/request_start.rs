@@ -88,7 +88,18 @@ impl RequestStarted {
 
 /// Returns the time on Tokio's clock, which tests can pause.
 pub fn clock_now() -> Instant {
-    tokio::time::Instant::now().into_std()
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        // `tokio::time::Instant::now()` panics only once Tokio's context thread-local is destroyed.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return tokio::time::Instant::now().into_std();
+        }
+        Instant::now()
+    }
+    #[cfg(not(any(test, feature = "test-util")))]
+    {
+        tokio::time::Instant::now().into_std()
+    }
 }
 
 #[cfg(test)]

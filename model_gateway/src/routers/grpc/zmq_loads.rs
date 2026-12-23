@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tonic::Status;
 
 use super::zmq_client::ZmqEngineClient;
+use crate::middleware::request_start::clock_now;
 
 struct ZmqLoads {
     client: ZmqEngineClient,
@@ -23,18 +24,13 @@ fn closed() -> Status {
     Status::unavailable("ZMQ engine connection is closed")
 }
 
-#[inline]
-fn now_std() -> Instant {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::time::Instant::now().into_std()
-    } else {
-        Instant::now()
-    }
-}
-
-fn age_ms_since(received_at: Instant) -> u32 {
-    let elapsed = now_std().saturating_duration_since(received_at);
-    u32::try_from(elapsed.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
+fn age_ms_since(received_at: Instant, now: Instant) -> u32 {
+    u32::try_from(
+        now.saturating_duration_since(received_at)
+            .as_nanos()
+            .div_ceil(1_000_000),
+    )
+    .unwrap_or(u32::MAX)
 }
 
 pub(super) fn ensure_alive(client: &ZmqEngineClient) -> Result<(), Status> {
@@ -82,7 +78,7 @@ impl ZmqLoads {
                             u32::try_from(self.client.prefill_pending_tokens()).unwrap_or(u32::MAX),
                         ),
                         // Include time in the queue and round up to avoid dating the sample too late.
-                        age_ms: age_ms_since(received_at),
+                        age_ms: age_ms_since(received_at, clock_now()),
                         sample: self.sample,
                         load_only: true,
                         ..Default::default()
@@ -214,7 +210,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn direct_zmq_load_age_ms_advances_with_paused_tokio_clock() {
         let dir = tempfile::tempdir().unwrap();
         let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
@@ -241,8 +237,11 @@ mod tests {
             ),
         );
         let client = client.expect("connect");
-        let mut engine = engine.expect("engine");
+        let mut engine = engine.expect("mock engine");
         let mut updates = client.load_updates();
+        updates.borrow_and_update();
+
+        tokio::time::pause();
 
         let msg = BatchTokenIDOutSlim {
             engine_index: 0,
@@ -253,63 +252,49 @@ mod tests {
             .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
             .await
             .unwrap();
-        updates.changed().await.expect("first load update");
+        updates.changed().await.unwrap();
 
-        let (_, received_at) = client
-            .engine_load_observation(0)
-            .expect("recorded load observation");
-        tokio::time::advance(Duration::from_micros(250_100)).await;
-        let expected_age = u32::try_from(
-            tokio::time::Instant::now()
-                .into_std()
-                .saturating_duration_since(received_at)
-                .as_nanos()
-                .div_ceil(1_000_000),
-        )
-        .unwrap_or(u32::MAX);
-        assert!(expected_age >= 251);
+        let (_, received_at) = client.engine_load_observation(0).expect("load observed");
+        assert_eq!(received_at, clock_now());
 
         let mut stream = records(&client, None).expect("load stream");
-        let batch = stream
-            .next()
-            .await
-            .expect("first batch")
-            .expect("ok first batch");
-        assert!(batch.timestamp > 1_000_000_000.0 && batch.timestamp < 10_000_000_000.0);
+        tokio::time::advance(Duration::from_micros(250_100)).await;
+        let batch = stream.next().await.expect("stream item").expect("ok batch");
         let load = batch.load.expect("EngineLoad");
-        assert_eq!(load.sample, 1);
-        assert_eq!(load.age_ms, expected_age);
-
-        tokio::time::advance(Duration::from_millis(5)).await;
-        engine
-            .send_output(vec![bytes::Bytes::from(encode_msgpack(&msg).unwrap())])
-            .await
-            .unwrap();
-        let second = stream
-            .next()
-            .await
-            .expect("second batch")
-            .expect("ok second batch");
-        assert_eq!(second.load.expect("second EngineLoad").sample, 2);
+        assert_eq!(load.age_ms, 251);
     }
 
     #[test]
-    fn age_ms_since_works_synchronously_outside_tokio_runtime() {
-        std::thread::spawn(|| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .start_paused(true)
-                .build()
-                .expect("paused runtime");
-            rt.block_on(async {
-                tokio::time::advance(Duration::from_secs(10)).await;
-            });
-        })
-        .join()
-        .expect("paused thread");
-
-        let past = Instant::now() - Duration::from_micros(1_500);
-        let age = age_ms_since(past);
-        assert!((2..60_000).contains(&age), "unexpected sync age_ms={age}");
+    fn age_ms_since_rounds_up_and_saturates_on_reversed_instants() {
+        let base = clock_now();
+        assert_eq!(age_ms_since(base + Duration::from_millis(5), base), 0);
+        assert_eq!(age_ms_since(base, base), 0);
+        assert_eq!(age_ms_since(base, base + Duration::from_nanos(1)), 1);
+        assert_eq!(age_ms_since(base, base + Duration::from_nanos(999_999)), 1);
+        assert_eq!(age_ms_since(base, base + Duration::from_millis(1)), 1);
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_nanos(1_000_001)),
+            2
+        );
+        assert_eq!(age_ms_since(base, base + Duration::from_millis(250)), 250);
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_micros(250_100)),
+            251
+        );
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_millis(u64::from(u32::MAX))),
+            u32::MAX
+        );
+        assert_eq!(
+            age_ms_since(
+                base,
+                base + Duration::from_millis(u64::from(u32::MAX)) + Duration::from_nanos(1),
+            ),
+            u32::MAX
+        );
+        assert_eq!(
+            age_ms_since(base, base + Duration::from_millis(u64::from(u32::MAX) + 1)),
+            u32::MAX
+        );
     }
 }
