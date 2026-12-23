@@ -3699,7 +3699,10 @@ mod tests {
             resync_threads: Mutex::new(Vec::new()),
         });
         let (worker, engine) = connected(Script::Sequence(vec![
-            Script::StreamOpen(vec![Ok(stored_batch(&[(1, 16)]))]),
+            Script::StreamOpen(vec![Ok(KvEventBatch {
+                publisher_incarnation: 77,
+                ..stored_batch(&[(1, 16)])
+            })]),
             Script::Open,
         ]));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
@@ -3745,7 +3748,13 @@ mod tests {
         let calls = tokio::time::timeout(Duration::from_secs(5), engine.wait_calls(2))
             .await
             .expect("in-place resync reconnects immediately");
-        assert_eq!(calls[1].start_sequence_number, 0);
+        assert_eq!(
+            (
+                calls[1].start_sequence_number,
+                calls[1].publisher_incarnation
+            ),
+            (0, 0)
+        );
         {
             let threads = sink.resync_threads.lock().unwrap();
             assert!(threads.len() >= 2);
