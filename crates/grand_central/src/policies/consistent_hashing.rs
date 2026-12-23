@@ -108,48 +108,55 @@ struct RingView<'a> {
 
 impl SubRing {
     fn of_subset(
-        ring: &Ring,
+        ring: &mut Ring,
         with_rows: bool,
         rows_iter: impl Iterator<Item = (WorkerId, u32)>,
         len: usize,
     ) -> Option<(Arc<Self>, Box<[u32]>)> {
-        let mut remap = vec![FREE; ring.members.len()];
-        for (row, (id, _)) in rows_iter.enumerate() {
-            let at = ring.member_index(id)? as usize;
-            let row = u32::try_from(row).ok().filter(|&r| r != FREE)?;
-            if mem::replace(&mut remap[at], row) != FREE {
-                return None;
-            }
+        let mut picked = Vec::with_capacity(len);
+        for (row, (id, key)) in rows_iter.enumerate() {
+            picked.push((ring.member_index(id)?, key, u32::try_from(row).ok()?));
         }
-        let mut members = Vec::with_capacity(len);
-        let mut rows = Vec::with_capacity(if with_rows { len } else { 0 });
-        for (at, slot) in remap.iter_mut().enumerate() {
-            if *slot != FREE {
-                if with_rows {
-                    rows.push(*slot);
-                }
-                *slot = members.len() as u32;
-                members.push(ring.members[at]);
-            }
-        }
-        let rows = rows.into_boxed_slice();
-        if let Some(sub) = ring
-            .shown
-            .iter()
-            .find_map(|e| e.ring.as_ref().filter(|s| *s.members == *members))
-        {
+        picked.sort_unstable();
+        let twice = picked.windows(2).any(|pair| pair[0].0 == pair[1].0);
+        let ids = picked.iter().map(|&(at, ..)| ring.members[at as usize]);
+        let members: Box<[WorkerId]> = ids.collect();
+        let rows = picked.iter().map(|&(.., row)| row);
+        let rows: Box<[u32]> = rows.filter(|_| with_rows).collect();
+        let mut held = ring.shown.iter().filter_map(|e| e.ring.as_ref());
+        if let Some(sub) = held.find(|sub| sub.members == members) {
             return Some((Arc::clone(sub), rows));
         }
-        let mut entries = Vec::with_capacity(len.saturating_mul(VIRTUAL_NODES as usize));
-        for &(p, m) in &ring.entries {
-            if remap[m as usize] != FREE {
+        let need = len.saturating_mul(VIRTUAL_NODES as usize);
+        if twice || need > ring.subring_room() {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(need);
+        // Sorting the positions of a subset under a thirty-second of the ring costs less than
+        // filtering the ring's. A row's key gives them only if its member joined under that key.
+        let joined = |at, key| ring.entries.binary_search(&(position(key, 0), at)).is_ok();
+        let small = len.saturating_mul(32) < ring.members.len();
+        if small && picked.iter().all(|&(at, key, _)| joined(at, key)) {
+            for (member, &(_, key, _)) in picked.iter().enumerate() {
+                entries.extend((0..VIRTUAL_NODES).map(|v| (position(key, v), member as u32)));
+            }
+            entries.sort_unstable();
+        } else {
+            #[cfg(test)]
+            SUBRING_SCANS.with(|count| count.set(count.get() + ring.entries.len()));
+            let mut remap = vec![FREE; ring.members.len()];
+            for (member, &(at, ..)) in picked.iter().enumerate() {
+                remap[at as usize] = member as u32;
+            }
+            for &(p, m) in ring.entries.iter().filter(|e| remap[e.1 as usize] != FREE) {
                 entries.push((p, remap[m as usize]));
             }
         }
         let mut buckets = Vec::new();
         let bucket_shift = Ring::build_buckets(&entries, &mut buckets);
+        ring.subring_entries += entries.len();
         let sub = Self {
-            members: members.into(),
+            members,
             entries: entries.into(),
             buckets: buckets.into(),
             bucket_shift,
@@ -192,6 +199,9 @@ pub struct Ring {
     fence: RetiredWorkers,
     shown: Vec<ShownPool>,
     shown_epoch: u64,
+    /// The entries of the shown pools' sub-rings, one they share counted once: at most four times
+    /// the ring's own, a ring under 2^20 entries counting as that many (64 MiB of entries).
+    subring_entries: usize,
 }
 
 /// Cap bucket directory at 1 Mi slots (4 MiB) for very large fleets.
@@ -301,12 +311,21 @@ impl Ring {
         joiners.len()
     }
 
+    fn subring_room(&self) -> usize {
+        (4 * self.entries.len().max(1 << 20)).saturating_sub(self.subring_entries)
+    }
+
     fn promote_full_shown(&mut self) {
         let full = self.members.len();
         let need = |e: &ShownPool| e.mode != WalkMode::None && e.ring.is_none() && e.len == full;
         if full == 0 || !self.shown.iter().any(need) {
             return;
         }
+        if self.entries.len() > self.subring_room() {
+            let stranded = self.shown.iter_mut().filter(|e| need(e));
+            return stranded.for_each(|e| e.mode = WalkMode::None);
+        }
+        self.subring_entries += self.entries.len();
         let shared = Arc::new(SubRing {
             members: self.members.clone().into(),
             entries: self.entries.clone().into(),
@@ -376,19 +395,15 @@ impl Ring {
         members: impl Iterator<Item = (WorkerId, u32)> + Clone,
         now: Instant,
     ) {
-        let mode = if ordered {
-            WalkMode::Ordered
-        } else {
-            WalkMode::None
-        };
-        self.show_mode(epoch, (pool, 0), mode, members, now);
+        self.show_mode(epoch, (pool, 0), ordered, false, members, now);
     }
 
     fn show_mode(
         &mut self,
         epoch: u64,
         key: (u32, u64),
-        mut mode: WalkMode,
+        mut ordered: bool,
+        by_places: bool,
         members: impl Iterator<Item = (WorkerId, u32)> + Clone,
         now: Instant,
     ) {
@@ -403,38 +418,41 @@ impl Ring {
         let (mut len, mut every, mut prev) = (0usize, true, None);
         for (id, _) in members.clone() {
             len += 1;
-            every &=
-                self.contains(id) && (mode != WalkMode::Ordered || prev.is_none_or(|p| p < id));
+            every &= self.contains(id);
+            ordered &= prev < Some(id);
             prev = Some(id);
         }
-        if !every || len > self.members.len() {
-            mode = WalkMode::None;
-        }
-        let (mut ring, mut rows) = (None, Box::default());
-        if mode != WalkMode::None && len > 0 && len < self.members.len() {
-            if let Some((sub, sub_rows)) =
-                SubRing::of_subset(self, mode == WalkMode::ByPlaces, members, len)
-            {
-                (ring, rows) = (Some(sub), sub_rows);
-            } else {
-                mode = WalkMode::None;
-            }
-        }
-        let shown = ShownPool {
+        let mode = match (every && len <= self.members.len(), ordered, by_places) {
+            (true, true, _) => WalkMode::Ordered,
+            (true, false, true) => WalkMode::ByPlaces,
+            _ => WalkMode::None,
+        };
+        let mut shown = ShownPool {
             key,
             mode,
             len,
-            ring,
-            rows,
+            ring: None,
+            rows: Box::default(),
         };
+        if mode != WalkMode::None && len > 0 && len < self.members.len() {
+            match SubRing::of_subset(self, mode == WalkMode::ByPlaces, members, len) {
+                Some((sub, rows)) => (shown.ring, shown.rows) = (Some(sub), rows),
+                None => shown.mode = WalkMode::None,
+            }
+        }
         match self.shown.binary_search_by_key(&key, |e| e.key) {
-            Ok(at) => self.shown[at] = shown,
+            Ok(at) => {
+                let old = mem::replace(&mut self.shown[at], shown).ring;
+                let gone = old.and_then(Arc::into_inner);
+                self.subring_entries -= gone.map_or(0, |sub| sub.entries.len());
+            }
             Err(at) => self.shown.insert(at, shown),
         }
     }
 
     fn forget_shown(&mut self) {
         self.shown.clear();
+        self.subring_entries = 0;
     }
 
     fn shown_slot(&self, epoch: u64, key: (u32, u64)) -> Option<usize> {
@@ -689,14 +707,9 @@ impl ConsistentHash {
     fn learn(&self, epoch: u64, key: (u32, u64), candidates: &[Candidate], has_places: bool) {
         let ordered = candidates.windows(2).all(|pair| pair[0].id < pair[1].id);
         let rows = candidates.iter().map(|row| (row.id, row.key));
-        let mode = match (ordered, has_places) {
-            (true, _) => WalkMode::Ordered,
-            (false, true) => WalkMode::ByPlaces,
-            (false, false) => WalkMode::None,
-        };
-        self.ring
-            .write()
-            .show_mode(epoch, key, mode, rows, Instant::now());
+        let now = Instant::now();
+        let mut ring = self.ring.write();
+        ring.show_mode(epoch, key, ordered, has_places, rows, now);
     }
 
     /// Key a request with no routing key by its block hashes through the deepest of `boundaries` it
@@ -919,6 +932,7 @@ fn survivor_at(id: WorkerId, candidates: &[Candidate], kept: &[u32]) -> Option<u
 thread_local! {
     static WALK_PROBES: Cell<u32> = const { Cell::new(0) };
     static WALK_FOREIGN_PROBES: Cell<u32> = const { Cell::new(0) };
+    static SUBRING_SCANS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn walk_pool(

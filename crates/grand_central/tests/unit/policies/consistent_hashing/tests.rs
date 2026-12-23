@@ -1613,8 +1613,9 @@ fn ranked_rows(scorer: &ConsistentHash, key: u64, rows: &[Candidate], kept: &[u3
     ranked.into_iter().map(|(_, row)| row).collect()
 }
 
-fn make_range(range: std::ops::RangeInclusive<u32>) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
-    let rows: Vec<Candidate> = range
+fn make_range(ids: impl IntoIterator<Item = u32>) -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
+    let rows: Vec<Candidate> = ids
+        .into_iter()
         .enumerate()
         .map(|(position, id)| Candidate {
             position: position as u32,
@@ -1636,6 +1637,27 @@ fn take_walk_probes() -> (u32, u32) {
         WALK_PROBES.with(|count| count.replace(0)),
         WALK_FOREIGN_PROBES.with(|count| count.replace(0)),
     )
+}
+
+fn take_subring_scans() -> usize {
+    SUBRING_SCANS.with(|count| count.replace(0))
+}
+
+fn held_subring_entries(ring: &Ring) -> usize {
+    let mut seen = FxHashSet::default();
+    let rings = ring.shown.iter().filter_map(|e| e.ring.as_ref());
+    let once = rings.filter(|sub| seen.insert(Arc::as_ptr(sub)));
+    once.map(|sub| sub.entries.len()).sum()
+}
+
+fn reach_of<'a>(pool: u32, reach: u64, rows: &'a [u32], ends: &'a [u32]) -> PoolFacts<'a> {
+    PoolFacts {
+        pool_size: rows.len() as u32,
+        membership_epoch: 1,
+        reach,
+        engines: view::Engines::new(pool, rows, ends),
+        ..PoolFacts::default()
+    }
 }
 
 #[test]
@@ -1928,7 +1950,7 @@ fn unordered_candidates_with_places_walk_without_full_pool_fallback() {
         take_walk_probes();
         assert!(
             shared_scorer.own(&keyed(key), &sub_pool, &rows, &mut |_| true, &mut kept),
-            "key {key}: unordered subset pool beside MANY_POOLS must walk"
+            "key {key}: unordered subset pool beside shared pools must walk"
         );
         let (_, foreign) = take_walk_probes();
         assert_eq!(
@@ -2037,24 +2059,6 @@ fn pool_rings_respect_membership_changes_key_stability_and_high_numbers() {
 
 #[test]
 fn pool_reach_distinguishes_candidate_lists_within_one_epoch() {
-    let make_ids = |ids: &[u32]| -> (Vec<Candidate>, Vec<u32>, Vec<u32>) {
-        let rows: Vec<Candidate> = ids
-            .iter()
-            .enumerate()
-            .map(|(position, &id)| Candidate {
-                position: position as u32,
-                id: WorkerId(u64::from(id)),
-                key: id,
-                health: Health {
-                    healthy: true,
-                    ..Health::default()
-                },
-                ..Candidate::default()
-            })
-            .collect();
-        let n = rows.len() as u32;
-        (rows, (0..n).collect(), (1..=n).collect())
-    };
     let scorer = ConsistentHash::new(None);
     let (six, r6, e6) = make_range(1..=6);
     for number in [1u32, 2] {
@@ -2066,8 +2070,8 @@ fn pool_reach_distinguishes_candidate_lists_within_one_epoch() {
         };
         assert!(scorer.own(&keyed(1), &pool, &six, &mut |_| true, &mut Vec::new()));
     }
-    let (list_a, ra, ea) = make_ids(&[1, 2, 3, 4, 5]);
-    let (list_b, rb, eb) = make_ids(&[1, 2, 3, 4, 6]);
+    let (list_a, ra, ea) = make_range([1, 2, 3, 4, 5]);
+    let (list_b, rb, eb) = make_range([1, 2, 3, 4, 6]);
     let pool_a = PoolFacts {
         pool_size: list_a.len() as u32,
         membership_epoch: 1,
@@ -2180,4 +2184,288 @@ fn unordered_pool_trusts_places_length_invariant_and_checks_probed_ids() {
         ),
         "walk_pool must still catch a corrupted probed row id and fall back"
     );
+}
+
+#[test]
+fn a_small_subset_ring_is_built_without_a_pass_over_the_ring() {
+    let scorer = ConsistentHash::new(None);
+    let (fleet, rf, ef) = make_range(1..=2048);
+    let whole = reach_of(1, 0, &rf, &ef);
+    assert!(scorer.own(&keyed(1), &whole, &fleet, &mut |_| true, &mut Vec::new()));
+    let all = [0, 1, 2, 3];
+
+    let (small, rs, es) = make_range(1001..=1004);
+    let mut kept = Vec::new();
+    take_subring_scans();
+    assert!(
+        scorer.own(
+            &keyed(7),
+            &reach_of(2, 0, &rs, &es),
+            &small,
+            &mut |_| true,
+            &mut kept
+        ),
+        "the first request to a 4-worker subset walks its sub-ring"
+    );
+    assert_eq!(
+        take_subring_scans(),
+        0,
+        "a 4-worker subset of 2,048 workers was built by a pass over the ring's entries"
+    );
+    assert_eq!(
+        kept,
+        ranked_rows(&ConsistentHash::new(None), 7, &small, &all)
+    );
+
+    let (half, rh, eh) = make_range(1..=1024);
+    take_subring_scans();
+    assert!(scorer.own(
+        &keyed(7),
+        &reach_of(3, 0, &rh, &eh),
+        &half,
+        &mut |_| true,
+        &mut Vec::new()
+    ));
+    assert_eq!(
+        take_subring_scans(),
+        2048 * VIRTUAL_NODES as usize,
+        "a subset of half the ring is filtered from the ring's entries in one pass"
+    );
+
+    let (mut tied, rt, et) = make_range(3001..=3004);
+    tied.reverse();
+    for (position, row) in tied.iter_mut().enumerate() {
+        row.position = position as u32;
+        row.key = row.key.min(3003);
+    }
+    let places: FxHashMap<WorkerId, u32> = tied.iter().map(|row| (row.id, row.position)).collect();
+    let unordered = PoolFacts {
+        places: Some(&places),
+        ..reach_of(4, 0, &rt, &et)
+    };
+    let plain = ConsistentHash::new(None);
+    take_subring_scans();
+    for key in 1..=64u64 {
+        kept.clear();
+        assert!(scorer.own(&keyed(key), &unordered, &tied, &mut |_| true, &mut kept));
+        assert_eq!(kept, ranked_rows(&plain, key, &tied, &all), "key {key}");
+    }
+    assert_eq!(
+        take_subring_scans(),
+        0,
+        "an unordered 4-worker subset was filtered"
+    );
+    let mut alone = Ring::new();
+    alone.add_many(tied.iter().map(|row| (row.id, row.key)));
+    {
+        let ring = scorer.ring();
+        let sub = ring.shown[ring.shown_slot(1, (4, 0)).expect("shown")]
+            .ring
+            .as_ref()
+            .expect("a sub-ring");
+        assert_eq!(&*sub.members, alone.members.as_slice());
+        assert_eq!(
+            &*sub.entries,
+            alone.entries.as_slice(),
+            "tied positions stand in the order a ring of the subset alone gives them"
+        );
+    }
+
+    let (mut rekeyed, rk, ek) = make_range(1011..=1014);
+    rekeyed[0].key = 999_999;
+    let by_row_keys = ConsistentHash::new(None);
+    let key = (1..=1_000u64)
+        .find(|&key| {
+            let by_joined_keys = ranked_rows(&scorer, key, &rekeyed, &all);
+            by_joined_keys != ranked_rows(&by_row_keys, key, &rekeyed, &all)
+        })
+        .expect("a key the joined key and the row's key place apart");
+    let ring_entries = scorer.ring().entries.len();
+    kept.clear();
+    take_subring_scans();
+    assert!(scorer.own(
+        &keyed(key),
+        &reach_of(5, 0, &rk, &ek),
+        &rekeyed,
+        &mut |_| true,
+        &mut kept
+    ));
+    assert_eq!(
+        take_subring_scans(),
+        ring_entries,
+        "a row under another key than its member joined under is filtered from the ring"
+    );
+    assert_eq!(
+        kept,
+        ranked_rows(&scorer, key, &rekeyed, &all),
+        "the sub-ring stands at the keys its members joined under"
+    );
+}
+
+fn subring_bound(ring: &Ring) -> usize {
+    4 * ring.entries.len().max(1 << 20)
+}
+
+#[test]
+fn rising_reaches_keep_promoted_sub_rings_within_their_bound() {
+    let scorer = ConsistentHash::new(None);
+    let mut walked = Vec::new();
+    for step in 0..=16u32 {
+        let (rows, rs, es) = make_range(1..=1800 + 16 * step);
+        let pool = reach_of(1, u64::from(step), &rs, &es);
+        let mut kept = Vec::new();
+        assert!(
+            scorer.own(&keyed(7), &pool, &rows, &mut |_| true, &mut kept),
+            "reach {step}: the whole ring walks"
+        );
+        walked.push(kept);
+        let ring = scorer.ring();
+        let (held, bound) = (held_subring_entries(&ring), subring_bound(&ring));
+        assert!(
+            held <= bound,
+            "reach {step}: {held} sub-ring entries, past the bound of {bound}"
+        );
+        assert_eq!(ring.subring_entries, held, "reach {step}");
+    }
+    for (step, promoted) in [(13u32, true), (14, false), (15, false)] {
+        let (rows, rs, es) = make_range(1..=1800 + 16 * step);
+        let pool = reach_of(1, u64::from(step), &rs, &es);
+        let mut kept = Vec::new();
+        let walks = scorer.own(&keyed(7), &pool, &rows, &mut |_| true, &mut kept);
+        assert_eq!(walks, promoted, "reach {step}");
+        let whole: Vec<u32> = (0..rows.len() as u32).collect();
+        let by_pass = ranked_rows(&scorer, 7, &rows, &whole);
+        assert_eq!(
+            by_pass, walked[step as usize],
+            "reach {step}: the whole pass"
+        );
+        assert!(!walks || kept == by_pass, "reach {step}: the walk");
+        let ring = scorer.ring();
+        let noted = ring.shown[ring.shown_slot(1, (1, u64::from(step))).expect("shown")].mode;
+        assert_eq!(noted != WalkMode::None, promoted, "reach {step}: the note");
+    }
+}
+
+#[test]
+fn falling_reaches_keep_built_sub_rings_within_their_bound() {
+    let scorer = ConsistentHash::new(None);
+    let (fleet, rf, ef) = make_range(1..=2048);
+    let whole = reach_of(1, 0, &rf, &ef);
+    assert!(scorer.own(&keyed(7), &whole, &fleet, &mut |_| true, &mut Vec::new()));
+    for step in 1..=16u32 {
+        let (rows, rs, es) = make_range(1..=2048 - step);
+        let pool = reach_of(1, u64::from(step), &rs, &es);
+        let walks = scorer.own(&keyed(7), &pool, &rows, &mut |_| true, &mut Vec::new());
+        let ring = scorer.ring();
+        let (held, bound) = (held_subring_entries(&ring), subring_bound(&ring));
+        assert!(
+            held <= bound,
+            "reach {step}: {held} sub-ring entries, past the bound of {bound}"
+        );
+        assert_eq!(ring.subring_entries, held, "reach {step}");
+        assert_eq!(walks, step <= 13, "reach {step}");
+    }
+    let held = scorer.ring().subring_entries;
+
+    let (refused, rr, er) = make_range(1..=2048 - 14);
+    let pool = reach_of(1, 14, &rr, &er);
+    take_subring_scans();
+    assert!(!scorer.own(&keyed(7), &pool, &refused, &mut |_| true, &mut Vec::new()));
+    assert_eq!(
+        take_subring_scans(),
+        0,
+        "a pool refused its sub-ring is not built again"
+    );
+
+    let (shared, rs, es) = make_range(1..=2048 - 1);
+    let pool = reach_of(2, 0, &rs, &es);
+    assert!(
+        scorer.own(&keyed(7), &pool, &shared, &mut |_| true, &mut Vec::new()),
+        "a pool whose members hold a sub-ring already shares it, whatever room is left"
+    );
+    let (small, rs, es) = make_range(1001..=1004);
+    let pool = reach_of(3, 0, &rs, &es);
+    assert!(
+        scorer.own(&keyed(7), &pool, &small, &mut |_| true, &mut Vec::new()),
+        "a sub-ring the room left still holds is built"
+    );
+    {
+        let ring = scorer.ring();
+        assert_eq!(ring.subring_entries, held + 4 * VIRTUAL_NODES as usize);
+        assert_eq!(ring.subring_entries, held_subring_entries(&ring));
+    }
+    let next_epoch = PoolFacts {
+        membership_epoch: 2,
+        ..pool
+    };
+    assert!(scorer.own(
+        &keyed(7),
+        &next_epoch,
+        &small,
+        &mut |_| true,
+        &mut Vec::new()
+    ));
+    assert_eq!(
+        scorer.ring().subring_entries,
+        4 * VIRTUAL_NODES as usize,
+        "a new epoch counts from nothing"
+    );
+}
+
+#[test]
+fn a_pool_shown_again_counts_the_sub_ring_it_alone_held_no_more() {
+    let now = Instant::now();
+    let rows = |ids: std::ops::RangeInclusive<u64>| ids.map(|id| (WorkerId(id), id as u32));
+    let entries = |members: usize| members * VIRTUAL_NODES as usize;
+    let mut ring = Ring::new();
+    ring.add_many(rows(1..=8));
+    ring.show(1, 1, true, rows(1..=4), now);
+    assert_eq!(ring.subring_entries, entries(4));
+    ring.show(1, 1, true, rows(5..=7), now);
+    assert_eq!(
+        ring.subring_entries,
+        entries(3),
+        "the sub-ring pool 1 alone held left"
+    );
+    ring.show(1, 2, true, rows(5..=7), now);
+    assert_eq!(
+        ring.subring_entries,
+        entries(3),
+        "pool 2 shares pool 1's sub-ring"
+    );
+    ring.show(1, 1, true, rows(1..=4), now);
+    assert_eq!(
+        ring.subring_entries,
+        entries(3) + entries(4),
+        "pool 2 still holds the sub-ring pool 1 left"
+    );
+    assert_eq!(ring.subring_entries, held_subring_entries(&ring));
+}
+
+#[test]
+fn rows_that_name_a_worker_twice_walk_no_sub_ring() {
+    let scorer = ConsistentHash::new(None);
+    let (fleet, rf, ef) = make_range(1..=256);
+    let whole = reach_of(1, 0, &rf, &ef);
+    assert!(scorer.own(&keyed(1), &whole, &fleet, &mut |_| true, &mut Vec::new()));
+
+    let (rows, rs, es) = make_range([9, 8, 7, 8]);
+    let mut places: FxHashMap<WorkerId, u32> =
+        rows.iter().map(|row| (row.id, row.position)).collect();
+    places.insert(WorkerId(1_000), 0);
+    assert_eq!(places.len(), rows.len(), "a map as long as the rows");
+    let twice = PoolFacts {
+        places: Some(&places),
+        ..reach_of(2, 0, &rs, &es)
+    };
+    assert!(!scorer.own(&keyed(7), &twice, &rows, &mut |_| true, &mut Vec::new()));
+    assert_eq!(scorer.ring().subring_entries, 0);
+}
+
+#[test]
+fn rows_shown_as_ordered_but_out_of_id_order_are_not_walked() {
+    let mut ring = Ring::new();
+    let rows = [(WorkerId(2), 2), (WorkerId(1), 1)];
+    ring.show(1, 0, true, rows.into_iter(), Instant::now());
+    assert_eq!(ring.shown(1, 0), Some(false));
 }
