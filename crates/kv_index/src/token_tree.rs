@@ -5,7 +5,6 @@ use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hash, Hasher},
-    num::NonZeroUsize,
     sync::{
         atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
@@ -2824,12 +2823,14 @@ impl TokenTree {
                 }
                 let len = strip();
                 removed_len = Some(len);
-                let Some(len) = NonZeroUsize::new(len) else {
-                    return false;
+                let dec = match len {
+                    0 => return false,
+                    len => len.min(*count),
                 };
-                let dec = len.get().min(*count);
                 *count -= dec;
                 self.total_token_count.fetch_sub(dec, Ordering::Relaxed);
+                // Only a purge takes the root row before the count reaches zero, so a tenant
+                // already off the root drops its zero row and a live tenant keeps it.
                 if *count == 0 {
                     let drop_row = match debit {
                         Debit::ClearRootAtZero => !self.clear_root_row(tenant_id),

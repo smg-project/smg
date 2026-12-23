@@ -1607,6 +1607,8 @@ impl Tree {
         }
     }
 
+    /// A row debited to zero leaves once the root stops listing the tenant, which only a removal
+    /// does; the root is read under the count's shard lock, the ensure_root_rows_cold order.
     fn sub_tenant_chars(&self, tenant_id: &TenantId, chars: usize) {
         if chars == 0 {
             return;

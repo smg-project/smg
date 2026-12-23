@@ -10164,5 +10164,6 @@ fn concurrent_evict_tenant_and_size_sweep_keep_zero_count_row() {
         });
     });
 
-    assert!(tree.get_tenant_token_counts().contains_key("t1"));
+    assert_eq!(tree.get_tenant_token_counts().get("t1"), Some(&0));
+    assert_eq!(tree.total_token_size(), 0);
 }
