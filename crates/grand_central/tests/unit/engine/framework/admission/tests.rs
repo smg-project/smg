@@ -4500,8 +4500,21 @@ fn concurrent_pick_between_sent_add_and_refreshed_room_still_notifies_sized_wait
     );
 
     let _ = room.admitted.takes_owed();
+    let reopened = Arc::new(std::sync::Mutex::new(None));
+    let reopened_hook = Arc::clone(&reopened);
     at_the_room_step(move || {
-        assert!(room.pick(3, 0, tok(50)));
+        let (kept, put) = room.admitted.record(
+            Key::Seed(3),
+            &room.load_limits,
+            tok(50),
+            FIRST,
+            &Target {
+                id: room.ids[0],
+                ..Target::default()
+            },
+        );
+        assert!(kept);
+        *reopened_hook.lock().unwrap() = Some(put);
     });
     assert!(room.admitted.sent_booked(
         (0, Key::Seed(1)),
@@ -4517,9 +4530,93 @@ fn concurrent_pick_between_sent_add_and_refreshed_room_still_notifies_sized_wait
         Some(false),
         "room rises from 200 to 450 and accepts 300-token prompt"
     );
+    let put = reopened
+        .lock()
+        .unwrap()
+        .expect("concurrent pick ran at room step");
     assert!(
-        room.admitted.takes_owed(),
-        "concurrent pick observing room increase from 200 to 450 must still owe a sized-waiter wake"
+        put.woke,
+        "concurrent pick observing room increase from 200 to 450 must return Reopened.woke"
+    );
+    assert_eq!(put.first(), Some((room.ids[0], 0)));
+    assert!(
+        !room.admitted.takes_owed(),
+        "quiet concurrent pick must not leak shared owes when room increases"
+    );
+}
+
+#[test]
+fn quiet_pick_publish_request_room_load_panic_does_not_leak_shared_owes() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let t0 = Instant::now();
+    let room: &'static Room = Box::leak(Box::new(room_holding(
+        measure::sizing(COUNT_ONLY),
+        |_| {
+            let mut sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 3.0, None);
+            sends.reopen = 100;
+            let mut req = load_limit(&[(CostTerm::InFlight, 1.0)], 10.0, None);
+            req.request_terms = super::RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            vec![sends, req]
+        },
+        1,
+    )));
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], t0), t0);
+    let zero = Part::default();
+    assert!(room.pick(1, 0, zero));
+    assert!(room.pick(2, 0, zero));
+    assert!(room.pick(3, 0, zero));
+    let _ = room.admitted.takes_owed();
+
+    // Let `in_flight_past_near` succeed on call 1, then panic inside `publish_request_room`.
+    let load_calls = Arc::new(AtomicUsize::new(0));
+    let armed = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&load_calls);
+    let armed_hook = Arc::clone(&armed);
+    let _load_hook = load_panics::on_worker_load(move |_| {
+        if armed_hook.load(SeqCst) != 0 && calls_hook.fetch_add(1, SeqCst) >= 1 {
+            std::panic::panic_any("load panic during publish_request_room");
+        }
+    });
+
+    let saw = Arc::new(std::sync::Mutex::new(None));
+    let saw_inner = Arc::clone(&saw);
+    let armed_inner = Arc::clone(&armed);
+    let calls_inner = Arc::clone(&load_calls);
+    at_the_room_step(move || {
+        at_the_room_step(move || {
+            calls_inner.store(0, SeqCst);
+            armed_inner.store(1, SeqCst);
+            let target = Target {
+                id: room.ids[0],
+                ..Target::default()
+            };
+            let (kept, put) =
+                room.admitted
+                    .record(Key::Seed(4), &room.load_limits, zero, FIRST, &target);
+            assert!(kept);
+            let leaked_owes = room.admitted.takes_owed();
+            *saw_inner.lock().unwrap() = Some((put, leaked_owes));
+        });
+        let _ = room.admitted.unbook_quiet(Key::Seed(2), FIRST);
+    });
+    let _ = room.admitted.unbook_quiet(Key::Seed(1), FIRST);
+
+    let (put, leaked_owes) = saw
+        .lock()
+        .unwrap()
+        .expect("quiet pick ran inside publish_request_room panic window");
+    assert!(
+        put.woke,
+        "quiet pick clearing send-count mark on load panic must return Reopened.woke"
+    );
+    assert!(
+        !leaked_owes,
+        "quiet pick load-panic stabilize must not leak shared owes"
     );
 }
 

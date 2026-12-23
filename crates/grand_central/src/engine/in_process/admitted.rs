@@ -243,7 +243,11 @@ impl<'d> Loaded<'_, 'd> {
             self.object.tickets.reported(self.document, now);
         }
         if limits.needs_unobservable_recheck() {
-            let wake = admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed();
+            let wake = if limits.has_unobservable_recheck() {
+                admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed()
+            } else {
+                admitted.takes_owed()
+            };
             let withheld =
                 !limits.unobservable_partial() && limits.set_unobservable_withheld(false);
             if wake {

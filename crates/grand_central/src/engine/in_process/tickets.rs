@@ -363,6 +363,9 @@ pub(crate) trait Rooms {
     fn refresh_unobservable_member(&self, _room: &LoadLimits, _m: Reopened) -> Verified {
         Verified::default()
     }
+    fn resolve_member(&self, _room: &Arc<LoadLimits>, _m: Reopened) -> Verified {
+        Verified::default()
+    }
 
     fn number(&self) -> u64;
 
@@ -3819,7 +3822,8 @@ impl Tickets {
             let mut verified = Verified::default();
             let need_refresh = match refresh {
                 Wake::Checked => room.unobservable_partial(),
-                _ => room.needs_unobservable_recheck(),
+                Wake::Keyed(_) => room.has_unobservable_recheck(),
+                Wake::Full => room.needs_unobservable_recheck(),
             };
             if has_waiting && need_refresh {
                 file.unlocked(|| match refresh {
@@ -3836,8 +3840,13 @@ impl Tickets {
                 return;
             }
             let keyed = matches!(refresh, Wake::Keyed(_));
+            if let Wake::Keyed(m) = refresh {
+                if room.sized_pool(0) && !verified.has_member() {
+                    verified = rooms.resolve_member(room, m);
+                }
+            }
             let partial = keyed && room.unobservable_partial();
-            let id = if partial || (keyed && room.sized_pool(0) && verified.has_member()) {
+            let id = if partial || (keyed && room.sized_pool(0)) {
                 let retry_raw = partial && !room.sized_pool(0);
                 file.wake_partial((admission, model), room, &verified, under, at, retry_raw)
             } else {
@@ -4042,7 +4051,9 @@ impl Rooms for InForce {
             return;
         }
         if let Some(admitted) = self.spec.engine().admitted() {
-            let _ = admitted.recheck_unobservable_in_flight(room);
+            if room.has_unobservable_recheck() {
+                let _ = admitted.recheck_unobservable_in_flight(room);
+            }
             if !room.unobservable_partial() {
                 let _ = room.set_unobservable_withheld(false);
             }
@@ -4054,6 +4065,13 @@ impl Rooms for InForce {
             return Verified::default();
         };
         admitted.recheck_unobservable_member(room, m)
+    }
+
+    fn resolve_member(&self, room: &Arc<LoadLimits>, m: Reopened) -> Verified {
+        let Some(admitted) = self.spec.engine().admitted() else {
+            return Verified::default();
+        };
+        admitted.resolve_member(room, m)
     }
 
     fn number(&self) -> u64 {

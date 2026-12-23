@@ -399,12 +399,8 @@ impl LoadLimits {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    let prev = self.add_free(
-                        pool,
-                        unobservable,
-                        level,
-                        i32::from(has) - i32::from(had),
-                    );
+                    let prev =
+                        self.add_free(pool, unobservable, level, i32::from(has) - i32::from(had));
                     if has && prev <= i64::from(room.turns_out.load(SeqCst)) {
                         gained = true;
                     }
@@ -658,7 +654,7 @@ impl Since {
         if self.load.over.load(SeqCst) & OVER_MASK != 0 {
             self.rejudged();
         } else {
-            let _ = self.publish_request_room();
+            let _ = self.publish_request_room::<true>();
         }
     }
 
@@ -735,7 +731,7 @@ impl Since {
             }
         }
         if publish && self.load.room_lock.is_some() {
-            return self.publish_request_room();
+            return self.publish_request_room::<OWE>();
         }
         self.mark_sizing_dirty();
         false
@@ -754,19 +750,65 @@ impl Since {
         up
     }
 
+    fn clamp_rooms(&self, rooms: &Rooms) {
+        for ((rule, st), src) in self.load_limits.readings(&self.load).zip(rooms) {
+            if let (true, Some(dst)) = (rule.pool == self.pool, st.room.as_deref()) {
+                dst.iter().zip(src).for_each(|(s, &v)| {
+                    let cur = f64::from_bits(s.load(Relaxed));
+                    if v < cur {
+                        s.store(v.to_bits(), Release);
+                    }
+                });
+            }
+        }
+    }
+
+    fn read_request_rooms(
+        &self,
+        turn: u32,
+        over: u64,
+        deferred: &mut DeferredPanics,
+    ) -> (Rooms, bool) {
+        let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
+        let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+        let mut reads_full = false;
+        for (at, ((rule, stated), row)) in limits.readings(&self.load).zip(&mut rooms).enumerate() {
+            let (held, cap) = stated.read();
+            let skip = rule.pool != self.pool
+                || stated.room.is_none()
+                || cap.is_infinite()
+                || over & uncounted_bit(at) != 0;
+            if skip || limits.counts_nothing(rule) {
+                continue;
+            }
+            let live = if rule.reads_sends() {
+                rule.live_with(&self.load, turn, held, stated, Some(deferred))
+            } else {
+                (held, 0.0)
+            };
+            if live.1 == f64::INFINITY {
+                reads_full = true;
+            }
+            for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
+                *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
+            }
+        }
+        (rooms, reads_full)
+    }
+
     pub(super) fn invalidate_rooms(&self) {
         self.store_rooms(&[[f64::NEG_INFINITY; BandEntries::LEVELS]; super::put_out::RULES]);
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn publish_request_room(&self) -> bool {
+    pub(super) fn publish_request_room<const OWE: bool>(&self) -> bool {
         let Some(lock) = self.load.room_lock.as_deref() else {
             return false;
         };
         let mut deferred = DeferredPanics::default();
         let guard = lock.lock();
-        let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
+        let limits = &*self.load_limits;
         loop {
             let turn = self.load.restating.load(SeqCst);
             if turn & 1 != 0 {
@@ -779,44 +821,66 @@ impl Since {
             }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let over = self.load.over.load(SeqCst);
-            let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
-            let mut reads_full = false;
-            for (at, ((rule, stated), row)) in
-                limits.readings(&self.load).zip(&mut rooms).enumerate()
-            {
-                let (held, cap) = stated.read();
-                let skip = rule.pool != self.pool
-                    || stated.room.is_none()
-                    || cap.is_infinite()
-                    || over & uncounted_bit(at) != 0;
-                if skip || limits.counts_nothing(rule) {
-                    continue;
-                }
-                let live = if rule.reads_sends() {
-                    rule.live_with(&self.load, turn, held, stated, Some(&mut deferred))
-                } else {
-                    (held, 0.0)
-                };
-                if live.1 == f64::INFINITY {
-                    reads_full = true;
-                }
-                for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
-                    *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
-                }
-            }
+            let (rooms, reads_full) = self.read_request_rooms(turn, over, &mut deferred);
             if self.load.restating.load(SeqCst) != turn {
                 continue;
             }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
                 drop(guard);
-                return self.stabilize(false, true);
+                return self.stabilize(false, OWE);
+            }
+            if over & (NOT_READY | RETIRED) != 0 {
+                if self.unobservable {
+                    self.clamp_rooms(&rooms);
+                } else {
+                    let _ = self.store_rooms(&rooms);
+                }
+                self.mark_sizing_dirty();
+                return false;
             }
             let raised = self.store_rooms(&rooms);
             self.mark_sizing_dirty();
-            return raised
-                && !reads_full
-                && over & (NOT_READY | RETIRED) == 0
-                && limits.resized(self.pool, true);
+            return raised && !reads_full && limits.resized(self.pool, OWE);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clamp_request_room(&self) {
+        let Some(lock) = self.load.room_lock.as_deref() else {
+            return;
+        };
+        let mut deferred = DeferredPanics::default();
+        let mut newly_panicked = false;
+        {
+            let _guard = lock.lock();
+            loop {
+                let turn = self.load.restating.load(SeqCst);
+                if turn & 1 != 0 {
+                    if self.load.leave_to_restate(turn) {
+                        self.invalidate_rooms();
+                        self.mark_sizing_dirty();
+                        return;
+                    }
+                    continue;
+                }
+                let panicked_before = self.load.load_panicked.load(SeqCst);
+                let over = self.load.over.load(SeqCst);
+                let (rooms, _) = self.read_request_rooms(turn, over, &mut deferred);
+                if self.load.restating.load(SeqCst) != turn {
+                    continue;
+                }
+                if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                    newly_panicked = true;
+                    continue;
+                }
+                self.clamp_rooms(&rooms);
+                self.mark_sizing_dirty();
+                break;
+            }
+        }
+        if newly_panicked {
+            self.crossed();
         }
     }
 
@@ -907,6 +971,7 @@ impl Since {
             } else if after == i64::MAX {
                 self.crossed();
             }
+            self.clamp_request_room();
             return false;
         }
         let cleared = self.stabilize(false, owe);
@@ -1054,7 +1119,14 @@ impl Since {
                 continue;
             }
             if let Some(_guard) = room_guard {
-                if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
+                if was & (NOT_READY | RETIRED) != 0 {
+                    if self.unobservable {
+                        self.clamp_rooms(&rooms);
+                    } else {
+                        let _ = self.store_rooms(&rooms);
+                    }
+                    self.mark_sizing_dirty();
+                } else if self.store_rooms(&rooms) {
                     self.mark_sizing_dirty();
                     if !reads_full {
                         room_raised |= load_limits.resized(self.pool, owe) && !owe;

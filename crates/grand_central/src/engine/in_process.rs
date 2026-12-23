@@ -842,25 +842,11 @@ impl InProcess {
         self.word_caught(tell);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn wake_owed_caught(&self, document: &InForce, key: Option<(WorkerId, u16)>) {
-        self.word_caught(|| self.wake_owed_on(document, key));
-    }
-
     #[inline(always)]
     fn tell_and_wake(&self, document: &InForce, key: Option<(WorkerId, u16)>, tell: impl FnOnce()) {
-        if self
-            .word_caught(|| {
-                tell();
-                if document.admits {
-                    self.wake_owed_on(document, key);
-                }
-            })
-            .is_none()
-            && document.admits
-        {
-            self.wake_owed_caught(document, key);
+        let _ = self.word_caught(tell);
+        if document.admits {
+            self.wake_owed_on_in_word(document, key);
         }
     }
 
@@ -900,7 +886,7 @@ impl InProcess {
             }
         }
         if wake {
-            self.wake_owed_caught(&document, Some((worker, rank)));
+            self.wake_owed_on_in_word(&document, Some((worker, rank)));
         }
     }
 

@@ -539,7 +539,9 @@ impl LoadLimits {
                 turn = s.load.restating.load(SeqCst);
                 continue;
             }
-            let in_f = s.last_unobservable_in_flight.load(SeqCst);
+            let in_f = s
+                .unobservable
+                .then(|| s.last_unobservable_in_flight.load(SeqCst));
             let takes = self.readings(&s.load).all(|(rule, stated)| {
                 if rule.pool != 0 {
                     return true;
@@ -552,7 +554,10 @@ impl LoadLimits {
                     return true;
                 }
                 let (held, cap) = stated.read();
-                let (held, added) = rule.live_cached(&s.load, turn, held, stated, in_f);
+                let (held, added) = match in_f {
+                    Some(in_f) => rule.live_cached(&s.load, turn, held, stated, in_f),
+                    None => rule.live(&s.load, turn, held, stated),
+                };
                 let marks = rule.marks(&self.hold.entries, level, cap);
                 if counts_request
                     && rule.request_terms.load_of(part.tokens, part.output)
@@ -661,7 +666,9 @@ impl LoadLimits {
             return None;
         }
         let (turn, stated) = (s.load.restating.load(SeqCst), s.load.stated.get(at)?);
-        let in_f = s.last_unobservable_in_flight.load(SeqCst);
+        let in_f = s
+            .unobservable
+            .then(|| s.last_unobservable_in_flight.load(SeqCst));
         let (held, cap) = stated.read();
         if cap.is_infinite() {
             return None;
@@ -673,7 +680,10 @@ impl LoadLimits {
             f64::INFINITY
         };
         let room = if rule.reads_sends() {
-            let ((used, _), added) = rule.live_cached(&s.load, turn, held, stated, in_f);
+            let ((used, _), added) = match in_f {
+                Some(in_f) => rule.live_cached(&s.load, turn, held, stated, in_f),
+                None => rule.live(&s.load, turn, held, stated),
+            };
             let load = used + added;
             if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
@@ -857,7 +867,8 @@ impl Reopened {
     }
 }
 
-/// Pool-0 member checked by a keyed unobservable refresh; excludes other unobservable members.
+/// Pool-0 member resolved for a keyed wake (revalidated when unobservable); excludes other
+/// unobservable members and restricts sized checks to this member.
 /// `withheld` turns true when that exclusion holds back a grant the raw counts would allow.
 #[derive(Default)]
 pub(crate) struct Verified {

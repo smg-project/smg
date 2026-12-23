@@ -905,11 +905,15 @@ impl LoadLimits {
     }
 
     #[inline]
-    pub(crate) fn needs_unobservable_recheck(&self) -> bool {
+    pub(crate) fn has_unobservable_recheck(&self) -> bool {
         self.unobservable_in_flight.load(Acquire) != 0
             || self.unobservable_stale.load(Acquire) != 0
             || self.unobservable_partial.load(Acquire) & 1 != 0
-            || self.unobservable_withheld.load(Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn needs_unobservable_recheck(&self) -> bool {
+        self.has_unobservable_recheck() || self.unobservable_withheld.load(Acquire)
     }
 
     fn unobservable_joined(&self) {
@@ -2046,7 +2050,7 @@ impl Held {
             self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
         })();
         let Some((until, woke)) = step else {
-            self.restate_failed = true;
+            self.mark_restate_failed();
             retain_retry(retry, key, self, (!read_ok).then_some(given).flatten());
             return (park_due(self, now), false, false);
         };
@@ -2348,6 +2352,25 @@ impl Held {
         }
         self.restate_failed = false;
         Some(reopened_for_waiters)
+    }
+
+    /// Debits unobservable members' own credit until readiness succeeds so a failed restate
+    /// neither leaks stale capacity nor pins healthy siblings under `unobservable_partial`.
+    #[cold]
+    fn mark_restate_failed(&mut self) {
+        self.restate_failed = true;
+        for m in &self.of {
+            if !m.unobservable {
+                continue;
+            }
+            let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
+            if was & NOT_READY == 0 {
+                let _ =
+                    m.since
+                        .load_limits
+                        .moved(m.pool, m.since.unobservable, was, was | NOT_READY);
+            }
+        }
     }
 
     #[cold]
@@ -3681,8 +3704,10 @@ impl Admitted {
         let Some(members) = members.filter(|m| was_partial && m.len() > 1) else {
             return (false, true);
         };
-        let multi_open = (0..load_limits.hold.entries.levels())
-            .any(|level| load_limits.pools[0].free[level].read().1 > 1);
+        let multi_open = (0..load_limits.hold.entries.levels()).any(|level| {
+            let (obs, unobs) = load_limits.pools[0].free[level].read();
+            unobs > 0 && obs + unobs > 1
+        });
         if !multi_open {
             return (false, true);
         }
@@ -3713,12 +3738,10 @@ impl Admitted {
         let was_partial = load_limits.unobservable_partial();
         let stale_gen = load_limits.unobservable_stale_gen();
         let mut reopened = false;
-        let mut any_failed = false;
         let members = kept.unobservable.get(&load_limits.number());
         if let Some(members) = members {
             for (key, since) in members {
                 let failed = kept.workers.get(key).is_some_and(|h| h.restate_failed);
-                any_failed |= failed;
                 reopened |= since.recheck_unobservable(true, failed);
             }
         }
@@ -3733,7 +3756,7 @@ impl Admitted {
         let (confirmed_reopened, consistent) =
             Self::confirm_unobservable(members, &kept.workers, load_limits, was_partial);
         reopened |= confirmed_reopened;
-        if consistent && !any_failed {
+        if consistent {
             load_limits.set_unobservable_partial(false);
         }
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
@@ -3780,12 +3803,35 @@ impl Admitted {
         };
         let failed = kept.workers.get(&key).is_some_and(|h| h.restate_failed);
         let others = room.len() > 1;
-        if others || failed {
+        if others {
             load_limits.set_unobservable_partial(true);
         }
         let _ = since.recheck_unobservable(false, failed);
-        if !others && !failed {
+        if !others {
             load_limits.set_unobservable_partial(false);
+        }
+        let checked = since.load.over.load(SeqCst);
+        booked::Verified {
+            member: Some((Arc::clone(since), checked)),
+            withheld: Cell::new(false),
+        }
+    }
+
+    /// Resolves a pool-0 non-unobservable member by key in O(1) for keyed sized wakes.
+    pub(crate) fn resolve_member(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        reopened: booked::Reopened,
+    ) -> booked::Verified {
+        let Some(key) = reopened.first() else {
+            return booked::Verified::default();
+        };
+        let senders = self.senders.load();
+        let Some(since) = member_among(&senders, load_limits, 0, key) else {
+            return booked::Verified::default();
+        };
+        if since.unobservable {
+            return booked::Verified::default();
         }
         let checked = since.load.over.load(SeqCst);
         booked::Verified {
@@ -3921,7 +3967,7 @@ impl Admitted {
             }
             for m in kept.workers.values().flat_map(|w| &w.of) {
                 if m.load_limits.reads_request() && m.load_limits.hold.follows() {
-                    m.since.publish_request_room();
+                    m.since.publish_request_room::<true>();
                 }
             }
         }
@@ -4127,7 +4173,6 @@ impl Admitted {
         } else {
             Vec::new()
         };
-        let mut failed_unobservable = FxHashSet::default();
         let incremental = if whole {
             None
         } else {
@@ -4211,15 +4256,8 @@ impl Admitted {
                             } else {
                                 payloads.payloads.push(panic);
                             }
-                            held.restate_failed = true;
+                            held.mark_restate_failed();
                             keep_stale(&mut stale_gens, known, held);
-                            if whole {
-                                for m in &held.of {
-                                    if m.unobservable {
-                                        failed_unobservable.insert(m.load_limits.number());
-                                    }
-                                }
-                            }
                             let keep = if old == 0 { prev_through } else { old };
                             through = through.min(keep);
                             continue;
@@ -4229,13 +4267,6 @@ impl Admitted {
                 };
                 if !ok {
                     keep_stale(&mut stale_gens, known, held);
-                    if whole {
-                        for m in &held.of {
-                            if m.unobservable {
-                                failed_unobservable.insert(m.load_limits.number());
-                            }
-                        }
-                    }
                 }
                 if whole || published.is_some() || !ok {
                     update_expiry(expiries, key, old, until);
@@ -4263,9 +4294,7 @@ impl Admitted {
                     was_partial,
                 );
                 reopened |= confirmed_reopened;
-                // `confirm_unobservable` trusts this pass to have restated every member on early
-                // returns and never re-reads readiness, so flag clears wait for a clean pass.
-                if consistent && !failed_unobservable.contains(&known.load_limits.number()) {
+                if consistent {
                     known.load_limits.set_unobservable_partial(false);
                     reopened |= known.load_limits.set_unobservable_withheld(false)
                         && known.load_limits.has_waiters();
@@ -4309,7 +4338,7 @@ impl Admitted {
                 let Some((until, woke)) =
                     held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
                 else {
-                    held.restate_failed = true;
+                    held.mark_restate_failed();
                     park_due(held, now_micros);
                     retry.entry(key).or_insert(None);
                     continue;
@@ -4421,7 +4450,7 @@ impl Admitted {
                     ) {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
-                            held.restate_failed = true;
+                            held.mark_restate_failed();
                             retry.entry(key).or_insert(None);
                         }
                     }
@@ -4538,7 +4567,7 @@ impl Admitted {
                     continue;
                 }
                 if since.load_limits.reads_request() {
-                    since.publish_request_room();
+                    since.publish_request_room::<true>();
                     if since.load.load_panicked.load(SeqCst) {
                         since.rejudged();
                         continue;

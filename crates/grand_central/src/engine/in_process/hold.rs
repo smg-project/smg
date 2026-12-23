@@ -226,7 +226,7 @@ impl Booking<'_> {
         }
         let mut reopened = reopened.woke;
         let load_limits = self.load_limits;
-        let unobservable = load_limits.needs_unobservable_recheck();
+        let unobservable = load_limits.has_unobservable_recheck();
         let admitted = unobservable
             .then(|| own.document.spec.engine().admitted())
             .flatten();
@@ -235,9 +235,10 @@ impl Booking<'_> {
             held: false,
         };
         if let Some(admitted) = admitted {
-            reopened |= admitted.recheck_unobservable_in_flight(load_limits)
-                | (!load_limits.unobservable_partial()
-                    && load_limits.set_unobservable_withheld(false));
+            reopened |= admitted.recheck_unobservable_in_flight(load_limits);
+        }
+        if !load_limits.unobservable_partial() {
+            reopened |= load_limits.set_unobservable_withheld(false);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
         let Some(model) = self.turn.take() else {
@@ -245,9 +246,10 @@ impl Booking<'_> {
         };
         let released = load_limits.unbook_quiet(self.pools);
         if let Some(admitted) = admitted {
-            reopened |= admitted.recheck_unobservable_in_flight(load_limits)
-                | (!load_limits.unobservable_partial()
-                    && load_limits.set_unobservable_withheld(false));
+            reopened |= admitted.recheck_unobservable_in_flight(load_limits);
+        }
+        if !load_limits.unobservable_partial() {
+            reopened |= load_limits.set_unobservable_withheld(false);
         }
         let lifted = hold.finish();
         if (released || lifted || reopened) && load_limits.has_waiters() {
