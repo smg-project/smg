@@ -661,3 +661,126 @@ impl Serialize for SystemOneUsage {
         map.end()
     }
 }
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use super::{SystemOneContent as C, SystemOneNoulCriteria as Nc, *};
+    use crate::decisions::fast_json::{mark, Cursor, FastJson};
+
+    #[cold]
+    #[inline(never)]
+    fn content_compound(cur: &mut Cursor<'_>, rem: usize) -> Option<C> {
+        match cur.value(rem)? {
+            Value::Object(m) => Some(C::Object(m)),
+            Value::Array(a) => Some(C::Array(a)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn read_state(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut SystemOneRequest) -> Option<()> {
+        mark(seen, 2)?;
+        match &mut req.state {
+            C::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_owned()?,
+            _ => req.state = content_compound(cur, 126)?,
+        }
+        Some(())
+    }
+
+    type NoulParts = (Option<Option<C>>, Option<Option<Nc>>);
+
+    #[inline(always)]
+    fn plain_noul(cur: &mut Cursor<'_>) -> Option<NoulParts> {
+        let (mut seen, mut instructions, mut criteria) = (0u8, None, None);
+        let mut more = cur.open(b'{', b'}')?;
+        while more {
+            if cur.field(r#""type""#) {
+                mark(&mut seen, 1)?;
+                cur.0 = cur.0.strip_prefix(r#""noul""#)?;
+            } else if cur.field(r#""instructions""#) {
+                instructions = Some(if cur.0.starts_with('"') {
+                    Some(C::Text(cur.seen_str(&mut seen, 2)?))
+                } else {
+                    cur.opt(&mut seen, 2, |c| content_compound(c, 124))?
+                });
+            } else if cur.field(r#""criteria""#) {
+                criteria = Some(cur.opt(&mut seen, 4, |c| c.resume(124))?);
+            } else {
+                return None;
+            }
+            more = cur.more(b'}')?;
+        }
+        ((seen & 1) == 1).then_some((instructions, criteria))
+    }
+
+    #[inline(always)]
+    fn read_qs(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut SystemOneRequest) -> Option<()> {
+        use SystemOneQuestion::Noul;
+        mark(seen, 4)?;
+        let mut qm = cur.open(b'{', b'}')?;
+        if qm {
+            req.questions = IndexMap::with_capacity(3);
+        }
+        while qm {
+            let (k, start) = (cur.key()?.into_owned(), cur.0);
+            if let Some((instructions, criteria)) = plain_noul(cur) {
+                req.questions.insert(
+                    k,
+                    Noul {
+                        instructions,
+                        criteria,
+                        other: Map::new(),
+                    },
+                );
+            } else {
+                req.questions.insert(k, cur.rtag::<QFields>(start)?);
+            }
+            qm = cur.more(b'}')?;
+        }
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn field_slow(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut SystemOneRequest) -> Option<()> {
+        let key = cur.key()?;
+        match key.as_ref() {
+            "model" => req.model = cur.seen_str(seen, 1)?,
+            "state" => read_state(cur, seen, req)?,
+            "questions" => read_qs(cur, seen, req)?,
+            _ => drop(req.other.insert(key.into_owned(), cur.value(126)?)),
+        }
+        Some(())
+    }
+
+    impl FastJson for SystemOneRequest {
+        fn wire_default() -> Self {
+            Self {
+                model: String::new(),
+                state: C::Text(String::new()),
+                questions: IndexMap::new(),
+                other: Map::new(),
+            }
+        }
+
+        #[inline(never)]
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<()> {
+            let (mut cur, mut seen) = (Cursor(text), 0u8);
+            let mut more = cur.open(b'{', b'}')?.then_some(true)?;
+            while more {
+                if cur.field(r#""model""#) {
+                    req.model = cur.seen_str(&mut seen, 1)?;
+                } else if cur.field(r#""state""#) {
+                    read_state(&mut cur, &mut seen, req)?;
+                } else if cur.field(r#""questions""#) {
+                    read_qs(&mut cur, &mut seen, req)?;
+                } else {
+                    field_slow(&mut cur, &mut seen, req)?;
+                }
+                more = cur.more(b'}')?;
+            }
+            cur.ws();
+            (cur.0.is_empty() && (seen & 7) == 7).then_some(())
+        }
+    }
+}

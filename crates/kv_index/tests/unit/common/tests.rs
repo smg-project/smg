@@ -507,9 +507,10 @@ fn walk_path_inline_overflow_capacity_and_drop() {
     }
 
     let drops = AtomicUsize::new(0);
-    let empty: WalkPath<DropCounter<'_>> = WalkPath::new();
+    let mut empty: WalkPath<DropCounter<'_>> = WalkPath::new();
     assert_eq!(empty.len(), 0);
     assert!(empty.last().is_none());
+    assert!(empty.pop().is_none());
     assert!(empty.get(0).is_none());
     assert!(empty.get(WALK_PATH_INLINE).is_none());
     assert_eq!(empty.iter().count(), 0);
@@ -529,6 +530,11 @@ fn walk_path_inline_overflow_capacity_and_drop() {
     assert!(inline.get(WALK_PATH_INLINE).is_none());
     let seen: Vec<usize> = inline.iter().map(|x| x.0).collect();
     assert_eq!(seen, vec![0, 1, 2, 3, 4]);
+    assert_eq!(inline.pop().map(|x| x.0), Some(4));
+    assert_eq!(inline.len(), 4);
+    assert_eq!(inline.last().map(|x| x.0), Some(3));
+    assert!(inline.get(4).is_none());
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
     drop(inline);
     assert_eq!(drops.load(Ordering::Relaxed), 5);
 
@@ -574,4 +580,25 @@ fn walk_path_inline_overflow_capacity_and_drop() {
     assert_eq!(seen, (0..40).collect::<Vec<_>>());
     drop(deep);
     assert_eq!(drops.load(Ordering::Relaxed), 40);
+
+    drops.store(0, Ordering::Relaxed);
+    let mut popped = WalkPath::new();
+    for i in 0..(WALK_PATH_INLINE + 2) {
+        popped.push(DropCounter(i, &drops));
+    }
+    assert_eq!(popped.pop().map(|x| x.0), Some(WALK_PATH_INLINE + 1));
+    assert_eq!(popped.len(), WALK_PATH_INLINE + 1);
+    assert_eq!(popped.last().map(|x| x.0), Some(WALK_PATH_INLINE));
+    assert_eq!(popped.pop().map(|x| x.0), Some(WALK_PATH_INLINE));
+    assert_eq!(popped.len(), WALK_PATH_INLINE);
+    assert_eq!(popped.last().map(|x| x.0), Some(WALK_PATH_INLINE - 1));
+    assert!(popped.get(WALK_PATH_INLINE).is_none());
+    assert_eq!(popped.pop().map(|x| x.0), Some(WALK_PATH_INLINE - 1));
+    assert_eq!(popped.len(), WALK_PATH_INLINE - 1);
+    assert_eq!(popped.last().map(|x| x.0), Some(WALK_PATH_INLINE - 2));
+    popped.push(DropCounter(99, &drops));
+    assert_eq!(popped.len(), WALK_PATH_INLINE);
+    assert_eq!(popped.last().map(|x| x.0), Some(99));
+    drop(popped);
+    assert_eq!(drops.load(Ordering::Relaxed), WALK_PATH_INLINE + 3);
 }

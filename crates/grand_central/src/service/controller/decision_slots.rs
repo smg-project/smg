@@ -41,6 +41,7 @@ use crate::{
         explain::{DecisionRecord, SampleCount, Samples},
         framework::{release, Engine},
         in_process::{self, Asker},
+        selection::{CacheAwareBranch, SelectionClass, SelectionOutcome},
         view::{fingerprint, Phase},
     },
     service::{
@@ -61,6 +62,15 @@ pub(crate) struct Part {
     pub(crate) hashes_cut: AtomicU64,
     answer_times: [AnswerTimes; 2],
     match_ratios: MatchRatios,
+    selection_branches: [AtomicU64; CacheAwareBranch::ALL.len()],
+    selection_outcomes: [AtomicU64; SelectionOutcome::ALL.len()],
+}
+
+impl Part {
+    fn record_selection(&self, class: SelectionClass) {
+        self.selection_branches[class.branch as usize].fetch_add(1, Ordering::Relaxed);
+        self.selection_outcomes[class.outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Inclusive upper bounds. The last bucket holds times beyond them all.
@@ -413,6 +423,14 @@ impl DecideStats {
         }
         (totals.buckets, totals.sum)
     }
+
+    pub(crate) fn selection_branches(&self) -> [u64; CacheAwareBranch::ALL.len()] {
+        array::from_fn(|at| self.whole(|part| &part.selection_branches[at]))
+    }
+
+    pub(crate) fn selection_outcomes(&self) -> [u64; SelectionOutcome::ALL.len()] {
+        array::from_fn(|at| self.whole(|part| &part.selection_outcomes[at]))
+    }
 }
 
 pub(crate) const QUEUE_DEPTH: usize = 128;
@@ -539,7 +557,7 @@ impl DecisionSlots {
         }
         // A replica's shared state gave the store its word already, and the
         // first stays: this gives it for deciders started with no such state.
-        lifecycle::tells(&reads.store, &reads.objects);
+        lifecycle::tells(&reads.store, &reads.objects, reads.loads.clone());
         let told = Arc::new(watch::Sender::new(false));
         let shared = Arc::new(Shared::default());
         let queues = (0..deciders)
@@ -812,10 +830,12 @@ impl Deciding {
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
         let mut overlap = Overlap::NONE;
+        let mut selection = None;
         let answer = match decided {
             Ok(Ok((term, decision, lease))) => {
                 if let Decision::Pick(pick) = &decision {
                     overlap = pick.overlap();
+                    selection = pick.selection();
                 }
                 if lease.is_some_and(|leased| past_mark(leased.lease.id) && leased.minted()) {
                     self.marked = Some(term);
@@ -863,6 +883,9 @@ impl Deciding {
         part.answer_times[outcome].record(took);
         if overlap.of != 0 && overlap.source != OverlapSource::Map {
             part.match_ratios.record(overlap.blocks, overlap.of);
+        }
+        if let Some(class) = selection {
+            part.record_selection(class);
         }
         answer
     }
@@ -1281,7 +1304,8 @@ fn decode_call(
     caught: &mut bool,
 ) -> Result<(Decision, Filed, FiledBeside), Reason> {
     let held = store.held_pair(taken.gateway, lease).map_err(busy_of)?;
-    if frame_decision::names_decode(world, objects, taken, held.held_tokens, frames) {
+    let pair = (held.held_tokens, held.named);
+    if frame_decision::names_decode(world, objects, taken, pair, frames) {
         return Err(busy_of(DecodeRefused::NotChosen));
     }
     let decided =

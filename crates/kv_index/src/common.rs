@@ -537,11 +537,21 @@ impl<T> WalkPath<T> {
 
     #[inline]
     pub(super) fn last(&self) -> Option<&T> {
-        if let Some(overflow) = self.overflow.as_deref() {
-            return overflow.last();
+        if let Some(step) = self.overflow.as_deref().and_then(|v| v.last()) {
+            return Some(step);
         }
         let idx = self.inline_len.checked_sub(1)?;
         self.inline.get(idx).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub(super) fn pop(&mut self) -> Option<T> {
+        if let Some(step) = self.overflow.as_mut().and_then(Vec::pop) {
+            return Some(step);
+        }
+        let idx = self.inline_len.checked_sub(1)?;
+        self.inline_len = idx;
+        self.inline.get_mut(idx).and_then(Option::take)
     }
 
     #[inline]
