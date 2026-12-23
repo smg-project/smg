@@ -56,6 +56,7 @@ use crate::{
 
 mod admission;
 mod explain;
+mod flush_cache;
 mod policy_spec;
 mod regimes;
 mod settings;
@@ -738,6 +739,7 @@ fn refused_off_the_leader(call: Call) -> Option<(Code, &'static str)> {
         Call::RegisterWorker
         | Call::PatchWorker
         | Call::DeregisterWorker
+        | Call::FlushWorkerCache
         | Call::Explain
         | Call::StepDown
         | Call::Replicate => Some(NOT_LEADING),
