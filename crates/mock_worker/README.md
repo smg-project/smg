@@ -1466,43 +1466,45 @@ output is unchanged). Point `--endpoint` directly at one idle engine: behind a
 router over `N` workers, the `b` streams split across engines so each decodes
 roughly `b / N` streams while the row is still labeled `b`, and a buffering
 proxy that delivers a stream in a few large bursts yields a coarse estimate (a
-single burst yields none). When a decode stream reports more than `1.1`
+single burst yields none). When a timed decode stream reports more than `1.1`
 completion tokens per visible event, `calibrate` prints one stderr note per run
-noting that the row assumes tokens are spread evenly over visible events, so an
-endpoint that hides tokens (for example reasoning) reads low. For each batch
-size `b`, `calibrate` runs up to `--repeats` waves of `b` concurrent streaming
-requests with unique 16-word prompts (no prefix hit) and `max_tokens` set to
-`--decode-tokens`, adding up to `repeats * sum(decode_batches)` requests in
-total. For each decode stream, a chunk carrying a visible event opens a timed
-burst `(time, visible_events)`. Later chunks that are ready at once join it
-without waiting, and a chunk that becomes ready after one scheduler yield joins
-it if less than 1 ms has passed since the burst's stamp. Grouping is best
-effort: chunked frames from one server write can still split into bursts
-microseconds apart, which shifts the estimate only when the first burst inside
-the window splits (the prefill sweep reads chunk by chunk with a fresh timestamp
-per chunk and no burst draining). Because the reader stamps when it can take a
-chunk rather than when the chunk reached the socket, time the client spends
-elsewhere (other streams of a large batch or a busy host) counts as arrival
-time; over a window this shifts only the two ends. Within each repeat, the
-overlap window is `[max(first_burst), min(last_burst)]`; each stream requires at
-least two bursts inside that window (and known `completion_tokens >= 2`) and
-computes its window mean `(last_inside - first_inside) / (later_inside_events *
-completion_tokens / total_visible_events)` (falling back to one token per
-visible event with a stderr note when `usage` is absent). The repeat takes the
-median across streams, and the batch takes the median across repeats — that
-median across repeats is what absorbs a single slow pass (fewer than 3 repeats
-gives no such protection). Because only burst-time differences on the same
-stream are used, constant client or network delay cancels out. Any batch size
-above the endpoint's running limit either fails the overlap check or fails a
-wave with an HTTP, timeout, or stream error; in either case that batch size is
-left out with a stderr note stating the cause (a failed wave drains its
-in-flight requests and skips remaining repeats of that batch size, while keeping
-the prefill sweep and continuing to the next batch size) rather than writing a
-point measured at lower concurrency. If fewer than two batch sizes survive (or
-fewer than two distinct uncached prefill lengths were measured), `calibrate`
-still writes the file with the prefill table and the default decode polynomial
-so it loads with `--timing fit:`, then exits non-zero with a message naming the
-cause and stating that the file holds no `decode_table_vs_batch_ms`.
+noting that the row assumes tokens are spread evenly over visible events, so
+unevenly distributed hidden tokens can bias the estimate either way (for
+example, a hidden reasoning prefix reads low, while hidden tokens inside the
+visible span can read high). For each batch size `b`, `calibrate` runs up to
+`--repeats` waves of `b` concurrent streaming requests with unique 16-word
+prompts (no prefix hit) and `max_tokens` set to `--decode-tokens`, adding up to
+`repeats * sum(decode_batches)` requests in total. For each decode stream, a
+chunk carrying a visible event opens a timed burst `(time, visible_events)`.
+Later chunks that are ready at once join it without waiting, and a chunk that
+becomes ready after one scheduler yield joins it if less than 1 ms has passed
+since the burst's stamp. Grouping is best effort: chunked frames from one server
+write can still split into bursts microseconds apart, which shifts the estimate
+only when the first burst inside the window splits (the prefill sweep reads
+chunk by chunk with a fresh timestamp per chunk and no burst draining). Because
+the reader stamps when it can take a chunk rather than when the chunk reached
+the socket, time the client spends elsewhere (other streams of a large batch or
+a busy host) counts as arrival time; over a window this shifts only the two
+ends. Within each repeat, the overlap window is `[max(first_burst),
+min(last_burst)]`; each stream requires at least two bursts inside that window
+(and known `completion_tokens >= 2`) and computes its window mean `(last_inside
+- first_inside) / (later_inside_events * completion_tokens /
+total_visible_events)` (falling back to one token per visible event with a
+stderr note when `usage` is absent). The repeat takes the median across streams,
+and the batch takes the median across repeats — that median across repeats is
+what absorbs a single slow pass (fewer than 3 repeats gives no such protection).
+Because only burst-time differences on the same stream are used, constant client
+or network delay cancels out. Any batch size above the endpoint's running limit
+either fails the overlap check or fails a wave with an HTTP, timeout, or stream
+error; in either case that batch size is left out with a stderr note stating the
+cause (a failed wave drains its in-flight requests and skips remaining repeats
+of that batch size, while keeping the prefill sweep and continuing to the next
+batch size) rather than writing a point measured at lower concurrency. If fewer
+than two batch sizes survive (or fewer than two distinct uncached prefill
+lengths were measured), `calibrate` still writes the file with the prefill table
+and the default decode polynomial so it loads with `--timing fit:`, then exits
+non-zero with a message naming the cause and stating that the file holds no
+`decode_table_vs_batch_ms`.
 
 ```bash
 target/release/calibrate --endpoint http://127.0.0.1:9000 --model mock-model \

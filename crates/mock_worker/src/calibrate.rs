@@ -935,22 +935,23 @@ pub async fn run(cfg: &CalibrateConfig, log: &mut impl Write) -> Result<FitOutpu
                             break;
                         }
                     };
-                    if !warned_decode_usage && samples.iter().any(|s| s.completion_tokens.is_none())
-                    {
-                        warned_decode_usage = true;
-                        let _ = writeln!(
-                            log,
-                            "note: endpoint returned no completion_tokens in decode stream; assuming one token per chunk"
-                        );
-                    }
                     match decode_step_ms(&samples) {
                         Ok(ms) => {
+                            if !warned_decode_usage
+                                && samples.iter().any(|s| s.completion_tokens.is_none())
+                            {
+                                warned_decode_usage = true;
+                                let _ = writeln!(
+                                    log,
+                                    "note: endpoint returned no completion_tokens in decode stream; assuming one token per chunk"
+                                );
+                            }
                             if !warned_high_ratio {
                                 if let Some(ratio) = high_tokens_per_event_ratio(&samples) {
                                     warned_high_ratio = true;
                                     let _ = writeln!(
                                         log,
-                                        "note: decode batch={batch} saw {ratio:.2} completion tokens per visible event (> {HIGH_TOKENS_PER_EVENT_NOTE_THRESHOLD}); step time assumes tokens are spread evenly over visible events, so an endpoint that hides tokens (for example reasoning) reads low"
+                                        "note: decode batch={batch} saw {ratio:.2} completion tokens per visible event (> {HIGH_TOKENS_PER_EVENT_NOTE_THRESHOLD}); step time assumes tokens are spread evenly over visible events, so unevenly distributed hidden tokens can bias it either way (for example, a hidden reasoning prefix reads low)"
                                     );
                                 }
                             }
@@ -2446,7 +2447,8 @@ mod tests {
             "expected exactly one hidden-token ratio note: {ratio_log}"
         );
         assert!(
-            ratio_log.contains("decode batch=1 saw 1.33") && ratio_log.contains("hides tokens"),
+            ratio_log.contains("decode batch=1 saw 1.33")
+                && ratio_log.contains("hidden tokens can bias it"),
             "{ratio_log}"
         );
 
@@ -2835,11 +2837,50 @@ mod tests {
         assert!(
             no_usage_eos_log.contains("decode batch=2 step_ms=")
                 && no_usage_eos_log.contains("repeats=1/2")
-                && no_usage_eos_log.contains("fewer than 2 timed bursts"),
+                && no_usage_eos_log.contains("fewer than 2 timed bursts")
+                && no_usage_eos_log.contains("no completion_tokens in decode stream"),
             "{no_usage_eos_log}"
         );
         let no_usage_eos_rows = decode_table_from_fit(&no_usage_eos);
         assert_eq!(no_usage_eos_rows.len(), 2);
+
+        let counted_eos_seq = Arc::new(AtomicUsize::new(0));
+        let counted_eos_srv = Arc::clone(&counted_eos_seq);
+        let (counted_eos, counted_eos_log) = run_with_concurrent_sse_stub(
+            move |body, _| {
+                let asked = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(1) as usize;
+                let words = prompt_word_count(body);
+                let usage = format!("{{\"prompt_tokens\":{words},\"completion_tokens\":{asked}}}");
+                if asked < 4 {
+                    return StubPlan::stream(asked, |_| Duration::ZERO, Some(usage));
+                }
+                let seq = counted_eos_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                if seq == 4 {
+                    return StubPlan::stream(0, |_| Duration::ZERO, None);
+                }
+                StubPlan::stream(asked, |_| Duration::from_millis(15), Some(usage))
+            },
+            |port| async move {
+                let mut log = Vec::new();
+                let res = run(&decode_cli(port, "1,2", "8", "2", "25"), &mut log).await;
+                (res, String::from_utf8(log).expect("utf8"))
+            },
+        )
+        .await;
+        let counted_eos = counted_eos.expect("counted repeats survive discarded no-usage stop");
+        assert!(
+            counted_eos.decode_failure.is_none(),
+            "{:?}",
+            counted_eos.decode_failure
+        );
+        assert!(
+            counted_eos_log.contains("decode batch=2 step_ms=")
+                && counted_eos_log.contains("repeats=1/2")
+                && counted_eos_log.contains("fewer than 2 timed bursts")
+                && !counted_eos_log.contains("no completion_tokens in decode stream"),
+            "discarded no-usage stop must not print fallback warning: {counted_eos_log}"
+        );
+        assert_eq!(decode_table_from_fit(&counted_eos).len(), 2);
     }
 
     fn parse_cli(endpoint: &str, extra: &[&str]) -> Result<CalibrateConfig, clap::Error> {
