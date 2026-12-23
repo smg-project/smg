@@ -571,6 +571,36 @@ fn wasm_plugin_name_bounds_refuse_before_compile_without_leaking_failed_loads() 
     );
 }
 
+fn load_unheld(
+    runtime: &std::sync::Arc<super::Runtime>,
+    spec: super::PluginSpec,
+) -> Result<std::sync::Arc<super::Plugin>, super::LoadError> {
+    use std::time::{Duration, Instant};
+
+    const INIT_FRAME: Duration = Duration::from_millis(100);
+    const TRIES: u32 = 3;
+
+    let mut loads = 0;
+    loop {
+        let (wall, cpu) = (Instant::now(), thread_cpu_micros());
+        let load = super::Plugin::load(runtime, spec.clone());
+        loads += 1;
+        let off_cpu = match (cpu, thread_cpu_micros()) {
+            (Some(start), Some(end)) => wall
+                .elapsed()
+                .saturating_sub(Duration::from_micros(end.saturating_sub(start))),
+            _ => Duration::ZERO,
+        };
+        let held = matches!(
+            &load,
+            Err(super::LoadError::Trap { reason, .. }) if reason.ends_with("wasm trap: interrupt")
+        ) && off_cpu >= INIT_FRAME / 2;
+        if !held || loads == TRIES {
+            return load;
+        }
+    }
+}
+
 #[test]
 fn failed_wasm_plugin_instantiate_consumes_no_name_slot() {
     use std::{path::PathBuf, sync::Arc};
@@ -635,7 +665,7 @@ fn failed_wasm_plugin_instantiate_consumes_no_name_slot() {
         for i in 0..3 {
             let mut spec = PluginSpec::new(format!("wasm-init-err-{i}"), component.clone());
             spec.config = vec![1];
-            let err = Plugin::load(&runtime, spec).expect_err("init error refused");
+            let err = load_unheld(&runtime, spec).expect_err("init error refused");
             assert_eq!(
                 err,
                 LoadError::Init {
@@ -647,20 +677,24 @@ fn failed_wasm_plugin_instantiate_consumes_no_name_slot() {
         for i in 0..3 {
             let mut spec = PluginSpec::new(format!("wasm-init-trap-{i}"), component.clone());
             spec.config = vec![2];
-            let err = Plugin::load(&runtime, spec).expect_err("init trap refused");
+            let err = load_unheld(&runtime, spec).expect_err("init trap refused");
             assert!(
-                matches!(&err, LoadError::Trap { name, .. } if *name == format!("wasm-init-trap-{i}")),
-                "expected Trap with exact plugin name, got: {err}"
+                matches!(
+                    &err,
+                    LoadError::Trap { name, reason }
+                        if *name == format!("wasm-init-trap-{i}") && reason.contains("unreachable")
+                ),
+                "expected unreachable Trap with exact plugin name, got: {err}"
             );
         }
 
-        let good_a = Plugin::load(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
+        let good_a = load_unheld(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
             .expect("first good plugin loads");
         assert_eq!(good_a.name(), "wasm-good-a");
-        let good_b = Plugin::load(&runtime, PluginSpec::new("wasm-good-b", component.clone()))
+        let good_b = load_unheld(&runtime, PluginSpec::new("wasm-good-b", component.clone()))
             .expect("second good plugin loads");
         assert_eq!(good_b.name(), "wasm-good-b");
-        let reload_a = Plugin::load(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
+        let reload_a = load_unheld(&runtime, PluginSpec::new("wasm-good-a", component.clone()))
             .expect("reloading admitted plugin reuses slot");
         assert_eq!(reload_a.name(), "wasm-good-a");
         let overflow = Plugin::load(&runtime, PluginSpec::new("wasm-good-c", component))

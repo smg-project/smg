@@ -64,6 +64,7 @@ pub(crate) fn check_plugin_name(name: &str) -> Result<(), String> {
     })
 }
 
+/// Entries are never released, so a loader interns a name only once its load has succeeded.
 #[cfg(any(feature = "wasm", feature = "controller"))]
 pub(crate) fn intern_plugin(name: &str) -> Result<&'static str, String> {
     check_plugin_len(name)?;
