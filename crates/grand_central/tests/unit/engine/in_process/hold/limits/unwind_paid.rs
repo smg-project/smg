@@ -93,6 +93,7 @@ impl EncodeThree {
             encoders_held: &[],
             facts: &[PLAIN],
             prefill_classes: &[1, 1],
+            classes: None,
             prepared_input: false,
         }
     }

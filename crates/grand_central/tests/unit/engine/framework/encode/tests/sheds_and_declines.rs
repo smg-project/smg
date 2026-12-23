@@ -2873,7 +2873,7 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
         }
     }
 
-    let derive_facts = |tags: &[&str]| -> Vec<EncoderFacts> {
+    let derive_facts = |tags: &[&str]| -> (EncodeClasses, Vec<EncoderFacts>) {
         let offers: Vec<EncodeOffer> = tags
             .iter()
             .map(|tag| EncodeOffer {
@@ -2887,7 +2887,8 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
             offers.iter().map(|o| EncodeMember::of("r", o)),
             std::iter::empty(),
         );
-        derived.encoder_facts(&offers)
+        let facts = derived.encoder_facts(&offers);
+        (derived, facts)
     };
 
     const UNRELATED: u32 = 64;
@@ -2924,7 +2925,7 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
     }
     tags.push("matched".to_owned());
     let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-    let derived_facts = derive_facts(&tag_refs);
+    let (derived, derived_facts) = derive_facts(&tag_refs);
     let matched = derived_facts.last().expect("matched").class;
 
     let mut bed = Bed::new();
@@ -2939,6 +2940,7 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
         })
         .collect();
     bed.facts = derived_facts;
+    bed.classes = Some(derived);
     bed.prefills = vec![
         row(0, Role::Prefill, 1, 0),
         row(1, Role::Prefill, 1, 0),
@@ -3022,10 +3024,11 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
 
     tags.push("matched".to_owned());
     let two_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-    let two_facts = derive_facts(&two_refs);
+    let (two_derived, two_facts) = derive_facts(&two_refs);
     bed.encoders
         .push(overloaded(row(UNRELATED + 2, Role::Encode, 0, 0)));
     bed.facts = two_facts;
+    bed.classes = Some(two_derived);
     asked.store(0, Ordering::Relaxed);
     let decision = bed.decide_in(&trailing, &mut scratch);
     assert_eq!(
@@ -3061,7 +3064,7 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
         }
     }
     let alt_refs: Vec<&str> = alt_tags.iter().map(String::as_str).collect();
-    let alt_facts = derive_facts(&alt_refs);
+    let (alt_derived, alt_facts) = derive_facts(&alt_refs);
     let alt_a = alt_facts[1].class;
     let alt_encoders: Vec<Candidate> = (0..total)
         .map(|at| {
@@ -3087,6 +3090,7 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
         encoders: &alt_encoders,
         facts: &alt_facts,
         prefill_classes: &alt_prefill_classes,
+        classes: Some(&alt_derived),
         ..EncodePool::default()
     };
     let (alt_req, alt_pool) = bed.asked();
@@ -3121,8 +3125,38 @@ fn closed_decode_plugin_deferred_diagnosis_visits_only_matched_class() {
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(
         enc_classes.deferred_visits(),
+        alt_derived.list(alt_a).len(),
+        "alternating places probes only derived.list(alt_a) with O(1) eligibility checks and zero binary searches"
+    );
+
+    let narrow_places = [0, last_a];
+    let narrow_encode_cx = Constraints {
+        places: Some(&narrow_places),
+        ..Constraints::default()
+    };
+    asked.store(0, Ordering::Relaxed);
+    let decision = trailing.decide_encode_pair(
+        &alt_req,
+        &alt_pool,
+        alt_pools,
+        alt_encode,
+        alt_items,
+        &alt_cx,
+        &alt_cx,
+        &narrow_encode_cx,
+        &mut scratch,
+        &mut alt_placed,
+    );
+    assert_eq!(
+        shed_of(&decision),
+        (ShedReason::NoEndpoints, "fails-closed")
+    );
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(
+        enc_classes.deferred_visits(),
         1,
-        "alternating places must visit only the sole eligible encoder of class A"
+        "narrow places shorter than derived.list(alt_a) walks overloaded directly"
     );
 
     let mut sparse_bed = Bed::new();
@@ -3591,7 +3625,12 @@ fn closed_decode_plugin_non_row_wise_matches_widening_with_unrelated_encoders() 
 
 #[cfg(any(feature = "wasm", feature = "controller"))]
 #[test]
-fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
+fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
+    use crate::{
+        engine::{EncodeClasses, EncodeMember},
+        store::EncodeOffer,
+    };
+
     #[derive(Debug)]
     struct RowWisePass;
 
@@ -3602,6 +3641,23 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
 
         fn keep(&self, _: &RequestFacts<'_>, _: &Candidate, _: &Constraints<'_>) -> bool {
             true
+        }
+
+        fn row_wise(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug)]
+    struct RowWiseRejectRange(u32, u32);
+
+    impl framework::Filter for RowWiseRejectRange {
+        fn name(&self) -> &'static str {
+            "row-wise-reject-range"
+        }
+
+        fn keep(&self, _: &RequestFacts<'_>, c: &Candidate, _: &Constraints<'_>) -> bool {
+            c.position < self.0 || c.position > self.1
         }
 
         fn row_wise(&self) -> bool {
@@ -3621,6 +3677,24 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
             true
         }
     }
+
+    let derive = |tags: &[String]| -> (EncodeClasses, Vec<EncoderFacts>) {
+        let offers: Vec<EncodeOffer> = tags
+            .iter()
+            .map(|tag| EncodeOffer {
+                handoff: EncodeHandoff::Push,
+                producer: true,
+                connector: Some(tag.clone()),
+                ..EncodeOffer::default()
+            })
+            .collect();
+        let classes = EncodeClasses::derive(
+            offers.iter().map(|o| EncodeMember::of("r", o)),
+            std::iter::empty(),
+        );
+        let facts = classes.encoder_facts(&offers);
+        (classes, facts)
+    };
 
     let plugin = FailsFromScope::new(u32::MAX);
     let registry = plugin.registry();
@@ -3688,24 +3762,14 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     let decision = same_class.decide_in(&scoped_row_wise, &mut scratch);
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(
-        enc_classes.deferred_index_writes(),
-        0,
-        "widening impossible (open class 1 serves every prefill): {OVER} overloaded class-2 encoders must perform 0 deferred index writes"
-    );
-    assert_eq!(
-        enc_classes.over_heads_capacity(),
-        0,
-        "widening impossible must not allocate over_heads"
-    );
+    assert_eq!(enc_classes.deferred_visits(), 0);
 
     let mut distinct_classes = make_same_class();
     distinct_classes.facts = (0..=OVER).map(|at| pushing(at + 1)).collect();
     let decision = distinct_classes.decide_in(&scoped_row_wise, &mut scratch);
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(enc_classes.deferred_index_writes(), 0);
-    assert_eq!(enc_classes.over_heads_capacity(), 0);
+    assert_eq!(enc_classes.deferred_visits(), 0);
 
     let mut sparse = make_same_class();
     sparse.facts = (0..=OVER)
@@ -3714,8 +3778,7 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     let decision = sparse.decide_in(&scoped_row_wise, &mut scratch);
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(enc_classes.deferred_index_writes(), 0);
-    assert_eq!(enc_classes.over_heads_capacity(), 0);
+    assert_eq!(enc_classes.deferred_visits(), 0);
 
     let mut open_last = make_same_class();
     open_last.encoders = (0..=OVER)
@@ -3737,12 +3800,7 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     let (picked_prefill, picked_decode) = pair_of(&decision);
     assert!(picked_prefill < OVER && picked_decode == 0);
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(
-        enc_classes.deferred_index_writes(),
-        0,
-        "overloaded unrelated encoders preceding the open class-1 encoder must perform 0 deferred index writes"
-    );
-    assert_eq!(enc_classes.over_heads_capacity(), 0);
+    assert_eq!(enc_classes.deferred_visits(), 0);
 
     let mut open_last_same_class = make_same_class();
     open_last_same_class.encoders = open_last.encoders.clone();
@@ -3753,12 +3811,7 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     let (picked_prefill, picked_decode) = pair_of(&decision);
     assert!(picked_prefill < OVER && picked_decode == 0);
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(
-        enc_classes.deferred_index_writes(),
-        0,
-        "overloaded same-class encoders preceding the open class-1 encoder must perform 0 deferred index writes"
-    );
-    assert_eq!(enc_classes.over_heads_capacity(), 0);
+    assert_eq!(enc_classes.deferred_visits(), 0);
 
     let mut partial_open = make_same_class();
     partial_open.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
@@ -3766,39 +3819,35 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     let decision = partial_open.decide_in(&scoped_row_wise, &mut scratch);
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(
-        enc_classes.deferred_index_writes(),
-        0,
-        "an open caller prefill guarantees non-empty prefill_places and must perform 0 deferred index writes"
-    );
-    assert_eq!(enc_classes.over_heads_capacity(), 0);
+    assert_eq!(enc_classes.deferred_visits(), 0);
 
     let mut needs_widen = make_same_class();
     needs_widen.prefill_classes = vec![2];
-    for (label, eng) in [
-        ("scoped row-wise", &scoped_row_wise),
-        ("scoped built-in", &scoped_built_in),
-        ("scoped non-row-wise", &scoped_non_row_wise),
-        ("unscoped row-wise", &unscoped_row_wise),
+    for (label, eng, built_in) in [
+        ("scoped row-wise", &scoped_row_wise, false),
+        ("scoped built-in", &scoped_built_in, true),
+        ("scoped non-row-wise", &scoped_non_row_wise, false),
+        ("unscoped row-wise", &unscoped_row_wise, false),
     ] {
         let mut fresh = Scratch::new();
         let decision = needs_widen.decide_in(eng, &mut fresh);
         assert_eq!(pair_of(&decision), (0, 0), "{label} still widens and picks");
         let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(
-            enc_classes.deferred_index_writes(),
-            0,
-            "{label} must perform 0 deferred index writes"
-        );
-        assert_eq!(
-            enc_classes.over_heads_capacity(),
-            0,
-            "{label} must not allocate over_heads"
-        );
+        assert_eq!(enc_classes.deferred_visits(), 0);
+        if built_in {
+            assert_eq!(
+                enc_classes.over_slots_capacity(),
+                0,
+                "built-in profile must not allocate over_slots"
+            );
+        }
     }
 
     plugin.opens.store(0, Ordering::Relaxed);
     plugin.fail_from.store(1, Ordering::Relaxed);
+    let single_tags: Vec<String> = (0..=OVER + 1).map(|at| format!("s{at}")).collect();
+    let (single_derived, single_facts) = derive(&single_tags);
+    let single_matched = single_facts.last().expect("matched").class;
     let mut blocked_single = Bed::new();
     blocked_single.encoders = (0..=OVER + 1)
         .map(|at| {
@@ -3810,9 +3859,10 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
             }
         })
         .collect();
-    blocked_single.facts = (0..=OVER + 1).map(|at| pushing(at + 1)).collect();
+    blocked_single.facts = single_facts;
+    blocked_single.classes = Some(single_derived);
     blocked_single.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
-    blocked_single.prefill_classes = vec![0, OVER + 2];
+    blocked_single.prefill_classes = vec![0, single_matched];
     blocked_single.decodes = vec![row(0, Role::Decode, 1, 0)];
 
     let mut fresh = Scratch::new();
@@ -3822,18 +3872,17 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
         (ShedReason::NoEndpoints, "fails-closed")
     );
     let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(enc_classes.deferred_visits(), 1);
     assert_eq!(
-        enc_classes.deferred_index_writes(),
+        enc_classes.deferred_visits(),
         1,
-        "only the 1 matched encoder is indexed, skipping all {OVER} unrelated overloaded classes"
-    );
-    assert_eq!(
-        enc_classes.over_heads_capacity(),
-        0,
-        "single matched prefill class uses scalar chain head without allocating over_heads"
+        "single-class diagnosis must probe only the 1 matched encoder, not {OVER} unrelated classes"
     );
 
+    let mut multi_tags: Vec<String> = (0..=OVER).map(|at| format!("m{at}")).collect();
+    multi_tags.extend(["a", "b", "a", "b"].into_iter().map(str::to_owned));
+    let (multi_derived, multi_facts) = derive(&multi_tags);
+    let class_a = multi_facts[(OVER + 1) as usize].class;
+    let class_b = multi_facts[(OVER + 2) as usize].class;
     let mut blocked_multi = Bed::new();
     blocked_multi.encoders = (0..=OVER + 4)
         .map(|at| {
@@ -3845,14 +3894,8 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
             }
         })
         .collect();
-    blocked_multi.facts = (0..=OVER).map(|at| pushing(at + 1)).collect();
-    let (class_a, class_b) = (OVER + 2, OVER + 3);
-    blocked_multi.facts.extend([
-        pushing(class_a),
-        pushing(class_b),
-        pushing(class_a),
-        pushing(class_b),
-    ]);
+    blocked_multi.facts = multi_facts;
+    blocked_multi.classes = Some(multi_derived);
     blocked_multi.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
     blocked_multi.prefill_classes = vec![class_b, class_a];
     blocked_multi.decodes = vec![row(0, Role::Decode, 1, 0)];
@@ -3863,14 +3906,13 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
         (ShedReason::NoEndpoints, "fails-closed")
     );
     let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
-    assert_eq!(enc_classes.deferred_visits(), 1);
     assert_eq!(
-        enc_classes.deferred_index_writes(),
-        4,
-        "multi-class diagnosis indexes only the 4 matched encoders, skipping all {OVER} unrelated overloaded classes"
+        enc_classes.deferred_visits(),
+        1,
+        "multi-class diagnosis stops on the first matched encoder without scanning {OVER} unrelated classes"
     );
-    let warmed_heads_cap = enc_classes.over_heads_capacity();
-    assert!(warmed_heads_cap > 0);
+    let warmed_slots_cap = enc_classes.over_slots_capacity();
+    assert!(warmed_slots_cap >= blocked_multi.encoders.len());
 
     let decision = blocked_multi.decide_in(&scoped_row_wise, &mut fresh);
     assert_eq!(
@@ -3879,10 +3921,26 @@ fn deferred_index_writes_stay_zero_when_widening_is_impossible() {
     );
     let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 1);
-    assert_eq!(enc_classes.deferred_index_writes(), 4);
     assert_eq!(
-        enc_classes.over_heads_capacity(),
-        warmed_heads_cap,
-        "warmed multi-class fail-closed diagnosis must reuse over_heads capacity without reallocating"
+        enc_classes.over_slots_capacity(),
+        warmed_slots_cap,
+        "warmed multi-class fail-closed diagnosis reuses over_slots without reallocating"
+    );
+
+    let mut rejecting = scoped_spec
+        .validate_in(&registry, &[])
+        .expect("valid rejecting row-wise");
+    let enc = encode_profile(&rejecting).expect("encode profile") as usize;
+    own(&mut rejecting.profiles[enc])
+        .filters
+        .push(Box::new(RowWiseRejectRange(OVER + 1, OVER + 4)));
+    refold(&mut rejecting);
+    let decision = blocked_multi.decide_in(&rejecting, &mut fresh);
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, NO_STAGE));
+    let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(
+        enc_classes.deferred_visits(),
+        4,
+        "exhausting both matched classes visits only their 4 positions, never all 68 overloaded encoders"
     );
 }

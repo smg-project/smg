@@ -234,7 +234,6 @@ pub(super) fn number(from: &[u32], mask: &[u32], numbered: &mut Vec<u32>) {
 }
 
 const VERIFIED: u32 = u32::MAX;
-const NO_NEXT: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EncoderOpen {
@@ -247,7 +246,7 @@ pub(super) enum EncoderOpen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SparseState {
     Open,
-    Over { head: u32, tail: u32, queued: bool },
+    Over { first: u32, last: u32, queued: bool },
 }
 
 #[derive(Debug, Default)]
@@ -255,23 +254,20 @@ pub(super) struct EncoderClasses {
     open: ClassBits,
     member: ClassBits,
     over: ClassBits,
-    over_heads: Vec<(u32, u32)>,
     far_open: Vec<u32>,
     far_member: Vec<u32>,
     far_over: Vec<u32>,
     far_states: FxHashMap<u32, SparseState>,
     opened: Vec<u32>,
     overloaded: Vec<u32>,
-    over_classes: Vec<(u32, u32, u32)>,
-    single_head: (u32, u32),
-    deferred_indexed: bool,
+    over_classes: Vec<(u32, u32)>,
+    over_slots: Vec<(u32, u32)>,
+    over_epoch: u32,
     widens: bool,
     over_dense: bool,
     has_deferred: bool,
     #[cfg(test)]
     deferred_visits: usize,
-    #[cfg(test)]
-    deferred_index_writes: usize,
 }
 
 impl EncoderClasses {
@@ -297,12 +293,14 @@ impl EncoderClasses {
         self.opened.clear();
         self.overloaded.clear();
         self.over_classes.clear();
-        self.single_head = (NO_NEXT, NO_NEXT);
-        self.deferred_indexed = false;
+        self.over_epoch = self.over_epoch.wrapping_add(1);
+        if self.over_epoch == 0 {
+            self.over_epoch = 1;
+            self.over_slots.fill((0, 0));
+        }
         #[cfg(test)]
         {
             self.deferred_visits = 0;
-            self.deferred_index_writes = 0;
         }
         let word_cap = self.open.words().len();
         let (mut over_reset, mut over_only, mut has_deferred) = (false, 0u32, false);
@@ -358,7 +356,7 @@ impl EncoderClasses {
                         }
                         EncoderOpen::Open | EncoderOpen::Rejected => continue,
                     };
-                    debug_assert!(self.overloaded.len() < NO_NEXT as usize);
+                    let idx = self.overloaded.len() as u32;
                     if dense {
                         if !over_reset {
                             self.over.reset(width);
@@ -368,17 +366,37 @@ impl EncoderClasses {
                             over_only += 1;
                             self.over.insert(of.class);
                         }
-                    } else if let Entry::Vacant(entry) = self.far_states.entry(of.class) {
-                        entry.insert(SparseState::Over {
-                            head: NO_NEXT,
-                            tail: NO_NEXT,
-                            queued: false,
-                        });
-                        over_only += 1;
+                    } else {
+                        match self.far_states.entry(of.class) {
+                            Entry::Vacant(entry) => {
+                                entry.insert(SparseState::Over {
+                                    first: idx,
+                                    last: idx,
+                                    queued: false,
+                                });
+                                over_only += 1;
+                            }
+                            Entry::Occupied(mut entry) => {
+                                if let SparseState::Over { last, .. } = entry.get_mut() {
+                                    *last = idx;
+                                }
+                            }
+                        }
                     }
-                    has_deferred |= skip != VERIFIED;
+                    if !has_deferred && skip != VERIFIED {
+                        if self.over_slots.len() < encoders.len() {
+                            self.over_slots.resize(encoders.len(), (0, 0));
+                        }
+                        for (prev_idx, &prev_at) in (0u32..).zip(&self.overloaded) {
+                            self.over_slots[prev_at as usize] = (self.over_epoch, prev_idx);
+                        }
+                        has_deferred = true;
+                    }
+                    if has_deferred {
+                        self.over_slots[at as usize] = (self.over_epoch, idx);
+                    }
                     self.overloaded.push(at);
-                    self.over_classes.push((of.class, skip, NO_NEXT));
+                    self.over_classes.push((of.class, skip));
                 }
             }
         }
@@ -388,74 +406,6 @@ impl EncoderClasses {
         self.has_deferred = has_deferred && over_only > 0;
         self.widens = over_only > 0;
         any_member
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn build_deferred_index(&mut self, word_cap: usize) {
-        self.deferred_indexed = true;
-        if let [single] = *self.far_over.as_slice() {
-            self.single_head = (NO_NEXT, NO_NEXT);
-            for idx in 0..self.over_classes.len() {
-                if self.over_classes[idx].0 != single {
-                    continue;
-                }
-                let (head, tail) = &mut self.single_head;
-                link_over(&mut self.over_classes, head, tail, idx);
-                #[cfg(test)]
-                {
-                    self.deferred_index_writes += 1;
-                }
-            }
-            return;
-        }
-        let mut has_dense = false;
-        for &matched in &self.far_over {
-            if (matched as usize / 64) < word_cap {
-                has_dense = true;
-            } else if let Some(SparseState::Over { head, tail, .. }) =
-                self.far_states.get_mut(&matched)
-            {
-                *head = NO_NEXT;
-                *tail = NO_NEXT;
-            }
-        }
-        if has_dense {
-            let over_cap = word_cap * 64;
-            if self.over_heads.len() < over_cap {
-                self.over_heads.resize(over_cap, (NO_NEXT, NO_NEXT));
-            }
-            for &matched in &self.far_over {
-                if (matched as usize / 64) < word_cap {
-                    self.over_heads[matched as usize] = (NO_NEXT, NO_NEXT);
-                }
-            }
-        }
-        for idx in 0..self.over_classes.len() {
-            let class = self.over_classes[idx].0;
-            if (class as usize / 64) < word_cap {
-                if !has_dense || self.open.has(class) || self.over.has(class) {
-                    continue;
-                }
-                let (head, tail) = &mut self.over_heads[class as usize];
-                link_over(&mut self.over_classes, head, tail, idx);
-                #[cfg(test)]
-                {
-                    self.deferred_index_writes += 1;
-                }
-            } else if let Some(SparseState::Over {
-                head,
-                tail,
-                queued: true,
-            }) = self.far_states.get_mut(&class)
-            {
-                link_over(&mut self.over_classes, head, tail, idx);
-                #[cfg(test)]
-                {
-                    self.deferred_index_writes += 1;
-                }
-            }
-        }
     }
 
     /// `open_tail` runs deferred lifted hard-filter checks on recorded encoders.
@@ -469,10 +419,8 @@ impl EncoderClasses {
         self.widens = false;
         self.over_dense = false;
         self.has_deferred = false;
-        self.deferred_indexed = false;
-        self.single_head = (NO_NEXT, NO_NEXT);
         self.far_over.clear();
-        for (at, (class, skip, _)) in self.overloaded.drain(..).zip(self.over_classes.drain(..)) {
+        for (at, (class, skip)) in self.overloaded.drain(..).zip(self.over_classes.drain(..)) {
             let kept = encoders
                 .get(at as usize)
                 .is_some_and(|row| skip == VERIFIED || open_tail(row, skip));
@@ -500,15 +448,13 @@ impl EncoderClasses {
         self.widens = false;
         self.over_dense = false;
         self.has_deferred = false;
-        self.deferred_indexed = false;
-        self.single_head = (NO_NEXT, NO_NEXT);
         self.far_over.clear();
         let (open_words, far_open) = (self.open.words(), &self.far_open);
         let (over, far_over, over_dense) =
             (&mut self.over, &mut self.far_over, &mut self.over_dense);
         let (mut any, mut classes) = (false, self.over_classes.drain(..));
         self.overloaded.retain(|&at| {
-            let (class, skip, _) = classes.next().unwrap_or((0, VERIFIED, NO_NEXT));
+            let (class, skip) = classes.next().unwrap_or((0, VERIFIED));
             let keep = !holds_in(open_words, far_open, class)
                 && encoders
                     .get(at as usize)
@@ -573,7 +519,6 @@ impl EncoderClasses {
         };
         if matched {
             self.far_over.push(class);
-            self.deferred_indexed = false;
         }
         false
     }
@@ -583,6 +528,7 @@ impl EncoderClasses {
     pub(super) fn admits_matched_deferred(
         &mut self,
         encoders: &[Candidate],
+        classes: Option<&EncodeClasses>,
         row_wise: bool,
         open_tail: impl Fn(&Candidate, u32) -> bool,
     ) -> bool {
@@ -600,43 +546,89 @@ impl EncoderClasses {
         };
         let word_cap = self.open.words().len();
         if row_wise {
-            if !self.deferred_indexed {
-                self.build_deferred_index(word_cap);
-            }
-            let single = self.far_over.len() == 1;
+            let use_lists = classes.is_some_and(|derived| {
+                let mut total = 0usize;
+                for &class in &self.far_over {
+                    if (class as usize / 64) < word_cap {
+                        let listed = derived.list(class);
+                        if listed.is_empty() {
+                            return false;
+                        }
+                        total = total.saturating_add(listed.len());
+                        if total > self.overloaded.len() {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            let mut has_dense = false;
             for &class in &self.far_over {
-                let mut cur = if single {
-                    self.single_head.0
-                } else if (class as usize / 64) < word_cap {
-                    self.over_heads
-                        .get(class as usize)
-                        .map_or(NO_NEXT, |&(head, _)| head)
-                } else {
-                    match self.far_states.get(&class) {
-                        Some(&SparseState::Over { head, .. }) => head,
-                        _ => NO_NEXT,
+                if (class as usize / 64) < word_cap {
+                    has_dense = true;
+                    if !use_lists {
+                        continue;
                     }
+                    let listed = classes.map_or(&[][..], |derived| derived.list(class));
+                    for &pos in listed {
+                        #[cfg(test)]
+                        {
+                            self.deferred_visits += 1;
+                        }
+                        let Some(&(epoch, idx)) = self.over_slots.get(pos as usize) else {
+                            continue;
+                        };
+                        if epoch != self.over_epoch {
+                            continue;
+                        }
+                        let (recorded, skip) = self.over_classes[idx as usize];
+                        if recorded == class && admits(pos, skip) {
+                            return true;
+                        }
+                    }
+                } else if let Some(&SparseState::Over { first, last, .. }) =
+                    self.far_states.get(&class)
+                {
+                    for idx in first as usize..=last as usize {
+                        #[cfg(test)]
+                        {
+                            self.deferred_visits += 1;
+                        }
+                        let (recorded, skip) = self.over_classes[idx];
+                        if recorded == class && admits(self.overloaded[idx], skip) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if !has_dense || use_lists {
+                return false;
+            }
+            let single = match *self.far_over.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            };
+            for (&at, &(class, skip)) in self.overloaded.iter().zip(&self.over_classes) {
+                #[cfg(test)]
+                {
+                    self.deferred_visits += 1;
+                }
+                let matched = match single {
+                    Some(only) => class == only,
+                    None if (class as usize / 64) < word_cap => {
+                        !self.open.has(class) && !self.over.has(class)
+                    }
+                    None => false,
                 };
-                while cur != NO_NEXT {
-                    #[cfg(test)]
-                    {
-                        self.deferred_visits += 1;
-                    }
-                    let idx = cur as usize;
-                    let at = self.overloaded[idx];
-                    let (recorded, skip, next) = self.over_classes[idx];
-                    debug_assert_eq!(recorded, class);
-                    if admits(at, skip) {
-                        return true;
-                    }
-                    cur = next;
+                if matched && admits(at, skip) {
+                    return true;
                 }
             }
             return false;
         }
         // Non-row-wise filters must see the exact same ordered inputs as `widen_overloaded`.
         let (open_words, far_open) = (self.open.words(), &self.far_open);
-        for (&at, &(class, skip, _)) in self.overloaded.iter().zip(&self.over_classes) {
+        for (&at, &(class, skip)) in self.overloaded.iter().zip(&self.over_classes) {
             if holds_in(open_words, far_open, class) {
                 continue;
             }
@@ -778,16 +770,4 @@ fn holds_in(words: &[u64], far: &[u32], class: u32) -> bool {
 #[inline(never)]
 fn far_holds(far: &[u32], class: u32) -> bool {
     far.binary_search(&class).is_ok()
-}
-
-fn link_over(over_classes: &mut [(u32, u32, u32)], head: &mut u32, tail: &mut u32, idx: usize) {
-    over_classes[idx].2 = NO_NEXT;
-    let idx = idx as u32;
-    if *head == NO_NEXT {
-        *head = idx;
-        *tail = idx;
-    } else {
-        over_classes[*tail as usize].2 = idx;
-        *tail = idx;
-    }
 }

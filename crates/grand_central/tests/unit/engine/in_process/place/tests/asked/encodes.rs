@@ -315,6 +315,29 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         prefill_classes,
         ..open
     };
+    let derive_n = |n: usize| {
+        use crate::{
+            engine::{EncodeClasses, EncodeMember},
+            store::{EncodeHandoff, EncodeOffer},
+        };
+        let offer = EncodeOffer {
+            handoff: EncodeHandoff::Push,
+            producer: true,
+            connector: Some("c".to_owned()),
+            ..EncodeOffer::default()
+        };
+        let offers = vec![offer; n];
+        EncodeClasses::derive(
+            offers.iter().map(|o| EncodeMember::of("r", o)),
+            std::iter::empty(),
+        )
+    };
+    let one_derived = derive_n(1);
+    let three_derived = derive_n(3);
+    let derived = |classes| EncodeLists {
+        classes: Some(classes),
+        ..open
+    };
     let stated = |id, three, items| PlaceRequest {
         request_id: Some(id),
         encode: Some(items),
@@ -329,6 +352,8 @@ async fn a_column_of_another_length_is_declined_as_the_hosts_engine_declines_it(
         ("\u{2}", facts(&[HANDS; 1])),
         ("\u{3}", classes(&[1, 1, 1])),
         ("\u{4}", classes(&[1])),
+        ("\u{8}", derived(&one_derived)),
+        ("\u{9}", derived(&three_derived)),
     ];
     let column = |own: &Option<Unplaced>| {
         matches!(
