@@ -970,6 +970,16 @@ type BetweenPoolsStep = Box<dyn FnOnce(usize)>;
 thread_local! {
     static REBIND_STEP: std::cell::RefCell<Option<RebindStep>> = const { std::cell::RefCell::new(None) };
     static BETWEEN_POOLS_STEP: std::cell::RefCell<Option<BetweenPoolsStep>> = const { std::cell::RefCell::new(None) };
+    static REBIND_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::engine::framework::admission) fn count_the_rebind_scan() {
+    REBIND_SCANS.with(|scans| scans.set(scans.get() + 1));
+}
+
+/// Lists this thread's automatic rebinds have searched for a key so far.
+pub(super) fn rebind_scans() -> usize {
+    REBIND_SCANS.with(Cell::get)
 }
 
 pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<dyn Worker>) {
@@ -1297,7 +1307,9 @@ fn hear_no_report_skips_suspended_rebind_and_does_not_pin_refresh_at_zero() {
     // Follower publication pass must also leave expiries empty and valid_through at u64::MAX.
     let snap = Arc::new(LoadSnapshot::from_loads_for_test(Default::default()));
     assert_eq!(
-        admitted.reported(&snap, &clock, t0 + Duration::from_secs(3)),
+        admitted
+            .reported(&snap, &clock, t0 + Duration::from_secs(3))
+            .1,
         0
     );
     assert!(admitted.kept.lock().expiries.is_empty());

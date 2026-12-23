@@ -944,8 +944,10 @@ impl InProcess {
     pub(crate) fn admitted_loads(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let document = self.in_force();
         if let Some(admitted) = document.spec.engine().admitted() {
-            self.note_upkeep(admitted.reported(loads, &self.clock, now));
+            let (deferred, faults) = admitted.reported(loads, &self.clock, now);
+            self.note_upkeep(faults);
             self.tickets.reported(&*document, now);
+            drop(deferred);
         }
     }
 

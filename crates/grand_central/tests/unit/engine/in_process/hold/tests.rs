@@ -3975,3 +3975,157 @@ async fn failed_automatic_rebind_preserves_request_size_veto_without_restoring_q
     );
     drop(list_b);
 }
+
+#[tokio::test]
+async fn panicking_deferred_worker_drop_during_reported_still_wakes_fifo_waiter() {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
+        task::{Context, Poll},
+        time::Duration,
+    };
+
+    use smg_worker::{
+        identity::basic::RequestCompletionSink,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        test_support::{panicking_reads, PANIC_URL},
+    };
+
+    use crate::engine::framework::admission::at_the_suspended_merge;
+
+    #[derive(Debug)]
+    struct PanicSinkOnDrop(Arc<AtomicBool>);
+
+    impl RequestCompletionSink for PanicSinkOnDrop {
+        fn request_completed(&self, _worker: &dyn Worker) {}
+    }
+
+    impl Drop for PanicSinkOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+            panic!("deferred completion sink drop panic during reported");
+        }
+    }
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 5,
+            "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }],
+        }]
+    });
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 8));
+
+    let t0 = Instant::now();
+    let url_w1 = "http://reported-panic-w1:8000";
+    let w1 = ready_worker(url_w1, MODEL);
+    let list_w1 = PublishedList::new(Arc::from([Arc::clone(&w1)]));
+
+    let url_b = "http://reported-panic-b:8000";
+    let sink_panicked = Arc::new(AtomicBool::new(false));
+    let inner_b = ready_worker(url_b, "model-b");
+    inner_b.set_completion_sink(Some(Arc::new(PanicSinkOnDrop(Arc::clone(&sink_panicked)))));
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let wb = panicking_reads(inner_b, Arc::clone(&mask_b));
+    let wb_weak = Arc::downgrade(&wb);
+    let wa = ready_worker(url_b, "model-b");
+
+    let snap_pair = |q_w1: i32, q_b: i32, at: Instant| {
+        let mut l1 = one_rank_load_reqs_only(q_w1, 0.0, 0.0);
+        l1.sampled_at = Some(at);
+        let mut lb = one_rank_load_reqs_only(q_b, 0.0, 0.0);
+        lb.sampled_at = Some(at);
+        LoadSnapshot::from_loads_with_sources_for_test(
+            vec![(url_w1.to_owned(), l1), (url_b.to_owned(), lb)],
+            |u| {
+                if u == url_w1 {
+                    Some(Arc::clone(&w1))
+                } else if u == url_b {
+                    Some(Arc::clone(&wb))
+                } else {
+                    None
+                }
+            },
+        )
+    };
+    let s_init = snap_pair(10, 10, t0);
+    let s_reopen = snap_pair(0, 10, t0 + Duration::from_secs(2));
+
+    engine.reported(&s_init, t0);
+    let Err(Unplaced::Held(ticket)) =
+        engine.place(&request(-100, 0, None, WorkerLists::Single(list_w1.lent())))
+    else {
+        panic!("held-band request must queue behind busy w1");
+    };
+    let (woke, waker) = in_flight::recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+    assert!(!woke.0.load(SeqCst));
+
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&wb)]));
+    drop(
+        engine
+            .place(&PlaceRequest::of(
+                "model-b",
+                WorkerLists::Single(list_b.lent()),
+            ))
+            .expect("register B"),
+    );
+    let list_a = PublishedList::new(Arc::from([wa]));
+    drop(
+        engine
+            .place(&PlaceRequest::of(
+                "model-b",
+                WorkerLists::Single(list_a.lent()),
+            ))
+            .expect("rebind key to A"),
+    );
+    drop(list_a);
+
+    let before_suspend = engine.upkeep_faults();
+    mask_b.store(PANIC_URL, SeqCst);
+    engine.upkeep(t0 + Duration::from_secs(1));
+    assert_eq!(engine.upkeep_faults(), before_suspend + 1);
+
+    drop(wb);
+    assert_eq!(
+        wb_weak.strong_count(),
+        1,
+        "only list_b may strongly reference wb before reported"
+    );
+
+    let before_report = engine.upkeep_faults();
+    at_the_suspended_merge(move || drop(list_b));
+    engine.reported(&s_reopen, t0 + Duration::from_secs(2));
+
+    assert!(
+        sink_panicked.load(SeqCst),
+        "deferred completion sink drop must have run and panicked"
+    );
+    assert_eq!(
+        engine.upkeep_faults(),
+        before_report + 1,
+        "panicking deferred worker destructor during reported must be counted as an upkeep fault"
+    );
+    assert!(
+        woke.0.load(SeqCst),
+        "panicking deferred worker destructor during reported must not skip waking waiting FIFO tickets"
+    );
+    assert_eq!(
+        turn.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "waiting FIFO ticket must receive its turn immediately from reported"
+    );
+    drop(
+        engine
+            .place(&request(
+                -100,
+                0,
+                Some(ticket),
+                WorkerLists::Single(list_w1.lent()),
+            ))
+            .expect("turned ticket must place on reopened w1"),
+    );
+    drop(list_w1);
+}
