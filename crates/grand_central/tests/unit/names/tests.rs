@@ -1,13 +1,19 @@
-#[cfg(feature = "in-process")]
+#[cfg(any(feature = "in-process", feature = "wasm", feature = "controller"))]
 use std::{cell::RefCell, collections::HashSet};
 
-use super::intern;
+#[cfg(any(feature = "wasm", feature = "controller"))]
+use super::intern_plugin_among;
 #[cfg(feature = "in-process")]
 use super::intern_profile_among;
 
 #[cfg(feature = "in-process")]
 thread_local! {
     static LOCAL_PROFILE_TABLE: RefCell<Option<(HashSet<&'static str>, usize)>> = const { RefCell::new(None) };
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+thread_local! {
+    static LOCAL_PLUGIN_TABLE: RefCell<Option<(HashSet<&'static str>, usize)>> = const { RefCell::new(None) };
 }
 
 #[cfg(feature = "in-process")]
@@ -34,12 +40,92 @@ pub(crate) fn with_profile_cap<R>(cap: usize, f: impl FnOnce() -> R) -> (R, usiz
     (out, len)
 }
 
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(super) fn with_plugin_table<R, F: FnOnce(&mut HashSet<&'static str>, usize) -> R>(
+    f: F,
+) -> Result<R, F> {
+    LOCAL_PLUGIN_TABLE.with_borrow_mut(|slot| match slot.as_mut() {
+        Some((names, cap)) => Ok(f(names, *cap)),
+        None => Err(f),
+    })
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) fn with_plugin_cap<R>(cap: usize, f: impl FnOnce() -> R) -> (R, usize) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCAL_PLUGIN_TABLE.set(None);
+        }
+    }
+    LOCAL_PLUGIN_TABLE.set(Some((HashSet::new(), cap)));
+    let _reset = Reset;
+    let out = f();
+    let len =
+        LOCAL_PLUGIN_TABLE.with_borrow(|slot| slot.as_ref().map_or(0, |(names, _)| names.len()));
+    (out, len)
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
 #[test]
-fn a_name_is_interned_once() {
-    let a = intern("plugin-a");
-    let b = intern("plugin-a");
-    assert!(std::ptr::eq(a, b), "one allocation per distinct name");
-    assert_ne!(intern("plugin-b"), a);
+fn plugin_names_are_bounded_and_returning_names_reuse_their_entry() {
+    use std::ptr;
+
+    use super::{check_plugin_name, intern_plugin, MAX_INTERNED_PLUGINS, MAX_PLUGIN_NAME_BYTES};
+
+    let ((), held) = with_plugin_cap(2, || {
+        check_plugin_name("unchecked-a").expect("check fits under cap");
+        check_plugin_name("unchecked-b").expect("check consumes no slot");
+        check_plugin_name("unchecked-c").expect("still room after checks");
+        let a = intern_plugin("plugin-a").expect("first plugin name");
+        let b = intern_plugin("plugin-a").expect("same plugin name");
+        assert!(ptr::eq(a, b), "one allocation per distinct name");
+        assert_ne!(intern_plugin("plugin-b").expect("second plugin name"), a);
+        check_plugin_name("plugin-a").expect("admitted name still passes check at cap");
+        let err = check_plugin_name("plugin-c").expect_err("new name refused by check at cap");
+        assert!(err.contains("2 distinct plugin names"), "{err}");
+    });
+    assert_eq!(held, 2);
+
+    assert_eq!(MAX_INTERNED_PLUGINS, 1024);
+    assert_eq!(MAX_PLUGIN_NAME_BYTES, 256);
+
+    let mut names = HashSet::new();
+    let oversized = "p".repeat(MAX_PLUGIN_NAME_BYTES + 1);
+    let err = intern_plugin_among(&mut names, &oversized, 4).expect_err("oversized refused");
+    assert!(err.contains("256"), "{err}");
+    assert!(names.is_empty(), "oversized plugin name consumes no slot");
+
+    let first = intern_plugin_among(&mut names, "plugin-0", 4).expect("slot 0");
+    for i in 1..4 {
+        let name = format!("plugin-{i}");
+        assert_eq!(intern_plugin_among(&mut names, &name, 4), Ok(name.as_str()));
+    }
+    assert_eq!(names.len(), 4);
+    for i in 4..1_050 {
+        let name = format!("plugin-{i}");
+        let err = intern_plugin_among(&mut names, &name, 4).expect_err("overflow refused");
+        assert!(err.contains("4 distinct plugin names"), "{err}");
+    }
+    assert_eq!(names.len(), 4, "overflow does not grow the plugin table");
+    let returned = intern_plugin_among(&mut names, "plugin-0", 4).expect("admitted name");
+    assert!(ptr::eq(first, returned), "returning name reuses its entry");
+
+    let mut fresh = HashSet::new();
+    let longest = "p".repeat(MAX_PLUGIN_NAME_BYTES);
+    assert_eq!(
+        intern_plugin_among(&mut fresh, &longest, 4),
+        Ok(longest.as_str())
+    );
+    let utf8_fit = "é".repeat(MAX_PLUGIN_NAME_BYTES / 2);
+    assert_eq!(utf8_fit.len(), MAX_PLUGIN_NAME_BYTES);
+    assert_eq!(
+        intern_plugin_among(&mut fresh, &utf8_fit, 4),
+        Ok(utf8_fit.as_str())
+    );
+    let err = intern_plugin_among(&mut fresh, &"é".repeat(MAX_PLUGIN_NAME_BYTES / 2 + 1), 4)
+        .expect_err("utf8 byte limit refused");
+    assert!(err.contains("258 bytes"), "{err}");
 }
 
 #[cfg(feature = "in-process")]

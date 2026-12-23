@@ -16,7 +16,7 @@ use tracing::{debug, warn};
 use super::super::{
     replication::standby::Lag,
     spec_store::{SpecStore, StoreRefused},
-    wire,
+    warm_lists, wire,
     workers::worker_wire::{self, Refused as Unfollowed},
 };
 pub(crate) use crate::document::operator::{
@@ -26,8 +26,7 @@ use crate::{
     document::{
         operator::{
             above, audit, over_bound, spec_file::Door, Checked, DocumentManager, DryRun,
-            EnforceOutcome, EnforceRefused, Entered, FollowerTurn, Held, Line, Preparing,
-            SerialTurn,
+            EnforceRefused, Entered, FollowerTurn, Held, Line, Preparing, SerialTurn,
         },
         spec::{AppliedSpec, Digest, OverloadSwitch, PolicySpec, SpecError},
     },
@@ -83,16 +82,11 @@ const DIGEST_TEXT_LEN: usize = "sha256:".len() + 64;
 
 pub(crate) const DRY_RUNS_WAITING: usize = 32;
 
-pub(crate) const WRITES_WAITING: usize = 32;
-
 #[derive(Debug)]
 pub(crate) enum Unanswered {
     Manager(EnforceRefused),
     Full,
     Unended(JoinError),
-    Waiting,
-    Unwritten(JoinError),
-    Unled,
     Unread {
         generation: u64,
         /// What the read failed by.
@@ -109,7 +103,6 @@ impl From<EnforceRefused> for Unanswered {
 pub(crate) struct Generations {
     door: DocumentManager,
     dry_turn: SerialTurn,
-    write_turn: SerialTurn,
     deferred: Mutex<Option<(Vec<u8>, Format)>>,
     handing: Mutex<()>,
     file_sourced: AtomicBool,
@@ -176,6 +169,7 @@ fn states_on(holder: Arc<Objects<Members>>, fence: Option<Arc<Fence>>) -> Entere
         let leads = || lead_under(fence.as_deref()).is_some();
         holder.state_overload_switch(store, switch != OverloadSwitch::Off, &leads);
         holder.publish_again();
+        warm_lists::warm_all(store, &holder);
     })
 }
 
@@ -231,7 +225,6 @@ impl Generations {
         Self {
             door,
             dry_turn: SerialTurn::new(DRY_RUNS_WAITING),
-            write_turn: SerialTurn::new(WRITES_WAITING),
             deferred: Mutex::new(None),
             handing: Mutex::new(()),
             file_sourced: AtomicBool::new(false),
@@ -337,111 +330,8 @@ impl Generations {
             .unwrap_or_else(|join| Err(Unanswered::Unended(join)))
     }
 
-    pub(crate) async fn enforce_in_turn(
-        self: &Arc<Self>,
-        expected: String,
-        document: Vec<u8>,
-        format: Format,
-    ) -> Result<EnforceOutcome, Unanswered> {
-        let enforce = |door: &Self, expected: &str, document, format| {
-            door.enforce(expected, document, format).map_err(Into::into)
-        };
-        self.written_in_turn(expected, document, format, enforce)
-            .await
-    }
-
-    pub(crate) async fn audit_in_turn(
-        self: &Arc<Self>,
-        expected: String,
-        document: Vec<u8>,
-        format: Format,
-    ) -> Result<EnforceOutcome, Unanswered> {
-        self.written_in_turn(expected, document, format, Self::audited)
-            .await
-    }
-
-    fn audited(
-        &self,
-        expected: &str,
-        document: Vec<u8>,
-        format: Format,
-    ) -> Result<EnforceOutcome, Unanswered> {
-        if self.writable() || !self.file_sourced.load(Ordering::Relaxed) {
-            return self
-                .door
-                .audit(expected, document, format)
-                .map_err(Into::into);
-        }
-        let lead = self.lead();
-        let leads = || self.leads(lead);
-        let entered = self.door.audit_unwritten(
-            expected,
-            &document,
-            format,
-            leads,
-            |generation, digest, base| {
-                self.stands(generation, digest, base);
-            },
-        )?;
-        entered.ok_or(Unanswered::Unled)
-    }
-
-    async fn written_in_turn(
-        self: &Arc<Self>,
-        expected: String,
-        document: Vec<u8>,
-        format: Format,
-        write: fn(&Self, &str, Vec<u8>, Format) -> Result<EnforceOutcome, Unanswered>,
-    ) -> Result<EnforceOutcome, Unanswered> {
-        if expected.len() > DIGEST_TEXT_LEN {
-            self.guarded(&expected)?;
-        }
-        if let Some(len) = over_bound(&document) {
-            let standing = self.guarded(&expected)?;
-            let ran = Err(self.reject(SpecRejected::TooLarge(len)));
-            return Ok(EnforceOutcome {
-                standing,
-                ran,
-                needs: None,
-            });
-        }
-        self.in_turn(move |door| write(door, &expected, document, format))
-            .await
-    }
-
-    pub(crate) async fn roll_back_in_turn(
-        self: &Arc<Self>,
-        wanted: u64,
-    ) -> Result<EnforceOutcome, Unanswered> {
-        self.in_turn(move |door| door.roll_back(wanted).map_err(Into::into))
-            .await
-    }
-
-    /// Once its thread started, the write runs to its end whoever left, holding the turn and the
-    /// place.
-    async fn in_turn(
-        self: &Arc<Self>,
-        write: impl FnOnce(&Self) -> Result<EnforceOutcome, Unanswered> + Send + 'static,
-    ) -> Result<EnforceOutcome, Unanswered> {
-        let Some(turn) = self.write_turn.take().await else {
-            return Err(Unanswered::Waiting);
-        };
-        let door = Arc::clone(self);
-        let written = tokio::task::spawn_blocking(move || {
-            let _held = turn;
-            write(&door)
-        });
-        written
-            .await
-            .unwrap_or_else(|join| Err(Unanswered::Unwritten(join)))
-    }
-
     pub(crate) fn bound(&self) -> bool {
         self.writable() || self.file_sourced.load(Ordering::Relaxed) || self.holds()
-    }
-
-    pub(crate) fn takes_audits(&self) -> bool {
-        self.writable() || self.file_sourced.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn read(&self, wanted: u64) -> Result<proto::PolicySpecDocument, Unanswered> {

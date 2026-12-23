@@ -746,7 +746,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
                     )
                     .expect_err("proven controller sheds absent model-b");
                 assert!(!hold.waits(), "proven controller answers with a shed, not a hold");
-                let failure = placement::miss_failure(miss.clone(), &[], MODEL_B, false);
+                let failure = placement::miss_failure(miss.clone(), &[], None, MODEL_B, false);
                 assert!(
                     matches!(failure, PlacementFailure::ShedUnder(_)),
                     "relist during first ask should shed 503, got {failure:?}"
@@ -756,7 +756,7 @@ async fn a_relist_during_the_first_controller_ask_keeps_candidate_evidence() {
                     .get_routing_snapshot(MODEL_A)
                     .pool(RoutingPool::HttpRegular)
                     .clone();
-                let non_empty = placement::miss_failure(miss, &rejoined, MODEL_B, false);
+                let non_empty = placement::miss_failure(miss, &rejoined, None, MODEL_B, false);
                 assert!(
                     matches!(non_empty, PlacementFailure::ShedUnder(_)),
                     "LostPoolShed must also classify as ShedUnder when candidates repopulate, got {non_empty:?}"
@@ -976,7 +976,7 @@ async fn an_unasked_hold_preserves_the_controller_wait_mark() {
                     placement::SingleMiss::UNSAID,
                     "proven controller must answer with a shed, not a hold"
                 );
-                let failure = placement::miss_failure(miss, &[], MODEL_B, false);
+                let failure = placement::miss_failure(miss, &[], None, MODEL_B, false);
                 assert!(
                     matches!(failure, PlacementFailure::ShedUnder(_)),
                     "unasked hold must not clear controller wait mark, got {failure:?}"
@@ -1297,6 +1297,13 @@ pub(crate) mod scripted {
             &self,
             _request: Request<proto::DeregisterWorkerRequest>,
         ) -> Result<Response<proto::WorkerEvent>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn flush_worker_cache(
+            &self,
+            _request: Request<proto::FlushWorkerCacheRequest>,
+        ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
             Err(Status::unimplemented(""))
         }
 
@@ -1932,7 +1939,7 @@ async fn credit_exhaustion_on_same_session_keeps_explicit_removal_404() {
             )
             .expect_err("same-session NoEndpoints sheds");
         assert!(!hold.waits(), "final refusal leaves no wait");
-        let failure = placement::miss_failure(miss, &[], MODEL_B, false);
+        let failure = placement::miss_failure(miss, &[], None, MODEL_B, false);
         assert!(
             matches!(failure, PlacementFailure::NoCandidates),
             "NoCredit on same session must keep explicit removal 404, got {failure:?}"
@@ -2065,7 +2072,7 @@ async fn single_queued_reask_shed(removal: RemovalPoint, reconnect: bool) -> Pla
             )
             .expect_err("same-session shed");
         assert!(!hold.waits(), "single refusal leaves no wait");
-        placement::miss_failure(miss, &[], MODEL_B, false)
+        placement::miss_failure(miss, &[], None, MODEL_B, false)
     })
     .await
 }

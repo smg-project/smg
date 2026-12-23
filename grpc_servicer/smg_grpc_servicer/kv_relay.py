@@ -132,6 +132,7 @@ COPIES_CAP = 8
 # moves the oldest unprotected group into _OVERFLOW_GROUP or raises RelayFailure.
 KINDLESS_GROUPS_CAP = COPIES_CAP
 KINDLESS_BRANCHES_CAP = 32
+NAMELESS_PARENT_CAP = 256
 _MAIN_GROUP = object()
 _ANON_GROUP = object()
 _OVERFLOW_GROUP = object()
@@ -204,6 +205,12 @@ def _parse_group_idx(value: object) -> int | None:
         return None
     parsed = _unsigned32(value)
     return _INVALID_GROUP_IDX if parsed is None else parsed
+
+
+def _is_valid_group_idx(value: object) -> bool:
+    return (
+        isinstance(value, int) and not isinstance(value, bool) and 0 <= value < _INVALID_GROUP_IDX
+    )
 
 
 def _signed32(value: object) -> int | None:
@@ -379,12 +386,16 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
         block_size = _signed(raw.get("block_size"))
         if block_size is None:
             return WireEvent("malformed", "block_size", **tail_parsed)
+        raw_parent = raw.get("parent_block_hash")
+        parent = fold_hash(raw_parent)
+        if raw_parent is not None and parent is None:
+            return WireEvent("malformed", "parent_block_hash", **tail_parsed)
         raw_lora_id = raw.get("lora_id")
         lora_id = _signed(raw_lora_id)
         return WireEvent(
             kind,
             block_hashes=hashes,
-            parent_block_hash=fold_hash(raw.get("parent_block_hash")),
+            parent_block_hash=parent,
             token_ids=tokens[0],
             bigrams=tokens[1] is not None,
             bigram_words=tokens[1],
@@ -403,7 +414,7 @@ def _event_from_fields(kind: str, raw: dict[str, Any]) -> WireEvent:
     if kind == "BlockRemoved":
         hashes = _hashes(raw.get("block_hashes"))
         if hashes is None:
-            return WireEvent("malformed", "block_hashes")
+            return WireEvent("malformed", "block_hashes", ownership=tail_parsed["ownership"])
         return WireEvent(kind, block_hashes=hashes, **tail_parsed)
     if kind == "AllBlocksCleared":
         return WireEvent(kind, ownership=tail_parsed["ownership"])
@@ -486,14 +497,18 @@ def _is_residency_agent(ownership: str | None) -> bool:
     return ownership is not None and ownership.lower() == _RESIDENCY_AGENT
 
 
-def _salt_from_extra_keys(extra_keys, lora_name: str | None) -> str | None:
-    """vLLM's cache salt: the first text key of block 0 that is not the LoRA name."""
+def _salts_from_extra_keys(extra_keys, lora_name: str | None) -> tuple[str | None, str | None]:
+    """vLLM's cache salt and next distinct text candidate from block 0, skipping ``lora_name``."""
     if not extra_keys or not extra_keys[0]:
-        return None
+        return None, None
+    first: str | None = None
     for key in extra_keys[0]:
         if key[0] == "text" and key[1] and key[1] != lora_name:
-            return key[1]
-    return None
+            if first is None:
+                first = key[1]
+            elif key[1] != first:
+                return first, key[1]
+    return first, None
 
 
 def _extra_key_proto(key: tuple) -> common_pb2.KvBlockExtraKey | None:
@@ -534,15 +549,24 @@ class _RankState:
         "kindless_layers",
         "block_of_record",
         "sub_block_skips",
+        "nameless_namespaces",
+        "nameless_digests",
     )
 
     def __init__(self) -> None:
-        # tier -> engine hash -> ((lora_name, cache_salt), recomputed digest or
-        # None, physical copies stored and not yet removed, prior owners when not
-        # in kindless_layers). A record lives until its last copy is removed, so
-        # a child stored after one copy went still finds its parent's namespace and digest.
+        # tier -> engine hash -> ((lora_name, cache_salt, salt_inferred, alt_salt),
+        # recomputed digest or None, physical copies stored and not yet removed,
+        # prior owners when not in kindless_layers). `salt_inferred` marks a salt
+        # read from extra keys without `lora_name` (vLLM's first text key is the
+        # adapter name), so a later matching LoRA name falls back to `alt_salt`.
+        # A record lives until its last copy is removed, so a child stored after
+        # one copy went still finds its parent's namespace and digest.
         self.tiers: dict[
-            int, dict[int, tuple[tuple[str | None, str | None], bytes | None, int, _Prior]]
+            int,
+            dict[
+                int,
+                tuple[tuple[str | None, str | None, bool, str | None], bytes | None, int, _Prior],
+            ],
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
@@ -550,6 +574,71 @@ class _RankState:
         self.kindless_layers: dict[tuple[int, int], list[_Branch]] = {}
         self.block_of_record = 0
         self.sub_block_skips: dict[tuple[int | None, int, int], int] = {}
+        # tier -> hash -> (lora_name, cache_salt, salt_inferred, alt_salt) / digest (independent FIFO caps)
+        self.nameless_namespaces: dict[
+            int, dict[int, tuple[str | None, str | None, bool, str | None]]
+        ] = {}
+        self.nameless_digests: dict[int, dict[int, bytes]] = {}
+
+    def set_nameless_namespace(
+        self,
+        tier: int,
+        block_hash: int,
+        namespace: tuple[str | None, str | None] | None,
+        salt_inferred: bool = False,
+        alt_salt: str | None = None,
+        preserve_existing: bool = False,
+    ) -> None:
+        tier_map = self.nameless_namespaces.get(tier)
+        entry: tuple[str | None, str | None, bool, str | None] | None = (
+            None
+            if namespace is None
+            else (namespace[0], namespace[1], salt_inferred, alt_salt if salt_inferred else None)
+        )
+        if tier_map is not None:
+            existing = tier_map.get(block_hash)
+            if existing is not None:
+                if preserve_existing:
+                    if entry is None:
+                        return
+                    lora = entry[0] if entry[0] is not None else existing[0]
+                    if entry[2] and entry[1] is not None and entry[1] == lora:
+                        ns_salt, ns_inferred, ns_alt = entry[3], False, None
+                    else:
+                        ns_inferred = entry[2] and lora is None
+                        ns_salt = entry[1]
+                        ns_alt = entry[3] if ns_inferred else None
+                    if entry[2] and not existing[2] and existing[1] is not None:
+                        salt, inferred, alt = existing[1], False, None
+                    elif ns_salt is not None:
+                        if ns_inferred and existing[2] and existing[1] == ns_salt:
+                            salt, inferred, alt = ns_salt, True, ns_alt or existing[3]
+                        else:
+                            salt, inferred, alt = ns_salt, ns_inferred, ns_alt
+                    elif existing[2] and existing[1] is not None and existing[1] == lora:
+                        salt, inferred, alt = existing[3], False, None
+                    else:
+                        inferred = existing[2] and lora is None and existing[1] is not None
+                        salt = existing[1]
+                        alt = existing[3] if inferred else None
+                    entry = (lora, salt, inferred, alt)
+                elif entry is not None and entry[2] and not existing[2] and existing[1] == entry[1]:
+                    entry = (entry[0], entry[1], False, None)
+        if entry is None:
+            if tier_map is not None:
+                tier_map.pop(block_hash, None)
+            return
+        if tier_map is None:
+            tier_map = self.nameless_namespaces.setdefault(tier, {})
+        tier_map[block_hash] = entry
+        if len(tier_map) > NAMELESS_PARENT_CAP:
+            del tier_map[next(iter(tier_map))]
+
+    def set_nameless_digest(self, tier: int, block_hash: int, digest: bytes) -> None:
+        tier_map = self.nameless_digests.setdefault(tier, {})
+        tier_map[block_hash] = digest
+        if len(tier_map) > NAMELESS_PARENT_CAP:
+            del tier_map[next(iter(tier_map))]
 
     @staticmethod
     def _branch_groups(branches: list[_Branch]) -> set[int]:
@@ -896,6 +985,19 @@ class Normalizer:
         if count <= 3:
             logger.debug("KV event %d not forwarded: %s", event_id, reason)
 
+    def _remember_non_main(self, rank: int, event: WireEvent) -> None:
+        # Learn non-main groups from malformed stores (Rust kv_wire drops the tail).
+        if (
+            not _is_residency_agent(event.ownership)
+            and _locality_of(event.locality) is not None
+            and tier_of(event.medium) is not None
+            and event.group_idx is not None
+            and _is_valid_group_idx(event.group_idx)
+            and event.kv_cache_spec_kind is not None
+            and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
+        ):
+            self.ranks.setdefault(rank, _RankState()).groups.setdefault(event.group_idx, False)
+
     def normalize_batch(
         self, batch: WireBatch, sequence_number: int, dp_rank: int | None = None
     ) -> common_pb2.KvEventBatch:
@@ -920,18 +1022,7 @@ class Normalizer:
             self._drop("unknown_type", event_id)
             return None
         if event.kind == "malformed":
-            # Learn non-main groups from malformed stores (Rust kv_wire drops the tail).
-            if (
-                type(event.group_idx) is int
-                and 0 <= event.group_idx < _INVALID_GROUP_IDX
-                and event.kv_cache_spec_kind is not None
-                and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
-                and not _is_residency_agent(event.ownership)
-                and _locality_of(event.locality) is not None
-                and tier_of(event.medium) is not None
-            ):
-                state = self.ranks.setdefault(rank, _RankState())
-                state.groups.setdefault(event.group_idx, False)
+            self._remember_non_main(rank, event)
             logger.debug("KV event %d field unreadable: %s", event_id, event.missing)
             self._drop("malformed", event_id)
             return None
@@ -969,11 +1060,7 @@ class Normalizer:
         if tier is None:
             self._drop("unknown_medium", event_id)
             return None
-        if event.group_idx is not None and (
-            not isinstance(event.group_idx, int)
-            or isinstance(event.group_idx, bool)
-            or not (0 <= event.group_idx < _INVALID_GROUP_IDX)
-        ):
+        if event.group_idx is not None and not _is_valid_group_idx(event.group_idx):
             self._drop("malformed", event_id)
             return None
         state = self.ranks.get(rank)
@@ -1011,11 +1098,9 @@ class Normalizer:
                     if used_skips and state is not None:
                         state.apply_sub_block_skips(used_skips)
                     if event.kv_cache_spec_kind is not None:
-                        st = self.ranks.setdefault(rank, _RankState())
-                        if learn_group:
-                            st.groups[event.group_idx] = False
-                        else:
-                            st.groups.setdefault(event.group_idx, False)
+                        self.ranks.setdefault(rank, _RankState()).groups.setdefault(
+                            event.group_idx, False
+                        )
                     self._drop("non_main_attention_group", event_id)
                     return None
                 return tier, locality, matched, False, used_skips
@@ -1048,18 +1133,57 @@ class Normalizer:
             seen.add(block_hash)
 
         lora_name = event.lora_name or None
-        cache_salt = (event.cache_salt or None) or _salt_from_extra_keys(
-            event.extra_keys, lora_name
+        explicit_salt = event.cache_salt or None
+        if explicit_salt is not None:
+            cache_salt, salt_inferred, alt_salt = explicit_salt, False, None
+        else:
+            first_salt, second_salt = _salts_from_extra_keys(event.extra_keys, lora_name)
+            salt_inferred = lora_name is None and first_salt is not None
+            cache_salt = first_salt
+            alt_salt = second_salt if salt_inferred else None
+        existing_state = self.ranks.get(rank)
+        existing_tier = existing_state.tiers.get(tier) if existing_state is not None else None
+        nameless_ns_tier = (
+            existing_state.nameless_namespaces.get(tier) if existing_state is not None else None
         )
-        state = self.ranks.get(rank)
-        existing_tier = state.tiers.get(tier) if state is not None else None
+        parent_unresolved = False
         if (lora_name is None or cache_salt is None) and event.parent_block_hash is not None:
             parent = (
                 existing_tier.get(event.parent_block_hash) if existing_tier is not None else None
             )
             if parent is not None:
-                lora_name = lora_name if lora_name is not None else parent[0][0]
-                cache_salt = cache_salt if cache_salt is not None else parent[0][1]
+                parent_ns = parent[0]
+            else:
+                parent_ns = (
+                    nameless_ns_tier.get(event.parent_block_hash) if nameless_ns_tier else None
+                )
+                if parent_ns is None:
+                    parent_unresolved = True
+            if parent_ns is not None:
+                lora_name = lora_name if lora_name is not None else parent_ns[0]
+                if salt_inferred and lora_name is not None:
+                    if cache_salt == lora_name:
+                        cache_salt, alt_salt = alt_salt, None
+                    else:
+                        alt_salt = None
+                    salt_inferred = False
+                if salt_inferred and parent_ns[1] == cache_salt:
+                    if not parent_ns[2]:
+                        salt_inferred = False
+                        alt_salt = None
+                    elif alt_salt is None:
+                        alt_salt = parent_ns[3]
+                if cache_salt is None:
+                    if parent_ns[2] and parent_ns[1] is not None and parent_ns[1] == lora_name:
+                        cache_salt = parent_ns[3]
+                        salt_inferred = False
+                        alt_salt = None
+                    else:
+                        cache_salt = parent_ns[1]
+                        salt_inferred = (
+                            parent_ns[2] and lora_name is None and cache_salt is not None
+                        )
+                        alt_salt = parent_ns[3] if salt_inferred else None
 
         cache_level = _CACHE_LEVEL[tier]
         extra_keys = event.extra_keys or []
@@ -1102,12 +1226,13 @@ class Normalizer:
             state.groups[event.group_idx] = True
             if newly_main:
                 state.clear_kindless_group(event.group_idx)
-        nameless_non_main = (
-            event.group_idx is None
-            and event.kv_cache_spec_kind is not None
-            and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
+        # Match worker Admission::GroupNameless (apply.rs): nameless non-main stores hold no physical copies.
+        track_copies = (
+            event.group_idx is not None
+            or event.kv_cache_spec_kind is None
+            or event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
         )
-        if tier in _INDEXED_TIERS and not nameless_non_main:
+        if tier in _INDEXED_TIERS and track_copies:
             if width > state.block_of_record:
                 state.block_of_record = width
             elif width < state.block_of_record:
@@ -1124,48 +1249,100 @@ class Normalizer:
                         else None
                     )
                     parent_state = {parent_hash: parent_rec} if parent_rec is not None else {}
-                    self._verify_hashes(parent_state, event, width, lora_name, cache_salt)
+                    self._verify_hashes(
+                        state,
+                        tier,
+                        parent_state,
+                        event,
+                        width,
+                        lora_name,
+                        cache_salt,
+                        store_resident=False,
+                        store_nameless=False,
+                    )
                 self.counts.forwarded_stored += 1
                 return stored
         blocks_state = state.tiers.setdefault(tier, {})
-        kindless_fallback = (
-            event.group_idx is not None
-            and event.kv_cache_spec_kind is None
-            and event.group_idx not in state.groups
-        )
-        anon = event.group_idx is None and event.kv_cache_spec_kind is None
-        member: object = (
-            _ANON_GROUP if anon else (_MAIN_GROUP if event.group_idx is None else ~event.group_idx)
-        )
-        namespace = (lora_name, cache_salt)
-        all_seen = True
-        for block_hash in event.block_hashes:
-            key = (tier, block_hash)
-            record = blocks_state.get(block_hash)
-            if record is None:
-                all_seen = False
-                prior_copies, new_copies, digest, prev_prior = 0, 1, None, 0
-            else:
-                # A second physical copy: the digest stays, one more copy counted.
-                prior_copies, digest, prev_prior = record[2], record[1], record[3]
-                new_copies = min(prior_copies + 1, COPIES_CAP)
-            next_prior: _Prior = prev_prior
-            if new_copies > prior_copies:
-                if kindless_fallback and event.group_idx is not None:
-                    next_prior = 0
-                    state.record_kindless(event.group_idx, key, prior_copies, prev_prior)
-                elif key in state.kindless_layers:
-                    next_prior = 0
-                    state.record_main(key, group_idx=event.group_idx, anonymous=anon)
+        namespace = (lora_name, cache_salt, salt_inferred, alt_salt)
+        if track_copies:
+            if nameless_ns_tier:
+                for block_hash in event.block_hashes:
+                    nameless_ns_tier.pop(block_hash, None)
+            nameless_digest_tier = state.nameless_digests.get(tier)
+            if nameless_digest_tier:
+                for block_hash in event.block_hashes:
+                    nameless_digest_tier.pop(block_hash, None)
+            kindless_fallback = (
+                event.group_idx is not None
+                and event.kv_cache_spec_kind is None
+                and event.group_idx not in state.groups
+            )
+            anon = event.group_idx is None and event.kv_cache_spec_kind is None
+            member: object = (
+                _ANON_GROUP
+                if anon
+                else (_MAIN_GROUP if event.group_idx is None else ~event.group_idx)
+            )
+            all_seen = True
+            for block_hash in event.block_hashes:
+                key = (tier, block_hash)
+                record = blocks_state.get(block_hash)
+                if record is None:
+                    all_seen = False
+                    prior_copies, new_copies, digest, prev_prior = 0, 1, None, 0
+                    ns_to_store = namespace
                 else:
-                    next_prior = state._add_prior(prev_prior, prior_copies, new_copies, member)
-            blocks_state[block_hash] = (namespace, digest, new_copies, next_prior)
-        if all_seen:
-            self.counts.duplicate_stores += 1
+                    existing_ns = record[0]
+                    ns_to_store = (
+                        (namespace[0], namespace[1], False, None)
+                        if (namespace[2] and not existing_ns[2] and existing_ns[1] == namespace[1])
+                        else namespace
+                    )
+                    # A second physical copy: the digest stays, one more copy counted.
+                    prior_copies, digest, prev_prior = record[2], record[1], record[3]
+                    new_copies = min(prior_copies + 1, COPIES_CAP)
+                next_prior: _Prior = prev_prior
+                if new_copies > prior_copies:
+                    if kindless_fallback and event.group_idx is not None:
+                        next_prior = 0
+                        state.record_kindless(event.group_idx, key, prior_copies, prev_prior)
+                    elif key in state.kindless_layers:
+                        next_prior = 0
+                        state.record_main(key, group_idx=event.group_idx, anonymous=anon)
+                    else:
+                        next_prior = state._add_prior(prev_prior, prior_copies, new_copies, member)
+                blocks_state[block_hash] = (ns_to_store, digest, new_copies, next_prior)
+            if all_seen:
+                self.counts.duplicate_stores += 1
+        else:
+            stored_ns = (
+                (lora_name, cache_salt)
+                if (lora_name is not None or cache_salt is not None)
+                else None
+            )
+            for block_hash in event.block_hashes:
+                if block_hash not in blocks_state:
+                    state.set_nameless_namespace(
+                        tier,
+                        block_hash,
+                        stored_ns,
+                        salt_inferred=salt_inferred,
+                        alt_salt=alt_salt,
+                        preserve_existing=parent_unresolved,
+                    )
         if event.bigrams:
             self.counts.bigram_stores += 1
         if self.hash_check is not None:
-            self._verify_hashes(blocks_state, event, width, lora_name, cache_salt)
+            self._verify_hashes(
+                state,
+                tier,
+                blocks_state,
+                event,
+                width,
+                lora_name,
+                cache_salt,
+                store_resident=track_copies,
+            )
         self.counts.forwarded_stored += 1
         return stored
 
@@ -1194,45 +1371,65 @@ class Normalizer:
             if event.group_idx is not None and event.kv_cache_spec_kind is not None and not main:
                 state.groups.setdefault(event.group_idx, False)
             blocks_state = state.tiers.get(tier)
+            nameless_ns = state.nameless_namespaces.get(tier)
+            nameless_digests = state.nameless_digests.get(tier)
             kind_main = None if event.kv_cache_spec_kind is None else main
             # One physical copy goes; the record goes with the last.
             for block_hash in block_hashes:
                 key = (tier, block_hash)
                 remaining_copies = 0
-                if blocks_state:
-                    record = blocks_state.get(block_hash)
-                    if record is not None:
-                        if record[2] <= 1:
-                            del blocks_state[block_hash]
-                        else:
-                            remaining_copies = record[2] - 1
-                            new_prior = (
-                                0
-                                if key in state.kindless_layers
-                                else state._sub_prior(
-                                    record[3], remaining_copies, event.group_idx, kind_main
-                                )
-                            )
-                            blocks_state[block_hash] = (
-                                record[0],
-                                record[1],
-                                remaining_copies,
-                                new_prior,
-                            )
+                record = blocks_state.get(block_hash) if blocks_state is not None else None
+                if record is None or blocks_state is None:
+                    if nameless_ns:
+                        nameless_ns.pop(block_hash, None)
+                    if nameless_digests:
+                        nameless_digests.pop(block_hash, None)
+                elif record[2] <= 1:
+                    del blocks_state[block_hash]
+                else:
+                    remaining_copies = record[2] - 1
+                    new_prior = (
+                        0
+                        if key in state.kindless_layers
+                        else state._sub_prior(
+                            record[3], remaining_copies, event.group_idx, kind_main
+                        )
+                    )
+                    blocks_state[block_hash] = (
+                        record[0],
+                        record[1],
+                        remaining_copies,
+                        new_prior,
+                    )
                 if key in state.kindless_layers:
                     state.consume_kindless(event.group_idx, key, remaining_copies, kind_main)
         self.counts.forwarded_removed += 1
         return removed
 
-    def _verify_hashes(self, blocks_state, event: WireEvent, width: int, lora_name, cache_salt):
+    def _verify_hashes(
+        self,
+        rank_state: _RankState,
+        tier: int,
+        blocks_state,
+        event: WireEvent,
+        width: int,
+        lora_name,
+        cache_salt,
+        store_resident: bool,
+        store_nameless: bool = True,
+    ):
         """Rehash the store's blocks the worker's way and count the outcome;
         what is forwarded never changes. Digests stay on the records so
         children can chain on them."""
         check = self.hash_check
         blocks = len(event.block_hashes)
+        nameless_digests = rank_state.nameless_digests.get(tier)
         if event.parent_block_hash is not None:
             record = blocks_state.get(event.parent_block_hash)
-            prior = record[1] if record is not None else None
+            if record is not None:
+                prior = record[1]
+            else:
+                prior = nameless_digests.get(event.parent_block_hash) if nameless_digests else None
             if prior is None:
                 self.counts.hash_unverifiable += blocks
                 return
@@ -1272,9 +1469,12 @@ class Normalizer:
             self.counts.hash_checked += 1
             if expected != block_hash:
                 self.counts.hash_mismatch += 1
-            record = blocks_state.get(block_hash)
-            if record is not None:
-                blocks_state[block_hash] = (record[0], digest, record[2], record[3])
+            if store_resident:
+                record = blocks_state.get(block_hash)
+                if record is not None:
+                    blocks_state[block_hash] = (record[0], digest, record[2], record[3])
+            elif store_nameless and block_hash not in blocks_state:
+                rank_state.set_nameless_digest(tier, block_hash, digest)
             prior = digest
 
 

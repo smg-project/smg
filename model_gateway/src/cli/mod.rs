@@ -33,7 +33,6 @@ use crate::{
         DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS,
         DEFAULT_HEALTH_CHECK_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
         DEFAULT_HEALTH_FAILURE_THRESHOLD, DEFAULT_HEALTH_SUCCESS_THRESHOLD,
-        DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     },
     observability::log_format::TextFields,
     secrets::SecretFiles,
@@ -363,10 +362,10 @@ struct RoutingArgs {
     /// engine and sees nothing from it beside the wire, so this alone must
     /// cover the engine's whole init between its HELLO and its READY (weights,
     /// KV-cache profiling, graph capture). An engine says HELLO once and READY
-    /// once: a bound shorter than its init strands it, so err on the generous
-    /// side. --worker-startup-timeout-secs bounds registration, not this.
-    #[arg(long, default_value_t = DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS, help_heading = "Worker Configuration")]
-    zmq_startup_timeout_secs: u64,
+    /// once: a shorter bound strands it, so err generously. --worker-startup-timeout-secs bounds
+    /// registration, not this. Defaults to 3600; refused beside --grand-central-address.
+    #[arg(long, help_heading = "Worker Configuration")]
+    zmq_startup_timeout_secs: Option<u64>,
 
     /// Speak HTTP/2 to workers via prior knowledge (h2c on cleartext) on all
     /// engine-directed connections — request dispatch and health/probe traffic
@@ -481,8 +480,8 @@ struct RoutingArgs {
     /// Worker overload protection is on by default. Steer away from workers at or above
     /// --worker-overload-waiting-requests or --worker-overload-token-usage.
     /// Under --grand-central each threshold becomes a load limit for every role.
-    /// Local registration drops worker overrides. A worker regains capacity as
-    /// soon as its load falls below both limits. If all workers are overloaded, the profile
+    /// Local registration drops worker overrides. A worker that reaches a limit stays
+    /// overloaded until its load falls to 90% of it. If all workers are overloaded, the profile
     /// picks one unless --worker-overload-shed asks for a 503.
     /// Classic routing checks each report against the gateway thresholds with
     /// per-signal WorkerSpec overrides. Without shedding it falls back to the
@@ -765,8 +764,8 @@ struct RoutingArgs {
     /// answer in time or no target it can send to. A request that an
     /// admission of the policy spec holds waits on a ticket where no answer
     /// comes, and the gateway asks again. Needs --grand-central on and
-    /// Linux or macOS, and is refused beside worker URLs, a discovery
-    /// provider or a mesh
+    /// Linux or macOS; refused beside worker URLs, ZMQ settings, a
+    /// discovery provider or a mesh
     #[arg(long, value_name = "HOST:PORT[,...]", help_heading = "Routing Policy")]
     grand_central_address: Option<String>,
 
@@ -809,7 +808,7 @@ struct RoutingArgs {
     /// (--prefill-max-inflight-requests-per-worker, --prefill-queue-size and
     /// --prefill-queue-timeout-secs) is refused beside it too: the document
     /// writes that wait as a queue, and that cap as a load limit of its
-    /// `prefill` role on `sent.in_flight`.
+    /// `prefill` role on `candidate.in_flight`.
     /// A file named `.json` is read as JSON, any other name as YAML
     #[arg(
         long,
@@ -895,8 +894,8 @@ struct WorkerArgs {
 
     /// Maximum in-flight Prefill requests per worker in PD or EPD mode (non-positive to disable).
     /// Refused beside --policy-spec, as --prefill-queue-size and --prefill-queue-timeout-secs are:
-    /// a spec writes the cap as a load limit of its `prefill` role on `sent.in_flight`, and holds
-    /// the wait in a queue of that admission's scheduler. Requests arriving at the same instant
+    /// a spec writes the cap as a `prefill` load limit on `candidate.in_flight`, and holds the
+    /// wait in a queue of that admission's scheduler. Requests arriving at the same instant
     /// can pass that limit together: where none may, keep this flag and state no --policy-spec
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "PD Disaggregation")]
     prefill_max_inflight_requests_per_worker: i32,
