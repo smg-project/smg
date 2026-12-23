@@ -21,7 +21,7 @@ use smg_worker::{
     },
     load::state::{one_rank_load_reqs_only, LoadSnapshot},
     model_card::ModelCard,
-    test_support::{no_health_check, without_runtime_state},
+    test_support::{no_health_check, without_runtime_state, WorkerRegistry},
     worker::{WorkerSpec, WorkerStatus, WorkerType},
 };
 
@@ -2279,4 +2279,178 @@ async fn decode_preemption_reopens_sees_guard_start_before_send_end() {
         fill_b2,
         fill_b3,
     ));
+}
+
+#[tokio::test]
+async fn decode_again_discounts_relabelled_replacement_sharing_runtime() {
+    let mut spec = pair_spec(json!({
+        "decode": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+    }));
+    spec.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    spec.bindings[0]
+        .overload
+        .get_or_insert_default()
+        .shed_when_all_vetoed = true;
+
+    let engine = counting_hosted(&spec);
+    let prefills = side("prefill", WorkerType::Prefill, 1);
+    let registry = WorkerRegistry::new();
+    let decode_old = ready_decode("grpc://decode-0:9000");
+    let reg_id = registry
+        .register(Arc::clone(&decode_old))
+        .expect("register initial decode");
+    let sides_old = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&decode_old)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+
+    let first = engine
+        .place(&sides_old.request(true))
+        .expect("places on initial decode");
+    let pair = PlacedPair::by_engine(first, Stated::nothing()).expect("placed pair");
+    let d_ahead = pair.decode.ahead(None);
+    let p_guard = pair.prefill.guard(None);
+    assert_eq!(decode_old.load(), 1);
+
+    let decode_new: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::carrying(&decode_old)
+            .label("pool", "relabelled")
+            .build(),
+    );
+    assert!(
+        registry.replace(&reg_id, Arc::clone(&decode_new)),
+        "replace relabels decode worker"
+    );
+    assert!(!registry.is_current_handle(&decode_old));
+    assert!(registry.is_current_handle(&decode_new));
+    assert_eq!(
+        decode_new.load(),
+        1,
+        "relabelled replacement shares WorkerRuntime load counter"
+    );
+
+    let sides_new = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&decode_new)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+
+    let mut res = None;
+    let (moved, d_moved) = pair.decode.decode_again(d_ahead, |s, _, _| {
+        let mut r = sides_new.request(true);
+        r.counted_on_decode = true;
+        let out = s.decode_again(&r);
+        let worker = out.as_ref().ok().cloned();
+        res = Some(out);
+        worker
+    });
+    let chosen = res
+        .expect("decode_again ran")
+        .expect("AfterPrefill must discount caller ahead guard on relabelled replacement");
+    assert!(Arc::ptr_eq(&chosen, &decode_new));
+    let moved = moved.expect("Placed::decode_again must move onto relabelled replacement");
+    assert!(registry.is_current_handle(moved.worker()));
+    assert_eq!(decode_new.load(), 1);
+    let d_sent = moved.sent(d_moved);
+    drop((d_sent, p_guard, pair));
+    assert_eq!(decode_new.load(), 0);
+
+    let after = engine
+        .place(&sides_new.request(true))
+        .expect("follow-up request places cleanly after relabelled decode completes");
+    drop(after);
+
+    let engine_full = counting_hosted(&spec);
+    let registry_full = WorkerRegistry::new();
+    let full_old = ready_decode("grpc://decode-0:9000");
+    let full_id = registry_full
+        .register(Arc::clone(&full_old))
+        .expect("register full_old");
+    let full_sides_old = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&full_old)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let full_first = engine_full
+        .place(&full_sides_old.request(true))
+        .expect("places on full_old");
+    let full_pair = PlacedPair::by_engine(full_first, Stated::nothing()).expect("placed pair");
+    let full_d_ahead = full_pair.decode.ahead(None);
+    let full_p_guard = full_pair.prefill.guard(None);
+    let full_new: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::carrying(&full_old)
+            .label("pool", "relabelled")
+            .build(),
+    );
+    assert!(registry_full.replace(&full_id, Arc::clone(&full_new)));
+    let other_guard = WorkerLoadGuard::with_key(Arc::clone(&full_new), None);
+    assert_eq!(full_new.load(), 2);
+    let full_sides_new = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&full_new)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let mut full_res = None;
+    let (_, full_d_ahead) = full_pair.decode.decode_again(full_d_ahead, |s, _, _| {
+        let mut r = full_sides_new.request(true);
+        r.counted_on_decode = true;
+        let out = s.decode_again(&r);
+        let worker = out.as_ref().ok().cloned();
+        full_res = Some(out);
+        worker
+    });
+    assert!(
+        matches!(
+            full_res,
+            Some(Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            }))
+        ),
+        "relabelled replacement with an unrelated concurrent guard must stay saturated: {full_res:?}"
+    );
+    drop((other_guard, full_p_guard, full_d_ahead, full_pair));
+
+    let engine_booked = counting_hosted(&spec);
+    let registry_booked = WorkerRegistry::new();
+    let booked_old = ready_decode("grpc://decode-0:9000");
+    let booked_id = registry_booked
+        .register(Arc::clone(&booked_old))
+        .expect("register booked_old");
+    let booked_sides_old = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&booked_old)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let mut direct = engine_booked
+        .place(&booked_sides_old.request(true))
+        .expect("direct places on booked_old");
+    direct.sent(Side::Prefill);
+    let booked_new: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::carrying(&booked_old)
+            .label("pool", "relabelled")
+            .build(),
+    );
+    assert!(registry_booked.replace(&booked_id, Arc::clone(&booked_new)));
+    let booked_other = WorkerLoadGuard::with_key(Arc::clone(&booked_new), None);
+    let booked_sides_new = Sides {
+        published: [Arc::clone(&prefills), Arc::from([Arc::clone(&booked_new)])]
+            .map(PublishedList::new),
+        classes: PartnerClasses::number(1, [&[0_u32][..]]),
+    };
+    let booked_res = direct.decode_again(&booked_sides_new.request(true));
+    assert!(
+        matches!(
+            booked_res,
+            Err(Unplaced::Shed {
+                reason: ShedReason::Saturated,
+                emptied_by: "not-overloaded",
+                ..
+            })
+        ),
+        "booking-only decode_again must keep member identity strict across relabel: {booked_res:?}"
+    );
+    drop((booked_other, direct));
 }

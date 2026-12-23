@@ -23,7 +23,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
     load::state::{LoadCursor, LoadSnapshot},
-    runtime::{LoadObserverGuard, WorkerLoadObserver},
+    runtime::{LoadObserverGuard, WorkerLoadObserver, WorkerRuntime},
 };
 
 use super::{
@@ -1182,6 +1182,7 @@ struct WorkerLoad {
     restating: AtomicU32,
     /// Live worker for pools reading `candidate.in_flight`. A booking can outlive it without retaining it.
     live_worker: Option<Weak<dyn Worker>>,
+    live_runtime: Option<Weak<WorkerRuntime>>,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
     tx_active: AtomicU32,
@@ -2427,6 +2428,10 @@ impl Held {
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
         if !self.of.iter().any(stands) {
             let reads_if = load_limits.reads_in_flight_on(pool);
+            #[cfg(test)]
+            tests::run_the_join_step(reads_if, &*self.worker);
+            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
+            let live_runtime = runtime.as_ref().map(Arc::downgrade);
             let load = Arc::new(WorkerLoad {
                 on: Tally::default(),
                 sent: Tally::default(),
@@ -2435,6 +2440,7 @@ impl Held {
                 near: Tally::default(),
                 restating: AtomicU32::new(0),
                 live_worker: reads_if.then(|| Arc::downgrade(&self.worker)),
+                live_runtime,
                 unsent_in_flight: AtomicI64::new(0),
                 tx_active: AtomicU32::new(0),
                 tx_epoch: AtomicU64::new(0),
@@ -2445,9 +2451,6 @@ impl Held {
                 room_lock: load_limits.reads_request().then(Box::default),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
-            #[cfg(test)]
-            tests::run_the_join_step(reads_if, &*self.worker);
-            let runtime = reads_if.then(|| self.worker.runtime_state()).flatten();
             let unobservable = reads_if && runtime.is_none();
             let recheck = pool == 0 && unobservable;
             let sizing = load_limits.sizing(pool);

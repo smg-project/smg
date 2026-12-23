@@ -17,7 +17,7 @@ use std::{
 };
 
 use arc_swap::Guard;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{identity::basic::Worker, runtime::WorkerRuntime};
 use tracing::warn;
 
 use super::{
@@ -37,7 +37,10 @@ use crate::{
 
 #[derive(Debug)]
 enum AheadDiscount<'a> {
-    Worker(&'a Arc<dyn Worker>),
+    Worker {
+        worker: &'a Arc<dyn Worker>,
+        runtime: Option<Arc<WorkerRuntime>>,
+    },
     Key((WorkerId, u16)),
 }
 
@@ -56,13 +59,21 @@ impl DecodeDiscount<'_> {
         {
             return true;
         }
-        match self.ahead {
-            Some(AheadDiscount::Worker(worker)) => member
-                .load
-                .live_worker
-                .as_ref()
-                .is_some_and(|live| ptr::addr_eq(Weak::as_ptr(live), Arc::as_ptr(worker))),
-            Some(AheadDiscount::Key(target)) => target == key,
+        match &self.ahead {
+            Some(AheadDiscount::Worker { worker, runtime }) => {
+                member
+                    .load
+                    .live_worker
+                    .as_ref()
+                    .is_some_and(|live| ptr::addr_eq(Weak::as_ptr(live), Arc::as_ptr(*worker)))
+                    || runtime
+                        .as_ref()
+                        .zip(member.load.live_runtime.as_ref())
+                        .is_some_and(|(ahead, live)| {
+                            ptr::addr_eq(Weak::as_ptr(live), Arc::as_ptr(ahead))
+                        })
+            }
+            Some(AheadDiscount::Key(target)) => *target == key,
             None => false,
         }
     }
@@ -160,7 +171,10 @@ impl Admitted {
         }
         let booked = booking.and_then(|key| self.booked_decode_in_flight(key));
         let ahead = match (ahead_worker, ahead_key) {
-            (Some(worker), _) => Some(AheadDiscount::Worker(worker)),
+            (Some(worker), _) => Some(AheadDiscount::Worker {
+                worker,
+                runtime: worker.runtime_state(),
+            }),
             (None, Some(key)) => Some(AheadDiscount::Key(key)),
             (None, None) => None,
         };
