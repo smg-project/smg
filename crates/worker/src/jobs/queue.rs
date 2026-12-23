@@ -129,8 +129,9 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     fn registers_fresh_identity(&self) -> bool {
         false
     }
-    /// Worker ids this removal targets (`None` for an unguarded removal taking the whole URL).
-    fn removal_target_ids(&self) -> Option<Vec<String>> {
+    /// Worker ids this job is pinned to: a removal's pins, the worker an update names. Its URL
+    /// status shows to them alone; `None` takes the whole URL.
+    fn pinned_worker_ids(&self) -> Option<Vec<String>> {
         None
     }
 }
@@ -344,7 +345,11 @@ mod slots {
             self.owner = Some((seq, job_type));
             self.owner_active = active;
             self.owner_is_removal = is_removal;
-            self.owner_removal_targets = removal_targets;
+            // Sorted for the id lookup in `get_worker_status`.
+            self.owner_removal_targets = removal_targets.map(|mut ids| {
+                ids.sort_unstable();
+                ids
+            });
         }
 
         pub(super) fn clear_owner(&mut self) {
@@ -844,14 +849,10 @@ mod slots {
                 Entry::Vacant(_) => None,
             };
             if can_write(cur, meta.max_ok_for(slot.is_removal), slot.seq, false) {
-                let removal_targets = if slot.is_removal {
-                    meta.take_unowned(slot.seq)
-                        .and_then(|job| job.removal_targets)
-                        .or_else(|| slot.removal_targets.clone())
-                } else {
-                    meta.remove_unowned(slot.seq);
-                    None
-                };
+                let removal_targets = meta
+                    .take_unowned(slot.seq)
+                    .and_then(|job| job.removal_targets)
+                    .or_else(|| slot.removal_targets.clone());
                 let _status = entry.insert(JobStatus::processing(job_type, url));
                 meta.set_owner(slot.seq, job_type, true, slot.is_removal, removal_targets);
                 drop(meta);
@@ -997,17 +998,18 @@ mod slots {
                     };
                     let watermark = meta.max_ok_for(is_removal);
                     if can_write(cur, watermark, seq, is_removal) {
-                        let removal_targets = if is_removal {
-                            meta.take_unowned(seq)
-                                .and_then(|job| job.removal_targets)
-                                .or_else(|| slot.removal_targets.clone())
-                        } else {
-                            meta.remove_unowned(seq);
-                            None
+                        let removal_targets = meta
+                            .take_unowned(seq)
+                            .and_then(|job| job.removal_targets)
+                            .or_else(|| slot.removal_targets.clone());
+                        // A removal's failure outranks a non-removal's, whichever ends first.
+                        let deferred = meta.take_deferred_removal().filter(|_| !is_removal);
+                        let (owner, kind, removal, message, pins) = match deferred {
+                            Some(d) => (d.seq, d.job_type, true, d.error, d.target_ids),
+                            None => (seq, job_type, is_removal, error.clone(), removal_targets),
                         };
-                        let _status = entry.insert(JobStatus::failed(job_type, url, error.clone()));
-                        meta.set_owner(seq, job_type, false, is_removal, removal_targets);
-                        meta.deferred_removal_errs.clear();
+                        let _status = entry.insert(JobStatus::failed(kind, url, message));
+                        meta.set_owner(owner, kind, false, removal, pins);
                         drop(meta);
                         drop(_status);
                         return false;
@@ -1369,7 +1371,7 @@ impl<H: JobHost> JobQueue<H> {
                 job.job_type(),
                 job.job_type(),
                 job.is_removal(),
-                job.removal_target_ids(),
+                job.pinned_worker_ids(),
             )
             .map(ClaimToken)
     }
@@ -1392,7 +1394,7 @@ impl<H: JobHost> JobQueue<H> {
             job.key(),
             job.job_type(),
             job.is_removal(),
-            job.removal_target_ids(),
+            job.pinned_worker_ids(),
         ) else {
             return Ok(false);
         };
@@ -1410,7 +1412,7 @@ impl<H: JobHost> JobQueue<H> {
             H::Job::REGISTRATION_TYPE,
             job.job_type(),
             job.is_removal(),
-            job.removal_target_ids(),
+            job.pinned_worker_ids(),
         ) else {
             return Ok(false);
         };
@@ -1428,7 +1430,7 @@ impl<H: JobHost> JobQueue<H> {
             &worker_url,
             job.job_type(),
             job.is_removal(),
-            job.removal_target_ids(),
+            job.pinned_worker_ids(),
         ) {
             let claim = self.make_claim(&job, seq);
             return self
@@ -1445,7 +1447,7 @@ impl<H: JobHost> JobQueue<H> {
                     &worker_url,
                     next.job_type(),
                     next.is_removal(),
-                    next.removal_target_ids(),
+                    next.pinned_worker_ids(),
                 )
                 .inspect(|&seq| taken_seq = seq)
                 .is_some()
@@ -1537,7 +1539,7 @@ impl<H: JobHost> JobQueue<H> {
                     worker_url,
                     next.job_type(),
                     next.is_removal(),
-                    next.removal_target_ids(),
+                    next.pinned_worker_ids(),
                 )
                 .inspect(|&s| seq = s)
                 .is_some()
@@ -1550,7 +1552,7 @@ impl<H: JobHost> JobQueue<H> {
                     job.is_removal(),
                     Some(seq),
                     job.target_worker_id(),
-                    job.removal_target_ids(),
+                    job.pinned_worker_ids(),
                 )
             } else {
                 InFlightSlot {
@@ -1559,7 +1561,7 @@ impl<H: JobHost> JobQueue<H> {
                     seq,
                     status_key: None,
                     is_removal: job.is_removal(),
-                    removal_targets: job.removal_target_ids(),
+                    removal_targets: job.pinned_worker_ids(),
                     armed: true,
                 }
             };
@@ -1656,7 +1658,7 @@ impl<H: JobHost> JobQueue<H> {
             job.is_removal(),
             claimed,
             job.target_worker_id(),
-            job.removal_target_ids(),
+            job.pinned_worker_ids(),
         );
         host.accepted(&job);
         permit.send(Queued { job, waiter, slot });
@@ -1729,20 +1731,19 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Reads the status visible to a live worker, combining URL status with any replacement status
     /// bound to `worker_id` so a stale replacement for a predecessor cannot leak onto a successor.
+    /// A URL status pinned to worker ids shows only to the workers it names.
     pub fn get_worker_status(&self, worker_url: &str, worker_id: &str) -> Option<JobStatus> {
-        let read = |key: &str, filter_removal_for: Option<&str>| {
+        let read = |key: &str, shown_to: Option<&str>| {
             self.status_map.get(key).and_then(|entry| {
                 let meta = self.track.urls.get(key);
-                if let Some(id) = filter_removal_for {
-                    if let Some(m) = meta.as_deref() {
-                        if m.owner_is_removal
-                            && m.owner_removal_targets
-                                .as_deref()
-                                .is_some_and(|targets| !targets.iter().any(|t| t == id))
-                        {
-                            return None;
-                        }
-                    }
+                let pins = meta
+                    .as_deref()
+                    .and_then(|m| m.owner_removal_targets.as_deref());
+                let hidden = shown_to.zip(pins).is_some_and(|(id, pins)| {
+                    pins.binary_search_by(|pin| pin.as_str().cmp(id)).is_err()
+                });
+                if hidden {
+                    return None;
                 }
                 let seq = meta.and_then(|m| m.owner_seq()).unwrap_or(0);
                 Some((seq, entry.clone()))

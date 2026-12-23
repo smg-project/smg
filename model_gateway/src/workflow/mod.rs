@@ -24,7 +24,7 @@ pub use steps::{
     create_worker_registration_workflow, create_worker_removal_workflow,
     create_worker_removal_workflow_data, create_worker_update_workflow,
     create_worker_update_workflow_data, create_worker_workflow_data, group_models_into_cards,
-    infer_model_type_from_id, registered_entries, registered_in, ActivateWorkersStep,
+    infer_model_type_from_id, registered_entries, registered_in, standing_ids, ActivateWorkersStep,
     ClassifyWorkerTypeStep, CreateExternalWorkersStep, DiscoverModelsStep, FindWorkerToUpdateStep,
     ModelInfo, ModelsResponse, RegisterWorkersStep, ReleaseTokenizerStep,
     RemoveFromPolicyRegistryStep, UpdatePoliciesForWorkerStep, UpdatePoliciesStep,

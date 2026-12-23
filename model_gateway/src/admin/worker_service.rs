@@ -1065,6 +1065,7 @@ impl WorkerService {
             url: url.clone(),
             update: Box::new(update),
             asker: WorkerJobAsker::Api,
+            worker_id: Some(worker_id.as_str().to_string()),
         };
         let job_queue = self.get_job_queue()?;
         if worker.is_some() {

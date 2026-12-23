@@ -1581,6 +1581,16 @@ impl BasicWorker {
         None
     }
 
+    /// The id of the registration this ZMQ rank was expanded from, which its rank group keeps
+    /// while one of its ranks stands.
+    #[cfg(feature = "workflow")]
+    pub fn zmq_group_id(&self) -> Option<&crate::registry::WorkerId> {
+        match &self.zmq_rank_discovery {
+            ZmqRankDiscovery::Expanded { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
     /// Active model-card override set by [`Worker::set_models`], or [`WorkerModels::Wildcard`] when
     /// unset.
     pub fn models_override(&self) -> Arc<WorkerModels> {

@@ -220,7 +220,7 @@ impl QueueJob for WorkerJob {
         )
     }
 
-    fn removal_target_ids(&self) -> Option<Vec<String>> {
+    fn pinned_worker_ids(&self) -> Option<Vec<String>> {
         match self {
             Self::Remove {
                 expected_revisions: Some(pins),

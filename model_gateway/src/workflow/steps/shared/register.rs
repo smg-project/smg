@@ -22,7 +22,9 @@ use crate::{
         common::{pd_admission, snapshot::WorkerRegistry},
         grpc::regular::symphony::telemetry,
     },
-    workflow::data::{require_app_context, WorkerRegistrationData, WorkerRegistrationMode},
+    workflow::data::{
+        require_app_context, WorkerRegistrationData, WorkerRegistrationMode, WorkerWorkflowData,
+    },
 };
 
 /// Registers workers in the registry, singly or as a batch.
@@ -57,6 +59,32 @@ pub fn registered_entries<D: WorkerRegistrationData>(
             Arc::ptr_eq(&entry, worker).then(|| (id.as_str().to_string(), entry.revision()))
         })
         .collect()
+}
+
+/// The ids a finished registration reports to the queue: its workers' ids and the group id that
+/// retained ZMQ ranks keep. None once another worker holds one of its URLs: a removal pin the
+/// registration does not name may then be a successor's, so it retires none by id.
+pub fn standing_ids(registry: &WorkerRegistry, data: &WorkerWorkflowData) -> Vec<String> {
+    let workers = data.actual_workers.as_deref().unwrap_or_default();
+    let mut ids = data.host_notes.registered_worker_ids.clone();
+    let stands = |(worker, id): (&Arc<dyn Worker>, &String)| {
+        registry
+            .get_id_by_url(worker.url())
+            .is_some_and(|held| held.as_str() == id)
+    };
+    if workers.len() != ids.len() || !workers.iter().zip(&ids).all(stands) {
+        return Vec::new();
+    }
+    for worker in workers {
+        let group = worker
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .and_then(BasicWorker::zmq_group_id);
+        if let Some(group) = group.filter(|group| ids.iter().all(|id| id != group.as_str())) {
+            ids.push(group.as_str().to_owned());
+        }
+    }
+    ids
 }
 
 fn step_failed(message: String) -> WorkflowError {

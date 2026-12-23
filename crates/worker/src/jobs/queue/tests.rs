@@ -3219,3 +3219,150 @@ async fn target_id_matching_retires_predecessor_removals_and_preserves_later_wor
         "pinned removal failure for C must not leak onto an unrelated worker ID"
     );
 }
+
+#[tokio::test]
+async fn failing_registration_publishes_deferred_removal_failure_in_both_orders() {
+    let GatedQueue {
+        _host,
+        queue,
+        mut running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig {
+        queue_capacity: 8,
+        max_concurrent_jobs: 4,
+    });
+    let jobs: &dyn WorkerJobs = &*queue;
+
+    let url1 = "http://defer-rem-then-reg-fail:8000";
+    let del1 = WorkerJob::Remove {
+        url: url1.to_string(),
+        expected_revisions: Some(HashMap::from([("w-defer-fail-1".to_string(), None)])),
+        asker: WorkerJobAsker::Api,
+    };
+    assert_eq!(queue.submit_or_defer(del1).await, Ok(true));
+    let (_j_del1, del1_done) = next(&mut running).await;
+
+    assert_eq!(
+        jobs.add_worker(
+            WorkerSpec::new(url1),
+            WorkerRegistrationMode::Upsert,
+            WorkerJobAsker::Discovery,
+        )
+        .await,
+        Ok(true)
+    );
+    let (_j_up1, up1_done) = next(&mut running).await;
+
+    del1_done.send(Err("drain timed out".to_string())).unwrap();
+    wait_until(
+        || {
+            queue
+                .track
+                .urls
+                .get(url1)
+                .is_some_and(|m| m.unowned.is_empty())
+        },
+        "del1 deferred under active upsert",
+    )
+    .await;
+
+    up1_done.send(Err("probe timed out".to_string())).unwrap();
+    wait_until(|| !jobs.job_in_flight(url1), "up1 finished").await;
+
+    let status1 = queue
+        .get_worker_status(url1, "w-defer-fail-1")
+        .expect("deferred removal failure must surface when active registration fails");
+    assert_eq!(
+        status1.job_type,
+        WorkerJob::REMOVAL_TYPE,
+        "failing registration must publish deferred removal failure, not its own"
+    );
+    assert_eq!(status1.status, "failed");
+    assert_eq!(status1.message.as_deref(), Some("drain timed out"));
+    assert!(queue.get_worker_status(url1, "w-other").is_none());
+
+    let url2 = "http://reg-fail-then-rem-fail:8000";
+    let del2 = WorkerJob::Remove {
+        url: url2.to_string(),
+        expected_revisions: Some(HashMap::from([("w-defer-fail-2".to_string(), None)])),
+        asker: WorkerJobAsker::Api,
+    };
+    assert_eq!(queue.submit_or_defer(del2).await, Ok(true));
+    let (_j_del2, del2_done) = next(&mut running).await;
+
+    assert_eq!(
+        jobs.add_worker(
+            WorkerSpec::new(url2),
+            WorkerRegistrationMode::Upsert,
+            WorkerJobAsker::Discovery,
+        )
+        .await,
+        Ok(true)
+    );
+    let (_j_up2, up2_done) = next(&mut running).await;
+
+    up2_done.send(Err("probe timed out".to_string())).unwrap();
+    wait_until(
+        || queue.get_status(url2).is_some_and(|s| s.status == "failed"),
+        "up2 failed",
+    )
+    .await;
+
+    del2_done.send(Err("drain timed out".to_string())).unwrap();
+    wait_until(|| !jobs.job_in_flight(url2), "del2 finished").await;
+
+    let status2 = queue
+        .get_worker_status(url2, "w-defer-fail-2")
+        .expect("later removal failure must overwrite registration failure");
+    assert_eq!(status2.job_type, WorkerJob::REMOVAL_TYPE);
+    assert_eq!(status2.status, "failed");
+    assert_eq!(status2.message.as_deref(), Some("drain timed out"));
+}
+
+#[tokio::test]
+async fn a_pinned_url_status_shows_only_to_the_workers_it_names() {
+    let GatedQueue {
+        _host,
+        queue,
+        running: _running,
+    } = gated_queue::<WorkerJob>(JobQueueConfig::default());
+    let url = "http://pinned-update:8000";
+    let pins = ["w-c", "w-a", "w-b"].map(String::from).to_vec();
+    let claim = queue.track.claim(
+        url,
+        WorkerJob::REGISTRATION_TYPE,
+        WorkerJob::UPDATE_TYPE,
+        false,
+        Some(pins.clone()),
+    );
+    assert!(claim.is_some());
+
+    for id in ["w-a", "w-b", "w-c"] {
+        let status = queue
+            .get_worker_status(url, id)
+            .expect("a worker the update names reads its status");
+        assert_eq!(status.job_type, WorkerJob::UPDATE_TYPE);
+    }
+    assert!(
+        queue.get_worker_status(url, "w-d").is_none(),
+        "an update's status must not show to a worker it does not name"
+    );
+
+    let slot = InFlightSlot {
+        track: Arc::clone(&queue.track),
+        key: url.to_string(),
+        seq: claim.expect("the claim holds the URL"),
+        status_key: None,
+        is_removal: false,
+        removal_targets: Some(pins),
+        armed: false,
+    };
+    queue.track.start(url, WorkerJob::UPDATE_TYPE, &slot);
+    let started = queue
+        .get_worker_status(url, "w-c")
+        .expect("a started update still shows to a worker it names");
+    assert_eq!(started.status, "processing");
+    assert!(
+        queue.get_worker_status(url, "w-d").is_none(),
+        "a started update's status must not show to a worker it does not name"
+    );
+}

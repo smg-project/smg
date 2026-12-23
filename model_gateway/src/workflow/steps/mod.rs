@@ -25,7 +25,7 @@ use local::{
 };
 use openai_protocol::worker::{ConnectionMode, WorkerSpec, WorkerType};
 pub use shared::{
-    registered_entries, registered_in, ActivateWorkersStep, RegisterWorkersStep,
+    registered_entries, registered_in, standing_ids, ActivateWorkersStep, RegisterWorkersStep,
     UpdatePoliciesStep, WorkerList,
 };
 use shared::{ACTIVATE_WORKERS_STEP, REGISTER_WORKERS_STEP};

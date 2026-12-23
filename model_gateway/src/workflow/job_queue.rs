@@ -35,7 +35,7 @@ use crate::{
         create_wasm_removal_workflow_data, create_worker_removal_workflow,
         create_worker_removal_workflow_data, create_worker_update_workflow,
         create_worker_update_workflow_data, create_worker_workflow_data, note_tokenizer_removed,
-        registered_entries, registered_in, worker_events::finish_tokenizer_load,
+        registered_entries, registered_in, standing_ids, worker_events::finish_tokenizer_load,
         McpServerConfigRequest, TokenizerConfigRequest, TokenizerRemovalRequest,
         WasmModuleConfigRequest, WasmModuleRemovalRequest, WorkerRegistrationMode, WorkflowEngines,
     },
@@ -57,6 +57,8 @@ pub enum Job {
         url: String,
         update: Box<WorkerUpdateRequest>,
         asker: WorkerJobAsker,
+        /// The worker a `PATCH` names: the job's status shows to it alone.
+        worker_id: Option<String>,
     },
     RefreshWorkerLabels {
         url: String,
@@ -240,7 +242,7 @@ impl QueueJob for Job {
         )
     }
 
-    fn removal_target_ids(&self) -> Option<Vec<String>> {
+    fn pinned_worker_ids(&self) -> Option<Vec<String>> {
         match self {
             Self::RemoveWorker {
                 expected_revisions: Some(pins),
@@ -250,6 +252,7 @@ impl QueueJob for Job {
                 ids.sort();
                 Some(ids)
             }
+            Self::UpdateWorker { worker_id, .. } => worker_id.clone().map(|id| vec![id]),
             _ => None,
         }
     }
@@ -269,7 +272,12 @@ impl From<WorkerJob> for Job {
                 asker,
                 expected_pool_tls_digest,
             },
-            WorkerJob::Update { url, update, asker } => Self::UpdateWorker { url, update, asker },
+            WorkerJob::Update { url, update, asker } => Self::UpdateWorker {
+                url,
+                update,
+                asker,
+                worker_id: None,
+            },
             WorkerJob::RefreshLabels { url, asker } => Self::RefreshWorkerLabels { url, asker },
             WorkerJob::Remove {
                 url,
@@ -697,16 +705,9 @@ impl JobHost for AppContext {
                         if state.context.data.host_notes.registered_fresh_id {
                             run.registered_fresh_id.store(true, Ordering::Relaxed);
                         }
-                        if !state
-                            .context
-                            .data
-                            .host_notes
-                            .registered_worker_ids
-                            .is_empty()
-                        {
-                            let _ = run
-                                .registered_worker_ids
-                                .set(state.context.data.host_notes.registered_worker_ids);
+                        let ids = standing_ids(&context.worker_registry, &state.context.data);
+                        if !ids.is_empty() {
+                            let _ = run.registered_worker_ids.set(ids);
                         }
                         outcome
                     }
@@ -751,7 +752,9 @@ impl JobHost for AppContext {
                     outcome => outcome,
                 }
             }
-            Job::UpdateWorker { url, update, asker } => {
+            Job::UpdateWorker {
+                url, update, asker, ..
+            } => {
                 let engines = workflow_engines(context)?;
 
                 let workflow_data = create_worker_update_workflow_data(

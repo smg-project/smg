@@ -9,7 +9,7 @@ pub(crate) use activate::ACTIVATE_WORKERS_STEP;
 #[cfg(test)]
 pub(crate) use register::registration_hold;
 pub(crate) use register::REGISTER_WORKERS_STEP;
-pub use register::{registered_entries, registered_in, RegisterWorkersStep};
+pub use register::{registered_entries, registered_in, standing_ids, RegisterWorkersStep};
 use smg_worker::identity::basic::Worker;
 pub use update_policies::UpdatePoliciesStep;
 pub(crate) use update_policies::{retire_unstarted_stalls, start_kv_stream, RetireUnstartedStalls};

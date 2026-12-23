@@ -400,6 +400,7 @@ async fn a_run_reads_its_jobs_asker() {
                 url: url.to_string(),
                 update: Box::new(serde_json::from_str("{}").unwrap()),
                 asker: WorkerJobAsker::Startup,
+                worker_id: None,
             },
             WorkerJobAsker::Startup,
         ),
@@ -632,6 +633,7 @@ async fn a_worker_jobs_result_names_its_worker_masked() {
             asker: WorkerJobAsker::Api,
             url: first.clone(),
             update: Box::new(update),
+            worker_id: None,
         },
         Job::RefreshWorkerLabels {
             url: first.clone(),
@@ -2340,6 +2342,7 @@ async fn an_update_submitted_unless_registering_leaves_a_registrations_entry() {
             api_key: None,
             health: None,
         }),
+        worker_id: None,
     };
     QueueTest::hold_url_for_tests(&queue, url, "AddWorker");
     assert_eq!(queue.submit_unless_registering(update()).await, Ok(false));
@@ -2396,6 +2399,7 @@ fn an_update(url: &str) -> Job {
             api_key: None,
             health: None,
         }),
+        worker_id: None,
     }
 }
 
@@ -3567,6 +3571,17 @@ async fn recv_gate<T>(rx: &mut mpsc::UnboundedReceiver<T>, label: &str) -> T {
         .unwrap_or_else(|| panic!("{label} channel closed"))
 }
 
+async fn wait_until(mut done: impl FnMut() -> bool, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn same_id_upsert_preserves_failed_delete_in_worker_status() {
     use smg_worker::workflow::single_attempt;
@@ -3999,19 +4014,46 @@ type GatedUpsertAndRemoval = (
     mpsc::UnboundedReceiver<(String, oneshot::Sender<Result<(), String>>)>,
 );
 
+type BuildWorkers = fn(&WorkerRegistry, &str) -> Vec<Arc<dyn Worker>>;
+
+fn one_plain_worker(_registry: &WorkerRegistry, url: &str) -> Vec<Arc<dyn Worker>> {
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    vec![Arc::new(BasicWorkerBuilder::new(url).build())]
+}
+
+fn standing_ranks_rebuilt(registry: &WorkerRegistry, url: &str) -> Vec<Arc<dyn Worker>> {
+    use smg_worker::workflow::find_workers_by_url;
+
+    use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+
+    find_workers_by_url(registry, url)
+        .iter()
+        .map(|rank| Arc::new(BasicWorkerBuilder::carrying(rank).build()) as Arc<dyn Worker>)
+        .collect()
+}
+
+async fn wait_at_gate(gate: &mpsc::UnboundedSender<(String, oneshot::Sender<()>)>, url: String) {
+    let (release, released) = oneshot::channel();
+    gate.send((url, release)).unwrap();
+    let _ = released.await;
+}
+
 fn gated_upsert_and_removal() -> GatedUpsertAndRemoval {
+    gated_registration_and_removal(one_plain_worker, false)
+}
+
+/// `after_write` holds a registration behind its registry write instead of before it.
+fn gated_registration_and_removal(build: BuildWorkers, after_write: bool) -> GatedUpsertAndRemoval {
     use smg_worker::workflow::single_attempt;
     use wfaas::{
         FailureAction, FunctionStep, StepDefinition, StepId, StepResult, WorkflowContext,
         WorkflowDefinition, WorkflowError,
     };
 
-    use crate::{
-        routers::grpc::backend_client::BasicWorkerBuilder,
-        workflow::{
-            data::{WorkerRemovalWorkflowData, WorkerWorkflowData},
-            RegisterWorkersStep,
-        },
+    use crate::workflow::{
+        data::{WorkerRemovalWorkflowData, WorkerWorkflowData},
+        RegisterWorkersStep,
     };
 
     let context = create_test_app_context();
@@ -4019,15 +4061,26 @@ fn gated_upsert_and_removal() -> GatedUpsertAndRemoval {
     let (rem_tx, rem_rx) =
         mpsc::unbounded_channel::<(String, oneshot::Sender<Result<(), String>>)>();
 
+    let registry = Arc::clone(&context.worker_registry);
+    let before_write = reg_tx.clone();
     let prep_step = FunctionStep::new(move |ctx: &mut WorkflowContext<WorkerWorkflowData>| {
-        let reg_tx = reg_tx.clone();
+        let gate = before_write.clone();
         let url = ctx.data.config.url.clone();
-        let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(&url).build());
-        ctx.data.actual_workers = Some(vec![worker]);
+        ctx.data.actual_workers = Some(build(&registry, &url));
         Box::pin(async move {
-            let (tx, rx) = oneshot::channel();
-            reg_tx.send((url, tx)).unwrap();
-            let _ = rx.await;
+            if !after_write {
+                wait_at_gate(&gate, url).await;
+            }
+            Ok(StepResult::Success)
+        })
+    });
+    let written_step = FunctionStep::new(move |ctx: &mut WorkflowContext<WorkerWorkflowData>| {
+        let gate = reg_tx.clone();
+        let url = ctx.data.config.url.clone();
+        Box::pin(async move {
+            if after_write {
+                wait_at_gate(&gate, url).await;
+            }
             Ok(StepResult::Success)
         })
     });
@@ -4069,6 +4122,12 @@ fn gated_upsert_and_removal() -> GatedUpsertAndRemoval {
             .with_retry(single_attempt())
             .with_failure_action(FailureAction::FailWorkflow)
             .depends_on(&["prepare_worker"]),
+        )
+        .add_step(
+            StepDefinition::new("after_write", "After the write", Arc::new(written_step))
+                .with_retry(single_attempt())
+                .with_failure_action(FailureAction::FailWorkflow)
+                .depends_on(&["register_workers"]),
         );
     let rem_workflow = WorkflowDefinition::new("worker_removal", "gated removal").add_step(
         StepDefinition::new("gated_removal", "Gated removal", Arc::new(rem_step))
@@ -4441,4 +4500,278 @@ async fn mesh_id_retaining_upsert_retires_predecessor_delete_failure() {
         "deferred DELETE failure for predecessor A must not restore onto mesh-imported worker B"
     );
     assert!(queue.get_status(url2).is_none());
+}
+
+#[tokio::test]
+async fn a_failed_patch_shows_only_to_the_worker_it_names() {
+    use smg_worker::workflow::single_attempt;
+    use wfaas::{
+        FailureAction, FunctionStep, StepDefinition, StepId, WorkflowContext, WorkflowDefinition,
+        WorkflowError,
+    };
+
+    use crate::{
+        routers::grpc::backend_client::BasicWorkerBuilder, workflow::data::WorkerUpdateWorkflowData,
+    };
+
+    let (context, queue, mut reg_rx, mut rem_rx) = gated_upsert_and_removal();
+    assert!(context.worker_job_queue.set(Arc::clone(&queue)).is_ok());
+    let (upd_tx, mut upd_rx) = mpsc::unbounded_channel::<(String, oneshot::Sender<String>)>();
+    let upd_step = FunctionStep::new(move |ctx: &mut WorkflowContext<WorkerUpdateWorkflowData>| {
+        let upd_tx = upd_tx.clone();
+        let url = ctx.data.worker_url.clone();
+        Box::pin(async move {
+            let (fail, failed) = oneshot::channel();
+            upd_tx.send((url, fail)).unwrap();
+            Err(WorkflowError::StepFailed {
+                step_id: StepId::new("gated_update"),
+                message: failed.await.unwrap_or_else(|_| "gate closed".to_string()),
+            })
+        })
+    });
+    let update = WorkflowDefinition::new("worker_update", "gated update").add_step(
+        StepDefinition::new("gated_update", "Gated update", Arc::new(upd_step))
+            .with_retry(single_attempt())
+            .with_failure_action(FailureAction::FailWorkflow),
+    );
+    workflow_engines(&context)
+        .unwrap()
+        .worker_update
+        .register_workflow(update)
+        .unwrap();
+    let patch = || -> WorkerUpdateRequest {
+        serde_json::from_value(serde_json::json!({"priority": 2})).unwrap()
+    };
+    let registry = &context.worker_registry;
+    let service = &context.worker_service;
+
+    let url = "http://patch-of-a-replaced-worker:8000";
+    let worker_a: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
+    let rev_a = worker_a.revision();
+    let id_a = registry.register(worker_a).expect("worker A registers");
+    assert_eq!(
+        queue
+            .add_worker(
+                WorkerSpec::new(url),
+                WorkerRegistrationMode::Upsert,
+                WorkerJobAsker::Discovery,
+            )
+            .await,
+        Ok(true)
+    );
+    let (_, release_upsert) = recv_gate(&mut reg_rx, "the upsert").await;
+    service
+        .update_worker(id_a.as_str(), patch())
+        .await
+        .expect("the PATCH of A is admitted");
+    let (_, fail_patch_a) = recv_gate(&mut upd_rx, "the PATCH of A").await;
+    queue
+        .remove_workers_at(
+            url.to_string(),
+            vec![(id_a.clone(), rev_a)],
+            WorkerJobAsker::Health,
+        )
+        .await
+        .unwrap();
+    let (_, end_removal) = recv_gate(&mut rem_rx, "the health removal of A").await;
+
+    assert!(registry.remove(&id_a).is_some());
+    release_upsert.send(()).unwrap();
+    wait_until(|| queue.get_status(url).is_none(), "the upsert to end").await;
+    let id_b = registry.get_id_by_url(url).expect("successor B registers");
+    assert_ne!(id_b, id_a);
+
+    fail_patch_a
+        .send("worker A was replaced".to_string())
+        .unwrap();
+    wait_until(|| queue.get_status(url).is_some(), "the PATCH of A to fail").await;
+    end_removal.send(Ok(())).unwrap();
+    wait_until(|| !queue.job_in_flight(url), "the removal of A to end").await;
+    assert!(
+        queue.get_worker_status(url, id_b.as_str()).is_none(),
+        "A's failed PATCH must not show on its successor B"
+    );
+
+    service
+        .update_worker(id_b.as_str(), patch())
+        .await
+        .expect("the PATCH of B is admitted");
+    let (_, fail_patch_b) = recv_gate(&mut upd_rx, "the PATCH of B").await;
+    fail_patch_b
+        .send("B refused the update".to_string())
+        .unwrap();
+    wait_until(|| !queue.job_in_flight(url), "the PATCH of B to fail").await;
+    let status = queue
+        .get_worker_status(url, id_b.as_str())
+        .expect("B reads its own failed PATCH");
+    assert_eq!(status.job_type, WorkerJob::UPDATE_TYPE);
+    assert_eq!(status.status, "failed");
+    assert!(status
+        .message
+        .as_deref()
+        .is_some_and(|m| m.contains("B refused the update")));
+    assert!(queue.get_worker_status(url, id_a.as_str()).is_none());
+}
+
+#[tokio::test]
+async fn an_upsert_that_keeps_expanded_zmq_ranks_keeps_their_delete_failure() {
+    use smg_worker::test_support::connected_zmq_group;
+
+    let (context, queue, mut reg_rx, mut rem_rx) =
+        gated_registration_and_removal(standing_ranks_rebuilt, false);
+    let registry = &context.worker_registry;
+
+    for (url, fails_under_the_upsert) in [
+        ("ipc:///tmp/smg-kept-ranks-deferred", true),
+        ("ipc:///tmp/smg-kept-ranks-late", false),
+    ] {
+        let source = connected_zmq_group(url, 2);
+        let group_id = registry
+            .register(Arc::clone(&source))
+            .expect("the pending group registers");
+        let ranks = registry
+            .expand_connected_zmq_ranks(&group_id, source.revision(), &source)
+            .expect("the ranks publish");
+        assert_eq!(ranks.len(), 2);
+        let delete = Job::RemoveWorker {
+            url: url.to_string(),
+            expected_revisions: Some(HashMap::from([(group_id.as_str().to_string(), None)])),
+            asker: WorkerJobAsker::Api,
+        };
+
+        let (deleted, held_upsert) = tokio::join!(
+            queue.submit_and_wait(delete, Duration::from_secs(5)),
+            async {
+                let (_, end_delete) = recv_gate(&mut rem_rx, "the DELETE of the group").await;
+                assert_eq!(
+                    queue
+                        .add_worker(
+                            WorkerSpec::new(url),
+                            WorkerRegistrationMode::Upsert,
+                            WorkerJobAsker::Discovery,
+                        )
+                        .await,
+                    Ok(true)
+                );
+                let (_, release_upsert) = recv_gate(&mut reg_rx, "the upsert of the group").await;
+                if fails_under_the_upsert {
+                    end_delete.send(Err("drain timed out".to_string())).unwrap();
+                    return Some(release_upsert);
+                }
+                release_upsert.send(()).unwrap();
+                wait_until(|| queue.get_status(url).is_none(), "the upsert to end").await;
+                end_delete.send(Err("drain timed out".to_string())).unwrap();
+                None
+            },
+        );
+        assert!(matches!(deleted, Err(JobOutcomeError::Failed(_))));
+        if let Some(release_upsert) = held_upsert {
+            release_upsert.send(()).unwrap();
+        }
+        wait_until(
+            || !queue.job_in_flight(url),
+            "the upsert and the DELETE to end",
+        )
+        .await;
+
+        for (rank_id, rank) in &ranks {
+            assert_eq!(
+                registry.get_id_by_url(rank.url()).as_ref(),
+                Some(rank_id),
+                "the upsert keeps each rank under its id"
+            );
+        }
+        let status = queue
+            .get_status(url)
+            .expect("the DELETE failure of a group the upsert kept must stay");
+        assert_eq!(status.job_type, WorkerJob::REMOVAL_TYPE);
+        assert_eq!(status.status, "failed");
+    }
+}
+
+#[tokio::test]
+async fn a_registration_whose_worker_left_retires_no_removal_of_the_successor() {
+    use smg_worker::registry::RemoteWorkerState;
+
+    let (context, queue, mut reg_rx, mut rem_rx) =
+        gated_registration_and_removal(one_plain_worker, true);
+    let registry = &context.worker_registry;
+
+    for (url, successor_from_mesh) in [
+        ("http://successor-by-startup-upsert:8000", false),
+        ("http://successor-by-mesh-import:8000", true),
+    ] {
+        assert_eq!(
+            queue
+                .add_worker(
+                    WorkerSpec::new(url),
+                    WorkerRegistrationMode::Upsert,
+                    WorkerJobAsker::Discovery,
+                )
+                .await,
+            Ok(true)
+        );
+        let (_, release_b) = recv_gate(&mut reg_rx, "the registration of B").await;
+        let id_b = registry.get_id_by_url(url).expect("B is registered");
+        assert!(registry.remove(&id_b).is_some());
+
+        let release_c = if successor_from_mesh {
+            registry.on_remote_worker_state(&RemoteWorkerState {
+                worker_id: "mesh-successor-c".to_string(),
+                model_id: "m".to_string(),
+                url: url.to_string(),
+                health: true,
+                version: 1,
+                spec: Vec::new(),
+            });
+            None
+        } else {
+            let startup = Job::AddWorker {
+                config: Box::new(WorkerSpec::new(url)),
+                registration_mode: WorkerRegistrationMode::Upsert,
+                asker: WorkerJobAsker::Startup,
+                expected_pool_tls_digest: None,
+            };
+            queue.submit(startup).await.unwrap();
+            Some(recv_gate(&mut reg_rx, "the registration of C").await.1)
+        };
+        let id_c = registry
+            .get_id_by_url(url)
+            .expect("successor C is registered");
+        assert_ne!(id_c, id_b);
+        let rev_c = registry.get(&id_c).expect("C stands").revision();
+        let removal = Job::RemoveWorker {
+            url: url.to_string(),
+            expected_revisions: Some(HashMap::from([(id_c.as_str().to_string(), Some(rev_c))])),
+            asker: WorkerJobAsker::Health,
+        };
+
+        let (removed, ()) = tokio::join!(
+            queue.submit_and_wait(removal, Duration::from_secs(5)),
+            async {
+                let (_, end_removal) = recv_gate(&mut rem_rx, "the removal of C").await;
+                release_b.send(()).unwrap();
+                wait_until(
+                    || queue.get_status(url).is_none(),
+                    "B's registration to end",
+                )
+                .await;
+                end_removal
+                    .send(Err("drain timed out".to_string()))
+                    .unwrap();
+            },
+        );
+        assert!(matches!(removed, Err(JobOutcomeError::Failed(_))));
+        if let Some(release_c) = release_c {
+            release_c.send(()).unwrap();
+        }
+        wait_until(|| !queue.job_in_flight(url), "every job at the URL to end").await;
+
+        let status = queue
+            .get_worker_status(url, id_c.as_str())
+            .expect("the removal failure of successor C must stay");
+        assert_eq!(status.job_type, WorkerJob::REMOVAL_TYPE);
+        assert_eq!(status.status, "failed");
+        assert!(queue.get_worker_status(url, id_b.as_str()).is_none());
+    }
 }
