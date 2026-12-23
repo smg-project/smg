@@ -222,9 +222,8 @@ impl Follow {
         src.unwrap_or_else(|| Some(Arc::clone(w)))
     }
 
-    fn alone<'a>(&'a self, held: &'a Held) -> Option<(WorkerId, &'a RefCell<Vec<ReportSample>>)> {
-        let told = held.told.as_ref()?;
-        (self.under.get(&held.id) == Some(&1)).then_some((held.id, told))
+    fn alone<'a>(&'a self, held: &'a Held) -> Option<(WorkerId, &'a Samples)> {
+        (self.under.get(&held.id) == Some(&1)).then_some((held.id, held.told.as_ref()?))
     }
 
     /// While two workers are held under one id, neither is named: nothing says which of the two the
@@ -524,7 +523,7 @@ impl InProcess {
                 follow.events = None;
                 follow.unread = true;
             }
-            None => follow.unread = true,
+            None => (follow.unread, follow.late) = (true, true),
         }
         if follow.waiting() == 0 {
             self.fill_owed(follow);

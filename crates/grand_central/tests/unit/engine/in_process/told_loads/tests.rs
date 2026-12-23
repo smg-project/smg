@@ -1493,14 +1493,12 @@ async fn reacquisition_reconciles_replaced_worker_policy_id_and_resets_sample_hi
             _id: &ObjectId,
             worker: &Arc<dyn Worker>,
         ) -> Option<Option<Arc<dyn Worker>>> {
-            let found = self
-                .lent
+            self.lent
                 .lock()
                 .iter()
                 .rev()
                 .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
-                .and_then(|(_, canonical)| canonical.upgrade());
-            Some(found)
+                .map(|(_, canonical)| canonical.upgrade())
         }
     }
 
@@ -1572,6 +1570,10 @@ async fn reacquisition_reconciles_replaced_worker_policy_id_and_resets_sample_hi
             [(WorkerId(202), 3)],
             "sample history must reset on replacement even when the policy id is unchanged"
         );
+        assert!(
+            host.load_source(&obj0, &third).is_none(),
+            "unwrapped registry handle must fall back to itself"
+        );
         task.abort();
     }
 }
@@ -1631,14 +1633,12 @@ async fn a_transient_lookup_panic_during_tell_loads_retries_at_next_upkeep() {
             _id: &ObjectId,
             worker: &Arc<dyn Worker>,
         ) -> Option<Option<Arc<dyn Worker>>> {
-            let found = self
-                .lent
+            self.lent
                 .lock()
                 .iter()
                 .rev()
                 .find(|(wrapped, _)| ptr::addr_eq(wrapped.as_ptr(), Arc::as_ptr(worker)))
-                .and_then(|(_, canonical)| canonical.upgrade());
-            Some(found)
+                .map(|(_, canonical)| canonical.upgrade())
         }
     }
 
@@ -1735,8 +1735,145 @@ async fn a_transient_lookup_panic_during_tell_loads_retries_at_next_upkeep() {
             direct.contains(&(id(0), 40)),
             "direct upkeep retry must deliver worker 0's missed report (indexed={indexed}), got {direct:?}"
         );
+
+        let w2 = ready_worker(&url(2), MODEL);
+        assert!(workers.register(Arc::clone(&w2)).is_some());
+        let t4 = t3 + Duration::from_millis(10);
+        monitor.apply_pushed_load(&w2, 0, &WaitingSample(50), t4);
+        monitor.flush_pushed_for_test();
+        settle().await;
+        let joined = seen(&heard);
+        assert!(
+            joined.contains(&(id(2), 50)),
+            "post-startup join via events() must be told under PanickingLends (indexed={indexed}), got {joined:?}"
+        );
         task.abort();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_load_source_panic_during_lag_recovery_replays_retained_load_for_surviving_worker() {
+    struct LagPanickingSource {
+        registry: Arc<WorkerRegistry>,
+        events: broadcast::Sender<WorkerEvent>,
+        panics: AtomicBool,
+    }
+
+    impl Members for LagPanickingSource {
+        fn events(&self) -> Receiver<WorkerEvent> {
+            self.events.subscribe()
+        }
+
+        fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+            Members::standing(&*self.registry)
+        }
+
+        fn facts_of(&self, _worker: &Arc<dyn Worker>) -> FixedFacts {
+            FixedFacts {
+                id: Some(WorkerId(101)),
+                ..FixedFacts::default()
+            }
+        }
+
+        fn id_by_url(&self, url: &str) -> Option<Option<ObjectId>> {
+            Members::id_by_url(&*self.registry, url)
+        }
+
+        fn worker(&self, id: &ObjectId) -> Option<Option<Arc<dyn Worker>>> {
+            Members::worker(&*self.registry, id)
+        }
+
+        fn load_source(
+            &self,
+            _id: &ObjectId,
+            _worker: &Arc<dyn Worker>,
+        ) -> Option<Option<Arc<dyn Worker>>> {
+            assert!(
+                !self.panics.load(Ordering::Relaxed),
+                "transient load_source panic during lag recovery"
+            );
+            None
+        }
+    }
+
+    let (engine, heard) = keeping("least_load", false);
+    let workers = Arc::new(WorkerRegistry::new());
+    let w0 = ready_worker(&url(0), MODEL);
+    let w1 = ready_worker(&url(1), MODEL);
+    let obj0 = workers.register(Arc::clone(&w0)).expect("w0");
+    let obj1 = workers.register(Arc::clone(&w1)).expect("w1");
+    let (events, _) = broadcast::channel(1);
+    let host = Arc::new(LagPanickingSource {
+        registry: Arc::clone(&workers),
+        events: events.clone(),
+        panics: AtomicBool::new(false),
+    });
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&workers),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&w0, 0, &WaitingSample(10), t0);
+    monitor.apply_pushed_load(&w1, 0, &WaitingSample(11), t0);
+    monitor.flush_pushed_for_test();
+    engine.set_loads(monitor.subscribe());
+    let task = running(&engine).await;
+    assert!(
+        told_since(&heard).is_empty(),
+        "shared policy id suppresses reports while both workers stand"
+    );
+    assert_eq!(engine.upkeep_faults(), 0);
+
+    assert!(workers.remove(&obj0).is_some());
+    host.panics.store(true, Ordering::Relaxed);
+    assert!(events
+        .send(WorkerEvent::Removed {
+            worker_id: obj0,
+            worker: Arc::clone(&w0),
+        })
+        .is_ok());
+    assert!(events
+        .send(WorkerEvent::StatusChanged {
+            worker_id: obj1,
+            worker: Arc::clone(&w1),
+            old_status: WorkerStatus::Ready,
+            new_status: WorkerStatus::Ready,
+        })
+        .is_ok());
+    settle().await;
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "lag recovery must catch the transient load_source panic"
+    );
+
+    host.panics.store(false, Ordering::Relaxed);
+    let t1 = t0 + Duration::from_millis(10);
+    monitor.apply_pushed_load(&w1, 0, &WaitingSample(42), t1);
+    monitor.flush_pushed_for_test();
+    settle().await;
+    assert!(
+        told_since(&heard).is_empty(),
+        "both registrations remain counted until the retried read succeeds"
+    );
+    assert_eq!(engine.upkeep_faults(), 1);
+
+    sleep(Duration::from_secs(1)).await;
+    let recovered: Vec<_> = told_since(&heard)
+        .into_iter()
+        .map(|t| (t.worker, t.row.waiting_uncached_tokens))
+        .collect();
+    assert_eq!(
+        recovered,
+        vec![(WorkerId(101), 42)],
+        "surviving worker must receive its retained load report without another publication"
+    );
+    assert_eq!(engine.upkeep_faults(), 1);
+    task.abort();
 }
 
 #[tokio::test(start_paused = true)]
