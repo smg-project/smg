@@ -304,7 +304,8 @@ def test_server_info_carries_the_structural_tag_vocabulary(servicer_mod, monkeyp
         assert "structural_tag_vocabulary" not in _server_info(servicer_mod, other).server_args
 
     monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.33")
-    assert "structural_tag_vocabulary" not in _server_info(servicer_mod, xgrammar).server_args
+    current = _server_info(servicer_mod, xgrammar).server_args
+    assert current["structural_tag_vocabulary"] == "current"
 
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32", "float8_e4m3fn"])

@@ -23,6 +23,7 @@ from smg_grpc_servicer import mm_shm
 from smg_grpc_servicer.constrained_decoding import (
     CONSTRAINED_DECODING_AFTER_REASONING,
     CONSTRAINED_DECODING_FIRST_TOKEN,
+    structural_tag_vocabulary,
 )
 from smg_grpc_servicer.mm_item_limits import MODALITIES, format_item_limits
 from smg_grpc_servicer.pd_pairing import pairing_protocol_from_env
@@ -221,6 +222,19 @@ def constrained_decoding_start(vllm_config: Any) -> str:
     if structured.reasoning_parser and not structured.enable_in_reasoning:
         return CONSTRAINED_DECODING_AFTER_REASONING
     return CONSTRAINED_DECODING_FIRST_TOKEN
+
+
+def tag_vocabulary(vllm_config: Any) -> str:
+    """The ``structural_tag_vocabulary`` label for vLLM's configured backend; ""
+    without a tokenizer or for a diffusion model, where vLLM takes no
+    structured output whatever the backend."""
+    model_config = getattr(vllm_config, "model_config", None)
+    if getattr(model_config, "skip_tokenizer_init", False) or getattr(
+        model_config, "is_diffusion", False
+    ):
+        return ""
+    backend = EngineConfigView(vllm_config).structured_outputs.backend
+    return structural_tag_vocabulary(str(backend or "auto"))
 
 
 def server_facts(vllm_config: Any) -> dict[str, Any]:

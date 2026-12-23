@@ -55,7 +55,7 @@ pub struct TrtllmModelInfo {
     /// when the launcher cannot tell).
     pub guided_decoding_backend: String,
     /// `older` for an xgrammar that predates the `optional`, `plus`, `star` and `token` nodes and
-    /// refuses a tag carrying one; empty otherwise.
+    /// refuses a tag carrying one, `current` for a later one; empty otherwise.
     pub structural_tag_vocabulary: String,
     pub max_running_requests: i32,
     pub kv_events_endpoint: String,

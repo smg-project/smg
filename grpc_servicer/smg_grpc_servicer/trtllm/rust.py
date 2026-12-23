@@ -240,9 +240,7 @@ def server_facts(args: ServeArgs) -> dict[str, Any]:
         # behind it.
         "data_parallel_size": 1,
         "guided_decoding_backend": guided_decoding_backend,
-        # The vocabulary of structural-tag nodes that backend takes, when the
-        # xgrammar installed beside the engine predates the current one: the
-        # Router spells such a worker's structural tags in the older vocabulary.
+        # The vocabulary of structural-tag nodes that backend takes.
         "structural_tag_vocabulary": structural_tag_vocabulary(guided_decoding_backend),
         "max_running_requests": _llm_int(llm_args, "max_batch_size"),
     }

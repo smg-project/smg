@@ -145,7 +145,7 @@ def test_server_facts_name_the_backend_the_sizes_and_the_grammar_backend(monkeyp
         "context_parallel_size": 1,
         "data_parallel_size": 1,
         "guided_decoding_backend": "xgrammar",
-        "structural_tag_vocabulary": "",
+        "structural_tag_vocabulary": "current",
         "max_running_requests": 32,
     }
     # No guided-decoding backend: the engine enforces no grammar.
@@ -374,8 +374,8 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     # The xgrammar installed beside the engine predates the structural-tag
     # nodes the Router writes (0.1.33 is the first release with them): the
     # fact says so under `guided_decoding_backend: xgrammar`; no backend (the
-    # engine enforces no grammar), another backend, or a current xgrammar
-    # says nothing.
+    # engine enforces no grammar) or another backend says nothing, and a
+    # later xgrammar says `current`.
     monkeypatch.setattr(rust, "_engine_version", lambda: "1.3.0")
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
 
@@ -387,4 +387,4 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     assert facts()["structural_tag_vocabulary"] == ""
     assert facts(guided_decoding_backend="llguidance")["structural_tag_vocabulary"] == ""
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.33")
-    assert facts(guided_decoding_backend="xgrammar")["structural_tag_vocabulary"] == ""
+    assert facts(guided_decoding_backend="xgrammar")["structural_tag_vocabulary"] == "current"

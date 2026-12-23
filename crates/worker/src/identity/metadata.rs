@@ -90,19 +90,24 @@ pub struct DecodingLabels {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
+    /// A strict tool's calls take a grammar under `auto` too: the policy is `requested` and the
+    /// engine says it compiles the tables' tags.
+    pub strict_tools: bool,
 }
 
 impl DecodingLabels {
     /// The labels of `spec`, read once.
     pub fn of(spec: &WorkerSpec) -> Self {
+        let policy = ConstrainedDecoding::of(spec);
+        let vocabulary = spec.labels.get(TagVocabulary::LABEL).map(String::as_str);
         Self {
-            policy: ConstrainedDecoding::of(spec),
+            policy,
             start: GrammarStart::from_label(
                 spec.labels.get(GrammarStart::LABEL).map(String::as_str),
             ),
-            vocabulary: TagVocabulary::from_label(
-                spec.labels.get(TagVocabulary::LABEL).map(String::as_str),
-            ),
+            vocabulary: TagVocabulary::from_label(vocabulary),
+            strict_tools: policy == ConstrainedDecoding::Requested
+                && vocabulary == Some(TagVocabulary::CURRENT),
         }
     }
 }

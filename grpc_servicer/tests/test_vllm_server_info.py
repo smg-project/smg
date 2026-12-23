@@ -12,7 +12,6 @@ from smg_grpc_proto import vllm_engine_pb2
 from smg_grpc_proto.generated import common_pb2
 from smg_grpc_servicer import constrained_decoding
 from smg_grpc_servicer.vllm import model_info
-from smg_grpc_servicer.vllm.config_view import EngineConfigView
 from smg_grpc_servicer.vllm.scheduler_loads import managed_ranks
 
 _SERVICER = Path(__file__).parents[1] / "smg_grpc_servicer" / "vllm" / "servicer.py"
@@ -39,8 +38,7 @@ def _server_info_method(response_type):
         "mm_item_limits": model_info.mm_item_limits,
         "engine_reasoning_parser": model_info.engine_reasoning_parser,
         "constrained_decoding_start": model_info.constrained_decoding_start,
-        "EngineConfigView": EngineConfigView,
-        "structural_tag_vocabulary": constrained_decoding.structural_tag_vocabulary,
+        "tag_vocabulary": model_info.tag_vocabulary,
     }
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(_SERVICER), "exec"), namespace)
     return namespace["GetServerInfo"]
@@ -152,7 +150,11 @@ def test_get_server_info_reports_where_the_engine_starts_a_grammar(legacy):
 
 @pytest.mark.parametrize(
     ("backend", "installed", "label"),
-    [("xgrammar", "0.1.32", "older"), ("xgrammar", "0.1.33", ""), ("guidance", "0.1.32", "")],
+    [
+        ("xgrammar", "0.1.32", "older"),
+        ("xgrammar", "0.1.33", "current"),
+        ("guidance", "0.1.32", ""),
+    ],
 )
 def test_get_server_info_reports_the_structural_tag_vocabulary(
     monkeypatch, backend, installed, label

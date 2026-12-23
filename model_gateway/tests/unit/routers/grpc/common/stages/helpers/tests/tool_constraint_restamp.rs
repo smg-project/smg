@@ -456,6 +456,55 @@ fn retry_derives_the_tables_auto_tag_for_its_own_workers_start() {
     assert!(ToolConstraintStamp::capture_table(tag, false, &outranked).is_none());
 }
 
+#[derive(Debug)]
+struct StrictToolTag;
+
+impl TagForStart for StrictToolTag {
+    fn tag_for(
+        &self,
+        start: GrammarStart,
+        vocabulary: utils::TagVocabulary,
+    ) -> Result<Option<String>, String> {
+        TableTag.tag_for(start, vocabulary)
+    }
+
+    fn schema(&self) -> Option<&Value> {
+        None
+    }
+
+    fn only_where_compiled(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_retry_leaves_a_strict_tools_tag_out_where_the_engine_does_not_say_it_compiles_one() {
+    let start = ("constrained_decoding_start", "after_reasoning");
+    let compiles = worker(&[start, ("structural_tag_vocabulary", "current")]);
+    let silent = worker(&[start]);
+    for (backend, request) in requests_with_tag(BARE_TABLE_TAG) {
+        let stamp = AttemptStamp {
+            id: IdStamp::Exact,
+            sampling_mask: None,
+            sampling_baseline: None,
+            inject_pd_metadata: false,
+            tool_constraint: ToolConstraintStamp::capture_table(
+                Arc::new(StrictToolTag),
+                false,
+                &request,
+            ),
+        };
+        let mut plan = ExecutionPlan::generate(ExecutionPlanKind::Single, request);
+        for (retried_on, tag) in [(&silent, None), (&compiles, Some(BARE_TABLE_TAG))] {
+            restamp_plan_for_attempt(&mut plan, &stamp, retried_on).unwrap();
+            let ExecutionPlan::Single(ProtoRequest::Generate(request)) = &plan else {
+                panic!("expected a single generate plan");
+            };
+            assert_eq!(request.structural_tag(), tag, "{backend}");
+        }
+    }
+}
+
 #[test]
 fn a_request_carrying_the_bodys_own_tag_is_not_stamped() {
     let unshaped = (

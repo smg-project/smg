@@ -2109,8 +2109,9 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     # The xgrammar installed beside the engine predates the structural-tag
     # nodes the Router writes (0.1.33 is the first release with them): the
     # key says so under xgrammar, and under a backend the engine has not
-    # resolved yet (its default where a grammar runs at all); an explicit
-    # `none` and a current xgrammar leave no key.
+    # resolved yet (its default where a grammar runs at all). A current
+    # xgrammar is named only under a resolved backend, and an explicit `none`
+    # leaves no key.
     _stub_servicer_module(monkeypatch)
     monkeypatch.delenv("SMG_PAIRING_PROTOCOL", raising=False)
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
@@ -2133,7 +2134,9 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     current = json.loads(
         rust.server_facts(_GrammarServerArgs(grammar_backend="xgrammar"))["server_args_json"]
     )
-    assert "structural_tag_vocabulary" not in current
+    assert current["structural_tag_vocabulary"] == "current"
+    unresolved = json.loads(rust.server_facts(unset)["server_args_json"])
+    assert "structural_tag_vocabulary" not in unresolved
 
 
 def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):

@@ -490,6 +490,12 @@ impl<'a> Asks<'a> {
         }
     }
 
+    pub(crate) fn may_call_a_strict_tool(self, declared: &[Tool]) -> bool {
+        callable(self.choice().as_deref(), declared)
+            .iter()
+            .any(|tool| tool.function.strict == Some(true))
+    }
+
     pub(crate) fn choice(self) -> Option<Cow<'a, ToolChoice>> {
         match self {
             Self::Chat(request) => request.tool_choice.as_ref().map(Cow::Borrowed),
@@ -797,13 +803,14 @@ pub(crate) fn constraint_for(
 }
 
 /// The tag of the calls a request's model may make under `auto`, for a worker whose engine takes
-/// a grammar on every turn ([`ConstrainedDecoding::Always`]): the table's grammar for the request's
-/// callable `tools` with no call required, at most one when parallel calls are off, and
-/// `reasoning_open` when the prompt leaves the model inside its thought. The request asked for
-/// nothing, so nothing is refused: `Ok(None)` when no table reads the response ([`reading`]), the
+/// a grammar on every turn ([`ConstrainedDecoding::Always`]) or a strict tool the model may call:
+/// the table's grammar for the request's callable `tools` with no call required, at most one when
+/// parallel calls are off, and `reasoning_open` when the prompt leaves the model inside its
+/// thought. No call is owed, so nothing is refused: `Ok(None)` when no table reads the response ([`reading`]), the
 /// request takes no tag for its calls ([`Asks::auto_calls`]), the table has none for them, or
 /// the worker's grammar backend has no spelling of it ([`auto_tag`]). A thought and an answer
-/// alone are not constrained today. `thought_closed` as for [`constraint_for`].
+/// alone are not constrained today. `thought_closed` as for [`constraint_for`]; `only_strict` as
+/// for [`auto_tag`].
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the request's ask, where the prompt and the engine leave the model"
@@ -815,6 +822,7 @@ pub(crate) fn auto_constraint(
     reasoning_open: bool,
     model_opens_thought: bool,
     thought_closed: bool,
+    only_strict: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     templates: &Templates,
@@ -827,6 +835,7 @@ pub(crate) fn auto_constraint(
             reasoning_open,
             model_opens_thought,
             thought_closed,
+            only_strict,
             start,
             vocabulary,
             one_call,
@@ -837,7 +846,9 @@ pub(crate) fn auto_constraint(
 /// The tag of the calls `format` lets a model make under `auto`: no call required, one at most
 /// when `one_call`, in the `vocabulary` the worker's grammar compiler takes; `None` when the
 /// table has no tag for them or the worker's grammar backend has no spelling of it
-/// ([`Unspelled`]): the request asked for no constraint, so none is refused.
+/// ([`Unspelled`]): no call is owed, so none is refused. `None` too when `only_strict` and the tag
+/// would hold more than the strict tools' calls: the model's answer
+/// ([`Format::leaves_the_answer_free`]) or another tool's arguments ([`Format::frees_arguments`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the table, the tools, where the prompt and the engine leave the model, the \
@@ -849,10 +860,15 @@ pub(super) fn auto_tag(
     reasoning_open: bool,
     model_opens_thought: bool,
     thought_closed: bool,
+    only_strict: bool,
     start: GrammarStart,
     vocabulary: TagVocabulary,
     one_call: bool,
 ) -> Option<ToolConstraint> {
+    let strict = |tool: &Tool| tool.function.strict == Some(true);
+    if only_strict && !format.frees_arguments() && !tools.iter().all(strict) {
+        return None;
+    }
     let options = Options {
         at_least_one: false,
         reasoning_open,
@@ -865,7 +881,9 @@ pub(super) fn auto_tag(
     } else {
         format.grammar_for(tools, options)
     };
-    grammar.and_then(|grammar| structural_tag(grammar, vocabulary).ok())
+    grammar
+        .filter(|grammar| !only_strict || format.leaves_the_answer_free(grammar))
+        .and_then(|grammar| structural_tag(grammar, vocabulary).ok())
 }
 
 #[derive(Debug, Clone)]
@@ -1097,6 +1115,8 @@ pub(crate) struct AutoTag {
     /// The prompt closed the thought itself and wrote the template's text after it, which the tag
     /// owes nothing of ([`Format::thought_closed`]).
     pub thought_closed: bool,
+    /// Only the strict tools are held to their schemas, as they alone asked for a grammar.
+    pub only_strict: bool,
     pub templates: Arc<Templates>,
 }
 
@@ -1120,7 +1140,7 @@ impl AutoTag {
         start: GrammarStart,
         vocabulary: TagVocabulary,
     ) -> Result<Option<ToolConstraint>, SymphonyError> {
-        let (asks, tools) = match &self.request {
+        let (asks, mut tools) = match &self.request {
             AutoRequest::Chat(request, provider) => {
                 (Asks::Chat(request), request.callable_tools_for(*provider))
             }
@@ -1138,6 +1158,18 @@ impl AutoTag {
                 Cow::Borrowed(&tools[..]),
             ),
         };
+        if self.only_strict {
+            for tool in tools.to_mut() {
+                if tool.function.strict != Some(true) {
+                    // Without `propertyNames` xgrammar's XML styles take identifiers alone.
+                    tool.function.parameters = Some(json!({
+                        "type": "object",
+                        "propertyNames": {"type": "string"},
+                        "additionalProperties": true,
+                    }));
+                }
+            }
+        }
         auto_constraint(
             &ModelNames {
                 labels: self.labels.clone(),
@@ -1149,6 +1181,7 @@ impl AutoTag {
             self.reasoning_open,
             self.model_opens_thought,
             self.thought_closed,
+            self.only_strict,
             start,
             vocabulary,
             &self.templates,
@@ -1176,6 +1209,10 @@ impl TagForStart for AutoTag {
 
     fn schema(&self) -> Option<&Value> {
         None
+    }
+
+    fn only_where_compiled(&self) -> bool {
+        self.only_strict
     }
 }
 
@@ -1221,7 +1258,7 @@ pub(crate) fn worker_constraint(
     let derived_for_first_token =
         |tag: &Option<ToolConstraint>| tag.is_some() && start == GrammarStart::FirstToken;
     let (constraint, by_policy, table_tag, first_token, table) = match prepared? {
-        Prepared::None if always => {
+        Prepared::None if always || decoding.strict_tools => {
             let auto = auto();
             let tag = auto.for_start(start, vocabulary)?;
             let by_policy = tag.is_some();

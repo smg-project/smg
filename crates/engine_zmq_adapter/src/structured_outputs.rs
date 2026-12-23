@@ -169,8 +169,8 @@ impl ConstraintRef<'_> {
             Self::Ebnf(_) => "The EBNF grammar constraint",
             Self::StructuralTag(_) => {
                 "The structural tag constraint (the tool parameters of a constrained tool call: \
-                 `tool_choice` required, a named function, or every turn on an always-constrained \
-                 worker; or a JSON answer's schema)"
+                 `tool_choice` required, a named function, a strict tool under `auto`, or every \
+                 turn on an always-constrained worker; or a JSON answer's schema)"
             }
             Self::JsonObject => "The JSON object constraint (a `json_object` response format)",
             Self::Choice => "The choice constraint",
