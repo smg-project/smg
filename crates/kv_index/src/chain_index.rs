@@ -1943,7 +1943,7 @@ impl ChainIndex {
             && refs.iter().any(|&at| self.is_stale_ref(at))
     }
 
-    /// Coalesce stale refs by resolved run, ordered by `(max_raw_run, Reverse(hops), raw_offset)`.
+    /// Coalesce contiguous resolved refs by `(max_raw_run, Reverse(hops), raw_offset)`.
     #[cold]
     #[inline(never)]
     fn resolve_removal_refs(&self, refs: &mut Vec<BlockRef>) {
@@ -1954,19 +1954,14 @@ impl ChainIndex {
             |at| self.is_stale_ref(at),
             |at| self.resolve_inner(at).map(|(c, _, hops)| (c, hops)),
         );
-        pairs.sort_unstable_by_key(|&(raw, res, hops)| {
-            (
-                res.run,
-                std::cmp::Reverse(raw.run),
-                hops,
-                std::cmp::Reverse(raw.offset),
-            )
-        });
-        let mut groups: Vec<&[(BlockRef, BlockRef, u32)]> =
-            pairs.chunk_by(|a, b| a.1.run == b.1.run).collect();
+        pairs.sort_unstable_by_key(|&(_, res, _)| (res.run, res.offset));
+        let mut groups: Vec<&[(BlockRef, BlockRef, u32)]> = pairs
+            .chunk_by(|a, b| a.1.run == b.1.run && b.1.offset <= a.1.offset.saturating_add(1))
+            .collect();
         groups.sort_unstable_by_key(|g| {
-            let (raw, _, hops) = g[0];
-            (raw.run, std::cmp::Reverse(hops), raw.offset)
+            g.iter()
+                .map(|&(raw, _, hops)| (raw.run, std::cmp::Reverse(hops), raw.offset))
+                .max()
         });
         refs.clear();
         refs.extend(groups.into_iter().flatten().map(|&(_, res, _)| res));
@@ -1979,7 +1974,8 @@ impl ChainIndex {
             return false;
         }
         refs.sort_unstable_by_key(|at| at.run);
-        if self.needs_removal_resolve(&refs) {
+        let resolved = self.needs_removal_resolve(&refs);
+        if resolved {
             self.resolve_removal_refs(&mut refs);
         }
         let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
@@ -1989,7 +1985,7 @@ impl ChainIndex {
             if run != GONE {
                 prefetch_read(std::ptr::from_ref(self.slab.run(run)));
             }
-            let (same, next) = if tail.last().is_none_or(|at| at.run == run) {
+            let (same, next) = if !resolved && tail.last().is_none_or(|at| at.run == run) {
                 (tail, &[][..])
             } else {
                 let count = tail.iter().take_while(|at| at.run == run).count();
