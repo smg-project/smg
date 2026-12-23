@@ -2227,8 +2227,32 @@ mod tests {
         let mut scaled_cfg = checkpoint_config();
         scaled_cfg.do_normalize = Some(false);
         scaled_cfg.rescale_factor = Some(0.5 / 255.0);
+        let mut no_norm_cfg = checkpoint_config();
+        no_norm_cfg.do_normalize = Some(false);
+        let mut scaled_norm_cfg = checkpoint_config();
+        scaled_norm_cfg.rescale_factor = Some(0.3 / 255.0);
+        let mut half_mean_cfg = checkpoint_config();
+        half_mean_cfg.image_mean = Some(vec![0.5, 0.5, 0.5]);
+        half_mean_cfg.image_std = Some(vec![0.5, 0.5, 0.5]);
+
         let clip_norm = pixel_norm(&clip_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
         let scaled_norm = pixel_norm(&scaled_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let default_clip_norm = pixel_norm(
+            &PreProcessorConfig::default(),
+            DEFAULT_IMAGE_MEAN,
+            DEFAULT_IMAGE_STD,
+            1,
+        );
+        let no_norm_1_255 = pixel_norm(&no_norm_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let clip_scaled_03_255 =
+            pixel_norm(&scaled_norm_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let half_mean_std = pixel_norm(&half_mean_cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1);
+        let non_unit_nonzero_offset = PixelNorm {
+            scale: 0.3_f32,
+            offset: DEFAULT_IMAGE_MEAN.map(|v| (v * 255.0) as f32),
+            divisor: DEFAULT_IMAGE_STD.map(|v| v as f32),
+            channel_block: 1,
+        };
         assert_ne!(
             scaled_norm.scale, 1.0,
             "scaled_cfg must exercise non-unit scale"
@@ -2240,6 +2264,11 @@ mod tests {
         for (label, norm) in [
             ("clip_unit_scale", clip_norm),
             ("non_unit_scale", scaled_norm),
+            ("default_clip", default_clip_norm),
+            ("no_normalize_1_255", no_norm_1_255),
+            ("clip_scaled_03_255", clip_scaled_03_255),
+            ("half_mean_std", half_mean_std),
+            ("non_unit_scale_nonzero_offset", non_unit_nonzero_offset),
         ] {
             let table = norm.table_f32();
             let formula = f32_planes_from_table(&norm, &table);
@@ -2375,101 +2404,6 @@ mod tests {
                 .write_as(EncoderDtype::Float32),
             "non-unit-scale preprocess_wire bytes"
         );
-    }
-
-    /// Pins deinterleave/channel/block wiring vs `f32_words`; arithmetic is gated by `WireWriter`.
-    #[test]
-    fn pixtral_f32_fused_loop_matches_f32_words_bits_across_shipped_norms() {
-        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-        use crate::pixel_convert::tests::avx2_f32_words_for_test;
-
-        let mut no_norm_cfg = checkpoint_config();
-        no_norm_cfg.do_normalize = Some(false);
-        let mut half_rescale_cfg = checkpoint_config();
-        half_rescale_cfg.do_normalize = Some(false);
-        half_rescale_cfg.rescale_factor = Some(0.5 / 255.0);
-        let mut scaled_norm_cfg = checkpoint_config();
-        scaled_norm_cfg.rescale_factor = Some(0.3 / 255.0);
-        let mut half_mean_cfg = checkpoint_config();
-        half_mean_cfg.image_mean = Some(vec![0.5, 0.5, 0.5]);
-        half_mean_cfg.image_std = Some(vec![0.5, 0.5, 0.5]);
-
-        let configs = [
-            ("checkpoint_clip_unit_scale", checkpoint_config()),
-            ("default_clip", PreProcessorConfig::default()),
-            ("no_normalize_1_255", no_norm_cfg),
-            ("no_normalize_half_255", half_rescale_cfg),
-            ("clip_scaled_03_255", scaled_norm_cfg),
-            ("half_mean_std", half_mean_cfg),
-        ];
-
-        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-        let (rgb, ch_bytes) = {
-            let mut rgb = Vec::with_capacity(256 * 3);
-            let mut ch_bytes = [[0u8; 256]; 3];
-            for i in 0..256usize {
-                let r = i as u8;
-                let g = (i ^ 0x55) as u8;
-                let b = (255 - i) as u8;
-                rgb.extend_from_slice(&[r, g, b]);
-                ch_bytes[0][i] = r;
-                ch_bytes[1][i] = g;
-                ch_bytes[2][i] = b;
-            }
-            (rgb, ch_bytes)
-        };
-
-        let mut norms: Vec<(&str, PixelNorm)> = configs
-            .into_iter()
-            .map(|(label, cfg)| {
-                (
-                    label,
-                    pixel_norm(&cfg, DEFAULT_IMAGE_MEAN, DEFAULT_IMAGE_STD, 1),
-                )
-            })
-            .collect();
-        norms.push((
-            "non_unit_scale_nonzero_offset",
-            PixelNorm {
-                scale: 0.3_f32,
-                offset: DEFAULT_IMAGE_MEAN.map(|v| (v * 255.0) as f32),
-                divisor: DEFAULT_IMAGE_STD.map(|v| v as f32),
-                channel_block: 1,
-            },
-        ));
-
-        for (label, norm) in norms {
-            let table = norm.table_f32();
-            let formula = f32_planes_from_table(&norm, &table);
-            assert_eq!(
-                formula.is_some(),
-                f32_fused_runs(),
-                "{label}: fused formula admission must match AVX2 availability"
-            );
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-            if let Some(f) = formula {
-                let mut fused = vec![0xA5u8; 256 * 3 * 4];
-                f.write_planes(&mut fused, &rgb);
-                let (scale, offset, divisor) = f.0.params();
-                for c in 0..3 {
-                    let plane = &fused[c * 256 * 4..(c + 1) * 256 * 4];
-                    for (blk, (got_blk, src_blk)) in plane
-                        .as_chunks::<64>()
-                        .0
-                        .iter()
-                        .zip(ch_bytes[c].as_chunks::<16>().0)
-                        .enumerate()
-                    {
-                        let want_blk =
-                            avx2_f32_words_for_test(*src_blk, scale, offset[c], divisor[c]);
-                        assert_eq!(
-                            got_blk, &want_blk,
-                            "{label}: channel {c} block {blk} fused loop diverged from f32_words"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]
