@@ -650,7 +650,7 @@ fn reading_structured_requests_through_the_entry_check() {
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
     assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 22);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 27);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 26);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
