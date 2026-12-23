@@ -155,6 +155,9 @@ fn parse_skip_token_ids(config: &serde_json::Value) -> HashSet<TokenIdType> {
         .collect()
 }
 
+/// `num_reserved_special_tokens` in upstream `tokenization_qwen4.py`.
+const QWEN4_RESERVED_SPECIAL_TOKENS: usize = 276;
+
 /// Load `tokenizer_config.json` from `dir`, returning both the parsed
 /// `TiktokenConfig` and the raw JSON value (so callers like Kimi detection
 /// can inspect the same parse without re-reading the file).
@@ -636,9 +639,23 @@ impl TiktokenTokenizer {
         // checkpoints can record their BPE split pattern in tokenizer_config.json.
         let kimi = kimi_k2_tokenizer::matches(tokenizer_config_value.as_ref(), dir);
         let pattern = if kimi {
-            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, ranks.len());
+            kimi_k2_tokenizer::apply_reserved_special_tokens(&mut config.added_tokens, &ranks);
             Cow::Borrowed(kimi_k2_tokenizer::KIMI_K2_PATTERN)
         } else {
+            // `tokenization_qwen4.py` names its 276 reserved slots after the
+            // ranks, so the vocabulary reaches the model's `vocab_size`.
+            let qwen4 = tokenizer_config_value
+                .as_ref()
+                .and_then(|config| config.get("tokenizer_class"))
+                .and_then(serde_json::Value::as_str)
+                == Some("Qwen4Tokenizer");
+            if qwen4 {
+                kimi_k2_tokenizer::fill_reserved_special_tokens(
+                    &mut config.added_tokens,
+                    &ranks,
+                    QWEN4_RESERVED_SPECIAL_TOKENS,
+                );
+            }
             tokenizer_config_value
                 .as_ref()
                 .filter(|_| readings == Readings::Current)

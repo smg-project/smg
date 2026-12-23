@@ -1063,14 +1063,19 @@ impl SnapshotChunks {
         let mut ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)> = snapshot
             .ranks
             .into_iter()
-            .map(|(rank, entries)| (rank, order_rank(entries)))
+            .map(|(rank, entries)| {
+                let window_only = window_signals.iter().any(|(r, _)| *r == rank);
+                (rank, order_rank(entries, window_only))
+            })
             .collect();
         // A rank with a group-lane entry goes first: the ranks of one engine share one view at the
         // gateway, and the view must exist before any rank's main lane is applied.
-        if let Some(first) = ranks
-            .iter()
-            .position(|(_, units)| units.first().is_some_and(|unit| unit.lane != MAIN_LANE))
-        {
+        if let Some(first) = ranks.iter().position(|(rank, units)| {
+            let window_only = window_signals.iter().any(|(r, _)| *r == *rank);
+            units
+                .first()
+                .is_some_and(|unit| is_group_lane_entry(unit, window_only))
+        }) {
             ranks.swap(0, first);
         }
         let cut_of = |rank: &Option<i32>| cuts.get(rank).copied().unwrap_or_default();
@@ -1277,13 +1282,20 @@ fn cut_chunks(
     cuts
 }
 
-/// A group-lane entry goes first so the gateway has the group view; then the main lane with live
-/// ancestors hoisted ahead of later-stored children; then the remaining group lanes.
-fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
+/// A window-only rank's token-bearing entries are the gateway's main signal, so they order with
+/// the main lane rather than as group-lane entries.
+fn is_group_lane_entry(block: &LiveBlock, window_only: bool) -> bool {
+    block.lane != MAIN_LANE && (!window_only || block.tokens.is_empty())
+}
+
+/// A group-lane entry goes first so the gateway has the group view; then the main lane (plus
+/// token-bearing entries of a window-only rank) with live ancestors hoisted ahead of later-stored
+/// children; then the remaining group lanes.
+fn order_rank(entries: Vec<SnapshotEntry>, window_only: bool) -> Vec<Arc<LiveBlock>> {
     const NO_NEXT: u32 = u32::MAX;
-    let (mut entries, mut grouped): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = entries
+    let (mut grouped, mut entries): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = entries
         .into_iter()
-        .partition(|entry| entry.block.lane == MAIN_LANE);
+        .partition(|entry| is_group_lane_entry(&entry.block, window_only));
     entries.sort_unstable_by_key(|entry| entry.block.order);
     grouped.sort_unstable_by_key(|entry| entry.block.order);
     // Prepending in reverse preserves ascending `entries` order.
@@ -1323,8 +1335,8 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
         let mut cursor = entries[index].block.parent();
         while let Some(hash) = cursor {
             let Some(&first) = head.get(&hash) else {
-                // Not live: the gateway starts a chain there, as it did
-                // when the parent left the engine before its child.
+                // Not live: the gateway counts this store as parentless and leaves it,
+                // and its descendants, out of its index.
                 break;
             };
             if done[first as usize] {

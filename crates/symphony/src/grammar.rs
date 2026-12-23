@@ -30,6 +30,7 @@ mod shaped;
 mod spelling;
 mod tagged;
 mod thought;
+mod values;
 mod xml;
 mod xtml;
 

@@ -308,15 +308,7 @@ impl Sim {
                         .map(|block| convert_kv_block(block, seed))
                         .collect();
                     let parent = st.parent_block_hash.map(SequenceHash::from);
-                    if self
-                        .reference
-                        .apply_stored(self.worker, &blocks, parent)
-                        .is_err()
-                    {
-                        self.reference
-                            .apply_stored(self.worker, &blocks, None)
-                            .unwrap();
-                    }
+                    let _ = self.reference.apply_stored(self.worker, &blocks, parent);
                 }
                 kv_cache_event::Data::Removed(rm) => {
                     let hashes: Vec<SequenceHash> = rm
@@ -1428,17 +1420,19 @@ fn parentless_stores_are_counted_per_worker() {
             Some(3.0)
         );
         assert_eq!(sim.state.index.counters.parentless_stores, 1);
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
         sim.deliver(&batch(3, None, vec![stored(Some(2), &[6])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             Some(1.0)
         );
+        assert_eq!(sim.indexer.worker_block_count(sim.worker), 3);
         sim.assert_matches_reference();
     });
 }
 
 #[test]
-fn cap_refusals_are_counted_per_worker_on_either_attempt() {
+fn cap_refusals_are_counted_per_worker_and_orphans_are_not_retried() {
     use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
     fn counter(handle: &PrometheusHandle, name: &str) -> Option<f64> {
@@ -1480,7 +1474,16 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
         );
         assert_eq!(sim.state.index.counters.cap_refused_stores, 1);
         assert_eq!(sim.state.index.counters.cap_refused_blocks, 1);
-        sim.feed(&batch(3, None, vec![stored(Some(99), &[1, 2_000_001])]));
+        sim.feed(&batch(3, None, vec![stored(Some(1), &[2_000_001])]));
+        assert_eq!(
+            counter(&handle, "smg_kv_event_cap_refused_stores_total"),
+            Some(2.0)
+        );
+        assert_eq!(
+            counter(&handle, "smg_kv_event_cap_refused_blocks_total"),
+            Some(2.0)
+        );
+        sim.feed(&batch(4, None, vec![stored(Some(99), &[1, 2_000_002])]));
         assert_eq!(
             counter(&handle, "smg_kv_event_cap_refused_stores_total"),
             Some(2.0)
@@ -1492,6 +1495,10 @@ fn cap_refusals_are_counted_per_worker_on_either_attempt() {
         assert_eq!(
             counter(&handle, "smg_kv_event_parentless_stores_total"),
             Some(1.0)
+        );
+        assert_eq!(
+            counter(&handle, "smg_kv_event_parentless_blocks_total"),
+            Some(2.0)
         );
         assert_eq!(
             sim.indexer.worker_block_count(sim.worker),
