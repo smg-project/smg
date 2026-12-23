@@ -1768,7 +1768,7 @@ pub(super) fn defer_contained(f: impl FnOnce()) {
     }
 }
 
-fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Option<T> {
+pub(super) fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayloads) -> Option<T> {
     catch_unwind(AssertUnwindSafe(read))
         .map_err(|p| {
             payloads.payloads.push(p);

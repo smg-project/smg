@@ -5897,8 +5897,6 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
 
     struct SubPanicPayload {
         admitted: Arc<Admitted>,
-        clock: Arc<DecisionClock>,
-        at: Instant,
         saw_locked: Arc<AtomicBool>,
         reentered: Arc<AtomicUsize>,
     }
@@ -5909,7 +5907,7 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
                 self.saw_locked.store(true, SeqCst);
                 return;
             }
-            let _ = self.admitted.swept(&self.clock, self.at);
+            let _ = self.admitted.retained_rooms();
             self.reentered.fetch_add(1, SeqCst);
         }
     }
@@ -5918,8 +5916,6 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
         armed: Arc<AtomicBool>,
         buf: String,
         admitted: Arc<Admitted>,
-        clock: Arc<DecisionClock>,
-        at: Instant,
         saw_locked: Arc<AtomicBool>,
         reentered: Arc<AtomicUsize>,
     }
@@ -5932,8 +5928,6 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
                     self.armed.store(false, SeqCst);
                     panic_any(SubPanicPayload {
                         admitted: Arc::clone(&self.admitted),
-                        clock: Arc::clone(&self.clock),
-                        at: self.at,
                         saw_locked: Arc::clone(&self.saw_locked),
                         reentered: Arc::clone(&self.reentered),
                     });
@@ -6033,7 +6027,6 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
     let reentered = Arc::new(AtomicUsize::new(0));
     let writer_armed = Arc::clone(&armed);
     let writer_admitted = Arc::clone(&admitted);
-    let writer_clock = Arc::clone(&clock);
     let writer_locked = Arc::clone(&saw_locked);
     let writer_reentered = Arc::clone(&reentered);
     let subscriber = tracing_subscriber::fmt()
@@ -6042,8 +6035,6 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
             armed: Arc::clone(&writer_armed),
             buf: String::new(),
             admitted: Arc::clone(&writer_admitted),
-            clock: Arc::clone(&writer_clock),
-            at: at1,
             saw_locked: Arc::clone(&writer_locked),
             reentered: Arc::clone(&writer_reentered),
         })
@@ -6060,7 +6051,7 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
                 woke: Arc::clone(&woke_tickets),
             };
             let pools = [Some((0, (&empty0, None, &[][..], None, 0)))];
-            let _ = admitted.staffed_into_pools(
+            let (woke, faults) = admitted.staffed_into_pools(
                 &lim0,
                 &pools,
                 Some(&loads_open1),
@@ -6073,29 +6064,46 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
                     },
                 ),
             );
-        });
+            lim1.waits(false);
+            let reopened_before_drop = lim1.open_at(0);
+            let deferred_faults = guard.deferred.faults();
+            (woke, faults, deferred_faults, reopened_before_drop)
+        })
     }));
 
+    let (woke, faults, deferred_faults, reopened_before_drop) =
+        unwound.expect("caught edge-log subscriber panic must not abort staffed_into_pools");
     assert!(
         !armed.load(SeqCst),
         "panicking subscriber must fire on room 0's healthy-to-empty WARN"
     );
     assert!(
+        woke,
+        "staffed_into_pools must still report reopened pool despite edge-log subscriber panic"
+    );
+    assert_eq!(
+        faults, 1,
+        "edge-log subscriber panic must increment faults accounting"
+    );
+    assert_eq!(
+        deferred_faults, 1,
+        "deferred payloads must record the caught edge-log subscriber fault"
+    );
+    assert!(
+        reopened_before_drop,
+        "other room's latch must be published open before WakeGuard drops"
+    );
+    assert!(
         woke_tickets.load(SeqCst),
         "other pool's pending ticket wake handoff must run despite edge-log subscriber panic"
     );
-    lim1.waits(false);
     assert!(
         lim1.open_at(0),
-        "other room's latch must still be published open despite edge-log subscriber panic"
+        "other room's latch must remain published open after WakeGuard drops"
     );
     assert!(
         committed.load(SeqCst),
         "join commit must complete despite edge-log subscriber panic"
-    );
-    assert!(
-        unwound.is_ok(),
-        "caught edge-log subscriber panic must not abort staffed_into_pools"
     );
     assert!(
         !saw_locked.load(SeqCst),

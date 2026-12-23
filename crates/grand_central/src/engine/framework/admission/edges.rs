@@ -1,10 +1,7 @@
 //! Logs the loss and return of the last counted worker once per load limit; an empty encoder pool
 //! closes nothing and has a separate warning.
 
-use std::{
-    panic::{catch_unwind, AssertUnwindSafe},
-    sync::atomic::Ordering::Relaxed,
-};
+use std::sync::atomic::Ordering::Relaxed;
 
 use tracing::{info, warn};
 
@@ -93,9 +90,7 @@ impl LoadLimits {
                 "an admission's load limit counts a worker again"
             ),
             };
-            if let Err(panic) = catch_unwind(AssertUnwindSafe(emit)) {
-                payloads.payloads.push(panic);
-            }
+            let _ = super::caught(emit, payloads);
         });
     }
 
