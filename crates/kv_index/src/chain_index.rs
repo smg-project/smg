@@ -1226,7 +1226,9 @@ impl ChainIndex {
         }
     }
 
-    /// Store `blocks` for `worker` after `parent` (position 0 when `None`).
+    /// Store `blocks` for `worker` after `parent` (position 0 when `None`). Returns
+    /// [`ApplyError::ParentBlockNotFound`] when `parent` is absent from `map` or resolves to a
+    /// dead or recycled run, dropping that stale hash from `map`.
     pub fn apply_stored(
         &self,
         worker: u32,
@@ -1345,6 +1347,7 @@ impl ChainIndex {
             }
             Some((hash, tracked)) => {
                 let Some((at, generation)) = self.resolve(tracked.at, tracked.generation) else {
+                    map.remove(hash);
                     return Walk::NoParent;
                 };
                 map.insert_tracked(hash, TrackedRef { at, generation });

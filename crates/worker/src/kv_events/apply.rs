@@ -272,8 +272,23 @@ fn apply_stored<I: BlockIndex>(
     if worker_blocks.sub_block(worker_id, &stored.blocks) {
         return;
     }
+    if stored.blocks.is_empty() {
+        return;
+    }
     if stored.blocks.iter().any(|block| block.token_ids.is_empty()) {
         worker_blocks.counters.tokenless_stores += 1;
+        return;
+    }
+
+    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    if parent_seq_hash.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
+        worker_blocks.counters.parentless_stores += 1;
+        worker_blocks.counters.parentless_blocks += stored.blocks.len() as u64;
+        let hashes = stored
+            .blocks
+            .iter()
+            .map(|b| SequenceHash::from(b.block_hash));
+        worker_blocks.note_held_copies(hashes, tier);
         return;
     }
 
@@ -286,9 +301,14 @@ fn apply_stored<I: BlockIndex>(
             .iter()
             .map(|block| convert_kv_block(block, seed)),
     );
-    worker_blocks.note_stored(&blocks, tier);
-
-    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    let had_blocks = worker_blocks.blocks.len() > 0;
+    let mut indexed = std::mem::take(&mut worker_blocks.scratch_indexed);
+    indexed.clear();
+    indexed.extend(
+        blocks
+            .iter()
+            .map(|b| worker_blocks.blocks.contains_key(b.seq_hash)),
+    );
 
     let placed_after = match indexer.apply_stored(
         worker_id,
@@ -296,38 +316,39 @@ fn apply_stored<I: BlockIndex>(
         parent_seq_hash,
         &mut worker_blocks.blocks,
     ) {
-        Ok(()) => Some((parent_seq_hash, blocks.len())),
-        Err(ApplyError::ParentBlockNotFound)
-            if parent_seq_hash.is_some_and(|parent| worker_blocks.blocks.contains_key(parent)) =>
-        {
-            worker_blocks.note_declined(&blocks, 0, tier);
-            None
+        Ok(()) => {
+            worker_blocks.note_stored(
+                blocks.iter().map(|b| b.seq_hash),
+                &indexed,
+                blocks.len(),
+                tier,
+            );
+            Some((parent_seq_hash, blocks.len()))
         }
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
-            // Cold start or parent evicted — retry without parent to start a new chain.
             worker_blocks.counters.parentless_stores += 1;
             worker_blocks.counters.parentless_blocks += blocks.len() as u64;
-            match indexer.apply_stored(worker_id, &blocks, None, &mut worker_blocks.blocks) {
-                Ok(()) => Some((None, blocks.len())),
-                Err(ApplyError::ArenaCapReached { placed }) => {
-                    note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-                    worker_blocks.note_declined(&blocks, placed, tier);
-                    Some((None, placed))
-                }
-                Err(e) => {
-                    warn!(
-                        worker_id = worker_id,
-                        error = %e,
-                        "Failed to apply stored event after fallback"
-                    );
-                    None
-                }
-            }
+            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), tier);
+            None
         }
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-            worker_blocks.note_declined(&blocks, placed, tier);
-            Some((parent_seq_hash, placed))
+            if had_blocks && worker_blocks.blocks.len() == 0 {
+                worker_blocks.copies.clear();
+                if let Some(view) = &worker_blocks.groups {
+                    view.restarted();
+                    worker_blocks.counters.group_dropped = view.dropped_blocks();
+                }
+                None
+            } else {
+                worker_blocks.note_stored(
+                    blocks.iter().map(|b| b.seq_hash),
+                    &indexed,
+                    placed,
+                    tier,
+                );
+                (placed > 0).then_some((parent_seq_hash, placed))
+            }
         }
     };
     if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
@@ -343,7 +364,12 @@ fn apply_stored<I: BlockIndex>(
         blocks.clear();
         blocks.shrink_to(SCRATCH_CAP);
     }
+    if indexed.capacity() > SCRATCH_CAP {
+        indexed.clear();
+        indexed.shrink_to(SCRATCH_CAP);
+    }
     worker_blocks.scratch_stored = blocks;
+    worker_blocks.scratch_indexed = indexed;
 }
 
 fn note_cap_refusal<H: HeldBlocks>(
@@ -947,6 +973,7 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     record_before_clear: i32,
     pub counters: WorkerIndexCounters,
     scratch_stored: Vec<StoredBlock>,
+    scratch_indexed: Vec<bool>,
     scratch_removed: Vec<SequenceHash>,
 }
 
@@ -1071,13 +1098,32 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         false
     }
 
-    fn note_stored(&mut self, blocks: &[StoredBlock], tier: IndexedTier) {
-        for block in blocks {
-            let indexed = self.blocks.contains_key(block.seq_hash);
-            if tier == IndexedTier::Device && !indexed && self.copies.is_empty() {
+    fn note_held_copies(&mut self, hashes: impl Iterator<Item = SequenceHash>, tier: IndexedTier) {
+        if self.blocks.len() == 0 {
+            return;
+        }
+        for seq_hash in hashes {
+            if self.blocks.contains_key(seq_hash) {
+                self.note_stored(std::iter::once(seq_hash), &[true], 0, tier);
+            }
+        }
+    }
+
+    fn note_stored(
+        &mut self,
+        hashes: impl Iterator<Item = SequenceHash>,
+        was_indexed: &[bool],
+        placed: usize,
+        tier: IndexedTier,
+    ) {
+        if tier == IndexedTier::Device && self.copies.is_empty() && !was_indexed.contains(&true) {
+            return;
+        }
+        for (idx, (seq_hash, &indexed)) in hashes.zip(was_indexed).enumerate() {
+            if idx >= placed && !indexed {
                 continue;
             }
-            let entry = match self.copies.entry(block.seq_hash) {
+            let entry = match self.copies.entry(seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
                     IndexedTier::Device if !indexed => continue,
@@ -1095,21 +1141,6 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 *count += 1;
             } else {
                 self.counters.capped_copies += 1;
-            }
-        }
-    }
-
-    fn note_declined(&mut self, blocks: &[StoredBlock], placed: usize, tier: IndexedTier) {
-        for block in blocks.iter().skip(placed) {
-            if self.blocks.contains_key(block.seq_hash) {
-                continue;
-            }
-            if let Entry::Occupied(mut entry) = self.copies.entry(block.seq_hash) {
-                let count = entry.get_mut().on(tier);
-                *count = count.saturating_sub(1);
-                if entry.get().none() {
-                    entry.remove();
-                }
             }
         }
     }
