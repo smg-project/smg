@@ -28,7 +28,7 @@ pub(super) struct EngineRoster {
     /// Paired 1:1 with `all`: `gauges[i]` is `all[i]`'s enrollment availability gauge.
     gauges: Vec<Option<metrics::Gauge>>,
     gates: Vec<DeliveryGate>,
-    /// Paired 1:1 with `all`: set when a stream connects or delivers a load record to `all[i]`.
+    /// Paired 1:1 with `all`: set when this task connects or delivers a load record to `all[i]`.
     connected: Vec<Arc<AtomicBool>>,
     /// Filed `Events` members no longer held by the registry, retained until purged.
     retained: Vec<Arc<dyn Worker>>,

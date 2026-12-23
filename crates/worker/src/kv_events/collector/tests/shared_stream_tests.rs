@@ -4156,6 +4156,7 @@ async fn shared_loads_restart_blocked_in_engine_connection_retires_stall_on_stop
     let (loads_release_tx, loads_release_rx) = oneshot::channel::<()>();
     let loads_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
     let loads_roster = Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers([&rank0])));
+    let loads_roster_obs = Arc::clone(&loads_roster);
     let loads_roster_weak = Arc::downgrade(&loads_roster);
     let loads_key_task = shared.clone();
     let collector_task = Arc::clone(&collector);
@@ -4205,6 +4206,7 @@ async fn shared_loads_restart_blocked_in_engine_connection_retires_stall_on_stop
     collector
         .on_worker_added_retrying(&rank1, SubscriptionKind::Loads)
         .await;
+    loads_roster_obs.load().mark_connected();
     monitor.apply_pushed_load(&rank1, 1, &stalled_load, Instant::now());
     monitor.flush_pushed_for_test();
     let rt1 = rank1.runtime_state().expect("runtime 1");
@@ -4339,6 +4341,92 @@ async fn shared_loads_restart_blocked_in_engine_connection_retires_stall_on_stop
         r1.stall_reason(),
         Some(StallReason::Wedged),
         "connected shared Loads stream's fresh Wedged veto must survive stop()"
+    );
+
+    // Real-stream predecessor: deliver rank 1's stall through rank 0's live Loads stream
+    // (`for_rank_connected`), then remove rank 0 so rank 1's respawn blocks in `engine_connection`.
+    let fed_prev = FedEngine::default();
+    let blocking_next = Arc::new(BlockingConnectEngine::default());
+    let registry3 = Arc::new(WorkerRegistry::new());
+    let monitor3 = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry3),
+        Arc::new(LoadReaders::Blind),
+        60,
+        false,
+        true,
+    ));
+    let collector3 = KvEventCollector::new(Arc::new(RecordingHost::default()));
+    collector3.set_worker_registry(&registry3);
+    collector3.set_load_sink(&monitor3);
+
+    let base_url3 = "grpc://127.0.0.1:79";
+    let prev_r0 = fed_prev.rank(base_url3, 0);
+    let prev_r1: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(base_url3)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .health_config(no_health_check())
+            .engine_connector(Arc::clone(&blocking_next) as Arc<dyn EngineConnector>)
+            .dp_config(1, 4)
+            .build(),
+    );
+    for worker in [&prev_r0, &prev_r1] {
+        worker.set_status(WorkerStatus::Ready);
+        registry3.register(Arc::clone(worker)).expect("register");
+    }
+    collector3
+        .on_worker_added_retrying(&prev_r0, SubscriptionKind::Loads)
+        .await;
+    collector3
+        .on_worker_added_retrying(&prev_r1, SubscriptionKind::Loads)
+        .await;
+    wait_until("predecessor shared Loads subscribed", || {
+        fed_prev.calls() >= 1
+    })
+    .await;
+    let stalled_prev = EngineLoad {
+        running_requests: 1,
+        load_only: true,
+        engine_silence_ms: Some(120_000),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+    fed_prev.send_load(1, stalled_prev);
+    let rt1_prev = prev_r1.runtime_state().expect("runtime 1 prev");
+    wait_until("predecessor Loads pushed stall to rank 1", || {
+        monitor3.flush_pushed_for_test();
+        rt1_prev.engine_stalled()
+    })
+    .await;
+    assert_eq!(prev_r1.stall_reason(), Some(StallReason::Wedged));
+
+    let entered_restart = blocking_next.entered.notified();
+    tokio::pin!(entered_restart);
+    entered_restart.as_mut().enable();
+    registry3.remove_by_url(prev_r0.url());
+    collector3.on_worker_removed(prev_r0.url()).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_restart)
+        .await
+        .expect("restarted shared Loads task blocked in engine_connection()");
+
+    tokio::time::timeout(Duration::from_secs(5), collector3.stop())
+        .await
+        .expect("stop() exited restarted shared Loads task");
+    assert!(
+        !rt1_prev.engine_stalled(),
+        "restarted shared Loads task must not inherit predecessor stream's connected flag on stop()"
+    );
+    liveness::on_load_poll(&prev_r1, Some(&rt1_prev), 0);
+    liveness::sweep_with(
+        &prev_r1,
+        Duration::from_secs(60),
+        Duration::ZERO,
+        Duration::from_secs(60),
+    );
+    assert_eq!(
+        prev_r1.stall_reason(),
+        None,
+        "fallback polls must not preserve Wedged after unconnected shared Loads restart exits on stop()"
     );
 }
 
@@ -6356,5 +6444,257 @@ async fn in_place_resync_reconnect_waits_for_roster_publication() {
         .await;
         assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
         collector.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn same_url_events_replacement_resync_restart_retires_stall_on_stop() {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    use crate::{health::liveness, test_support::LoadReaders};
+
+    #[derive(Default)]
+    struct SwapResyncHost {
+        sink: Arc<InPlaceResyncSink>,
+        resync_next: AtomicBool,
+    }
+
+    impl KvEventHost for SwapResyncHost {
+        type Sink = InPlaceResyncSink;
+        type Ticket = ();
+
+        fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+
+        fn enroll_member_checked(&self, _: &str, _: &Arc<dyn Worker>, _: &str) -> MemberEnroll {
+            if self.resync_next.load(Ordering::SeqCst) {
+                MemberEnroll::Resync
+            } else {
+                MemberEnroll::Attached
+            }
+        }
+
+        fn open(
+            &self,
+            (): (),
+            _: &Arc<dyn Worker>,
+            _: &str,
+        ) -> Option<KvEventFeed<InPlaceResyncSink>> {
+            Some((Arc::clone(&self.sink), ()))
+        }
+
+        fn model_left(&self, _: &str) {}
+    }
+
+    let stalled_load = EngineLoad {
+        running_requests: 1,
+        load_only: true,
+        engine_silence_ms: Some(120_000),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+    let poll_and_sweep = |worker: &Arc<dyn Worker>, rt: &Arc<WorkerRuntime>| {
+        liveness::on_load_poll(worker, Some(rt), 0);
+        liveness::sweep_with(
+            worker,
+            Duration::from_secs(60),
+            Duration::ZERO,
+            Duration::from_secs(60),
+        );
+    };
+
+    // Case 1: same-URL non-carrier Events replacement whose enrollment returns `Resync` must
+    // stay unconnected through `Removing` so `stop()`/`Drop` retires its inherited stall while
+    // preserving the connected carrier's `Wedged` veto.
+    for (idx, use_drop) in [false, true].into_iter().enumerate() {
+        let engine = LiveEventsEngine::default();
+        let host = Arc::new(SwapResyncHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let base = format!("grpc://127.0.0.1:{}", 130 + idx);
+        let rank0 = engine.rank(&base, 0, 2);
+        let rank1_old = engine.rank(&base, 1, 2);
+        for w in [&rank0, &rank1_old] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .on_worker_added(&rank0, SubscriptionKind::Events)
+            .await;
+        collector
+            .on_worker_added(&rank1_old, SubscriptionKind::Events)
+            .await;
+        wait_until("initial Events stream subscribed", || {
+            engine.opened_count() >= 1
+        })
+        .await;
+        engine.send_load(0, stalled_load.clone());
+        engine.send_load(1, stalled_load.clone());
+        let rt0 = rank0.runtime_state().expect("rt0");
+        let rt1_old = rank1_old.runtime_state().expect("rt1_old");
+        wait_until("carrier and rank 1 received connected stalls", || {
+            monitor.flush_pushed_for_test();
+            rt0.engine_stalled() && rt1_old.engine_stalled()
+        })
+        .await;
+        assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+        assert_eq!(rank1_old.stall_reason(), Some(StallReason::Wedged));
+
+        let rank1_new = engine.rank(&base, 1, 2);
+        rank1_new.set_status(WorkerStatus::Ready);
+        registry.remove_by_url(rank1_old.url());
+        registry
+            .register(Arc::clone(&rank1_new))
+            .expect("register replacement");
+        monitor.apply_pushed_load(&rank1_new, 1, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt1_new = rank1_new.runtime_state().expect("rt1_new");
+        assert!(rt1_new.engine_stalled() && rank1_new.stall_reason() == Some(StallReason::Wedged));
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *collector.before_lift_turn.lock() = Some((entered_tx, release_rx));
+        host.resync_next.store(true, Ordering::SeqCst);
+
+        collector
+            .on_worker_added(&rank1_new, SubscriptionKind::Events)
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("old Events task paused before lift_turn")
+            .expect("entered channel open");
+        let mut old_done = {
+            let handles = collector.worker_handles.lock().await;
+            match handles.get(&base) {
+                Some(Slot::Removing(res)) => res.done.clone(),
+                _ => panic!("Resync replacement must transition slot to Removing"),
+            }
+        };
+
+        if use_drop {
+            drop(collector);
+            let _ = release_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), old_done.changed()).await;
+        } else {
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut stop = Box::pin(collector.stop());
+            assert!(
+                stop.as_mut().poll(&mut cx).is_pending(),
+                "stop() must drain Removing slot and wait for old Events task"
+            );
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), stop)
+                .await
+                .expect("stop() finished once old Events task exited");
+        }
+
+        assert!(
+            !rt1_new.engine_stalled(),
+            "same-URL Events replacement requiring Resync restart must retire inherited stall (drop={use_drop})"
+        );
+        poll_and_sweep(&rank1_new, &rt1_new);
+        assert_eq!(
+            rank1_new.stall_reason(),
+            None,
+            "fallback polls must not preserve replacement's Wedged veto after Resync restart cancelled (drop={use_drop})"
+        );
+        assert!(
+            rt0.engine_stalled(),
+            "connected carrier rank 0 must keep its Wedged stall (drop={use_drop})"
+        );
+        poll_and_sweep(&rank0, &rt0);
+        assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
+    }
+
+    // Case 2: control — same-URL non-carrier Events replacement returning `Attached` continues
+    // the existing connected reader and preserves connectivity across `stop()`.
+    {
+        let engine = LiveEventsEngine::default();
+        let host = Arc::new(SwapResyncHost::default());
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = KvEventCollector::new(Arc::clone(&host));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let base = "grpc://127.0.0.1:132";
+        let rank0 = engine.rank(base, 0, 2);
+        let rank1_old = engine.rank(base, 1, 2);
+        for w in [&rank0, &rank1_old] {
+            w.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(w)).expect("register");
+        }
+
+        collector
+            .on_worker_added(&rank0, SubscriptionKind::Events)
+            .await;
+        collector
+            .on_worker_added(&rank1_old, SubscriptionKind::Events)
+            .await;
+        wait_until("initial Events stream subscribed", || {
+            engine.opened_count() >= 1
+        })
+        .await;
+        engine.send_load(0, stalled_load.clone());
+        engine.send_load(1, stalled_load.clone());
+        let rt0 = rank0.runtime_state().expect("rt0");
+        let rt1_old = rank1_old.runtime_state().expect("rt1_old");
+        wait_until("carrier and rank 1 connected", || {
+            monitor.flush_pushed_for_test();
+            rt0.engine_stalled() && rt1_old.engine_stalled()
+        })
+        .await;
+
+        let rank1_new = engine.rank(base, 1, 2);
+        rank1_new.set_status(WorkerStatus::Ready);
+        registry.remove_by_url(rank1_old.url());
+        registry
+            .register(Arc::clone(&rank1_new))
+            .expect("register replacement");
+        monitor.apply_pushed_load(&rank1_new, 1, &stalled_load, Instant::now());
+        monitor.flush_pushed_for_test();
+        let rt1_new = rank1_new.runtime_state().expect("rt1_new");
+
+        collector
+            .on_worker_added(&rank1_new, SubscriptionKind::Events)
+            .await;
+        assert!(
+            matches!(
+                collector.worker_handles.lock().await.get(base),
+                Some(Slot::Active(_))
+            ),
+            "Attached replacement must keep existing Events reader Active"
+        );
+        assert_eq!(engine.opened_count(), 1);
+
+        collector.stop().await;
+        assert!(
+            rt1_new.engine_stalled(),
+            "in-place Attached replacement on a connected Events reader must keep its stall across stop()"
+        );
+        poll_and_sweep(&rank1_new, &rt1_new);
+        assert_eq!(rank1_new.stall_reason(), Some(StallReason::Wedged));
+        assert!(rt0.engine_stalled());
+        poll_and_sweep(&rank0, &rt0);
+        assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
     }
 }

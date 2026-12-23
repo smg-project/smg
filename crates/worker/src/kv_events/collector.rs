@@ -848,12 +848,10 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
             }
             retire_on_drop.worker = None;
+            let replaced_connected = replaced
+                .as_ref()
+                .is_some_and(|old| swap && old.connected.load(Ordering::SeqCst));
             if let Some(old) = replaced {
-                if swap && old.connected.load(Ordering::SeqCst) {
-                    if let Some(cur) = handles.member(&key, &url) {
-                        cur.connected.store(true, Ordering::SeqCst);
-                    }
-                }
                 Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
             }
             if let Some((roster, active_kind, carrier_rt, streamless)) = roster {
@@ -893,6 +891,11 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     hook();
                 }
                 if !restart && Arc::strong_count(&roster) > 1 {
+                    if replaced_connected {
+                        if let Some(cur) = handles.member(&key, &url) {
+                            cur.connected.store(true, Ordering::SeqCst);
+                        }
+                    }
                     if streamless {
                         liveness::retire_engine_stall(worker, "load stream disabled");
                     }
@@ -1189,6 +1192,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             (Arc::clone(start.avail_lock), Arc::clone(start.has_waiting));
         #[cfg(test)]
         let before_lift_turn = Arc::clone(start.before_lift_turn);
+        handles.reset_connected(key);
         let initial = Self::roster(handles, start, key);
         for member in initial.all() {
             handles.clear_retrying_gen(member);
@@ -10485,6 +10489,7 @@ mod tests {
             let loads_id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
             let loads_roster =
                 Arc::new(ArcSwap::from_pointee(EngineRoster::from_workers([&rank0])));
+            let loads_roster_obs = Arc::clone(&loads_roster);
             let loads_roster_weak = Arc::downgrade(&loads_roster);
             let loads_key_task = shared.clone();
             let collector_task = Arc::clone(&collector);
@@ -10544,6 +10549,7 @@ mod tests {
                 rank0,
                 rank1,
                 rank2,
+                loads_roster_obs,
                 loads_entered_rx,
                 loads_release_tx,
             )
@@ -10562,6 +10568,7 @@ mod tests {
                 rank0,
                 rank1,
                 rank2,
+                loads_roster_obs,
                 loads_entered_rx,
                 loads_release_tx,
             ) = setup_shared("grpc://127.0.0.1:112").await;
@@ -10571,6 +10578,7 @@ mod tests {
             collector
                 .reconcile_worker(&rank2, |_| Some(SubscriptionKind::Loads))
                 .await;
+            loads_roster_obs.load().mark_connected();
             monitor.apply_pushed_load(&rank1, 1, &stalled_load, Instant::now());
             monitor.apply_pushed_load(&rank2, 2, &stalled_load, Instant::now());
             monitor.flush_pushed_for_test();
@@ -10625,6 +10633,18 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), rank0_switch)
                 .await
                 .expect("rank0 switch finished");
+            assert!(
+                rt1.engine_stalled() && rank1.stall_reason() == Some(StallReason::Wedged),
+                "rank1 without a retrying waiter must keep its connected reservation's Wedged veto after stop()"
+            );
+            liveness::on_load_poll(&rank1, Some(&rt1), 0);
+            liveness::sweep_with(
+                &rank1,
+                Duration::from_secs(60),
+                Duration::ZERO,
+                Duration::from_secs(60),
+            );
+            assert_eq!(rank1.stall_reason(), Some(StallReason::Wedged));
         }
 
         // 2. Cancelled retrying waiter followed by Removal lift + respawned connected active stream
@@ -10638,6 +10658,7 @@ mod tests {
                 rank0,
                 _rank1,
                 rank2,
+                _loads_roster_obs,
                 loads_entered_rx,
                 loads_release_tx,
             ) = setup_shared("grpc://127.0.0.1:113").await;
@@ -10700,12 +10721,14 @@ mod tests {
                 rank0,
                 _rank1,
                 rank2,
+                loads_roster_obs,
                 loads_entered_rx,
                 loads_release_tx,
             ) = setup_shared("grpc://127.0.0.1:114").await;
             collector
                 .reconcile_worker(&rank2, |_| Some(SubscriptionKind::Loads))
                 .await;
+            loads_roster_obs.load().mark_connected();
             monitor.apply_pushed_load(&rank2, 2, &stalled_load, Instant::now());
             monitor.flush_pushed_for_test();
             let rt2 = rank2.runtime_state().expect("rt2");

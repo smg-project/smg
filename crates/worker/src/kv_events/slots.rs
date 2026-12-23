@@ -28,7 +28,8 @@ pub(super) struct Member {
     pub runtime: Option<Weak<WorkerRuntime>>,
     pub unavailable: Option<metrics::Gauge>,
     pub live: DeliveryGate,
-    /// Set once a stream connects or delivers a load record to this membership.
+    /// Set once the current slot task connects or delivers a load record to this membership;
+    /// replaced with a fresh flag whenever a new task spawns for the slot.
     pub connected: Arc<AtomicBool>,
     pub model_id: String,
     pub kind: SubscriptionKind,
@@ -373,6 +374,14 @@ impl<T> Slots<T> {
 
     pub(super) fn member(&self, key: &str, url: &str) -> Option<&Member> {
         self.engines.get(key)?.members.get(url)
+    }
+
+    pub(super) fn reset_connected(&mut self, key: &str) {
+        if let Some(slot) = self.engines.get_mut(key) {
+            for member in slot.members.values_mut() {
+                member.connected = Arc::new(AtomicBool::new(false));
+            }
+        }
     }
 
     pub(super) fn refuse(&mut self, key: &str, url: &str) {
