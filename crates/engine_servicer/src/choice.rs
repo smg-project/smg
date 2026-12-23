@@ -55,6 +55,8 @@ pub(crate) trait Shape: Send + Unpin {
     type State: WireState;
     type Response: Send + 'static;
 
+    fn record_output(&mut self, _engine: &mut Self::Engine, _item: &vllm::GenerateResponse) {}
+
     fn convert(
         &self,
         request_id: &str,
@@ -124,6 +126,9 @@ impl<S: Shape> Plain<S> {
             .and_then(EngineChoice::take_prefill_sample)
         {
             loads.prefill_computed(self.load.rank(), tokens, start, end);
+        }
+        if let Some(engine) = self.inner.as_mut() {
+            self.shape.record_output(engine, item);
         }
         match item.response.as_ref() {
             Some(vllm::generate_response::Response::Chunk(chunk)) => {
@@ -236,6 +241,7 @@ where
             return None;
         }
         let complete = inner.complete_with_matched_stop(matched);
+        self.shape.record_output(inner, &complete);
         self.metrics.string_stop();
         Some(complete)
     }

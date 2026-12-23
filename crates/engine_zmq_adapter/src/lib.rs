@@ -63,5 +63,7 @@ pub use tokenspeed::{
     PositionRule, RuleFamily, TokenSpeedCacheSession, TokenSpeedGenerateStream,
 };
 pub use trtllm::{to_trtllm_response, TrtllmGenerateStream};
-pub use vllm::{structured_outputs_backend_from_config, ProcessedMedia, VllmGenerateStream};
+pub use vllm::{
+    structured_outputs_backend_from_config, ProcessedMedia, VllmEngineTiming, VllmGenerateStream,
+};
 pub use vllm_cache_salt::validate_cache_salt;

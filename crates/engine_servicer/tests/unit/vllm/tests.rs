@@ -650,6 +650,7 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
         .await
         .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
+    assert!(server.state.trace.get().is_none());
 
     let after = client
         .health_check(vllm::HealthCheckRequest::default())
@@ -1273,8 +1274,11 @@ async fn kv_transfer_params_pass_through_both_ways() {
 
 #[tokio::test]
 async fn trace_context_metadata_reaches_the_engine_request() {
+    use opentelemetry::{trace::SpanId, Value};
+
     const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     let mut h = harness(model_info(), None).await;
+    let exporter = Trace::capture(&h.server.state.trace);
     let mut request = tonic::Request::new(generate_request("tr1", false, Vec::new()));
     request
         .metadata_mut()
@@ -1329,6 +1333,27 @@ async fn trace_context_metadata_reaches_the_engine_request() {
         .unwrap();
     assert!(stream.message().bounded().await.unwrap().is_some());
     assert!(stream.message().bounded().await.unwrap().is_none());
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 2);
+    let trace_id = spans[0].span_context.trace_id();
+    let parent = spans[0].parent_span_id;
+    let flags = spans[0].span_context.trace_flags();
+    assert!(spans[0].parent_span_is_remote);
+    assert_eq!(format!("00-{trace_id}-{parent}-{flags:02x}"), TRACEPARENT);
+    assert_eq!(spans[1].parent_span_id, SpanId::INVALID);
+    assert_ne!(spans[1].span_context.trace_id(), trace_id);
+    for (span, id) in spans.iter().zip(["tr1", "tr2"]) {
+        assert_eq!(span.name, "llm_request");
+        let attrs = &span.attributes;
+        let attr = |key: &str| &attrs.iter().find(|a| a.key.as_str() == key).unwrap().value;
+        assert_eq!(attr("gen_ai.request.id").as_str(), id);
+        assert_eq!(attr("gen_ai.usage.prompt_tokens"), &Value::I64(3));
+        assert_eq!(attr("gen_ai.usage.completion_tokens"), &Value::I64(1));
+        let ttft = attr("gen_ai.latency.time_to_first_token");
+        let e2e = attr("gen_ai.latency.e2e");
+        assert!(matches!((ttft, e2e), (Value::F64(t), Value::F64(e)) if *t >= 0.0 && t <= e));
+    }
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -5177,9 +5202,12 @@ async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
 
 #[tokio::test]
 async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
+    use opentelemetry::trace::{Span, Tracer};
+
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
-    let config = config(dir.path(), &handshake, model_info());
+    let mut config = config(dir.path(), &handshake, model_info());
+    config.model.otlp_traces_endpoint = Some("127.0.0.1:1".into());
     let server = VllmServicerServer::start(config).unwrap();
     let endpoint = handshake.trim_start_matches("ipc://").to_string();
     wait_until(|| fs::metadata(&endpoint).is_ok()).await;
@@ -5188,7 +5216,10 @@ async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
         "the link is still waiting for the engine"
     );
 
+    let tracer = &server.state.trace.get().unwrap().tracer;
+    assert!(tracer.start("before").span_context().is_valid());
     server.stop(Duration::from_secs(5)).unwrap();
+    assert!(!tracer.start("after").span_context().is_valid());
     assert!(
         fs::metadata(&endpoint).is_err(),
         "the handshake endpoint file outlived stop"

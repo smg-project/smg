@@ -12,6 +12,9 @@ engine-zmq-client.workspace = true
 smg-grpc-client.workspace = true
 llm-tokenizer.workspace = true
 openai-protocol.workspace = true
+opentelemetry = { version = "0.32", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "reqwest-blocking-client"] }
 # The `/metrics` endpoint: the gateway's recorder and exposition, on this
 # crate's own recorder instance.
 metrics = "0.24.6"
@@ -53,6 +56,7 @@ engine-zmq-client = { workspace = true, features = ["mock-engine"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 # The normalized KV-event streams' round trip into the gateway's reference index.
 kv-index.workspace = true
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["testing"] }
 # The engines' KV-event wire shapes, built in code for the normalizer tests.
 rmpv.workspace = true
 portpicker = "0.1"

@@ -2024,11 +2024,8 @@ async fn the_engines_validation_error_fails_the_request_as_the_callers_error() {
 }
 
 #[tokio::test]
-async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
-    use engine_zmq_client::protocol::vllm::{
-        output::{EngineCoreEvent, EngineCoreEventType},
-        stats::PrefillStats,
-    };
+async fn engine_timing_survives_prefill_sample_filtering_and_preemption() {
+    use engine_zmq_client::protocol::vllm::{output::EngineCoreEvent, stats::PrefillStats};
     let (client, _engine, _dir) = connected_pair(RuntimeType::Vllm).await;
     for (index, (scheduled, preempted, finish, expected)) in [
         (true, false, None, Some((2, 10.0, 12.0))),
@@ -2057,18 +2054,14 @@ async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
         };
         let mut streams = client.generate_vllm_streams(request).await.unwrap();
         let stream = &mut streams[0];
-        let mut events = vec![];
+        let event = |r#type, timestamp| EngineCoreEvent { r#type, timestamp };
+        let mut events = vec![event(EngineCoreEventType::Queued, 9.0)];
         if scheduled {
-            events.push(EngineCoreEvent {
-                r#type: EngineCoreEventType::Scheduled,
-                timestamp: 10.0,
-            });
+            events.push(event(EngineCoreEventType::Scheduled, 10.0));
         }
         if preempted {
-            events.push(EngineCoreEvent {
-                r#type: EngineCoreEventType::Preempted,
-                timestamp: 11.0,
-            });
+            events.push(event(EngineCoreEventType::Preempted, 11.0));
+            events.push(event(EngineCoreEventType::Scheduled, 11.5));
         }
         let response = stream.map_output(EngineCoreOutput {
             events: Some(events),
@@ -2080,7 +2073,6 @@ async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
                 num_computed_tokens: 2,
                 ..Default::default()
             }),
-            new_token_ids: vec![10],
             ..Default::default()
         });
         assert_eq!(
@@ -2089,17 +2081,33 @@ async fn prefill_samples_require_timing_and_skip_preemption_and_errors() {
         );
         assert_eq!(stream.take_prefill_sample(), expected);
         assert_eq!(stream.take_prefill_sample(), None);
+        assert_eq!(stream.timing().queued, Some(9.0));
+        assert_eq!(stream.timing().scheduled, scheduled.then_some(10.0));
+        assert_eq!(stream.timing().first_token, None);
         if finish.is_some() {
             continue;
         }
+        // A missing timestamp on the first token stays missing even after the next batch.
+        let first = scheduled.then_some(12.5);
+        stream
+            .map_output(EngineCoreOutput {
+                batch_timestamp: first,
+                new_token_ids: vec![10],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(stream.timing().last_token, first);
         stream
             .map_output(EngineCoreOutput {
                 batch_timestamp: Some(13.0),
                 new_token_ids: vec![11],
+                finish_reason: Some(EngineCoreFinishReason::Stop),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(stream.take_prefill_sample(), None);
+        assert_eq!(stream.timing().first_token, first);
+        assert_eq!(stream.timing().last_token, Some(13.0));
     }
 }
 
