@@ -596,7 +596,7 @@ fn string_tree_match_and_insert_apis_promote_older_leaf_past_eviction() {
     let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
     let tenant: TenantId = Arc::from("tenant1");
 
-    // match_and_insert_with returning None uses the same sampled touch path.
+    // match_and_insert_with returning None delegates stamping to `finish_match`.
     let tree = Tree::new();
     tree.insert_text("alpha_leaf", "tenant1");
     let one_leaf = tree.total_char_size();

@@ -1,13 +1,5 @@
 use super::*;
 
-struct SetDoneOnDrop<'a>(&'a AtomicBool);
-
-impl Drop for SetDoneOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 struct ResetRetryOverrideOnDrop;
 
 impl Drop for ResetRetryOverrideOnDrop {
@@ -66,10 +58,10 @@ fn path_from_root_status_retries_past_self_similar_first_char_split() {
     let done = AtomicBool::new(false);
 
     let status = thread::scope(|scope| {
-        let _scope_done = SetDoneOnDrop(&done);
+        let _scope_done = SetOnDrop(&done);
         let mut entry = tree.root.children.get_mut(&'a').unwrap();
         let worker = scope.spawn(|| {
-            let _worker_done = SetDoneOnDrop(&done);
+            let _worker_done = SetOnDrop(&done);
             path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch)
         });
 
@@ -82,6 +74,7 @@ fn path_from_root_status_retries_past_self_similar_first_char_split() {
             children: new_children_map(),
             text: RwLock::new(NodeText::new("a_")),
             tenant_last_access_time: new_tenant_map(),
+            oversized_epochs: RwLock::new(None),
             parent: RwLock::new(Some(Arc::downgrade(&tree.root))),
             parent_ptr: AtomicUsize::new(Arc::as_ptr(&tree.root) as usize),
             last_tenant: RwLock::new(None),
@@ -112,10 +105,10 @@ fn path_from_root_status_retries_when_merge_starts_mid_lookup() {
     let done = AtomicBool::new(false);
 
     let status = thread::scope(|scope| {
-        let _scope_done = SetDoneOnDrop(&done);
+        let _scope_done = SetOnDrop(&done);
         let parent_guard = leaf.parent.write();
         let worker = scope.spawn(|| {
-            let _worker_done = SetDoneOnDrop(&done);
+            let _worker_done = SetOnDrop(&done);
             let _reset_override = ResetRetryOverrideOnDrop;
             PATH_LOOKUP_RETRY_OVERRIDE.with(|cell| cell.set(Some(1)));
             path_from_root_status(&tree.root, &leaf, &tree.active_merges, &tree.merge_epoch)
@@ -163,16 +156,21 @@ fn entries_iter_rejects_detached_branch_when_merge_completes_mid_step() {
         let done = AtomicBool::new(false);
 
         let next_entry = thread::scope(|scope| {
-            let _scope_done = SetDoneOnDrop(&done);
+            let _scope_done = SetOnDrop(&done);
             let text_guard = p_leaf.text.write();
             let worker = scope.spawn(|| {
-                let _worker_done = SetDoneOnDrop(&done);
+                let _worker_done = SetOnDrop(&done);
                 iter.next()
             });
 
-            while Arc::weak_count(&x_leaf) == x_refs && !done.load(Ordering::Acquire) {
-                thread::yield_now();
-            }
+            assert!(
+                wait_until(|| Arc::weak_count(&x_leaf) > x_refs || done.load(Ordering::Acquire)),
+                "iterator did not queue weak child reference for 'x'"
+            );
+            assert!(
+                !done.load(Ordering::Acquire),
+                "iterator completed before blocking on 'p' text lock"
+            );
             for _ in 0..64 {
                 thread::yield_now();
             }
@@ -210,10 +208,10 @@ fn entries_iter_invalidates_pushed_frame_epoch_when_merge_completes_mid_step() {
     let done = AtomicBool::new(false);
 
     let (next_entry, epoch_after) = thread::scope(|scope| {
-        let _scope_done = SetDoneOnDrop(&done);
+        let _scope_done = SetOnDrop(&done);
         let parent_guard = aa.parent.write();
         let worker = scope.spawn(|| {
-            let _worker_done = SetDoneOnDrop(&done);
+            let _worker_done = SetOnDrop(&done);
             iter.next()
         });
 
