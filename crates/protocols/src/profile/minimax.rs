@@ -79,16 +79,6 @@ pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
     hoist_roots(req, root_count);
 }
 
-/// The vendor's API ends every stream with a usage chunk; an explicit opt-out stays.
-pub(super) fn apply_defaults(req: &mut ChatCompletionRequest) {
-    if req.stream {
-        req.stream_options
-            .get_or_insert_default()
-            .include_usage
-            .get_or_insert(true);
-    }
-}
-
 fn is_root(msg: &ChatMessage) -> bool {
     matches!(msg, ChatMessage::Root { .. })
 }

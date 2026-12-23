@@ -42,23 +42,23 @@
 //! own hashes key its lane map.
 //!
 //! The index assumes one engine hash per worker per (parent, content) position. A second name
-//! for a position the worker holds (a twin) is filed onto that position and counted, not stored
-//! twice: the worker still scores the position, but once the first name is removed the position
-//! goes with it while the second name is still in the lane map, and a store under that name cuts
-//! the run at the parent and goes on after it (`store_in_run`). The reference indexer keeps a
-//! position until its last name goes, so under twins the index holds at most what the reference
-//! holds and never scores a worker above it (the exactness suite's twins test). The normalizer
-//! guarantees one name per position for vLLM, whose hash is the chain hash, so the count stays
-//! zero in the gateway. A lane-map slot carries its key, so a probe is settled in the map with
-//! no read into the index per block.
+//! (twin) for a held position is filed onto it and switches the worker's lane map to per-key run
+//! generations until the map drains or is cleared: removing the first name drops the position
+//! while the twin remains, so a store under that twin cuts the run while its generation matches,
+//! and once the run dies or its id is reused, `is_held` is false, stores return
+//! `ParentBlockNotFound`, and removals ignore the reused run. The reference keeps a block until
+//! its last name goes, so under twins the index never scores above it (the exactness twins test).
+//! The normalizer keeps one name per position for vLLM, so the count stays zero in the gateway.
+//! A lane-map slot carries its key, so a probe settles in the map with no index read per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
-//! one header word if the pair fits a chunk, else two: 16 bytes/block full, about
-//! 22 at runs a dozen blocks long; plus a 48-byte run header, the coverage words and a child
-//! table per branching run, against a 12-byte compact (16-byte wide) lane-map slot per held block.
-//! The arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once
-//! taken: `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
+//! one header word if the pair fits a chunk, else two: 16 bytes/block full, about 22 at runs a
+//! dozen blocks long; plus a 48-byte run header, coverage words and a child table per branching
+//! run, against a 12-byte compact (16-byte wide) lane-map slot per held block (plus a 17-byte
+//! `HashMap` bucket, ~20-40 bytes/block by load, once a twin turns on generation tracking). The
+//! arena takes whole 8 MiB chunks from the process allocator and keeps every chunk once taken:
+//! `arena_chunk_bytes` moves in chunk steps, `arena_bytes` with the blocks.
 //!
 //! Limits: an allocation never crosses an arena chunk, so a run's child table and each hash
 //! array fit one chunk. The largest table is 2^18 slots (the next doubling asks two words more
@@ -380,6 +380,8 @@ struct Removal {
     generation: Option<u32>,
     offsets: Vec<u32>,
 }
+
+type RemovalState = (Vec<Removal>, FreedRuns, Vec<(u32, u32)>);
 
 impl ChainIndex {
     /// An index for up to 256 workers.
@@ -1248,7 +1250,7 @@ impl ChainIndex {
                     return Err(ApplyError::WorkerNotTracked);
                 }
                 match map.get_tracked(hash) {
-                    Some(tracked) => Some((hash, tracked)),
+                    Some(at) => Some((hash, at)),
                     None => return Err(ApplyError::ParentBlockNotFound),
                 }
             }
@@ -1292,20 +1294,13 @@ impl ChainIndex {
     }
 
     #[inline]
-    fn placement<'b>(
-        &self,
-        p: &Placed,
-        blocks: &'b [StoredBlock],
-    ) -> (BlockRef, &'b [StoredBlock]) {
+    fn placement<'b>(&self, p: &Placed, b: &'b [StoredBlock]) -> (BlockRef, &'b [StoredBlock]) {
         if p.conflicts != 0 {
             self.engine_conflicts
                 .fetch_add(p.conflicts, Ordering::Relaxed);
         }
         let (run, offset) = (p.run, p.offset);
-        (
-            BlockRef { run, offset },
-            &blocks[p.start..p.start + p.count],
-        )
+        (BlockRef { run, offset }, &b[p.start..p.start + p.count])
     }
 
     /// An unmoved block's new place is on the forwarding chain from its old one; comparing the two
@@ -1321,12 +1316,9 @@ impl ChainIndex {
             return self.write_placements_tracked(worker, blocks, pending, map, Vec::new());
         }
         let mut moved: Vec<BlockRef> = Vec::new();
-        let pending = if pending.iter().any(|placed| placed.held != 0) {
-            if let Some((idx, tracked)) =
-                self.write_held_placements(blocks, pending, map, &mut moved)
-            {
-                let rest = &pending[idx + 1..];
-                return self.write_placements_tracked(worker, blocks, rest, map, tracked);
+        let pending = if pending.iter().any(|p| p.held != 0) {
+            if let Some((idx, t)) = self.write_held_placements(blocks, pending, map, &mut moved) {
+                return self.write_placements_tracked(worker, blocks, &pending[idx + 1..], map, t);
             }
             &[][..]
         } else {
@@ -1362,7 +1354,23 @@ impl ChainIndex {
         false
     }
 
-    #[cold]
+    #[inline]
+    fn insert_untracked(
+        &self,
+        range: &[StoredBlock],
+        first: BlockRef,
+        map: &mut ChainBlockMap,
+        moved: &mut Vec<BlockRef>,
+    ) -> bool {
+        let prev = moved.len();
+        map.insert_run(range.iter().map(|s| s.seq_hash), first, |old, new| {
+            if !self.forwards_to(TrackedRef(old, None), TrackedRef(new, None)) {
+                moved.push(old);
+            }
+        });
+        moved.len() != prev
+    }
+
     fn write_held_placements(
         &self,
         blocks: &[StoredBlock],
@@ -1372,29 +1380,17 @@ impl ChainIndex {
     ) -> Option<(usize, Vec<(BlockRef, u32)>)> {
         for (idx, placed) in pending.iter().enumerate() {
             let (first, range) = self.placement(placed, blocks);
-            let mut twinned = false;
-            map.insert_run_checked(
-                range.iter().map(|stored| stored.seq_hash),
-                first,
-                |index, old, new| {
-                    if let Some(old) = old {
-                        if self.forwards_to(TrackedRef(old, None), TrackedRef(new, None)) {
-                            return;
-                        }
-                        moved.push(old);
-                    }
-                    if index < placed.held {
-                        twinned = true;
-                    }
-                },
-            );
+            let (held, before) = (placed.held, map.len());
+            let moved_held = held != 0 && self.insert_untracked(&range[..held], first, map, moved);
+            let twinned = moved_held || map.len() != before;
+            if !range[held..].is_empty() {
+                let (run, offset) = (first.run, first.offset + held as u32);
+                self.insert_untracked(&range[held..], BlockRef { run, offset }, map, moved);
+            }
             if twinned {
                 map.track_generations(|run| self.slab.run(run).generation());
-                let tracked = std::mem::take(moved)
-                    .into_iter()
-                    .map(|at| (at, self.slab.run(at.run).generation()))
-                    .collect();
-                return Some((idx, tracked));
+                let gen_of = |at: BlockRef| (at, self.slab.run(at.run).generation());
+                return Some((idx, std::mem::take(moved).into_iter().map(gen_of).collect()));
             }
         }
         None
@@ -1409,20 +1405,17 @@ impl ChainIndex {
         map: &mut ChainBlockMap,
         mut moved: Vec<(BlockRef, u32)>,
     ) -> bool {
+        let tracked = |(at, g)| TrackedRef(at, Some(g));
         for placed in pending {
             let (first, range) = self.placement(placed, blocks);
             let generation = self.slab.run(placed.run).generation();
             map.insert_run_tracked(
-                range.iter().map(|stored| stored.seq_hash),
+                range.iter().map(|s| s.seq_hash),
                 first,
                 generation,
-                |old, new| {
-                    let (a, b) = (
-                        TrackedRef(old.0, Some(old.1)),
-                        TrackedRef(new.0, Some(new.1)),
-                    );
-                    if !self.forwards_to(a, b) {
-                        moved.push(old);
+                |o, n| {
+                    if !self.forwards_to(tracked(o), tracked(n)) {
+                        moved.push(o);
                     }
                 },
             );
@@ -1962,21 +1955,16 @@ impl ChainIndex {
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
     pub fn apply_removed(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
         if map.is_tracked() {
-            self.apply_removed_tracked(worker, hashes, map);
+            let mut refs: Vec<(BlockRef, u32)> = Vec::with_capacity(hashes.len());
+            map.remove_all_tracked(hashes, |at, generation| refs.push((at, generation)));
+            if self.apply_removals_tracked(worker, refs) {
+                self.apply_cleared(worker, map);
+            }
             return;
         }
         let mut refs: Vec<BlockRef> = Vec::with_capacity(hashes.len());
         map.remove_all(hashes, |at| refs.push(at));
         if self.apply_removals(worker, refs) {
-            self.apply_cleared(worker, map);
-        }
-    }
-
-    #[cold]
-    fn apply_removed_tracked(&self, worker: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
-        let mut refs: Vec<(BlockRef, u32)> = Vec::with_capacity(hashes.len());
-        map.remove_all_tracked(hashes, |at, generation| refs.push((at, generation)));
-        if self.apply_removals_tracked(worker, refs) {
             self.apply_cleared(worker, map);
         }
     }
@@ -1990,8 +1978,7 @@ impl ChainIndex {
         for (at, g) in refs {
             pending.entry((at.run, g)).or_default().push(at.offset);
         }
-        let mut resolved: FxHashMap<(u32, u32), (bool, usize, Vec<u32>)> = FxHashMap::default();
-        let mut forwarded: Vec<Removal> = Vec::new();
+        let (mut resolved, mut forwarded) = (FxHashMap::default(), Vec::new());
         while !pending.is_empty() {
             for (key @ (run_id, expected), mut offsets) in std::mem::take(&mut pending) {
                 if let Some((_, _, prior)) = resolved.remove(&key) {
@@ -2002,8 +1989,7 @@ impl ChainIndex {
                 if expected != run.generation() {
                     continue;
                 }
-                let start = run.start();
-                let forwards = writer.forwards.load(Ordering::Relaxed);
+                let (start, forwards) = (run.start(), writer.forwards.load(Ordering::Relaxed));
                 if forwards != NONE {
                     reforward(&self.arena, forwards, &mut offsets, &mut forwarded);
                 }
@@ -2015,8 +2001,7 @@ impl ChainIndex {
                 };
                 drop(meta);
                 if held != 0 {
-                    let full = covers_prefix(&mut offsets, held);
-                    resolved.insert(key, (full, start, offsets));
+                    resolved.insert(key, (covers_prefix(&mut offsets, held), start, offsets));
                 }
                 for item in forwarded.drain(..) {
                     if let Some(g) = item.generation {
@@ -2027,13 +2012,13 @@ impl ChainIndex {
             }
         }
         let mut groups: Vec<_> = resolved.into_iter().collect();
-        groups.sort_unstable_by_key(|&((run, g), (full, start, _))| {
-            (!full, std::cmp::Reverse((start, run, g)))
-        });
-        let (mut work, mut freed, mut forgot) = (Vec::new(), FreedRuns::Empty, false);
+        groups.sort_unstable_by_key(|&((r, g), (f, s, _))| (!f, std::cmp::Reverse((s, r, g))));
+        let (mut state, mut forgot) = ((Vec::new(), FreedRuns::Empty, Vec::new()), false);
         for ((run_id, g), (_, _, mut offsets)) in groups {
-            let group = (run_id, Some(g));
-            forgot |= self.remove_run_group(worker, group, &mut offsets, &mut work, &mut freed);
+            forgot |= self.remove_run_group(worker, (run_id, Some(g)), &mut offsets, &mut state);
+        }
+        if !state.2.is_empty() {
+            self.drain_capped(state.2);
         }
         forgot
     }
@@ -2042,17 +2027,32 @@ impl ChainIndex {
     fn remove_run_group(
         &self,
         worker: u32,
-        group: (u32, Option<u32>),
+        (run_id, gen_id): (u32, Option<u32>),
         offsets: &mut Vec<u32>,
-        work: &mut Vec<Removal>,
-        freed: &mut FreedRuns,
+        state: &mut RemovalState,
     ) -> bool {
-        let mut forgot = self.remove_from_run(worker, group.0, group.1, offsets, work, freed);
-        self.recycle(freed);
-        if !work.is_empty() {
-            forgot |= self.drain_forwarded(worker, work, freed);
+        let (mut forgot, cap) =
+            self.remove_from_run(worker, run_id, gen_id, offsets, &mut state.0, &mut state.1);
+        state.2.extend(cap);
+        self.recycle(&mut state.1);
+        if !state.0.is_empty() {
+            forgot |= self.drain_forwarded(worker, state);
         }
         forgot
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_capped(&self, capped: Vec<(u32, u32)>) {
+        for (run_id, generation) in capped {
+            let (run, writer) = self.slab.run_and_writer(run_id);
+            let mut meta = writer.meta.lock();
+            if run.generation() == generation {
+                let table = run.partials.load(Ordering::Relaxed);
+                debug_assert!(!meta.dead || table == NONE);
+                self.cap_prefix_holders(run_id, run, &mut meta, table);
+            }
+        }
     }
 
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
@@ -2079,30 +2079,26 @@ impl ChainIndex {
             rest = next;
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
-        let mut work: Vec<Removal> = Vec::new();
-        let mut freed = FreedRuns::Empty;
+        let mut state = (Vec::new(), FreedRuns::Empty, Vec::new());
         let mut forgot = false;
         for &(first, same) in groups.as_slice().iter().rev() {
             offsets.clear();
             offsets.push(first.offset);
             offsets.extend(same.iter().map(|at| at.offset));
-            forgot |= self.remove_run_group(
-                worker,
-                (first.run, None),
-                &mut offsets,
-                &mut work,
-                &mut freed,
-            );
+            forgot |= self.remove_run_group(worker, (first.run, None), &mut offsets, &mut state);
+        }
+        if !state.2.is_empty() {
+            self.drain_capped(state.2);
         }
         forgot
     }
 
     #[cold]
     #[inline(never)]
-    fn drain_forwarded(&self, worker: u32, work: &mut Vec<Removal>, freed: &mut FreedRuns) -> bool {
+    fn drain_forwarded(&self, worker: u32, (work, freed, capped): &mut RemovalState) -> bool {
         let mut forgot = false;
         while let Some(mut removal) = work.pop() {
-            forgot |= self.remove_from_run(
+            let (f, cap) = self.remove_from_run(
                 worker,
                 removal.run,
                 removal.generation,
@@ -2110,6 +2106,8 @@ impl ChainIndex {
                 work,
                 freed,
             );
+            forgot |= f;
+            capped.extend(cap);
             self.recycle(freed);
         }
         forgot
@@ -2123,33 +2121,35 @@ impl ChainIndex {
         offsets: &mut Vec<u32>,
         work: &mut Vec<Removal>,
         freed: &mut FreedRuns,
-    ) -> bool {
+    ) -> (bool, Option<(u32, u32)>) {
         if run_id == GONE {
-            return false;
+            return (false, None);
         }
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let mut meta = writer.meta.lock();
         if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
-            return false;
+            return (false, None);
         }
         let forwards = writer.forwards.load(Ordering::Relaxed);
         if forwards != NONE {
             reforward(&self.arena, forwards, offsets, work);
         }
         if offsets.is_empty() {
-            return false;
+            return (false, None);
         }
         let state = RunState::read(run, coverage);
         let current = self.holding_of(state, worker);
         if current.held(state.len) == 0 {
-            return false;
+            return (false, None);
         }
-        let (forgot, has_holders) =
+        let (forgot, has_holders, live_partials) =
             self.remove_ranges(worker, run_id, state, current, &mut meta, offsets);
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, &mut meta, freed);
         }
-        forgot
+        let cap = (self.arena.table_live(live_partials) > PARTIAL_CAP)
+            .then(|| (run_id, run.generation()));
+        (forgot, cap)
     }
 
     fn remove_ranges(
@@ -2160,7 +2160,7 @@ impl ChainIndex {
         current: Holding,
         meta: &mut RunMeta,
         offsets: &mut [u32],
-    ) -> (bool, bool) {
+    ) -> (bool, bool, u32) {
         offsets.sort_unstable();
         let mut held = current.held(state.len);
         // Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits
@@ -2216,8 +2216,7 @@ impl ChainIndex {
                 break;
             }
         }
-        self.cap_prefix_holders(run_id, state.run, meta, live_partials);
-        (forgot, has_holders)
+        (forgot, has_holders, live_partials)
     }
 
     /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
@@ -2237,11 +2236,11 @@ impl ChainIndex {
         // shadow the live run that reused the id, and a direct visit must not outlive its run.
         let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
         let mut work: Vec<(u32, u32)> = Vec::new();
-        for TrackedRef(at, generation) in map.tracked_places() {
+        for TrackedRef(at, g) in map.tracked_places() {
             if at.run != GONE {
-                let gen_id = generation.unwrap_or_else(|| self.slab.run(at.run).generation());
-                if seen.insert((at.run, gen_id)) {
-                    work.push((at.run, gen_id));
+                let generation = g.unwrap_or_else(|| self.slab.run(at.run).generation());
+                if seen.insert((at.run, generation)) {
+                    work.push((at.run, generation));
                 }
             }
         }
@@ -2431,10 +2430,10 @@ impl ChainIndex {
 
 fn covers_prefix(offsets: &mut [u32], held: usize) -> bool {
     offsets.sort_unstable();
-    offsets
+    let n = offsets
         .iter()
-        .fold(0usize, |n, &o| n + usize::from(o as usize == n))
-        >= held
+        .fold(0, |n, &o| n + usize::from(o as usize == n));
+    n >= held
 }
 
 #[cold]

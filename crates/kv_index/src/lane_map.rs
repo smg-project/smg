@@ -3,7 +3,9 @@
 //!
 //! Parallel `keys: Box<[u64]>` (`0` = vacant; `zero` holds `mixed == 0`) and `vals` packing
 //! `(run, offset)` into `u32` (widening to `BlockRef` past compact bounds), linear probing,
-//! doubling at 3/4 load, backward-shift deletion, and prefetching in batches.
+//! doubling at 3/4 load, backward-shift deletion, and prefetching in batches. On a worker's first
+//! twin, the map adds a `HashMap<SequenceHash, u32>` of run generations (~20-40 B/block) until
+//! drained or cleared; direct `insert`/`remove` panic while entries remain tracked.
 
 use std::collections::HashMap;
 
@@ -84,6 +86,7 @@ pub struct ChainBlockMap {
     /// Drawn once for each map and mixed into every key ([`Self::mixed`]), so the home slot of a
     /// key does not follow from the key alone.
     key_xor: u64,
+    /// Per-key run generations allocated on the first twin; `None` until then and cleared when empty.
     gens: Option<Box<Gens>>,
 }
 
@@ -263,6 +266,11 @@ impl ChainBlockMap {
     }
 
     /// Insert or replace; the previous location when the key was present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if generation tracking is active (after a twin store) and entries remain; draining
+    /// all keys or clearing the map resets tracking.
     #[inline]
     pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
         assert!(!self.is_tracked(), "cannot mutate generation-tracked map");
@@ -313,6 +321,11 @@ impl ChainBlockMap {
     }
 
     /// Remove `key`; its location when it was present.
+    ///
+    /// # Panics
+    ///
+    /// Panics if generation tracking is active (after a twin store) and entries remain; draining
+    /// all keys or clearing the map resets tracking.
     #[inline]
     pub fn remove(&mut self, key: SequenceHash) -> Option<BlockRef> {
         assert!(!self.is_tracked(), "cannot mutate generation-tracked map");
@@ -322,7 +335,9 @@ impl ChainBlockMap {
     #[inline]
     pub(crate) fn remove_tracked(&mut self, key: SequenceHash) {
         self.remove_slot(key);
-        if let Some(gens) = &mut self.gens {
+        if self.len == 0 {
+            self.gens = None;
+        } else if let Some(gens) = &mut self.gens {
             gens.remove(&key);
         }
     }
@@ -417,6 +432,9 @@ impl ChainBlockMap {
                 }
             }
         }
+        if self.len == 0 {
+            self.gens = None;
+        }
     }
 
     #[inline(always)]
@@ -483,45 +501,23 @@ impl ChainBlockMap {
     }
 
     #[cold]
-    pub(crate) fn insert_run_checked(
-        &mut self,
-        keys: impl ExactSizeIterator<Item = SequenceHash>,
-        first: BlockRef,
-        mut on_placed: impl FnMut(usize, Option<BlockRef>, BlockRef),
-    ) {
-        for (i, key) in keys.enumerate() {
-            let (run, offset) = (first.run, first.offset + i as u32);
-            let at = BlockRef { run, offset };
-            let old = self.insert_slot(key, at);
-            if old != Some(at) {
-                on_placed(i, old, at);
-            }
-        }
-    }
-
-    #[cold]
     pub(crate) fn insert_run_tracked(
         &mut self,
         keys: impl ExactSizeIterator<Item = SequenceHash>,
         first: BlockRef,
-        generation: u32,
+        gen_id: u32,
         mut on_moved: impl FnMut((BlockRef, u32), (BlockRef, u32)),
     ) {
         debug_assert!(self.gens.is_some());
         for (i, key) in keys.enumerate() {
             let (run, offset) = (first.run, first.offset + i as u32);
             let at = BlockRef { run, offset };
-            let old_gen = self
-                .gens
-                .as_deref_mut()
-                .and_then(|g| g.insert(key, generation));
-            let next = (at, generation);
-            if let Some(old) = self
-                .insert_slot(key, at)
-                .zip(old_gen)
-                .filter(|&o| o != next)
-            {
-                on_moved(old, next);
+            let old_gen = self.gens.as_deref_mut().and_then(|g| g.insert(key, gen_id));
+            let next = (at, gen_id);
+            if let Some(old) = self.insert_slot(key, at).zip(old_gen) {
+                if old != next {
+                    on_moved(old, next);
+                }
             }
         }
     }
