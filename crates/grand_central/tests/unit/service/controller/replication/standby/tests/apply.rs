@@ -832,4 +832,25 @@ fn delta_base_mismatch_logs_installed_and_claimed_seqs_without_version_skew_mess
         !why.contains("this build does not follow that leader"),
         "base_seq drift must not log version-skew wording: {why}"
     );
+
+    let no_base = Ended::delta_base(0, 9, false);
+    assert_eq!(no_base.next, Next::Wait);
+    assert!(!no_base.applied);
+    let no_base_why = no_base.why.expect("reason when no live base is installed");
+    assert!(
+        no_base_why.contains("base_seq 9"),
+        "missing claimed seq: {no_base_why}"
+    );
+    assert!(
+        no_base_why.contains("no usable live delta base"),
+        "installed == 0 must render missing live delta base: {no_base_why}"
+    );
+    assert!(
+        !no_base_why.contains("seq 0"),
+        "installed == 0 must not print sentinel seq 0: {no_base_why}"
+    );
+    assert!(
+        !no_base_why.contains("this build does not follow that leader"),
+        "base_seq drift must not log version-skew wording: {no_base_why}"
+    );
 }

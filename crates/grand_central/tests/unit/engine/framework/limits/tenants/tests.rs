@@ -72,6 +72,30 @@ impl<const N: usize> Tenants<N> {
     pub(in crate::engine::framework::limits) fn dirty_is_reset(&self) -> bool {
         self.shards[0].0.lock().dirty.is_none()
     }
+
+    pub(in crate::engine::framework::limits) fn set_over_bound(&self, key: u64, at: Option<u64>) {
+        let mut shard = self.shard(key).0.lock();
+        if let Some(refilled_at) = at {
+            assert!(
+                shard
+                    .counters
+                    .insert(
+                        key,
+                        Counter {
+                            spent: [1.0; N],
+                            refilled_at,
+                        },
+                    )
+                    .is_none(),
+                "over-bound test key must be distinct from active tenants"
+            );
+        } else {
+            assert!(
+                shard.counters.remove(&key).is_some(),
+                "over-bound test key must be present when cleared"
+            );
+        }
+    }
 }
 
 /// The three unused per-kind sums fit in the plain shard's cache line.

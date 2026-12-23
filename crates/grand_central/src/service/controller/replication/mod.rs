@@ -34,7 +34,7 @@ use tracing::{info, warn};
 
 use self::{
     election::LeasePlace,
-    rate_limits::{Miss, Pages, Samples},
+    rate_limits::{table_changed, Miss, Pages, Samples},
 };
 use super::{
     floor::{unbelieved, Floors, Told, FLOORS_SPENT_MAX, FLOOR_REACH},
@@ -1047,12 +1047,12 @@ impl Feed {
         Step::Idle
     }
 
-    fn unsampled(&mut self, status: Status, now: Instant) -> Step {
+    fn unsampled(&mut self, status: Status, now: Instant, delay: Duration) -> Step {
         let ends = self.beat + UNSAMPLED;
         if now >= ends {
             return Step::Close(status);
         }
-        let again = (now + BEAT).min(ends);
+        let again = (now + delay).min(ends);
         self.sample_again_at = Some(again);
         self.idle_until(again)
     }
@@ -1252,7 +1252,7 @@ impl Feed {
                     (heartbeat, clock())
                 }
                 Err(status) if status.code() == Code::Unavailable => {
-                    return self.unsampled(status, clock());
+                    return self.unsampled(status, clock(), BEAT);
                 }
                 Err(status) => return Step::Close(status),
             }
@@ -1358,7 +1358,9 @@ impl Feed {
         let copies = samples.as_deref().map(|s| (s, clock(), &*world, d));
         let (events, last) = match fitting(first, head, &self.entries, bound, documents, copies) {
             Ok(fit) => fit,
-            Err(Miss::TableChanged) => return self.idle_until(now + RECHECK),
+            Err(Miss::TableChanged) => {
+                return self.unsampled(table_changed(), clock(), RECHECK);
+            }
             Err(Miss::Superseded) => return self.resync(Why::Superseded, now),
         };
         if let (Some(set), Some(documents)) = (&samples, documents) {

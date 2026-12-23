@@ -655,92 +655,89 @@ fn fallback_full_copy_preserves_dirty_marks_and_converges_with_delta_peer() {
     }
 }
 
-fn race_full_walk<T: Send>(
-    store: &MemoryStore,
-    at: Instant,
-    newcomer: u64,
-    work: impl FnOnce(&sync_mpsc::Sender<()>) -> T + Send,
-) -> T {
-    let world = store.snapshot();
-    let limit0 = world
-        .spec()
-        .engine()
-        .admitted()
-        .expect("admitted")
-        .rate_limits()
-        .next()
-        .expect("tenant limit")
-        .2;
-    let (entered_tx, entered_rx) = sync_mpsc::channel();
-    let at_micros = world.front().clock().micros(at);
-    thread::scope(|scope| {
-        let hold2 = limit0.hold_plain_shard(2);
-        let runner = scope.spawn(move || work(&entered_tx));
-        entered_rx.recv().expect("entered full walk");
-        let wait_start = Instant::now();
-        while !limit0.plain_shard_is_locked(1) && wait_start.elapsed() < Duration::from_millis(50) {
-            assert!(!runner.is_finished(), "walk finished before shard 2");
-            thread::yield_now();
-        }
-        let sweep = scope.spawn(|| limit0.sweep(at_micros));
-        while limit0.plain_places() != TENANTS - 1 {
-            assert!(!sweep.is_finished(), "sweep did not evict expired shard 0");
-            thread::yield_now();
-        }
-        assert!(passes(store, newcomer, 0, at));
-        drop(hold2);
-        sweep.join().expect("sweep joins");
-        runner.join().expect("runner joins")
-    })
+fn set_over_bound(store: &MemoryStore, key: u64, at: Option<Instant>) {
+    store.with_snapshot(|world| {
+        let limit0 = world
+            .spec()
+            .engine()
+            .admitted()
+            .expect("admitted")
+            .rate_limits()
+            .next()
+            .expect("tenant limit")
+            .2;
+        limit0.set_plain_over_bound(key, at.map(|t| world.front().clock().micros(t)));
+    });
 }
 
-fn fill_for_capacity_race(
-    leader: &mut Leader,
-    source: &Replication,
-) -> (Instant, Instant, Feed, Arc<MemoryStore>, Follower) {
-    let expired = 1u64;
-    let sentinel = 2u64;
-    assert!(passes(&leader.store, expired, 0, leader.at));
-    let t_base = leader.at + BEAT;
+struct CapacityRace {
+    leader: Leader,
+    source: Replication,
+    t_base: Instant,
+    t1: Instant,
+    old_feed: Feed,
+    old_store: Arc<MemoryStore>,
+    old_follower: Follower,
+}
+
+async fn fill_for_capacity_race() -> CapacityRace {
+    let policy = POLICY.replace("requests_per_minute: 1", "requests_per_minute: 2");
+    let (old_store, old_follower) = standby();
+    let mut leader = Leader::leading();
+    if let Some(gap) = Instant::now().checked_duration_since(stream_now()) {
+        tokio::time::advance(gap).await;
+    }
+    let t0 = stream_now();
+    let _ = leader.elector.tick(t0);
+    let source = source_with(&leader, &policy);
+    assert!(passes(&leader.store, 1, 0, t0));
+    tokio::time::advance(BEAT).await;
+    let t_base = stream_now();
     let _ = leader.elector.tick(t_base);
-    assert!(passes(&leader.store, sentinel, 0, t_base));
+    assert!(passes(&leader.store, 2, 0, t_base));
     for k in 1..=(TENANTS - 2) as u64 {
         assert!(passes(&leader.store, (1u64 << 32) | k, 0, t_base));
     }
     assert_eq!(held_tenants(&leader.store), TENANTS);
 
-    let (old_store, old_follower) = standby();
-    let mut old_feed = follows_from(source, leader, START, true);
+    let mut old_feed = follows_from(&source, &leader, START, true);
     let baseline = batch(old_feed.look(t_base));
     old_follower.apply(&baseline, t_base).expect("baseline");
     assert_eq!(held_tenants(&old_store), TENANTS);
 
-    let t1 = leader.at + 2 * BEAT;
+    tokio::time::advance(BEAT).await;
+    let t1 = stream_now();
     let _ = leader.elector.tick(t1);
-    assert!(passes(&leader.store, sentinel, 0, t1));
+    assert!(passes(&leader.store, 2, 0, t1));
     source
         .sample(leader.term, t1, false, || t1)
         .expect("delta sample at t1");
-    (t_base, t1, old_feed, old_store, old_follower)
+    CapacityRace {
+        leader,
+        source,
+        t_base,
+        t1,
+        old_feed,
+        old_store,
+        old_follower,
+    }
 }
 
-#[test]
-fn table_walk_race_in_full_copy_idles_old_standby_instead_of_resyncing() {
-    let policy = POLICY.replace("requests_per_minute: 1", "requests_per_minute: 30");
-    let mut leader = Leader::leading();
-    let source = source_with(&leader, &policy);
-    let (_, t1, mut old_feed, old_store, old_follower) =
-        fill_for_capacity_race(&mut leader, &source);
+#[tokio::test(start_paused = true)]
+async fn table_walk_race_in_full_copy_idles_old_standby_instead_of_resyncing() {
+    let CapacityRace {
+        leader,
+        t1,
+        mut old_feed,
+        old_store,
+        old_follower,
+        ..
+    } = fill_for_capacity_race().await;
+    let extra = (4u64 << 32) | 1;
 
-    let calls = AtomicUsize::new(0);
-    let feed_step = race_full_walk(&leader.store, t1, (4u64 << 32) | 1, |tx| {
-        old_feed.look_with(|| {
-            if calls.fetch_add(1, Ordering::Relaxed) == 3 {
-                let _ = tx.send(());
-            }
-            t1
-        })
-    });
+    set_over_bound(&leader.store, extra, Some(t1));
+    let feed_step = old_feed.look(t1);
+    set_over_bound(&leader.store, extra, None);
     assert!(
         matches!(feed_step, Step::Idle),
         "transient table-walk race must idle old standby instead of resyncing: {feed_step:?}"
@@ -752,24 +749,93 @@ fn table_walk_race_in_full_copy_idles_old_standby_instead_of_resyncing() {
     );
     assert_eq!(old_feed.next_look, t1 + RECHECK);
 
-    let retried = batch(old_feed.look(t1 + RECHECK));
+    tokio::time::advance(RECHECK).await;
+    let retry_at = stream_now();
+    let retried = batch(old_feed.look(retry_at));
     assert!(!retried.resync_required);
     let sent = copies(&retried);
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].base_seq, 0);
     assert_eq!(sent[0].tenant_fingerprints.len(), TENANTS);
     old_follower
-        .apply(&retried, t1 + RECHECK)
+        .apply(&retried, retry_at)
         .expect("old standby applies retried live full copy");
     assert_eq!(held_tenants(&old_store), TENANTS);
 }
 
-#[test]
-fn restore_retries_transient_full_for_table_walk_race() {
-    let policy = POLICY.replace("requests_per_minute: 1", "requests_per_minute: 30");
-    let mut leader = Leader::leading();
-    let source = source_with(&leader, &policy);
-    let (_, t1, _, _, _) = fill_for_capacity_race(&mut leader, &source);
+#[tokio::test(start_paused = true)]
+async fn repeated_table_walk_race_in_live_replay_closes_at_unsampled_deadline() {
+    let CapacityRace {
+        mut leader,
+        source,
+        t_base,
+        t1,
+        mut old_feed,
+        ..
+    } = fill_for_capacity_race().await;
+    let mid = t1 + Duration::from_millis(500);
+    tokio::time::advance(Duration::from_millis(500)).await;
+    let _ = leader.elector.tick(mid);
+    source
+        .sample(leader.term, mid, true, || mid)
+        .expect("refreshed delta sample");
+
+    let extra = (4u64 << 32) | 1;
+    set_over_bound(&leader.store, extra, Some(mid));
+
+    let ends = t_base + UNSAMPLED;
+    assert!(matches!(old_feed.look(mid), Step::Idle));
+    assert_eq!(old_feed.next_look, mid + RECHECK);
+
+    let early = mid + Duration::from_millis(5);
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let early_step = old_feed.look(early);
+    let early_next = old_feed.next_look;
+
+    let step2 = mid + RECHECK;
+    tokio::time::advance(step2 - early).await;
+    assert!(matches!(old_feed.look(step2), Step::Idle));
+    assert_eq!(old_feed.next_look, step2 + RECHECK);
+
+    let near = ends - Duration::from_millis(5);
+    tokio::time::advance(near - step2).await;
+    let _ = leader.elector.tick(near);
+    let near_step = old_feed.look(near);
+    let near_next = old_feed.next_look;
+
+    tokio::time::advance(Duration::from_millis(5)).await;
+    let _ = leader.elector.tick(ends);
+    let end_step = old_feed.look(ends);
+    set_over_bound(&leader.store, extra, None);
+    match end_step {
+        Step::Close(status) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(
+                status.message(),
+                "the tenant table changed during the sample"
+            );
+        }
+        other => panic!("expected Unavailable close at UNSAMPLED deadline, got {other:?}"),
+    }
+    assert!(matches!(early_step, Step::Idle));
+    assert_eq!(
+        early_next,
+        mid + RECHECK,
+        "early wake before RECHECK must keep scheduled retry time"
+    );
+    assert!(matches!(near_step, Step::Idle));
+    assert_eq!(
+        near_next, ends,
+        "retry within RECHECK of UNSAMPLED deadline must clamp next_look to ends"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn restore_retries_transient_full_for_table_walk_race() {
+    let CapacityRace {
+        leader, source, t1, ..
+    } = fill_for_capacity_race().await;
+    let extra = (4u64 << 32) | 1;
 
     let set = source
         .samples
@@ -777,34 +843,41 @@ fn restore_retries_transient_full_for_table_walk_race() {
         .clone()
         .expect("published delta sample");
     let world = leader.store.snapshot();
-    let direct_race = race_full_walk(&leader.store, t1, (4u64 << 32) | 1, |tx| {
-        let _ = tx.send(());
-        set.full_for(&world)
-    });
+    set_over_bound(&leader.store, extra, Some(t1));
+    let direct_race = set.full_for(&world);
+    set_over_bound(&leader.store, extra, None);
     assert_eq!(
         direct_race.expect_err("table-walk race error"),
         Miss::TableChanged,
         "full_for must report TableChanged, not Superseded, on the table-walk race"
     );
 
-    let mut leader2 = Leader::leading();
-    let source2 = source_with(&leader2, &policy);
-    let (_, t2_delta, _, _, _) = fill_for_capacity_race(&mut leader2, &source2);
-    let restore_res = race_full_walk(&leader2.store, t2_delta, (4u64 << 32) | 2, |tx| {
-        source2.restore_between(
-            leader2.term,
-            || t2_delta,
-            true,
-            || {
-                let _ = tx.send(());
-            },
-        )
-    });
+    let injected = Cell::new(false);
+    let retried = Cell::new(false);
+    let restore_res = source.restore_between(
+        leader.term,
+        || {
+            if injected.replace(false) {
+                set_over_bound(&leader.store, extra, None);
+                retried.set(true);
+            }
+            t1
+        },
+        true,
+        || {
+            set_over_bound(&leader.store, extra, Some(t1));
+            injected.set(true);
+        },
+    );
+    assert!(
+        retried.get(),
+        "restore_between must retry after first full_for Miss::TableChanged"
+    );
     let (mut parts, _) = restore_res
         .expect("restore must retry transient full_for race instead of failing")
         .expect("restore parts");
-    let _ = parts.next(t2_delta).expect("part 0");
-    let (part1, _) = parts.next(t2_delta).expect("part 1");
+    let _ = parts.next(t1).expect("part 0");
+    let (part1, _) = parts.next(t1).expect("part 1");
     let copy = part1
         .snapshot
         .expect("snapshot")
@@ -813,98 +886,34 @@ fn restore_retries_transient_full_for_table_walk_race() {
     assert_eq!(copy.base_seq, 0);
     assert!(!copy.tenant_fingerprints.is_empty());
 
-    let documents = source2.documents.as_ref().expect("documents");
-    let changed = policy.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
+    let retries = Cell::new(0usize);
+    set_over_bound(&leader.store, extra, Some(t1));
+    let double_race = source.full_for(&set, leader.term, || {
+        retries.set(retries.get() + 1);
+        t1
+    });
+    set_over_bound(&leader.store, extra, None);
+    assert_eq!(retries.get(), 1, "full_for must retry once before failing");
+    let err = double_race.expect_err("repeated table-walk race returns Unavailable");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "the tenant table changed during the sample");
+
+    let documents = source.documents.as_ref().expect("documents");
+    let changed = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
     documents
         .apply(changed.into_bytes(), Format::Yaml)
         .expect("newer policy generation");
-    let set2 = source2
+    let set2 = source
         .samples
         .lock()
         .clone()
         .expect("older generation delta sample");
     assert_eq!(
-        set2.full_for(&leader2.store.snapshot())
+        set2.full_for(&leader.store.snapshot())
             .expect_err("superseded policy"),
         Miss::Superseded,
         "policy generation mismatch must remain Miss::Superseded"
     );
-
-    let mut leader3 = Leader::leading();
-    let source3 = source_with(&leader3, &policy);
-    let t_half = leader3.at + Duration::from_millis(500);
-    let t_base3 = leader3.at + BEAT;
-    let t_first = leader3.at + 2 * BEAT;
-    let t_retry = t_first + Duration::from_millis(500);
-    assert!(passes(&leader3.store, 1, 0, leader3.at));
-    assert!(passes(&leader3.store, 2, 0, t_half));
-    let _ = leader3.elector.tick(t_base3);
-    assert!(passes(&leader3.store, 3, 0, t_base3));
-    for k in 1..=(TENANTS - 3) as u64 {
-        assert!(passes(&leader3.store, (1u64 << 32) | k, 0, t_base3));
-    }
-    let mut feed3 = follows_from(&source3, &leader3, START, true);
-    let _ = batch(feed3.look(t_base3));
-    let _ = leader3.elector.tick(t_first);
-    assert!(passes(&leader3.store, 3, 0, t_first));
-    let set3 = source3
-        .sample(leader3.term, t_first, false, || t_first)
-        .expect("delta sample 3");
-    let world3 = leader3.store.snapshot();
-    let limit3 = world3
-        .spec()
-        .engine()
-        .admitted()
-        .expect("admitted")
-        .rate_limits()
-        .next()
-        .expect("tenant limit")
-        .2;
-    let (retry_tx, retry_rx) = sync_mpsc::channel();
-    let (armed_tx, armed_rx) = sync_mpsc::channel();
-    let double_race = thread::scope(|scope| {
-        let hold2 = limit3.hold_plain_shard(2);
-        let (entered_tx, entered_rx) = sync_mpsc::channel();
-        let runner = scope.spawn(move || {
-            let _ = entered_tx.send(());
-            source3.full_for(&set3, leader3.term, || {
-                let _ = retry_tx.send(());
-                let _ = armed_rx.recv();
-                t_retry
-            })
-        });
-        entered_rx.recv().expect("try 1 start");
-        let s1 = Instant::now();
-        while !limit3.plain_shard_is_locked(1) && s1.elapsed() < Duration::from_millis(50) {
-            thread::yield_now();
-        }
-        let sweep1 = scope.spawn(|| limit3.sweep(world3.front().clock().micros(t_first)));
-        while limit3.plain_places() != TENANTS - 1 {
-            thread::yield_now();
-        }
-        assert!(passes(&leader3.store, (4u64 << 32) | 1, 0, t_first));
-        drop(hold2);
-        sweep1.join().expect("sweep 1");
-
-        retry_rx.recv().expect("try 2 start");
-        let hold2_retry = limit3.hold_plain_shard(2);
-        let _ = armed_tx.send(());
-        let s2 = Instant::now();
-        while !limit3.plain_shard_is_locked(1) && s2.elapsed() < Duration::from_millis(50) {
-            thread::yield_now();
-        }
-        let sweep2 = scope.spawn(|| limit3.sweep(world3.front().clock().micros(t_retry)));
-        while limit3.plain_places() != TENANTS - 1 {
-            thread::yield_now();
-        }
-        assert!(passes(&leader3.store, (4u64 << 32) | 2, 0, t_retry));
-        drop(hold2_retry);
-        sweep2.join().expect("sweep 2");
-        runner.join().expect("runner")
-    });
-    let err = double_race.expect_err("repeated table-walk race returns Unavailable");
-    assert_eq!(err.code(), Code::Unavailable);
-    assert_eq!(err.message(), "the tenant table changed during the sample");
 }
 
 #[test]

@@ -1116,9 +1116,15 @@ impl Ended {
     }
 
     fn delta_base(installed: u64, claimed: u64, landed: bool) -> Ended {
-        let why = format!(
-            "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has seq {installed} installed"
-        );
+        let why = if installed == 0 {
+            format!(
+                "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has no usable live delta base"
+            )
+        } else {
+            format!(
+                "the leader's rate-limit delta claimed base_seq {claimed}, but this standby has seq {installed} installed"
+            )
+        };
         Self::waits(landed, why)
     }
 

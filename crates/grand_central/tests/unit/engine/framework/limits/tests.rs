@@ -82,19 +82,11 @@ impl Limit {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn plain_shard_is_locked(&self, index: usize) -> bool {
+    pub(crate) fn set_plain_over_bound(&self, key: u64, at: Option<u64>) {
         let Slot::Plain(Counters::Tenants(tenants)) = &self.state().counters else {
             panic!("plain tenant limit");
         };
-        tenants.shard_is_locked(index)
-    }
-
-    #[cfg(feature = "controller")]
-    pub(crate) fn plain_places(&self) -> usize {
-        let Slot::Plain(Counters::Tenants(tenants)) = &self.state().counters else {
-            panic!("plain tenant limit");
-        };
-        tenants.places()
+        tenants.set_over_bound(key, at);
     }
 
     #[cfg(feature = "controller")]

@@ -31,6 +31,10 @@ pub(crate) enum Miss {
     TableChanged,
 }
 
+pub(crate) fn table_changed() -> Status {
+    Status::unavailable("the tenant table changed during the sample")
+}
+
 #[derive(Debug, Clone)]
 struct Sample {
     at: Instant,
@@ -140,8 +144,7 @@ impl Replication {
             let mode = prev.map_or(spending::Track::Restart, |l| {
                 spending::Track::Since(l.header.source_seq, l.header.refund_mask)
             });
-            let got = spending::sample_delta(limit, micros, mode)
-                .ok_or_else(|| Status::unavailable("the tenant table changed during the sample"))?;
+            let got = spending::sample_delta(limit, micros, mode).ok_or_else(table_changed)?;
             let (base_seq, (keys, spent, refund_mask, projected)) = match got {
                 spending::Sampled::Unchanged => {
                     samples.extend(prev.cloned());
@@ -243,9 +246,7 @@ impl Replication {
         match res {
             Ok(full) => Ok(Some(full)),
             Err(Miss::Superseded) => Ok(None),
-            Err(Miss::TableChanged) => Err(Status::unavailable(
-                "the tenant table changed during the sample",
-            )),
+            Err(Miss::TableChanged) => Err(table_changed()),
         }
     }
 
