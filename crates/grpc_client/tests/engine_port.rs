@@ -442,7 +442,8 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
             !port
                 .prepare_kv_events_channel()
                 .await
-                .expect("hookless prepare_kv_events_channel"),
+                .expect("hookless prepare_kv_events_channel")
+                .is_isolated(),
             "{runtime}: hookless connection must not claim liveness isolation"
         );
         let hooked = engine_port::connect_with(&url, runtime, &hooked_dial)
@@ -452,7 +453,8 @@ async fn an_event_subscription_asks_for_the_load_records_first() {
             hooked
                 .prepare_kv_events_channel()
                 .await
-                .expect("hooked prepare_kv_events_channel"),
+                .expect("hooked prepare_kv_events_channel")
+                .is_isolated(),
             streams,
             "{runtime}"
         );

@@ -1233,6 +1233,60 @@ pub enum TransportState {
 }
 pub type TransportStateHook = Arc<dyn Fn(TransportState) + Send + Sync>;
 
+/// Caller-bound KV-event preparation verdict tied to the primary connection generation it probed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvChannelPrep {
+    isolated: bool,
+    use_sibling: bool,
+    primary_gen: u64,
+}
+
+impl KvChannelPrep {
+    pub const fn shared() -> Self {
+        Self {
+            isolated: false,
+            use_sibling: false,
+            primary_gen: 0,
+        }
+    }
+
+    pub const fn isolated() -> Self {
+        Self {
+            isolated: true,
+            use_sibling: true,
+            primary_gen: 0,
+        }
+    }
+
+    pub const fn from_isolated(isolated: bool) -> Self {
+        if isolated {
+            Self::isolated()
+        } else {
+            Self::shared()
+        }
+    }
+
+    pub const fn for_transport(isolated: bool, use_sibling: bool, primary_gen: u64) -> Self {
+        Self {
+            isolated,
+            use_sibling,
+            primary_gen,
+        }
+    }
+
+    pub const fn is_isolated(self) -> bool {
+        self.isolated
+    }
+
+    pub const fn use_sibling(self) -> bool {
+        self.use_sibling
+    }
+
+    pub const fn primary_gen(self) -> u64 {
+        self.primary_gen
+    }
+}
+
 /// The live transport policy and bearer key for every gRPC call. Debug output masks the key.
 #[derive(Clone, Default)]
 #[non_exhaustive]

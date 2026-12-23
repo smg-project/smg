@@ -38,7 +38,7 @@ use smg_worker::{
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
     },
-    worker::EngineDial,
+    worker::{EngineDial, KvChannelPrep},
 };
 use tokio::sync::OnceCell;
 
@@ -454,10 +454,10 @@ impl EngineConnection for BackendClient {
         Ok(BackendClient::get_server_info(self).await?.to_labels())
     }
 
-    async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+    async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, tonic::Status> {
         match self {
             Self::Grpc(client) => client.prepare_kv_events_channel().await,
-            Self::Zmq(_) => Ok(false),
+            Self::Zmq(_) => Ok(KvChannelPrep::shared()),
         }
     }
     async fn subscribe_kv_events(
@@ -466,6 +466,19 @@ impl EngineConnection for BackendClient {
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         match self {
             Self::Grpc(client) => client.subscribe_kv_events(start_seq).await,
+            Self::Zmq(_) => Err(tonic::Status::unimplemented(
+                "SubscribeKvEvents not supported over ZMQ",
+            )),
+        }
+    }
+
+    async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        prep: KvChannelPrep,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        match self {
+            Self::Grpc(client) => client.subscribe_kv_events_prepared(start_seq, prep).await,
             Self::Zmq(_) => Err(tonic::Status::unimplemented(
                 "SubscribeKvEvents not supported over ZMQ",
             )),
@@ -483,6 +496,20 @@ impl EngineConnection for BackendClient {
         match self {
             Self::Grpc(client) => client
                 .subscribe_load_records()
+                .await
+                .map(|stream| Box::pin(stream) as LoadRecordStream),
+            Self::Zmq(client) => super::zmq_loads::records(client, dp_rank),
+        }
+    }
+
+    async fn subscribe_load_records_prepared(
+        &self,
+        dp_rank: Option<usize>,
+        prep: KvChannelPrep,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        match self {
+            Self::Grpc(client) => client
+                .subscribe_load_records_prepared(prep)
                 .await
                 .map(|stream| Box::pin(stream) as LoadRecordStream),
             Self::Zmq(client) => super::zmq_loads::records(client, dp_rank),
@@ -800,7 +827,7 @@ impl EngineConnection for Fronted {
         self.front.kv_engine_id().await
     }
 
-    async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+    async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, tonic::Status> {
         self.front.prepare_kv_events_channel().await
     }
     async fn subscribe_kv_events(
@@ -808,6 +835,16 @@ impl EngineConnection for Fronted {
         start_seq: u64,
     ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
         self.front.subscribe_kv_events(start_seq).await
+    }
+
+    async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        prep: KvChannelPrep,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        self.front
+            .subscribe_kv_events_prepared(start_seq, prep)
+            .await
     }
 
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status> {
@@ -819,6 +856,16 @@ impl EngineConnection for Fronted {
         dp_rank: Option<usize>,
     ) -> Result<LoadRecordStream, tonic::Status> {
         self.front.subscribe_load_records_for(dp_rank).await
+    }
+
+    async fn subscribe_load_records_prepared(
+        &self,
+        dp_rank: Option<usize>,
+        prep: KvChannelPrep,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.front
+            .subscribe_load_records_prepared(dp_rank, prep)
+            .await
     }
 }
 
@@ -1841,9 +1888,9 @@ mod tests {
             Ok(None)
         }
 
-        async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+        async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, tonic::Status> {
             self.tell("prepare_kv_events_channel");
-            Ok(false)
+            Ok(KvChannelPrep::shared())
         }
 
         async fn subscribe_kv_events(
@@ -1851,6 +1898,15 @@ mod tests {
             start_seq: u64,
         ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
             self.tell("subscribe_kv_events");
+            NoEngine.subscribe_kv_events(start_seq).await
+        }
+
+        async fn subscribe_kv_events_prepared(
+            &self,
+            start_seq: u64,
+            _prep: KvChannelPrep,
+        ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+            self.tell("subscribe_kv_events_prepared");
             NoEngine.subscribe_kv_events(start_seq).await
         }
 
@@ -1865,6 +1921,16 @@ mod tests {
         ) -> Result<LoadRecordStream, tonic::Status> {
             assert_eq!(dp_rank, Some(1));
             self.tell("subscribe_load_records_for");
+            NoEngine.subscribe_load_records().await
+        }
+
+        async fn subscribe_load_records_prepared(
+            &self,
+            dp_rank: Option<usize>,
+            _prep: KvChannelPrep,
+        ) -> Result<LoadRecordStream, tonic::Status> {
+            assert_eq!(dp_rank, Some(1));
+            self.tell("subscribe_load_records_prepared");
             NoEngine.subscribe_load_records().await
         }
     }
@@ -1891,8 +1957,16 @@ mod tests {
         fronted.kv_engine_id().await.ok();
         fronted.prepare_kv_events_channel().await.ok();
         fronted.subscribe_kv_events(0).await.ok();
+        fronted
+            .subscribe_kv_events_prepared(0, KvChannelPrep::shared())
+            .await
+            .ok();
         fronted.subscribe_load_records().await.ok();
         fronted.subscribe_load_records_for(Some(1)).await.ok();
+        fronted
+            .subscribe_load_records_prepared(Some(1), KvChannelPrep::shared())
+            .await
+            .ok();
         assert_eq!(
             *told.0.lock().expect("the record"),
             [
@@ -1910,8 +1984,10 @@ mod tests {
                 "kv_engine_id",
                 "prepare_kv_events_channel",
                 "subscribe_kv_events",
+                "subscribe_kv_events_prepared",
                 "subscribe_load_records",
                 "subscribe_load_records_for",
+                "subscribe_load_records_prepared",
             ]
         );
     }

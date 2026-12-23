@@ -15,7 +15,8 @@ use crate::{
     common_proto::KvEventBatch,
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     worker::{
-        EngineDial, GrpcSendPolicy, ProfileOptions, RuntimeType, WorkerLoadResponse, WorkerType,
+        EngineDial, GrpcSendPolicy, KvChannelPrep, ProfileOptions, RuntimeType, WorkerLoadResponse,
+        WorkerType,
     },
 };
 
@@ -180,15 +181,24 @@ pub trait EngineConnection: Any + Send + Sync {
             .filter(|id| !id.is_empty()))
     }
 
-    /// Pre-dial any KV-event sibling; `true` iff isolated, or `OutOfRange` once on peer change.
-    async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
-        Ok(false)
+    /// Pre-dial any KV-event sibling; returns its caller-bound verdict, or `OutOfRange` once on peer change.
+    async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, tonic::Status> {
+        Ok(KvChannelPrep::shared())
     }
     /// Subscribe to the engine's KV cache events from `start_seq` on.
     async fn subscribe_kv_events(
         &self,
         start_seq: u64,
     ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status>;
+
+    /// Subscribe to KV cache events using a verdict from [`Self::prepare_kv_events_channel`].
+    async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        _prep: KvChannelPrep,
+    ) -> Result<tonic::Streaming<KvEventBatch>, tonic::Status> {
+        self.subscribe_kv_events(start_seq).await
+    }
 
     /// Subscribe to the engine's load records alone, no events.
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, tonic::Status>;
@@ -200,6 +210,15 @@ pub trait EngineConnection: Any + Send + Sync {
         _dp_rank: Option<usize>,
     ) -> Result<LoadRecordStream, tonic::Status> {
         self.subscribe_load_records().await
+    }
+
+    /// Subscribe to load records using a verdict from [`Self::prepare_kv_events_channel`].
+    async fn subscribe_load_records_prepared(
+        &self,
+        dp_rank: Option<usize>,
+        _prep: KvChannelPrep,
+    ) -> Result<LoadRecordStream, tonic::Status> {
+        self.subscribe_load_records_for(dp_rank).await
     }
 }
 

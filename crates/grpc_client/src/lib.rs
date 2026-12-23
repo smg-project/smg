@@ -1,6 +1,6 @@
 //! gRPC clients for vLLM, TensorRT-LLM, MLX, TokenSpeed, and SGLang backends.
 
-pub use smg_worker::common_proto;
+pub use smg_worker::{common_proto, worker::KvChannelPrep};
 pub mod abort_on_drop;
 pub mod channel;
 pub mod codec;
@@ -175,8 +175,10 @@ pub const KV_EVENT_MAX_DECODING_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 
 macro_rules! impl_subscribe_kv_events {
     () => {
-        /// Pre-dial the KV-event sibling; `true` iff isolated, or `OutOfRange` once on peer change.
-        pub async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+        /// Pre-dial the KV-event sibling; returns its caller-bound verdict, or `OutOfRange` once on peer change.
+        pub async fn prepare_kv_events_channel(
+            &self,
+        ) -> Result<$crate::KvChannelPrep, tonic::Status> {
             self.channel.prepare_sibling().await
         }
         /// Run a primary probe and discard (`None`) completions from superseded HTTP/2 connections.
@@ -192,7 +194,7 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, false)
+            self.subscribe_kv_events_asking(start_sequence_number, false, None)
                 .await
         }
 
@@ -202,7 +204,17 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, true)
+            self.subscribe_kv_events_asking(start_sequence_number, true, None)
+                .await
+        }
+
+        /// Subscribe to KV cache events with load records using a prepared transport verdict.
+        pub async fn subscribe_kv_events_with_load_records_prepared(
+            &self,
+            start_sequence_number: u64,
+            prep: $crate::KvChannelPrep,
+        ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.subscribe_kv_events_asking(start_sequence_number, true, Some(prep))
                 .await
         }
 
@@ -210,12 +222,32 @@ macro_rules! impl_subscribe_kv_events {
         pub async fn subscribe_load_records(
             &self,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe($crate::common_proto::SubscribeKvEventsRequest {
-                start_sequence_number: 0,
-                load_records_before_first_batch: true,
-                loads_only: true,
-                content_hashes_only: false,
-            })
+            self.subscribe(
+                $crate::common_proto::SubscribeKvEventsRequest {
+                    start_sequence_number: 0,
+                    load_records_before_first_batch: true,
+                    loads_only: true,
+                    content_hashes_only: false,
+                },
+                None,
+            )
+            .await
+        }
+
+        /// Subscribe to load records using a prepared transport verdict.
+        pub async fn subscribe_load_records_prepared(
+            &self,
+            prep: $crate::KvChannelPrep,
+        ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.subscribe(
+                $crate::common_proto::SubscribeKvEventsRequest {
+                    start_sequence_number: 0,
+                    load_records_before_first_batch: true,
+                    loads_only: true,
+                    content_hashes_only: false,
+                },
+                Some(prep),
+            )
             .await
         }
 
@@ -223,21 +255,29 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
             load_records_before_first_batch: bool,
+            prep: Option<$crate::KvChannelPrep>,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe($crate::common_proto::SubscribeKvEventsRequest {
-                start_sequence_number,
-                load_records_before_first_batch,
-                loads_only: false,
-                content_hashes_only: false,
-            })
+            self.subscribe(
+                $crate::common_proto::SubscribeKvEventsRequest {
+                    start_sequence_number,
+                    load_records_before_first_batch,
+                    loads_only: false,
+                    content_hashes_only: false,
+                },
+                prep,
+            )
             .await
         }
 
         async fn subscribe(
             &self,
             request: $crate::common_proto::SubscribeKvEventsRequest,
+            prep: Option<$crate::KvChannelPrep>,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            let ch = self.channel.kv_channel(Some(!request.loads_only)).await?;
+            let (ch, _) = self
+                .channel
+                .kv_channel(Some(!request.loads_only), prep)
+                .await?;
             let request = tonic::Request::new(request);
             let mut client = Self::proto_client(ch)
                 .max_decoding_message_size($crate::KV_EVENT_MAX_DECODING_MESSAGE_SIZE);

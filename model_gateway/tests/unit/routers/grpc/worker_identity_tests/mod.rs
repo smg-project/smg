@@ -776,7 +776,8 @@ async fn grpc_backend_client_prepares_kv_events_channel_for_kv_families_only() {
         let isolated = client
             .prepare_kv_events_channel()
             .await
-            .expect("prepare_kv_events_channel");
+            .expect("prepare_kv_events_channel")
+            .is_isolated();
         assert_eq!(isolated, expected_isolated, "{name}");
         if expects_sibling_dial {
             assert!(

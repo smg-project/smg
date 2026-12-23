@@ -36,7 +36,7 @@ use crate::{
     metrics::writers::Metrics,
     registry::Generation,
     runtime::WorkerRuntime,
-    worker::ConnectionMode,
+    worker::{ConnectionMode, KvChannelPrep},
 };
 
 /// What a worker's stream is for.
@@ -390,13 +390,14 @@ async fn wait_resync(resync: Option<&mut ResyncWatch>) {
 /// would keep the task alive past the worker's removal.
 #[expect(
     clippy::too_many_arguments,
-    reason = "subscribe call passes connection, cursor, kind, rank, wake, shutdown, resync, and deadline"
+    reason = "subscribe call passes connection, cursor, kind, rank, prep, wake, shutdown, resync, and deadline"
 )]
 async fn subscribe_with_resync(
     backend_client: &dyn EngineConnection,
     start_seq: u64,
     kind: SubscriptionKind,
     dp_rank: Option<usize>,
+    prep: KvChannelPrep,
     wake: Option<&Arc<tokio::sync::Notify>>,
     shutdown_rx: &mut oneshot::Receiver<()>,
     resync: Option<&mut ResyncWatch>,
@@ -405,10 +406,14 @@ async fn subscribe_with_resync(
     let call = async {
         match kind {
             SubscriptionKind::Events => backend_client
-                .subscribe_kv_events(start_seq)
+                .subscribe_kv_events_prepared(start_seq, prep)
                 .await
                 .map(|stream| Box::pin(stream) as LoadRecordStream),
-            SubscriptionKind::Loads => backend_client.subscribe_load_records_for(dp_rank).await,
+            SubscriptionKind::Loads => {
+                backend_client
+                    .subscribe_load_records_prepared(dp_rank, prep)
+                    .await
+            }
         }
     };
     tokio::select! {
@@ -923,8 +928,8 @@ impl Rounds {
             p = backend_client.prepare_kv_events_channel() => p,
             _ = &mut *shutdown_rx => return Round::Shutdown,
         };
-        let isolated = match prepared {
-            Ok(isolated) => isolated,
+        let prep = match prepared {
+            Ok(prep) => prep,
             Err(e) if e.code() == tonic::Code::OutOfRange => {
                 liveness::on_sibling_ended(sub.roster.load().all(), true);
                 return Round::Again;
@@ -938,6 +943,7 @@ impl Rounds {
                 return Round::Backoff;
             }
         };
+        let isolated = prep.is_isolated();
         if !isolated {
             liveness::on_sibling_ended(sub.roster.load().all(), false);
         }
@@ -948,6 +954,7 @@ impl Rounds {
             start_seq,
             sub.role.kind(),
             dp_rank,
+            prep,
             sub.wake,
             shutdown_rx,
             resync.as_mut(),
@@ -1493,6 +1500,7 @@ mod tests {
             start_seq,
             kind,
             dp_rank,
+            KvChannelPrep::shared(),
             wake,
             shutdown_rx,
             None,
@@ -3402,8 +3410,8 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                self.prepare.clone()
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                self.prepare.clone().map(KvChannelPrep::from_isolated)
             }
             async fn subscribe_kv_events(
                 &self,
@@ -3651,10 +3659,10 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
                 self.prepares.fetch_add(1, Ordering::AcqRel);
                 tokio::time::sleep(self.delay).await;
-                Ok(true)
+                Ok(KvChannelPrep::isolated())
             }
             async fn subscribe_kv_events(
                 &self,
@@ -5783,8 +5791,8 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                Ok(true)
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::isolated())
             }
             async fn subscribe_kv_events(
                 &self,
@@ -5934,8 +5942,8 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                Ok(true)
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::isolated())
             }
             async fn subscribe_kv_events(
                 &self,
@@ -6085,8 +6093,8 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                Ok(true)
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::isolated())
             }
             async fn subscribe_kv_events(
                 &self,
@@ -6203,8 +6211,8 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                Ok(true)
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::isolated())
             }
             async fn subscribe_kv_events(
                 &self,
@@ -6371,8 +6379,8 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                Ok(true)
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::isolated())
             }
             async fn subscribe_kv_events(
                 &self,
@@ -6659,8 +6667,8 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                Ok(true)
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::isolated())
             }
             async fn subscribe_kv_events(
                 &self,
@@ -6840,8 +6848,10 @@ mod tests {
             ) -> Result<std::collections::HashMap<String, String>, Status> {
                 Err(Status::unimplemented("unscripted"))
             }
-            async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
-                Ok(self.prepare_ok.load(Ordering::Acquire))
+            async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
+                Ok(KvChannelPrep::from_isolated(
+                    self.prepare_ok.load(Ordering::Acquire),
+                ))
             }
             async fn subscribe_kv_events(
                 &self,

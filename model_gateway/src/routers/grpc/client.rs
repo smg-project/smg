@@ -13,7 +13,10 @@ use smg_grpc_client::{
     MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
-use smg_worker::{identity::basic::RuntimeType, worker::EngineDial};
+use smg_worker::{
+    identity::basic::RuntimeType,
+    worker::{EngineDial, KvChannelPrep},
+};
 
 use crate::{
     observability::otel_trace::OtelTraceInjector,
@@ -262,13 +265,13 @@ impl GrpcClient {
         }
     }
 
-    pub async fn prepare_kv_events_channel(&self) -> Result<bool, tonic::Status> {
+    pub async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, tonic::Status> {
         match self {
             Self::Sglang(client) => client.prepare_kv_events_channel().await,
             Self::Vllm(client) => client.prepare_kv_events_channel().await,
             Self::Trtllm(client) => client.prepare_kv_events_channel().await,
             Self::TokenSpeed(client) => client.prepare_kv_events_channel().await,
-            Self::Mlx(_) => Ok(false),
+            Self::Mlx(_) => Ok(KvChannelPrep::shared()),
         }
     }
 
@@ -315,6 +318,38 @@ impl GrpcClient {
         }
     }
 
+    pub async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        prep: KvChannelPrep,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        match self {
+            Self::Sglang(client) => {
+                client
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .await
+            }
+            Self::Vllm(client) => {
+                client
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .await
+            }
+            Self::Trtllm(client) => {
+                client
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .await
+            }
+            Self::TokenSpeed(client) => {
+                client
+                    .subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+                    .await
+            }
+            Self::Mlx(_) => Err(tonic::Status::unimplemented(
+                "SubscribeKvEvents RPC not supported for MLX backend",
+            )),
+        }
+    }
+
     /// A servicer that predates `loads_only` streams its events too; the subscriber drops them.
     pub async fn subscribe_load_records(
         &self,
@@ -324,6 +359,21 @@ impl GrpcClient {
             Self::Vllm(client) => client.subscribe_load_records().await,
             Self::Trtllm(client) => client.subscribe_load_records().await,
             Self::TokenSpeed(client) => client.subscribe_load_records().await,
+            Self::Mlx(_) => Err(tonic::Status::unimplemented(
+                "SubscribeKvEvents RPC not supported for MLX backend",
+            )),
+        }
+    }
+
+    pub async fn subscribe_load_records_prepared(
+        &self,
+        prep: KvChannelPrep,
+    ) -> Result<tonic::Streaming<common_proto::KvEventBatch>, tonic::Status> {
+        match self {
+            Self::Sglang(client) => client.subscribe_load_records_prepared(prep).await,
+            Self::Vllm(client) => client.subscribe_load_records_prepared(prep).await,
+            Self::Trtllm(client) => client.subscribe_load_records_prepared(prep).await,
+            Self::TokenSpeed(client) => client.subscribe_load_records_prepared(prep).await,
             Self::Mlx(_) => Err(tonic::Status::unimplemented(
                 "SubscribeKvEvents RPC not supported for MLX backend",
             )),

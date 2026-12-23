@@ -1567,7 +1567,8 @@ async fn vip_routing_to_distinct_server_instances_falls_back_to_shared_primary_c
     let isolated = client
         .prepare_kv_events_channel()
         .await
-        .expect("prepare vip");
+        .expect("prepare vip")
+        .is_isolated();
     assert!(
         !isolated,
         "VIP routing sibling to a distinct replica must fall back to the shared primary channel"
@@ -1605,7 +1606,8 @@ async fn vip_routing_to_distinct_server_instances_falls_back_to_shared_primary_c
         !client_unid
             .prepare_kv_events_channel()
             .await
-            .expect("prepare unid"),
+            .expect("prepare unid")
+            .is_isolated(),
         "server without smg-instance-id must not claim sibling isolation"
     );
     let mut kv_u = client_unid.subscribe_kv_events(0).await.expect("unid kv");
@@ -1632,15 +1634,18 @@ async fn hookless_channel_claims_no_liveness_isolation() {
         .await
         .expect("hookless connect");
     client.health_check().await.expect("hookless health");
-    let isolated = client
+    let prep = client
         .prepare_kv_events_channel()
         .await
         .expect("prepare hookless");
     assert!(
-        !isolated,
+        !prep.is_isolated(),
         "hook-less channel must not claim liveness isolation (isolated == false)"
     );
-    let mut kv = client.subscribe_kv_events(0).await.expect("hookless kv");
+    let mut kv = client
+        .subscribe_kv_events_with_load_records_prepared(0, prep)
+        .await
+        .expect("hookless kv");
     assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
     let calls = server.state.calls();
     let primary = calls
@@ -1893,7 +1898,8 @@ async fn vip_primary_redial_aborts_sibling_stream_and_reverifies_identity() {
         client
             .prepare_kv_events_channel()
             .await
-            .expect("prepare on pod A"),
+            .expect("prepare on pod A")
+            .is_isolated(),
         "connections 1 and 2 both hit pod A so isolation must succeed"
     );
     let mut kv = client.subscribe_kv_events(0).await.expect("kv on pod A");
@@ -1934,7 +1940,8 @@ async fn vip_primary_redial_aborts_sibling_stream_and_reverifies_identity() {
         !client
             .prepare_kv_events_channel()
             .await
-            .expect("re-verify after VIP redial"),
+            .expect("re-verify after VIP redial")
+            .is_isolated(),
         "next round must re-verify smg-instance-id and fall back to shared primary on pod B"
     );
     let err = client
@@ -1968,7 +1975,11 @@ async fn peer_change_at_cursor_zero_resyncs_and_loads_only_does_not_consume_flag
         .await
         .expect("connect");
     client.health_check().await.expect("primary");
-    assert!(client.prepare_kv_events_channel().await.expect("prepare"));
+    assert!(client
+        .prepare_kv_events_channel()
+        .await
+        .expect("prepare")
+        .is_isolated());
     let mut kv = client.subscribe_kv_events(0).await.expect("first sub");
     assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 0);
 
@@ -1990,7 +2001,8 @@ async fn peer_change_at_cursor_zero_resyncs_and_loads_only_does_not_consume_flag
         client
             .prepare_kv_events_channel()
             .await
-            .expect("re-prepare on inst-b"),
+            .expect("re-prepare on inst-b")
+            .is_isolated(),
         "re-prepare on inst-b isolates"
     );
 
@@ -2188,12 +2200,15 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
         // Primary redial aborted the paused sibling probe: prepare errors cleanly so no
         // subscribe runs with a mismatched isolation verdict.
         Err(_) => {}
-        Ok(isolated) => {
+        Ok(prep) => {
             assert!(
-                !isolated,
+                !prep.is_isolated(),
                 "prepare seeing primary redial mid-probe must never report isolated == true"
             );
-            let mut kv = client.subscribe_kv_events(0).await.expect("subscribe ok");
+            let mut kv = client
+                .subscribe_kv_events_with_load_records_prepared(0, prep)
+                .await
+                .expect("subscribe ok");
             assert_eq!(kv.message().await.unwrap().unwrap().sequence_number, 1);
             let sub_conn = server
                 .state
@@ -2275,10 +2290,11 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
     .await
     .expect("vip0 connect");
     vip0.health_check().await.expect("conn 1 -> pod A");
-    assert!(!vip0
+    let prep0 = vip0
         .prepare_kv_events_channel()
         .await
-        .expect("prepare returns false on conn 2 -> pod B"));
+        .expect("prepare returns false on conn 2 -> pod B");
+    assert!(!prep0.is_isolated());
     a0.cut_connection(1);
     if vip0.health_check().await.is_err() {
         vip0.health_check()
@@ -2286,7 +2302,7 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
             .expect("primary redials conn 3 -> pod A");
     }
     let mut kv0 = vip0
-        .subscribe_kv_events(0)
+        .subscribe_kv_events_with_load_records_prepared(0, prep0)
         .await
         .expect("subscribe on primary");
     assert_eq!(kv0.message().await.unwrap().unwrap().sequence_number, 1);
@@ -2365,24 +2381,29 @@ async fn prepare_and_subscribe_never_disagree_on_liveness_isolation_across_mid_p
         .await
         .expect("vip connect");
     vip_client.health_check().await.expect("conn 1 -> pod A");
-    assert!(vip_client
+    let prep_b = vip_client
         .prepare_kv_events_channel()
         .await
-        .expect("prepare isolated on conn 2 -> pod A"));
+        .expect("prepare isolated on conn 2 -> pod A");
+    assert!(prep_b.is_isolated());
     state_a.cut_connection(1);
     if vip_client.health_check().await.is_err() {
         vip_client.health_check().await.expect("conn 3 -> pod A");
     }
-    let err = vip_client.subscribe_kv_events(0).await.expect_err(
-        "lost sibling after prepare(true) must fail instead of silently subscribing on primary",
-    );
+    let err = vip_client
+        .subscribe_kv_events_with_load_records_prepared(0, prep_b)
+        .await
+        .expect_err(
+            "lost sibling after prepare(true) must fail instead of silently subscribing on primary",
+        );
     assert_eq!(err.code(), Code::Unavailable);
-    assert!(!vip_client
+    let prep_b2 = vip_client
         .prepare_kv_events_channel()
         .await
-        .expect("re-prepare sees Shared"));
+        .expect("re-prepare sees Shared");
+    assert!(!prep_b2.is_isolated());
     let mut kv2 = vip_client
-        .subscribe_kv_events(0)
+        .subscribe_kv_events_with_load_records_prepared(0, prep_b2)
         .await
         .expect("after re-prepare(false), subscribe on primary succeeds");
     assert_eq!(kv2.message().await.unwrap().unwrap().sequence_number, 1);

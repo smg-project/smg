@@ -8,7 +8,7 @@ use smg_worker::{
     connection::engine::{
         AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
     },
-    worker::{EngineDial, ProfileOptions, RuntimeType, WorkerLoadResponse},
+    worker::{EngineDial, KvChannelPrep, ProfileOptions, RuntimeType, WorkerLoadResponse},
 };
 use tonic::{Status, Streaming};
 
@@ -277,7 +277,7 @@ impl EngineConnection for SglangSchedulerClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Sglang(Box::new(self.get_server_info().await?)).to_labels())
     }
-    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+    async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
         self.prepare_kv_events_channel().await
     }
 
@@ -285,8 +285,27 @@ impl EngineConnection for SglangSchedulerClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        prep: KvChannelPrep,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+            .await
+    }
+
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
+    }
+
+    async fn subscribe_load_records_prepared(
+        &self,
+        _dp_rank: Option<usize>,
+        prep: KvChannelPrep,
+    ) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records_prepared(prep)
             .await
             .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
@@ -340,7 +359,7 @@ impl EngineConnection for VllmEngineClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Vllm(Box::new(self.get_server_info().await?)).to_labels())
     }
-    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+    async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
         self.prepare_kv_events_channel().await
     }
 
@@ -348,8 +367,27 @@ impl EngineConnection for VllmEngineClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        prep: KvChannelPrep,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+            .await
+    }
+
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
+    }
+
+    async fn subscribe_load_records_prepared(
+        &self,
+        _dp_rank: Option<usize>,
+        prep: KvChannelPrep,
+    ) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records_prepared(prep)
             .await
             .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
@@ -401,7 +439,7 @@ impl EngineConnection for TrtllmServiceClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Trtllm(self.get_server_info().await?).to_labels())
     }
-    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+    async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
         self.prepare_kv_events_channel().await
     }
 
@@ -409,8 +447,27 @@ impl EngineConnection for TrtllmServiceClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        prep: KvChannelPrep,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+            .await
+    }
+
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
+    }
+
+    async fn subscribe_load_records_prepared(
+        &self,
+        _dp_rank: Option<usize>,
+        prep: KvChannelPrep,
+    ) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records_prepared(prep)
             .await
             .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
@@ -518,7 +575,7 @@ impl EngineConnection for TokenSpeedSchedulerClient {
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::TokenSpeed(Box::new(self.get_server_info().await?)).to_labels())
     }
-    async fn prepare_kv_events_channel(&self) -> Result<bool, Status> {
+    async fn prepare_kv_events_channel(&self) -> Result<KvChannelPrep, Status> {
         self.prepare_kv_events_channel().await
     }
 
@@ -526,8 +583,27 @@ impl EngineConnection for TokenSpeedSchedulerClient {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
 
+    async fn subscribe_kv_events_prepared(
+        &self,
+        start_seq: u64,
+        prep: KvChannelPrep,
+    ) -> Result<Streaming<KvEventBatch>, Status> {
+        self.subscribe_kv_events_with_load_records_prepared(start_seq, prep)
+            .await
+    }
+
     async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         self.subscribe_load_records()
+            .await
+            .map(|stream| Box::pin(stream) as LoadRecordStream)
+    }
+
+    async fn subscribe_load_records_prepared(
+        &self,
+        _dp_rank: Option<usize>,
+        prep: KvChannelPrep,
+    ) -> Result<LoadRecordStream, Status> {
+        self.subscribe_load_records_prepared(prep)
             .await
             .map(|stream| Box::pin(stream) as LoadRecordStream)
     }
