@@ -2236,7 +2236,7 @@ mod tests {
     }
 
     #[test]
-    fn bf16_avx2_short_destination_clamps_without_skipping_blocks() {
+    fn bf16_avx2_destination_clamps_without_skipping_blocks() {
         let src: Vec<f32> = (0..200u32)
             .map(|i| f32::from_bits(0x3e80_0000 + i.wrapping_mul(0x0001_3579)))
             .collect();
@@ -2245,7 +2245,7 @@ mod tests {
             .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
             .collect();
         let active = bf16_avx2_runs();
-        for dst_len in [0usize, 1, 20, 127, 128, 129, 300, 301] {
+        for dst_len in [0usize, 1, 20, 127, 128, 129, 300, 301, 400, 402, 512] {
             let usable = src.len().min(dst_len / 2);
             let mut dst = vec![0xA5_u8; dst_len];
             let (_, v0) = bf16_avx2_stats();
@@ -2264,6 +2264,18 @@ mod tests {
             assert!(
                 dst[usable * 2..].iter().all(|&b| b == 0xA5),
                 "trailing bytes untouched at dst_len={dst_len}"
+            );
+
+            let mut scalar = vec![0xA5_u8; dst_len];
+            write_bf16_words_scalar(&mut scalar, &src);
+            assert_eq!(
+                scalar[..usable * 2],
+                want_all[..usable * 2],
+                "scalar bf16 written prefix at dst_len={dst_len}"
+            );
+            assert!(
+                scalar[usable * 2..].iter().all(|&b| b == 0xA5),
+                "scalar trailing bytes untouched at dst_len={dst_len}"
             );
         }
     }
