@@ -204,10 +204,9 @@ impl Follower {
         {
             return Err(without_policy);
         }
-        let retired = self.fence.as_ref().is_some_and(|fence| {
-            self.log.retire_lead(at.term, || {
-                fence.state(Instant::now()) == (None, at.term, true)
-            })
+        let retired = self.fence.as_ref().is_some_and(|f| {
+            self.log
+                .retire_lead(at.term, || f.state(Instant::now()) == (None, at.term, true))
         });
         if !self.objects.restore_from(&self.store, cut) {
             return Ok(false);
@@ -1182,12 +1181,11 @@ impl Standby {
                 return Ended::waits(false, format!("the dial failed: {why}"));
             }
         };
-        let (place, hello_take) = if asks {
+        let (place, by) = if asks {
             (self.follower.asking(), None)
         } else {
             self.follower.log.place_with_take()
         };
-        let taken = hello_take.as_ref();
         let hello = proto::ReplicaHello {
             replica_id: self.shared.controller_id.clone(),
             last_applied_seq: place.seq,
@@ -1198,8 +1196,8 @@ impl Standby {
             last_applied_term: place.term,
             settings_digest: self.shared.replica_digest(place.seq),
             rate_limit_copies: true,
-            last_applied_acquired_at_micros: taken.map_or(0, |t| t.stamp),
-            last_applied_acquired_by: taken.map_or_else(String::new, |t| t.holder.clone()),
+            last_applied_acquired_at_micros: by.as_ref().map_or(0, |t| t.stamp),
+            last_applied_acquired_by: by.as_ref().map_or_else(String::new, |t| t.holder.clone()),
         };
         let (acknowledge, frames) = replica_frames(hello);
         let mut request = self.request(frames);
@@ -1258,17 +1256,12 @@ impl Standby {
                 };
                 staged = None;
                 let (at, rows) = (cut.at, cut.rows.len());
-                match self.follower.restore(cut, generation.as_ref(), spending) {
-                    Ok(true) => {
-                        self.shared.feed.keep_none();
-                        if let Some((t, _)) = sync.stated.as_ref().filter(|(_, t)| *t == at.term) {
-                            let log = &self.follower.log;
-                            log.note_take(at.term, Some(at), true, t.clone());
-                        }
-                    }
+                match self.follower.log.restoring_as(sync.stated.as_ref(), || {
+                    self.follower.restore(cut, generation.as_ref(), spending)
+                }) {
+                    Ok(true) => {}
                     // The rows landed alone. A redial must not vouch for the cut's spending.
                     Ok(false) if self.follower.place() == at => {
-                        self.shared.feed.keep_none();
                         return self.lost(leader, at, landed);
                     }
                     Ok(false) => return Ended::unfollowed(at, landed),
@@ -1291,21 +1284,10 @@ impl Standby {
                 }
                 if first
                     && batch.snapshot.is_none()
-                    && !sync.matches_position(place, hello_take.as_ref(), take_verified)
+                    && !sync.matches_position(place, by.as_ref(), take_verified)
                 {
-                    self.asks.store(true, Ordering::Relaxed);
-                    self.lag.asked();
-                    self.lag.forget();
-                    warn!(
-                        controller_id = %self.shared.controller_id, leader = %leader.controller_id,
-                        seq = place.seq, term = place.term,
-                        "cannot verify leader take; asking for snapshot"
-                    );
-                    return Ended {
-                        next: Next::Join,
-                        applied: landed,
-                        why: None,
-                    };
+                    self.fresh.store(false, Ordering::Relaxed);
+                    return self.lost(leader, place, landed);
                 }
                 match self.follower.apply(&batch, now) {
                     Ok(()) => {}

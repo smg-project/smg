@@ -53,7 +53,6 @@ const SETTLE: Duration = Duration::from_secs(5);
 const LOOK: Duration = Duration::from_secs(1);
 
 pub(crate) const WATCHES_MAX: usize = 4;
-
 type KeptCut = (u64, Arc<StoreCheckpoint>);
 
 #[derive(Clone, Debug)]
@@ -161,7 +160,7 @@ impl Feed {
         }
     }
 
-    pub(in crate::service::controller) fn keep_none(&self) {
+    fn keep_none(&self) {
         *self.rows.lock() = None;
     }
 
@@ -188,9 +187,8 @@ impl Feed {
 
     fn kept_at_head(&self) -> Option<Arc<StoreCheckpoint>> {
         let kept = self.rows.lock();
-        let head = self.log.head_and_restarts();
-        kept.as_ref()
-            .and_then(|(r, c)| ((c.at, *r) == head).then(|| Arc::clone(c)))
+        let (r, c) = kept.as_ref()?;
+        ((c.at, *r) == self.log.head_and_restarts()).then(|| Arc::clone(c))
     }
 
     fn floor(&self) -> Position {
@@ -626,13 +624,12 @@ pub(crate) fn open(
         term = source.term,
         "watch opened"
     );
-    let restarts = source.feed.log.head_and_restarts().1;
     let slot = source.feed.slot();
     Ok(Watching {
+        restarts: source.feed.log.head_and_restarts().1,
         source,
         asked: Asked { models },
         at: At::Start(start),
-        restarts,
         entries: Vec::new(),
         seen: 0,
         slot,
@@ -745,12 +742,11 @@ impl Watching {
                 At::Ended => return Poll::Ready(None),
                 At::Start(Start::After(place)) => {
                     let place = *place;
-                    let stamp = Log::stamp_at(self.restarts);
                     let feed = &self.source.feed;
                     if self.source.term.is_none() && feed.behind(place) {
                         return Poll::Pending;
                     }
-                    if !feed.log.same_restarts(&stamp) || !feed.holds(place) {
+                    if feed.log.head_and_restarts().1 != self.restarts || !feed.holds(place) {
                         let another = self.source.term.is_some() && !feed.passed(place);
                         let (store, now) = (&self.source.store, now.into_std());
                         let first = !store.decides_nothing(now);
@@ -764,7 +760,7 @@ impl Watching {
                         }
                         return self.start_again();
                     }
-                    self.at = At::Tail(place, stamp);
+                    self.at = At::Tail(place, Log::stamp_at(self.restarts));
                 }
                 At::Start(Start::Snapshot) => {
                     let (restarts, cut) = self.source.rows();
@@ -782,11 +778,10 @@ impl Watching {
                     return Poll::Ready(Some(Ok(worker_wire::page(page, last, at, epoch))));
                 }
                 At::Tail(place, stamp) => {
-                    if self.seen < self.entries.len() && !self.source.feed.log.same_restarts(stamp)
-                    {
-                        return self.start_again();
-                    }
                     while let Some(entry) = self.entries.get(self.seen) {
+                        if self.source.feed.log.head_and_restarts().1 != self.restarts {
+                            return self.start_again();
+                        }
                         self.seen += 1;
                         *place = entry.at;
                         if !self.asked.tells(entry) {

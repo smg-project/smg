@@ -151,7 +151,7 @@ pub(crate) struct Shared {
     /// `true` from the end of the drain's settle window on; an open decide stream ends at it.
     pub(crate) stop: watch::Receiver<bool>,
     log: Arc<Log>,
-    pub(super) feed: Feed,
+    feed: Feed,
     pub(crate) role: watch::Receiver<Option<u64>>,
     pub(crate) readers: Arc<Readers>,
     pub(crate) floors: Floors,

@@ -238,7 +238,7 @@ struct Ring {
     adoptions: u32,
     landed: Option<u32>,
     restarts: u64,
-    /// Term of the last restart under the log's own term (see [`Log::holds`]).
+    /// Term reused by a same-term restart from another or unverified take (see [`Log::holds`]).
     reused: u64,
     #[cfg(feature = "controller")]
     retired: u64,
@@ -460,7 +460,7 @@ impl Log {
 
     /// Whether a reader that another store's history left at `at` can continue here: the log holds
     /// that position under that term and retains every event after it.
-    /// False under a same-term restart's term, even at the floor (another take); reads still work.
+    /// False under a term reused by a different or unverified take's restart; reads still work.
     pub fn holds(&self, at: Position) -> bool {
         let r = self.ring.lock();
         (at == Position::default() || (at.term != 0 && r.reused != at.term)) && r.continues(at)
@@ -753,10 +753,25 @@ impl Log {
         if at.term == 0 || at.term < term || (ring.leads && at.term == term) {
             return Err(LogPositionLost);
         }
-        if at.term == term {
+        #[cfg(feature = "controller")]
+        let take = RESTORE_TAKE.with(|s| match s.borrow().as_ref() {
+            Some((l, t, n)) if std::ptr::eq(*l, self) && *n == at.term => Some(t.clone()),
+            _ => None,
+        });
+        #[cfg(feature = "controller")]
+        let same = ring.retired != term
+            && at.seq >= ring.head.seq
+            && matches!((ring.watched.take_for(term), &take), (Some(w), Some(s)) if w == s);
+        #[cfg(not(feature = "controller"))]
+        let same = false;
+        if at.term == term && !same {
             ring.reused = term;
         }
         ring.watched.restart(at);
+        #[cfg(feature = "controller")]
+        if let Some(take) = take {
+            ring.watched.note_take(at.term, take);
+        }
         ring.head = at;
         ring.adopting = None;
         ring.landed = None;
@@ -768,9 +783,27 @@ impl Log {
 }
 
 #[cfg(feature = "controller")]
+thread_local! {
+    static RESTORE_TAKE: std::cell::RefCell<Option<(*const Log, Take, u64)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "controller")]
 impl Log {
     pub(crate) const fn stamp_at(restarts: u64) -> ReadStamp {
         ReadStamp(None, Some(restarts))
+    }
+
+    pub(crate) fn restoring_as<R>(&self, by: Option<&(Take, u64)>, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<(*const Log, Take, u64)>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RESTORE_TAKE.with(|s| s.replace(self.0.take()));
+            }
+        }
+        let next = by.map(|(t, n)| (std::ptr::from_ref(self), t.clone(), *n));
+        let _reset = Reset(RESTORE_TAKE.with(|s| s.replace(next)));
+        f()
     }
 
     pub(crate) fn note_take(&self, term: u64, floor: Option<Position>, followed: bool, take: Take) {
@@ -793,10 +826,6 @@ impl Log {
     pub(crate) fn retired_lead(&self, term: u64) -> bool {
         let ring = self.ring.lock();
         term != 0 && ring.retired == term && self.leads_in(&ring, term).is_err()
-    }
-
-    pub(crate) fn same_restarts(&self, stamp: &ReadStamp) -> bool {
-        stamp.1.is_none_or(|want| self.ring.lock().restarts == want)
     }
 
     pub(crate) fn head_and_restarts(&self) -> (Position, u64) {

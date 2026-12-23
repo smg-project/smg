@@ -68,7 +68,6 @@ const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
 const RATE_LIMIT_FALLBACKS: &str = "x-smg-rate-limit-fallbacks";
-
 const TAKE_VERIFIED: &str = "x-smg-take-verified";
 
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
@@ -257,7 +256,6 @@ impl Replication {
             headers.get_bin(RATE_LIMIT_THROUGH),
             stream_now,
         )?;
-        let take_verified = hello.last_applied_seq != 0 && matches!(feed.restore, Restore::No);
         let fallbacks = headers.get(RATE_LIMIT_FALLBACKS).is_some_and(|v| v == "1");
         feed.rate_limit_fallbacks = hello.rate_limit_copies && fallbacks;
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
@@ -276,7 +274,7 @@ impl Replication {
                 .metadata_mut()
                 .insert(RATE_LIMIT_COPIES, AsciiMetadataValue::from_static("1"));
         }
-        if take_verified {
+        if hello.last_applied_seq != 0 && matches!(response.get_ref().feed.restore, Restore::No) {
             let one = AsciiMetadataValue::from_static("1");
             response.metadata_mut().insert(TAKE_VERIFIED, one);
         }
@@ -797,15 +795,13 @@ impl fmt::Display for Why {
                 "position {} is not held under term {}",
                 place.seq, place.term
             ),
-            Self::Take(at) => write!(
+            Self::Take(Position { seq, term }) => write!(
                 f,
-                "position {} under term {} was written by another take",
-                at.seq, at.term
+                "position {seq} under term {term} was written by another take"
             ),
-            Self::NoTake(at) => write!(
+            Self::NoTake(Position { seq, term }) => write!(
                 f,
-                "position {} under term {} names no take this leader can match",
-                at.seq, at.term
+                "position {seq} under term {term} names no take this leader can match"
             ),
             Self::Backlog(events) => write!(
                 f,

@@ -370,6 +370,157 @@ async fn a_same_term_rollback_does_not_park_a_stale_watch_before_or_after_restor
     assert!(reconnected.next().await.is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_same_writer_backlog_resync_keeps_a_behind_watch_held_and_post_restore_cursors_valid_across_promotion(
+) {
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b".to_owned(),
+        stamp: 22,
+    };
+
+    let leader_a = leader();
+    leader_a.register(0, 1, "model-a");
+    let mut standby = standby();
+    standby.follows(&leader_a);
+    standby
+        .feed
+        .log
+        .note_take(leader_a.head().term, None, true, take_a.clone());
+
+    // Leader A adds worker 1 at `cut_at` (still present in snapshot), then removes worker 1 at
+    // `removed_at`, then adds worker 2 at `after_remove`.
+    let w1 = leader_a.register(1, 1, "model-a");
+    let cut_a = leader_a.objects.checkpoint(&leader_a.store);
+    let cut_at = cut_a.at;
+    assert!(leader_a.objects.remove(&leader_a.store, w1, 1).is_some());
+    let removed_at = leader_a.head();
+    assert_eq!(
+        (removed_at.seq, removed_at.term),
+        (cut_at.seq + 1, cut_at.term)
+    );
+    let w2 = leader_a.register(2, 1, "model-a");
+    let after_remove = leader_a.head();
+
+    // Standby restores Leader A's earlier `cut_a` (same term, same take, forward seq): a synced
+    // standby at `cut_at` must hold a watcher whose cursor is `removed_at` rather than emitting
+    // SnapshotRequired (which would let the gateway install `cut_a` and revive removed worker 1).
+    let restored = standby
+        .feed
+        .log
+        .restoring_as(Some(&(take_a.clone(), cut_at.term)), || {
+            standby.follower.restore(cut_a, None, Default::default())
+        });
+    assert!(matches!(restored, Ok(true)), "{restored:?}");
+
+    let mut behind_watch = standby.watch(Start::After(removed_at), &[]);
+    let (woken, waker) = Woken::waker();
+    parks(&mut behind_watch, &waker);
+
+    // Once standby catches up to `after_remove`, the held watch delivers only `w2` without a
+    // snapshot, and post-restore cursors under term 1 remain valid in `holds`.
+    standby.follows(&leader_a);
+    woken.reads(1).await;
+    let event = next(&mut behind_watch).await;
+    let Some(Event::Registered(row)) = &event.event else {
+        panic!("expected post-remove registration, got {event:?}");
+    };
+    assert_eq!(
+        (row.id, event.seq, event.term),
+        (w2.0, after_remove.seq, after_remove.term)
+    );
+    drop(behind_watch);
+
+    let resumed = standby.watch(Start::After(after_remove), &[]);
+    assert!(
+        resumed.caught_up(),
+        "post-restore cursor under same writer must resume"
+    );
+    drop(resumed);
+
+    // Failover to term 2 (even with an unproven list): retained term-1 cursors must resume via
+    // `holds` without emitting SnapshotRequired or engaging the unproven-list hold.
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    let source = Source {
+        store: Arc::clone(&standby.store),
+        objects: Arc::clone(&standby.objects),
+        feed: standby.feed.clone(),
+        fence: standby.elector.fence(),
+        role: standby.role.subscribe(),
+        term: Some(2),
+        follows: Arc::clone(&standby.sync),
+    };
+    let mut failover_watch = open(
+        source,
+        &standby.readers,
+        &told("gateway-b"),
+        Start::After(removed_at),
+        Vec::new(),
+    )
+    .expect("failover watch opens");
+    let event = time::timeout(BRIEF, failover_watch.next())
+        .await
+        .expect("retained term-1 cursor must resume immediately on promoted leader")
+        .expect("event")
+        .expect("ok");
+    let Some(Event::Registered(row)) = &event.event else {
+        panic!("expected w2 registration across promotion, got {event:?}");
+    };
+    assert_eq!(row.id, w2.0);
+    assert!(
+        !standby.store.decides_nothing(clock()),
+        "valid retained term-1 cursor must not engage the unproven-list hold"
+    );
+    drop(failover_watch);
+
+    // Converse: a different-take forward restore under term 1 still marks term 1 reused and
+    // rejects stale cursors with SnapshotRequired.
+    let leader_c = leader();
+    leader_c.register(0, 1, "model-a");
+    let leader_b = leader();
+    leader_b.register(90, 1, "model-a");
+    leader_b.register(91, 1, "model-a");
+    let cut_b = leader_b.objects.checkpoint(&leader_b.store);
+    let cut_b_at = cut_b.at;
+    let standby_other = super::standby();
+    standby_other.follows(&leader_c);
+    assert!(cut_b_at.seq > standby_other.feed.log.head().seq);
+    standby_other
+        .feed
+        .log
+        .note_take(cut_b_at.term, None, true, take_a);
+    let restored = standby_other
+        .feed
+        .log
+        .restoring_as(Some(&(take_b, cut_b_at.term)), || {
+            standby_other
+                .follower
+                .restore(cut_b, None, Default::default())
+        });
+    assert!(matches!(restored, Ok(true)), "{restored:?}");
+    let mut stale = standby_other.watch(Start::After(cut_b_at), &[]);
+    assert!(!stale.caught_up());
+    let word = time::timeout(BRIEF, stale.next())
+        .await
+        .expect("different-take restore must emit SnapshotRequired")
+        .expect("word")
+        .expect("ok");
+    assert!(matches!(word.event, Some(Event::SnapshotRequired(_))));
+}
+
 #[tokio::test]
 async fn a_standbys_watch_stands_through_its_replicas_take_and_ends_with_that_lead() {
     let leader = leader();

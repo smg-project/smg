@@ -754,3 +754,178 @@ async fn a_deposed_leader_reports_spec_file_drift_after_a_same_term_replacement_
         "synced former leader must report spec file drift after same-term replacement supplies newer policy"
     );
 }
+
+#[tokio::test]
+async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_take_marks_reused() {
+    // Part 1: same-writer forward resync (e.g. Why::Backlog) under term 1 keeps `behind` and
+    // `holds` working for term-1 cursors, including across promotion to term 2.
+    let mut bed = Bed::new().await;
+    let (_elector, standing, standby, own) = standing_by_over(&bed, FIVE);
+    let lag = standby.lag.lag();
+    let now = lag.origin;
+    let leader_a = journaled_from(&LeasePlace::File("shared".into()), 0);
+    leader_a.0.set_term(1);
+    leader_a.0.upsert(facts("http://alpha:8000", 1));
+    let alpha_id = leader_a.0.checkpoint().rows[0].id;
+    let holds_a = bed.holds("leader-a", 1);
+    let holder_a = holds_a.holder.clone();
+    standing.send_replace(holds_a);
+    let named_a = standby.shared.leader_elsewhere();
+    lag.tell(Some((&take(&holder_a, 11), 1)));
+
+    let first_entries = entries(&leader_a.1, start(&leader_a.1));
+    // Leader A advances to cut_3 (alpha still present), then removes alpha at seq 4 and adds gamma.
+    leader_a.0.upsert(facts("http://beta:8000", 1));
+    let cut_3 = Arc::new(leader_a.0.checkpoint());
+    let cut_3_at = cut_3.at;
+    let cut_3_parts = parts(cut_3, now);
+    assert!(leader_a.0.remove(alpha_id, 1).is_some());
+    let removed_at = leader_a.1.head();
+    assert_eq!((removed_at.seq, removed_at.term), (cut_3_at.seq + 1, 1));
+    leader_a.0.upsert(facts("http://gamma:8000", 1));
+    let tail_after_cut = entries(&leader_a.1, cut_3_at);
+
+    let applied = AtomicBool::new(false);
+    let stream_a = async {
+        let mut opened = bed.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        for entry in &first_entries {
+            opened.says(stamped(batch(entry), &holder_a, 11, 1)).await;
+            let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+            assert_eq!(opened.frame().await, Some(ack));
+        }
+        // Routine same-writer backlog resync at cut_3_at under the same term and take.
+        opened.says(stamped(resync(), &holder_a, 11, 1)).await;
+        for part in &cut_3_parts {
+            opened.says(stamped(part.clone(), &holder_a, 11, 1)).await;
+        }
+        let ack = Frame::Ack(proto::ReplicationAck { seq: cut_3_at.seq });
+        assert_eq!(opened.frame().await, Some(ack));
+        opened.refuses(Status::unavailable("paused")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named_a, &applied), stream_a);
+    assert_eq!(ended.next, Next::Wait);
+    assert!(lag.synced(now));
+    assert_eq!(
+        standby.follower.place_with_take(),
+        (cut_3_at, Some(take(&holder_a, 11)))
+    );
+    assert!(
+        standby.follower.log.behind(removed_at),
+        "same-writer forward resync must keep behind true so a (T, n+1) watcher waits instead of reviving a removed worker"
+    );
+    assert!(
+        standby.follower.log.holds(cut_3_at),
+        "same-writer forward resync must keep holds true for the restored floor"
+    );
+
+    // Apply post-restore writes under term 1, then promote to term 2: retained term-1 cursors
+    // remain valid in `holds` across promotion.
+    let applied_tail = AtomicBool::new(false);
+    let stream_tail = async {
+        let mut opened = bed.opened().await;
+        let Some(Frame::Hello(hello)) = opened.frame().await else {
+            panic!("resume hello");
+        };
+        assert_eq!(hello.last_applied_seq, cut_3_at.seq);
+        assert_eq!(hello.last_applied_term, 1);
+        assert_eq!(hello.last_applied_acquired_at_micros, 11);
+        assert_eq!(hello.last_applied_acquired_by, holder_a);
+        for entry in &tail_after_cut {
+            opened.says(stamped(batch(entry), &holder_a, 11, 1)).await;
+            let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+            assert_eq!(opened.frame().await, Some(ack));
+        }
+        opened.refuses(Status::unavailable("done")).await;
+    };
+    let (ended, ()) = tokio::join!(standby.stream(&named_a, &applied_tail), stream_tail);
+    assert_eq!(ended.next, Next::Wait);
+    let gamma_at = leader_a.1.head();
+    assert!(standby.follower.log.holds(removed_at));
+    assert!(standby.follower.log.holds(gamma_at));
+
+    own.0.set_term(2);
+    assert!(
+        standby.follower.log.holds(removed_at) && standby.follower.log.holds(gamma_at),
+        "retained term-1 cursors after same-writer resync must remain valid in holds after promotion to term 2"
+    );
+
+    // Part 2: different-take forward restore under term 1 marks term 1 reused, and a subsequent
+    // same-writer forward resync from the replacement take preserves that reused mark.
+    let mut bed_b = Bed::new().await;
+    let (_elector_b, standing_b, standby_b, _own_b) = standing_by_over(&bed_b, FIVE);
+    let lag_b = standby_b.lag.lag();
+    let now_b = lag_b.origin;
+    let holds_a2 = bed_b.holds("leader-a", 1);
+    let holder_a2 = holds_a2.holder.clone();
+    standing_b.send_replace(holds_a2);
+    let named_a2 = standby_b.shared.leader_elsewhere();
+    lag_b.tell(Some((&take(&holder_a2, 11), 1)));
+    let applied_a2 = AtomicBool::new(false);
+    let stream_a2 = async {
+        let mut opened = bed_b.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        for entry in &first_entries {
+            opened.says(stamped(batch(entry), &holder_a2, 11, 1)).await;
+            let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
+            assert_eq!(opened.frame().await, Some(ack));
+        }
+        opened.refuses(Status::unavailable("gone")).await;
+    };
+    let (ended, ()) = tokio::join!(standby_b.stream(&named_a2, &applied_a2), stream_a2);
+    assert_eq!(ended.next, Next::Wait);
+
+    let leader_b = journaled_from(&LeasePlace::File("shared".into()), 0);
+    leader_b.0.set_term(1);
+    leader_b.0.upsert(facts("http://other-1:8000", 1));
+    leader_b.0.upsert(facts("http://other-2:8000", 1));
+    let b_cut_1 = Arc::new(leader_b.0.checkpoint());
+    let b_cut_1_at = b_cut_1.at;
+    let b_parts_1 = parts(b_cut_1, now_b);
+    leader_b.0.upsert(facts("http://other-3:8000", 1));
+    let b_cut_2 = Arc::new(leader_b.0.checkpoint());
+    let b_cut_2_at = b_cut_2.at;
+    let b_parts_2 = parts(b_cut_2, now_b);
+
+    let holds_b = bed_b.holds("leader-b", 1);
+    let holder_b = holds_b.holder.clone();
+    standing_b.send_replace(holds_b);
+    let named_b = standby_b.shared.leader_elsewhere();
+    lag_b.tell(Some((&take(&holder_b, 22), 1)));
+    let applied_b = AtomicBool::new(false);
+    let stream_b = async {
+        let mut opened = bed_b.opened().await;
+        assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
+        opened.says(stamped(resync(), &holder_b, 22, 1)).await;
+        for part in &b_parts_1 {
+            opened.says(stamped(part.clone(), &holder_b, 22, 1)).await;
+        }
+        let ack = Frame::Ack(proto::ReplicationAck {
+            seq: b_cut_1_at.seq,
+        });
+        assert_eq!(opened.frame().await, Some(ack));
+        // Second forward resync from the same replacement take B must NOT clear reused.
+        opened.says(stamped(resync(), &holder_b, 22, 1)).await;
+        for part in &b_parts_2 {
+            opened.says(stamped(part.clone(), &holder_b, 22, 1)).await;
+        }
+        let ack = Frame::Ack(proto::ReplicationAck {
+            seq: b_cut_2_at.seq,
+        });
+        assert_eq!(opened.frame().await, Some(ack));
+        opened.refuses(Status::unavailable("done")).await;
+    };
+    let (ended, ()) = tokio::join!(standby_b.stream(&named_b, &applied_b), stream_b);
+    assert_eq!(ended.next, Next::Wait);
+    assert!(
+        !standby_b.follower.log.holds(b_cut_2_at),
+        "different-take restore must mark term 1 reused and keep that mark across later same-writer resyncs"
+    );
+    assert!(
+        !standby_b.follower.log.behind(Position {
+            seq: b_cut_2_at.seq + 1,
+            term: 1,
+        }),
+        "different-take restore must exclude term 1 from behind even after a later same-writer resync"
+    );
+}
