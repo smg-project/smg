@@ -81,24 +81,24 @@ async fn placeholder_push_does_not_overwrite_reported_rank_sampled_at() {
         .overlap_ranks_for(worker.as_ref())
         .expect("overlap ranks for mixed report");
     assert_eq!(ranks.len(), 2);
-    assert_eq!(ranks[0].dp_rank, 0);
-    assert!(!ranks[0].is_placeholder);
-    assert_eq!(ranks[0].sampled_at, expected_rep);
-    assert_eq!(ranks[0].observe_at, expected_rep);
-    assert_eq!(ranks[0].waiting_tokens, 4_000);
-    assert_eq!(ranks[0].waiting_reqs, 1);
-    assert_eq!(ranks[1].dp_rank, 1);
-    assert!(ranks[1].is_placeholder);
+    assert_eq!(ranks[0].dp_rank, 1);
+    assert!(ranks[0].is_placeholder);
     assert_eq!(
-        ranks[1].sampled_at,
+        ranks[0].sampled_at,
         t_aged_recv - Duration::from_millis(2_000) - PUSHED_ONE_WAY_MARGIN
     );
     assert_eq!(
-        ranks[1].observe_at,
+        ranks[0].observe_at,
         t_aged_recv - Duration::from_millis(2_000)
     );
-    assert_eq!(ranks[1].waiting_tokens, 1_000);
-    assert_eq!(ranks[1].waiting_reqs, 0);
+    assert_eq!(ranks[0].waiting_tokens, 1_000);
+    assert_eq!(ranks[0].waiting_reqs, 0);
+    assert_eq!(ranks[1].dp_rank, 0);
+    assert!(!ranks[1].is_placeholder);
+    assert_eq!(ranks[1].sampled_at, expected_rep);
+    assert_eq!(ranks[1].observe_at, expected_rep);
+    assert_eq!(ranks[1].waiting_tokens, 4_000);
+    assert_eq!(ranks[1].waiting_reqs, 1);
 
     let fresh_placeholder = common::EngineLoad {
         waiting_uncached_tokens: Some(2_500),
@@ -532,19 +532,19 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .overlap_ranks_for(grpc_poll_mix.as_ref())
         .expect("overlap ranks in mixed Poll publication");
     assert_eq!(ranks.len(), 2);
-    assert!(!ranks[0].is_placeholder);
-    assert_eq!(ranks[0].sampled_at, poll_at);
-    assert_eq!(ranks[0].observe_at, poll_at);
-    assert!(ranks[1].is_placeholder);
+    assert!(ranks[0].is_placeholder);
     assert_eq!(
-        ranks[1].sampled_at,
+        ranks[0].sampled_at,
         t_ph - Duration::from_millis(50) - PUSHED_ONE_WAY_MARGIN
     );
     assert_eq!(
-        ranks[1].observe_at,
+        ranks[0].observe_at,
         t_ph - Duration::from_millis(50),
         "retained pushed gRPC placeholder must keep un-margined observe_at inside a Poll report"
     );
+    assert!(!ranks[1].is_placeholder);
+    assert_eq!(ranks[1].sampled_at, poll_at);
+    assert_eq!(ranks[1].observe_at, poll_at);
 
     let grpc_events_mix = worker_with_mode(
         "grpc://polled-ph-events.invalid:50051",
@@ -602,14 +602,14 @@ async fn mixed_push_poll_and_zmq_preserve_per_rank_observe_at() {
         .overlap_ranks_for(grpc_events_mix.as_ref())
         .expect("overlap ranks in mixed Events publication");
     assert_eq!(ranks.len(), 2);
-    assert_eq!(ranks[0].sampled_at, t_next - PUSHED_ONE_WAY_MARGIN);
-    assert_eq!(ranks[0].observe_at, t_next - PUSHED_ONE_WAY_MARGIN);
-    assert!(ranks[1].is_placeholder);
-    assert_eq!(ranks[1].sampled_at, poll_ph_at);
+    assert!(ranks[0].is_placeholder);
+    assert_eq!(ranks[0].sampled_at, poll_ph_at);
     assert_eq!(
-        ranks[1].observe_at, poll_ph_at,
+        ranks[0].observe_at, poll_ph_at,
         "polled placeholder must not gain a spurious +20ms margin inside an Events report"
     );
+    assert_eq!(ranks[1].sampled_at, t_next - PUSHED_ONE_WAY_MARGIN);
+    assert_eq!(ranks[1].observe_at, t_next - PUSHED_ONE_WAY_MARGIN);
 
     let zmq = worker_with_mode("tcp://zmq-ph.invalid:31000", "llama-3", ConnectionMode::Zmq);
     registry.register(Arc::clone(&zmq)).expect("register");
@@ -1403,4 +1403,114 @@ async fn flushed_busy_placeholder_does_not_inherit_excluded_rank_freshness_on_fa
     );
     assert!(after.report_or_kept(worker.url()).is_none());
     assert_eq!(after.report_for(&worker).map(|(_, ts)| ts), Some(stale));
+}
+
+#[tokio::test]
+async fn overlap_pages_presort_preserve_immutability_reuse_slots_and_bound_observe_at() {
+    use crate::load::state::OVERLAP_PAGE;
+
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://ov-pages.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+
+    let t_wake = Instant::now();
+    let t_read = t_wake + Duration::from_millis(300);
+    let rep = common::EngineLoad {
+        waiting_requests: 1,
+        waiting_uncached_tokens: Some(4_000),
+        dp_rank_count: Some(2),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let aged_ph = common::EngineLoad {
+        waiting_uncached_tokens: Some(1_000),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &rep, t_read);
+    monitor.apply_pushed_load_sent_by(&worker, 1, &aged_ph, t_read, t_wake);
+    monitor.flush_pushed();
+
+    let snap1 = monitor.load_snapshot();
+    assert!(snap1.has_placeholder_waiting());
+    let slot1 = snap1
+        .scored_with_baseline_for(worker.as_ref())
+        .and_then(|s| s.overlap_slot)
+        .expect("mixed placeholder worker gets overlap_slot");
+    let i1 = (slot1.get() - 1) as usize;
+    let ranks1 = snap1.overlap_pages()[i1 / OVERLAP_PAGE][i1 % OVERLAP_PAGE]
+        .as_deref()
+        .expect("overlap page populated");
+    assert!(
+        std::ptr::eq(
+            snap1
+                .overlap_ranks_for(worker.as_ref())
+                .expect("sample overlap"),
+            ranks1
+        ),
+        "Reading::overlap and OverlapPages must share one pre-sorted Arc slice"
+    );
+    assert_eq!(ranks1.len(), 2);
+    assert!(
+        ranks1[0].is_placeholder,
+        "earlier placeholder cutoff sorted first"
+    );
+    assert_eq!(
+        ranks1[0].observe_at, t_wake,
+        "buffered push observe_at must be bounded by sent_by"
+    );
+    assert!(!ranks1[1].is_placeholder);
+
+    let fresh_ph = common::EngineLoad {
+        waiting_uncached_tokens: Some(2_500),
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    let t_fresh = t_read + Duration::from_millis(50);
+    monitor.apply_pushed_load(&worker, 1, &fresh_ph, t_fresh);
+    monitor.flush_pushed();
+    let snap2 = monitor.load_snapshot();
+    let slot2 = snap2
+        .scored_with_baseline_for(worker.as_ref())
+        .and_then(|s| s.overlap_slot)
+        .expect("reused overlap_slot");
+    assert_eq!(slot2, slot1);
+    let ranks2 = snap2.overlap_pages()[i1 / OVERLAP_PAGE][i1 % OVERLAP_PAGE]
+        .as_deref()
+        .expect("updated overlap page");
+    assert_eq!(ranks2[1].waiting_tokens, 2_500);
+    assert_eq!(
+        snap1.overlap_pages()[i1 / OVERLAP_PAGE][i1 % OVERLAP_PAGE]
+            .as_deref()
+            .expect("old snapshot page immutable")[0]
+            .waiting_tokens,
+        1_000
+    );
+
+    monitor
+        .load_state
+        .publish(vec![(Arc::clone(&worker), LoadOutcome::Empty)]);
+    let withdrawn = monitor.load_snapshot();
+    assert!(!withdrawn.has_placeholder_waiting());
+    assert!(withdrawn.overlap_pages()[i1 / OVERLAP_PAGE][i1 % OVERLAP_PAGE].is_none());
+
+    monitor.apply_pushed_load(&worker, 0, &fresh_ph, t_fresh + Duration::from_millis(10));
+    monitor.flush_pushed();
+    let reused = monitor.load_snapshot();
+    assert_eq!(
+        reused
+            .scored_with_baseline_for(worker.as_ref())
+            .and_then(|s| s.overlap_slot),
+        Some(slot1),
+        "freed overlap slot must be reused"
+    );
+
+    monitor.load_state.clear();
+    assert!(monitor.load_snapshot().overlap_pages().is_empty());
 }

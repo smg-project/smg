@@ -50,6 +50,39 @@ use super::{
         PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
+#[inline(always)]
+pub(crate) fn same_overlap(
+    a: Option<&super::view::OverlapView<'_>>,
+    b: Option<&super::view::OverlapView<'_>>,
+) -> bool {
+    let k = |v: &super::view::OverlapView<'_>| (v.pages.as_ptr(), v.pages.len(), v.origin);
+    a.map(k) == b.map(k)
+}
+macro_rules! bind_overlap {
+    ($live:expr, $engine:expr, $facts:ident) => {
+        let _ov = $live.overlap();
+        let (mut _w, _l);
+        let $facts = if crate::engine::records::same_overlap($facts.overlap, _ov.as_ref()) {
+            &*$facts
+        } else {
+            _w = *$facts;
+            _w.overlap = _ov.as_ref();
+            _l = $engine.lend_on($facts, &_w);
+            &_w
+        };
+    };
+    ($live:expr, $engine:expr, $facts:ident, |$f:ident| $body:expr) => {{
+        let _ov = $live.overlap();
+        if !crate::engine::records::same_overlap($facts.overlap, _ov.as_ref()) {
+            let mut $f = *$facts;
+            $f.overlap = _ov.as_ref();
+            let _l = $engine.lend_on($facts, &$f);
+            return $body;
+        }
+    }};
+}
+pub(crate) use bind_overlap;
+
 use crate::{
     document::spec::AppliedSpec,
     load::{
@@ -335,6 +368,12 @@ impl<'a> Live<'a> {
     pub fn now_micros(&self) -> u64 {
         self.now_micros
     }
+    #[inline(always)]
+    pub(crate) fn overlap(&self) -> Option<super::view::OverlapView<'a>> {
+        let l = self.loads.filter(|l| l.has_placeholder_waiting())?;
+        let (pages, origin) = (l.overlap_pages(), self.clock.origin);
+        Some(super::view::OverlapView { pages, origin })
+    }
 
     #[inline(never)]
     fn write<const REST: bool>(&self, worker: &Arc<dyn Worker>, row: &mut Candidate) -> bool {
@@ -500,12 +539,14 @@ fn report_into(
     clock: &DecisionClock,
     row: &mut Candidate,
 ) -> bool {
-    let Some((sample, slot)) = loads.scored_for(worker.as_ref()) else {
+    let Some(scored) = loads.scored_with_baseline_for(worker.as_ref()) else {
         return false;
     };
     if row.role == Role::Decode {
-        row.decode_slot = slot;
+        row.decode_slot = scored.decode_slot;
     }
+    row.overlap_slot = scored.overlap_slot;
+    let sample = scored.sample;
     let (load, sampled_at_micros) = stated_report(sample.load, sample.sampled_at, row.role, clock);
     row.load = Some(load);
     row.load_sampled_at_micros = sampled_at_micros;

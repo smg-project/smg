@@ -115,6 +115,11 @@ impl Coefficients {
         *sum += f64::from(sent.requests) * self.sent_requests;
         *sum += sent.tokens as f64 * self.sent_tokens;
     }
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn reconciles_placeholders(&self) -> bool {
+        self.waiting_uncached_tokens > 0.0 && self.sent_tokens > 0.0
+    }
 
     /// A missing named value ends the sum under `over_least` and adds nothing otherwise.
     #[inline(always)]

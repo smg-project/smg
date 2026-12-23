@@ -104,6 +104,7 @@ fn a_repeat_can_compare_the_ranks_in_their_last_input_order() {
             id,
             at: None,
             excluded: false,
+            placeholder: false,
         });
         assert_eq!(samples[1..], expected);
         let storage = samples.as_ptr();
@@ -566,6 +567,23 @@ fn report_samples_notices_a_verdict_exclusion_change() {
         0,
         &mut previous
     ));
+}
+
+#[test]
+fn report_samples_notices_a_placeholder_change() {
+    let at = Instant::now();
+    let mut ph = rank(0, 0, 0.0, 0.0, None);
+    ph.sampled_at = Some(at);
+    ph.is_placeholder = true;
+    let mut real = ph.clone();
+    real.is_placeholder = false;
+    let mut previous = Vec::new();
+    assert!(report_samples(&report(vec![ph]), at, 0, &mut previous));
+    assert!(
+        report_samples(&report(vec![real.clone()]), at, 0, &mut previous),
+        "flipping is_placeholder changes the sample"
+    );
+    assert!(!report_samples(&report(vec![real]), at, 0, &mut previous));
 }
 
 #[test]

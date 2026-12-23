@@ -19,6 +19,9 @@ pub(crate) fn pick_drawn(
     live: &Live<'_>,
     facts: &mut RequestFacts<'_>,
 ) -> Option<Target> {
+    super::bind_overlap!(live, engine, facts, |f| {
+        pick_drawn(engine, pool, profile, workers, live, &mut f)
+    });
     with_buffers(move |buffers: &mut Buffers| {
         let Buffers { rows, scratch, .. } = buffers;
         if rows.len() < pool.len() {
@@ -48,6 +51,7 @@ pub(crate) fn pick_drawn_ruled(
     facts: &RequestFacts<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
+    super::bind_overlap!(live, engine, facts);
     with_buffers(move |buffers: &mut Buffers| {
         let Buffers { rows, scratch, .. } = buffers;
         let unsaid = pool.facts(live, false);
@@ -320,6 +324,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
 ) -> Decision {
     facts.now_micros = live.now_micros;
     let facts = &*facts;
+    super::bind_overlap!(live, engine, facts);
     // The closure takes its captures by value; a borrow of `cx` would be the address of this body's
     // own copy of it, one more write a decision.
     let decide = move |buffers: &mut Buffers| {
@@ -385,6 +390,7 @@ pub(crate) fn decide_by_canary(
     cx: &Constraints<'_>,
 ) -> Decision {
     facts.now_micros = live.now_micros;
+    super::bind_overlap!(live, engine, facts);
     if cx.stalled.is_empty() {
         by_canary_as::<false>(engine, pool, workers, live, facts, cx)
     } else {

@@ -864,6 +864,10 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
 ) -> Decision {
     let spec = &own.document.spec;
     let (engine, workers) = (spec.engine(), members.workers());
+    facts.now_micros = live.now_micros();
+    records::bind_overlap!(live, engine, facts, |f| by_facts::<RETRY, W>(
+        own, members, records, live, &mut f, cx, maker, late, now, whole, lent,
+    ));
     let rows = whole.rows();
     // Read before the keyed entry, so a leave told after a pin's choice is
     // seen where the pin is handed on.

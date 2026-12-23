@@ -53,6 +53,7 @@ pub(super) fn decide(
         live,
     };
     let first_alone = move || live.is_unread() && late.is_some_and(Made::names_first_target_alone);
+    crate::engine::records::bind_overlap!(live, engine, facts);
     engine.decide_keyed_among(facts, &rows, cx, records.regular(), first_alone)
 }
 
@@ -71,6 +72,7 @@ pub(super) fn decide_pin(
         workers,
         live,
     };
+    crate::engine::records::bind_overlap!(live, engine, facts);
     engine.decide_pin_among(facts, &rows, cx)
 }
 

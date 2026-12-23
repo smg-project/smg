@@ -291,7 +291,8 @@ pub(super) struct Reading {
     decode_slot: Option<NonZeroU32>,
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
-    overlap: Option<Box<[OverlapRank]>>,
+    overlap: Option<Arc<[OverlapRank]>>,
+    overlap_slot: Option<NonZeroU32>,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -318,8 +319,7 @@ impl Reading {
                 } else {
                     busy_at
                 };
-                let wait = r.num_waiting_uncached_tokens > 0
-                    || (!r.is_placeholder && r.num_waiting_reqs > 0);
+                let wait = r.num_waiting_uncached_tokens > 0 || r.num_waiting_reqs > 0;
                 window.push(r.max_running_requests);
                 (
                     busy_at,
@@ -355,7 +355,8 @@ impl Reading {
         };
         let placeholder_waiting = has_ph && has_wait;
         let overlap = placeholder_waiting.then(|| {
-            load.current_ranks()
+            let mut v = load
+                .current_ranks()
                 .map(|row| {
                     let s_at = row.sampled_at.unwrap_or(sampled_at);
                     let observe_at = if row.is_placeholder {
@@ -375,8 +376,9 @@ impl Reading {
                         is_placeholder: row.is_placeholder,
                     }
                 })
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
+                .collect::<Vec<_>>();
+            v.sort_unstable_by_key(|r| [r.sampled_at, r.observe_at][usize::from(r.is_placeholder)]);
+            Arc::from(v)
         });
         Self {
             load,
@@ -396,6 +398,7 @@ impl Reading {
             decode_mean: None,
             unmeasured_decode: false,
             overlap,
+            overlap_slot: None,
             complete_at,
             complete_ranks,
         }
@@ -911,6 +914,53 @@ pub struct ScoredLoad<'a> {
     /// [`LoadSnapshot::local_baseline`]; valid in later snapshots only while
     /// [`LoadSnapshot::changed_since`] does not report this worker.
     pub baseline_slot: Option<NonZeroU32>,
+    pub overlap_slot: Option<NonZeroU32>,
+}
+/// Slots per copy-on-write page in [`LoadSnapshot::overlap_pages`].
+pub const OVERLAP_PAGE: usize = 64;
+/// One copy-on-write page of pre-sorted placeholder overlap rank slices.
+pub type OverlapPage = [Option<Arc<[OverlapRank]>>; OVERLAP_PAGE];
+#[derive(Clone, Default)]
+struct OverlapPages {
+    pages: Arc<Vec<Arc<OverlapPage>>>,
+    free: Arc<Vec<NonZeroU32>>,
+    used: u32,
+}
+impl OverlapPages {
+    fn set(&mut self, slot: NonZeroU32, val: Option<Arc<[OverlapRank]>>) {
+        let i = (slot.get() - 1) as usize;
+        let pages = Arc::make_mut(&mut self.pages);
+        if i / OVERLAP_PAGE == pages.len() {
+            pages.push(Arc::new([const { None }; OVERLAP_PAGE]));
+        }
+        Arc::make_mut(&mut pages[i / OVERLAP_PAGE])[i % OVERLAP_PAGE] = val;
+    }
+    fn put(&mut self, prev: Option<NonZeroU32>, s: &mut Reading) {
+        s.overlap_slot = None;
+        let Some(ranks) = s.overlap.as_ref().filter(|_| s.scored()) else {
+            return;
+        };
+        let slot = prev
+            .or_else(|| Arc::make_mut(&mut self.free).pop())
+            .or_else(|| {
+                self.used = self.used.checked_add(1)?;
+                NonZeroU32::new(self.used)
+            });
+        if let Some(slot) = slot {
+            self.set(slot, Some(Arc::clone(ranks)));
+            s.overlap_slot = Some(slot);
+        }
+    }
+    fn free_slot(&mut self, slot: Option<NonZeroU32>) {
+        if let Some(slot) = slot {
+            self.set(slot, None);
+            Arc::make_mut(&mut self.free).push(slot);
+        }
+    }
+    fn remove(&mut self, e: &LoadEntry, keep: Option<NonZeroU32>) {
+        let slot = e.sample.as_ref().and_then(|s| s.overlap_slot);
+        self.free_slot(slot.filter(|&s| Some(s) != keep));
+    }
 }
 
 /// Vacant positions link to the next vacant position in `local_pages` (zero ends the list)
@@ -1118,6 +1168,7 @@ pub struct LoadSnapshot {
     counts: DecodeCounts,
     placeholder_waiting: usize,
     baselines: LocalBaselines,
+    overlaps: OverlapPages,
     stream: u64,
     sequence: u64,
     delta_len: u8,
@@ -1288,6 +1339,10 @@ impl LoadSnapshot {
     pub fn has_placeholder_waiting(&self) -> bool {
         self.placeholder_waiting > 0
     }
+    /// Borrow the pre-sorted placeholder overlap pages once for O(1) slot reads.
+    pub fn overlap_pages(&self) -> &[Arc<OverlapPage>] {
+        &self.overlaps.pages
+    }
 
     fn decode_bucket(&self, model: &str) -> Option<&DecodeModelTotals> {
         if model.is_empty() || model == UNKNOWN_MODEL_ID {
@@ -1401,6 +1456,7 @@ impl LoadSnapshot {
             sample: entry.update().sample()?,
             decode_slot: scored.decode_slot,
             baseline_slot: scored.baseline_slot,
+            overlap_slot: scored.overlap_slot,
         })
     }
 
@@ -1550,6 +1606,7 @@ impl LoadSnapshot {
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
         let mut baselines = LocalBaselines::default();
+        let mut overlaps = OverlapPages::default();
         let entries = loads
             .into_iter()
             .map(|(url, load)| {
@@ -1559,6 +1616,7 @@ impl LoadSnapshot {
                 };
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load), at, SampleState::Live);
+                overlaps.put(None, &mut sample);
                 if let Some(worker) = source.upgrade() {
                     let baseline_at = sample.baseline_at(worker.as_ref());
                     let has_explicit_timestamp = sample.load.sampled_at.is_some()
@@ -1597,6 +1655,7 @@ impl LoadSnapshot {
             counts,
             placeholder_waiting,
             baselines,
+            overlaps,
             ..Self::default()
         })
     }
@@ -1622,11 +1681,13 @@ impl TestFeed {
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
+        let mut overlaps = OverlapPages::default();
         let entries = loads
             .iter()
             .map(|(url, load)| {
                 let at = load.sampled_at.unwrap_or(published_at);
                 let mut sample = Reading::new(Arc::new(load.clone()), at, SampleState::Live);
+                overlaps.put(None, &mut sample);
                 sample.inherit_window(previous.prior_window(url));
                 sample.unmeasured_decode = true;
                 counts.unmeasured += 1;
@@ -1644,6 +1705,7 @@ impl TestFeed {
             entries,
             counts,
             placeholder_waiting,
+            overlaps,
             ..LoadSnapshot::default()
         }));
     }
@@ -1667,9 +1729,11 @@ impl TestFeed {
             }],
             ..Default::default()
         });
+        let mut overlaps = OverlapPages::default();
         let reported = loads.iter().map(|(url, load)| {
             let at = load.sampled_at.unwrap_or(now);
             let mut sample = Reading::new(Arc::new(load.clone()), at, SampleState::Live);
+            overlaps.put(None, &mut sample);
             sample.inherit_window(previous.prior_window(url));
             (url.as_str(), sample)
         });
@@ -1699,6 +1763,7 @@ impl TestFeed {
         self.0.send_replace(Arc::new(LoadSnapshot {
             entries,
             placeholder_waiting,
+            overlaps,
             ..LoadSnapshot::default()
         }));
     }
@@ -1721,12 +1786,14 @@ impl TestFeed {
         let mut placeholder_waiting = 0usize;
         let mut counts = DecodeCounts::default();
         let mut baselines = LocalBaselines::default();
+        let mut overlaps = OverlapPages::default();
         let entries = loads
             .iter()
             .map(|(url, load)| {
                 let sampled_at = load.sampled_at.unwrap_or(published_at);
                 let mut sample =
                     Reading::new(Arc::new(load.clone()), sampled_at, SampleState::Live);
+                overlaps.put(None, &mut sample);
                 sample.inherit_window(previous.prior_window(url));
                 if let Some(worker) = by_url.get(url.as_str()) {
                     let baseline_at = sample.baseline_at(worker.as_ref());
@@ -1756,6 +1823,7 @@ impl TestFeed {
             counts,
             placeholder_waiting,
             baselines,
+            overlaps,
             ..LoadSnapshot::default()
         }));
     }
@@ -1959,6 +2027,9 @@ impl<G: Generation> LoadState<G> {
                     });
                     report.baseline_slot = resolved
                         .and_then(|baseline| snapshot.baselines.update(prev_slot, baseline));
+                    snapshot
+                        .overlaps
+                        .put(earlier.and_then(|o| o.overlap_slot), &mut report);
                     if let Some(models) = registered_models {
                         let decode_local = match read.decode_window {
                             DecodeWindow::Unbuffered => {
@@ -2002,6 +2073,7 @@ impl<G: Generation> LoadState<G> {
                                     if was_scored && !slot.is_scored() {
                                         if let Some(sample) = slot.sample.as_mut() {
                                             snapshot.counts.retire_mean(sample);
+                                            snapshot.overlaps.free_slot(sample.overlap_slot.take());
                                         }
                                         if let Some(key) = &key {
                                             touched.push(Arc::clone(key));
@@ -2020,6 +2092,7 @@ impl<G: Generation> LoadState<G> {
                             snapshot.placeholder_waiting -=
                                 usize::from(old.has_placeholder_waiting());
                             snapshot.baselines.remove(old);
+                            snapshot.overlaps.remove(old, None);
                             snapshot.entries.remove(url);
                             if was_scored {
                                 touched.push(Arc::clone(&key));
@@ -2032,6 +2105,7 @@ impl<G: Generation> LoadState<G> {
             };
             let now_scored = sample.as_ref().is_some_and(Reading::scored);
             let kept_baseline_slot = sample.as_ref().and_then(|s| s.baseline_slot);
+            let kept_overlap_slot = sample.as_ref().and_then(|s| s.overlap_slot);
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 publication,
@@ -2046,6 +2120,7 @@ impl<G: Generation> LoadState<G> {
                 if old.sample.as_ref().and_then(|s| s.baseline_slot) != kept_baseline_slot {
                     snapshot.baselines.remove(old);
                 }
+                snapshot.overlaps.remove(old, kept_overlap_slot);
                 was_scored = old.is_scored();
             });
             snapshot.placeholder_waiting += usize::from(now_placeholder);
@@ -2151,6 +2226,7 @@ impl<G: Generation> LoadState<G> {
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
                     snapshot.baselines.remove(entry);
+                    snapshot.overlaps.remove(entry, None);
                     if snapshot.entries.remove(url) {
                         snapshot.placeholder_waiting -= usize::from(was_placeholder);
                         if was_scored {
@@ -2187,6 +2263,7 @@ impl<G: Generation> LoadState<G> {
                         if was_scored && !entry.is_scored() {
                             if let Some(sample) = entry.sample.as_mut() {
                                 snapshot.counts.retire_mean(sample);
+                                snapshot.overlaps.free_slot(sample.overlap_slot.take());
                             }
                             touched.push(Arc::clone(key));
                         }
@@ -2196,6 +2273,7 @@ impl<G: Generation> LoadState<G> {
                     snapshot.counts.remove(entry);
                     snapshot.placeholder_waiting -= usize::from(entry.has_placeholder_waiting());
                     snapshot.baselines.remove(entry);
+                    snapshot.overlaps.remove(entry, None);
                     if entry.is_scored() {
                         touched.push(Arc::clone(key));
                     }
@@ -2219,11 +2297,13 @@ impl<G: Generation> LoadState<G> {
             if !snapshot.entries.is_empty()
                 || snapshot.counts.used != 0
                 || snapshot.baselines.used != 0
+                || snapshot.overlaps.used != 0
             {
                 snapshot.entries = PersistentMap::default();
                 snapshot.counts = DecodeCounts::default();
                 snapshot.placeholder_waiting = 0;
                 snapshot.baselines = LocalBaselines::default();
+                snapshot.overlaps = OverlapPages::default();
                 changed.record_all();
             }
         });

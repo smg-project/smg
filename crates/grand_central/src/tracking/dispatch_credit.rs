@@ -18,6 +18,8 @@ use crate::engine::view::WorkerId;
 use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
 use crate::tracking::rank_credit::SentCredit;
+#[cfg(feature = "in-process")]
+use crate::{engine::view::OverlapView, stages::cost_terms::Coefficients};
 use crate::{
     engine::{Candidate, RequestFacts, Target},
     tracking::{
@@ -53,7 +55,7 @@ pub struct DispatchCredit {
     credits: Credits,
     follows: OnceLock<Arc<DispatchCredit>>,
     /// `u64::MAX` where the profile sets no time limit: no clock reaches a cutoff that far back.
-    ttl_micros: u64,
+    pub(crate) ttl_micros: u64,
     pub(crate) report_delay_micros: u64,
     limited: bool,
     floor: u32,
@@ -552,7 +554,7 @@ pub(crate) fn left(tokens: u32, held: u32, floor: u32) -> u32 {
 type Tally = RankTable;
 
 #[inline(always)]
-fn released_through(sample: u64, delay: u64, cutoff: u64) -> u64 {
+pub(crate) fn released_through(sample: u64, delay: u64, cutoff: u64) -> u64 {
     sample.saturating_sub(delay).max(cutoff)
 }
 
@@ -605,6 +607,32 @@ impl DispatchCreditPass<'_> {
                 let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
                 since.counts_through(self.through(sample))
             })
+    }
+    #[cfg(feature = "in-process")]
+    #[cold]
+    pub(crate) fn reconciled(&self, v: &OverlapView<'_>, r: &Candidate, t: &Coefficients) -> f64 {
+        use crate::load::load_report::with_overlap_caps;
+        self.tally.get(&(r.id, r.dp_rank)).map_or(0.0, |s| {
+            let rel = self.through(r.load.map_or(0, |_| r.load_sampled_at_micros));
+            let l = r.load.filter(|l| !l.queue_complete);
+            let w = l.map_or(0, |l| l.waiting_uncached_tokens);
+            let cost = |req, tok| f64::from(req) * t.sent_requests + tok as f64 * t.sent_tokens;
+            let mut out = None;
+            if w > 0 && r.overlap_slot.is_some() {
+                with_overlap_caps((v, r, None), (self.delay, self.cutoff), |(_, _, hi), sc| {
+                    if hi > rel {
+                        let rd = s.read_overlap((rel, None), sc, None, None);
+                        let wt = t.waiting_uncached_tokens.min(t.sent_tokens);
+                        let deduct = rd.matched.min(u64::from(w)) as f64 * wt;
+                        out = Some(cost(rd.sent.requests, rd.sent.tokens + rd.est) - deduct);
+                    }
+                });
+            }
+            out.unwrap_or_else(|| {
+                let c = s.counts_through(rel);
+                cost(c.requests, c.tokens)
+            })
+        })
     }
 
     /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer

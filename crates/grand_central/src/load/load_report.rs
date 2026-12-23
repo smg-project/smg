@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     iter,
     sync::Arc,
     time::{Duration, Instant},
@@ -6,6 +7,7 @@ use std::{
 
 use smg_worker::{
     identity::running_window::{StatedWindow, WindowAccumulator},
+    load::state::OVERLAP_PAGE,
     worker::{NamedValue, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 
@@ -13,6 +15,7 @@ use crate::{
     document::spec::AcrossRanks,
     engine::view::{permille, LoadRow, Role, SignalSource},
     load::signals::SignalColumn,
+    tracking::{dispatch_credit::released_through, rank_credit::OverlapBuf},
 };
 
 /// One worker's load row sums request and token counts and averages KV
@@ -167,6 +170,7 @@ pub(crate) enum ReportSample {
         id: i32,
         at: Option<Instant>,
         excluded: bool,
+        placeholder: bool,
     },
 }
 
@@ -188,6 +192,7 @@ pub(crate) fn report_samples(
             id: rank.dp_rank,
             at: rank.sampled_at,
             excluded: rank.verdict_excluded,
+            placeholder: rank.is_placeholder,
         })
     };
     let mut changed = true;
@@ -363,6 +368,54 @@ fn joined(across: AcrossRanks, so_far: f64, next: f64) -> f64 {
         AcrossRanks::Max => so_far.max(next),
         AcrossRanks::Min => so_far.min(next),
     }
+}
+use crate::engine::view::{Candidate, OverlapView};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OverlapCap {
+    pub cutoff: u64,
+    pub cap: u64,
+    pub reqs: u32,
+    pub ph: bool,
+    pub depth: bool,
+}
+type OverlapScratch = (Vec<OverlapCap>, OverlapBuf);
+thread_local! {
+    static OVERLAP_SCRATCH: Cell<OverlapScratch> = const { Cell::new((Vec::new(), OverlapBuf::new())) };
+}
+pub(crate) fn with_overlap_caps<R>(
+    (view, row, mean): (&OverlapView<'_>, &Candidate, Option<u32>),
+    (delay, ttl): (u64, u64),
+    f: impl FnOnce((u64, u64, u64), (&mut Vec<OverlapCap>, &mut OverlapBuf)) -> R,
+) -> Option<R> {
+    let i = (row.overlap_slot?.get() - 1) as usize;
+    let ranks = view.pages.get(i / OVERLAP_PAGE)?[i % OVERLAP_PAGE].as_deref()?;
+    let (mut caps, mut buckets) = OVERLAP_SCRATCH.take();
+    caps.clear();
+    let (mut total, mut ph_tot, mut max_c) = (0u64, 0u64, 0u64);
+    for r in ranks {
+        let fb = mean.map_or(0, |m| u64::from(r.waiting_reqs) * u64::from(m));
+        let cap = std::num::NonZeroU32::new(r.waiting_tokens).map_or(fb, |w| u64::from(w.get()));
+        if cap > 0 {
+            let ph = r.is_placeholder && r.waiting_reqs == 0;
+            (total, ph_tot) = (total + cap, ph_tot + u64::from(ph) * cap);
+            let at = [r.sampled_at, r.observe_at][usize::from(r.is_placeholder)];
+            let d = at.saturating_duration_since(view.origin).as_micros();
+            let cutoff = released_through(u64::try_from(d).unwrap_or(u64::MAX), delay, ttl);
+            max_c = max_c.max(cutoff);
+            let (reqs, depth) = (r.waiting_reqs, r.waiting_tokens == 0);
+            caps.push(OverlapCap {
+                cutoff,
+                cap,
+                reqs,
+                ph,
+                depth,
+            });
+        }
+    }
+    debug_assert!(caps.windows(2).all(|w| w[0].cutoff <= w[1].cutoff));
+    let out = f((total, ph_tot, max_c), (&mut caps, &mut buckets));
+    OVERLAP_SCRATCH.set((caps, buckets));
+    Some(out)
 }
 
 #[cfg(test)]

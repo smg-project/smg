@@ -21,6 +21,8 @@ use crate::{
         rank_credit::{RankCredit, SentCredit},
     },
 };
+#[cfg(feature = "in-process")]
+use crate::{engine::view::OverlapView, load::load_report::with_overlap_caps};
 
 pub(crate) fn profile() -> ProfileSpec {
     ProfileSpec {
@@ -369,6 +371,14 @@ impl LeastLoad {
         mean: f32,
         active: Option<(u32, u32)>,
     ) -> Result<f32, f32> {
+        #[cfg(feature = "in-process")]
+        if let Some(v) = facts.overlap {
+            if c.overlap_slot.is_some() && !r.queue_complete && active.is_none() {
+                if let Some(o) = self.owed_placeholder((facts, v, c, r), (entry, mean)) {
+                    return Ok(o);
+                }
+            }
+        }
         let sent = if active.is_some() {
             entry.map_or_else(SentCredit::default, |(since, at)| since.sent_through(at))
         } else if let Some((since, at)) = entry {
@@ -382,6 +392,40 @@ impl LeastLoad {
             SentCredit::default()
         };
         Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
+    }
+    #[cfg(feature = "in-process")]
+    #[cold]
+    fn owed_placeholder(
+        &self,
+        (f, view, c, r): (&RequestFacts<'_>, &OverlapView<'_>, &Candidate, &LoadRow),
+        (entry, rmean): (Option<(&RankCredit, u64)>, f32),
+    ) -> Option<f32> {
+        let (inf, m) = (f.in_flight(c), self.mean_prefill_tokens);
+        let k = u64::from(r.running) + u64::from(r.queued);
+        let ttl = f.now_micros.saturating_sub(self.sent.ttl_micros);
+        let dt = (self.sent.report_delay_micros, ttl);
+        with_overlap_caps((view, c, Some(m)), dt, |(mut q, ph, _), sc| {
+            let Some((s, rel)) = entry else {
+                let u = u64::from(inf).saturating_sub(k) * u64::from(m);
+                return (q + u.saturating_sub(ph)) as f32 + r.running as f32 * rmean;
+            };
+            let ec = Self::uses_default_rate(c.role).then_some((c.load_publication, dt.0));
+            let rd = s.read_overlap((rel, Some(m)), sc, Some((inf, k, m)), ec);
+            let (mut matched, mut d_run, e) = (rd.matched, 0, rd.ended);
+            if e > 0 && ec.is_some() {
+                let cap = (k + u64::from(rd.sent.requests))
+                    .saturating_sub(u64::from(rd.matched_reqs))
+                    .saturating_sub(u64::from(inf));
+                let dq = u32::from(c.role == Role::Decode && r.waiting_uncached_tokens == 0)
+                    * u64::from(e).min(cap).min(u64::from(r.queued)) as u32;
+                d_run = u64::from(e.saturating_sub(r.queued)).min(cap - u64::from(dq)) as u32;
+                q = q.saturating_sub(u64::from(dq) * u64::from(m));
+                matched = matched.min(q);
+            }
+            let usz = u64::from(rd.sent.unsized_requests.min(rd.sent.requests)) * u64::from(m);
+            let w = (q + rd.rem + (rd.sent.tokens + usz).saturating_sub(matched)) as f32;
+            w + r.running.saturating_sub(d_run) as f32 * rmean
+        })
     }
 
     #[cold]

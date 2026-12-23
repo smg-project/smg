@@ -77,6 +77,7 @@ fn decide_as<const APART: bool, const FOUND: bool>(
     cx: &Constraints<'_>,
     shadow: (u32, ShadowRows, Lends<'_>),
 ) -> (Decision, Shadow) {
+    super::bind_overlap!(live, engine, facts);
     let (binding, reads, lends) = shadow;
     // The closure takes its captures by value, as [`super::decide`]'s does:
     // a borrow of one would be the address of this body's own copy of it.
