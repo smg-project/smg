@@ -5210,3 +5210,192 @@ fn chain_index_entry_points_route_each_worker_to_its_own_shard() {
     assert_eq!(index.slab.shards.shard_free_len(w2 as usize), 1);
     assert_eq!(index.arena.shards.shard_pair_len(w2 as usize, 0), 1);
 }
+
+#[test]
+fn nonempty_bitmask_skips_empty_peers_silences_stale_bits_and_rotates_past_wrap() {
+    let arena = WordArena::new();
+    for s in 0..FREE_SHARDS as u32 {
+        set_shard(s);
+        let _ = arena
+            .alloc_pair([u64::from(s)].into_iter(), [u64::from(s)].into_iter(), 8)
+            .expect("cold pair");
+        let _ = arena.alloc_table(2).expect("cold table");
+        assert!(!arena.shards.is_shard_init(s as usize));
+    }
+    assert_eq!(arena.shards.take_steal_probes(), 0);
+    assert_eq!(arena.shards.nonempty_mask(0), 0);
+
+    set_shard(1);
+    let (p1, e1) = arena
+        .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 12)
+        .expect("p1");
+    arena.pair_release(p1, e1);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 1);
+    assert_eq!(
+        arena
+            .alloc_pair([1u64].into_iter(), [1u64].into_iter(), 12)
+            .expect("local pop")
+            .0,
+        p1
+    );
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 1);
+
+    set_shard(2);
+    let (p2a, e2a) = arena
+        .alloc_pair([2u64].into_iter(), [2u64].into_iter(), 12)
+        .expect("p2a clears stale bit 1");
+    assert_eq!(arena.shards.take_steal_probes(), 1);
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+    let (p2b, e2b) = arena
+        .alloc_pair([3u64].into_iter(), [3u64].into_iter(), 12)
+        .expect("p2b zero probes");
+    assert_eq!(arena.shards.take_steal_probes(), 0);
+    set_shard(62);
+    let (p62, e62) = arena
+        .alloc_pair([4u64].into_iter(), [4u64].into_iter(), 12)
+        .expect("p62");
+    set_shard(2);
+    arena.pair_release(p2a, e2a);
+    arena.pair_release(p2b, e2b);
+    set_shard(62);
+    arena.pair_release(p62, e62);
+    assert_eq!(arena.shards.nonempty_mask(1), (1u64 << 2) | (1u64 << 62));
+
+    set_shard(60);
+    let (got62, _) = arena
+        .alloc_pair([5u64].into_iter(), [5u64].into_iter(), 12)
+        .expect("rotate to 62 before 2");
+    assert_eq!(got62, p62);
+    assert_eq!(arena.shards.take_steal_probes(), 1);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 2);
+
+    set_shard(63);
+    let (got2b, _) = arena
+        .alloc_pair([6u64].into_iter(), [6u64].into_iter(), 12)
+        .expect("wrap past 63 to 2");
+    assert_eq!(got2b, p2b);
+    assert_eq!(arena.shards.take_steal_probes(), 1);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 2);
+    let (got2a, _) = arena
+        .alloc_pair([7u64].into_iter(), [7u64].into_iter(), 12)
+        .expect("2nd item still announced");
+    assert_eq!(got2a, p2a);
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+
+    set_shard(5);
+    let (stale_p, stale_e) = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("stale");
+    set_shard(10);
+    let (live_p, live_e) = arena
+        .alloc_pair([9u64].into_iter(), [9u64].into_iter(), 12)
+        .expect("live");
+    set_shard(5);
+    arena.pair_release(stale_p, stale_e);
+    let _ = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("pop stale");
+    set_shard(10);
+    arena.pair_release(live_p, live_e);
+    assert_eq!(arena.shards.nonempty_mask(1), (1u64 << 5) | (1u64 << 10));
+    set_shard(3);
+    let _ = arena.shards.take_steal_probes();
+    let (got_live, _) = arena
+        .alloc_pair([10u64].into_iter(), [10u64].into_iter(), 12)
+        .expect("skip stale 5 and take 10");
+    assert_eq!(got_live, live_p);
+    assert_eq!(arena.shards.take_steal_probes(), 2);
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+
+    set_shard(5);
+    arena.pair_release(stale_p, stale_e);
+    assert_eq!(arena.shards.nonempty_mask(1), 1u64 << 5);
+    let _ = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("re-pop");
+    let _ = arena
+        .alloc_pair([8u64].into_iter(), [8u64].into_iter(), 12)
+        .expect("local miss silences");
+    assert_eq!(arena.shards.nonempty_mask(1), 0);
+
+    let slab = RunSlab::new(1);
+    let blank = Window {
+        block: NONE,
+        base: 0,
+        engine: NONE,
+        len: 0,
+        children: NONE,
+        partials: NONE,
+        forwards: NONE,
+    };
+    for id in 0..ROOT_SHARDS {
+        assert_eq!(slab.alloc_root(id), id);
+    }
+    for s in 0..FREE_SHARDS as u32 {
+        set_shard(s);
+        let _ = slab.alloc(0, ROOT, blank).expect("cold run");
+    }
+    assert_eq!(slab.shards.take_steal_probes(), 0);
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+
+    set_shard(2);
+    let r2a = slab.alloc(0, ROOT, blank).expect("r2a");
+    let r2b = slab.alloc(0, ROOT, blank).expect("r2b");
+    set_shard(62);
+    let r62 = slab.alloc(0, ROOT, blank).expect("r62");
+    for id in [r2a, r2b, r62] {
+        slab.writer(id).meta.lock().dead = true;
+    }
+    set_shard(2);
+    slab.free_run(r2a);
+    slab.free_run(r2b);
+    set_shard(62);
+    slab.free_run(r62);
+    assert_eq!(slab.shards.nonempty_mask(0), (1u64 << 2) | (1u64 << 62));
+
+    set_shard(60);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r62));
+    assert_eq!(slab.shards.take_steal_probes(), 1);
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 2);
+
+    set_shard(63);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r2b));
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 2);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r2a));
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+    let _ = slab.alloc(0, ROOT, blank).expect("fresh with zero probes");
+    assert_eq!(slab.shards.take_steal_probes(), 2);
+
+    set_shard(5);
+    let r5 = slab.alloc(0, ROOT, blank).expect("r5");
+    set_shard(10);
+    let r10 = slab.alloc(0, ROOT, blank).expect("r10");
+    slab.writer(r5).meta.lock().dead = true;
+    slab.writer(r10).meta.lock().dead = true;
+    set_shard(5);
+    slab.free_run(r5);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r5));
+    set_shard(10);
+    slab.free_run(r10);
+    assert_eq!(slab.shards.nonempty_mask(0), (1u64 << 5) | (1u64 << 10));
+    set_shard(3);
+    let _ = slab.shards.take_steal_probes();
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r10));
+    assert_eq!(slab.shards.take_steal_probes(), 2);
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+
+    set_shard(7);
+    let r7 = slab.alloc(0, ROOT, blank).expect("r7");
+    slab.writer(r7).meta.lock().dead = true;
+    slab.free_run(r7);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r7));
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 7);
+    let _ = slab.alloc(0, ROOT, blank).expect("local miss silences run");
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+    slab.writer(r7).meta.lock().dead = true;
+    slab.free_run(r7);
+    assert_eq!(slab.shards.nonempty_mask(0), 1u64 << 7);
+    set_shard(8);
+    assert_eq!(slab.alloc(0, ROOT, blank), Some(r7));
+    assert_eq!(slab.shards.nonempty_mask(0), 0);
+}

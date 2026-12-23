@@ -423,8 +423,9 @@ impl RunSlab {
         window: Window,
         init_coverage: impl FnOnce(Coverage<'_>),
     ) -> Option<u32> {
-        if let Some(id) = self.shards.pop_free(&self.free) {
-            debug_assert!(!is_root(id));
+        let (id, reused) = self.shards.take_id(&self.free, &self.next)?;
+        debug_assert!(!is_root(id));
+        if reused {
             let (run, writer, coverage) = self.run_writer_and_coverage(id);
             let mut meta = writer.meta.lock();
             debug_assert!(meta.dead && coverage_is_empty(coverage, self.words));
@@ -432,8 +433,6 @@ impl RunSlab {
             meta.dead = false;
             return Some(id);
         }
-        let id = self.shards.take_fresh(&self.next)?;
-        debug_assert!(!is_root(id));
         let (run, writer, coverage) = self.run_writer_and_coverage(id);
         let mut meta = writer.meta.lock();
         run.start.store(start as u32, Ordering::Relaxed);
