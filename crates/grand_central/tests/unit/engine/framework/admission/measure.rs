@@ -2657,8 +2657,9 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
 
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
 
-    // Subcase A: 10 genuinely distinct mutually non-dominated ambiguous witnesses on [0, 950]
-    // plus 1 worker on [950, 1000] and 117 dominated lower-room workers.
+    // Subcase A: 10 genuinely distinct mutually non-dominated ambiguous witnesses on [100, 950],
+    // 1 worker on [950, 970), 1 on [0, 100) that holds the largest second and third rooms, and
+    // 116 dominated lower-room workers.
     {
         let tally_r = Arc::clone(&tally);
         let pool = Arc::new(room_holding(
@@ -2673,7 +2674,7 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
                 };
                 let mut r1 = load_limit(
                     &[(QUEUED, 1e-12), (CostTerm::Load(LoadField::ActiveKv), 1.0)],
-                    980.0,
+                    1200.0,
                     None,
                 );
                 r1.index = 2;
@@ -2686,7 +2687,7 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
                         (CostTerm::Load(LoadField::Running), 1.3e-12),
                         (CostTerm::Load(LoadField::ActiveKv), 1.3),
                     ],
-                    980.0 * 1.3,
+                    1200.0 * 1.3,
                     None,
                 );
                 r2.index = 3;
@@ -2705,11 +2706,13 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
             .enumerate()
             .map(|(i, w)| {
                 let (q, run, kv, active_kv) = if i < 10 {
-                    (i as i32, (9 - i) as i32, 0.05, 0.0)
+                    (i as i32, (9 - i) as i32, 0.05, 0.22)
                 } else if i == 10 {
-                    (0, 0, 0.0, 0.01)
+                    (0, 0, 0.0, 0.23)
+                } else if i == 11 {
+                    (0, 0, 0.9, 0.0)
                 } else {
-                    (0, 0, 0.5, 0.4)
+                    (0, 0, 0.5, 0.62)
                 };
                 let mut r = one_rank_load_reqs_only(q, kv, 0.0);
                 r.loads[0].num_running_reqs = run;
@@ -2777,24 +2780,26 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
             "(960, 5) must hit later-segment published witness lock-free"
         );
 
-        // Boundary miss past seg 0's p_max cliff (950) and seg 1's room (970) must not scan rows.
+        // A miss past the tied workers' p_max cliff (950) and over the next segment's room (970)
+        // passes every single maximum, so the tree answers it, from that segment's one worker.
         let before_cliff = rp.env_overflow_checks(0);
         let p_cliff_miss = Part {
-            tokens: 975,
+            tokens: 960,
             uncached: 0,
-            output: 5,
+            output: 15,
         };
         assert!(
             !pool.load_limits.fits_request(p_cliff_miss, FIRST),
-            "(975, 5) fits no worker"
+            "(960, 15) fits no worker"
         );
         let cliff_checks = rp.env_overflow_checks(0) - before_cliff;
         assert!(
-            cliff_checks <= 2,
-            "cliff miss past overflowed segment must not scan all rows (checks={cliff_checks})"
+            0 < cliff_checks && cliff_checks <= 2,
+            "cliff miss past overflowed segment must reach the tree and not scan all rows (checks={cliff_checks})"
         );
 
-        // Boundary miss above overflowed seg 0's envelope (500 + 485 = 985 > 980) prunes at root.
+        // A miss above the overflowed segment's envelope (500 + 485 = 985 > 980) passes every
+        // single maximum too (the worker on [0, 100) holds 1200), and the tree prunes it at root.
         let before_above = rp.env_overflow_checks(0);
         let p_above_miss = Part {
             tokens: 500,
@@ -2807,8 +2812,8 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
         );
         let above_checks = rp.env_overflow_checks(0) - before_above;
         assert!(
-            above_checks <= 6,
-            "above-envelope miss on overflowed segment must prune at root (checks={above_checks})"
+            0 < above_checks && above_checks <= 6,
+            "above-envelope miss on overflowed segment must reach the tree and prune at root (checks={above_checks})"
         );
 
         for p in [0, 100, 500, 949, 950, 960, 975, 999, 1000] {
@@ -2827,8 +2832,9 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
         }
     }
 
-    // Subcase B: 10 distinct mutually non-dominated ambiguous witnesses where ONLY slot 9
-    // (dropped from root's 6-slot witness array) accepts (7, 14), and all 128 reject (8, 13).
+    // Subcase B: 10 distinct mutually non-dominated ambiguous witnesses, 1e-14 apart so that
+    // their two lines tie, where ONLY slot 9 (dropped from root's 6-slot witness array) accepts
+    // (7, 14), and all 128 reject (8, 13).
     {
         let tally_r = Arc::clone(&tally);
         let pool = Arc::new(room_holding(
@@ -2845,9 +2851,9 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
                     &[
                         (
                             CostTerm::Load(LoadField::ActiveKv),
-                            30.0 * super::super::UNDER_SLACK - 21.0 - 1e-13,
+                            30.0 * super::super::UNDER_SLACK - 21.0 - 1e-14,
                         ),
-                        (QUEUED, 1e-13),
+                        (QUEUED, 1e-14),
                     ],
                     30.0,
                     None,
@@ -2861,9 +2867,9 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
                     &[
                         (
                             CostTerm::Load(LoadField::ActiveKv),
-                            50.0 * super::super::UNDER_SLACK - 27.3 - 10e-13,
+                            50.0 * super::super::UNDER_SLACK - 27.3 - 10e-14,
                         ),
-                        (CostTerm::Load(LoadField::Running), 1e-13),
+                        (CostTerm::Load(LoadField::Running), 1e-14),
                     ],
                     50.0,
                     None,
@@ -2884,7 +2890,9 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
             .enumerate()
             .map(|(i, w)| {
                 let (q, run, kv, active_kv) = if i < 9 {
-                    ((9 - i) as i32, (1 + i) as i32, 0.0, 0.001)
+                    // Slots 7 and 8 trade rows, which leaves slot 9 off the root's list.
+                    let row: i32 = [0, 1, 2, 3, 4, 5, 6, 8, 7][i];
+                    (9 - row, 1 + row, 0.0, 0.001)
                 } else if i == 9 {
                     (0, 10, 0.0, 0.001)
                 } else {
@@ -2938,8 +2946,8 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
         );
         let hit_checks = rp.env_overflow_checks(0) - before_hit;
         assert!(
-            hit_checks <= 32,
-            "overflow hit must prune dominated subtrees rather than scanning all 128 rows (checks={hit_checks})"
+            6 < hit_checks && hit_checks <= 32,
+            "overflow hit must descend past the root's 6 witnesses and prune dominated subtrees rather than scanning all 128 rows (checks={hit_checks})"
         );
 
         let before_miss = rp.env_overflow_checks(0);
@@ -2967,5 +2975,128 @@ fn ambiguous_env_segment_overflow_publishes_witnesses_and_bounds_fallback() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn near_tied_output_rules_publish_an_exact_two_point_frontier_at_any_pool_size() {
+    use std::sync::mpsc;
+
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let under = super::super::UNDER_SLACK;
+    // Rooms (200 - i, 10, 10.0000000000003, 300 + i), every eighth worker (1, 20, 30, 500): the
+    // two output rules are 3e-13 apart, twice one rounding tolerance of their lines.
+    for total in [16_usize, 64, 128] {
+        let tally_r = Arc::clone(&tally);
+        let pool = Arc::new(room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+                let running = CostTerm::Load(LoadField::Running);
+                let mut r0 = load_limit(
+                    &[(QUEUED, 1.0), (running, 200.0 * under - 1.0)],
+                    200.0,
+                    None,
+                );
+                r0.index = 1;
+                r0.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 0.0,
+                };
+                let active = CostTerm::Load(LoadField::ActiveKv);
+                let usage = CostTerm::Load(LoadField::KvUsage);
+                let mut r1 =
+                    load_limit(&[(active, 30.0 * under - 10.0), (usage, 10.0)], 30.0, None);
+                r1.index = 2;
+                r1.request_terms = RequestTerms {
+                    prompt: 0.0,
+                    output: 1.0,
+                };
+                let mut r2 =
+                    load_limit(&[(active, 30.0 * under - 10.000_000_000_000_3)], 30.0, None);
+                r2.index = 3;
+                r2.request_terms = RequestTerms {
+                    prompt: 0.0,
+                    output: 1.0,
+                };
+                let waiting = CostTerm::Load(LoadField::WaitingUncachedTokens);
+                let mut r3 = load_limit(&[(waiting, 1.0)], 500.0, None);
+                r3.index = 4;
+                r3.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 1.0,
+                };
+                vec![sends, r0, r1, r2, r3]
+            },
+            total,
+        ));
+        let now = Instant::now();
+        let loads: Vec<_> = pool
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let every_eighth = i % 8 == 0;
+                let (queued, usage) = if every_eighth {
+                    (0, 0.001)
+                } else {
+                    (i as i32, 0.0)
+                };
+                let mut r = one_rank_load_reqs_only(queued, usage, 0.0);
+                let rank = &mut r.loads[0];
+                rank.num_running_reqs = i32::from(every_eighth);
+                rank.active_token_usage = Some(if every_eighth { 0.0 } else { 0.001 });
+                if !every_eighth {
+                    rank.num_waiting_uncached_tokens = (200 - i) as i32;
+                }
+                r.sampled_at = Some(now);
+                (w.url().to_owned(), r)
+            })
+            .collect();
+        pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
+
+        let rp = pool.load_limits.request_pool(0).expect("request pool");
+        let flags = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
+        assert_ne!(
+            flags & 2,
+            0,
+            "total={total}: the rules are not tied, so the frontier is exact (flags={flags:#x})"
+        );
+        assert_eq!(
+            (flags >> 8) & 0xff,
+            2,
+            "total={total}: one point for each kind of worker (flags={flags:#x})"
+        );
+
+        // (1, 10) passes every single maximum and fits no worker; two points answer it.
+        let miss = Part {
+            tokens: 1,
+            uncached: 0,
+            output: 10,
+        };
+        let (got, watcher) = {
+            let _g = rp.inner.lock();
+            let limits = Arc::clone(&pool.load_limits);
+            let handle = thread::spawn(move || limits.fits_request(miss, FIRST));
+            let (tx, rx) = mpsc::channel();
+            let watcher = thread::spawn(move || {
+                let _ = tx.send(handle.join());
+            });
+            (rx.recv_timeout(Duration::from_millis(200)), watcher)
+        };
+        let _ = watcher.join();
+        let fit = match got {
+            Ok(Ok(fit)) => fit,
+            Err(_) => panic!("total={total}: the boundary miss waited for the pool's lock"),
+            Ok(Err(e)) => std::panic::resume_unwind(e),
+        };
+        assert!(!fit, "total={total}: (1, 10) fits no worker");
+        assert_eq!(
+            rp.env_overflow_checks(0),
+            0,
+            "total={total}: the miss read no worker under the pool's lock"
+        );
     }
 }

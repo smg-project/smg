@@ -942,20 +942,12 @@ fn build_worker_env(
     for (i, &(x0, m, c, res, rule, room)) in stack[..top].iter().enumerate() {
         let x1 = if i + 1 < top { stack[i + 1].0 } else { p_max };
         if x0 < x1 {
-            let x1e = eval_hi(x0, x1);
-            let prev_rule = if i > 0 { stack[i - 1].4 } else { u8::MAX };
-            let next_rule = if i + 1 < top { stack[i + 1].4 } else { u8::MAX };
+            // A prompt is whole: ties count at the segment's first and last whole prompt only.
+            let first = x0.ceil();
+            let last = (x1.ceil() - 1.0).min(eval_hi(x0, x1)).max(first);
             let tied = lines[..n].iter().any(|&(om, oc, _, orule, _)| {
-                if orule == rule {
-                    return false;
-                }
-                let t0 = 4.0 * line_tol((c, m), (oc, om), x0);
-                let t1 = 4.0 * line_tol((c, m), (oc, om), x1e);
-                let d0 = (oc - om * x0) - (c - m * x0);
-                let d1 = (oc - om * x1e) - (c - m * x1e);
-                (d0 <= t0 && d1 <= t1)
-                    || (orule != prev_rule && d0 <= t0)
-                    || (orule != next_rule && d1 <= t1)
+                let near = |x: f64| (oc - om * x) - (c - m * x) <= line_tol((c, m), (oc, om), x);
+                orule != rule && (near(first) || near(last))
             });
             let seg_sig = if tied { active_row_sig(rq, on, rc) } else { 0 };
             out.push(EnvSeg::single(
@@ -1010,7 +1002,8 @@ fn merge_witnesses(
         let mut keep = 0_usize;
         for idx in 0..len {
             let w = win.slots[idx];
-            if !row_of(w).is_some_and(|rq_w| row_dom(&rq_s, &rq_w, on, rc)) {
+            // The first slot owns the segment's line, so it stays where `s` dominates it.
+            if idx == 0 || !row_of(w).is_some_and(|rq_w| row_dom(&rq_s, &rq_w, on, rc)) {
                 win.slots[keep] = w;
                 keep += 1;
             }
@@ -1198,22 +1191,23 @@ fn merge_env(
                             let xc = (sa.c - sb.c) / (sa.m - sb.m);
                             let (steep, flat) = if sa.m > sb.m { (sa, sb) } else { (sb, sa) };
                             if x < xc && xc < hi {
-                                push_seg(
-                                    dst,
-                                    EnvSeg {
-                                        x0: x,
-                                        x1: xc,
-                                        ..steep
-                                    },
-                                );
-                                push_seg(
-                                    dst,
-                                    EnvSeg {
-                                        x0: xc,
-                                        x1: hi,
-                                        ..flat
-                                    },
-                                );
+                                // A whole prompt beside the crossing can go to either line's workers.
+                                let near = |p: f64| {
+                                    let gap = (steep.c - steep.m * p) - (flat.c - flat.m * p);
+                                    gap.abs() <= scale * env_tol(sa, sb, p)
+                                };
+                                let sides = [
+                                    (x, xc, steep, flat, xc.ceil() - 1.0),
+                                    (xc, hi, flat, steep, xc.ceil()),
+                                ];
+                                for (x0, x1, own, other, at) in sides {
+                                    let seg = if x0 <= at && at < x1 && near(at) {
+                                        merge_witnesses(own, other, rows, cfg)
+                                    } else {
+                                        own
+                                    };
+                                    push_seg(dst, EnvSeg { x0, x1, ..seg });
+                                }
                             } else if xc <= x {
                                 let w = if (ya0 - yb0).abs() <= t0 {
                                     merge_witnesses(flat, steep, rows, cfg)
@@ -1432,20 +1426,25 @@ impl EnvTree {
     fn fits(
         &self,
         (p, o): (f64, f64),
-        (asked, on, rc): (&Row, u8, usize),
+        (terms, asked, on, rc): (&[RequestTerms; RULES], &Row, u8, usize),
         rows: &[Option<(u64, Row, Row)>],
     ) -> bool {
         if self.cap == 0 || self.root_env().is_empty() {
             return false;
         }
-        self.fits_node(1, self.cap.trailing_zeros(), (p, o), (asked, on, rc), rows)
+        let steep = (0..rc)
+            .filter(|&r| on & (1 << r) != 0 && terms[r].output > 0.0)
+            .map(|r| terms[r].prompt / terms[r].output)
+            .fold(0.0, f64::max);
+        let height = self.cap.trailing_zeros();
+        self.fits_node(1, height, (p, o, steep), (asked, on, rc), rows)
     }
 
     fn fits_node(
         &self,
         node: usize,
         height: u32,
-        (p, o): (f64, f64),
+        at @ (p, o, steep): (f64, f64, f64),
         (asked, on, rc): (&Row, u8, usize),
         rows: &[Option<(u64, Row, Row)>],
     ) -> bool {
@@ -1503,8 +1502,9 @@ impl EnvTree {
                     true
                 } else {
                     let y = seg.c - seg.m * p;
-                    let slack =
-                        f64::from(2 * height + 4) * line_tol((seg.c, seg.m), (seg.c, seg.m), p);
+                    // A line merged away below passes this one by the steepest rule's rounding.
+                    let wide = (2.0 * y.max(0.0) + steep, 2.0 * steep);
+                    let slack = f64::from(2 * height + 4) * line_tol((seg.c, seg.m), wide, p);
                     o <= y + slack
                 };
                 need_descend |= under_bound;
@@ -1512,8 +1512,8 @@ impl EnvTree {
         }
         need_descend
             && node < self.cap
-            && (self.fits_node(2 * node, height - 1, (p, o), (asked, on, rc), rows)
-                || self.fits_node(2 * node + 1, height - 1, (p, o), (asked, on, rc), rows))
+            && (self.fits_node(2 * node, height - 1, at, (asked, on, rc), rows)
+                || self.fits_node(2 * node + 1, height - 1, at, (asked, on, rc), rows))
     }
 }
 
@@ -2081,7 +2081,7 @@ impl RequestPool {
                 lvl.env.flush(&lvl.rows, (on, rc));
                 lvl.env.fits(
                     (f64::from(part.tokens), f64::from(part.output)),
-                    (asked, on, rc),
+                    (&self.rule_terms, asked, on, rc),
                     &lvl.rows,
                 )
             }

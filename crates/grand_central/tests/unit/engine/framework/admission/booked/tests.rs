@@ -291,3 +291,188 @@ fn a_kept_pair_offer_leaves_when_both_distinct_sides_end_and_stays_on_duplicate_
         );
     }
 }
+
+/// An envelope tree over one worker a row, beside the rows it was built from.
+struct EnvFixture {
+    tree: super::EnvTree,
+    rows: Vec<Option<(u64, super::Row, super::Row)>>,
+    terms: [super::RequestTerms; super::RULES],
+    on: u8,
+    rc: usize,
+}
+
+/// `charges` holds each rule's cost of a prompt token and of an output token, `rooms` one room a
+/// rule for each worker.
+fn env_fixture(charges: &[(f64, f64)], rooms: &[Vec<f64>]) -> EnvFixture {
+    let mut terms = [super::RequestTerms::default(); super::RULES];
+    for (term, &(prompt, output)) in terms.iter_mut().zip(charges) {
+        *term = super::RequestTerms { prompt, output };
+    }
+    let (rc, on) = (charges.len(), (1_u8 << charges.len()) - 1);
+    let rows: Vec<_> = rooms
+        .iter()
+        .enumerate()
+        .map(|(slot, rooms)| {
+            let mut rq = [f64::INFINITY; super::RULES];
+            rq[..rc].copy_from_slice(rooms);
+            Some((slot as u64, rq, rq))
+        })
+        .collect();
+    let mut tree = super::EnvTree::default();
+    tree.reserve_slot(rows.len() - 1, &rows, (on, rc));
+    for (slot, row) in rows.iter().flatten().enumerate() {
+        tree.set(slot as u32, &row.1, (&terms, on, rc));
+    }
+    tree.flush(&rows, (on, rc));
+    EnvFixture {
+        tree,
+        rows,
+        terms,
+        on,
+        rc,
+    }
+}
+
+impl EnvFixture {
+    /// Whether the tree finds a worker for the request, whether a scan of every row does, and
+    /// how many workers the tree checked.
+    fn fits(&self, prompt: u32, output: u32) -> (bool, bool, usize) {
+        let mut asked = [0.0; super::RULES];
+        for (load, term) in asked.iter_mut().zip(&self.terms).take(self.rc) {
+            *load = term.load_of(prompt, output);
+        }
+        let takes = |rq: &super::Row| (0..self.rc).all(|r| asked[r] < rq[r]);
+        let before = self.tree.overflow_checks.load(SeqCst);
+        let at = (f64::from(prompt), f64::from(output));
+        let cfg = (&self.terms, &asked, self.on, self.rc);
+        let found = self.tree.fits(at, cfg, &self.rows);
+        let scanned = self.rows.iter().flatten().any(|(_, rq, _)| takes(rq));
+        let checked = self.tree.overflow_checks.load(SeqCst) - before;
+        (found, scanned, checked)
+    }
+
+    fn agrees_with_a_scan(&self, prompts: [u32; 2], outputs: [u32; 2]) {
+        for prompt in prompts[0]..=prompts[1] {
+            for output in outputs[0]..=outputs[1] {
+                let (found, scanned, _) = self.fits(prompt, output);
+                assert_eq!(
+                    found, scanned,
+                    "the tree and a scan differ at ({prompt}, {output})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_worker_tied_at_a_whole_prompt_does_not_hide_one_on_the_same_line() {
+    // Worker 8's two rules meet at prompt 10. Worker 9 holds the same flat line and alone takes
+    // (10, 100): 0.29 * 100 rounds under 29.
+    let mut rooms: Vec<Vec<f64>> = (1..=8)
+        .map(|i| vec![f64::from(i), f64::from(101 - i), 500.0])
+        .collect();
+    rooms.push(vec![30.0, 29.0, 140.0]);
+    rooms.push(vec![13.0, 29.0, 143.0]);
+    let pool = env_fixture(&[(1.0, 0.0), (0.0, 0.29), (1.0, 1.3)], &rooms);
+    assert!(pool.fits(10, 100).1, "worker 9 takes (10, 100)");
+    pool.agrees_with_a_scan([8, 13], [98, 101]);
+
+    // Worker 1's rules meet 1.5e-11 under prompt 1000, farther than the lookup's tolerance of a
+    // prompt there. Only worker 0 takes 100,000 output tokens at that prompt.
+    let rooms = [
+        vec![1003.0, 29_290.0, 30_100.3],
+        vec![1020.0, 29_290.0, 30_100.0],
+    ];
+    let pool = env_fixture(&[(1.0, 0.0), (0.29, 0.29), (0.1, 0.3)], &rooms);
+    assert!(pool.fits(1000, 100_000).1, "worker 0 takes it");
+    pool.agrees_with_a_scan([998, 1003], [99_999, 100_001]);
+}
+
+#[test]
+fn a_crossing_at_a_whole_prompt_lists_the_workers_of_both_lines() {
+    // Worker 1's steep rule crosses worker 0's flat line at prompt 2, where only worker 1 takes
+    // one output token. Worker 2 covers every prompt under 2.
+    let under = super::super::UNDER_SLACK;
+    let rooms = [
+        vec![10.0, under, 2.0 * under, 1e7],
+        vec![3.0, 5.0, 10.0, 20_002.2],
+        vec![2.0, 10.0, 20.0, 1e7],
+    ];
+    let charges = [(1.0, 0.0), (0.0, 1.0), (0.0, 2.0), (10_000.8, 0.6)];
+    let pool = env_fixture(&charges, &rooms);
+    let root = pool.tree.root_env();
+    let at_two = root.iter().find(|seg| seg.x0 <= 2.0 && 2.0 < seg.x1);
+    let listed = at_two.is_some_and(|seg| seg.witnesses().contains(&1));
+    assert!(
+        listed,
+        "the root lists worker 1 at prompt 2, so the frontier publishes it"
+    );
+    assert!(pool.fits(2, 1).1, "worker 1 takes (2, 1)");
+    pool.agrees_with_a_scan([0, 4], [0, 6]);
+}
+
+#[test]
+fn the_descent_bound_covers_a_steep_line_merged_into_an_overflowed_segment() {
+    // Six workers on one flat line fill the segment at prompt 3. Worker 6's steep rule passes
+    // through (3, 1) and is merged into that segment, then dropped from its full list.
+    let under = super::super::UNDER_SLACK;
+    let mut rooms: Vec<Vec<f64>> = (0..6)
+        .map(|i| {
+            vec![
+                f64::from(11 - i),
+                under,
+                2.0 * under,
+                f64::from(200_000 + i),
+            ]
+        })
+        .collect();
+    rooms.push(vec![4.0, 5.0, 10.0, 30_003.0]);
+    rooms.push(vec![3.0, 10.0, 20.0, 200_000.0]);
+    let charges = [(1.0, 0.0), (0.0, 1.0), (0.0, 2.0), (10_000.8, 0.6)];
+    let pool = env_fixture(&charges, &rooms);
+    let overflowed = pool.tree.root_env().iter().any(|seg| seg.overflow);
+    assert!(
+        overflowed,
+        "the segment at prompt 3 holds more workers than it lists"
+    );
+    assert!(pool.fits(3, 1).1, "worker 6 takes (3, 1)");
+    pool.agrees_with_a_scan([2, 4], [0, 3]);
+
+    let (found, _, checked) = pool.fits(3, 2);
+    assert!(
+        !found && checked <= 6,
+        "over every line, the root ends it: {checked} checks"
+    );
+}
+
+/// Workers 9 to 12 meet at the kink (10, 10). Worker 10 holds one ulp more room than worker 9
+/// under the first two rules and alone takes (10, 10).
+fn kink_of_four() -> EnvFixture {
+    let mut rooms: Vec<Vec<f64>> = (0..9)
+        .map(|k| vec![1.3 * f64::from(30 - k), 40.0, f64::from(1 + k)])
+        .collect();
+    rooms.push(vec![13.0, 20.0, 30.0]);
+    rooms.push(vec![13.0_f64.next_up(), 20.0_f64.next_up(), 30.0]);
+    rooms.push(vec![f64::INFINITY, 20.0, 30.0]);
+    rooms.push(vec![f64::INFINITY, 20.0, 30.0]);
+    env_fixture(&[(0.0, 1.3), (1.0, 1.0), (1.0, 0.0)], &rooms)
+}
+
+#[test]
+fn the_tree_finds_the_one_worker_that_fits_at_a_kink_of_four() {
+    let pool = kink_of_four();
+    assert!(pool.fits(10, 10).1, "worker 10 takes (10, 10)");
+    pool.agrees_with_a_scan([8, 12], [8, 12]);
+}
+
+#[test]
+fn a_witness_that_dominates_a_segments_owner_does_not_replace_it() {
+    // Worker 9 owns the segment's line, the one of its second rule; worker 10's row dominates
+    // worker 9's.
+    let pool = kink_of_four();
+    let owner = super::EnvSeg::single((10.0, 11.0), (1.0, 20.0, 0.0, 20.0), (9, 1, true, 0));
+    let line = (0.0, 10.0_f64.next_up(), 0.0, 13.0_f64.next_up());
+    let other = super::EnvSeg::single((10.0, 11.0), line, (10, 0, true, 0));
+    let merged = super::merge_witnesses(owner, other, &pool.rows, (pool.on, pool.rc));
+    assert_eq!(merged.witnesses(), [9, 10], "the line's owner stays listed");
+}
