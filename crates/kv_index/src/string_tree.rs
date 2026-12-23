@@ -1604,11 +1604,6 @@ impl Tree {
         self.add_tenant_chars(tenant_id, size);
         if !node.attach_tenant_if_absent(tenant_id, 0) {
             self.sub_tenant_chars(tenant_id, size);
-            // A removal of the tenant that ran since the count was written took it off the root, so
-            // the row leaves at zero; an eviction never takes the root and keeps a zero row.
-            if !self.root.tenant_last_access_time.contains_key(tenant_id) {
-                self.drop_count_at_zero(tenant_id);
-            }
         }
     }
 
@@ -1616,11 +1611,23 @@ impl Tree {
         if chars == 0 {
             return;
         }
-        if let Some(mut count) = self.tenant_char_count.get_mut(tenant_id.as_ref()) {
-            let removed = chars.min(*count);
-            *count -= removed;
-            self.total_char_count.fetch_sub(removed, Ordering::Relaxed);
-        }
+        self.tenant_char_count
+            .remove_if_mut(tenant_id.as_ref(), |key, count| {
+                let removed = chars.min(*count);
+                *count -= removed;
+                self.total_char_count.fetch_sub(removed, Ordering::Relaxed);
+                if *count == 0
+                    && !self
+                        .root
+                        .tenant_last_access_time
+                        .contains_key(tenant_id.as_ref())
+                {
+                    self.root_tenants.remove(key.slot());
+                    true
+                } else {
+                    false
+                }
+            });
     }
 
     /// Not synchronized with concurrent mutation: callers must quiesce writers first.
@@ -2666,9 +2673,6 @@ impl Tree {
             for entry in &curr.tenant_last_access_time {
                 let tenant_id = entry.key();
                 self.sub_tenant_chars(tenant_id, edge_chars + NODE_WEIGHT);
-                if !self.root.tenant_last_access_time.contains_key(tenant_id) {
-                    self.drop_count_at_zero(tenant_id);
-                }
             }
             for child_entry in &curr.children {
                 stack.push(Arc::clone(child_entry.value()));

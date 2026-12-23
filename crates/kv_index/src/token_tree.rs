@@ -5,6 +5,7 @@ use std::{
     borrow::Borrow,
     collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hash, Hasher},
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
@@ -2800,37 +2801,56 @@ impl TokenTree {
         if !node.tenant_last_access_time.contains_key(tenant_id) {
             return Some((0, parent_snapshot));
         }
+        let strip = || {
+            let removed = if Arc::ptr_eq(node, &self.root) {
+                self.clear_root_row(tenant_id)
+            } else {
+                node.tenant_last_access_time.remove(tenant_id).is_some()
+            };
+            if removed {
+                tokens.len()
+            } else {
+                0
+            }
+        };
         // Hold `tenant_token_count` across ownership removal so no concurrent sweep sees the
         // stripped node while its tokens still count toward live budget.
-        let mut count = self.tenant_token_count.get_mut(tenant_id);
-        let cur_count = count.as_deref().copied().unwrap_or(0);
-        if !allow_remove(cur_count) {
-            return None;
-        }
-        // Eviction skips `self.root`, but keep its bit cleared under the shard lock if passed.
-        let removed = if Arc::ptr_eq(node, &self.root) {
-            node.tenant_last_access_time
-                .remove_if(tenant_id, |key, _| {
-                    self.root_tenants.remove(key.slot());
-                    true
-                })
-                .is_some()
-        } else {
-            node.tenant_last_access_time.remove(tenant_id).is_some()
-        };
-        let len = if removed { tokens.len() } else { 0 };
-        drop(tokens);
-        if len > 0 {
-            if let Some(count) = count.as_deref_mut() {
-                let dec = len.min(*count);
+        let mut allow_remove = Some(allow_remove);
+        let mut removed_len = None;
+        self.tenant_token_count
+            .remove_if_mut(tenant_id, |key, count| {
+                if !allow_remove.take().is_some_and(|f| f(*count)) {
+                    return false;
+                }
+                let len = strip();
+                removed_len = Some(len);
+                let Some(len) = NonZeroUsize::new(len) else {
+                    return false;
+                };
+                let dec = len.get().min(*count);
                 *count -= dec;
                 self.total_token_count.fetch_sub(dec, Ordering::Relaxed);
-                if matches!(debit, Debit::ClearRootAtZero) && *count == 0 {
-                    self.clear_root_row(tenant_id);
+                if *count == 0 {
+                    let drop_row = match debit {
+                        Debit::ClearRootAtZero => !self.clear_root_row(tenant_id),
+                        Debit::KeepRoot => {
+                            !self.root.tenant_last_access_time.contains_key(tenant_id)
+                        }
+                    };
+                    if drop_row {
+                        self.root_tenants.remove(key.slot());
+                        return true;
+                    }
                 }
+                false
+            });
+        if let Some(allow_remove) = allow_remove {
+            if !allow_remove(0) {
+                return None;
             }
+            removed_len = Some(strip());
         }
-        Some((len, parent_snapshot))
+        removed_len.map(|len| (len, parent_snapshot))
     }
 
     /// Remove empty nodes walking up via parent pointers.
@@ -2955,14 +2975,17 @@ impl TokenTree {
 
     /// Callers holding a `tenant_token_count` guard match `ensure_root_rows_cold` lock order:
     /// `tenant_token_count` then `root.tenant_last_access_time`.
-    fn clear_root_row<Q: Hash + Eq + ?Sized>(&self, tenant: &Q)
+    fn clear_root_row<Q: Hash + Eq + ?Sized>(&self, tenant: &Q) -> bool
     where
         TenantKey: Borrow<Q>,
     {
-        self.root.tenant_last_access_time.remove_if(tenant, |k, _| {
-            self.root_tenants.remove(k.slot());
-            true
-        });
+        self.root
+            .tenant_last_access_time
+            .remove_if(tenant, |k, _| {
+                self.root_tenants.remove(k.slot());
+                true
+            })
+            .is_some()
     }
 
     #[cfg(test)]
