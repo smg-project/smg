@@ -194,7 +194,12 @@ impl PoolMembers {
         let list = (&self.workers, records.ids(), (labels != 0).then_some(cut));
         let (woke, faults) = admitted.staffed_into(
             &load_limits,
-            (pool, slot, Some(labels), own.object.lists.get().is_some()),
+            (
+                pool,
+                slot,
+                Some(labels),
+                own.object.lists.get().map(|l| &**l),
+            ),
             list,
             loads,
             (&own.clock, now),
@@ -1069,7 +1074,7 @@ impl InProcess {
                 break;
             }
             let (applied, conflicted, faults) =
-                admitted.restaff_pools(&batches, loads, (&self.clock, now), &mut drops);
+                admitted.restaff_pools(&batches, &**lists, loads, (&self.clock, now), &mut drops);
             self.note_upkeep(faults);
             any_applied |= applied;
             if !conflicted {

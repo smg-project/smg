@@ -87,7 +87,7 @@ impl Admitted {
                 pool,
                 super::slot_bit(phase, role),
                 listed.2.is_none().then_some(0),
-                false,
+                None,
             ),
             listed,
             loads,

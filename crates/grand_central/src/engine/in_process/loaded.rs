@@ -201,8 +201,8 @@ impl InProcess {
         // `pool_members_with_fixed_facts` must ask once per worker in list order.
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
-        let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
-        members.role = lent.cell.role();
+        let mut members =
+            self.pool_members_with_fixed_facts(spec, lent.workers, lent.cell.role(), facts_of);
         if let Some(records) = members.records.get_mut() {
             if let Some(summary) = lent.cell.summary() {
                 records.set_summary(summary);

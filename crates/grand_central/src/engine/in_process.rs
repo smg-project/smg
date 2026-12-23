@@ -390,8 +390,11 @@ impl PoolMembers {
     /// Fixed worker facts, pool engines and pool number for the life of the list.
     #[must_use]
     pub fn records(&self, spec: &AppliedSpec, clock: &DecisionClock) -> &PoolRecords {
-        self.records
-            .get_or_init(|| PoolRecords::new(&self.workers, spec, clock))
+        self.records.get_or_init(|| {
+            PoolRecords::with_fixed_facts_and_role(&self.workers, spec, clock, self.role, |_| {
+                FixedFacts::default()
+            })
+        })
     }
 
     /// How many times the list's reports were converted, or zero before its records exist.
@@ -1343,11 +1346,14 @@ impl InProcess {
         &self,
         spec: &AppliedSpec,
         pool: &Arc<[Arc<dyn Worker>]>,
+        role: Option<Role>,
         facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> PoolMembers {
-        let records = PoolRecords::with_fixed_facts(pool, spec, &self.clock, facts_of);
+        let records =
+            PoolRecords::with_fixed_facts_and_role(pool, spec, &self.clock, role, facts_of);
         PoolMembers {
             records: OnceLock::from(records),
+            role,
             ..self.pool_members(pool)
         }
     }

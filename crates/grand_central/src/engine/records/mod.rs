@@ -686,6 +686,25 @@ pub struct PoolRecords {
     states: Box<[Arc<WorkerRuntime>]>,
 }
 
+const fn role_bit(role: Role) -> u8 {
+    match role {
+        Role::Single => 1,
+        Role::Prefill => 2,
+        Role::Decode => 4,
+        Role::Encode => 8,
+    }
+}
+
+const fn uniform_role(mask: u8) -> Option<Role> {
+    match mask {
+        1 => Some(Role::Single),
+        2 => Some(Role::Prefill),
+        4 => Some(Role::Decode),
+        8 => Some(Role::Encode),
+        _ => None,
+    }
+}
+
 impl PoolRecords {
     /// The records of `workers` under `spec` on `clock`, with no fixed facts given beyond each
     /// worker object.
@@ -701,6 +720,17 @@ impl PoolRecords {
         workers: &[Arc<dyn Worker>],
         spec: &AppliedSpec,
         clock: &DecisionClock,
+        facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
+    ) -> Self {
+        Self::with_fixed_facts_and_role(workers, spec, clock, None, facts_of)
+    }
+
+    #[must_use]
+    pub(crate) fn with_fixed_facts_and_role(
+        workers: &[Arc<dyn Worker>],
+        spec: &AppliedSpec,
+        clock: &DecisionClock,
+        published_role: Option<Role>,
         mut facts_of: impl FnMut(&Arc<dyn Worker>) -> FixedFacts,
     ) -> Self {
         let lists = spec.lists();
@@ -755,7 +785,14 @@ impl PoolRecords {
                 }
             })
             .collect();
-        let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
+        let mut role_mask = 0u8;
+        let ids: Box<[WorkerId]> = fixed
+            .iter()
+            .map(|row| {
+                role_mask |= role_bit(row.role);
+                row.id
+            })
+            .collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
         let masks = spec.engine().label_masks();
@@ -786,12 +823,8 @@ impl PoolRecords {
         let kinds = Kinds::of(fixed.len(), stated_at, |places| {
             RoundRobin::set_key(&fixed, places)
         });
-        let list_role = fixed.split_first().and_then(|(first, rest)| {
-            rest.iter()
-                .all(|row| row.role == first.role)
-                .then_some(first.role)
-        });
-        let regular = fixed.is_empty() || list_role == Some(Role::Single);
+        let regular = role_mask & !role_bit(Role::Single) == 0;
+        let list_role = published_role.or_else(|| uniform_role(role_mask));
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::whole_key(&fixed),

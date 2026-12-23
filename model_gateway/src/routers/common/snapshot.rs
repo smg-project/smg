@@ -416,6 +416,10 @@ impl ModelLists for RegistryLists {
             hand(LentList::of(snap.pool(pools[0]), &own));
         }
     }
+
+    fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+        self.0.resolve_model_alias(model)
+    }
 }
 
 #[cfg(any(test, feature = "test-util"))]

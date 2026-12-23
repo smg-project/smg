@@ -85,7 +85,7 @@ fn a_lists_records_take_the_image_bit_its_host_says() {
     let engine = preset("round_robin");
     let (list, asked) = (pool(4), Cell::new(0));
     let spec = engine.standing_spec();
-    let members = engine.pool_members_with_fixed_facts(spec, &list, |worker| {
+    let members = engine.pool_members_with_fixed_facts(spec, &list, None, |worker| {
         asked.set(asked.get() + 1);
         FixedFacts {
             vision: Arc::ptr_eq(worker, &list[1]),

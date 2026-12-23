@@ -35,6 +35,7 @@ use super::{
 use crate::{
     document::spec::{RateLimitBy, ViewLists, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
+        in_process::lists::ModelLists,
         records::{
             object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
             DecisionClock,
@@ -3406,7 +3407,7 @@ impl Admitted {
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
-        (pool, slot, labels, has_lists): (usize, u16, Option<u64>, bool),
+        (pool, slot, labels, lists): (usize, u16, Option<u64>, Option<&dyn ModelLists>),
         listed: (&Workers, &[WorkerId], Option<&[u32]>),
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
@@ -3426,7 +3427,13 @@ impl Admitted {
             labels,
             confirmed: false,
         };
-        let entry = self.enter_one(&mut kept, (load_limits, meta), listed, w);
+        let before = defer.sink().faults;
+        let entry = self.enter_one(
+            &mut kept,
+            (load_limits, meta, lists),
+            listed,
+            (w, defer.sink()),
+        );
         let Kept { known, by_key, .. } = &mut *kept;
         let k = &mut known[idx];
         let added = push_listed(&mut k.lists[pool], entry);
@@ -3443,6 +3450,7 @@ impl Admitted {
             k.refresh[pool] |= slot | dead;
             k.staff_seq[pool] = k.staff_seq[pool].wrapping_add(1);
         }
+        let has_lists = lists.is_some();
         if has_lists {
             compact_provisional(&mut k.lists[pool], by_key, idx, pool);
         }
@@ -3454,7 +3462,6 @@ impl Admitted {
         #[cfg(test)]
         tests::run_the_staff_step();
         let up = Update::Join(prune, loads);
-        let before = defer.sink().faults;
         let ok = self.restated(&mut kept, up, Some((w, ls)), defer.sink(), clock, now);
         (ok, defer.sink().faults - before)
     }
@@ -3493,6 +3500,7 @@ impl Admitted {
     pub(crate) fn restaff_pools(
         &self,
         batches: &[PoolRestaff],
+        provider: &dyn ModelLists,
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -3500,6 +3508,7 @@ impl Admitted {
         let (w, p, ls) = (&mut deferred.0, &mut deferred.1, &mut deferred.2);
         let mut defer = LoadDefer::enter(p);
         let mut kept = self.kept.lock();
+        let before = defer.sink().faults;
         let mut applied = Vec::new();
         let mut conflicted = false;
         for (lim, pool, covered, seq, lists) in batches {
@@ -3532,7 +3541,12 @@ impl Admitted {
                     labels: Some(*labels),
                     confirmed: true,
                 };
-                entered.push(self.enter_one(&mut kept, (lim, meta), one, w));
+                entered.push(self.enter_one(
+                    &mut kept,
+                    (lim, meta, Some(provider)),
+                    one,
+                    (w, defer.sink()),
+                ));
             }
             let Kept { known, by_key, .. } = &mut *kept;
             let k = &mut known[idx];
@@ -3550,10 +3564,9 @@ impl Admitted {
             applied.push((idx, *pool, *covered));
         }
         if applied.is_empty() {
-            return (false, conflicted, 0);
+            return (false, conflicted, defer.sink().faults - before);
         }
         let up = Update::Join(Prune::Many(&applied), loads);
-        let before = defer.sink().faults;
         let _reopened = self.restated(&mut kept, up, Some((w, ls)), defer.sink(), clock, now);
         (true, conflicted, defer.sink().faults - before)
     }
@@ -3561,9 +3574,9 @@ impl Admitted {
     fn enter_one(
         &self,
         kept: &mut Kept,
-        (load_limits, meta): (&Arc<LoadLimits>, EnterMeta),
+        (load_limits, meta, lists): (&Arc<LoadLimits>, EnterMeta, Option<&dyn ModelLists>),
         (workers, ids, cut): (&Workers, &[WorkerId], Option<&[u32]>),
-        deferred: &mut Vec<Arc<dyn Worker>>,
+        (deferred, payloads): (&mut Vec<Arc<dyn Worker>>, &mut DeferredPayloads),
     ) -> Listed {
         let Kept {
             known,
@@ -3636,15 +3649,28 @@ impl Admitted {
                                     continue;
                                 }
                                 let model = &*known[at].model;
+                                if model == UNKNOWN_MODEL_ID {
+                                    rejoin.insert((at, m.pool));
+                                    continue;
+                                }
+                                let resolved = match lists {
+                                    Some(lists) => {
+                                        let Some(alias) =
+                                            caught(|| lists.resolve_model_alias(model), payloads)
+                                        else {
+                                            continue;
+                                        };
+                                        alias
+                                    }
+                                    None => None,
+                                };
+                                let target = resolved.as_deref().unwrap_or(model);
                                 let mut has_cards = false;
                                 let serves_canonical = worker.any_model(&mut |card| {
                                     has_cards = true;
-                                    card.id == model
+                                    card.id == target
                                 });
-                                if model == UNKNOWN_MODEL_ID
-                                    || serves_canonical
-                                    || (!has_cards && worker.model_id() == model)
-                                {
+                                if serves_canonical || (!has_cards && worker.model_id() == target) {
                                     rejoin.insert((at, m.pool));
                                 }
                             }

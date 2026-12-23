@@ -166,6 +166,10 @@ impl crate::engine::ModelLists for ControllerLists {
         let own = ListCell::default().with_role(role);
         hand(LentList::of(EMPTY.get_or_init(|| Arc::from([])), &own));
     }
+
+    fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+        self.0.registry().resolve_model_alias(model)
+    }
 }
 
 pub(crate) struct Shared {

@@ -460,6 +460,11 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// worker. Hold no registry guard while calling `hand`; the engine calls this off the request
     /// path to keep staffed load limits current across membership changes.
     fn role_lists_of(&self, _model: &str, _role: Role, _hand: &mut dyn FnMut(LentList<'_>)) {}
+
+    /// Canonical model id for an active alias, or `None` when `model` resolves to itself.
+    fn resolve_model_alias(&self, _model: &str) -> Option<Arc<str>> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
