@@ -91,9 +91,10 @@ impl InklingAudioEncoderParams {
     }
 }
 
-const FRAMES_PER_CHUNK: usize = 16;
+const FRAMES_PER_CHUNK: usize = 32;
+const FFT_BATCH_FRAMES: usize = 1;
 
-/// Sixteen frame lanes for one FFT bin, aligned to a cache line for AVX2.
+/// Thirty-two frame lanes for one FFT bin, aligned to a cache line for AVX2.
 #[derive(Clone, Copy)]
 #[repr(align(64))]
 struct ChunkFrames([f32; FRAMES_PER_CHUNK]);
@@ -335,16 +336,14 @@ impl fmt::Debug for DmelFrontend {
 struct DmelScratch {
     frames: Vec<Complex32>,
     fft_scratch: Vec<Complex32>,
-    row_mag: Vec<f32>,
     mag_cols: Vec<ChunkFrames>,
 }
 
 impl DmelScratch {
     fn new(frontend: &DmelFrontend) -> Self {
         Self {
-            frames: vec![Complex32::new(0.0, 0.0); FRAMES_PER_CHUNK * frontend.n_fft],
+            frames: vec![Complex32::new(0.0, 0.0); FFT_BATCH_FRAMES * frontend.n_fft],
             fft_scratch: vec![Complex32::new(0.0, 0.0); frontend.fft.get_inplace_scratch_len()],
-            row_mag: vec![0.0_f32; frontend.fft_bins],
             mag_cols: vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); frontend.fft_bins],
         }
     }
@@ -426,26 +425,34 @@ impl DmelFrontend {
         let mut frame = 0;
         while frame < frame_count {
             let count = FRAMES_PER_CHUNK.min(frame_count - frame);
-            let chunk_frames = &mut scratch.frames[..count * n_fft];
-            window_chunk(
-                samples,
-                left_pad,
-                rms_scale,
-                self.hop_length,
-                &self.window,
-                n_fft,
-                frame,
-                chunk_frames,
-            );
-            self.fft
-                .process_with_scratch(chunk_frames, &mut scratch.fft_scratch);
-            mag_and_dmel_chunk(
-                chunk_frames,
-                &mut scratch.row_mag[..fft_bins],
-                &mut scratch.mag_cols[..fft_bins],
+            let mut chunk_finite = true;
+            let mag_cols = &mut scratch.mag_cols[..fft_bins];
+            let mut k = 0;
+            while k < count {
+                let take = FFT_BATCH_FRAMES.min(count - k);
+                let sub_frames = &mut scratch.frames[..take * n_fft];
+                window_chunk(
+                    samples,
+                    left_pad,
+                    rms_scale,
+                    self.hop_length,
+                    &self.window,
+                    n_fft,
+                    frame + k,
+                    sub_frames,
+                );
+                self.fft
+                    .process_with_scratch(sub_frames, &mut scratch.fft_scratch);
+                chunk_finite &= fill_mag_cols_sub(sub_frames, mag_cols, k, n_fft, fft_bins);
+                k += take;
+            }
+            dmel_from_mag_cols(
+                mag_cols,
+                count,
+                chunk_finite,
                 &self.filters,
                 &self.bands,
-                n_fft,
+                fft_bins,
                 quant,
                 &mut out[frame * n_mels..(frame + count) * n_mels],
             );
@@ -526,44 +533,58 @@ fn window_chunk(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2+fma"))
 )]
+fn fill_mag_cols_sub(
+    frames: &[Complex32],
+    mag_cols: &mut [ChunkFrames],
+    k_start: usize,
+    n_fft: usize,
+    fft_bins: usize,
+) -> bool {
+    let Some(mag_cols) = mag_cols.get_mut(..fft_bins) else {
+        return true;
+    };
+    let mut sub_finite = true;
+    for (j, frame_bins) in frames.chunks_exact(n_fft).enumerate() {
+        let k = k_start + j;
+        if k >= FRAMES_PER_CHUNK {
+            break;
+        }
+        let bins = &frame_bins[..fft_bins];
+        for b in 0..fft_bins {
+            let bin = bins[b];
+            let m = bin.re.mul_add(bin.re, bin.im * bin.im).max(1e-10).sqrt();
+            mag_cols[b].0[k] = m;
+            sub_finite &= m.is_finite();
+        }
+    }
+    sub_finite
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    multiversion::multiversion(targets("x86_64+avx2+fma"))
+)]
 #[expect(
     clippy::too_many_arguments,
     reason = "scratch slices, filter bank, and quantization bounds stay flat for the AVX2+FMA clone"
 )]
-fn mag_and_dmel_chunk(
-    frames: &[Complex32],
-    row_mag: &mut [f32],
+fn dmel_from_mag_cols(
     mag_cols: &mut [ChunkFrames],
+    count: usize,
+    chunk_finite: bool,
     filters: &[f32],
     bands: &[(usize, usize)],
-    n_fft: usize,
+    fft_bins: usize,
     quant: DmelQuant,
     out_chunk: &mut [f32],
 ) {
     let n_mels = bands.len();
-    let fft_bins = n_fft / 2 + 1;
-    let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
-    debug_assert!(
-        row_mag.len() >= fft_bins
-            && mag_cols.len() >= fft_bins
-            && out_chunk.len() == count * n_mels
-    );
-    let (Some(row_mag), Some(mag_cols)) =
-        (row_mag.get_mut(..fft_bins), mag_cols.get_mut(..fft_bins))
+    let Some(mag_cols) = mag_cols
+        .get_mut(..fft_bins)
+        .filter(|_| n_mels > 0 && count <= FRAMES_PER_CHUNK && out_chunk.len() == count * n_mels)
     else {
         return;
     };
-
-    let mut chunk_finite = true;
-    for (k, frame_bins) in frames.chunks_exact(n_fft).take(count).enumerate() {
-        for (slot, bin) in row_mag.iter_mut().zip(&frame_bins[..fft_bins]) {
-            *slot = bin.re.mul_add(bin.re, bin.im * bin.im).max(1e-10).sqrt();
-        }
-        chunk_finite &= row_mag.iter().fold(true, |ok, &m| ok & m.is_finite());
-        for (col, &m) in mag_cols.iter_mut().zip(row_mag.iter()) {
-            col.0[k] = m;
-        }
-    }
     if count < FRAMES_PER_CHUNK {
         for col in mag_cols.iter_mut() {
             col.0[count..].fill(0.0);
@@ -582,34 +603,64 @@ fn mag_and_dmel_chunk(
             continue;
         };
         let mut acc = ChunkFrames([0.0_f32; FRAMES_PER_CHUNK]);
-        for (&weight, col) in weights.iter().zip(cols) {
-            for (sum, &m) in acc.0.iter_mut().zip(&col.0) {
-                *sum += weight * m;
+        let len = weights.len().min(cols.len());
+        let weights = &weights[..len];
+        let cols = &cols[..len];
+        for i in 0..len {
+            let weight = weights[i];
+            let col = &cols[i].0;
+            for lane in 0..FRAMES_PER_CHUNK {
+                acc.0[lane] += weight * col[lane];
             }
         }
         let mut logs = [0.0_f64; FRAMES_PER_CHUNK];
-        for (dst, &value) in logs[..count].iter_mut().zip(&acc.0[..count]) {
-            *dst = f64::from(value.max(1e-10).log10()).clamp(min_v, max_v);
+        for lane in 0..count {
+            logs[lane] = f64::from(acc.0[lane].max(1e-10).log10()).clamp(min_v, max_v);
         }
         let mut quantized = [0.0_f32; FRAMES_PER_CHUNK];
         if quant.active {
             if min_v.is_finite() && max_v.is_finite() && span.is_finite() && max_bin <= 16_777_216.0
             {
-                for (dst, &log_mel) in quantized.iter_mut().zip(&logs) {
-                    let scaled = (log_mel - min_v) / span * max_bin;
-                    *dst = ((scaled - 0.5).ceil().clamp(0.0, max_bin) + 0.0) as f32;
+                for lane in 0..FRAMES_PER_CHUNK {
+                    let scaled = (logs[lane] - min_v) / span * max_bin;
+                    quantized[lane] = ((scaled - 0.5).ceil().clamp(0.0, max_bin) + 0.0) as f32;
                 }
             } else {
-                for (dst, &log_mel) in quantized.iter_mut().zip(&logs) {
-                    let scaled = (log_mel - min_v) / span * max_bin;
-                    *dst = (scaled - 0.5).ceil().clamp(0.0, max_bin) as usize as f32;
+                for lane in 0..FRAMES_PER_CHUNK {
+                    let scaled = (logs[lane] - min_v) / span * max_bin;
+                    quantized[lane] = (scaled - 0.5).ceil().clamp(0.0, max_bin) as usize as f32;
                 }
             }
         }
-        for (row, &bin) in out_chunk.chunks_exact_mut(n_mels).zip(&quantized[..count]) {
-            row[mel] = bin;
+        for lane in 0..count {
+            out_chunk[lane * n_mels + mel] = quantized[lane];
         }
     }
+}
+
+#[cfg(test)]
+fn mag_and_dmel_chunk(
+    frames: &[Complex32],
+    mag_cols: &mut [ChunkFrames],
+    filters: &[f32],
+    bands: &[(usize, usize)],
+    n_fft: usize,
+    quant: DmelQuant,
+    out_chunk: &mut [f32],
+) {
+    let fft_bins = n_fft / 2 + 1;
+    let count = (frames.len() / n_fft).min(FRAMES_PER_CHUNK);
+    let chunk_finite = fill_mag_cols_sub(frames, mag_cols, 0, n_fft, fft_bins);
+    dmel_from_mag_cols(
+        mag_cols,
+        count,
+        chunk_finite,
+        filters,
+        bands,
+        fft_bins,
+        quant,
+        out_chunk,
+    );
 }
 
 #[cfg(test)]
@@ -1093,12 +1144,10 @@ mod tests {
                     frames[k * n_fft + b] = v;
                 }
             }
-            let mut row_mag = vec![0.0_f32; fft_bins];
             let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins];
             let mut got = vec![-1.0_f32; count * n_mels];
             mag_and_dmel_chunk(
                 &frames,
-                &mut row_mag,
                 &mut mag_cols,
                 &frontend.filters,
                 &frontend.bands,
@@ -1151,7 +1200,6 @@ mod tests {
         let mut tie_filters = vec![0.0_f32; tie_bins];
         tie_filters[0] = 1.0;
         let tie_bands = [(0usize, 1usize)];
-        let mut tie_row_mag = vec![0.0_f32; tie_bins];
         let mut tie_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); tie_bins];
 
         let mut tie_cases: Vec<(usize, f64, f64, f32)> = vec![
@@ -1191,7 +1239,6 @@ mod tests {
                 let mut tie_out = vec![-1.0_f32; count];
                 mag_and_dmel_chunk(
                     &tie_frames,
-                    &mut tie_row_mag,
                     &mut tie_cols,
                     &tie_filters,
                     &tie_bands,
@@ -1295,7 +1342,6 @@ mod tests {
             "fixture must separate forward and reversed mel sums"
         );
 
-        let mut row_mag = vec![0.0_f32; fft_bins];
         let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins];
         for count in 1..=FRAMES_PER_CHUNK {
             let mut frames = vec![Complex32::new(1.0, 0.0); count * n_fft];
@@ -1305,7 +1351,6 @@ mod tests {
             let mut got = vec![-1.0_f32; count];
             mag_and_dmel_chunk(
                 &frames,
-                &mut row_mag,
                 &mut mag_cols,
                 &filters,
                 &bands,
@@ -1373,12 +1418,10 @@ mod tests {
                 frames[k * n_fft + 3] = Complex32::new(f32::NAN, 0.0);
                 frames[k * n_fft + 4] = Complex32::new(f32::from_bits(0xffc0_5678), f32::NAN);
             }
-            let mut row_mag = vec![0.0_f32; fft_bins];
             let mut mag_cols = vec![ChunkFrames([0.0; FRAMES_PER_CHUNK]); fft_bins];
             let mut got = vec![-1.0_f32; count];
             mag_and_dmel_chunk(
                 &frames,
-                &mut row_mag,
                 &mut mag_cols,
                 &filters,
                 &bands,
