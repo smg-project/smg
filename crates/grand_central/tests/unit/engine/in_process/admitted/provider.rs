@@ -27,11 +27,15 @@ use crate::{
     engine::{
         decision::{LimitAmount, ShedReason, ADMISSION, ADMISSION_LIMIT},
         decision_engine::DecisionEngine,
-        framework::admission::{at_the_unobservable_recheck, on_between_pools},
+        framework::{
+            admission::{at_the_unobservable_recheck, on_between_pools},
+            DRAW_FROM,
+        },
         in_process::{lists::PublishedList, InProcess, WorkerLists},
         view::fingerprint,
         PlaceRequest, RefusalBlock, Turn, Unplaced,
     },
+    same_seeds_each_run,
     stages::StageRegistry,
 };
 
@@ -632,13 +636,20 @@ async fn unobservable_worker_enforces_in_flight_limit_and_wakes_on_recheck() {
 
     let mut woken = req();
     woken.ticket = Some(ticket);
-    drop(
-        engine
-            .admit(&woken)
-            .expect("woken ticket admits after load clears"),
+    let head_guard = engine
+        .admit(&woken)
+        .expect("woken ticket admits after load clears");
+    let mut queued_wait = pin!(engine.turn(queued));
+    assert!(
+        queued_wait.as_mut().poll(&mut cx).is_pending(),
+        "queued arrival must remain pending while head guard is active"
     );
-
-    assert_eq!(engine.turn(queued).await, Turn::Now);
+    drop(head_guard);
+    assert_eq!(
+        queued_wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "releasing head guard must wake queued arrival"
+    );
     let mut next = req();
     next.ticket = Some(queued);
     drop(
@@ -687,12 +698,20 @@ async fn unobservable_worker_enforces_in_flight_limit_and_wakes_on_recheck() {
     );
     let mut woken2 = req();
     woken2.ticket = Some(panic_ticket);
-    drop(
-        engine
-            .admit(&woken2)
-            .expect("head ticket admits after panicking waker"),
+    let head_guard2 = engine
+        .admit(&woken2)
+        .expect("head ticket admits after panicking waker");
+    let mut queued2_wait = pin!(engine.turn(queued2));
+    assert!(
+        queued2_wait.as_mut().poll(&mut cx).is_pending(),
+        "queued arrival must remain pending while panicking-waker head guard is active"
     );
-    assert_eq!(engine.turn(queued2).await, Turn::Now);
+    drop(head_guard2);
+    assert_eq!(
+        queued2_wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "releasing panicking-waker head guard must wake queued arrival"
+    );
     let mut next2 = req();
     next2.ticket = Some(queued2);
     drop(
@@ -755,6 +774,37 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
             .expect("first admit staffs observable worker"),
     );
 
+    const LARGE_FLEET: usize = 2 * DRAW_FROM;
+    let large_reads: Vec<Arc<AtomicUsize>> = (0..LARGE_FLEET)
+        .map(|_| Arc::new(AtomicUsize::new(0)))
+        .collect();
+    let large_workers: Arc<[Arc<dyn Worker>]> = large_reads
+        .iter()
+        .enumerate()
+        .map(|(i, counter)| {
+            let base =
+                BasicWorkerBuilder::<NoConnector>::new(format!("https://provider-obs-{i}.example"))
+                    .runtime_type(RuntimeType::External)
+                    .build();
+            base.set_status(WorkerStatus::Ready);
+            let counted =
+                count_worker_reads(Arc::new(base) as Arc<dyn Worker>, Arc::clone(counter));
+            assert!(
+                counted.runtime_state().is_some(),
+                "production BasicWorker must expose runtime_state()"
+            );
+            counted
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let large_list = Arc::new(PublishedList::new(Arc::clone(&large_workers)));
+    let large_req = || PlaceRequest::of("gpt-4o-fleet", WorkerLists::Single(large_list.lent()));
+    drop(
+        engine
+            .admit(&large_req())
+            .expect("first admit staffs large observable list"),
+    );
+
     let (in_kept_tx, in_kept_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     let lock_thread = thread::spawn(move || {
@@ -783,25 +833,81 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
     let joins_thread = Arc::clone(&joins);
     let reads_thread = Arc::clone(&reads);
     let list_thread = Arc::clone(&list);
+    let large_reads_thread = large_reads.clone();
+    let large_workers_thread = Arc::clone(&large_workers);
+    let large_list_thread = Arc::clone(&large_list);
     let (done_tx, done_rx) = mpsc::channel();
     let admit_thread = thread::spawn(move || {
         let _reset_pools = ResetBetweenPools;
         let _reset_recheck = ResetUnobservableRecheck;
+        same_seeds_each_run(1);
         install_join_counter(joins_thread);
         at_the_unobservable_recheck(move |_| {
             recheck_flag.store(true, Ordering::SeqCst);
         });
         let req = || PlaceRequest::of("gpt-4o", WorkerLists::Single(list_thread.lent()));
+        reads_thread.store(0, Ordering::SeqCst);
         let guard = engine
             .admit(&req())
             .expect("cached observable admit must not lock admitted.kept");
-        reads_thread.store(0, Ordering::SeqCst);
+        let single_admit_reads = reads_thread.swap(0, Ordering::SeqCst);
         let held = match engine.admit(&req()) {
             Err(Unplaced::Held(ticket)) => ticket,
             other => panic!("second concurrent admit must hold at limit 1, got {other:?}"),
         };
         let held_reads = reads_thread.load(Ordering::SeqCst);
-        let _ = done_tx.send((guard, held, held_reads));
+
+        let large_req = || {
+            PlaceRequest::of(
+                "gpt-4o-fleet",
+                WorkerLists::Single(large_list_thread.lent()),
+            )
+        };
+        let reset_large = || {
+            for c in &large_reads_thread {
+                c.store(0, Ordering::SeqCst);
+            }
+        };
+        let touched_large = || {
+            large_reads_thread
+                .iter()
+                .filter(|c| c.load(Ordering::SeqCst) > 0)
+                .count()
+        };
+        reset_large();
+        let large_guard = engine
+            .admit(&large_req())
+            .expect("cached observable admit on large list must not lock admitted.kept");
+        let large_workers_touched = touched_large();
+        drop(large_guard);
+
+        let busy_loads: Vec<_> = large_workers_thread[1..]
+            .iter()
+            .map(|w| WorkerLoadGuard::with_key(Arc::clone(w), None))
+            .collect();
+        let mut max_busy_workers_touched = 0usize;
+        for _ in 0..DRAW_FROM {
+            reset_large();
+            let busy_guard = engine
+                .admit(&large_req())
+                .expect("cached observable admit with 1 free slot out of 32 must succeed");
+            let touched = touched_large();
+            assert!(
+                (1..=DRAW_FROM).contains(&touched),
+                "successful cached admit on {LARGE_FLEET}-worker list must touch 1..={DRAW_FROM} workers, got {touched}"
+            );
+            max_busy_workers_touched = max_busy_workers_touched.max(touched);
+            drop(busy_guard);
+        }
+        drop(busy_loads);
+        let _ = done_tx.send((
+            guard,
+            held,
+            single_admit_reads,
+            held_reads,
+            large_workers_touched,
+            max_busy_workers_touched,
+        ));
     });
 
     let outcome = done_rx.recv_timeout(Duration::from_secs(2));
@@ -810,8 +916,14 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
     lock_thread.join().expect("lock thread joins");
     admit_thread.join().expect("admit thread joins");
 
-    let (guard, held, held_reads) =
-        outcome.expect("cached observable admit must finish without waiting on admitted.kept lock");
+    let (
+        guard,
+        held,
+        single_admit_reads,
+        held_reads,
+        large_workers_touched,
+        max_busy_workers_touched,
+    ) = outcome.expect("cached observable admit must finish without waiting on admitted.kept lock");
     assert!(still_locked, "admitted.kept stayed locked throughout admit");
     assert!(
         !recheck_called.load(Ordering::SeqCst),
@@ -822,12 +934,34 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
         0,
         "cached observable admit must not re-staff"
     );
+    assert!(
+        single_admit_reads > 0,
+        "successful cached observable admit must exercise worker lookup before held check"
+    );
     assert_eq!(
         held_reads, 0,
         "cached observable held admit must perform 0 worker load scans"
     );
+    assert_eq!(
+        large_workers_touched, 1,
+        "successful cached observable admit on unloaded {LARGE_FLEET}-worker list must touch 1 worker"
+    );
+    assert_eq!(
+        max_busy_workers_touched, DRAW_FROM,
+        "successful cached observable admit on {LARGE_FLEET}-worker list must cap probe at DRAW_FROM ({DRAW_FROM}) workers"
+    );
+    let mut held_wait = pin!(engine.turn(held));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        held_wait.as_mut().poll(&mut cx).is_pending(),
+        "held ticket must remain pending while head guard is active"
+    );
     drop(guard);
-    assert_eq!(engine.turn(held).await, Turn::Now);
+    assert_eq!(
+        held_wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "releasing head guard must wake held ticket"
+    );
     let mut woken = req();
     woken.ticket = Some(held);
     drop(engine.admit(&woken).expect("woken ticket admits"));
@@ -853,7 +987,6 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
         "cached observable admit must not scan worker.load() when observer already published load"
     );
     let mut wait = pin!(engine.turn(ticket2));
-    let mut cx = Context::from_waker(Waker::noop());
     assert!(wait.as_mut().poll(&mut cx).is_pending());
     drop(external_load);
     assert_eq!(
