@@ -381,6 +381,11 @@ impl std::fmt::Debug for Tree {
 
 // For the heap
 
+type PromotedLeaf = (NodeRef, u64, Option<Weak<Node>>);
+
+/// One eviction sweep's bookkeeping, keyed by `(tenant, node address)`. `scanned` keeps a `Weak`
+/// to each node the scan visited only to pin its allocation: no node made during the sweep can
+/// take an address that `witnesses` or `nearest` is keyed by.
 #[derive(Default)]
 struct EvictionState {
     promoted: std::collections::HashSet<(TenantId, usize), FxBuildHasher>,
@@ -402,24 +407,25 @@ impl EvictionState {
             return None;
         }
         if let Some(list) = self.witnesses.get_mut(&key) {
-            while let Some(w) = list.pop() {
+            while let Some(w) = list.last() {
                 if w.upgrade().is_some_and(|c| {
                     c.tenant_last_access_time.contains_key(tenant) && node_parent_is(&c, parent)
                 }) {
-                    list.push(w);
                     return None;
                 }
+                list.pop();
             }
         }
         if Tree::has_child_with_tenant(parent, tenant) {
             return None;
         }
-        let next = self
-            .scanned
-            .contains_key(&ptr)
-            .then(|| self.nearest.get(&key).cloned());
+        let next = if self.scanned.contains_key(&ptr) {
+            self.nearest.get(&key).cloned()
+        } else {
+            fallback
+        };
         self.promoted.insert(key);
-        Some(next.unwrap_or(fallback))
+        Some(next)
     }
 }
 
@@ -1330,7 +1336,8 @@ impl Tree {
         }
         let _mutation = self.enter_mutation();
 
-        let (mut pq, mut stack) = (BinaryHeap::new(), Vec::new());
+        let mut stack = Vec::new();
+        let mut pq = BinaryHeap::new();
         let mut state = EvictionState::default();
         let mut active: HashMap<TenantId, Vec<Weak<Node>>, _> = HashMap::with_hasher(FxBuildHasher);
         stack.extend(self.root.children.iter().map(|c| Ok(Arc::clone(&c))));
@@ -1338,11 +1345,9 @@ impl Tree {
         while let Some(step) = stack.pop() {
             let curr = match step {
                 Ok(curr) => curr,
-                Err(pushed) => {
-                    for tenant in pushed {
-                        if let Some(ancs) = active.get_mut(&tenant) {
-                            ancs.pop();
-                        }
+                Err(ts) => {
+                    for t in ts {
+                        let _ = active.get_mut(&t).and_then(Vec::pop);
                     }
                     continue;
                 }
@@ -1368,11 +1373,10 @@ impl Tree {
                 let key = (Arc::clone(&tenant), ptr);
                 if ws.is_empty() {
                     state.promoted.insert(key);
-                    let node = Arc::clone(&curr);
                     pq.push(Reverse(EvictionEntry {
                         timestamp,
                         tenant,
-                        node,
+                        node: Arc::clone(&curr),
                         witnessed: up,
                     }));
                 } else {
@@ -1380,36 +1384,28 @@ impl Tree {
                         state.nearest.insert(key.clone(), up);
                     }
                     state.witnesses.insert(key, ws);
-                    let stack = active.entry(Arc::clone(&tenant)).or_default();
-                    stack.push(weak.clone());
+                    let s = active.entry(Arc::clone(&tenant)).or_default();
+                    s.push(weak.clone());
                     pushed.push(tenant);
                 }
             }
             stack.push(Err(pushed));
             stack.extend(children.into_iter().map(Ok));
         }
-        drop(active);
 
         while self.total_char_size() > max_size {
             let Some(Reverse(entry)) = pq.pop() else {
                 break;
             };
-            if let Ok(Some((node, timestamp))) = self.evict_leaf(
-                &entry.node,
-                entry.witnessed.clone(),
-                &entry.tenant,
-                &mut state,
-            ) {
-                if let Some(witnessed) =
-                    state.ready_to_promote(&node, &entry.tenant, entry.witnessed)
-                {
-                    pq.push(Reverse(EvictionEntry {
-                        timestamp,
-                        tenant: entry.tenant,
-                        node,
-                        witnessed,
-                    }));
-                }
+            if let Ok(Some((node, timestamp, witnessed))) =
+                self.evict_leaf(&entry.node, entry.witnessed, &entry.tenant, &mut state)
+            {
+                pq.push(Reverse(EvictionEntry {
+                    timestamp,
+                    tenant: entry.tenant,
+                    node,
+                    witnessed,
+                }));
             }
         }
 
@@ -1575,13 +1571,21 @@ impl Tree {
             .or_else(|| node.parent.read().as_ref()?.upgrade())
     }
 
-    /// `remove_if` checks the node is still this child and empty under the shard lock; the caller
-    /// reads the first char via `node_link` before taking the entry (reverse of split order).
+    /// `remove_if` checks the node is still this child, empty, and free of in-flight merges under
+    /// the shard lock; the caller reads the first char via `node_link` (reverse of split order).
     fn detach_if_empty(&self, parent: &NodeRef, ch: char, node: &NodeRef) -> bool {
-        let rm = parent
-            .children
-            .remove_if(&ch, |_, c| Arc::ptr_eq(c, node) && c.is_empty());
-        rm.inspect(|_| self.forget_hash(node)).is_some()
+        loop {
+            let mut blocked = false;
+            let rm = parent.children.remove_if(&ch, |_, c| {
+                let empty = Arc::ptr_eq(c, node) && c.is_empty();
+                blocked = empty && self.active_merges.load(Ordering::Acquire) != 0;
+                empty && !blocked
+            });
+            if !blocked {
+                return rm.inspect(|_| self.forget_hash(node)).is_some();
+            }
+            std::thread::yield_now();
+        }
     }
 
     fn has_child_with_tenant(node: &NodeRef, tenant_id: &TenantId) -> bool {
@@ -1592,15 +1596,17 @@ impl Tree {
         })
     }
 
-    fn bump_ancestor_probes() {
-        #[cfg(test)]
-        EVICT_ANCESTOR_PROBES.set(EVICT_ANCESTOR_PROBES.get() + 1);
-    }
-
     fn linked_parent(node: &NodeRef) -> Option<(bool, NodeRef)> {
-        let (ch, p) = Self::node_link(node)?;
-        let linked = p.children.get(&ch).is_some_and(|c| Arc::ptr_eq(&c, node));
-        Some((linked, p))
+        loop {
+            let (ch, p) = Self::node_link(node)?;
+            if p.children.get(&ch).is_some_and(|c| Arc::ptr_eq(&c, node)) {
+                return Some((true, p));
+            }
+            let (nc, np) = Self::node_link(node)?;
+            if (nc, Arc::as_ptr(&np)) == (ch, Arc::as_ptr(&p)) {
+                return Some((false, p));
+            }
+        }
     }
 
     /// Walks up from `cur` past post-scan nodes to the nearest live linked ancestor owning
@@ -1617,7 +1623,8 @@ impl Tree {
             if Arc::ptr_eq(&cur, &self.root) {
                 return Ok(None);
             }
-            Self::bump_ancestor_probes();
+            #[cfg(test)]
+            EVICT_ANCESTOR_PROBES.set(EVICT_ANCESTOR_PROBES.get() + 1);
             let (linked, p) = Self::linked_parent(&cur).ok_or(())?;
             if linked {
                 if let Some(ts) = cur.tenant_last_access_time.get(tenant).map(|v| *v) {
@@ -1629,17 +1636,16 @@ impl Tree {
             }
             cur = p;
         }
-        let mut trail = Vec::new();
-        let found = loop {
-            let Some(w) = witnessed else {
-                break None;
-            };
+        let (mut trail, mut found) = (Vec::new(), None);
+        while let Some(w) = witnessed {
             let ptr = w.as_ptr() as usize;
             if let Some(above) = w.upgrade() {
-                Self::bump_ancestor_probes();
+                #[cfg(test)]
+                EVICT_ANCESTOR_PROBES.set(EVICT_ANCESTOR_PROBES.get() + 1);
                 if let Some(ts) = above.tenant_last_access_time.get(tenant).map(|v| *v) {
                     if Self::linked_parent(&above).is_some_and(|(linked, _)| linked) {
-                        break Some((above, ts));
+                        found = Some((above, ts));
+                        break;
                     }
                 }
             }
@@ -1647,47 +1653,58 @@ impl Tree {
             if witnessed.is_some() {
                 trail.push(ptr);
             }
-        };
+        }
         for ptr in trail {
             let k = (Arc::clone(tenant), ptr);
-            if let Some((n, _)) = &found {
-                state.nearest.insert(k, Arc::downgrade(n));
-            } else {
-                state.nearest.remove(&k);
-            }
+            match &found {
+                Some((n, _)) => state.nearest.insert(k, Arc::downgrade(n)),
+                None => state.nearest.remove(&k),
+            };
         }
         Ok(found)
     }
 
-    /// Holds `text` for writing across the child check and removal; returns the lowest live
-    /// ancestor owning `tenant`, `Ok(None)` when none qualifies, or `Err(())` on a dropped parent.
+    /// Holds `text` for writing across the child check and removal (waiting out active merges);
+    /// returns the promoted ancestor `(node, ts, next_witnessed)`, `Ok(None)`, or `Err(())`.
     fn evict_leaf(
         &self,
         node: &NodeRef,
         witnessed: Option<Weak<Node>>,
         tenant: &TenantId,
         state: &mut EvictionState,
-    ) -> Result<Option<(NodeRef, u64)>, ()> {
+    ) -> Result<Option<PromotedLeaf>, ()> {
         let key = (Arc::clone(tenant), Arc::as_ptr(node) as usize);
         state.promoted.remove(&key);
-        let text = node.text.write();
-        if Self::has_child_with_tenant(node, tenant) {
-            return Ok(None);
+        loop {
+            let text = node.text.write();
+            if self.active_merges.load(Ordering::Acquire) != 0 {
+                drop(text);
+                std::thread::yield_now();
+                continue;
+            }
+            if Self::has_child_with_tenant(node, tenant) {
+                return Ok(None);
+            }
+            if node.tenant_last_access_time.remove(tenant).is_some() {
+                self.sub_tenant_chars(tenant, text.char_count() + NODE_WEIGHT);
+            }
+            break;
         }
-        if node.tenant_last_access_time.remove(tenant).is_some() {
-            self.sub_tenant_chars(tenant, text.char_count() + NODE_WEIGHT);
-        }
-        drop(text);
         let cur = self.detach_empty_ancestors(node).ok_or(())?;
         if Self::has_child_with_tenant(node, tenant) {
             return Ok(None);
         }
-        self.find_owning_ancestor(cur, witnessed, tenant, state)
+        let found = self.find_owning_ancestor(cur, witnessed.clone(), tenant, state)?;
+        Ok(found.and_then(|(p, ts)| {
+            state
+                .ready_to_promote(&p, tenant, witnessed)
+                .map(|w| (p, ts, w))
+        }))
     }
 
     fn evict_tenant_entries(&self, tenant: &TenantId, max_chars: usize) {
         let mut stack = Vec::new();
-        'passes: for _ in 0..Self::MAX_EVICTION_PASSES {
+        'passes: for remaining in (0..Self::MAX_EVICTION_PASSES).rev() {
             let (mut nodes, mut pq) = (Vec::new(), BinaryHeap::new());
             let mut state = EvictionState::default();
             stack.extend(self.root.children.iter().map(|c| (Arc::clone(&c), None)));
@@ -1709,9 +1726,7 @@ impl Tree {
                         }
                         state.witnesses.insert(key, ws);
                         let w = Some(Arc::downgrade(&node));
-                        for (_, slot) in &mut stack[start..] {
-                            slot.clone_from(&w);
-                        }
+                        stack[start..].iter_mut().for_each(|x| x.1.clone_from(&w));
                     } else if state.promoted.insert(key) {
                         pq.push(Reverse((ts, nodes.len())));
                         nodes.push((node, up));
@@ -1723,15 +1738,13 @@ impl Tree {
                     continue 'passes;
                 };
                 let (node, witnessed) = nodes[idx].clone();
-                let (parent, ts) =
-                    match self.evict_leaf(&node, witnessed.clone(), tenant, &mut state) {
-                        Ok(Some(found)) => found,
-                        Err(()) => continue 'passes,
-                        Ok(None) => continue,
-                    };
-                if let Some(next) = state.ready_to_promote(&parent, tenant, witnessed) {
-                    pq.push(Reverse((ts, nodes.len())));
-                    nodes.push((parent, next));
+                match self.evict_leaf(&node, witnessed, tenant, &mut state) {
+                    Ok(Some((parent, ts, next))) => {
+                        pq.push(Reverse((ts, nodes.len())));
+                        nodes.push((parent, next));
+                    }
+                    Err(()) if remaining > 0 => continue 'passes,
+                    Ok(None) | Err(()) => {}
                 }
             }
             break;
@@ -1751,9 +1764,13 @@ impl Tree {
                     result.push((Arc::clone(&node), *ts));
                 }
             }
+            let start = stack.len();
             for child in &node.children {
                 stack.push(Arc::clone(child.value()));
             }
+            // Popped in map order: eviction by tenant sorts by time with a stable sort, so equal
+            // times keep this order.
+            stack[start..].reverse();
         }
     }
 
