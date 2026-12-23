@@ -479,7 +479,8 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
         if let Some(stated) = &request.demands {
             frame_ranges::stated_demands(stated)?;
         }
-        frame_ranges::named_profile(&request.named_profile)
+        frame_ranges::named_profile(&request.named_profile)?;
+        frame_ranges::canary_ring_positions(&request.canary_ring_positions)
     });
     match checked {
         Ok(()) => Ok(()),

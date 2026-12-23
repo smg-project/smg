@@ -1494,7 +1494,7 @@ In this build a spec that states one of the five is refused where it also holds 
 
 Two bindings that one model's requests can take can each name a `consistent-hash` profile of its own rule: heads at two `prefix_tokens`, or heads beside the routing key.
 So can a binding's shadow, and a profile a request names where a binding says `override: allowed`.
-A `canary` profile reads the ring by the rule of its binding's own profile.
+A `single` binding's `canary` profile may read the ring by a rule of its own too.
 The two sides of one `pd-pair` or `epd` binding read it by one rule.
 A second profile that no binding names and no request can name is refused, whatever its rule.
 
@@ -2839,15 +2839,14 @@ It decides over what the binding's own profile is handed, with two exceptions on
   That is another ring form than the binding's profile, another `prefix_tokens`, or a ring behind a profile that reads none.
 
 - A request such a canary takes is placed by the canary profile's place, and every other request by the binding's profile.
-  An SMG gateway that decides alone takes such a canary.
+  An SMG gateway takes such a canary alone and under a controller.
 
-- The standalone service refuses such a canary.
-  A frame states one list of ring places, by its binding's own profile or by the one its request names, and none by a canary profile.
+- Under a controller the frame carries the canary's ring places in `DecideRequest.canary_ring_positions`.
+  A controller reading a frame from an older gateway that omits them places the canary-taken request on the canary stage's own ring.
 
 - A spec that names such a canary pays one cost: each request's prompt blocks are hashed when the request is made, also where the gateway's ring places it.
 
 - On a side of `pd-pair` or `epd` it reads a hash ring only by the place the binding's profile states on it.
-  The same holds in a spec that matches on a fact of the request.
 
 - It can hold a plugin stage.
   A plugin that the canary's profile alone names is asked for the requests the canary decides and for no other.
@@ -2995,9 +2994,7 @@ The validator refuses each of these by its own path:
 | `canary.profile` | A profile with cached-block rows of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with cached-block rows of its own, beside a `shadow`. |
 | `canary.profile.<side>` | A profile with a hash ring place of its own, on a side of `pd-pair` or `epd`. |
-| `canary.profile` | A profile with a hash ring place of its own, in a spec that matches on a fact of the request. |
 | `canary.profile` | A profile with a hash ring place of its own, under a host that lends its ring and makes its own requests. An SMG gateway is no such host. |
-| `canary.profile` | A profile with a hash ring place of its own, under the standalone service: a frame states one list of ring places. A second list would lift this. |
 
 **Limits.**
 

@@ -1145,6 +1145,7 @@ fn check_estimated_alike(
     beside: &BesideAPair<'_>,
     asked: &[RequestMatch],
     rings: &[Option<RingRead>],
+    overriding: bool,
 ) -> Result<(), SpecError> {
     let specs = &document.bindings;
     let ring = |name: &str| {
@@ -1163,16 +1164,33 @@ fn check_estimated_alike(
         matches!((a, b), (None, None))
             || matches!((a, b), (Some((i, r1)), Some((j, r2))) if i == j || r1.alike(r2))
     };
+    let canary_ring = |b: &BindingSpec| {
+        if overriding {
+            return None;
+        }
+        let second = b.canary.as_ref()?.profile.one().and_then(ring)?;
+        (!rings_alike(binding_ring(b), Some(second))).then_some(second)
+    };
     let mut sources = BindingSources::of(document);
     for (first, earlier) in specs.iter().enumerate() {
         let Some((_, most)) = asked.get(first).and_then(|asks| asks.uncached) else {
             continue;
         };
         let own = sources.of_binding(earlier);
-        let (first_ring, first_encode) = (binding_ring(earlier), encode_ring(earlier));
+        let (first_ring, first_encode, first_canary) = (
+            binding_ring(earlier),
+            encode_ring(earlier),
+            canary_ring(earlier),
+        );
         if most != u32::MAX && beside.leaves_to_none(first) {
             let key = own.as_ref().map(|_| "view.routing_key".to_owned());
-            check_estimated_alone(first, key, first_ring.is_some() || first_encode.is_some())?;
+            let at = At::new(format!("bindings[{first}]"));
+            let ring_path = if first_ring.is_some() || first_encode.is_some() {
+                Some(at.field("profile"))
+            } else {
+                first_canary.map(|_| at.sub("canary").field("profile"))
+            };
+            check_estimated_alone(key, ring_path)?;
         }
         let last = beside.reach_of_a_request(first).min(specs.len() - 1);
         let behind = specs.iter().enumerate().take(last + 1).skip(first + 1);
@@ -1193,23 +1211,26 @@ fn check_estimated_alike(
             {
                 return differs(at.field("profile"), RING_BY_ESTIMATE);
             }
+            if !rings_alike(first_canary, canary_ring(later)) {
+                let path = if later.canary.is_some() {
+                    at.sub("canary").field("profile")
+                } else {
+                    at.field("profile")
+                };
+                return differs(path, RING_BY_ESTIMATE);
+            }
         }
     }
     Ok(())
 }
 
-fn check_estimated_alone(
-    first: usize,
-    key: Option<String>,
-    reads_ring: bool,
-) -> Result<(), SpecError> {
-    let at = At::new(format!("bindings[{first}]"));
+fn check_estimated_alone(key: Option<String>, ring_path: Option<String>) -> Result<(), SpecError> {
     let lost = |path, what| Err(SpecError::NotInBuild { path, what });
     if let Some(path) = key {
         return lost(path, KEY_BY_ESTIMATE);
     }
-    if reads_ring {
-        return lost(at.field("profile"), RING_BY_ESTIMATE);
+    if let Some(path) = ring_path {
+        return lost(path, RING_BY_ESTIMATE);
     }
     Ok(())
 }
@@ -1838,7 +1859,7 @@ impl PolicySpec {
                 check_keys_alike(self, &beside)?;
             }
             if catalog.states_places_by_frames() {
-                check_estimated_alike(self, &positions, &beside, &asked, &rings)?;
+                check_estimated_alike(self, &positions, &beside, &asked, &rings, overriding)?;
             }
         }
         check_admissions_alike(
@@ -1929,7 +1950,7 @@ impl PolicySpec {
                 engine.hold_to_labels(at, mask);
             }
         }
-        let places_apart = !catalog.states_places_by_frames() && states_deciding_places(catalog);
+        let places_apart = states_deciding_places(catalog);
         for (at, binding) in self.bindings.iter().enumerate() {
             let Some(canary) = &binding.canary else {
                 continue;

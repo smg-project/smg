@@ -38,6 +38,17 @@ pub trait RequestMaker {
         None
     }
 
+    /// The ring lent to the binding's canary profile `canary` (its position in the spec) and the
+    /// request's positions on it, for that profile alone; `None` by default.
+    fn canary_ring<'w>(
+        &'w self,
+        spec: &'w AppliedSpec,
+        canary: u16,
+    ) -> Option<(&'w dyn LentRing, &'w [u64])> {
+        let _ = (spec, canary);
+        None
+    }
+
     /// A `Some` is decided without `make`, so answer `None` for a retry, a tried, excluded or
     /// stalled worker, a subset hint, a demand, a lifted veto, a later decode or places.
     fn plain(&self) -> Option<Plain> {

@@ -1255,6 +1255,29 @@ fn a_limits_shed_names_the_amount_with_no_room() {
 }
 
 #[test]
+fn canary_ring_positions_respects_the_ring_positions_bound() {
+    use crate::service::protocol::frame_ranges::MAX_RING_POSITIONS;
+
+    let at_bound = proto::DecideRequest {
+        request_id: vec![1],
+        canary_ring_positions: (0..MAX_RING_POSITIONS as u64).collect(),
+        ..proto::DecideRequest::default()
+    };
+    let checked = Checked::new(at_bound).expect("at bound passes");
+    assert_eq!(checked.canary_ring_places().len(), MAX_RING_POSITIONS);
+
+    let over = proto::DecideRequest {
+        request_id: vec![1],
+        canary_ring_positions: (0..=MAX_RING_POSITIONS as u64).collect(),
+        ..proto::DecideRequest::default()
+    };
+    assert_eq!(
+        Checked::new(over).err(),
+        Some(Refusal::OutOfRange("canary_ring_positions"))
+    );
+}
+
+#[test]
 fn a_credit_frame_carries_its_term_and_its_grant_and_no_requests_id() {
     assert_eq!(
         credit(3, 64),

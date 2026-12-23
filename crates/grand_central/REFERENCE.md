@@ -234,7 +234,7 @@ Each refusal that prints "is not in this build" has an item here.
   Under a host that lends its ring and makes its own requests, a second one of another rule for one model's requests is refused at its own path, the later name.
   A host whose own maker states a request's places by the model's answer (`Engine::states_key_place`, `Engine::states_head_places`) says that it lends its ring (`StageRegistry::lending_rings`).
   One that does not say the word has its requests of a second rule decided by the first rule's places.
-  The two sides of one `pd-pair` or `epd` binding read the ring by one rule in any host, and a canary's profile by its binding's rule: one request has one list of places.
+  The two sides of one `pd-pair` or `epd` binding read the ring by one rule in any host: one pair request has one list of places.
   A host whose requests state the deciding profile's places refuses the later side of another rule at its own path (`bindings[N].profile.SIDE`), in words that name the binding's plan.
   The sides are read in their names' order, `decode`, `encode`, `prefill`, so a pair's later side is its `prefill`.
   A second one that no binding names and no request can name is refused at its own path too, whatever its rule.
@@ -354,12 +354,13 @@ Each refusal that prints "is not in this build" has an item here.
 - A canary that needs its own holder column on a `pd-pair` or `epd` side, beside a request match or beside a `shadow`.
   On a pair side, a different `accounting_ttl_ms` under `source: merged` also fails at `canary.profile.<side>`.
 
-- A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding or in a document that matches on a fact of the request.
+- A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding.
   So is one under a host that lends its ring and makes its own requests: such a host states a request one list of places, by the word of its binding's own profile.
-  So is one under the standalone service: a frame states one list of places too, until a frame can state the canary profile's.
   The validator refuses each by the canary's path.
-  A `single` binding's canary takes such a profile under a host that lends no ring, and under one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
-  A request the canary takes then stands on the lent ring by the canary profile's place, and every other request by the binding's own.
+  A `single` binding's canary takes such a profile where no ring is lent, under `StageRegistry::asking_by_placing_calls`, and under the standalone service.
+  That holds in a document that matches on a fact of the request too.
+  A request the canary takes then stands on the lent ring by the canary profile's place, carried in `DecideRequest.canary_ring_positions` to a controller.
+  Every other request stands by the binding's own profile.
 
 - The record of sent prefixes on a standby.
   A standby starts with an empty record.

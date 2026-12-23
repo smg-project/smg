@@ -963,6 +963,16 @@ message DecideRequest {
   // every ask. A gateway older than the field states none, and reads as
   // one that holds no request.
   bool holds_requests = 13;
+  // The request's places on its host's hash ring for a binding's canary
+  // profile that reads a hash ring by a place of its own (another form,
+  // another prefix depth, or a ring behind a profile that reads none).
+  // Ordered and bounded as `RequestFacts.ring_positions`: 64 places at most,
+  // the deepest head first. Absent or empty where no such canary takes the
+  // request, or from a host older than the field: the controller then places
+  // a canary-taken request on the canary stage's own ring, never by
+  // `RequestFacts.ring_positions`. Ignored by a controller older than the
+  // field.
+  repeated fixed64 canary_ring_positions = 14 [packed = true];
 }
 
 // The controller checks the request against each worker's registration.
