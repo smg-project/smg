@@ -44,11 +44,11 @@
 //! An engine may name one place of a worker (same content under same parent) by multiple engine
 //! hashes: a twin (e.g. when extra keys such as multimodal identifiers fold into the block hash
 //! while the content hash covers tokens and namespace alone). The extra name is filed onto the
-//! place and counted, not stored twice; `ChainBlockMap` keeps every name and its extra-name counts
-//! in `(position, content)` buckets holding canonical `BlockRef`s. The place leaves the index with
-//! its last name, matching the reference indexer, so no lane-map entry outlives its place. When
-//! each place has one name, the twin table is never allocated. A lane-map slot carries its key, so
-//! a probe is settled in the map with no read into the index per block.
+//! place and counted, not stored twice; `ChainBlockMap` keeps every name and its extra-name
+//! counts in `(position, content, first engine hash)` buckets of canonical `BlockRef`s. The place
+//! leaves the index with its last name, matching the reference indexer, so no lane-map entry
+//! outlives its place. When each place has one name, the twin table is never allocated. A
+//! lane-map slot carries its key, so a probe is settled in the map with no index read per block.
 //!
 //! Memory: a chain's content and engine hashes sit in two arrays of 8-byte words shared by every
 //! worker holding the chain, sized by `capacity_for` (~12.5% slack) and `array_class`, behind
@@ -220,10 +220,42 @@ impl Default for ChainIndex {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Holding {
     Full,
-    Partial(usize),
+    Partial { slot: usize, cutoff: usize },
     None,
+}
+
+impl Holding {
+    #[inline]
+    fn held(self, len: usize) -> usize {
+        match self {
+            Self::Full => len,
+            Self::Partial { cutoff, .. } => cutoff,
+            Self::None => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RunState<'a> {
+    run: &'a Run,
+    coverage: Coverage<'a>,
+    len: usize,
+    partials: u32,
+}
+
+impl<'a> RunState<'a> {
+    #[inline]
+    fn read(run: &'a Run, coverage: Coverage<'a>) -> Self {
+        Self {
+            run,
+            coverage,
+            len: run.len(),
+            partials: run.partials.load(Ordering::Relaxed),
+        }
+    }
 }
 
 enum Walk {
@@ -651,23 +683,29 @@ impl ChainIndex {
     fn resolve_place(&self, mut at: BlockRef) -> Option<(BlockRef, TwinKey)> {
         let mut expected = None;
         while let Some((canonical, generation)) = self.resolve_from(at, expected) {
-            let run = self.slab.run(canonical.run);
-            let (window, version) = run.snapshot();
+            let (run, writer) = self.slab.run_and_writer(canonical.run);
+            let (window, version) = run.snapshot_full(writer);
             if window.len == 0 {
                 return None;
             }
             if (version >> 32) as u32 != generation {
                 return None;
             }
-            if let Some(slot) = self
-                .arena
-                .words(window.block + window.base, window.len as usize)
-                .get(canonical.offset as usize)
-            {
+            let offset = canonical.offset as usize;
+            let len = window.len as usize;
+            let block = self.arena.words(window.block + window.base, len);
+            if let Some(slot) = block.get(offset) {
                 let pos = run.start.load(Ordering::Relaxed) + canonical.offset;
                 let content = slot.load(Ordering::Relaxed);
+                let engine = self.arena.words(window.engine + window.base, len)[offset]
+                    .load(Ordering::Relaxed);
                 if run.confirm(version) {
-                    return Some((canonical, TwinKey { pos, content }));
+                    let key = TwinKey {
+                        pos,
+                        content,
+                        engine,
+                    };
+                    return Some((canonical, key));
                 }
             }
             at = canonical;
@@ -864,7 +902,7 @@ impl ChainIndex {
         let (run, writer) = self.slab.run_and_writer(run_id);
         let block = run.block.load(Ordering::Relaxed);
         let engine = writer.engine.load(Ordering::Relaxed);
-        let partials = run.partials.load(Ordering::Relaxed);
+        debug_assert_eq!(run.partials.load(Ordering::Relaxed), NONE);
         let forwards = writer.forwards.load(Ordering::Relaxed);
         run.begin_update();
         run.block.store(NONE, Ordering::Relaxed);
@@ -876,8 +914,9 @@ impl ChainIndex {
         writer.forwards.store(NONE, Ordering::Relaxed);
         run.end_update();
         self.arena.pair_release(block, engine);
-        self.arena.free_partials(partials);
-        self.arena.free_table(forwards);
+        if forwards != NONE {
+            self.arena.free_table(forwards);
+        }
         meta.dead = true;
         self.runs_died.fetch_add(1, Ordering::Relaxed);
     }
@@ -888,22 +927,20 @@ impl ChainIndex {
         freed.drain_into(|id| self.slab.free.push(id));
     }
 
-    fn holding(&self, run_id: u32, worker: u32) -> Holding {
-        if has(self.slab.coverage(run_id), worker) {
+    #[inline]
+    fn holding_of(&self, state: RunState<'_>, worker: u32) -> Holding {
+        if has(state.coverage, worker) {
             return Holding::Full;
         }
-        let table = self.slab.run(run_id).partials.load(Ordering::Relaxed);
-        match self.arena.partial_find(table, worker) {
-            Some((_, cutoff)) => Holding::Partial(cutoff as usize),
-            None => Holding::None,
+        if state.partials == NONE {
+            return Holding::None;
         }
-    }
-
-    fn held_by(&self, run_id: u32, worker: u32) -> usize {
-        match self.holding(run_id, worker) {
-            Holding::Full => self.slab.run(run_id).len(),
-            Holding::Partial(cutoff) => cutoff,
-            Holding::None => 0,
+        match self.arena.partial_find(state.partials, worker) {
+            Some((slot, cutoff)) => Holding::Partial {
+                slot,
+                cutoff: cutoff as usize,
+            },
+            None => Holding::None,
         }
     }
 
@@ -912,90 +949,77 @@ impl ChainIndex {
         self.slab.live_words.load(Ordering::Acquire).min(self.words)
     }
 
-    fn held_len(&self, run_id: u32) -> usize {
-        let (run, coverage) = self.slab.run_and_coverage(run_id);
-        if coverage_is_empty(coverage, self.coverage_words()) {
-            self.arena.partial_max(run.partials.load(Ordering::Relaxed))
+    #[inline]
+    fn held_len_of(&self, len: usize, coverage: Coverage<'_>, partials: u32) -> usize {
+        if !coverage_is_empty(coverage, self.coverage_words()) {
+            len
+        } else if partials == NONE {
+            0
         } else {
-            run.len()
+            self.arena.partial_max(partials)
         }
     }
 
-    fn has_holders(&self, run_id: u32) -> bool {
-        !coverage_is_empty(self.slab.coverage(run_id), self.coverage_words())
-            || self
-                .arena
-                .table_live(self.slab.run(run_id).partials.load(Ordering::Relaxed))
-                > 0
-    }
-
-    /// Callers take `before` after any split: a split moves blocks without changing what is held.
-    fn settle_distinct(&self, worker: u32, before: usize, run_id: u32) {
-        let after = self.held_len(run_id);
-        if after > before {
-            self.distinct_add(worker, after - before);
-        } else {
-            self.distinct_sub(worker, before - after);
-        }
+    fn has_holders(&self, run: &Run, coverage: Coverage<'_>) -> bool {
+        !coverage_is_empty(coverage, self.coverage_words())
+            || run.partials.load(Ordering::Relaxed) != NONE
     }
 
     /// Readers treat the coverage bit as the truth when both forms are visible, so a worker gains
     /// its bit before its partial entry goes and gains an entry before its bit goes. `false` where
     /// no partial entry fits: the bit goes anyway, so the worker then holds nothing of the run.
-    fn set_holding(&self, run_id: u32, worker: u32, cutoff: usize) -> bool {
-        let (run, coverage) = self.slab.run_and_coverage(run_id);
-        let len = run.len();
-        let was_full = has(coverage, worker);
-        let table = run.partials.load(Ordering::Relaxed);
-        let entry = if was_full {
-            None
-        } else {
-            self.arena.partial_find(table, worker)
-        };
-        if cutoff >= len {
-            if !was_full {
-                set(coverage, worker);
-            }
-            if let Some((slot, _)) = entry {
-                self.drop_partial(run, table, slot);
+    /// Callers read `state` and `current` under the run's lock after any split or partials change.
+    fn set_holding_known(
+        &self,
+        state: RunState<'_>,
+        current: Holding,
+        worker: u32,
+        cutoff: usize,
+    ) -> bool {
+        debug_assert!(cutoff <= state.len);
+        if cutoff == state.len {
+            match current {
+                Holding::Full => {}
+                Holding::Partial { slot, .. } => {
+                    set(state.coverage, worker);
+                    self.drop_partial(state.run, state.partials, slot);
+                }
+                Holding::None => set(state.coverage, worker),
             }
             true
         } else if cutoff == 0 {
-            if was_full {
-                clear(coverage, worker);
-            }
-            if let Some((slot, _)) = entry {
-                self.drop_partial(run, table, slot);
+            match current {
+                Holding::Full => clear(state.coverage, worker),
+                Holding::Partial { slot, .. } => self.drop_partial(state.run, state.partials, slot),
+                Holding::None => {}
             }
             true
         } else {
-            match entry {
-                Some((slot, old)) => {
-                    if old as usize != cutoff {
-                        self.arena.partial_set(table, slot, worker, cutoff as u32);
-                    }
+            match current {
+                Holding::Partial { slot, .. } => {
+                    self.arena
+                        .partial_set(state.partials, slot, worker, cutoff as u32);
                     true
                 }
-                None if was_full => {
+                Holding::Full => {
                     // A reader that saw neither the entry nor the bit would score nothing for a
                     // worker that holds a prefix: keep the two writes inside one version step.
-                    run.begin_update();
-                    let placed = self.add_partial(run, table, worker, cutoff as u32);
-                    clear(coverage, worker);
-                    run.end_update();
+                    state.run.begin_update();
+                    let placed = self.add_partial(state.run, state.partials, worker, cutoff as u32);
+                    clear(state.coverage, worker);
+                    state.run.end_update();
                     placed
                 }
-                None => self.add_partial(run, table, worker, cutoff as u32),
+                Holding::None => self.add_partial(state.run, state.partials, worker, cutoff as u32),
             }
         }
     }
 
     fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) -> bool {
-        if self.arena.partial_put(table, worker, cutoff) {
-            return true;
-        }
         let grown = if table == NONE {
             self.arena.alloc_partials(MIN_TABLE_SLOTS)
+        } else if self.arena.partial_put(table, worker, cutoff) {
+            return true;
         } else {
             self.arena.partials_grown(table, 1)
         };
@@ -1012,7 +1036,9 @@ impl ChainIndex {
         if !nested {
             run.end_update();
         }
-        self.arena.free_partials(table);
+        if table != NONE {
+            self.arena.free_partials(table);
+        }
         true
     }
 
@@ -1025,21 +1051,23 @@ impl ChainIndex {
         }
     }
 
-    fn cap_prefix_holders(&self, run_id: u32, meta: &mut RunMeta) {
-        let run = self.slab.run(run_id);
-        let table = run.partials.load(Ordering::Relaxed);
-        if table == NONE || self.arena.table_live(table) <= PARTIAL_CAP {
-            return;
+    #[inline]
+    fn cap_prefix_holders(&self, run_id: u32, run: &Run, meta: &mut RunMeta, table: u32) {
+        if self.arena.table_live(table) > PARTIAL_CAP {
+            self.split_prefix_holders(run_id, run, meta, table);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn split_prefix_holders(&self, run_id: u32, run: &Run, meta: &mut RunMeta, table: u32) {
         let mut cutoffs: Vec<u32> = self
             .arena
             .partial_entries(table)
             .iter()
             .map(|&(_, cutoff)| cutoff)
             .collect();
-        if cutoffs.len() <= PARTIAL_CAP {
-            return;
-        }
+        debug_assert!(cutoffs.len() > PARTIAL_CAP);
         cutoffs.sort_unstable();
         let at = cutoffs[cutoffs.len() / 2] as usize;
         if at == 0 || at >= run.len() {
@@ -1099,7 +1127,7 @@ impl ChainIndex {
             let suffix_children = suffix_partials.and_then(|_| self.arena.table_from(&moved));
             let table = suffix_children.and_then(|_| self.arena.table_for(kept.len() + 1));
             let suffix_id = match (suffix_partials, suffix_children, table) {
-                (Some(partials), Some(children), Some(_)) => self.slab.alloc(
+                (Some(partials), Some(children), Some(_)) => self.slab.alloc_with(
                     start + at,
                     run_id,
                     Window {
@@ -1110,6 +1138,10 @@ impl ChainIndex {
                         children,
                         partials,
                         forwards: NONE,
+                    },
+                    |suffix_coverage| {
+                        self.arena.array_retain(block);
+                        coverage.copy_into(suffix_coverage, words);
                     },
                 ),
                 _ => None,
@@ -1122,9 +1154,7 @@ impl ChainIndex {
                 run.end_update();
                 return Err(AtCap);
             };
-            self.arena.array_retain(block);
-            let (suffix, suffix_coverage) = self.slab.run_and_coverage(suffix_id);
-            coverage.copy_into(suffix_coverage, words);
+            let suffix = self.slab.run(suffix_id);
             for &(_, child, _) in &moved {
                 self.slab
                     .writer(child)
@@ -1148,7 +1178,9 @@ impl ChainIndex {
         // Done after the truncation so no reader sees a bit for the whole old run.
         for (worker, cutoff) in partials {
             if cutoff as usize >= at {
-                self.set_holding(run_id, worker, at);
+                let state = RunState::read(run, coverage);
+                let current = self.holding_of(state, worker);
+                self.set_holding_known(state, current, worker, at);
             }
         }
         let generation = if suffix_id == GONE {
@@ -1212,7 +1244,8 @@ impl ChainIndex {
         let writer = self.slab.writer(run_id);
         loop {
             let parent_id = writer.parent.load(Ordering::Acquire);
-            let (parent, parent_writer) = self.slab.run_and_writer(parent_id);
+            let (parent, parent_writer, parent_coverage) =
+                self.slab.run_writer_and_coverage(parent_id);
             // Child-then-parent is the only order in which two run locks are ever held. A split
             // of the parent may have re-parented this run while we waited; check and retry.
             let mut parent_meta = parent_writer.meta.lock();
@@ -1224,7 +1257,7 @@ impl ChainIndex {
             freed.push(run_id);
             if !is_root(parent_id)
                 && parent.children.load(Ordering::Relaxed) == NONE
-                && !self.has_holders(parent_id)
+                && !self.has_holders(parent, parent_coverage)
             {
                 self.unlink_locked(parent_id, &mut parent_meta, freed);
             }
@@ -1319,22 +1352,13 @@ impl ChainIndex {
                     range.iter().map(|stored| stored.seq_hash),
                     first,
                     |_, old, new| {
-                        if let Some(old) = old {
-                            if !self.forwards_to(old, new) {
-                                moved.push(old);
-                            }
+                        if let Some(old) = old.filter(|&old| !self.forwards_to(old, new)) {
+                            moved.push(old);
                         }
                     },
                 );
             } else {
-                self.insert_held_placement(
-                    range,
-                    first,
-                    placed.held,
-                    map,
-                    &mut moved,
-                    &mut twinned,
-                );
+                self.insert_held(range, first, placed.held, map, &mut moved, &mut twinned);
             }
         }
         // Record new names before releasing moved ones so a swap keeps every place held.
@@ -1355,7 +1379,7 @@ impl ChainIndex {
     }
 
     #[inline(never)]
-    fn insert_held_placement(
+    fn insert_held(
         &self,
         range: &[StoredBlock],
         first: BlockRef,
@@ -1406,7 +1430,7 @@ impl ChainIndex {
         let mut remaining = blocks;
         let mut force_lock = false;
         loop {
-            let (run, writer) = self.slab.run_and_writer(run_id);
+            let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
             let (window, version) = run.snapshot_full(writer);
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
                 return Walk::Restart;
@@ -1419,10 +1443,23 @@ impl ChainIndex {
             let plan = if force_lock {
                 force_lock = false;
                 Plan::Lock
-            } else if offset < len {
-                let held = self.held_in(run_id, &window, worker);
+            } else if offset != len {
+                let held = self.held_in(coverage, &window, worker);
                 if held < offset {
                     Plan::Lock
+                } else if held == offset {
+                    let head = remaining[0].content_hash.0;
+                    if offset != 0
+                        && self
+                            .arena
+                            .word(window.block + window.base + offset as u32)
+                            .load(Ordering::Relaxed)
+                            != head
+                    {
+                        self.plan_child(&window, offset, head)
+                    } else {
+                        Plan::Lock
+                    }
                 } else {
                     let data = window.block + window.base + offset as u32;
                     let hashes = self.arena.words(data, len - offset);
@@ -1534,6 +1571,9 @@ impl ChainIndex {
                     let next = match self.store_in_run(
                         worker,
                         run_id,
+                        run,
+                        writer,
+                        coverage,
                         &mut meta,
                         offset,
                         remaining,
@@ -1565,7 +1605,12 @@ impl ChainIndex {
                                 blocks.len() - remaining.len(),
                                 pending,
                             );
-                            self.cap_prefix_holders(run_id, &mut meta);
+                            self.cap_prefix_holders(
+                                run_id,
+                                run,
+                                &mut meta,
+                                run.partials.load(Ordering::Relaxed),
+                            );
                             next
                         }
                         InRun::MoveTo(child, generation) => Ok(Some((child, generation))),
@@ -1636,9 +1681,11 @@ impl ChainIndex {
     }
 
     #[inline]
-    fn held_in(&self, run_id: u32, window: &Window, worker: u32) -> usize {
-        if has(self.slab.coverage(run_id), worker) {
+    fn held_in(&self, coverage: Coverage<'_>, window: &Window, worker: u32) -> usize {
+        if has(coverage, worker) {
             window.len as usize
+        } else if window.partials == NONE {
+            0
         } else {
             self.arena
                 .partial_find(window.partials, worker)
@@ -1647,6 +1694,9 @@ impl ChainIndex {
     }
 
     fn plan_child(&self, window: &Window, offset: usize, head: u64) -> Plan {
+        if window.children == NONE {
+            return Plan::Lock;
+        }
         match self
             .arena
             .table_find(window.children, self.child_key(offset, head))
@@ -1655,8 +1705,7 @@ impl ChainIndex {
                 prefetch_read(std::ptr::from_ref(self.slab.run(child)));
                 Plan::Descend(child, generation)
             }
-            None if window.children != NONE => Plan::InsertAt(offset),
-            None => Plan::Lock,
+            None => Plan::InsertAt(offset),
         }
     }
 
@@ -1665,18 +1714,27 @@ impl ChainIndex {
         &self,
         worker: u32,
         run_id: u32,
+        run: &Run,
+        writer: &RunWriter,
+        coverage: Coverage<'_>,
         meta: &mut RunMeta,
         offset: usize,
         remaining: &'b [StoredBlock],
         block_start: usize,
         pending: &mut PendingRuns,
     ) -> InRun<'b> {
-        let (run, writer) = self.slab.run_and_writer(run_id);
         let len = run.len();
         if offset >= len {
             return InRun::Continue(remaining);
         }
-        let held = self.held_by(run_id, worker);
+        let state = RunState {
+            run,
+            coverage,
+            len,
+            partials: run.partials.load(Ordering::Relaxed),
+        };
+        let current = self.holding_of(state, worker);
+        let held = current.held(len);
         if held < offset {
             let Ok(suffix) = self.split_locked(run_id, meta, offset) else {
                 return InRun::AtCap;
@@ -1696,15 +1754,16 @@ impl ChainIndex {
             .words(writer.engine.load(Ordering::Relaxed) + base, available);
         let (matched, conflicts) = self.match_run(hashes, engines, remaining, true);
         let reach = offset + matched;
-        let diverges = matched < available && matched < remaining.len();
-        let before = self.held_len(run_id);
         if reach > held {
-            if !self.set_holding(run_id, worker, reach) {
+            debug_assert!(!matches!(current, Holding::Full));
+            let before = self.held_len_of(len, coverage, state.partials);
+            if !self.set_holding_known(state, current, worker, reach) {
                 return InRun::AtCap;
             }
             self.credit(worker, reach - held);
+            let after = before.max(reach);
+            self.distinct_add(worker, after - before);
         }
-        self.settle_distinct(worker, before, run_id);
         pending.push(Placed {
             run: run_id,
             offset: offset as u32,
@@ -1714,10 +1773,10 @@ impl ChainIndex {
             held: reach.min(held) - offset,
         });
         if matched == remaining.len() {
-            self.cap_prefix_holders(run_id, meta);
+            self.cap_prefix_holders(run_id, run, meta, run.partials.load(Ordering::Relaxed));
             return InRun::Done;
         }
-        if diverges {
+        if matched != available {
             return InRun::ContinueAt(&remaining[matched..], reach);
         }
         InRun::Continue(&remaining[matched..])
@@ -1903,26 +1962,21 @@ impl ChainIndex {
         }
     }
 
+    #[inline]
+    fn is_stale_ref(&self, at: BlockRef) -> bool {
+        at.run != GONE && !is_root(at.run) && at.offset as usize >= self.slab.run(at.run).len()
+    }
+
     fn needs_removal_resolve(&self, refs: &[BlockRef]) -> bool {
         refs.first().map(|at| at.run) != refs.last().map(|at| at.run)
-            && refs.iter().any(|&at| {
-                at.run != GONE && {
-                    let (run, writer) = self.slab.run_and_writer(at.run);
-                    writer.forwards.load(Ordering::Acquire) != NONE
-                        || at.offset as usize >= run.len()
-                }
-            })
+            && refs.iter().any(|&at| self.is_stale_ref(at))
     }
 
     #[cold]
     #[inline(never)]
     fn resolve_refs(&self, refs: &mut Vec<BlockRef>) {
-        refs.retain_mut(|at| {
-            self.resolve(*at).is_some_and(|(canonical, _)| {
-                *at = canonical;
-                true
-            })
-        });
+        let stale = |at| self.is_stale_ref(at);
+        resolve_refs_with(refs, stale, |at| self.resolve(at).map(|(c, _)| c));
     }
 
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
@@ -1957,25 +2011,42 @@ impl ChainIndex {
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
         let mut work: Vec<Removal> = Vec::new();
+        let mut deferred: Vec<Removal> = Vec::new();
         let mut freed = FreedRuns::Empty;
         let mut forgot = false;
         for &(first, same) in groups.as_slice().iter().rev() {
             offsets.clear();
             offsets.push(first.offset);
             offsets.extend(same.iter().map(|at| at.offset));
-            forgot |=
-                self.remove_from_run(worker, first.run, None, &mut offsets, &mut work, &mut freed);
+            forgot |= self.remove_from_run(
+                worker,
+                first.run,
+                None,
+                &mut offsets,
+                &mut work,
+                Some(&mut deferred),
+                &mut freed,
+            );
             self.recycle(&mut freed);
             if !work.is_empty() {
-                forgot |= self.drain_forwarded(worker, &mut work, &mut freed);
+                forgot |= self.drain_forwarded(worker, &mut work, Some(&mut deferred), &mut freed);
             }
+        }
+        if !deferred.is_empty() && self.drain_forwarded(worker, &mut deferred, None, &mut freed) {
+            forgot = true;
         }
         forgot
     }
 
     #[cold]
     #[inline(never)]
-    fn drain_forwarded(&self, worker: u32, work: &mut Vec<Removal>, freed: &mut FreedRuns) -> bool {
+    fn drain_forwarded(
+        &self,
+        worker: u32,
+        work: &mut Vec<Removal>,
+        mut deferred: Option<&mut Vec<Removal>>,
+        freed: &mut FreedRuns,
+    ) -> bool {
         let mut forgot = false;
         while let Some(mut removal) = work.pop() {
             forgot |= self.remove_from_run(
@@ -1984,6 +2055,7 @@ impl ChainIndex {
                 removal.generation,
                 &mut removal.offsets,
                 work,
+                deferred.as_deref_mut(),
                 freed,
             );
             self.recycle(freed);
@@ -1991,6 +2063,7 @@ impl ChainIndex {
         forgot
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn remove_from_run(
         &self,
         worker: u32,
@@ -1998,12 +2071,13 @@ impl ChainIndex {
         generation: Option<u32>,
         offsets: &mut Vec<u32>,
         work: &mut Vec<Removal>,
+        deferred: Option<&mut Vec<Removal>>,
         freed: &mut FreedRuns,
     ) -> bool {
         if run_id == GONE {
             return false;
         }
-        let (run, writer) = self.slab.run_and_writer(run_id);
+        let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let mut meta = writer.meta.lock();
         if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
             return false;
@@ -2012,25 +2086,35 @@ impl ChainIndex {
         if forwards != NONE {
             reforward(&self.arena, forwards, offsets, work);
         }
-        if offsets.is_empty() || self.held_by(run_id, worker) == 0 {
+        if offsets.is_empty() {
             return false;
         }
-        let forgot = self.remove_ranges(worker, run_id, &mut meta, offsets);
-        if !self.has_holders(run_id) && run.children.load(Ordering::Relaxed) == NONE {
+        let state = RunState::read(run, coverage);
+        let current = self.holding_of(state, worker);
+        if current.held(state.len) == 0 {
+            return false;
+        }
+        let (forgot, has_holders) =
+            self.remove_ranges(worker, run_id, state, current, &mut meta, offsets, deferred);
+        if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, &mut meta, freed);
         }
         forgot
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn remove_ranges(
         &self,
         worker: u32,
         run_id: u32,
+        state: RunState<'_>,
+        current: Holding,
         meta: &mut RunMeta,
         offsets: &mut [u32],
-    ) -> bool {
+        deferred: Option<&mut Vec<Removal>>,
+    ) -> (bool, bool) {
         offsets.sort_unstable();
-        let mut held = self.held_by(run_id, worker);
+        let mut held = current.held(state.len);
         // Contiguous ranges, highest first, so earlier ranges keep their offsets after the splits
         // a later range causes.
         // Sorted offsets: stop at `held`; `offset <= *high + 1` absorbs repeats too.
@@ -2046,32 +2130,53 @@ impl ChainIndex {
             }
         }
         let mut forgot = false;
+        let mut has_holders = true;
+        let mut live_partials = state.partials;
+        let mut known = Some((state, current));
         for (low, high) in ranges.into_iter().rev() {
             let mut end = high + 1;
             if end < held {
                 if self.split_locked(run_id, meta, end).is_ok() {
                     self.count_split(SplitCause::Hole);
+                    known = None;
+                } else if let Some(deferred) = deferred {
+                    deferred.push(Removal {
+                        run: run_id,
+                        generation: None,
+                        offsets: offsets.to_vec(),
+                    });
+                    break;
                 } else {
                     end = held;
                     forgot = true;
                 }
             }
-            let before = self.held_len(run_id);
-            let kept = if self.set_holding(run_id, worker, low) {
+            let (cur_state, cur_holding) = match known.take() {
+                Some(cached) => cached,
+                None => {
+                    let cur_state = RunState::read(state.run, state.coverage);
+                    (cur_state, self.holding_of(cur_state, worker))
+                }
+            };
+            let before = self.held_len_of(cur_state.len, cur_state.coverage, cur_state.partials);
+            let kept = if self.set_holding_known(cur_state, cur_holding, worker, low) {
                 low
             } else {
                 forgot = true;
                 0
             };
             self.debit(worker, end - kept);
-            self.settle_distinct(worker, before, run_id);
+            live_partials = cur_state.run.partials.load(Ordering::Relaxed);
+            let after = self.held_len_of(cur_state.len, cur_state.coverage, live_partials);
+            self.distinct_sub(worker, before - after);
+            has_holders = after != 0;
             held = kept;
             if held == 0 {
                 break;
             }
         }
-        self.cap_prefix_holders(run_id, meta);
-        forgot
+        self.cap_prefix_holders(run_id, state.run, meta, live_partials);
+        (forgot, has_holders)
     }
 
     /// Forget every block of `worker` (the engine cleared its cache); the map is emptied.
@@ -2088,40 +2193,50 @@ impl ChainIndex {
 
     fn drop_worker(&self, worker: u32, map: ChainBlockMap) {
         // Keyed by (run, generation): a forwarding record to a dead generation of an id must not
-        // shadow the live run that reused the id.
-        let mut seen: FxHashSet<(u32, Option<u32>)> = FxHashSet::default();
-        let mut work: Vec<(u32, Option<u32>)> = Vec::new();
+        // shadow the live run that reused the id, and a direct visit must not outlive its run.
+        let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
+        let mut work: Vec<(u32, u32)> = Vec::new();
         for at in map.places() {
-            if seen.insert((at.run, None)) {
-                work.push((at.run, None));
+            if at.run != GONE {
+                let generation = self.slab.run(at.run).generation();
+                if seen.insert((at.run, generation)) {
+                    work.push((at.run, generation));
+                }
             }
         }
         drop(map);
         let mut freed = FreedRuns::Empty;
         while let Some((run_id, generation)) = work.pop() {
-            if run_id == GONE {
-                continue;
-            }
-            let (run, writer) = self.slab.run_and_writer(run_id);
+            let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
             let mut meta = writer.meta.lock();
-            if meta.dead || generation.is_some_and(|generation| generation != run.generation()) {
+            if meta.dead || generation != run.generation() {
                 continue;
             }
-            for (_, suffix, suffix_generation) in self
-                .arena
-                .forward_records(writer.forwards.load(Ordering::Relaxed))
-            {
-                if suffix != GONE && seen.insert((suffix, Some(suffix_generation))) {
-                    work.push((suffix, Some(suffix_generation)));
+            let forwards = writer.forwards.load(Ordering::Relaxed);
+            let records = if forwards == NONE {
+                Vec::new()
+            } else {
+                self.arena.forward_records(forwards)
+            };
+            for (_, suffix, suffix_generation) in records {
+                if suffix != GONE && seen.insert((suffix, suffix_generation)) {
+                    work.push((suffix, suffix_generation));
                 }
             }
-            let held = self.held_by(run_id, worker);
-            if held > 0 {
-                let before = self.held_len(run_id);
-                self.set_holding(run_id, worker, 0);
+            let state = RunState::read(run, coverage);
+            let current = self.holding_of(state, worker);
+            let held = current.held(state.len);
+            if held != 0 {
+                let before = self.held_len_of(state.len, state.coverage, state.partials);
+                self.set_holding_known(state, current, worker, 0);
                 self.debit(worker, held);
-                self.settle_distinct(worker, before, run_id);
-                if !self.has_holders(run_id) && run.children.load(Ordering::Relaxed) == NONE {
+                let after = self.held_len_of(
+                    state.len,
+                    state.coverage,
+                    run.partials.load(Ordering::Relaxed),
+                );
+                self.distinct_sub(worker, before - after);
+                if after == 0 && run.children.load(Ordering::Relaxed) == NONE {
                     self.unlink_locked(run_id, &mut meta, &mut freed);
                 }
             }
@@ -2270,6 +2385,25 @@ impl ChainIndex {
             }
         }
         stats
+    }
+}
+
+fn resolve_refs_with(
+    refs: &mut Vec<BlockRef>,
+    is_stale: impl Fn(BlockRef) -> bool,
+    mut resolve_one: impl FnMut(BlockRef) -> Option<BlockRef>,
+) {
+    loop {
+        refs.retain_mut(|at| {
+            !is_stale(*at)
+                || resolve_one(*at).is_some_and(|canonical| {
+                    *at = canonical;
+                    true
+                })
+        });
+        if !refs.iter().any(|&at| is_stale(at)) {
+            return;
+        }
     }
 }
 

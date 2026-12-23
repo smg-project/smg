@@ -23,6 +23,7 @@ pub struct BlockRef {
 pub(crate) struct TwinKey {
     pub(crate) pos: u32,
     pub(crate) content: u64,
+    pub(crate) engine: u64,
 }
 
 enum Bucket {
@@ -31,15 +32,16 @@ enum Bucket {
 }
 
 impl Bucket {
-    fn count_mut(&mut self, target: BlockRef) -> Option<&mut u32> {
+    fn bump(&mut self, target: BlockRef) -> bool {
         match self {
-            Self::One(place, count) if *place == target => Some(count),
-            Self::Many(entries) => entries
-                .iter_mut()
-                .find(|(p, _)| *p == target)
-                .map(|(_, c)| c),
-            Self::One(..) => None,
+            Self::One(p, c) if *p == target => *c += 1,
+            Self::Many(v) => match v.iter_mut().find(|(p, _)| *p == target) {
+                Some((_, c)) => *c += 1,
+                None => return false,
+            },
+            Self::One(..) => return false,
         }
+        true
     }
 
     fn push(&mut self, target: BlockRef) {
@@ -72,26 +74,21 @@ impl Bucket {
     }
 
     fn refresh(&mut self, resolve_ref: &impl Fn(BlockRef) -> Option<BlockRef>) -> bool {
-        match self {
-            Self::One(place, _) => resolve_ref(*place).is_some_and(|r| {
-                *place = r;
+        let step = |p: &mut BlockRef| {
+            resolve_ref(*p).is_some_and(|r| {
+                *p = r;
                 true
-            }),
-            Self::Many(entries) => {
-                entries.retain_mut(|(p, _)| {
-                    resolve_ref(*p).is_some_and(|r| {
-                        *p = r;
-                        true
-                    })
-                });
-                match entries.len() {
-                    0 => false,
-                    1 => {
-                        *self = Self::One(entries[0].0, entries[0].1);
-                        true
-                    }
-                    _ => true,
+            })
+        };
+        match self {
+            Self::One(p, _) => step(p),
+            Self::Many(v) => {
+                v.retain_mut(|(p, _)| step(p));
+                if v.len() == 1 {
+                    *self = Self::One(v[0].0, v[0].1);
+                    return true;
                 }
+                !v.is_empty()
             }
         }
     }
@@ -231,18 +228,16 @@ impl ChainBlockMap {
             buckets.insert(key, Bucket::One(canonical, 1));
             return;
         };
+        let bucket = entry.get_mut();
         loop {
-            let bucket = entry.get_mut();
-            if let Some(count) = bucket.count_mut(canonical) {
-                *count += 1;
+            if bucket.bump(canonical) {
                 return;
             }
             if !bucket.refresh(&resolve_ref) {
                 *bucket = Bucket::One(canonical, 1);
                 return;
             }
-            if let Some(count) = bucket.count_mut(canonical) {
-                *count += 1;
+            if bucket.bump(canonical) {
                 return;
             }
             let Some(after) = resolve_ref(canonical) else {
@@ -272,17 +267,15 @@ impl ChainBlockMap {
         };
         let result = loop {
             let bucket = entry.get_mut();
-            if let Some(empty) = bucket.take(canonical) {
-                if empty {
+            let taken = match bucket.take(canonical) {
+                Some(empty) => Some(empty),
+                None if !bucket.refresh(&resolve_ref) => {
                     entry.remove();
+                    break Some(canonical);
                 }
-                break None;
-            }
-            if !bucket.refresh(&resolve_ref) {
-                entry.remove();
-                break Some(canonical);
-            }
-            if let Some(empty) = bucket.take(canonical) {
+                None => bucket.take(canonical),
+            };
+            if let Some(empty) = taken {
                 if empty {
                     entry.remove();
                 }
@@ -300,6 +293,21 @@ impl ChainBlockMap {
             self.twins = None;
         }
         result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn twin_bucket_counts(&self) -> (usize, usize) {
+        let Some(buckets) = self.twins.as_ref() else {
+            return (0, 0);
+        };
+        let (mut one, mut many) = (0, 0);
+        for bucket in buckets.values() {
+            match bucket {
+                Bucket::One(..) => one += 1,
+                Bucket::Many(..) => many += 1,
+            }
+        }
+        (one, many)
     }
 
     #[inline]

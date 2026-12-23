@@ -1551,87 +1551,446 @@ fn a_snapshot_chunk_does_not_observe_event_lag() {
     });
 }
 
-/// Multimodal placeholder block under `parent`, with `identifier` folded into the engine hash.
-fn image_block(hash: i64, parent: i64, identifier: &str) -> KvCacheEvent {
-    use crate::common_proto::{kv_block_extra_key, KvBlockExtraKey, KvMultimodalKey};
-    let mut placeholders = block(hash, &[7, 7, 7, 7]);
-    placeholders.extra_keys = vec![KvBlockExtraKey {
-        key: Some(kv_block_extra_key::Key::Multimodal(KvMultimodalKey {
-            identifier: identifier.to_string(),
-            offset: 0,
-        })),
-    }];
-    store_event(KvBlocksStored {
-        blocks: vec![placeholders],
-        parent_block_hash: Some(parent),
-        ..Default::default()
-    })
+fn main_store_in(group: u32, hash: i64, tokens: &[u32]) -> KvCacheEvent {
+    let mut stored = stored_event(hash, tokens);
+    stored.group_idx = Some(group);
+    stored.kv_cache_spec_kind = Some("full_attention".to_string());
+    store_event(stored)
 }
 
-/// Same placeholder tokens after the same parent under two engine hashes arrive as a twin.
+fn kindless_store(group: u32, hash: i64, tokens: &[u32]) -> KvCacheEvent {
+    let mut stored = stored_event(hash, tokens);
+    stored.group_idx = Some(group);
+    store_event(stored)
+}
+
 #[test]
-fn two_images_behind_the_same_tokens_reach_the_index_as_a_twin() {
+fn groups_shown_uses_inline_u64_bitmasks_below_64() {
+    assert_eq!(size_of::<GroupsShown>(), 32);
+
+    let mut shown = GroupsShown::default();
+    for group in [0, 1, 15, 16, 17, 63, 64, u32::MAX - 1] {
+        assert!(!shown.knows_group(group));
+        assert!(!shown.is_main_signal(group));
+    }
+    assert!(shown.overflow.is_none());
+
+    shown.unshow_group(0);
+    assert_eq!(shown, GroupsShown::default());
+
+    for group in 0..64 {
+        shown.show_group(group);
+        shown.show_group(group);
+        assert!(shown.knows_group(group));
+    }
+    assert!(shown.overflow.is_none());
+    assert!(!shown.knows_group(64));
+    assert!(!shown.knows_group(u32::MAX - 1));
+    assert!(shown.overflow.is_none());
+
+    shown.unshow_group(0);
+    shown.unshow_group(63);
+    assert!(!shown.knows_group(0));
+    assert!(!shown.knows_group(63));
+    assert!(shown.knows_group(1));
+    assert!(shown.knows_group(62));
+
+    let mut signals = GroupsShown::default();
+    for group in 0..64 {
+        signals.main_signal(group);
+        signals.main_signal(group);
+        assert!(signals.is_main_signal(group));
+    }
+    assert!(signals.overflow.is_none());
+    assert!(!signals.is_main_signal(64));
+    assert!(!signals.is_main_signal(u32::MAX - 1));
+    assert_eq!(signals.main_group_shown(), Some((0, 64)));
+    assert!(signals.overflow.is_none());
+    for group in 0..64 {
+        assert!(signals.knows_group(group));
+        assert!(!signals.is_main_signal(group));
+    }
+}
+
+#[test]
+fn groups_shown_boundary_indices_and_canonical_overflow_cleanup() {
+    let mut expected_main_only = GroupsShown::default();
+    assert_eq!(
+        expected_main_only.admit(Some("full_attention"), None, true, None, None),
+        Admission::Main
+    );
+
+    for group in [0, 1, 15, 16, 17, 63, 64, u32::MAX - 1] {
+        let mut shown = GroupsShown::default();
+        assert_eq!(
+            shown.admit(Some("mamba"), Some(group), false, None, None),
+            Admission::Group(group)
+        );
+        assert!(shown.knows_group(group));
+        assert!(!shown.knows_group(u32::from(group == 0)));
+        assert_eq!(shown.overflow.is_some(), group >= 64);
+
+        assert_eq!(
+            shown.admit(Some("full_attention"), Some(group), true, None, None),
+            Admission::Main
+        );
+        assert!(!shown.knows_group(group));
+        assert!(shown.overflow.is_none());
+        assert_eq!(shown, expected_main_only);
+    }
+
+    let mut multi = GroupsShown::default();
+    multi.unshow_group(99);
+    assert!(multi.overflow.is_none());
+    multi.show_group(64);
+    multi.show_group(65);
+    multi.unshow_group(64);
+    assert!(multi.overflow.is_some());
+    assert!(!multi.knows_group(64));
+    assert!(multi.knows_group(65));
+    multi.unshow_group(65);
+    assert!(multi.overflow.is_none());
+    assert_eq!(multi, GroupsShown::default());
+
+    let mut mixed = GroupsShown::default();
+    mixed.show_group(64);
+    mixed.main_signal(65);
+    mixed.unshow_group(64);
+    assert!(mixed.overflow.is_some());
+    assert!(!mixed.knows_group(64));
+    assert!(mixed.is_main_signal(65));
+}
+
+#[test]
+fn groups_shown_tracks_exact_first_signal_and_count_across_inline_and_overflow() {
+    let mut inline_first = GroupsShown::default();
+    inline_first.show_group(5);
+    inline_first.main_signal(5);
+    inline_first.main_signal(64);
+    inline_first.main_signal(u32::MAX - 1);
+    assert_eq!(inline_first.main_group_shown(), Some((5, 3)));
+    assert!(inline_first.knows_group(5));
+    assert!(inline_first.knows_group(64));
+    assert!(inline_first.knows_group(u32::MAX - 1));
+    assert!(!inline_first.is_main_signal(5));
+    assert!(!inline_first.is_main_signal(64));
+    assert!(!inline_first.is_main_signal(u32::MAX - 1));
+
+    let mut direct = GroupsShown::default();
+    direct.admit(Some("full_attention"), None, true, None, None);
+    direct.show_group(5);
+    direct.show_group(64);
+    direct.show_group(u32::MAX - 1);
+    assert_eq!(inline_first, direct);
+
+    let mut overflow_first = GroupsShown::default();
+    overflow_first.main_signal(64);
+    overflow_first.main_signal(5);
+    overflow_first.main_signal(200);
+    assert_eq!(overflow_first.main_group_shown(), Some((64, 3)));
+
+    let mut non_main_overflow_only = GroupsShown::default();
+    non_main_overflow_only.show_group(70);
+    non_main_overflow_only.main_signal(5);
+    assert_eq!(non_main_overflow_only.main_group_shown(), Some((5, 1)));
+    assert!(non_main_overflow_only.knows_group(5));
+    assert!(non_main_overflow_only.knows_group(70));
+
+    let mut zero_first = GroupsShown::default();
+    zero_first.main_signal(0);
+    zero_first.main_signal(5);
+    zero_first.main_signal(64);
+    assert_eq!(zero_first.main_group_shown(), Some((0, 3)));
+
+    let mut overflow_only = GroupsShown::default();
+    overflow_only.main_signal(64);
+    assert_eq!(overflow_only.main_group_shown(), Some((64, 1)));
+
+    let mut already_shown = GroupsShown::default();
+    already_shown.admit(Some("sliding_window"), Some(5), true, None, None);
+    already_shown.admit(Some("full_attention"), Some(1), true, None, None);
+    assert_eq!(already_shown.main_group_shown(), None);
+    assert!(already_shown.is_main_signal(5));
+}
+
+#[test]
+fn overflow_main_transition_and_fallback_restart_stay_exact() {
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
     let mut wb = WorkerIndexState::default();
-    let events = [
-        store_event(stored_event(1, &[10, 20, 30, 40])),
-        image_block(2, 1, "image-a"),
-        image_block(3, 1, "image-b"),
-    ];
-    apply_events(&events, w1, &indexer, &mut wb);
-    assert_eq!(indexer.chain.stats().engine_conflicts, 1, "one twin");
-    assert_eq!(indexer.current_size(), 2, "two places");
-    assert_eq!(wb.blocks.len(), 3, "three engine hashes");
+    let overflow_windows: Vec<KvCacheEvent> = (64..=79)
+        .map(|group| window_only_store(group, i64::from(group), None, &[group, 20, 30, 40]))
+        .collect();
+    apply_events(&overflow_windows, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 16);
+    assert!(!wb.shown.main_shown);
+
+    apply_events(&[main_store_in(200, 1000, &SECOND)], w1, &indexer, &mut wb);
+    assert!(wb.shown.main_shown);
+    assert_eq!(wb.counters.main_signal_dropped, 16);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(!wb.shown.knows_group(200));
+    for group in 64..=79 {
+        assert!(wb.shown.knows_group(group));
+        assert!(!wb.shown.is_main_signal(group));
+    }
+    apply_events(&[removal_in(64, 1000)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(wb.counters.group_removals, 1);
+    apply_events(&[removal_in(200, 1000)], w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    let mut fallback: Vec<KvCacheEvent> = (64..=79)
+        .map(|group| kindless_store(group, i64::from(group), &[group, 20, 30, 40]))
+        .collect();
+    fallback.push(window_only_store(80, 80, None, &SECOND));
+    apply_events(&fallback, w2, &indexer, &mut wb2);
+    assert_eq!(indexer.current_size(), 17);
+    assert!(wb2.shown.is_main_signal(80));
+
+    apply_events(&[main_store_in(0, 1000, &THIRD)], w2, &indexer, &mut wb2);
+    assert!(wb2.shown.main_shown);
+    assert_eq!(wb2.counters.main_signal_dropped, 17);
+    assert_eq!(indexer.current_size(), 1);
+    assert!(wb2.shown.knows_group(80));
+    apply_events(&[removal_in(80, 1000)], w2, &indexer, &mut wb2);
+    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(wb2.counters.group_removals, 1);
 }
 
-/// Evicting one image's twin keeps the block for the remaining hash so a follow-up turn lands
-/// on its own chain rather than another conversation that reused the run slot.
 #[test]
-fn the_turn_after_an_image_block_lands_in_its_own_chain() {
+fn promoting_a_preseeded_group_preserves_copies_and_drops_tokenless_stores() {
+    let one = compute_request_content_hashes(&TOKENS, 4);
+    for group in [1u32, 64u32] {
+        let indexer = KvIndex::chain();
+        let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+        let mut wb = WorkerIndexState::default();
+        apply_events(
+            &[
+                main_store_in(0, 1, &TOKENS),
+                group_store(group, Some("mamba"), None, &[99]),
+            ],
+            w1,
+            &indexer,
+            &mut wb,
+        );
+        apply_events(
+            &[
+                kindless_store(group, 1, &TOKENS),
+                main_store_in(group, 8, &SECOND),
+            ],
+            w1,
+            &indexer,
+            &mut wb,
+        );
+        assert!(!wb.shown.knows_group(group));
+        assert_eq!(wb.counters.duplicate_copies, 1);
+        assert_eq!(indexer.current_size(), 2);
+
+        apply_events(&[removal_in(group, 1)], w1, &indexer, &mut wb);
+        assert!(routable(&indexer, w1, &one));
+        assert_eq!(indexer.current_size(), 2);
+
+        apply_events(&[removal_in(0, 1)], w1, &indexer, &mut wb);
+        assert!(!routable(&indexer, w1, &one));
+        assert_eq!(indexer.current_size(), 1);
+    }
+
     let indexer = KvIndex::chain();
     let w1 = indexer.intern_worker("http://w1:8000").unwrap();
-    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
-    let (mut wb1, mut wb2) = (WorkerIndexState::default(), WorkerIndexState::default());
-    let text = [10, 20, 30, 40];
-    let other = [[50, 51, 52, 53], [60, 61, 62, 63]];
-    let turn = [90, 91, 92, 93];
+    let mut wb = WorkerIndexState::default();
     apply_events(
-        &[store_event(stored_event(1, &text))],
+        &[
+            main_store_in(0, 1, &TOKENS),
+            group_store(1, Some("sliding_window"), Some(64), &[1]),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    let view = wb.groups.clone().expect("the view");
+    assert_eq!(view.retained_blocks(), 1);
+
+    apply_events(
+        &[
+            group_store(1, None, None, &[8]),
+            removal_in(1, 8),
+            main_store_in(1, 8, &SECOND),
+        ],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert!(!wb.shown.knows_group(1));
+    assert_eq!(wb.counters.tokenless_stores, 1);
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(view.retained_blocks(), 1);
+}
+
+#[test]
+fn overflow_kindless_duplicate_survives_rewritten_removal() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let one = compute_request_content_hashes(&TOKENS, 4);
+
+    let mut setup = vec![main_store_in(0, 1, &TOKENS)];
+    for group in 64..=79 {
+        setup.push(group_store(
+            group,
+            Some("mamba"),
+            None,
+            &[100 + i64::from(group)],
+        ));
+    }
+    apply_events(&setup, w1, &indexer, &mut wb);
+
+    apply_events(&[kindless_store(80, 1, &TOKENS)], w1, &indexer, &mut wb);
+    assert_eq!(wb.counters.duplicate_copies, 1);
+    apply_events(
+        &[group_store(80, Some("sliding_window"), Some(64), &[2])],
+        w1,
+        &indexer,
+        &mut wb,
+    );
+    assert!(wb.shown.knows_group(80));
+
+    apply_events(&[remove_event(removed_event(1))], w1, &indexer, &mut wb);
+    assert!(routable(&indexer, w1, &one));
+    assert_eq!(indexer.current_size(), 1);
+
+    apply_events(&[removal_in(0, 1)], w1, &indexer, &mut wb);
+    assert!(!routable(&indexer, w1, &one));
+    assert_eq!(indexer.current_size(), 0);
+    assert!(wb.copies.is_empty());
+}
+
+#[test]
+fn overflow_signals_and_main_groups_stay_isolated_across_many_ids() {
+    let indexer = KvIndex::chain();
+    let w1 = indexer.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let signal_ids: Vec<u32> = (64..=69).chain(99..=103).collect();
+    let signal_stores: Vec<KvCacheEvent> = signal_ids
+        .iter()
+        .map(|&group| window_only_store(group, i64::from(group), None, &[group, 20, 30, 40]))
+        .collect();
+    apply_events(&signal_stores, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), signal_ids.len());
+    for &group in &signal_ids {
+        assert!(wb.shown.is_main_signal(group));
+    }
+    assert!(!wb.shown.is_main_signal(80));
+    let signal_removals: Vec<KvCacheEvent> = signal_ids
+        .iter()
+        .map(|&group| removal_in(group, i64::from(group)))
+        .collect();
+    apply_events(&signal_removals, w1, &indexer, &mut wb);
+    assert_eq!(indexer.current_size(), 0);
+    assert_eq!(wb.counters.window_only_removals, signal_ids.len() as u64);
+
+    let w2 = indexer.intern_worker("http://w2:8000").unwrap();
+    let mut wb2 = WorkerIndexState::default();
+    let mut pinned = vec![
+        main_store_in(200, 8, &TOKENS),
+        main_store_in(200, 10, &SECOND),
+    ];
+    for group in 201..=220 {
+        pinned.push(group_store(
+            group,
+            Some("sliding_window"),
+            Some(64),
+            &[i64::from(group)],
+        ));
+    }
+    apply_events(&pinned, w2, &indexer, &mut wb2);
+    assert!(!wb2.shown.knows_group(200));
+    for group in 201..=220 {
+        assert!(wb2.shown.knows_group(group));
+    }
+    let non_main_removals: Vec<KvCacheEvent> =
+        (201..=220).map(|group| removal_in(group, 8)).collect();
+    apply_events(&non_main_removals, w2, &indexer, &mut wb2);
+    assert_eq!(indexer.current_size(), 2);
+    assert_eq!(wb2.counters.group_removals, 20);
+    apply_events(
+        &[removal_in(200, 8), removal_in(200, 10)],
         w2,
         &indexer,
         &mut wb2,
     );
-    let events = [
-        store_event(stored_event(1, &text)),
-        image_block(2, 1, "image-a"),
-        image_block(3, 1, "image-b"),
-        remove_event(removed_event(3)),
-        store_event(KvBlocksStored {
-            blocks: vec![block(10, &other[0]), block(11, &other[1])],
-            ..Default::default()
-        }),
-        store_event(KvBlocksStored {
-            blocks: vec![block(4, &turn)],
-            parent_block_hash: Some(2),
-            ..Default::default()
-        }),
-    ];
-    apply_events(&events, w1, &indexer, &mut wb1);
-    let score = |tokens: &[u32]| {
-        indexer
-            .find_matches(&compute_request_content_hashes(tokens, 4), false)
-            .scores
-            .get(&w1)
-            .copied()
-    };
-    let mut never_stored = other[0].to_vec();
-    never_stored.extend(turn);
-    let mut stored_chain = text.to_vec();
-    stored_chain.extend([7, 7, 7, 7]);
-    stored_chain.extend(turn);
-    assert_eq!(
-        (score(&never_stored), score(&stored_chain)),
-        (Some(1), Some(3))
+    assert_eq!(indexer.current_size(), 0);
+
+    let w3 = indexer.intern_worker("http://w3:8000").unwrap();
+    let mut wb3 = WorkerIndexState::default();
+    let six_signals: Vec<KvCacheEvent> = (64..=69)
+        .map(|group| window_only_store(group, i64::from(group), None, &[group, 20, 30, 40]))
+        .collect();
+    apply_events(&six_signals, w3, &indexer, &mut wb3);
+    apply_events(
+        &[
+            group_store(64, Some("sliding_window"), Some(64), &[10]),
+            main_store_in(200, 10, &SECOND),
+        ],
+        w3,
+        &indexer,
+        &mut wb3,
     );
+    assert!(wb3.shown.main_shown);
+    assert_eq!(wb3.counters.main_signal_dropped, 6);
+    assert_eq!(indexer.current_size(), 1);
+    for group in 64..=69 {
+        assert!(wb3.shown.knows_group(group));
+        assert!(!wb3.shown.is_main_signal(group));
+    }
+    apply_events(&[removal_in(64, 10)], w3, &indexer, &mut wb3);
+    assert_eq!(indexer.current_size(), 1);
+    assert_eq!(wb3.counters.group_removals, 1);
+    apply_events(&[removal_in(200, 10)], w3, &indexer, &mut wb3);
+    assert_eq!(indexer.current_size(), 0);
+}
+
+fn image_block(hash: i64, parent: i64, id: &str) -> KvCacheEvent {
+    use crate::common_proto::{kv_block_extra_key::Key, KvBlockExtraKey, KvMultimodalKey};
+    let mut stored = stored_width(hash, 4, &[7, 7, 7, 7], Some(parent));
+    let key = Some(Key::Multimodal(KvMultimodalKey {
+        identifier: id.into(),
+        offset: 0,
+    }));
+    stored.blocks[0].extra_keys.push(KvBlockExtraKey { key });
+    store_event(stored)
+}
+
+#[test]
+fn two_images_behind_the_same_tokens_reach_the_index_as_a_twin() {
+    let idx = KvIndex::chain();
+    let w1 = idx.intern_worker("http://w1:8000").unwrap();
+    let mut wb = WorkerIndexState::default();
+    let t = store_event(stored_event(1, &TOKENS));
+    let ev = [t, image_block(2, 1, "a"), image_block(3, 1, "b")];
+    apply_events(&ev, w1, &idx, &mut wb);
+    assert_eq!(idx.chain.stats().engine_conflicts, 1);
+    assert_eq!((idx.current_size(), wb.blocks.len()), (2, 3));
+}
+
+#[test]
+fn the_turn_after_an_image_block_lands_in_its_own_chain() {
+    let idx = KvIndex::chain();
+    let w1 = idx.intern_worker("http://w1:8000").unwrap();
+    let w2 = idx.intern_worker("http://w2:8000").unwrap();
+    let (mut wb1, mut wb2) = (WorkerIndexState::default(), WorkerIndexState::default());
+    let t = store_event(stored_event(1, &TOKENS));
+    apply_events(std::slice::from_ref(&t), w2, &idx, &mut wb2);
+    let mut other = stored_event(10, &SECOND);
+    other.blocks.push(block(11, &[60, 61, 62, 63]));
+    let follow = store_event(stored_width(4, 4, &THIRD, Some(2)));
+    let mut ev = vec![t, image_block(2, 1, "a"), image_block(3, 1, "b")];
+    ev.extend([remove_event(removed_event(3)), store_event(other), follow]);
+    apply_events(&ev, w1, &idx, &mut wb1);
+    let unstored = compute_request_content_hashes(&[SECOND, THIRD].concat(), 4);
+    let held = compute_request_content_hashes(&[TOKENS, [7, 7, 7, 7], THIRD].concat(), 4);
+    assert_eq!(overlap(&idx, w1, &unstored), 1);
+    assert_eq!(overlap(&idx, w1, &held), 3);
 }

@@ -1122,6 +1122,7 @@ fn twin_buckets_handle_one_many_splits_downgrades_and_dead_entries() {
     let key = TwinKey {
         pos: 3,
         content: 0xDEAD_BEEF,
+        engine: 0x1001,
     };
     let p1 = BlockRef { run: 10, offset: 1 };
     let p1_split = BlockRef { run: 20, offset: 0 };
@@ -1293,7 +1294,12 @@ fn twin_buckets_handle_one_many_splits_downgrades_and_dead_entries() {
         map.twins.as_ref().and_then(|t| t.get(&key)),
         Some(Bucket::One(r, 1)) if *r == p3
     ));
+    forwards.borrow_mut().clear();
     map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
+    assert!(matches!(
+        map.twins.as_ref().and_then(|t| t.get(&key)),
+        Some(Bucket::Many(v)) if v.len() == 2
+    ));
     forwards.borrow_mut().insert(p3, None);
     forwards.borrow_mut().insert(p1, None);
     assert_eq!(
@@ -1332,6 +1338,7 @@ fn twin_buckets_retry_concurrent_splits_and_drop_dead_targets() {
     let key = TwinKey {
         pos: 5,
         content: 0xCAFE,
+        engine: 0x2002,
     };
     let r0 = BlockRef { run: 1, offset: 2 };
     let r1 = BlockRef { run: 2, offset: 1 };
@@ -1425,6 +1432,7 @@ fn unaliased_evictions_never_resolve_unrelated_twins() {
         let key = TwinKey {
             pos: i,
             content: u64::from(i) ^ 0x1111_2222,
+            engine: u64::from(i) ^ 0x3333_4444,
         };
         map.add_twin(place, |_| Some((place, key)), resolve_ref);
     }
@@ -1444,6 +1452,7 @@ fn unaliased_evictions_never_resolve_unrelated_twins() {
         let key = TwinKey {
             pos: TWINS + i,
             content: u64::from(i) ^ 0x9999_AAAA,
+            engine: u64::from(i) ^ 0x5555_6666,
         };
         let got = map.release_name(
             raw,
@@ -1462,4 +1471,51 @@ fn unaliased_evictions_never_resolve_unrelated_twins() {
         "unaliased evictions must never scan unrelated twin buckets"
     );
     assert!(map.has_twins());
+}
+
+#[test]
+fn distinct_engine_keys_with_same_pos_and_content_avoid_resolves() {
+    use std::cell::Cell;
+
+    const CHAINS: u32 = 32;
+    let mut map = ChainBlockMap::default();
+    let ref_calls = Cell::new(0usize);
+    let resolve_ref = |r: BlockRef| {
+        ref_calls.set(ref_calls.get() + 1);
+        Some(r)
+    };
+
+    for i in 0..CHAINS {
+        let place = BlockRef {
+            run: 10 + i,
+            offset: 1,
+        };
+        let key = TwinKey {
+            pos: 1,
+            content: 0xDEAD_BEEF,
+            engine: 0xA000 + u64::from(i),
+        };
+        map.add_twin(place, |_| Some((place, key)), resolve_ref);
+    }
+    assert_eq!(ref_calls.get(), 0);
+    assert_eq!(map.twin_bucket_counts(), (CHAINS as usize, 0));
+
+    for i in 0..CHAINS {
+        let place = BlockRef {
+            run: 10 + i,
+            offset: 1,
+        };
+        let key = TwinKey {
+            pos: 1,
+            content: 0xDEAD_BEEF,
+            engine: 0xA000 + u64::from(i),
+        };
+        assert_eq!(
+            map.release_name(place, |_| Some((place, key)), resolve_ref),
+            None
+        );
+    }
+    assert_eq!(ref_calls.get(), 0);
+    assert!(!map.has_twins());
+    assert_eq!(map.twin_bucket_counts(), (0, 0));
 }
