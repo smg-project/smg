@@ -12,7 +12,7 @@ use prost::Message;
 use rustc_hash::FxHashMap;
 use smg_grpc_client::common_proto::{self as common, kv_cache_event, KvCacheTier};
 
-use crate::kv_wire::MAIN_ATTENTION_KINDS;
+use crate::kv_wire::{names_main, prefer_positive_window, MAIN_ATTENTION_KINDS};
 
 /// The gateway's `COPIES_CAP` in `crates/worker/src/kv_events/apply.rs`, mirrored so a snapshot
 /// rebuilds the counts the gateway would hold.
@@ -403,6 +403,50 @@ impl RankBlocks {
         true
     }
 
+    fn remove_entry(&mut self, key: BlockKey) -> Option<SlotBlock> {
+        let slot = self.index.remove(&key)?;
+        keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+        let block = self.slots[slot as usize].take()?;
+        self.tokens.remove(block.token_pool, block.token_slot);
+        self.free.push(slot);
+        self.live -= 1;
+        Some(block)
+    }
+
+    fn merge_empty(&mut self, key: BlockKey, copies: u8, f: impl FnOnce() -> SlotBlock) -> u8 {
+        match self.index.entry(key) {
+            hash_map::Entry::Occupied(occupied) => {
+                let slot = *occupied.get();
+                let Some(existing) = self.slots[slot as usize].as_ref() else {
+                    return 0;
+                };
+                let added = (COPIES_CAP as u8)
+                    .saturating_sub(existing.copies)
+                    .min(copies);
+                if added > 0 {
+                    keep_slot(&mut self.copying, &self.slots, &self.tokens, slot);
+                    if let Some(existing) = self.slots[slot as usize].as_mut() {
+                        existing.copies += added;
+                    }
+                }
+                added
+            }
+            hash_map::Entry::Vacant(vacant) => {
+                let slot = if let Some(s) = self.free.pop() {
+                    keep_slot(&mut self.copying, &self.slots, &self.tokens, s);
+                    s
+                } else {
+                    self.slots.push(None);
+                    u32::try_from(self.slots.len() - 1).unwrap_or(u32::MAX)
+                };
+                self.slots[slot as usize] = Some(f());
+                vacant.insert(slot);
+                self.live += 1;
+                copies
+            }
+        }
+    }
+
     fn iter(&self) -> impl Iterator<Item = &SlotBlock> {
         self.slots.iter().flatten()
     }
@@ -418,12 +462,7 @@ pub(crate) struct StateCounts {
     pub token_overflow: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GroupKind {
-    Main,
-    Group,
-    WindowSignal,
-}
+type SignalGroup = (u32, String, Option<u32>);
 
 /// The engine's live blocks per rank, as the relayed stream describes them.
 #[derive(Default)]
@@ -431,8 +470,9 @@ pub struct LiveState {
     ranks: BTreeMap<Option<i32>, RankBlocks>,
     /// Learned from the stores (which name the kind) for the removals (which do not); kept when a
     /// rank is cleared because the groups describe the model.
-    groups: FxHashMap<(Option<i32>, u32), GroupKind>,
-    main_seen: bool,
+    groups: FxHashMap<(Option<i32>, u32), bool>,
+    /// `(main_shown, main_signal_groups)` per rank, mirroring the gateway's `GroupsShown`.
+    rank_signals: FxHashMap<Option<i32>, (bool, Vec<SignalGroup>)>,
     last_tail: Option<Arc<StoredTail>>,
     order: u64,
     blocks: u64,
@@ -462,6 +502,23 @@ impl LiveState {
 
     /// Fold one normalized batch into the state.
     pub fn apply(&mut self, batch: &common::KvEventBatch) {
+        let has_main = batch.events.iter().any(|event| {
+            let Some(kv_cache_event::Data::Stored(stored)) = &event.data else {
+                return false;
+            };
+            !stored.blocks.is_empty()
+                && names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
+        });
+        if has_main {
+            let (main_shown, signals) = self.rank_signals.entry(batch.dp_rank).or_default();
+            if !*main_shown {
+                *main_shown = true;
+                if !signals.is_empty() {
+                    let signals = std::mem::take(signals);
+                    self.restart_window_signal(batch.dp_rank, &signals);
+                }
+            }
+        }
         for event in &batch.events {
             match &event.data {
                 Some(kv_cache_event::Data::Stored(stored)) => self.store(batch.dp_rank, stored),
@@ -471,6 +528,58 @@ impl LiveState {
                 Some(kv_cache_event::Data::Cleared(_)) => self.clear_rank(batch.dp_rank),
                 None => {}
             }
+        }
+    }
+
+    fn restart_window_signal(&mut self, rank: Option<i32>, signals: &[SignalGroup]) {
+        for (group, _, _) in signals {
+            self.groups.insert((rank, *group), false);
+        }
+        let Some(blocks) = self.ranks.get_mut(&rank) else {
+            return;
+        };
+        let target = (signals.len() == 1).then_some(&signals[0]);
+        let main_keys: Vec<BlockKey> = blocks
+            .index
+            .keys()
+            .copied()
+            .filter(|&(_, lane, _)| lane == MAIN_LANE)
+            .collect();
+        for key in main_keys {
+            let Some(entry) = blocks.remove_entry(key) else {
+                continue;
+            };
+            self.blocks -= u64::from(entry.copies);
+            let Some((group, kind, window)) = target else {
+                continue;
+            };
+            let dst = (key.0, *group + 1, key.2);
+            let added = blocks.merge_empty(dst, entry.copies, || {
+                let mut tail = (*entry.tail).clone();
+                tail.group_idx = Some(*group);
+                if tail.kv_cache_spec_kind.is_none() {
+                    tail.kv_cache_spec_kind = Some(kind.clone());
+                    tail.kv_cache_spec_sliding_window =
+                        prefer_positive_window(*window, tail.kv_cache_spec_sliding_window);
+                }
+                self.order += 1;
+                SlotBlock {
+                    hash: entry.hash,
+                    parent: entry.parent,
+                    order: self.order,
+                    tail: Arc::new(tail),
+                    extras: None,
+                    tier: entry.tier,
+                    lane: *group + 1,
+                    block_size: entry.block_size,
+                    cache_level: entry.cache_level,
+                    token_slot: 0,
+                    token_pool: TOKEN_POOL_EMPTY,
+                    flags: entry.flags,
+                    copies: entry.copies,
+                }
+            });
+            self.blocks += u64::from(added);
         }
     }
 
@@ -487,100 +596,69 @@ impl LiveState {
 
     /// A store names its kind and teaches the group; a removal, or a store without a kind, follows
     /// what the group taught; a group never seen, or no group, is the main lane.
-    fn lane_of(
-        &mut self,
-        rank: Option<i32>,
-        group_idx: Option<u32>,
-        kind: Option<&str>,
-        tokenful: bool,
-    ) -> u32 {
+    fn lane_of(&mut self, rank: Option<i32>, group_idx: Option<u32>, kind: Option<&str>) -> u32 {
         let Some(group) = group_idx else {
             return MAIN_LANE;
         };
-        let is_main = match kind {
+        let main = match kind {
             Some(kind) => {
                 let main = MAIN_ATTENTION_KINDS.contains(&kind);
-                if main {
-                    self.groups.insert((rank, group), GroupKind::Main);
-                    for (&(r, _), entry) in &mut self.groups {
-                        if r == rank && *entry == GroupKind::WindowSignal {
-                            *entry = GroupKind::Group;
-                        }
-                    }
-                } else {
-                    let has_main = self.main_seen
-                        || self
-                            .groups
-                            .iter()
-                            .any(|(&(r, _), &k)| r == rank && k == GroupKind::Main);
-                    let entry = self
-                        .groups
-                        .entry((rank, group))
-                        .or_insert(GroupKind::WindowSignal);
-                    if !tokenful || has_main || *entry == GroupKind::Group {
-                        *entry = GroupKind::Group;
-                    } else {
-                        *entry = GroupKind::WindowSignal;
-                    }
-                }
+                self.groups.insert((rank, group), main);
                 main
             }
-            None => {
-                self.groups
-                    .get(&(rank, group))
-                    .copied()
-                    .unwrap_or(GroupKind::Main)
-                    == GroupKind::Main
-            }
+            None => self.groups.get(&(rank, group)).copied().unwrap_or(true),
         };
-        if is_main {
+        if main {
             MAIN_LANE
         } else {
             group + 1
         }
     }
 
-    fn clear_groups(&self) -> Vec<u32> {
-        let has_main = self.main_seen || self.groups.values().any(|&kind| kind == GroupKind::Main);
-        let mut clear: Vec<u32> = self
-            .groups
-            .iter()
-            .filter_map(|(&(_, group), &kind)| {
-                (kind == GroupKind::Group || (has_main && kind == GroupKind::WindowSignal))
-                    .then_some(group)
-            })
-            .collect();
-        clear.sort_unstable();
-        clear.dedup();
-        clear
-    }
-
     fn store(&mut self, rank: Option<i32>, stored: &common::KvBlocksStored) {
-        if stored.blocks.is_empty() {
+        // Match worker Admission::GroupNameless (apply.rs): skip nameless non-main stores.
+        if stored.blocks.is_empty()
+            || (stored.group_idx.is_none()
+                && !names_main(stored.kv_cache_spec_kind.as_deref(), stored.group_idx))
+        {
             return;
         }
         let tier = tier_key(
             stored.tier,
             stored.blocks.first().and_then(|block| block.cache_level),
         );
-        if stored.group_idx.is_none()
-            && stored
-                .kv_cache_spec_kind
-                .as_deref()
-                .is_none_or(|kind| MAIN_ATTENTION_KINDS.contains(&kind))
+        let lane = self.lane_of(rank, stored.group_idx, stored.kv_cache_spec_kind.as_deref());
+        if let Some(kind) = (lane != MAIN_LANE)
+            .then_some(stored.kv_cache_spec_kind.as_deref())
+            .flatten()
         {
-            self.main_seen = true;
+            if stored
+                .blocks
+                .iter()
+                .any(|block| !block.token_ids.is_empty())
+            {
+                let (main_shown, signals) = self.rank_signals.entry(rank).or_default();
+                if !*main_shown {
+                    let group = lane - 1;
+                    match signals.iter_mut().find(|(g, _, _)| *g == group) {
+                        Some((_, prev_kind, prev_window)) if prev_kind == kind => {
+                            if prev_window.is_none_or(|size| size == 0) {
+                                *prev_window = prefer_positive_window(
+                                    stored.kv_cache_spec_sliding_window,
+                                    *prev_window,
+                                );
+                            }
+                        }
+                        Some(_) => {}
+                        None => signals.push((
+                            group,
+                            kind.to_owned(),
+                            stored.kv_cache_spec_sliding_window,
+                        )),
+                    }
+                }
+            }
         }
-        let tokenful = stored
-            .blocks
-            .iter()
-            .any(|block| !block.token_ids.is_empty());
-        let lane = self.lane_of(
-            rank,
-            stored.group_idx,
-            stored.kv_cache_spec_kind.as_deref(),
-            tokenful,
-        );
         let tail = self.tail_for(stored);
         let blocks = self.ranks.entry(rank).or_default();
         let mut parent = stored.parent_block_hash;
@@ -631,7 +709,7 @@ impl LiveState {
 
     fn remove(&mut self, rank: Option<i32>, removed: &common::KvBlocksRemoved) {
         let tier = tier_key(removed.tier, removed.cache_level);
-        let lane = self.lane_of(rank, removed.group_idx, None, false);
+        let lane = self.lane_of(rank, removed.group_idx, None);
         let Some(blocks) = self.ranks.get_mut(&rank) else {
             self.counts.removed_unknown += removed.block_hashes.len() as u64;
             return;
@@ -667,7 +745,7 @@ impl LiveState {
             self.detach(rank, blocks);
         }
         self.groups.clear();
-        self.main_seen = false;
+        self.rank_signals.clear();
         self.last_tail = None;
         self.blocks = 0;
     }
@@ -701,19 +779,55 @@ impl LiveState {
 
     /// 0 for a main-attention group, whose blocks are on the main lane.
     pub fn group_copies(&self, rank: Option<i32>, tier: KvCacheTier, group: u32, hash: i64) -> u32 {
-        if self
-            .groups
-            .get(&(rank, group))
-            .copied()
-            .unwrap_or(GroupKind::Main)
-            == GroupKind::Main
-        {
+        if self.groups.get(&(rank, group)).copied().unwrap_or(true) {
             return 0;
         }
         self.ranks
             .get(&rank)
             .and_then(|blocks| blocks.get((tier as i32, group + 1, hash)))
             .map_or(0, |entry| u32::from(entry.copies))
+    }
+
+    fn hybrid_non_main(&self) -> Vec<(Option<i32>, Vec<u32>)> {
+        let mut out: Vec<(Option<i32>, Vec<u32>)> = Vec::new();
+        for (&(rank, group), &main) in &self.groups {
+            if main {
+                continue;
+            }
+            let (rank_main, has_signals) = match self.rank_signals.get(&rank) {
+                Some((main_shown, signals)) => (*main_shown, !*main_shown && !signals.is_empty()),
+                None => (false, false),
+            };
+            if has_signals {
+                continue;
+            }
+            let rank_main = rank_main || self.groups.iter().any(|(&(r, _), &m)| r == rank && m);
+            let hybrid = rank_main
+                || self.ranks.get(&rank).is_some_and(|blocks| {
+                    blocks.iter().any(|entry| {
+                        entry.lane == group + 1 && entry.token_pool == TOKEN_POOL_EMPTY
+                    })
+                });
+            if hybrid {
+                match out.iter_mut().find(|(r, _)| *r == rank) {
+                    Some((_, groups)) => {
+                        if !groups.contains(&group) {
+                            groups.push(group);
+                        }
+                    }
+                    None => out.push((rank, vec![group])),
+                }
+            }
+        }
+        out
+    }
+
+    fn window_signals(&self) -> Vec<(Option<i32>, Vec<SignalGroup>)> {
+        self.rank_signals
+            .iter()
+            .filter(|(_, (main_shown, signals))| !*main_shown && !signals.is_empty())
+            .map(|(&rank, (_, signals))| (rank, signals.clone()))
+            .collect()
     }
 
     /// The live set as it stands, with token chunks shared copy-on-write.
@@ -730,14 +844,17 @@ impl LiveState {
             .collect();
         Snapshot {
             ranks,
-            clear_groups: self.clear_groups(),
             blocks: self.blocks,
+            hybrid_non_main: self.hybrid_non_main(),
+            window_signals: self.window_signals(),
         }
     }
 
     pub(crate) fn begin_snapshot(&mut self) -> SnapshotCopy {
         self.copy_id += 1;
         let id = self.copy_id;
+        let hybrid_non_main = self.hybrid_non_main();
+        let window_signals = self.window_signals();
         let mut ranks = Vec::new();
         for (rank, blocks) in &mut self.ranks {
             if blocks.is_empty() {
@@ -755,9 +872,10 @@ impl LiveState {
         SnapshotCopy {
             id,
             ranks,
-            clear_groups: self.clear_groups(),
             at: 0,
             blocks: self.blocks,
+            hybrid_non_main,
+            window_signals,
         }
     }
 
@@ -874,9 +992,10 @@ pub(crate) struct Retired {
 pub(crate) struct SnapshotCopy {
     id: u64,
     ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
-    clear_groups: Vec<u32>,
     at: usize,
     blocks: u64,
+    hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
+    window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
 impl SnapshotCopy {
@@ -887,8 +1006,9 @@ impl SnapshotCopy {
                 .into_iter()
                 .filter(|(_, entries)| !entries.is_empty())
                 .collect(),
-            clear_groups: self.clear_groups,
             blocks: self.blocks,
+            hybrid_non_main: self.hybrid_non_main,
+            window_signals: self.window_signals,
         }
     }
 }
@@ -901,8 +1021,9 @@ pub(crate) struct SnapshotEntry {
 /// The live set at one point of the stream, unordered.
 pub struct Snapshot {
     pub(crate) ranks: Vec<(Option<i32>, Vec<SnapshotEntry>)>,
-    pub(crate) clear_groups: Vec<u32>,
     pub(crate) blocks: u64,
+    pub(crate) hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
+    pub(crate) window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
 }
 
 impl Snapshot {
@@ -922,9 +1043,10 @@ pub struct RankCut {
 /// A snapshot ordered and cut into the batches a subscriber receives, built lazily chunk by chunk.
 pub struct SnapshotChunks {
     ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)>,
-    clear_groups: Vec<u32>,
     cuts: Vec<(usize, usize, usize)>,
     stamps: Vec<(Option<i32>, u64, u64)>,
+    hybrid_non_main: Vec<(Option<i32>, Vec<u32>)>,
+    window_signals: Vec<(Option<i32>, Vec<SignalGroup>)>,
     count: u32,
     next: u32,
     timestamp: f64,
@@ -936,18 +1058,24 @@ impl SnapshotChunks {
     /// ranks in `cuts` get chunks, or one rankless clear at 0 if both are empty.
     pub fn new(snapshot: Snapshot, cuts: &BTreeMap<Option<i32>, RankCut>, timestamp: f64) -> Self {
         let blocks = snapshot.blocks;
-        let clear_groups = snapshot.clear_groups;
+        let hybrid_non_main = snapshot.hybrid_non_main;
+        let window_signals = snapshot.window_signals;
         let mut ranks: Vec<(Option<i32>, Vec<Arc<LiveBlock>>)> = snapshot
             .ranks
             .into_iter()
-            .map(|(rank, entries)| (rank, order_rank(entries)))
+            .map(|(rank, entries)| {
+                let window_only = window_signals.iter().any(|(r, _)| *r == rank);
+                (rank, order_rank(entries, window_only))
+            })
             .collect();
         // A rank with a group-lane entry goes first: the ranks of one engine share one view at the
         // gateway, and the view must exist before any rank's main lane is applied.
-        if let Some(first) = ranks
-            .iter()
-            .position(|(_, units)| units.first().is_some_and(|unit| unit.lane != MAIN_LANE))
-        {
+        if let Some(first) = ranks.iter().position(|(rank, units)| {
+            let window_only = window_signals.iter().any(|(r, _)| *r == *rank);
+            units
+                .first()
+                .is_some_and(|unit| is_group_lane_entry(unit, window_only))
+        }) {
             ranks.swap(0, first);
         }
         let cut_of = |rank: &Option<i32>| cuts.get(rank).copied().unwrap_or_default();
@@ -1019,9 +1147,10 @@ impl SnapshotChunks {
         let count = u32::try_from(stamps.len()).unwrap_or(u32::MAX);
         Self {
             ranks,
-            clear_groups,
             cuts: chunks,
             stamps,
+            hybrid_non_main,
+            window_signals,
             count,
             next: 0,
             timestamp,
@@ -1078,9 +1207,21 @@ impl SnapshotChunks {
             });
         }
         if let Some(&(rank_index, start, end)) = self.cuts.get(index as usize) {
+            let rank = self.ranks[rank_index].0;
+            let hybrid_non_main = self
+                .hybrid_non_main
+                .iter()
+                .find(|(r, _)| *r == rank)
+                .map_or(&[][..], |(_, groups)| groups.as_slice());
+            let signals = self
+                .window_signals
+                .iter()
+                .find(|(r, _)| *r == rank)
+                .map_or(&[][..], |(_, signals)| signals.as_slice());
             stored_events(
                 &self.ranks[rank_index].1[start..end],
-                &self.clear_groups,
+                hybrid_non_main,
+                signals,
                 &mut events,
             );
         }
@@ -1140,13 +1281,20 @@ fn cut_chunks(
     cuts
 }
 
-/// A group-lane entry goes first so the gateway has the group view; then the main lane with live
-/// ancestors hoisted ahead of later-stored children; then the remaining group lanes.
-fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
+/// A window-only rank's token-bearing entries are the gateway's main signal, so they order with
+/// the main lane rather than as group-lane entries.
+fn is_group_lane_entry(block: &LiveBlock, window_only: bool) -> bool {
+    block.lane != MAIN_LANE && (!window_only || block.tokens.is_empty())
+}
+
+/// A group-lane entry goes first so the gateway has the group view; then the main lane (plus
+/// token-bearing entries of a window-only rank) with live ancestors hoisted ahead of later-stored
+/// children; then the remaining group lanes.
+fn order_rank(entries: Vec<SnapshotEntry>, window_only: bool) -> Vec<Arc<LiveBlock>> {
     const NO_NEXT: u32 = u32::MAX;
-    let (mut entries, mut grouped): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = entries
+    let (mut grouped, mut entries): (Vec<SnapshotEntry>, Vec<SnapshotEntry>) = entries
         .into_iter()
-        .partition(|entry| entry.block.lane == MAIN_LANE);
+        .partition(|entry| is_group_lane_entry(&entry.block, window_only));
     entries.sort_unstable_by_key(|entry| entry.block.order);
     grouped.sort_unstable_by_key(|entry| entry.block.order);
     // Prepending in reverse preserves ascending `entries` order.
@@ -1186,8 +1334,8 @@ fn order_rank(entries: Vec<SnapshotEntry>) -> Vec<Arc<LiveBlock>> {
         let mut cursor = entries[index].block.parent();
         while let Some(hash) = cursor {
             let Some(&first) = head.get(&hash) else {
-                // Not live: the gateway starts a chain there, as it did
-                // when the parent left the engine before its child.
+                // Not live: the gateway counts this store as parentless and leaves it,
+                // and its descendants, out of its index.
                 break;
             };
             if done[first as usize] {
@@ -1241,7 +1389,8 @@ fn is_copy(units: &[Arc<LiveBlock>], at: usize) -> bool {
 /// Each extra copy of a block is its own single-block event so the gateway counts it.
 fn stored_events(
     units: &[Arc<LiveBlock>],
-    clear_groups: &[u32],
+    hybrid_non_main: &[u32],
+    window_signals: &[SignalGroup],
     events: &mut Vec<common::KvCacheEvent>,
 ) {
     let mut start = 0;
@@ -1258,18 +1407,53 @@ fn stored_events(
                 end += 1;
             }
         }
-        events.push(stored_event(&units[start..end], clear_groups));
+        events.push(stored_event(
+            &units[start..end],
+            hybrid_non_main,
+            window_signals,
+        ));
         start = end;
     }
 }
 
-fn stored_event(run: &[Arc<LiveBlock>], clear_groups: &[u32]) -> common::KvCacheEvent {
+fn stored_event(
+    run: &[Arc<LiveBlock>],
+    hybrid_non_main: &[u32],
+    window_signals: &[SignalGroup],
+) -> common::KvCacheEvent {
     let tail = &run[0].tail;
-    let clear_group = run[0].lane == MAIN_LANE
+    let strip_group = run[0].lane == MAIN_LANE
         && tail.kv_cache_spec_kind.is_none()
         && tail
             .group_idx
-            .is_some_and(|group| clear_groups.binary_search(&group).is_ok());
+            .is_some_and(|group| hybrid_non_main.contains(&group));
+    let signal = (!strip_group
+        && run[0].lane == MAIN_LANE
+        && tail.kv_cache_spec_kind.is_none()
+        && run.iter().all(|block| !block.tokens.is_empty()))
+    .then(|| {
+        tail.group_idx
+            .and_then(|group| window_signals.iter().find(|(g, _, _)| *g == group))
+            .or(match window_signals {
+                [sole] => Some(sole),
+                _ => None,
+            })
+    })
+    .flatten();
+    let group_idx = if strip_group {
+        None
+    } else if let Some((group, _, _)) = signal {
+        Some(*group)
+    } else {
+        tail.group_idx
+    };
+    let kv_cache_spec_kind = signal
+        .map(|(_, kind, _)| kind.clone())
+        .or_else(|| tail.kv_cache_spec_kind.clone());
+    let kv_cache_spec_sliding_window = match signal {
+        Some((_, _, window)) => prefer_positive_window(*window, tail.kv_cache_spec_sliding_window),
+        None => tail.kv_cache_spec_sliding_window,
+    };
     common::KvCacheEvent {
         event_id: 0,
         data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
@@ -1291,15 +1475,18 @@ fn stored_event(run: &[Arc<LiveBlock>], clear_groups: &[u32]) -> common::KvCache
             parent_block_hash: run[0].parent(),
             tier: tail.tier,
             medium: tail.medium.clone(),
-            group_idx: if clear_group { None } else { tail.group_idx },
-            kv_cache_spec_kind: tail.kv_cache_spec_kind.clone(),
-            kv_cache_spec_sliding_window: tail.kv_cache_spec_sliding_window,
+            group_idx,
+            kv_cache_spec_kind,
+            kv_cache_spec_sliding_window,
             locality: tail.locality,
             ownership: tail.ownership.clone(),
             session_id: tail.session_id.clone(),
             lora_name: tail.lora_name.clone(),
             cache_salt: tail.cache_salt.clone(),
             group_mask: tail.group_mask,
+            block_hashes: Vec::new(),
+            content_hashes: Vec::new(),
+            block_size: 0,
         })),
     }
 }

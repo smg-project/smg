@@ -253,7 +253,7 @@ fn number_on(
         Ok(takers.map(|takers| {
             let headers = takers
                 .reads_headers()
-                .then(|| shown(spec, request.headers, |_| None));
+                .then(|| shown(spec, request.headers, None));
             let slice = headers.as_ref().map_or(&[][..], |h| h.as_slice());
             request.match_single(spec, takers, slice).0
         }))
@@ -386,15 +386,6 @@ fn sides_reading(
         None => bindings.names_worker_on(request.model),
         Some(at) => bindings.names_worker_at(at),
     }
-}
-
-#[cfg(feature = "follower")]
-pub(super) fn a_side_reads(
-    engine: Loaded<'static, '_>,
-    request: &PlaceRequest<'_>,
-    taken: Option<u32>,
-) -> bool {
-    sides_reading(engine, request, taken) != [false; 2]
 }
 
 pub(crate) type SidePlaces<'a> = (Option<&'a [u32]>, &'a [u32]);

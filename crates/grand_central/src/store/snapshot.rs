@@ -6,6 +6,10 @@ use std::{mem, sync::Arc, time::Instant};
 use rustc_hash::FxHashMap;
 #[cfg(feature = "controller")]
 use rustc_hash::FxHashSet;
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+use smg_worker::UNKNOWN_MODEL_ID;
+#[cfg(not(any(feature = "in-process", feature = "worker-host")))]
+const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
@@ -168,11 +172,15 @@ impl GatewayVetoes<'_> {
         self.run.map(|run| PinnedRun(Arc::clone(run)))
     }
 
-    /// Read at an instant it equals what `standing_among` hands, only while the run and the list's
-    /// ids are the ones joined.
-    pub(crate) fn kept_among(self, listed: &[(WorkerId, u32)]) -> Kept {
+    /// Read at an instant it equals the subset of what `standing_among` hands that `takes` keeps,
+    /// only while the run and the list's ids are the ones joined.
+    pub(crate) fn kept_among(
+        self,
+        listed: &[(WorkerId, u32)],
+        takes: impl Fn(u32) -> bool,
+    ) -> Kept {
         let mut kept = Vec::new();
-        let handed = |ends: &VetoEnds, place| Some((place, *ends));
+        let handed = |ends: &VetoEnds, place| takes(place).then_some((place, *ends));
         let each = |(), veto| kept.push(veto);
         StandingAmong::joined(self.vetoes(), listed, handed, (), each);
         kept.sort_unstable_by_key(|&(place, _)| place);
@@ -477,6 +485,21 @@ impl StoreSnapshot {
 pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
     let left = |model: &mut String| moved || !new.models.contains(model);
+    if old.models.is_empty() {
+        let old_m = old
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let new_m = new
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let same =
+            new.models.iter().any(|m| m == old_m) || (new.models.is_empty() && new_m == old_m);
+        return (!moved && same)
+            .then(Vec::new)
+            .unwrap_or_else(|| vec![old_m.to_owned()]);
+    }
     old.models.extract_if(.., left).collect()
 }
 

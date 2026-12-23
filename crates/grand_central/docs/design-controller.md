@@ -68,6 +68,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | `Session` (stream) | a gateway reports dispatched, completed, released | [below](#on-main-call-by-call) |
 | `WatchWorkers` (stream) | a gateway follows the worker list | [below](#on-main-call-by-call) |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
+| `FlushWorkerCache` | gateways and operators | served by the leader; purges sent-prefix trees and predictor records |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | [below](#on-main-call-by-call) |
 | `GetSnapshot`, `Explain` | operators | [below](#on-main-call-by-call) |
 | `Leader` | anyone | served by every replica |
@@ -94,11 +95,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 - `WatchWorkers` (stream): served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places.
   A standby that is no longer synced ends its open watches as it refuses a new one
 
-- `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec`: served where the controller keeps a folder;
-  under a watched file an enforce and a rollback answer read-only, and a controller with standbys must use a file.
-  An apply in audit mode is served under both: the spec it hands over runs as shadows beside the standing spec's bindings.
-  Under a file it is written nowhere, and the file's next spec ends it.
-  No dry run of an audit is served
+- `GetPolicySpec`, `ApplyPolicySpec`, `RollbackPolicySpec`: the controller serves `GetPolicySpec` (on the leader and on a synced standby) and `ApplyPolicySpec` in `APPLY_MODE_DRY_RUN` only (on the leader, always with `read_only: true`).
+  `APPLY_MODE_ENFORCE`, `APPLY_MODE_AUDIT` and `RollbackPolicySpec` return `UNIMPLEMENTED`; change or roll back the policy by editing the watched `--spec-file`
 
 - `GetSnapshot`, `Explain`: served by the leader;
   `Explain` only for decisions that were sampled.
@@ -139,7 +137,6 @@ The answers come in a pair's order, and a request with a key takes its encoders'
 A decode asked again names its lease and states no items.
 A frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan, are answered `Busy`.
 By the contract the gateway decides such a request locally (`crates/grand_central/contracts/grand_central.proto`) **[built]**: the gateway's two pair routes ask for a pair's later decode, and its gRPC encode stage for an encode request and for that request's later decode.
-No gateway asks for an encode request with an item that names its worker, yet.
 
 The crate's own client states the items.
 A handle asked over a link takes an encode request at the prefill phase, as the engine's entry takes it in process, with its items (`DecisionGuard::asked_encode`), and its frame states the encode phase.

@@ -210,6 +210,7 @@ async fn a_relay_that_gave_up_has_nothing_to_wait_for() {
             start_sequence_number: 0,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
         .err()
         .expect("a down relay refuses");
@@ -224,6 +225,7 @@ async fn a_latched_relay_failure_returns_failed_precondition_and_stops_open_stre
         start_sequence_number: 0,
         load_records_before_first_batch: false,
         loads_only: false,
+        content_hashes_only: false,
     };
     let mut open = relay
         .subscribe(request)
@@ -926,6 +928,7 @@ impl Lab {
             start_sequence_number: cursor,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 
@@ -937,6 +940,7 @@ impl Lab {
             start_sequence_number: cursor,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 
@@ -2089,6 +2093,7 @@ impl RankLab {
             start_sequence_number: cursor,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         })
     }
 }
@@ -2575,6 +2580,7 @@ async fn a_676k_block_snapshot_is_cut_atomically_and_does_not_stall_the_live_str
             start_sequence_number: 0,
             load_records_before_first_batch: false,
             loads_only: false,
+            content_hashes_only: false,
         });
         (stream, started.elapsed())
     });
@@ -2745,6 +2751,7 @@ async fn concurrent_subscribers_from_zero_share_one_snapshot_built_off_the_runti
                     start_sequence_number: 0,
                     load_records_before_first_batch: false,
                     loads_only: false,
+                    content_hashes_only: false,
                 });
                 (stream.expect("a snapshot"), started.elapsed())
             })
@@ -3331,6 +3338,7 @@ async fn install_handshake_relay_reconciles_offsets_and_rejects_ambiguous_fallba
                 max_model_len: 8,
                 matches_string_stops: false,
                 processes_media: false,
+                reports_cache_hits: false,
             },
             false,
         )
@@ -4735,6 +4743,96 @@ async fn kvcr_clear_before_unowned_clear_at_cursor_still_restarts() {
 }
 
 #[tokio::test]
+async fn malformed_kvcr_event_before_unowned_clear_at_cursor_still_restarts() {
+    let mut lab = start_lab(100, false).await;
+    lab.prime().await;
+
+    let mut live = lab.subscribe(0).expect("window");
+    assert_eq!(read(&mut live).await.sequence_number, 0);
+
+    let bad_kvcr_remove = rmp_serde::to_vec_named(&serde_json::json!([2.0, [
+        {
+            "type": "BlockRemoved",
+            "block_hashes": [1],
+            "medium": "GPU",
+            "group_idx": -1,
+            "ownership": "kvcr",
+        },
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [30],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(0, &bad_kvcr_remove).await;
+    lab.publish(1, &store_payload(3.0, &[31], Some(30))).await;
+
+    let status = read_error(&mut live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 3).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 1);
+
+    let mut second_live = lab.subscribe(0).expect("new incarnation");
+    let first = read(&mut second_live).await;
+    assert_eq!(first.sequence_number, 0);
+    assert!(is_cleared(&first.events[0]));
+    assert_eq!(stored_hashes(&first), vec![(None, vec![30])]);
+    let second = read(&mut second_live).await;
+    assert_eq!(second.sequence_number, 1);
+    assert_eq!(stored_hashes(&second), vec![(Some(30), vec![31])]);
+
+    let bad_kvcr_stores = rmp_serde::to_vec_named(&serde_json::json!([4.0, [
+        {
+            "type": "BlockStored",
+            "block_hashes": [2],
+            "parent_block_hash": "bad",
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {
+            "type": "BlockStored",
+            "block_hashes": [true],
+            "parent_block_hash": null,
+            "token_ids": [1, 2],
+            "block_size": 2,
+            "medium": "GPU",
+            "ownership": "kvcr",
+        },
+        {"type": "AllBlocksCleared"},
+        {
+            "type": "BlockStored",
+            "block_hashes": [40],
+            "parent_block_hash": null,
+            "token_ids": [3, 4],
+            "block_size": 2,
+            "lora_id": null,
+            "medium": "GPU",
+        }
+    ], 0]))
+    .expect("encodes");
+    lab.publish(1, &bad_kvcr_stores).await;
+
+    let status = read_error(&mut second_live).await;
+    assert_eq!(status.code(), tonic::Code::DataLoss);
+    wait_relayed(&lab.relay, 4).await;
+    assert_eq!(lab.relay.counts().publisher_restarts, 2);
+
+    let mut third_live = lab.subscribe(0).expect("second restart incarnation");
+    let restarted = read(&mut third_live).await;
+    assert_eq!(restarted.sequence_number, 1);
+    assert!(is_cleared(&restarted.events[0]));
+    assert_eq!(stored_hashes(&restarted), vec![(None, vec![40])]);
+}
+
+#[tokio::test]
 async fn kvcr_invalid_group_idx_before_unowned_clear_at_cursor_still_restarts() {
     let mut lab = start_lab(100, false).await;
     lab.prime().await;
@@ -4954,6 +5052,7 @@ async fn queued_due_records_include_queue_wait_in_age_ms() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5009,6 +5108,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5072,6 +5172,7 @@ async fn subscriber_reemits_identical_positive_prefill_work_on_new_sample_instan
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("single-rank stream");
     let first = read(&mut stream).await;
@@ -5135,6 +5236,7 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5143,6 +5245,159 @@ async fn first_due_record_includes_post_measurement_delay_in_age_ms() {
     assert!(
         age_ms >= 110,
         "rank 0 first due record must include delay after its measurement (got {age_ms})"
+    );
+}
+
+#[tokio::test]
+async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
+    use std::{future::poll_fn, pin::Pin};
+
+    use bytes::{Buf as _, Bytes};
+    use prost::Message as _;
+    use tonic::{
+        codec::{EncodeBody, EncodeBuf, Encoder, SingleMessageCompressionOverride},
+        codegen::Body as _,
+    };
+
+    struct BatchEncoder;
+    impl Encoder for BatchEncoder {
+        type Item = common::KvEventBatch;
+        type Error = Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+            item.encode(dst)
+                .map_err(|err| Status::internal(err.to_string()))
+        }
+    }
+
+    fn decode_frame(mut frame: Bytes) -> Vec<common::KvEventBatch> {
+        let mut batches = Vec::new();
+        while frame.has_remaining() {
+            assert_eq!(frame.get_u8(), 0);
+            let len = usize::try_from(frame.get_u32()).expect("len fits usize");
+            batches.push(common::KvEventBatch::decode(frame.split_to(len)).expect("valid batch"));
+        }
+        batches
+    }
+
+    struct AgedRanks;
+    impl LoadSource for AgedRanks {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: u32::try_from(dp_rank?).ok()? + 1,
+                age_ms: 25,
+                ..Default::default()
+            })
+        }
+    }
+
+    let lab = rank_lab(
+        2,
+        100,
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        ],
+    )
+    .await;
+    lab.relay.set_load_source(Arc::new(AgedRanks));
+    lab.relay.start();
+
+    let stream = lab
+        .relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+    let mut body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            stream,
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+
+    let first_frame = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("first frame timeout")
+    .expect("stream open")
+    .expect("first frame")
+    .into_data()
+    .expect("data frame");
+    let first = decode_frame(first_frame);
+    assert_eq!(
+        first.len(),
+        1,
+        "tonic must flush rank 0 before polling rank 1 under backpressure"
+    );
+    assert_eq!(first[0].dp_rank, Some(0));
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let second_frame = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("second frame timeout")
+    .expect("stream open")
+    .expect("second frame")
+    .into_data()
+    .expect("data frame");
+    let second = decode_frame(second_frame);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].dp_rank, Some(1));
+    assert!(
+        record_of(&second[0]).age_ms >= 150,
+        "queued rank 1 must include the 150ms backpressure wait (got {})",
+        record_of(&second[0]).age_ms
+    );
+
+    // A standalone relay without a LoadSource (test-only; production installs LoadFromState)
+    // carries no EngineLoad and still coalesces ready batches in tonic.
+    let no_load = start_rank_lab(1, 8).await;
+    no_load.relay.preload([
+        common::KvEventBatch {
+            sequence_number: 0,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+        common::KvEventBatch {
+            sequence_number: 1,
+            dp_rank: Some(0),
+            ..Default::default()
+        },
+    ]);
+    let raw_stream = no_load.subscribe(0).expect("load-free stream");
+    let mut raw_body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
+        Box::pin(EncodeBody::new_server(
+            BatchEncoder,
+            raw_stream,
+            None,
+            SingleMessageCompressionOverride::default(),
+            None,
+        ));
+    let coalesced = timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| raw_body.as_mut().poll_frame(cx)),
+    )
+    .await
+    .expect("coalesced frame timeout")
+    .expect("raw stream open")
+    .expect("coalesced frame")
+    .into_data()
+    .expect("data frame");
+    assert_eq!(
+        decode_frame(coalesced).len(),
+        2,
+        "load-free KV event batches should keep coalescing in tonic without extra yields"
     );
 }
 
@@ -5189,6 +5444,7 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
             start_sequence_number: 0,
             load_records_before_first_batch: true,
             loads_only: false,
+            content_hashes_only: false,
         })
         .expect("two-rank stream");
     let first = read(&mut stream).await;
@@ -5206,6 +5462,422 @@ async fn due_records_include_construction_delay_after_measurement_in_age_ms() {
         second_age >= 95,
         "rank 1 due record must include its 80ms construction delay after measurement (got {second_age})"
     );
+}
+
+struct ClosableLoads {
+    alive: AtomicBool,
+    closed_tx: watch::Sender<bool>,
+}
+
+impl LoadSource for ClosableLoads {
+    fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        self.alive
+            .load(Ordering::Acquire)
+            .then(|| common::EngineLoad {
+                running_requests: 4,
+                waiting_requests: 1,
+                token_usage: 0.5,
+                ..common::EngineLoad::default()
+            })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.closed_tx.subscribe())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_engine_disconnect_terminates_open_kv_event_stream_without_heartbeats() {
+    use tonic::Code;
+
+    let (closed_tx, _) = watch::channel(false);
+    let source = Arc::new(ClosableLoads {
+        alive: AtomicBool::new(true),
+        closed_tx,
+    });
+    let make_relay = |history_batches| {
+        let relay = KvEventRelay::new(RelayConfig {
+            sources: vec![RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            topic: "kv".to_string(),
+            history_batches,
+            history_bytes: 64 << 20,
+            replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
+            load_tick: Duration::from_millis(20),
+            heartbeat_interval: Duration::from_millis(80),
+            heartbeat_backoff: Duration::from_millis(200),
+        });
+        relay.set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+        relay
+    };
+    let relay = make_relay(100);
+
+    let mut with_pre_batch = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("stream with pre-batch loads");
+    let mut without_pre_batch = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("stream without pre-batch loads");
+
+    let initial = read(&mut with_pre_batch).await;
+    assert_eq!(record_of(&initial).running_requests, 4);
+    let beat = read(&mut with_pre_batch).await;
+    assert!(record_of(&beat).load_only);
+
+    let building_relay = make_relay(2);
+    building_relay.preload(ranked_batches(1, 4, 1));
+    let (_done, _build) = {
+        let mut shared = building_relay.shared.global();
+        let unknown_before = building_relay.shared.rank(0).unknown_before();
+        let (done, built) = watch::channel(None);
+        let build = Arc::new(SnapshotBuild {
+            cuts: BTreeMap::from([(
+                Some(0),
+                RankCut {
+                    through: 4,
+                    unknown_before,
+                },
+            )]),
+            generation: shared.generation,
+            timestamp: 0.0,
+            built,
+        });
+        shared.snapshot_build = Arc::downgrade(&build);
+        (done, build)
+    };
+    let mut building = building_relay
+        .subscribe(common::SubscribeKvEventsRequest::default())
+        .expect("stream waiting on snapshot build");
+
+    {
+        let with_next = with_pre_batch.next();
+        let without_next = without_pre_batch.next();
+        let building_next = building.next();
+        tokio::pin!(with_next, without_next, building_next);
+        assert!(
+            futures::poll!(with_next.as_mut()).is_pending(),
+            "with_pre_batch must yield once before entering its wait"
+        );
+        assert!(
+            futures::poll!(with_next.as_mut()).is_pending(),
+            "with_pre_batch must enter its wait before disconnect"
+        );
+        assert!(
+            futures::poll!(without_next.as_mut()).is_pending(),
+            "without_pre_batch must enter its wait before disconnect"
+        );
+        assert!(
+            futures::poll!(building_next.as_mut()).is_pending(),
+            "building stream must enter its snapshot wait before disconnect"
+        );
+
+        let dead_at = tokio::time::Instant::now();
+        source.alive.store(false, Ordering::Release);
+        source.closed_tx.send_replace(true);
+
+        for (label, next) in [
+            ("with_pre_batch", with_next),
+            ("without_pre_batch", without_next),
+            ("building", building_next),
+        ] {
+            let err = timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap_or_else(|_| panic!("{label} stream hung after disconnect"))
+                .expect("error item")
+                .expect_err("stream must end with Unavailable");
+            assert_eq!(err.code(), Code::Unavailable, "{label}");
+            assert_eq!(err.message(), "engine is not alive", "{label}");
+            assert_eq!(dead_at.elapsed(), Duration::ZERO, "{label}");
+        }
+    }
+
+    for (label, stream) in [
+        ("with_pre_batch", &mut with_pre_batch),
+        ("without_pre_batch", &mut without_pre_batch),
+        ("building", &mut building),
+    ] {
+        assert!(stream.next().await.is_none(), "{label} ends after error");
+    }
+
+    let fresh = match relay.subscribe(common::SubscribeKvEventsRequest::default()) {
+        Ok(_) => panic!("subscribe on dead engine must fail"),
+        Err(status) => status,
+    };
+    assert_eq!(fresh.code(), Code::Unavailable);
+    assert_eq!(fresh.message(), "engine is not alive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_load_source_disconnect_terminates_pending_snapshot_kv_event_stream() {
+    use tonic::Code;
+
+    let make_building_relay = || {
+        let relay = KvEventRelay::new(RelayConfig {
+            sources: vec![RankSource {
+                rank: 0,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            }],
+            topic: "kv".to_string(),
+            history_batches: 2,
+            history_bytes: 64 << 20,
+            replay_timeout: Duration::from_secs(2),
+            replay_idle: Duration::from_millis(250),
+            load_tick: Duration::from_millis(20),
+            heartbeat_interval: Duration::from_millis(80),
+            heartbeat_backoff: Duration::from_millis(200),
+        });
+        relay.preload(ranked_batches(1, 4, 1));
+        let hold = {
+            let mut shared = relay.shared.global();
+            let unknown_before = relay.shared.rank(0).unknown_before();
+            let (done, built) = watch::channel(None);
+            let build = Arc::new(SnapshotBuild {
+                cuts: BTreeMap::from([(
+                    Some(0),
+                    RankCut {
+                        through: 4,
+                        unknown_before,
+                    },
+                )]),
+                generation: shared.generation,
+                timestamp: 0.0,
+                built,
+            });
+            shared.snapshot_build = Arc::downgrade(&build);
+            (done, build)
+        };
+        (relay, hold)
+    };
+
+    for poll_after_install in [false, true] {
+        let (closed_tx, _) = watch::channel(false);
+        let source = Arc::new(ClosableLoads {
+            alive: AtomicBool::new(true),
+            closed_tx,
+        });
+        let (relay, _hold) = make_building_relay();
+        let mut stream = relay
+            .subscribe(common::SubscribeKvEventsRequest::default())
+            .expect("stream waiting on snapshot build before load source is installed");
+
+        {
+            let next = stream.next();
+            tokio::pin!(next);
+            assert!(
+                futures::poll!(next.as_mut()).is_pending(),
+                "stream must park in its snapshot wait before set_load_source"
+            );
+
+            relay.set_load_source(Arc::clone(&source) as Arc<dyn LoadSource>);
+            if poll_after_install {
+                assert!(
+                    futures::poll!(next.as_mut()).is_pending(),
+                    "alive late load source must keep stream parked on snapshot wait"
+                );
+            }
+
+            let dead_at = tokio::time::Instant::now();
+            source.alive.store(false, Ordering::Release);
+            source.closed_tx.send_replace(true);
+
+            let err = timeout(Duration::from_secs(2), next)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "snapshot stream hung after late load source disconnect \
+                         (poll_after_install={poll_after_install})"
+                    )
+                })
+                .expect("error item")
+                .expect_err("stream must end with Unavailable");
+            assert_eq!(err.code(), Code::Unavailable);
+            assert_eq!(err.message(), "engine is not alive");
+            assert_eq!(dead_at.elapsed(), Duration::ZERO);
+        }
+
+        assert!(stream.next().await.is_none(), "stream ends after error");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overdue_load_tick_runs_ahead_of_continuously_nonempty_live_receiver() {
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: [0, 1]
+            .into_iter()
+            .map(|rank| RankSource {
+                rank,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            })
+            .collect(),
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: Duration::from_millis(20),
+        heartbeat_interval: Duration::from_millis(80),
+        heartbeat_backoff: Duration::from_millis(200),
+    });
+    relay.set_load_source(Arc::new(RankedLoads));
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+
+    let initial_0 = read(&mut stream).await;
+    let initial_1 = read(&mut stream).await;
+    assert_eq!((initial_0.dp_rank, initial_1.dp_rank), (Some(0), Some(1)));
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+
+    let rank0_batch = |seq| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        events: Vec::new(),
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+    };
+    let mut next_seq = 1_u64;
+    for _ in 0..4 {
+        emit_batch(&relay, &rank0_batch(next_seq));
+        next_seq += 1;
+    }
+
+    let mut saw_quiet_rank_heartbeat = false;
+    let mut saw_live_rank0 = false;
+    for _ in 0..6 {
+        let batch = read(&mut stream).await;
+        emit_batch(&relay, &rank0_batch(next_seq));
+        next_seq += 1;
+        if batch.dp_rank == Some(1) {
+            assert!(load_only_marker(&batch), "{batch:?}");
+            assert_eq!(record_of(&batch).running_requests, 2);
+            saw_quiet_rank_heartbeat = true;
+        } else if batch.dp_rank == Some(0) && !load_only_marker(&batch) {
+            saw_live_rank0 = true;
+        }
+    }
+
+    assert!(
+        saw_quiet_rank_heartbeat,
+        "overdue load tick must deliver quiet rank 1's heartbeat despite continuously nonempty rx"
+    );
+    assert!(
+        saw_live_rank0,
+        "live rank 0 batches must keep flowing once the overdue tick re-arms"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_subscriber_sees_live_events_and_failure_between_overdue_heartbeat_rounds() {
+    let relay = KvEventRelay::new(RelayConfig {
+        sources: [0, 1]
+            .into_iter()
+            .map(|rank| RankSource {
+                rank,
+                endpoint: "tcp://127.0.0.1:0".to_string(),
+                replay_endpoint: None,
+                topic: None,
+            })
+            .collect(),
+        topic: "kv".to_string(),
+        history_batches: 100,
+        history_bytes: 64 << 20,
+        replay_timeout: Duration::from_secs(2),
+        replay_idle: Duration::from_millis(250),
+        load_tick: Duration::from_millis(20),
+        heartbeat_interval: Duration::from_millis(80),
+        heartbeat_backoff: Duration::from_millis(200),
+    });
+    relay.set_load_source(Arc::new(RankedLoads));
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("two-rank stream");
+
+    let initial_0 = read(&mut stream).await;
+    let initial_1 = read(&mut stream).await;
+    assert_eq!((initial_0.dp_rank, initial_1.dp_rank), (Some(0), Some(1)));
+
+    let rank0_batch = |seq| common::KvEventBatch {
+        sequence_number: seq,
+        timestamp: 1.0,
+        events: Vec::new(),
+        dp_rank: Some(0),
+        snapshot: None,
+        load: None,
+    };
+    emit_batch(&relay, &rank0_batch(1));
+    emit_batch(&relay, &rank0_batch(2));
+    let _ = relay.live.send(Live::Failed("publisher lost".to_string()));
+
+    let mut live_seqs = Vec::new();
+    let mut quiet_rank_heartbeats = 0_usize;
+    let mut failure = None;
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(250)).await;
+        let next = timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("slow subscriber read timed out");
+        match next {
+            Some(Ok(batch)) => {
+                if batch.dp_rank == Some(1) && load_only_marker(&batch) {
+                    assert_eq!(record_of(&batch).running_requests, 2);
+                    quiet_rank_heartbeats += 1;
+                } else if batch.dp_rank == Some(0) && !load_only_marker(&batch) {
+                    live_seqs.push(batch.sequence_number);
+                }
+            }
+            Some(Err(status)) => {
+                failure = Some(status);
+                break;
+            }
+            None => panic!("stream ended without publisher failure"),
+        }
+    }
+
+    assert_eq!(
+        live_seqs,
+        [1, 2],
+        "slow subscriber must receive queued live KV batches between overdue heartbeat rounds"
+    );
+    assert!(
+        quiet_rank_heartbeats >= 2,
+        "overdue heartbeats for quiet rank 1 must still arrive between live turns"
+    );
+    let err = failure.expect("slow subscriber must observe queued publisher failure");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains("publisher lost"), "{err}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -5936,16 +6608,8 @@ async fn a_large_lost_gap_preserves_window_signal_so_provisional_group_removal_d
         }),
     );
 
-    let empty_batch = rmp_serde::to_vec_named(&serde_json::json!([0.0, [], 0])).expect("encodes");
     let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, false).await;
-    for _ in 0..250 {
-        lab.publish(0, &empty_batch).await;
-        if lab.relay.counts().relayed >= 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(lab.relay.counts().relayed, 1);
+    prime_empty(&mut lab).await;
     let mut stream = lab.subscribe(0).expect("live stream");
     assert_eq!(read(&mut stream).await.sequence_number, 0);
 
@@ -5975,9 +6639,857 @@ async fn a_large_lost_gap_preserves_window_signal_so_provisional_group_removal_d
         .collect();
     assert_eq!(
         removals,
-        vec![(Some(2), vec![88])],
-        "pending window signal must survive gap clear so group-2 removal is not redirected to main"
+        vec![(Some(1), vec![88])],
+        "pending window signal must survive gap clear so migrated group-2 removal routes to group 1, not main"
     );
+}
+
+async fn prime_empty(lab: &mut Lab) {
+    let empty = rmp_serde::to_vec_named(&serde_json::json!([0.0, [], 0])).expect("encodes");
+    for _ in 0..250 {
+        lab.publish(0, &empty).await;
+        if lab.relay.counts().relayed >= 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the relay never saw sequence 0");
+}
+
+fn wire_batch_payload(ts: f64, events: serde_json::Value) -> Vec<u8> {
+    rmp_serde::to_vec_named(&serde_json::json!([ts, events, 0])).expect("encodes")
+}
+
+#[tokio::test]
+async fn a_large_lost_gap_clears_normalizer_kindless_removal_credits() {
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, true).await;
+    prime_empty(&mut lab).await;
+
+    let kindless_g2 = wire_batch_payload(
+        1.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [10],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+            "kv_cache_spec_kind": null
+        }]),
+    );
+    lab.publish(1, &kindless_g2).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    // Lose 1,025 batches (2..=1_026), clearing both LiveState and Normalizer block credits.
+    let post_gap = wire_batch_payload(
+        1_027.0,
+        serde_json::json!([
+            {
+                "type": "BlockStored",
+                "block_hashes": [10],
+                "parent_block_hash": null,
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 4,
+                "lora_id": null,
+                "medium": "GPU",
+                "group_idx": 0,
+                "kv_cache_spec_kind": "full_attention"
+            },
+            {
+                "type": "BlockStored",
+                "block_hashes": [9],
+                "parent_block_hash": null,
+                "token_ids": [5, 6, 7, 8],
+                "block_size": 4,
+                "lora_id": null,
+                "medium": "GPU",
+                "group_idx": 2,
+                "kv_cache_spec_kind": "sliding_window",
+                "kv_cache_spec_sliding_window": 128
+            }
+        ]),
+    );
+    lab.publish(1_027, &post_gap).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut live = lab.subscribe(1_027).expect("live subscription at 1_027");
+    let remove_g2 = wire_batch_payload(
+        1_028.0,
+        serde_json::json!([{
+            "type": "BlockRemoved",
+            "block_hashes": [10],
+            "medium": "GPU",
+            "group_idx": 2
+        }]),
+    );
+    lab.publish(1_028, &remove_g2).await;
+    wait_relayed(&lab.relay, 4).await;
+
+    let forwarded = read(&mut live).await;
+    assert_eq!(forwarded.sequence_number, 1_028);
+    assert_eq!(forwarded.events.len(), 1);
+    let Some(kv_cache_event::Data::Removed(removed)) = &forwarded.events[0].data else {
+        panic!("expected group-2 removal, got {:?}", forwarded.events);
+    };
+    assert_eq!(removed.block_hashes, vec![10]);
+    assert_eq!(
+        removed.group_idx,
+        Some(2),
+        "pre-gap kindless credit must not rewrite post-gap group-2 removal to ungrouped main"
+    );
+
+    let mut snap = lab.subscribe(0).expect("snapshot after removal");
+    let chunk = read(&mut snap).await;
+    assert!(chunk.snapshot.is_some());
+    assert!(
+        chunk.events.iter().any(|ev| matches!(
+            &ev.data,
+            Some(kv_cache_event::Data::Stored(s))
+                if s.group_idx == Some(0)
+                    && s.blocks.iter().any(|b| b.block_hash == 10)
+        )),
+        "fresh main copy of hash 10 must survive post-gap group-2 removal: {:?}",
+        chunk.events
+    );
+}
+
+#[tokio::test]
+async fn a_large_lost_gap_suppresses_non_main_group_removals_until_readvertised() {
+    use crate::kv_wire::DropReason;
+
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, true).await;
+    prime_empty(&mut lab).await;
+
+    let advertise = wire_batch_payload(
+        1.0,
+        serde_json::json!([
+            {
+                "type": "BlockStored",
+                "block_hashes": [10],
+                "parent_block_hash": null,
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 4,
+                "lora_id": null,
+                "medium": "GPU",
+                "group_idx": 0,
+                "kv_cache_spec_kind": "full_attention"
+            },
+            {
+                "type": "BlockStored",
+                "block_hashes": [9],
+                "parent_block_hash": null,
+                "token_ids": [5, 6, 7, 8],
+                "block_size": 4,
+                "lora_id": null,
+                "medium": "GPU",
+                "group_idx": 2,
+                "kv_cache_spec_kind": "sliding_window",
+                "kv_cache_spec_sliding_window": 128
+            }
+        ]),
+    );
+    lab.publish(1, &advertise).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    // Lose 1,025 batches (2..=1_026) and store only main hash 1 afterward.
+    let main_1 = wire_batch_payload(
+        1_027.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [1],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention"
+        }]),
+    );
+    lab.publish(1_027, &main_1).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    // Fresh subscriber receives only main hash 1 in its snapshot and does not know group 2.
+    let mut fresh = lab.subscribe(0).expect("fresh snapshot subscriber");
+    let snap_chunk = read(&mut fresh).await;
+    assert!(snap_chunk.snapshot.is_some());
+    assert_eq!(stored_hashes(&snap_chunk), vec![(None, vec![1])]);
+
+    // A rejected group-2 store must leave kind-less group-2 removals suppressed.
+    let malformed_and_remove = wire_batch_payload(
+        1_028.0,
+        serde_json::json!([
+            {
+                "type": "BlockStored",
+                "block_hashes": [1],
+                "parent_block_hash": "bad",
+                "token_ids": [1, 2, 3, 4],
+                "block_size": 4,
+                "lora_id": null,
+                "medium": "GPU",
+                "group_idx": 2,
+                "kv_cache_spec_kind": "sliding_window",
+                "kv_cache_spec_sliding_window": 128
+            },
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [1],
+                "medium": "GPU",
+                "group_idx": 2
+            }
+        ]),
+    );
+    lab.publish(1_028, &malformed_and_remove).await;
+    wait_relayed(&lab.relay, 4).await;
+
+    let batch_1028 = read(&mut fresh).await;
+    assert_eq!(batch_1028.sequence_number, 1_028);
+    assert!(
+        batch_1028.events.is_empty(),
+        "post-gap group-2 removal before re-advertisement must be suppressed: {:?}",
+        batch_1028.events
+    );
+    let counts = lab.relay.wire_counts();
+    assert_eq!(counts.dropped(DropReason::Malformed), 1);
+    assert_eq!(counts.dropped(DropReason::NonMainAttentionGroup), 1);
+
+    // Once a valid post-gap store re-advertises group 2, subsequent removals flow on group 2.
+    let readvertise_and_remove = wire_batch_payload(
+        1_029.0,
+        serde_json::json!([
+            {
+                "type": "BlockStored",
+                "block_hashes": [9],
+                "parent_block_hash": null,
+                "token_ids": [5, 6, 7, 8],
+                "block_size": 4,
+                "lora_id": null,
+                "medium": "GPU",
+                "group_idx": 2,
+                "kv_cache_spec_kind": "sliding_window",
+                "kv_cache_spec_sliding_window": 128
+            },
+            {
+                "type": "BlockRemoved",
+                "block_hashes": [1],
+                "medium": "GPU",
+                "group_idx": 2
+            }
+        ]),
+    );
+    lab.publish(1_029, &readvertise_and_remove).await;
+    wait_relayed(&lab.relay, 5).await;
+
+    let batch_1029 = read(&mut fresh).await;
+    assert_eq!(batch_1029.sequence_number, 1_029);
+    assert_eq!(batch_1029.events.len(), 2);
+    assert!(matches!(
+        &batch_1029.events[0].data,
+        Some(kv_cache_event::Data::Stored(s))
+            if s.group_idx == Some(2)
+                && s.kv_cache_spec_kind.as_deref() == Some("sliding_window")
+    ));
+    assert!(matches!(
+        &batch_1029.events[1].data,
+        Some(kv_cache_event::Data::Removed(r)) if r.group_idx == Some(2)
+    ));
+}
+
+#[tokio::test]
+async fn post_gap_window_signal_is_preserved_across_subscribers_joining_around_first_main() {
+    use rustc_hash::FxHashSet;
+
+    use crate::kv_wire::{names_main, MAIN_ATTENTION_KINDS};
+
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, true).await;
+    prime_empty(&mut lab).await;
+
+    let window_g1 = wire_batch_payload(
+        1.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [9],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 1,
+            "kv_cache_spec_kind": "sliding_window",
+            "kv_cache_spec_sliding_window": 128
+        }]),
+    );
+    lab.publish(1, &window_g1).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    // Lose 1,025 batches (2..=1_026); clear_rank keeps group 1's window signal.
+    let kindless_g2 = wire_batch_payload(
+        1_027.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [1],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+            "kv_cache_spec_kind": null
+        }]),
+    );
+    lab.publish(1_027, &kindless_g2).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let mut before_main = lab.subscribe(0).expect("subscriber before first main");
+    let before_snap = read(&mut before_main).await;
+    assert!(before_snap.snapshot.is_some());
+    let stamped = before_snap
+        .events
+        .iter()
+        .find_map(|ev| match &ev.data {
+            Some(kv_cache_event::Data::Stored(s)) if s.blocks.iter().any(|b| b.block_hash == 1) => {
+                Some(s)
+            }
+            _ => None,
+        })
+        .expect("hash 1 in pre-main snapshot");
+    assert_eq!(stamped.group_idx, Some(1));
+    assert_eq!(
+        stamped.kv_cache_spec_kind.as_deref(),
+        Some("sliding_window")
+    );
+    assert_eq!(stamped.kv_cache_spec_sliding_window, Some(128));
+
+    let real_main = wire_batch_payload(
+        1_028.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [2],
+            "parent_block_hash": null,
+            "token_ids": [5, 6, 7, 8],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention"
+        }]),
+    );
+    lab.publish(1_028, &real_main).await;
+    wait_relayed(&lab.relay, 4).await;
+
+    let live_main = read(&mut before_main).await;
+    assert_eq!(live_main.sequence_number, 1_028);
+
+    let mut after_main = lab.subscribe(0).expect("subscriber after first main");
+    let after_snap = read(&mut after_main).await;
+    assert!(after_snap.snapshot.is_some());
+
+    let replay_worker = |stream: &[&common::KvEventBatch]| {
+        let mut main_shown = false;
+        let mut main_signal_groups: Vec<u32> = Vec::new();
+        let mut non_main_groups: FxHashSet<u32> = FxHashSet::default();
+        let mut main_hits: FxHashSet<i64> = FxHashSet::default();
+        let mut restarted = false;
+
+        for batch in stream {
+            for ev in &batch.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    if names_main(s.kv_cache_spec_kind.as_deref(), s.group_idx) && !main_shown {
+                        main_shown = true;
+                        if !main_signal_groups.is_empty() {
+                            for g in std::mem::take(&mut main_signal_groups) {
+                                non_main_groups.insert(g);
+                            }
+                            main_hits.clear();
+                            restarted = true;
+                        }
+                    }
+                }
+            }
+            for ev in &batch.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    if let (Some(kind), Some(g)) = (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        if !MAIN_ATTENTION_KINDS.contains(&kind) {
+                            let tokenful = !s.blocks.is_empty()
+                                && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                            if main_shown || !tokenful {
+                                non_main_groups.insert(g);
+                            } else if !main_signal_groups.contains(&g) {
+                                main_signal_groups.push(g);
+                            }
+                        }
+                    }
+                }
+            }
+            for ev in &batch.events {
+                if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                    let tokenful =
+                        !s.blocks.is_empty() && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                    let is_main = match (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        (Some(kind), _) if MAIN_ATTENTION_KINDS.contains(&kind) => true,
+                        (Some(_), Some(_)) => tokenful && !main_shown,
+                        (Some(_), None) => false,
+                        (None, Some(g)) => {
+                            main_signal_groups.contains(&g) || !non_main_groups.contains(&g)
+                        }
+                        (None, None) => true,
+                    };
+                    if is_main && tokenful {
+                        for b in &s.blocks {
+                            main_hits.insert(b.block_hash);
+                        }
+                    }
+                }
+            }
+        }
+        (restarted, main_hits, non_main_groups)
+    };
+
+    let (before_restarted, before_hits, before_groups) = replay_worker(&[&before_snap, &live_main]);
+    let (_, after_hits, after_groups) = replay_worker(&[&after_snap]);
+    assert!(before_restarted);
+    assert_eq!(before_hits, FxHashSet::from_iter([2]));
+    assert_eq!(after_hits, before_hits);
+    assert_eq!(before_groups, FxHashSet::from_iter([1]));
+    assert_eq!(after_groups, before_groups);
+}
+
+#[tokio::test]
+async fn a_large_lost_gap_preserves_parent_namespace_for_post_gap_children() {
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, true).await;
+    prime_empty(&mut lab).await;
+
+    let mut live = lab.subscribe(0).expect("live subscriber");
+    let _snap = read(&mut live).await;
+
+    let salted_root = wire_batch_payload(
+        1.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [1],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention",
+            "extra_keys": [["tenant-a"]]
+        }]),
+    );
+    lab.publish(1, &salted_root).await;
+    wait_relayed(&lab.relay, 2).await;
+    let batch_1 = read(&mut live).await;
+    assert_eq!(batch_1.sequence_number, 1);
+
+    // Lose 1,025 unrelated batches (2..=1_026); root 1 is still resident in the engine.
+    let child_of_root = wire_batch_payload(
+        1_027.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [2],
+            "parent_block_hash": 1,
+            "token_ids": [5, 6, 7, 8],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention"
+        }]),
+    );
+    lab.publish(1_027, &child_of_root).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    let batch_1027 = read(&mut live).await;
+    assert_eq!(batch_1027.sequence_number, 1_027);
+    let child = batch_1027
+        .events
+        .iter()
+        .find_map(|ev| match &ev.data {
+            Some(kv_cache_event::Data::Stored(s)) => Some(s),
+            _ => None,
+        })
+        .expect("child store forwarded");
+    assert_eq!(
+        child.cache_salt.as_deref(),
+        Some("tenant-a"),
+        "post-gap child must inherit its pre-gap parent's cache salt"
+    );
+
+    let mut fresh = lab.subscribe(0).expect("post-gap subscriber");
+    let snap = read(&mut fresh).await;
+    let snap_child = snap
+        .events
+        .iter()
+        .find_map(|ev| match &ev.data {
+            Some(kv_cache_event::Data::Stored(s)) if s.blocks.iter().any(|b| b.block_hash == 2) => {
+                Some(s)
+            }
+            _ => None,
+        })
+        .expect("child in post-gap snapshot");
+    assert_eq!(snap_child.cache_salt.as_deref(), Some("tenant-a"));
+}
+
+#[tokio::test]
+async fn post_gap_migrated_window_copy_eviction_is_forwarded_without_restoring_pre_gap_credits() {
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, true).await;
+    prime_empty(&mut lab).await;
+
+    let mut live = lab.subscribe(0).expect("live subscriber");
+    let _snap = read(&mut live).await;
+
+    let window_g1 = wire_batch_payload(
+        1.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [10, 99],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4, 5, 6, 7, 8],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 1,
+            "kv_cache_spec_kind": "sliding_window",
+            "kv_cache_spec_sliding_window": 128
+        }]),
+    );
+    lab.publish(1, &window_g1).await;
+    wait_relayed(&lab.relay, 2).await;
+    let _ = read(&mut live).await;
+
+    // Lose 1,025 batches (2..=1_026).
+    let kindless_g2 = wire_batch_payload(
+        1_027.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [10],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+            "kv_cache_spec_kind": null
+        }]),
+    );
+    lab.publish(1_027, &kindless_g2).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+    let _ = read(&mut live).await;
+
+    let full_g0 = wire_batch_payload(
+        1_028.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [10],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention"
+        }]),
+    );
+    lab.publish(1_028, &full_g0).await;
+    wait_relayed(&lab.relay, 4).await;
+    let _ = read(&mut live).await;
+
+    // Evict migrated hash 10 alongside non-migrated pre-gap hash 99 in group 1.
+    let remove_g1 = wire_batch_payload(
+        1_029.0,
+        serde_json::json!([{
+            "type": "BlockRemoved",
+            "block_hashes": [10, 99],
+            "medium": "GPU",
+            "group_idx": 1
+        }]),
+    );
+    lab.publish(1_029, &remove_g1).await;
+    wait_relayed(&lab.relay, 5).await;
+
+    let batch_1029 = read(&mut live).await;
+    assert_eq!(batch_1029.sequence_number, 1_029);
+    assert_eq!(
+        batch_1029.events.len(),
+        1,
+        "eviction of migrated group-1 copy must be forwarded: {:?}",
+        batch_1029.events
+    );
+    match &batch_1029.events[0].data {
+        Some(kv_cache_event::Data::Removed(r)) => {
+            assert_eq!(r.group_idx, Some(1));
+            assert_eq!(
+                r.block_hashes,
+                vec![10],
+                "only migrated copy 10 should pass; pre-gap hash 99 stays suppressed"
+            );
+        }
+        other => panic!("expected group-1 removal, got {other:?}"),
+    }
+
+    // Subsequent snapshot must retain only group 0's main copy, not the evicted migrated copy.
+    let mut after = lab.subscribe(0).expect("post-eviction subscriber");
+    let snap = read(&mut after).await;
+    let stored_groups: Vec<(Option<u32>, Vec<i64>)> = snap
+        .events
+        .iter()
+        .filter_map(|ev| match &ev.data {
+            Some(kv_cache_event::Data::Stored(s)) => {
+                Some((s.group_idx, s.blocks.iter().map(|b| b.block_hash).collect()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored_groups, vec![(Some(0), vec![10])]);
+
+    // A duplicate group-1 eviction after the migrated copy is gone stays suppressed.
+    let dup_remove_g1 = wire_batch_payload(
+        1_030.0,
+        serde_json::json!([{
+            "type": "BlockRemoved",
+            "block_hashes": [10],
+            "medium": "GPU",
+            "group_idx": 1
+        }]),
+    );
+    lab.publish(1_030, &dup_remove_g1).await;
+    wait_relayed(&lab.relay, 6).await;
+    let batch_1030 = read(&mut live).await;
+    assert!(
+        batch_1030.events.is_empty(),
+        "extra group-1 removal must stay suppressed: {:?}",
+        batch_1030.events
+    );
+}
+
+#[tokio::test]
+async fn migrated_fallback_routes_source_group_eviction_to_migrated_window_group() {
+    use rustc_hash::{FxHashMap, FxHashSet};
+
+    use crate::kv_wire::{names_main, MAIN_ATTENTION_KINDS};
+
+    let mut lab = start_lab(DEFAULT_HISTORY_BATCHES, true).await;
+    prime_empty(&mut lab).await;
+
+    let window_g1 = wire_batch_payload(
+        1.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [9],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 1,
+            "kv_cache_spec_kind": "sliding_window",
+            "kv_cache_spec_sliding_window": 128
+        }]),
+    );
+    lab.publish(1, &window_g1).await;
+    wait_relayed(&lab.relay, 2).await;
+
+    // Lose 1,025 batches (2..=1_026).
+    let kindless_g2 = wire_batch_payload(
+        1_027.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [10],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 2,
+            "kv_cache_spec_kind": null
+        }]),
+    );
+    lab.publish(1_027, &kindless_g2).await;
+    lab.answer_replay(2, &[]).await;
+    wait_relayed(&lab.relay, 3).await;
+
+    // Fresh subscriber joins via snapshot after kindless group-2 store.
+    let mut sub = lab.subscribe(0).expect("snapshot subscriber before main");
+    let before_snap = read(&mut sub).await;
+    assert!(before_snap.snapshot.is_some());
+
+    let full_g0 = wire_batch_payload(
+        1_028.0,
+        serde_json::json!([{
+            "type": "BlockStored",
+            "block_hashes": [10],
+            "parent_block_hash": null,
+            "token_ids": [1, 2, 3, 4],
+            "block_size": 4,
+            "lora_id": null,
+            "medium": "GPU",
+            "group_idx": 0,
+            "kv_cache_spec_kind": "full_attention"
+        }]),
+    );
+    lab.publish(1_028, &full_g0).await;
+    wait_relayed(&lab.relay, 4).await;
+    let live_1028 = read(&mut sub).await;
+    assert_eq!(live_1028.sequence_number, 1_028);
+
+    // Original group 2 evicts hash 10 after migration into group 1.
+    let remove_g2 = wire_batch_payload(
+        1_029.0,
+        serde_json::json!([{
+            "type": "BlockRemoved",
+            "block_hashes": [10],
+            "medium": "GPU",
+            "group_idx": 2
+        }]),
+    );
+    lab.publish(1_029, &remove_g2).await;
+    wait_relayed(&lab.relay, 5).await;
+    let live_1029 = read(&mut sub).await;
+    assert_eq!(live_1029.sequence_number, 1_029);
+    assert_eq!(live_1029.events.len(), 1, "{:?}", live_1029.events);
+    match &live_1029.events[0].data {
+        Some(kv_cache_event::Data::Removed(r)) => {
+            assert_eq!(
+                r.group_idx,
+                Some(1),
+                "group-2 eviction of migrated fallback must route to migrated group 1"
+            );
+            assert_eq!(r.block_hashes, vec![10]);
+        }
+        other => panic!("expected routed removal, got {other:?}"),
+    }
+
+    // Replay into gateway model: group 0's main copy must survive and group 1's copy must evict.
+    let mut main_shown = false;
+    let mut main_signal_groups: Vec<u32> = Vec::new();
+    let mut non_main_groups: FxHashSet<u32> = FxHashSet::default();
+    let mut main_copies: FxHashMap<i64, u32> = FxHashMap::default();
+    let mut group_copies: FxHashMap<(u32, i64), u32> = FxHashMap::default();
+
+    for batch in [&before_snap, &live_1028, &live_1029] {
+        for ev in &batch.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                if names_main(s.kv_cache_spec_kind.as_deref(), s.group_idx) && !main_shown {
+                    main_shown = true;
+                    if !main_signal_groups.is_empty() {
+                        let signals = std::mem::take(&mut main_signal_groups);
+                        for &g in &signals {
+                            non_main_groups.insert(g);
+                        }
+                        if let [sole] = signals.as_slice() {
+                            for (h, c) in main_copies.drain() {
+                                *group_copies.entry((*sole, h)).or_insert(0) += c;
+                            }
+                        } else {
+                            main_copies.clear();
+                        }
+                    }
+                }
+            }
+        }
+        for ev in &batch.events {
+            if let Some(kv_cache_event::Data::Stored(s)) = &ev.data {
+                if let (Some(kind), Some(g)) = (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                    if !MAIN_ATTENTION_KINDS.contains(&kind) {
+                        let tokenful = !s.blocks.is_empty()
+                            && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                        if main_shown || !tokenful {
+                            non_main_groups.insert(g);
+                        } else if !main_signal_groups.contains(&g) {
+                            main_signal_groups.push(g);
+                        }
+                    }
+                }
+            }
+        }
+        for ev in &batch.events {
+            match &ev.data {
+                Some(kv_cache_event::Data::Stored(s)) => {
+                    let tokenful =
+                        !s.blocks.is_empty() && s.blocks.iter().all(|b| !b.token_ids.is_empty());
+                    match (s.kv_cache_spec_kind.as_deref(), s.group_idx) {
+                        (Some(kind), _) if MAIN_ATTENTION_KINDS.contains(&kind) => {
+                            for b in &s.blocks {
+                                *main_copies.entry(b.block_hash).or_insert(0) += 1;
+                            }
+                        }
+                        (Some(_), Some(_)) if tokenful && !main_shown => {
+                            for b in &s.blocks {
+                                *main_copies.entry(b.block_hash).or_insert(0) += 1;
+                            }
+                        }
+                        (Some(_), Some(g)) => {
+                            for b in &s.blocks {
+                                *group_copies.entry((g, b.block_hash)).or_insert(0) += 1;
+                            }
+                        }
+                        (None, Some(g))
+                            if non_main_groups.contains(&g) && !main_signal_groups.contains(&g) =>
+                        {
+                            for b in &s.blocks {
+                                *group_copies.entry((g, b.block_hash)).or_insert(0) += 1;
+                            }
+                        }
+                        (None, _) => {
+                            for b in &s.blocks {
+                                *main_copies.entry(b.block_hash).or_insert(0) += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some(kv_cache_event::Data::Removed(r)) => match r.group_idx {
+                    Some(g) if non_main_groups.contains(&g) && !main_signal_groups.contains(&g) => {
+                        for &h in &r.block_hashes {
+                            if let Some(c) = group_copies.get_mut(&(g, h)) {
+                                *c -= 1;
+                                if *c == 0 {
+                                    group_copies.remove(&(g, h));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for &h in &r.block_hashes {
+                            if let Some(c) = main_copies.get_mut(&h) {
+                                *c -= 1;
+                                if *c == 0 {
+                                    main_copies.remove(&h);
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(main_copies.get(&10).copied(), Some(1));
+    assert!(group_copies.is_empty(), "group_copies={group_copies:?}");
+
+    // Fresh snapshot after batch 1029 must agree: only group 0's main copy remains.
+    let mut after = lab.subscribe(0).expect("post-removal subscriber");
+    let after_snap = read(&mut after).await;
+    let stored_groups: Vec<(Option<u32>, Vec<i64>)> = after_snap
+        .events
+        .iter()
+        .filter_map(|ev| match &ev.data {
+            Some(kv_cache_event::Data::Stored(s)) => {
+                Some((s.group_idx, s.blocks.iter().map(|b| b.block_hash).collect()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored_groups, vec![(Some(0), vec![10])]);
 }
 
 #[test]
@@ -6255,4 +7767,164 @@ fn all_ranks_unknown_before_sums_across_ranks_and_inverted_lose_range_is_noop() 
         assert_eq!(record.counts.gap_batches_lost, 0);
     }
     assert_eq!(core.lock_all().unknown_before(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_load_source_install_rejects_duplicate_and_wakes_open_subscriber() {
+    struct CountingLoad {
+        running: u32,
+        progress: AtomicU64,
+    }
+    impl LoadSource for CountingLoad {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            Some(common::EngineLoad {
+                running_requests: self.running,
+                ..Default::default()
+            })
+        }
+        fn note_engine_progress(&self) {
+            self.progress.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let start = tokio::time::Instant::now();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let unbound = format!("ipc://{}", dir.path().join("late-load.ipc").display());
+    let mut cfg = RelayConfig::for_publisher(&unbound, None, "kv", 1);
+    cfg.load_tick = Duration::from_millis(100);
+    cfg.heartbeat_interval = Duration::from_secs(1);
+    cfg.heartbeat_backoff = Duration::from_secs(5);
+    let relay = KvEventRelay::new(cfg);
+
+    let req = || common::SubscribeKvEventsRequest {
+        start_sequence_number: 0,
+        load_records_before_first_batch: true,
+        loads_only: false,
+        content_hashes_only: false,
+    };
+    let mut polled_before = relay.subscribe(req()).expect("subscribe polled_before");
+    let mut polled_after = relay.subscribe(req()).expect("subscribe polled_after");
+    let mut before_fut = std::pin::pin!(polled_before.next());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+
+    let first = Arc::new(CountingLoad {
+        running: 11,
+        progress: AtomicU64::new(0),
+    });
+    let second = Arc::new(CountingLoad {
+        running: 22,
+        progress: AtomicU64::new(0),
+    });
+    assert!(relay
+        .load_source
+        .set(Arc::clone(&first) as Arc<dyn LoadSource>));
+    assert!(!relay
+        .load_source
+        .set(Arc::clone(&second) as Arc<dyn LoadSource>));
+    relay
+        .load_source
+        .get()
+        .expect("installed")
+        .note_engine_progress();
+    assert_eq!(first.progress.load(Ordering::Relaxed), 1);
+    assert_eq!(second.progress.load(Ordering::Relaxed), 0);
+
+    let mut after_fut = std::pin::pin!(polled_after.next());
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+    assert!(futures::poll!(after_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(before_fut.as_mut()).is_pending());
+    assert!(futures::poll!(after_fut.as_mut()).is_pending());
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    for (label, fut) in [("polled_before", before_fut), ("polled_after", after_fut)] {
+        let batch = timeout(Duration::from_secs(5), fut)
+            .await
+            .expect(label)
+            .expect("stream open")
+            .expect("ok batch");
+        assert_eq!(start.elapsed(), Duration::from_millis(150));
+        let load = batch.load.expect("load record");
+        assert!(load.load_only);
+        assert_eq!(load.sample, 1);
+        assert_eq!(load.running_requests, 11);
+    }
+
+    let mut subscribed_after = relay.subscribe(req()).expect("subscribe after install");
+    let mut late_sub_fut = std::pin::pin!(subscribed_after.next());
+    assert!(futures::poll!(late_sub_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(futures::poll!(late_sub_fut.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let late_batch = timeout(Duration::from_secs(5), late_sub_fut)
+        .await
+        .expect("late sub heartbeat")
+        .expect("stream open")
+        .expect("ok batch");
+    assert_eq!(start.elapsed(), Duration::from_millis(250));
+    assert_eq!(late_batch.load.expect("late load").running_requests, 11);
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_load_sample_preserves_unmeasured_placeholder_without_queue_age() {
+    struct MixedPlaceholderLoads;
+    impl LoadSource for MixedPlaceholderLoads {
+        fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+            match dp_rank? {
+                0 => Some(common::EngineLoad {
+                    running_requests: 1,
+                    dp_rank_count: Some(3),
+                    ..Default::default()
+                }),
+                1 => Some(common::EngineLoad {
+                    running_requests: 0,
+                    dp_rank_count: Some(0),
+                    ..Default::default()
+                }),
+                2 => Some(common::EngineLoad {
+                    running_requests: 2,
+                    dp_rank_count: Some(3),
+                    ..Default::default()
+                }),
+                _ => None,
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let unbound = format!("ipc://{}", dir.path().join("placeholder.ipc").display());
+    let mut cfg = RelayConfig::for_publisher(&unbound, None, "kv", 3);
+    cfg.load_tick = Duration::from_millis(100);
+    cfg.heartbeat_interval = Duration::from_secs(1);
+    cfg.heartbeat_backoff = Duration::from_secs(5);
+    let relay = KvEventRelay::new(cfg);
+    relay.set_load_source(Arc::new(MixedPlaceholderLoads));
+
+    let mut stream = relay
+        .subscribe(common::SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: true,
+            loads_only: false,
+            content_hashes_only: false,
+        })
+        .expect("subscribe");
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    let first = read(&mut stream).await;
+    assert_eq!(first.dp_rank, Some(0));
+    assert_eq!(record_of(&first).age_ms, 0);
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let placeholder = read(&mut stream).await;
+    assert_eq!(placeholder.dp_rank, Some(1));
+    assert_eq!(record_of(&placeholder).dp_rank_count, Some(0));
+    assert_eq!(record_of(&placeholder).age_ms, 0);
+
+    let measured = read(&mut stream).await;
+    assert_eq!(measured.dp_rank, Some(2));
+    assert_eq!(record_of(&measured).dp_rank_count, Some(3));
+    assert_eq!(record_of(&measured).age_ms, 50);
 }

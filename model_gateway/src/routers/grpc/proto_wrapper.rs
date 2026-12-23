@@ -32,7 +32,11 @@ use smg_grpc_client::{
     vllm_proto::{self as vllm, generate_complete::MatchedStop as VllmMatchedStop},
     RequestDeadline,
 };
-use smg_worker::{health::liveness, identity::basic::Worker, runtime::WorkerRuntime};
+use smg_worker::{
+    health::liveness,
+    identity::basic::Worker,
+    runtime::{EngineActivity, WorkerRuntime},
+};
 use tokio::time::error::Elapsed;
 
 use crate::routers::{
@@ -1011,6 +1015,7 @@ pub struct TrackedStream {
     inner: ProtoStream,
     worker: Arc<dyn Worker>,
     runtime: Option<Arc<WorkerRuntime>>,
+    activity: Option<Arc<EngineActivity>>,
     prefill: Option<PrefillTicket>,
     progress: Option<ProgressTicket>,
     output: Option<OutputTicket>,
@@ -1029,7 +1034,10 @@ impl TrackedStream {
                 let now_ms = liveness::now_ms();
                 match &self.runtime {
                     Some(runtime) => {
-                        liveness::on_token_progress_on(runtime, &self.worker, now_ms);
+                        if let Some(activity) = &self.activity {
+                            activity.note_engine_progress_at(now_ms);
+                        }
+                        liveness::on_token_contact_on(runtime, &self.worker, now_ms);
                     }
                     None => liveness::on_token_progress_at(&self.worker, now_ms),
                 }
@@ -1037,7 +1045,7 @@ impl TrackedStream {
                     self.worker.record_outcome(200);
                 }
                 if self.output.is_none() {
-                    self.output = Some(OutputTicket::open(self.runtime.clone()));
+                    self.output = Some(OutputTicket::open(self.activity.clone()));
                 }
                 if let Some(mut ticket) = self.prefill.take() {
                     ticket.first_response_at(u64::from(response.cached_tokens()), now_ms);
@@ -1068,43 +1076,43 @@ impl FirstItem {
 }
 
 struct ProgressTicket {
-    runtime: Option<Arc<WorkerRuntime>>,
+    activity: Option<Arc<EngineActivity>>,
 }
 
 impl ProgressTicket {
-    fn open(runtime: Option<Arc<WorkerRuntime>>, now_ms: u64) -> Self {
-        if let Some(runtime) = &runtime {
-            runtime.note_tracked_started_at(now_ms);
+    fn open(activity: Option<Arc<EngineActivity>>, now_ms: u64) -> Self {
+        if let Some(activity) = &activity {
+            activity.note_tracked_started_at(now_ms);
         }
-        Self { runtime }
+        Self { activity }
     }
 }
 
 impl Drop for ProgressTicket {
     fn drop(&mut self) {
-        if let Some(runtime) = &self.runtime {
-            runtime.note_tracked_ended();
+        if let Some(activity) = &self.activity {
+            activity.note_tracked_ended();
         }
     }
 }
 
 struct OutputTicket {
-    runtime: Option<Arc<WorkerRuntime>>,
+    activity: Option<Arc<EngineActivity>>,
 }
 
 impl OutputTicket {
-    fn open(runtime: Option<Arc<WorkerRuntime>>) -> Self {
-        if let Some(runtime) = &runtime {
-            runtime.note_output_started();
+    fn open(activity: Option<Arc<EngineActivity>>) -> Self {
+        if let Some(activity) = &activity {
+            activity.note_output_started();
         }
-        Self { runtime }
+        Self { activity }
     }
 }
 
 impl Drop for OutputTicket {
     fn drop(&mut self) {
-        if let Some(runtime) = &self.runtime {
-            runtime.note_output_ended();
+        if let Some(activity) = &self.activity {
+            activity.note_output_ended();
         }
     }
 }
@@ -1188,10 +1196,11 @@ impl DispatchBooking {
         dispatched_at: Instant,
     ) -> Self {
         let now_ms = liveness::ms_at(dispatched_at);
-        let runtime = (streaming || prompt_tokens > 0)
+        let activity = streaming.then(|| worker.engine_activity()).flatten();
+        let runtime = (prompt_tokens > 0)
             .then(|| worker.runtime_state())
             .flatten();
-        let progress = streaming.then(|| ProgressTicket::open(runtime.clone(), now_ms));
+        let progress = streaming.then(|| ProgressTicket::open(activity, now_ms));
         let prefill = (prompt_tokens > 0)
             .then(|| PrefillTicket::open(runtime, prompt_tokens, streaming, now_ms));
         Self {
@@ -1211,12 +1220,12 @@ pub fn dispatch_ticket_life(worker: &Arc<dyn Worker>, prompt_tokens: u64) {
         progress,
         ..
     } = DispatchBooking::book(worker, prompt_tokens, true);
-    let runtime = worker.runtime_state();
-    let output = OutputTicket::open(runtime.clone());
+    let activity = worker.engine_activity();
+    let output = OutputTicket::open(activity.clone());
     if let Some(ticket) = prefill.as_mut() {
         ticket.first_response_at(0, liveness::now_ms());
     }
-    drop((output, prefill, progress, runtime));
+    drop((output, prefill, progress, activity));
 }
 
 #[cfg(test)]
@@ -1255,11 +1264,16 @@ impl ProtoStream {
             progress,
             ttft_from,
         } = booking;
+        let activity = progress
+            .as_ref()
+            .and_then(|ticket| ticket.activity.clone())
+            .or_else(|| worker.engine_activity());
         let runtime = worker.runtime_state();
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
             worker,
             runtime,
+            activity,
             prefill,
             progress,
             output: None,
@@ -1290,10 +1304,12 @@ impl ProtoStream {
         prefill: Option<PrefillTicket>,
     ) -> Self {
         let runtime = worker.runtime_state();
+        let activity = worker.engine_activity();
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
             worker,
             runtime,
+            activity,
             prefill,
             progress: None,
             output: None,
@@ -1852,6 +1868,7 @@ impl ProtoStream {
                     inner,
                     worker,
                     runtime,
+                    activity,
                     prefill,
                     progress,
                     output,
@@ -1864,6 +1881,7 @@ impl ProtoStream {
                     inner: inner.defer_abort_within(bound),
                     worker,
                     runtime,
+                    activity,
                     prefill,
                     progress,
                     output,

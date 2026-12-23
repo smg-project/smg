@@ -629,7 +629,7 @@ mod tests {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use engine_servicer::kv_wire::{Normalizer, WireBatch};
+    use engine_servicer::kv_wire::{DropReason, Normalizer, WireBatch};
     use rmpv::Value;
 
     type RelayedStore = (Option<u32>, Vec<(i64, usize)>);
@@ -1046,7 +1046,7 @@ mod tests {
         );
         assert_eq!(
             counts.dropped,
-            [0; engine_servicer::kv_wire::DropReason::COUNT],
+            [0; DropReason::COUNT],
             "{:?}",
             counts.dropped
         );

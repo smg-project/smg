@@ -9,7 +9,7 @@ fn invalid_group_idx_is_rejected_without_dropping_ownership_or_main_blocks() {
             json!("sliding_window"),
         )
     };
-    let pos_store = |hash, group: Value, kind: Value| {
+    let pos_store = |hash, group: Value| {
         json!([
             "BlockStored",
             [hash],
@@ -21,7 +21,7 @@ fn invalid_group_idx_is_rejected_without_dropping_ownership_or_main_blocks() {
             null,
             null,
             group,
-            kind
+            "sliding_window"
         ])
     };
     let pos_remove = |hash, group: Value| json!(["BlockRemoved", [hash], "GPU", group, "LOCAL"]);
@@ -40,7 +40,7 @@ fn invalid_group_idx_is_rejected_without_dropping_ownership_or_main_blocks() {
         let hash = (i as i64) + 1;
         bad_events.push(sliding(hash, bad.clone()));
         bad_events.push(with(remove(&[hash]), "group_idx", bad.clone()));
-        bad_events.push(pos_store(hash + 20, bad.clone(), json!("sliding_window")));
+        bad_events.push(pos_store(hash + 20, bad.clone()));
         bad_events.push(pos_remove(hash + 20, bad.clone()));
     }
     let bad_count = bad_events.len() as u64;
@@ -98,7 +98,7 @@ fn invalid_group_idx_is_rejected_without_dropping_ownership_or_main_blocks() {
         sliding(300, json!(max_valid)),
         with(remove(&[300]), "group_idx", json!(max_valid)),
         with(store(&[301], None, &[1, 2, 3, 4]), "group_idx", json!(null)),
-        pos_store(302, json!(null), json!(null)),
+        pos_store(302, json!(null)),
     ]);
     let (batches, normalizer) = normalize_all(vec![one(mixed)]);
     assert_eq!(batches[0].events.len(), 4);
@@ -120,7 +120,9 @@ fn invalid_group_idx_is_rejected_without_dropping_ownership_or_main_blocks() {
 
     let mut live = crate::kv_state::LiveState::new();
     live.apply(&batches[0]);
-    assert_eq!(live.blocks(), 2);
+    // Hash 300 was removed on lane `max_valid + 1`, hash 302 is a nameless non-main store
+    // (skipped to match `Admission::GroupNameless`), leaving only main-lane hash 301.
+    assert_eq!(live.blocks(), 1);
 
     let main_store = with(
         with(store(&[400], None, &[1, 2, 3, 4]), "group_idx", json!(0)),

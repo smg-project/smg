@@ -235,9 +235,9 @@ fn cold_start_unknown_parent_still_indexes_in_chain_index() {
     );
 
     assert_eq!(forwarded, 2);
-    assert_eq!(indexer.chain.current_size(), 2);
-    assert_eq!(indexer.depth(w1, &[1, 2, 3, 4, 5, 6, 7, 8]), 2);
-    assert_eq!(wb.counters.parentless_stores, 1);
+    assert_eq!(indexer.chain.current_size(), 0);
+    assert_eq!(indexer.depth(w1, &[1, 2, 3, 4, 5, 6, 7, 8]), 0);
+    assert_eq!(wb.counters.parentless_stores, 2);
     assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 0);
 }
 
@@ -650,11 +650,15 @@ fn malformed_main_store_teaches_group_in_batch_prescan_before_window_store() {
         &mut wb,
     );
 
-    assert_eq!(forwarded, 1, "window store takes group lane; child drops");
-    assert_eq!(indexer.chain.current_size(), 0);
+    assert_eq!(
+        forwarded, 1,
+        "window store stays window-only while malformed main store is rejected; child drops"
+    );
+    assert_eq!(indexer.chain.current_size(), 1);
     assert_eq!(wb.counters.parentless_stores, 0);
     assert_eq!(wb.counters.main_signal_dropped, 0);
-    assert_eq!(normalizer.counts().group_stores, 1);
+    assert_eq!(normalizer.counts().window_only_stores, 1);
+    assert_eq!(normalizer.counts().group_stores, 0);
     assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
 
     let mut isolated = Normalizer::new();
@@ -711,14 +715,14 @@ fn nameless_non_main_store_neither_records_nor_restores_omitted() {
         &mut wb,
     );
 
-    assert_eq!(indexer.depth(w1, &[1, 2, 3, 4]), 1);
+    assert_eq!(indexer.depth(w1, &[1, 2, 3, 4]), 0);
     assert_eq!(indexer.depth(w1, &[9, 10, 11, 12]), 0);
-    assert_eq!(wb.counters.group_nameless, 0);
+    assert_eq!(wb.counters.group_nameless, 1);
     assert_eq!(
         normalizer
             .counts()
             .dropped(DropReason::NonMainAttentionGroup),
-        1
+        0
     );
     assert_eq!(wb.counters.parentless_stores, 1);
     assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
@@ -915,13 +919,13 @@ fn group_learned_from_malformed_store_propagates_kind_and_protects_main() {
     apply_events(&b0.events, w1, &indexer, &mut wb);
     live.apply(&b0);
 
-    assert_eq!(b0.events.len(), 3);
-    let propagated = stored(&b0.events[1]);
+    assert_eq!(b0.events.len(), 1);
     assert_eq!(
-        propagated.kv_cache_spec_kind.as_deref(),
-        Some("sliding_window")
+        normalizer
+            .counts()
+            .dropped(DropReason::NonMainAttentionGroup),
+        2
     );
-    assert_eq!(propagated.kv_cache_spec_sliding_window, Some(128));
     assert!(
         wb.blocks.contains_key(SequenceHash::from(820i64)),
         "group-1 removal must not evict genuine main block"
@@ -986,14 +990,10 @@ fn nameless_non_main_placeholder_is_dropped_and_does_not_resurrect_snapshot() {
     apply_events(&b0.events, w1, &indexer, &mut wb);
     live.apply(&b0);
 
-    assert_eq!(b0.events.len(), 2);
+    assert_eq!(b0.events.len(), 3);
     assert_eq!(normalizer.counts().group_stores, 0);
-    assert_eq!(
-        normalizer
-            .counts()
-            .dropped(DropReason::NonMainAttentionGroup),
-        2
-    );
+    assert_eq!(normalizer.counts().dropped(DropReason::Placeholder), 1);
+    assert_eq!(wb.counters.group_nameless, 1);
     assert_eq!(
         DropReason::NonMainAttentionGroup.as_str(),
         "non_main_attention_group"
@@ -1410,10 +1410,10 @@ fn repeated_kind_learning_updates_group_info_in_place() {
         &mut event_id,
     );
     assert!(matches!(
-        normalizer.ranks[&0].groups[&2].kind,
+        normalizer.ranks[&0].advertised_specs[&2].0,
         Cow::Owned(_)
     ));
-    let ptr2 = normalizer.ranks[&0].groups[&2].kind.as_ptr();
+    let ptr2 = normalizer.ranks[&0].advertised_specs[&2].0.as_ptr();
 
     let g1_second = with(
         with(
@@ -1477,13 +1477,13 @@ fn repeated_kind_learning_updates_group_info_in_place() {
         stored(&b2.events[0]).kv_cache_spec_sliding_window,
         Some(256)
     );
-    assert_eq!(normalizer.ranks[&0].groups[&1].sliding_window, Some(256));
+    assert_eq!(normalizer.ranks[&0].advertised_specs[&1].1, Some(256));
     assert_eq!(
         stored(&b2.events[1]).kv_cache_spec_sliding_window,
         Some(128)
     );
-    assert_eq!(normalizer.ranks[&0].groups[&2].sliding_window, Some(128));
-    assert_eq!(normalizer.ranks[&0].groups[&2].kind.as_ptr(), ptr2);
+    assert_eq!(normalizer.ranks[&0].advertised_specs[&2].1, Some(128));
+    assert_eq!(normalizer.ranks[&0].advertised_specs[&2].0.as_ptr(), ptr2);
 }
 
 #[test]
@@ -1660,14 +1660,11 @@ fn learned_main_group_kind_propagates_to_kindless_store_preventing_deferred_rese
         out.push(b);
     }
 
-    assert_eq!(
-        stored(&out[1].events[0]).kv_cache_spec_kind.as_deref(),
-        Some("sliding_window")
+    assert!(
+        out[1].events.is_empty(),
+        "kindless store on suppressed non-main group stays dropped until advertised"
     );
-    assert_eq!(
-        stored(&out[3].events[0]).kv_cache_spec_kind.as_deref(),
-        Some("full_attention")
-    );
+    assert_eq!(stored(&out[3].events[0]).kv_cache_spec_kind, None);
     assert_eq!(wb.counters.parentless_stores, 0);
     assert!(wb.blocks.contains_key(SequenceHash::from(943i64)));
     assert!(wb.blocks.contains_key(SequenceHash::from(944i64)));
@@ -2293,8 +2290,8 @@ fn clear_blocks_preserves_window_signal_for_main_discovery_cleanup() {
     assert_eq!(batches[5].events.len(), 1);
     assert_eq!(
         removed(&batches[5].events[0]).group_idx,
-        Some(2),
-        "post-clear provisional group-2 removal must stay a group removal, not evict main"
+        Some(1),
+        "post-clear provisional group-2 removal must route to migrated group 1, not evict main"
     );
     assert!(
         wb.blocks.contains_key(SequenceHash::from(1202i64)),
