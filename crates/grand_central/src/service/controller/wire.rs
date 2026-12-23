@@ -105,6 +105,7 @@ impl Checked {
             let placed = proto::EncodePlaced {
                 encoders: Vec::with_capacity(stated.keys.len()),
                 one: false,
+                overload_lifted: false,
             };
             Box::new(Items { stated, placed })
         });
@@ -252,6 +253,7 @@ impl Checked {
             let room = &mut items.placed;
             room.encoders.extend(placed.encoders().iter().map(target));
             room.one = placed.one();
+            room.overload_lifted = placed.overload_lifted();
             ItemsPlaced(items)
         });
         (mem::take(&mut self.id), encode)
