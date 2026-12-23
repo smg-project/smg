@@ -151,7 +151,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::decode_member_tag,
+    load::state::{decode_member_tag, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -926,6 +926,7 @@ pub struct WorkerRuntime {
     consecutive_successes: AtomicUsize,
     total_pending_probes: AtomicUsize,
     load_counter: AtomicUsize,
+    load_key: LoadKey,
     load_timeline_enabled: AtomicBool,
     load_timeline: Mutex<LoadTimeline>,
     /// Admission must claim against the engine's running window, not read `load_counter`: two
@@ -1413,6 +1414,7 @@ impl WorkerRuntime {
             consecutive_successes: AtomicUsize::new(0),
             total_pending_probes: AtomicUsize::new(0),
             load_counter: AtomicUsize::new(0),
+            load_key: LoadKey::for_url(url),
             load_timeline_enabled: AtomicBool::new(false),
             load_timeline: Mutex::new(LoadTimeline::default()),
             pd_admitted: AtomicUsize::new(0),
@@ -1459,6 +1461,12 @@ impl WorkerRuntime {
             kv_events: OnceLock::new(),
             liveness_guard: ArcSwapOption::empty(),
         }
+    }
+
+    /// Dense slot handle for O(1) scored-load lookup in [`crate::load::state::LoadSnapshot`].
+    #[inline(always)]
+    pub fn load_key(&self) -> &LoadKey {
+        &self.load_key
     }
 
     pub fn note_admitted(&self) {
