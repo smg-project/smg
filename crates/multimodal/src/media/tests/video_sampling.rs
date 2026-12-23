@@ -373,7 +373,7 @@ fn a_rate_without_a_frame_count_names_the_missing_count() {
         total_frames: frames,
         container_frames: frames,
         from_container: false,
-        is_h264: false,
+        single_h264_track: false,
     };
     let cfg = VideoFetchConfig {
         sampling: FrameSampling::SteppedGroups {
@@ -418,7 +418,7 @@ fn managed_rounded_spread_reserves_pick_records_with_or_without_a_rate() {
             total_frames: Some(120),
             container_frames: Some(122),
             from_container: false,
-            is_h264: false,
+            single_h264_track: false,
         };
         assert_eq!(
             FrameSelection::from_metadata(probed, cfg)
@@ -458,7 +458,7 @@ fn a_container_claiming_no_frames_is_refused_under_the_rounded_spread_as_its_loa
         total_frames: Some(90),
         container_frames: claim,
         from_container: false,
-        is_h264: false,
+        single_h264_track: false,
     };
     let rounded = VideoFetchConfig {
         sampling: FrameSampling::EvenRounded,
@@ -499,7 +499,7 @@ fn a_clip_the_rate_walk_picks_nothing_of_is_refused_before_the_decode() {
         total_frames: frames,
         container_frames: frames,
         from_container: false,
-        is_h264: false,
+        single_h264_track: false,
     };
     let reason = refused_by_the_familys_rule(probed(Some(24.0), Some(5)), rate_walk_cfg(2.0, 2048))
         .expect("refused");
@@ -877,7 +877,7 @@ fn metadata(source_fps: Option<f64>, total_frames: Option<usize>) -> VideoMetada
         total_frames,
         container_frames: total_frames,
         from_container: false,
-        is_h264: false,
+        single_h264_track: false,
     }
 }
 
@@ -2080,7 +2080,6 @@ async fn unsized_clip_decodes(probed_frames: usize, expected: usize) {
             source_fps: Some(24.0),
             total_frames: Some(probed_frames),
             container_frames: Some(probed_frames),
-            is_h264: false,
         }));
     });
     let decoded = decode_video_with_ffmpeg(&path, input_bytes, up_to_cfg(expected), None).await;
@@ -2119,7 +2118,6 @@ async fn a_refused_selection_of_an_assumed_rate_is_decoded_without_one(
         source_fps,
         total_frames: Some(claimed),
         container_frames: Some(claimed),
-        is_h264: false,
     };
     let probed = video_metadata_from(stated(None), false).expect("the probe states a size");
     assert!(
@@ -2206,7 +2204,6 @@ async fn an_absent_clip_decoded_within_a_budget(
         source_fps: None,
         total_frames: Some(frames),
         container_frames: Some(frames),
-        is_h264: false,
     };
     let cfg = VideoFetchConfig {
         sampling: FrameSampling::EvenRounded,
@@ -2277,7 +2274,6 @@ fn the_budget_rule_assumes_no_rate_for_a_clip_that_states_none() {
         source_fps: None,
         total_frames: Some(24),
         container_frames: Some(24),
-        is_h264: false,
     };
     let probed = video_metadata_from(stated, false).expect("the probe states a size");
     assert!(

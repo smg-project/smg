@@ -2220,21 +2220,19 @@ impl Drop for ActiveVideoDecode {
     }
 }
 
-fn frames_from_duration_fps(duration: Option<f64>, fps: Option<f64>) -> Option<usize> {
-    let frames = (duration? * fps?).round();
-    (frames.is_finite() && frames >= 1.0 && frames < usize::MAX as f64).then_some(frames as usize)
-}
-
 fn estimated_h264_decoded_pixels(
     metadata: Option<VideoMetadata>,
     selection: Option<&FrameSelection>,
 ) -> Option<u64> {
-    let metadata = metadata.filter(|meta| meta.is_h264)?;
+    let metadata = metadata.filter(|meta| meta.single_h264_track)?;
     let frames = selection
         .map(FrameSelection::sequential_frames)
         .filter(|&frames| frames > 0)
         .or_else(|| metadata.total_frames.filter(|&frames| frames > 0))
-        .or_else(|| frames_from_duration_fps(metadata.duration_seconds, metadata.source_fps))?;
+        .or_else(|| {
+            let frames = (metadata.duration_seconds? * metadata.source_fps?).round();
+            (frames.is_finite() && frames >= 1.0).then_some(frames as usize)
+        })?;
     u64::from(metadata.width)
         .checked_mul(u64::from(metadata.height))?
         .checked_mul(frames as u64)
@@ -2278,6 +2276,7 @@ fn adaptive_decoder_threads(
 
     let base_threads = (decoder_budget.max(1) / active_decodes).clamp(1, max_threads);
     let threads = match h264_decoded_pixels {
+        // A lone H.264 decode only: capping bursts regressed, and other codecs are unmeasured.
         Some(pixels) if active_decodes == 1 && pixels > 0 => {
             if available_cpus == 1 {
                 1
@@ -3376,6 +3375,15 @@ mod unselected_switch {
     }
 }
 
+#[cfg(test)]
+mod png_sizing_hint {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static LAST: Cell<Option<Option<u64>>> = const { Cell::new(None) };
+    }
+}
+
 async fn decode_video_with_ffmpeg_runners(
     input_path: &Path,
     input_bytes: usize,
@@ -3446,7 +3454,7 @@ async fn decode_video_with_ffmpeg_runners(
                         input_path,
                         input_bytes,
                         cfg,
-                        Some(metadata),
+                        Some(metadata.without_sizing_hint()),
                         selection,
                         sampling,
                         budget,
@@ -3476,7 +3484,7 @@ async fn decode_video_with_ffmpeg_runners(
                     input_path,
                     input_bytes,
                     cfg,
-                    Some(metadata),
+                    Some(metadata.without_sizing_hint()),
                     selection,
                     sampling,
                     budget,
@@ -4099,6 +4107,9 @@ fn ffmpeg_png_decode_command(
     metadata: Option<VideoMetadata>,
     selection: Option<&FrameSelection>,
 ) -> Command {
+    #[cfg(test)]
+    png_sizing_hint::LAST
+        .with(|last| last.set(Some(estimated_h264_decoded_pixels(metadata, selection))));
     let mut command = ffmpeg_sized_decode_command(active_decodes, metadata, selection, true);
     command.arg(input_path);
     frame_args.apply(&mut command);
@@ -4362,12 +4373,19 @@ struct VideoMetadata {
     total_frames: Option<usize>,
     container_frames: Option<usize>,
     from_container: bool,
-    is_h264: bool,
+    single_h264_track: bool,
 }
 
 impl VideoMetadata {
     fn is_unsized(&self) -> bool {
         self.width == 0 || self.height == 0
+    }
+
+    fn without_sizing_hint(self) -> Self {
+        Self {
+            single_h264_track: false,
+            ..self
+        }
     }
 }
 
@@ -4379,7 +4397,6 @@ struct ProbedVideoInfo {
     source_fps: Option<f64>,
     total_frames: Option<usize>,
     container_frames: Option<usize>,
-    is_h264: bool,
 }
 
 async fn probe_video_metadata(input_path: &Path) -> Result<VideoMetadata, MediaConnectorError> {
@@ -4387,11 +4404,17 @@ async fn probe_video_metadata(input_path: &Path) -> Result<VideoMetadata, MediaC
     let from_container = task::spawn_blocking(move || crate::mp4_metadata::read(&path))
         .await
         .map_err(MediaConnectorError::Blocking)?;
-    let (info, from_container) = match from_container {
-        Ok(Some(container)) => (probed_from_container(&container), true),
-        _ => (probe_video_info(input_path).await?, false),
+    let (info, from_container, single_h264_track) = match from_container {
+        Ok(Some(container)) => (
+            probed_from_container(&container),
+            true,
+            container.single_h264_track,
+        ),
+        _ => (probe_video_info(input_path).await?, false, false),
     };
-    video_metadata_from(info, from_container)
+    let mut metadata = video_metadata_from(info, from_container)?;
+    metadata.single_h264_track = single_h264_track;
+    Ok(metadata)
 }
 
 fn video_metadata_from(
@@ -4412,7 +4435,7 @@ fn video_metadata_from(
         total_frames: info.total_frames,
         container_frames: info.container_frames,
         from_container,
-        is_h264: info.is_h264,
+        single_h264_track: false,
     })
 }
 
@@ -4435,7 +4458,6 @@ fn probed_from_container(container: &crate::mp4_metadata::ContainerVideoInfo) ->
         source_fps: container.frames_per_second(),
         total_frames: frames,
         container_frames: frames,
-        is_h264: container.is_h264,
     }
 }
 
@@ -4470,7 +4492,7 @@ async fn probe_video_info(input_path: &Path) -> Result<ProbedVideoInfo, MediaCon
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,duration,duration_ts,time_base,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
+            "stream=width,height,duration,duration_ts,time_base,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
             "-of",
             "json",
         ],
@@ -4709,11 +4731,10 @@ fn parse_ffprobe_video_info(stdout: &[u8]) -> Result<ProbedVideoInfo, MediaConne
         .and_then(|stream| stream.get("nb_frames"))
         .and_then(json_uint::<usize>)
         .filter(|frames| *frames > 0);
-    let is_h264 = video_stream
-        .and_then(|stream| stream.get("codec_name"))
-        .and_then(serde_json::Value::as_str)
-        == Some("h264");
-    let frames_in = |duration: Option<f64>| frames_from_duration_fps(duration, source_fps);
+    let frames_in = |duration: Option<f64>| {
+        let frames = (duration? * source_fps?).round();
+        (frames.is_finite() && frames >= 1.0).then_some(frames as usize)
+    };
     let total_frames = nb_frames.or_else(|| frames_in(duration_seconds));
     // The engine's loader takes the container's duration before the stream's own.
     let container_frames = nb_frames.or_else(|| {
@@ -4731,7 +4752,6 @@ fn parse_ffprobe_video_info(stdout: &[u8]) -> Result<ProbedVideoInfo, MediaConne
         source_fps,
         total_frames,
         container_frames,
-        is_h264,
     })
 }
 

@@ -92,7 +92,7 @@ fn probe_report(path: &Path) -> ProbedVideoInfo {
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=codec_name,width,height,duration,duration_ts,time_base,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
+            "stream=width,height,duration,duration_ts,time_base,r_frame_rate,avg_frame_rate,nb_frames:format=duration",
             "-of",
             "json",
         ])
@@ -417,7 +417,6 @@ fn ffprobe_metadata_keeps_a_zero_size_as_unsized() {
         source_fps: Some(30.0),
         total_frames: Some(30),
         container_frames: Some(30),
-        is_h264: false,
     };
     for (width, height) in [(0, 48), (64, 0), (0, 0)] {
         let metadata =
@@ -462,7 +461,7 @@ fn ffprobe_metadata_prefers_short_video_stream_over_long_container() {
         total_frames: info.total_frames,
         container_frames: info.container_frames,
         from_container: false,
-        is_h264: info.is_h264,
+        single_h264_track: false,
     };
     assert_eq!(expected_sampled_frame_count(metadata, cfg), Some(4));
     assert_eq!(fps_filter_for_metadata(metadata, cfg), "fps=4.000000");
@@ -1450,10 +1449,10 @@ fn ffmpeg_decodes_carry_the_thread_budget_ahead_of_the_input() {
         total_frames: Some(60),
         container_frames: Some(60),
         from_container: true,
-        is_h264: true,
+        single_h264_track: true,
     };
     let hevc_small = VideoMetadata {
-        is_h264: false,
+        single_h264_track: false,
         ..h264_small
     };
     let selection = super::FrameSelection::new(30.0, 60, 60, vec![0, 59]);
@@ -1665,7 +1664,7 @@ fn decoder_threads_share_cpu_budget_across_active_decodes() {
         total_frames: Some(240),
         container_frames: Some(240),
         from_container: true,
-        is_h264: true,
+        single_h264_track: true,
     };
     assert_eq!(
         super::estimated_h264_decoded_pixels(Some(meta), None),
@@ -1679,7 +1678,7 @@ fn decoder_threads_share_cpu_budget_across_active_decodes() {
     assert_eq!(
         super::estimated_h264_decoded_pixels(
             Some(VideoMetadata {
-                is_h264: false,
+                single_h264_track: false,
                 ..meta
             }),
             None
@@ -1743,19 +1742,6 @@ fn decoder_threads_share_cpu_budget_across_active_decodes() {
         None
     );
     assert_eq!(super::estimated_h264_decoded_pixels(None, None), None);
-
-    let h264_json =
-        br#"{"streams":[{"codec_name":"h264","width":640,"height":360,"nb_frames":"60"}]}"#;
-    let hevc_json =
-        br#"{"streams":[{"codec_name":"hevc","width":640,"height":360,"nb_frames":"60"}]}"#;
-    let no_codec_json = br#"{"streams":[{"width":640,"height":360,"nb_frames":"60"}]}"#;
-    assert!(parse_ffprobe_video_info(h264_json).expect("h264").is_h264);
-    assert!(!parse_ffprobe_video_info(hevc_json).expect("hevc").is_h264);
-    assert!(
-        !parse_ffprobe_video_info(no_codec_json)
-            .expect("no codec")
-            .is_h264
-    );
 }
 
 #[tokio::test]

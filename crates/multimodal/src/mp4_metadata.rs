@@ -20,7 +20,7 @@ pub(crate) struct ContainerVideoInfo {
     pub(crate) frame_count: u64,
     pub(crate) movie_duration_ts: u64,
     pub(crate) movie_timescale: u32,
-    pub(crate) is_h264: bool,
+    pub(crate) single_h264_track: bool,
 }
 
 impl ContainerVideoInfo {
@@ -181,7 +181,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
     if !time_scale_kept(movie_timescale) {
         return None;
     }
-    for (kind, trak) in &top {
+    for (index, (kind, trak)) in top.iter().enumerate() {
         if kind != b"trak" {
             continue;
         }
@@ -226,6 +226,17 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
         if sample_count != count {
             return None;
         }
+        let has_other_video_track = top[index + 1..].iter().any(|(kind, trak)| {
+            if kind != b"trak" {
+                return false;
+            }
+            boxes(trak)
+                .and_then(|trak| child(&trak, *b"mdia"))
+                .and_then(boxes)
+                .and_then(|mdia| child(&mdia, *b"hdlr"))
+                .and_then(|hdlr| hdlr.get(8..12))
+                .is_none_or(|handler| handler == b"vide")
+        });
         let num = u64::from(timescale).checked_mul(count)?;
         let g = gcd(num, duration_ts);
         return Some(ContainerVideoInfo {
@@ -237,7 +248,7 @@ fn parse_moov(moov: &[u8]) -> Option<ContainerVideoInfo> {
             frame_count: count,
             movie_duration_ts,
             movie_timescale,
-            is_h264,
+            single_h264_track: is_h264 && !has_other_video_track,
         });
     }
     None
@@ -688,7 +699,7 @@ mod tests {
                 .expect("readable")
                 .expect("accepted");
             assert_eq!(
-                info.is_h264,
+                info.single_h264_track,
                 want,
                 "fourcc={}",
                 String::from_utf8_lossy(&fourcc)
