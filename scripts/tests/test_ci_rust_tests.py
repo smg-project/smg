@@ -747,6 +747,13 @@ class RunModeTests(unittest.TestCase):
                 *(f"test --no-fail-fast {line.replace(' :: ', ' -- ')}" for line in single),
             ],
         )
+        self.assertEqual(
+            calls.count(
+                "test --no-fail-fast -p kv-index --bench mooncake_numa_replay"
+                " -- --placement unpinned --self-test"
+            ),
+            1,
+        )
 
     def test_implicit_doctests_run_even_if_nextest_fails(self):
         for shard in ("tokenizer", "multimodal", "symphony", "engine"):

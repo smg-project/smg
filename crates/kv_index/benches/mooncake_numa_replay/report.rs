@@ -137,6 +137,27 @@ pub(super) fn format_summary(v: &ReportView<'_>) -> String {
     line
 }
 
+fn format_rate(rate: f64) -> String {
+    if !rate.is_finite() {
+        return format!("{rate}");
+    }
+    if rate == 0.0 {
+        return "0.00".to_owned();
+    }
+    let abs = rate.abs();
+    if abs >= 0.01 {
+        format!("{rate:.2}")
+    } else if abs >= 1e-12 {
+        let decimals = (-abs.log10().floor() as usize).saturating_add(2);
+        format!("{rate:.decimals$}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    } else {
+        format!("{rate:.3e}")
+    }
+}
+
 pub(super) fn format_result(v: &ReportView<'_>) -> Option<String> {
     let hwm = v.hwm_mib?;
     let mut line = String::with_capacity(320);
@@ -146,17 +167,17 @@ pub(super) fn format_result(v: &ReportView<'_>) -> Option<String> {
             (None, Some(a)) => ("mooncake_replay_apply_p99_us", a.p99, None),
             (None, None) => return None,
         };
+        let offered = format_rate(p.offered);
+        let achieved = format_rate(v.achieved);
         let _ = write!(
             line,
-            "RESULT metric={metric} value={val:.2} unit=us source={} shards={} lanes={} pin={} placement={} query_mode={} offered={:.0} achieved_block_ops_per_sec={:.0} generator_valid={} kept_up={} sustained={} issue_ms={:.2} drain_ms={:.2}",
+            "RESULT metric={metric} value={val:.2} unit=us source={} shards={} lanes={} pin={} placement={} query_mode={} offered={offered} achieved_block_ops_per_sec={achieved} generator_valid={} kept_up={} sustained={} issue_ms={:.2} drain_ms={:.2}",
             v.result_source,
             v.shards,
             v.lanes,
             v.all_pinned,
             v.placement,
             v.query_mode,
-            p.offered,
-            v.achieved,
             p.generator_valid,
             p.kept_up,
             p.sustained,
@@ -168,10 +189,10 @@ pub(super) fn format_result(v: &ReportView<'_>) -> Option<String> {
         }
         let _ = write!(line, " vm_hwm_mib={hwm:.1}");
     } else {
+        let achieved = format_rate(v.achieved);
         let _ = write!(
             line,
-            "RESULT metric=mooncake_replay_block_ops_per_sec value={:.0} unit=block_ops_per_sec source={} shards={} lanes={} pin={} placement={} query_mode={} offered=uncapped",
-            v.achieved,
+            "RESULT metric=mooncake_replay_block_ops_per_sec value={achieved} unit=block_ops_per_sec source={} shards={} lanes={} pin={} placement={} query_mode={} offered=uncapped",
             v.result_source,
             v.shards,
             v.lanes,
@@ -286,6 +307,51 @@ pub(super) fn self_test_report() -> Result<()> {
             && q_res.contains("lookup_p99_us=")
             && !q_res.contains("apply_p99_us"),
         "query-only output leaked apply metric: {q_sum} | {q_res}"
+    );
+    let pm_frac = compute_paced_metrics(1, 4_000_000_000, 4_000_000_000, 4_000_000_000);
+    ensure!(
+        pm_frac.generator_valid && pm_frac.kept_up && pm_frac.sustained,
+        "1-block 4s trial must sustain"
+    );
+    let frac_view = ReportView {
+        achieved: 0.25,
+        paced: Some(&pm_frac),
+        ..ev_view
+    };
+    let frac_res = format_result(&frac_view).context("missing fractional-rate RESULT")?;
+    ensure!(
+        frac_res.contains("offered=0.25 achieved_block_ops_per_sec=0.25")
+            && frac_res.contains("sustained=true"),
+        "fractional-rate paced RESULT lost precision: {frac_res}"
+    );
+    let pm_tiny = compute_paced_metrics(1, 1_000_000_000_000, 1_000_000_000_000, 1_000_000_000_000);
+    let tiny_view = ReportView {
+        achieved: 0.00025,
+        paced: Some(&pm_tiny),
+        ..ev_view
+    };
+    let tiny_res = format_result(&tiny_view).context("missing sub-0.01 RESULT")?;
+    ensure!(
+        tiny_res.contains("offered=0.001 achieved_block_ops_per_sec=0.00025"),
+        "sub-0.01 paced RESULT lost precision: {tiny_res}"
+    );
+    let uncapped_frac_view = ReportView {
+        achieved: 0.25,
+        paced: None,
+        ..ev_view
+    };
+    let uncapped_frac_res =
+        format_result(&uncapped_frac_view).context("missing uncapped fractional RESULT")?;
+    ensure!(
+        uncapped_frac_res
+            .contains("metric=mooncake_replay_block_ops_per_sec value=0.25 unit=block_ops_per_sec"),
+        "uncapped fractional RESULT lost precision: {uncapped_frac_res}"
+    );
+    ensure!(
+        format_rate(0.0) == "0.00"
+            && format_rate(-0.0) == "0.00"
+            && format_rate(1e-15) == "1.000e-15",
+        "unexpected boundary format_rate output"
     );
     Ok(())
 }
