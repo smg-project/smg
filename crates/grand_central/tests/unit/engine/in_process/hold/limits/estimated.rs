@@ -768,3 +768,253 @@ async fn a_put_out_requests_end_with_no_count_keeps_its_estimates_split() {
         drop((stays, holder_stay, out));
     }
 }
+
+#[tokio::test]
+async fn a_turn_across_a_lineage_break_or_added_budget_keeps_its_cached_estimate() {
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+
+    let (engine, ticket, fitted) = held_under_a_full_load_limit(&members, &entry);
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+    let mut added_input = limited_by(
+        holding(stock("round_robin"), 1, load_limits.clone(), 8),
+        &json!([{
+            "by": "admission",
+            "uncached_tokens_per_minute": 12_000,
+            "cached_tokens_per_minute": 12_000,
+            "input_tokens_per_minute": 12_000,
+            "mode": "enforce"
+        }]),
+    );
+    added_input.generation = 2;
+    engine.apply(validated(&added_input)).expect("gen 2");
+    let mut placed = engine
+        .place(&stating(-100, Some(ticket), &members, &entry))
+        .expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(1_000));
+    stand(engine, whole + 3_096.0, 1_000.0);
+
+    for fail_end in [false, true] {
+        let with_output = json!([{
+            "by": "admission",
+            "output_tokens_per_minute": 12_000,
+            "uncached_tokens_per_minute": 12_000,
+            "cached_tokens_per_minute": 12_000,
+            "mode": "enforce"
+        }]);
+        let doc1 = limited_by(
+            holding(stock("cache_aware"), 1, load_limits.clone(), 8),
+            &with_output,
+        );
+        let engine = lent(&doc1);
+        let mut warm = engine
+            .place(&stating(0, None, &members, &entry))
+            .expect("warm");
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        let mut fitted = Vec::new();
+        for worker in members.workers().iter() {
+            let admits = |candidate: &dyn Worker| candidate.url() == worker.url();
+            let bare = PlaceRequest {
+                admits: Some(&admits),
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            };
+            for _ in 0..2 {
+                fitted.push(engine.place(&bare).expect("room").kept());
+            }
+        }
+        let Err(Unplaced::Held(ticket)) = engine
+            .place(&stating(-100, None, &members, &entry))
+            .map(|_| ())
+        else {
+            panic!("the load limit is full");
+        };
+        drop(fitted);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+        let mut doc2 = limited_by(
+            holding(stock("round_robin"), 1, load_limits.clone(), 8),
+            &json!([{
+                "by": "admission",
+                "output_tokens_per_minute": 12_000,
+                "mode": "enforce"
+            }]),
+        );
+        doc2.generation = 2;
+        engine.apply(validated(&doc2)).expect("gen 2");
+        let mut doc3 = limited_by(
+            holding(stock("round_robin"), 1, load_limits.clone(), 8),
+            &with_output,
+        );
+        doc3.generation = 3;
+        engine.apply(validated(&doc3)).expect("gen 3");
+
+        let mut placed = engine
+            .place(&stating(-100, Some(ticket), &members, &entry))
+            .expect("its turn came");
+        let before = inputs(engine);
+        placed.sent(Side::Single);
+        if fail_end {
+            placed.ended(
+                Side::Single,
+                Outcome::reported(502, TransportClass::ServerError),
+            );
+            let after = inputs(engine);
+            let moved = after[0] - before[0];
+            assert!(
+                (whole - SLACK..=whole).contains(&moved),
+                "failed end must move cached estimate to uncached even without refund lineage: before {before:?}, after {after:?}"
+            );
+            assert!(
+                after[1] <= before[1] + 1.0,
+                "cached budget must not grow on failed end: before {before:?}, after {after:?}"
+            );
+        } else {
+            placed.ended(Side::Single, good(1_000));
+            let after = inputs(engine);
+            let added = after[0] - before[0];
+            assert!(
+                (3_096.0 - SLACK..=3_096.0).contains(&added),
+                "good end must charge 3,096 uncached overrun even without refund lineage: before {before:?}, after {after:?}"
+            );
+            assert!(
+                after[1] <= before[1] + 1.0,
+                "cached budget must not be charged +1,000: before {before:?}, after {after:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_put_out_estimated_request_across_a_spec_push_preserves_its_split_until_untrued() {
+    #[derive(Clone, Copy)]
+    enum Order {
+        PushThenPutOutThenEnd,
+        PutOutThenPushThenEnd,
+        EndFailedThenPushThenPutOut,
+    }
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens = prompt(0);
+    let entry = Entry::of(&tokens);
+    let whole = f64::from(PROMPT);
+    let load_limits =
+        json!({ "single": [{ "limit": 1.5, "metrics": [{ "name": "sent.requests" }] }] });
+
+    for order in [
+        Order::PushThenPutOutThenEnd,
+        Order::PutOutThenPushThenEnd,
+        Order::EndFailedThenPushThenPutOut,
+    ] {
+        let document = putting_out(holding(stock("cache_aware"), 1, load_limits.clone(), 8));
+        let engine = lent(&limited_by(document, &by_kind(12_000)));
+        let mut warm = engine
+            .place(&stating(0, None, &members, &entry))
+            .expect("warm");
+        let holder = Arc::clone(&warm.worker);
+        warm.sent(Side::Single);
+        warm.ended(Side::Single, good(0));
+        drop(warm);
+        stand(engine, whole, 0.0);
+
+        let other = |worker: &dyn Worker| worker.url() != holder.url();
+        let bare = |priority: i32, ticket: Option<Ticket>| {
+            let request = PlaceRequest {
+                admits: if priority == -100 { Some(&other) } else { None },
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            };
+            engine.preemptible(|| engine.place(&request))
+        };
+        let stating_req = |ticket: Option<Ticket>| {
+            let request = stating(-100, ticket, &members, &entry);
+            engine.preemptible(|| engine.place(&request))
+        };
+        let stays = [0, 1].map(|_| {
+            let (placed, wait) = bare(-100, None);
+            (placed.expect("room on other"), wait)
+        });
+        let on_holder = |worker: &dyn Worker| worker.url() == holder.url();
+        let holder_stay = engine
+            .place(&PlaceRequest {
+                admits: Some(&on_holder),
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .expect("first slot on holder");
+        let (out, out_wait) = stating_req(None);
+        let mut out = out.expect("room");
+        assert!(Arc::ptr_eq(&out.worker, &holder));
+        let out_wait = out_wait.expect("listed");
+        stand(engine, whole, whole);
+        out.sent(Side::Single);
+        let (arrival, _) = bare(-5, None);
+        let Err(Unplaced::Held(arrived)) = arrival.map(|_| ()) else {
+            panic!("arrival takes a ticket");
+        };
+        assert!(!out_wait.first_byte(), "an arrival put it out first");
+
+        let push_gen2 = || {
+            let mut next = limited_by(
+                putting_out(holding(stock("round_robin"), 1, load_limits.clone(), 8)),
+                &by_kind(12_000),
+            );
+            next.generation = 2;
+            engine.apply(validated(&next)).expect("gen 2");
+        };
+        let fail = || Outcome::reported(502, TransportClass::ServerError);
+
+        let back = match order {
+            Order::PushThenPutOutThenEnd => {
+                push_gen2();
+                let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+                    panic!("put back");
+                };
+                out.ended(Side::Single, fail());
+                back
+            }
+            Order::PutOutThenPushThenEnd => {
+                let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+                    panic!("put back");
+                };
+                push_gen2();
+                out.ended(Side::Single, fail());
+                back
+            }
+            Order::EndFailedThenPushThenPutOut => {
+                out.ended(Side::Single, fail());
+                stand(engine, 2.0 * whole, 0.0);
+                push_gen2();
+                let Some(Unplaced::Held(back)) = put_out(&out_wait) else {
+                    panic!("put back");
+                };
+                back
+            }
+        };
+
+        let turn = engine.turn(back);
+        drop((out_wait, stays, holder_stay));
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(arrived).await, Turn::Now);
+        let (arrival, _) = bare(-5, Some(arrived));
+        drop(arrival.expect("arrival's turn"));
+        engine.sweep(Instant::now());
+        assert_eq!(turn.await, Turn::Now);
+
+        let (again, _) = stating_req(Some(back));
+        let mut again = again.expect("back's turn");
+        again.sent(Side::Single);
+        again.ended(Side::Single, good(PROMPT));
+        stand(engine, whole, whole);
+        drop(out);
+    }
+}

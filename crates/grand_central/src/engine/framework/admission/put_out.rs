@@ -226,6 +226,7 @@ const UNASKED: u8 = 0;
 const ASKED: u8 = 1;
 const TRUED: u8 = 2;
 const UNCOUNTED: u8 = 3;
+const UNTRUED: u8 = 4;
 
 impl Listed {
     pub(crate) const fn pools(&self) -> u8 {
@@ -286,13 +287,14 @@ impl Listed {
 
     /// `None` where a good end of the run that was put out trued the charge up first; else the
     /// tokens the ticket keeps as charged as cached.
-    pub(crate) fn asks(&self) -> Option<u32> {
+    pub(crate) fn asks(&self, carried: u32) -> Option<u32> {
         let first = self
             .charge
             .compare_exchange(UNASKED, ASKED, AcqRel, Acquire);
         match first {
-            Ok(_) | Err(ASKED) => Some(0),
+            Ok(_) | Err(ASKED) => Some(carried),
             Err(TRUED) => None,
+            Err(UNTRUED) => Some(0),
             Err(_) => Some(self.estimated.load(Relaxed)),
         }
     }
@@ -302,6 +304,13 @@ impl Listed {
             .charge
             .compare_exchange(UNASKED, TRUED, AcqRel, Acquire);
         first.map_or_else(|stood| stood == TRUED, |_| true)
+    }
+
+    pub(crate) fn untrued(&self) -> bool {
+        let first = self
+            .charge
+            .compare_exchange(UNASKED, UNTRUED, AcqRel, Acquire);
+        first.map_or_else(|stood| stood == UNTRUED, |_| true)
     }
 
     /// The part is written ahead of the word: a filing that reads the word reads the part. `false`

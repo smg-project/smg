@@ -37,6 +37,7 @@ impl InProcess {
         request: &PlaceRequest<'a>,
         profile: &[u8],
     ) -> Result<Placement<'a>, Unplaced> {
+        let _charged = super::super::tickets::scope_charged();
         let (one, pair) = match request.lists {
             WorkerLists::None => (None, None),
             WorkerLists::Single(list) => (Some(list), None),

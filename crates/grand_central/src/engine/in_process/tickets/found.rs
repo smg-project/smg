@@ -24,15 +24,22 @@ thread_local! {
     static CHARGED: Cell<Option<(u64, u64, Charged)>> = const { Cell::new(None) };
 }
 
+pub(in crate::engine::in_process) struct ChargedScope(Option<(u64, u64, Charged)>);
+impl Drop for ChargedScope {
+    fn drop(&mut self) {
+        CHARGED.set(self.0);
+    }
+}
+pub(in crate::engine::in_process) fn scope_charged() -> ChargedScope {
+    ChargedScope(CHARGED.replace(None))
+}
 pub(in crate::engine::in_process) fn note_charged(under: u64, seed: u64, word: Charged) {
     CHARGED.set(word.any().then_some((under, seed, word)));
 }
-
-pub(in crate::engine::in_process) fn take_charged(under: u64, seed: u64) -> Charged {
-    CHARGED
-        .take()
-        .filter(|&(u, s, _)| u == under && s == seed)
-        .map_or(Charged::NONE, |(_, _, w)| w)
+pub(in crate::engine::in_process) fn take_charged(seed: u64) -> Option<(u64, Charged)> {
+    let (u, _, w) = CHARGED.get().filter(|&(_, s, _)| s == seed)?;
+    CHARGED.set(None);
+    Some((u, w))
 }
 
 pub(super) fn keep(gateway: GatewayId, id: u64, found: Option<(u64, u64, Charged)>) {
@@ -46,16 +53,20 @@ pub(super) fn keep(gateway: GatewayId, id: u64, found: Option<(u64, u64, Charged
     FOUND.set(found);
 }
 
-pub(super) fn filed_under(asked: &super::Asked<'_>, number: u64) -> (u64, Charged) {
-    let fresh = take_charged(number, asked.seed);
+pub(super) fn filed_under(
+    gateway: GatewayId,
+    stated: Option<u64>,
+    number: u64,
+    minted_under: u64,
+) -> (u64, Option<Charged>) {
     match FOUND
         .get()
-        .filter(|found| found.gateway == asked.gateway && Some(found.id) == asked.ticket)
+        .filter(|found| found.gateway == gateway && Some(found.id) == stated)
     {
-        Some(found) if (found.under, found.filed_under) != (number, asked.minted_under) => {
-            (UNCHARGED, Charged::NONE)
+        Some(found) if (found.under, found.filed_under) != (number, minted_under) => {
+            (UNCHARGED, Some(Charged::NONE))
         }
-        Some(found) => (asked.minted_under, found.charged),
-        None => (asked.minted_under, fresh),
+        Some(found) => (minted_under, Some(found.charged)),
+        None => (minted_under, None),
     }
 }

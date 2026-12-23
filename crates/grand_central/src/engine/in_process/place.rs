@@ -872,6 +872,7 @@ fn placed_under<'a>(
     own: Loaded<'static, '_>,
     request: &PlaceRequest<'a>,
 ) -> Result<Placement<'a>, Unplaced> {
+    let _charged = super::tickets::scope_charged();
     if own.cuts_bands() && request.made.get().is_none() {
         std::hint::cold_path();
         return placed_cut(own, request);

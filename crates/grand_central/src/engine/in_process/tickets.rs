@@ -21,8 +21,9 @@ use tracing::info;
 
 pub(super) use self::{
     charged_here::{clear_taken_cached, pop_taken, push_taken},
-    found::{note_charged, take_charged},
+    found::{note_charged, scope_charged, take_charged},
 };
+pub(crate) type TurnWord = (u64, u32, Charged);
 /// Ticket removed by [`Tickets::admit_with_aged`]: optional booked-turn `(model, aged)`, ID, and `Paid` record.
 pub(crate) type TakenTicket = (Option<(Arc<str>, bool)>, u64, Paid);
 use self::{
@@ -1036,7 +1037,7 @@ impl Ticket {
                 waited: self.waited(until),
                 held_tokens: self.held_tokens,
                 under: Some(self.under),
-                charged: self.charged,
+                charged: self.charged.holding(self.charged_cached),
             };
             room.took_turn(self.part, self.pools, self.stated, carried);
         }
@@ -2567,29 +2568,30 @@ impl Tickets {
                 (admission, model)
             });
             let (under, filed_under, charged_cached, charged, held_tokens, starved) =
-                match paid.take() {
-                    None => {
+                paid.take().map_or_else(
+                    || {
                         let under = rooms.number();
-                        let (word, c) = found::filed_under(asked, under);
+                        let (gateway, stated) = (asked.gateway, asked.ticket);
+                        let (word, c) =
+                            found::filed_under(gateway, stated, under, asked.minted_under);
+                        let c = c.unwrap_or_else(|| match take_charged(asked.seed) {
+                            Some((u, w)) if u == under => w,
+                            _ => Charged::NONE,
+                        });
                         (under, word, c.cached(), c, asked.held_tokens, false)
-                    }
-                    Some(paid) => {
-                        let c = paid.charged_for(asked.admission);
-                        let cached = if *paid.admission == *asked.admission {
-                            paid.cached
-                        } else {
-                            0
-                        };
+                    },
+                    |paid| {
+                        let same = *paid.admission == *asked.admission;
                         (
                             paid.under,
                             paid.filed_under,
-                            cached,
-                            c,
+                            if same { paid.cached } else { 0 },
+                            paid.charged_for(asked.admission),
                             paid.held_tokens,
                             paid.starved(),
                         )
-                    }
-                };
+                    },
+                );
             let held = file
                 .held
                 .entry(Arc::clone(&admission))
@@ -2918,6 +2920,7 @@ impl Tickets {
             };
             ticket.under = charged_under;
             ticket.charged = back.carried.charged;
+            ticket.charged_cached = back.carried.charged.cached();
             if in_force < file.under {
                 return;
             }
@@ -3087,26 +3090,22 @@ impl Tickets {
         self.turned_under(id, model, pools).is_some()
     }
 
-    /// The number of the spec that charged the request.
+    /// The number of the spec that charged the request. After a spec change the end only charges
+    /// use beyond the request's size and gives nothing back: a limit may have started to count
+    /// tokens since the charge.
     pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
         self.turned_charged(id, "", model, pools).map(|(u, ..)| u)
     }
 
-    pub(crate) fn turned_charged(
-        &self,
-        id: u64,
-        adm: &str,
-        model: &str,
-        pools: u8,
-    ) -> Option<(u64, u32, Charged)> {
+    pub(crate) fn turned_charged(&self, id: u64, a: &str, model: &str, p: u8) -> Option<TurnWord> {
         let file = self.file.lock();
         let Some(ticket) = file.tickets.get(&id) else {
-            return file.charged_here.turned_charged(id, adm, model, pools);
+            return file.charged_here.turned_charged(id, a, model, p);
         };
         let own = matches!(ticket.stands, Stands::Turned(..))
             && *ticket.model == *model
-            && ticket.pools == pools;
-        own.then(|| (ticket.under, ticket.charged_cached, ticket.charged_for(adm)))
+            && ticket.pools == p;
+        own.then(|| (ticket.under, ticket.charged_cached, ticket.charged_for(a)))
     }
 
     pub(crate) fn charged_cached(&self, id: u64, cached: u32) {

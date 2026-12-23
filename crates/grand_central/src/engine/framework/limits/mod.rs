@@ -57,6 +57,13 @@ pub(crate) const AMOUNTS: [LimitAmount; 6] = [
 
 const INPUT_PARTS: [LimitAmount; 2] = [LimitAmount::UncachedTokens, LimitAmount::CachedTokens];
 
+pub(super) const REFUNDABLE: [LimitAmount; 4] = [
+    LimitAmount::Tokens,
+    LimitAmount::UncachedTokens,
+    LimitAmount::CachedTokens,
+    LimitAmount::InputTokens,
+];
+
 const PLAIN: usize = 2;
 
 const EVERY: usize = AMOUNTS.len();
@@ -608,8 +615,8 @@ pub(crate) struct Limit {
     burst_s: u32,
     follows: bool,
     state: OnceLock<Arc<State>>,
-    /// Earliest applied spec number from which this limit continuously carried every refundable amount.
-    carried_since: AtomicU64,
+    /// Earliest applied spec number from which this limit continuously carried each refundable amount.
+    carried_since: [AtomicU64; REFUNDABLE.len()],
     latched: AtomicU8,
     said: AtomicU8,
 }
@@ -631,7 +638,7 @@ impl Limit {
             burst_s: AdmissionRateLimit::MOST_BURST_SECONDS,
             follows: false,
             state: OnceLock::new(),
-            carried_since: AtomicU64::new(u64::MAX),
+            carried_since: array::from_fn(|_| AtomicU64::new(u64::MAX)),
             latched: AtomicU8::new(0),
             said: AtomicU8::new(0),
         }
@@ -772,24 +779,15 @@ impl Limit {
             .get_or_init(|| Arc::new(State::new(self.by, self.by_kind)))
     }
 
-    fn refundable_mask(&self) -> u8 {
-        let s = self.budget.states();
-        [1, 3, 4, 5]
-            .into_iter()
-            .fold(0, |m, i| (m << 1) | u8::from(s[i]))
-    }
-
     pub(crate) fn held_under(&self, n: u64) {
-        let since = if self.refundable_mask() != 0 {
-            n
-        } else {
-            u64::MAX
-        };
-        self.carried_since.store(since, Relaxed);
+        let s = self.budget.states();
+        for (slot, amount) in self.carried_since.iter().zip(REFUNDABLE) {
+            slot.store(if s[amount as usize] { n } else { u64::MAX }, Relaxed);
+        }
     }
 
-    pub(crate) fn carried_since(&self) -> u64 {
-        self.carried_since.load(Relaxed)
+    pub(crate) fn carried_since(&self) -> [u64; REFUNDABLE.len()] {
+        self.carried_since.each_ref().map(|slot| slot.load(Relaxed))
     }
 
     /// Call ahead of this limit's first charge; the engine settles `standing` ahead of the swap so
@@ -797,11 +795,12 @@ impl Limit {
     pub(crate) fn succeed(&self, standing: &Self) {
         if self.by == standing.by && self.by_kind == standing.by_kind {
             let _ = self.state.set(Arc::clone(standing.state()));
-            let own = self.refundable_mask();
-            if own != 0 && own & !standing.refundable_mask() == 0 {
-                let since = standing.carried_since.load(Relaxed);
-                if since != u64::MAX {
-                    self.carried_since.store(since, Relaxed);
+            if Arc::ptr_eq(self.state(), standing.state()) {
+                let (s, prev) = (self.budget.states(), standing.carried_since());
+                for ((slot, since), amount) in self.carried_since.iter().zip(prev).zip(REFUNDABLE) {
+                    if s[amount as usize] && since != u64::MAX {
+                        slot.store(since, Relaxed);
+                    }
                 }
             }
         }
@@ -1362,7 +1361,8 @@ const LIMIT_BITS: usize = 4;
 
 const LIMITS: u8 = (1 << LIMIT_BITS) - 1;
 
-// A word packs four limit bits in `marks`, four refund bits and four admission bits in `admission`.
+// A word names a list's limits in those bits and its admission's place in one byte; a bound raised
+// past either fails to build here.
 const _: () = assert!(MAX_ADMISSION_LIMITS <= LIMIT_BITS);
 const _: () = assert!(MAX_ADMISSIONS <= 1 << LIMIT_BITS);
 

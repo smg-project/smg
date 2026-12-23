@@ -17,7 +17,7 @@ use super::{
     overlap, put_out,
     request::{would_refuse_into, Ticket},
     single,
-    tickets::{self, Asked, Rooms, Tickets},
+    tickets::{self, Asked, Tickets},
     with_shadow::Beside,
     Loaded, PoolMembers,
 };
@@ -597,8 +597,7 @@ fn step_as<'m>(
         return passed(load_limits, facts, true, booked, None);
     }
     if ticket.is_none() && load_limits.hold().entries.banded() {
-        let under = Rooms::number(own.document);
-        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts, under);
+        let (booked, fits) = by_band(load_limits, part, booked_on, keeps, facts);
         if fits {
             let booked = booked.then_some((part, booked_on));
             return passed(load_limits, facts, true, booked, None);
@@ -631,11 +630,10 @@ fn by_band(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
-    under: u64,
 ) -> (bool, bool) {
     let entries = &load_limits.hold().entries;
     if entries.puts_out() {
-        return under_right(load_limits, part, pools, keeps, facts, under);
+        return under_right(load_limits, part, pools, keeps, facts);
     }
     let level = entries.lowered_level(facts.priority);
     by_level(load_limits, keeps, level)
@@ -655,25 +653,24 @@ fn under_right(
     pools: u8,
     keeps: bool,
     facts: &RequestFacts<'_>,
-    under: u64,
 ) -> (bool, bool) {
     let band = facts.priority;
     let level = load_limits.hold().entries.level_of(band);
     let judged = by_level(load_limits, keeps, level);
     if judged.0 && load_limits.prices_sends() {
-        put_out::offer(load_limits, part, pools, band, unheld(facts, under));
+        put_out::offer(load_limits, part, pools, band, unheld(facts));
     }
     judged
 }
 
-fn unheld(facts: &RequestFacts<'_>, under: u64) -> Carried {
-    let charged = tickets::take_charged(under, facts.seed);
+fn unheld(facts: &RequestFacts<'_>) -> Carried {
+    let taken = tickets::take_charged(facts.seed);
     Carried {
         seed: facts.seed,
         waited: Duration::ZERO,
         held_tokens: facts.held_tokens,
-        under: charged.any().then_some(under),
-        charged,
+        under: taken.map(|(u, _)| u),
+        charged: taken.map_or(Charged::NONE, |(_, c)| c),
     }
 }
 
@@ -827,9 +824,8 @@ fn filed<'m>(
             listable,
         } => {
             if booked.is_some() && room.hold().entries.puts_out() {
-                let under = Rooms::number(own.document);
                 let carried = taken_paid.as_ref().map_or_else(
-                    || unheld(facts, under),
+                    || unheld(facts),
                     |(_, p)| p.carried(facts.seed, load_limits.name(), now),
                 );
                 offered(room, listable, (part, booked_on), facts.priority, carried);
@@ -1034,6 +1030,17 @@ fn charge_inside(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn ticket_keeps(own: Loaded<'_, '_>, step: &Step<'_>, word: Charged) {
+    if let Step::Answer(Decision::Queue(queue)) = step {
+        let cached = word.cached();
+        if cached != 0 {
+            own.tickets.charged_cached(queue.ticket, cached);
+        }
+    }
+}
+
 struct Owing<'o, 'd> {
     owed: &'o admitted::Owed<'d>,
     word: Cell<Charged>,
@@ -1093,7 +1100,7 @@ fn owing_step<'m>(
         let stated = facts.prompt_size();
         load_limits.left(stated, share.map_or(0, |share| share.held_of(stated)))
     });
-    step_as(
+    let step = step_as(
         own,
         load_limits,
         facts,
@@ -1103,7 +1110,9 @@ fn owing_step<'m>(
         now,
         keeps,
         left,
-    )
+    );
+    ticket_keeps(own, &step, owing.word.get());
+    step
 }
 
 #[cold]

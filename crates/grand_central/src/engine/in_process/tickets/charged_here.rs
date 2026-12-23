@@ -6,7 +6,7 @@ use rustc_hash::FxHashMap;
 use super::Stands;
 use super::{
     Asked, Carried, Counts, GatewayId, Room, Rooms, SpareWaiters, Ticket, TicketEnd, Tickets,
-    DISPATCH_TTL,
+    TurnWord, DISPATCH_TTL,
 };
 use crate::engine::framework::limits::Charged;
 
@@ -57,12 +57,7 @@ impl Paid {
         }
     }
 
-    pub(in crate::engine::in_process) fn carried(
-        &self,
-        seed: u64,
-        adm: &str,
-        now: Instant,
-    ) -> Carried {
+    pub(crate) fn carried(&self, seed: u64, adm: &str, now: Instant) -> Carried {
         let waited = self
             .turned
             .unwrap_or(now)
@@ -72,7 +67,7 @@ impl Paid {
             waited,
             held_tokens: self.held_tokens,
             under: Some(self.under),
-            charged: self.charged_for(adm),
+            charged: self.charged_for(adm).holding(self.cached),
         }
     }
 
@@ -260,16 +255,10 @@ impl ChargedHere {
         None
     }
 
-    pub(super) fn turned_charged(
-        &self,
-        id: u64,
-        adm: &str,
-        model: &str,
-        pools: u8,
-    ) -> Option<(u64, u32, Charged)> {
-        let p = self.0.get(&id)?;
-        (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", model, pools))
-            .then(|| (p.under, p.cached, p.charged_for(adm)))
+    pub(super) fn turned_charged(&self, id: u64, a: &str, model: &str, p: u8) -> Option<TurnWord> {
+        let paid = self.0.get(&id)?;
+        (paid.turned.is_some() && paid.is_of(GatewayId::LOCAL, "", model, p))
+            .then(|| (paid.under, paid.cached, paid.charged_for(a)))
     }
 
     pub(super) fn take_cached(&mut self, id: u64) -> Option<u32> {

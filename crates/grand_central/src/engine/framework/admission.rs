@@ -3926,10 +3926,8 @@ impl Admitted {
     }
 
     pub(crate) fn held_under(&self, number: u64) {
-        for limited in &self.limited {
-            for limit in &limited.limits {
-                limit.held_under(number);
-            }
+        for l in &self.limited {
+            l.limits.iter().for_each(|l| l.held_under(number));
         }
     }
 

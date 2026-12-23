@@ -566,11 +566,15 @@ fn charge_at(
             let (tickets, model) = (&own.tickets, facts.model);
             let (u, f, c) = tickets.own_under(id, asker.gateway, named, model, pools)?;
             // No refund under a later term: a copy may have replaced the counters that charged it.
-            let prev = (f == asker.minted_under).then_some(c);
-            Some((u, prev.unwrap_or(Charged::NONE)))
+            let prev = if f == asker.minted_under {
+                c
+            } else {
+                Charged::NONE
+            };
+            Some((u, prev))
         }),
         None => late.and_then(Made::ticket).and_then(|t| {
-            let (.., n) = admitted.limited_of(at)?;
+            let n = admitted.limited_of(at)?.2;
             let (u, _, c) = own.tickets.turned_charged(t.id, n, facts.model, pools)?;
             Some((u, c))
         }),
@@ -601,16 +605,11 @@ fn charge_at(
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
 /// takes no word, so the request is charged what the trued-up run used.
-fn turned(
-    (under, prev): (u64, Charged),
-    list: &[Limit],
-    place: usize,
-    (tenant, tokens): (u64, u32),
-) -> Charged {
-    if under == TRUED_UP {
+fn turned(prev: (u64, Charged), list: &[Limit], place: usize, ask: (u64, u32)) -> Charged {
+    if prev.0 == TRUED_UP {
         return Charged::NONE;
     }
-    Charged::turned(list, place, under, prev, tenant, tokens)
+    Charged::turned(list, place, prev.0, prev.1, ask.0, ask.1)
 }
 
 pub(super) enum Looked<'d> {
@@ -668,16 +667,11 @@ pub(super) fn charge_looking<'d>(
     // profile, and the part still stands in the cached budget.
     let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
     let turn = turn.and_then(|(place, ticket)| {
-        let (.., named) = admitted.limited_of(at)?;
+        let n = admitted.limited_of(at)?.2;
         let (u, cached, prev) = own
             .tickets
-            .turned_charged(ticket.id, named, facts.model, pools)?;
-        let word = turned((u, prev), list, place, (tenant, body_tokens));
-        Some(if word.gives_any() {
-            word.holding(cached)
-        } else {
-            word
-        })
+            .turned_charged(ticket.id, n, facts.model, pools)?;
+        Some(turned((u, prev), list, place, (tenant, body_tokens)).holding(cached))
     });
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
@@ -720,8 +714,8 @@ pub(super) fn charge_owed(
     match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros, told) {
         Ok(charged) => {
             let (list, tokens) = (owed.list, owed.body_tokens);
-            let word = Charged::first(list, owed.place, charged, owed.tenant, tokens)
-                .holding(held.cached());
+            let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
+            let word = word.holding(held.cached());
             tickets::note_charged(Rooms::number(own.document), facts.seed, word);
             Ok(word)
         }

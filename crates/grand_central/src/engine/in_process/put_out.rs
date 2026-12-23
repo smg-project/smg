@@ -582,19 +582,29 @@ impl Drop for Preemptible {
 #[cold]
 #[inline(never)]
 fn ends_untrued(admitted: &Admitted, held: &HeldDecision<'_>, said: Said, listed: &Listed) -> bool {
+    let drop_only = |ok: bool| {
+        if !ok {
+            if let Some(k) = lease_events::key(held.decision, held.lease) {
+                let _ = admitted.given_up_under(k);
+            }
+        }
+        !ok
+    };
     let Said::Completed(outcome) = said else {
+        drop_only(listed.untrued());
         return true;
     };
     if outcome.class != TransportClass::Ok {
+        drop_only(listed.untrued());
         return true;
     }
     let Some(cached) = admitted.kept_cached(held) else {
         return false;
     };
     if outcome.tokens_in == 0 && outcome.tokens_out == 0 {
-        return !listed.uncounted(cached);
+        return drop_only(listed.uncounted(cached));
     }
-    !listed.trues()
+    drop_only(listed.trues())
 }
 
 fn ended_side(pair: bool, said: Said) -> (u8, Option<Side>) {
@@ -716,9 +726,8 @@ impl InProcess {
                     id,
                     max_wait_micros,
                 } => {
-                    match listed.asks() {
+                    match listed.asks(listed.carried().charged.cached()) {
                         None => self.tickets.trued(id),
-                        Some(0) => {}
                         Some(cached) => self.tickets.charged_cached(id, cached),
                     }
                     Some((id, max_wait_micros))

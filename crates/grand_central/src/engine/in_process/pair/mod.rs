@@ -17,7 +17,7 @@ use super::{
     document::PairBeside,
     hold::{self, Step},
     made::{AskFlags, Made},
-    overlap, signals, single, InProcess, Loaded, PoolMembers,
+    overlap, signals, single, tickets, InProcess, Loaded, PoolMembers,
 };
 pub(super) use crate::engine::framework::undecided;
 use crate::{
@@ -451,6 +451,7 @@ impl<'a> PairLists<'a> {
         request: &mut Request<'_>,
         held: Option<&Target>,
     ) -> Decision {
+        let _charged = tickets::scope_charged();
         let document = engine.in_force();
         let engine = engine.under(&document);
         if engine.cuts_bands() {

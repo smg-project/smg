@@ -447,11 +447,11 @@ fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
     }
     gen2[0].succeed(&gen1[0]);
     let _other = charged(&gen2, NOBODY, 100, MINUTE);
-    assert_eq!(gen2[0].carried_since(), 1);
-    assert_eq!(gen2[1].carried_since(), 2);
+    assert_eq!(gen2[0].carried_since()[0], 1);
+    assert_eq!(gen2[1].carried_since()[0], 2);
 
     let word = Charged::turned(&gen2, 0, 1, first, NOBODY, 100);
-    assert!(word.gives_any());
+    assert_eq!(word.made(), Again::Sized);
     true_up(&gen2, word, 30, 10, || MINUTE);
     assert_eq!(gen2[0].spent(NOBODY), Some(140.0));
     assert_eq!(gen2[1].spent(NOBODY), Some(100.0));
@@ -462,10 +462,109 @@ fn a_carried_over_limit_tracks_continuity_and_settles_per_limit() {
     let dropped = Limit::new(RateLimitBy::Admission, Some(60), None, 1.0).enforcing(true);
     dropped.held_under(3);
     dropped.succeed(&gen2[0]);
-    assert_eq!(dropped.carried_since(), u64::MAX);
-    let readded = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);
-    readded.held_under(4);
-    readded.succeed(&dropped);
-    assert_eq!(readded.carried_since(), 4);
-    assert!(!Charged::turned(&[readded], 0, 1, first, NOBODY, 100).gives_any());
+    assert_eq!(dropped.carried_since()[0], u64::MAX);
+    let added_back = Limit::new(RateLimitBy::Admission, None, Some(1_000), 1.0).enforcing(true);
+    added_back.held_under(4);
+    added_back.succeed(&dropped);
+    assert_eq!(added_back.carried_since()[0], 4);
+    assert_eq!(
+        Charged::turned(&[added_back], 0, 1, first, NOBODY, 100).made(),
+        Again::Taking
+    );
+}
+
+#[test]
+fn adding_a_token_budget_tracks_continuity_per_amount_and_requires_shared_state() {
+    let gen1 = [Limit::new(RateLimitBy::Admission, None, None, 1.0)
+        .with_kinds([None, Some(1_000), Some(1_000), None], 1.0)
+        .enforcing(true)];
+    gen1[0].held_under(1);
+    let charge_est = |limits: &[Limit]| {
+        let held = Held::of(100, 80);
+        let passed =
+            judge_estimated(limits, NOBODY, held, MINUTE, |_| ()).expect("limits have room");
+        Charged::first(limits, 0, passed, NOBODY, 100).holding(held.cached())
+    };
+    let first1 = charge_est(&gen1);
+    let first2 = charge_est(&gen1);
+    gen1[0].settle(MINUTE + 1);
+
+    let gen2 = [Limit::new(RateLimitBy::Admission, None, None, 1.0)
+        .with_kinds([None, Some(1_000), Some(1_000), Some(1_000)], 1.0)
+        .enforcing(true)];
+    gen2[0].held_under(2);
+    gen2[0].succeed(&gen1[0]);
+    let _other = charged(&gen2, NOBODY, 500, MINUTE + 1);
+
+    let word1 = Charged::turned(&gen2, 0, 1, first1, NOBODY, 100).holding(80);
+    super::super::true_up(
+        &gen2,
+        true,
+        word1,
+        EndCounts {
+            tokens_in: 100,
+            tokens_out: 0,
+            tokens_cached: 0,
+        },
+        || MINUTE + 1,
+    );
+    let spent = |amount| gen2[0].spent_of(NOBODY, amount).expect("kind counter");
+    assert!(
+        (619.0..=621.0).contains(&spent(LimitAmount::UncachedTokens)),
+        "uncached should debit +80 from 540, got {}",
+        spent(LimitAmount::UncachedTokens)
+    );
+    assert!(
+        (79.0..=81.0).contains(&spent(LimitAmount::CachedTokens)),
+        "cached should refund -80 from 160, got {}",
+        spent(LimitAmount::CachedTokens)
+    );
+    assert!(
+        (499.0..=501.0).contains(&spent(LimitAmount::InputTokens)),
+        "input should stay at 500, got {}",
+        spent(LimitAmount::InputTokens)
+    );
+
+    let word2 = Charged::turned(&gen2, 0, 1, first2, NOBODY, 100).holding(80);
+    super::super::true_up(
+        &gen2,
+        true,
+        word2,
+        EndCounts {
+            tokens_in: 50,
+            tokens_out: 0,
+            tokens_cached: 0,
+        },
+        || MINUTE + 1,
+    );
+    assert!(
+        (649.0..=651.0).contains(&spent(LimitAmount::UncachedTokens)),
+        "uncached should debit +30 from 620, got {}",
+        spent(LimitAmount::UncachedTokens)
+    );
+    assert!(
+        spent(LimitAmount::CachedTokens) <= 1.0,
+        "cached should refund -80 to ~0, got {}",
+        spent(LimitAmount::CachedTokens)
+    );
+    assert!(
+        (499.0..=501.0).contains(&spent(LimitAmount::InputTokens)),
+        "newly added input budget must not refund -50, got {}",
+        spent(LimitAmount::InputTokens)
+    );
+
+    let plain1 = a_minute(1_000);
+    plain1[0].held_under(1);
+    let plain_first = charged(&plain1, NOBODY, 100, MINUTE);
+    let unshared = a_minute(1_000);
+    unshared[0].held_under(2);
+    let _own = charged(&unshared, NOBODY, 100, MINUTE);
+    unshared[0].succeed(&plain1[0]);
+    let turn = Charged::turned(&unshared, 0, 1, plain_first, NOBODY, 100);
+    true_up(&unshared, turn, 20, 0, || MINUTE);
+    assert_eq!(
+        unshared[0].spent(NOBODY),
+        Some(100.0),
+        "unshared state must not inherit carried_since or refund"
+    );
 }

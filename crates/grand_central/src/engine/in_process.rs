@@ -1781,6 +1781,7 @@ impl Loaded<'_, '_> {
         clock: impl FnOnce() -> Instant,
         whole: &mut Option<(DecideOutcome, bool)>,
     ) -> Result<Option<AlonePick>, DecisionRefused> {
+        let _charged = tickets::scope_charged();
         #[cfg(test)]
         let (mut plain, mut clock) = (Some(plain), Some(clock));
         #[cfg(test)]
@@ -1825,6 +1826,7 @@ impl Loaded<'_, '_> {
         now: Instant,
         sides: Option<&mut [Option<Shadowed>; 2]>,
     ) -> Result<(super::decision::Decision, Option<Shadowed>), DecisionRefused> {
+        let _charged = tickets::scope_charged();
         #[cfg(test)]
         let maker = &Handed(maker);
         let own = self;

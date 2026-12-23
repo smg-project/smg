@@ -953,11 +953,11 @@ async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limi
         json!([{ "by": "admission", "requests_per_minute": 600, "mode": "enforce" }]),
     );
     engine.apply(validated(&dropped)).expect("gen 2");
-    let readded = with_limits(
+    let added_back = with_limits(
         3,
         json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]),
     );
-    engine.apply(validated(&readded)).expect("gen 3");
+    engine.apply(validated(&added_back)).expect("gen 3");
     let _other = place(0, 30, None).expect("room on fresh token budget");
     drop(fitted);
     engine.sweep(Instant::now());
@@ -1238,4 +1238,130 @@ async fn a_tenant_ticket_across_a_push_refunds_only_its_charged_tenant() {
     cross.ended(Side::Single, good(10, 5));
     spent_at(engine, 0, 0, fingerprint(b"gamma"), 40.0);
     spent_at(engine, 0, 0, fingerprint(b"beta"), 40.0);
+}
+
+#[tokio::test]
+async fn a_nested_placement_in_a_sized_pair_callback_preserves_the_outer_tickets_refund() {
+    use std::borrow::Cow;
+
+    use crate::engine::{PairAdmission, PairLists, Prompt, PromptEntry, TokenKey};
+
+    struct Entry<'a>(&'a [u32]);
+    impl PromptEntry for Entry<'_> {
+        fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+            Some(TokenKey::of(Cow::Borrowed(self.0), 0))
+        }
+    }
+
+    struct Nesting<'a> {
+        engine: &'static InProcess,
+        nested_lists: PairLists<'a>,
+        entry: &'a Entry<'a>,
+        fired: Cell<bool>,
+    }
+    impl std::fmt::Debug for Nesting<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Nesting")
+        }
+    }
+    impl PairAdmission for Nesting<'_> {
+        fn has_capacity(&self, _: usize) -> bool {
+            if !self.fired.replace(true) {
+                let nested = PlaceRequest {
+                    body_tokens: 10,
+                    prompt: Prompt {
+                        tokens: Some(self.entry.0),
+                        entry: Some(self.entry),
+                        ..Prompt::NONE
+                    },
+                    ..request(0, 0, None, WorkerLists::Pair(self.nested_lists))
+                };
+                let _ = self.engine.place(&nested);
+            }
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    const PROMPT: u32 = 4_096;
+    let load_limits = json!({
+        "prefill": [{ "limit": PROMPT, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+        "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+    });
+    let mut doc = holding(
+        PolicySpec::pair_presets("cache_aware", "round_robin").expect("presets"),
+        1,
+        load_limits,
+        8,
+    );
+    let limits = json!([{ "by": "admission", "tokens_per_minute": 200, "mode": "enforce" }]);
+    for admission in doc.admissions.values_mut() {
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("limits");
+    }
+    let engine = hosted(&doc);
+    let sides = Sides::one_prefill();
+    let fill_tokens: Vec<u32> = (0..PROMPT).collect();
+    let outer_tokens: Vec<u32> = (1_000_000..1_000_000 + PROMPT).collect();
+    let nested_tokens: Vec<u32> = (2_000_000..2_000_000 + PROMPT).collect();
+    let fill_entry = Entry(&fill_tokens);
+    let outer_entry = Entry(&outer_tokens);
+    let nested_entry = Entry(&nested_tokens);
+    let filled = engine
+        .place(&PlaceRequest {
+            body_tokens: 10,
+            prompt: Prompt {
+                tokens: Some(fill_entry.0),
+                entry: Some(&fill_entry),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Pair(sides.lists()))
+        })
+        .expect("room on load limit");
+    let gate = Nesting {
+        engine,
+        nested_lists: sides.lists(),
+        entry: &nested_entry,
+        fired: Cell::new(false),
+    };
+    let nested_lists = PairLists {
+        admission: &gate,
+        ..sides.lists()
+    };
+    let Err(Unplaced::Held(ticket)) = engine
+        .place(&PlaceRequest {
+            body_tokens: 40,
+            prompt: Prompt {
+                tokens: Some(outer_entry.0),
+                entry: Some(&outer_entry),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Pair(nested_lists))
+        })
+        .map(|_| ())
+    else {
+        panic!("outer pair request must queue while load limit is full");
+    };
+    assert!(gate.fired.get(), "nested callback must have run");
+    drop(filled);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let mut placed = engine
+        .place(&PlaceRequest {
+            body_tokens: 40,
+            prompt: Prompt {
+                tokens: Some(outer_entry.0),
+                entry: Some(&outer_entry),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, Some(ticket), WorkerLists::Pair(sides.lists()))
+        })
+        .expect("outer ticket's turn");
+    placed.sent(Side::Prefill);
+    placed.sent(Side::Decode);
+    placed.ended(Side::Decode, good(5, 5));
+    // One fill (10) + nested placement (10) + outer actual usage (10, refunded 30 from 40) = 30.
+    spent(engine, 30.0);
 }
