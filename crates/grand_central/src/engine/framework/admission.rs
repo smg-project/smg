@@ -657,6 +657,9 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
+    /// Odd while a restate pass updates workers of a multi-pool sized admission.
+    sizing_restating: AtomicU32,
+    sizing_recheck: AtomicBool,
 }
 
 impl LoadLimits {
@@ -736,6 +739,8 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+            sizing_restating: AtomicU32::new(0),
+            sizing_recheck: AtomicBool::new(false),
         }
     }
 
@@ -814,6 +819,25 @@ impl LoadLimits {
 
     fn unobservable_left(&self) {
         self.unobservable_in_flight.fetch_sub(1, Release);
+    }
+
+    fn is_sized_multi_pool(&self) -> bool {
+        self.enforced_queue_pools().count_ones() > 1
+            && self.pools.iter().any(|p| p.sizing.is_some())
+    }
+
+    fn end_sizing_restate(&self, owe: bool) -> bool {
+        self.sizing_restating.fetch_add(1, SeqCst);
+        let wake = self.sizing_recheck.swap(false, SeqCst) && self.has_waiters();
+        if wake && owe {
+            self.owe();
+        }
+        wake
+    }
+
+    pub(super) fn leave_to_sizing_restate(&self, turn: u32) -> bool {
+        self.sizing_recheck.store(true, SeqCst);
+        self.sizing_restating.load(SeqCst) == turn
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -1896,6 +1920,7 @@ impl Held {
         (clock, now, columns): (&DecisionClock, u64, &[SignalColumn]),
         (force, check_ready, was_pending): (bool, bool, bool),
         (retry, cleared, payloads): (&mut RetryMap, &mut Vec<Key>, &mut DeferredPayloads),
+        pass: &mut RestateFree<'_>,
     ) -> (u64, bool, bool) {
         let read = self.read(
             [given.map(Arc::as_ref), published, retained],
@@ -1913,7 +1938,7 @@ impl Held {
             let changed = read.unwrap_or(false)
                 || force
                 || (check_ready && self.readiness_changed(payloads)?);
-            self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
+            self.refresh_until(key, now, columns, (changed, !read_ok), payloads, pass)
         })();
         let Some((until, woke)) = step else {
             retain_retry(retry, key, self, (!read_ok).then_some(given).flatten());
@@ -1938,6 +1963,7 @@ impl Held {
         now_micros: u64,
         (wake_sized, mut url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
+        pass: &mut RestateFree<'_>,
     ) -> Option<bool> {
         let worker = &self.worker;
         let ready = worker_ready(&**worker, payloads)?;
@@ -1953,7 +1979,7 @@ impl Held {
             let Some(window) = caught(|| running_window(&**worker, report.as_ref()), payloads)
             else {
                 if !ready {
-                    self.mark_not_ready();
+                    self.mark_not_ready(pass);
                 }
                 return None;
             };
@@ -2155,26 +2181,21 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained) = since.restated(was, is);
+            let mut cleared = since.restated(was, is, pass);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
-                cleared |= since.stabilize(!recheck && !reads_full);
+                cleared |= since.stabilize_with(!recheck && !reads_full, Some(pass));
             }
             // Reconcile if load_panicked latched after the check above (in restated or recheck).
             if !live_panicked && load.live_worker.is_some() && load.load_panicked.load(SeqCst) {
                 record_panicked(&mut member.last_in_flight);
-                let late_cleared = since.stabilize(false);
+                let late_cleared = since.stabilize_with(false, Some(pass));
                 let over = load.over.load(SeqCst);
                 cleared = late_cleared || (cleared && was & !over & !(UNCOUNTED | UNREPORTED) != 0);
-                let queue_rules = load_limits.queue_rules;
-                gained = gained
-                    && (0..entries.levels()).any(|level| {
-                        !has_room(was & queue_rules, level) && has_room(over & queue_rules, level)
-                    });
                 reads_full = load_limits
                     .readings(load)
                     .zip(&member.parts)
@@ -2188,11 +2209,11 @@ impl Held {
                 sizing.refresh_slot(since.sizing_slot.load(Acquire), load);
             }
             if (cleared
-                || gained
                 || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
                 reopened_for_waiters = true;
+                pass.mark_reopened(load_limits);
             }
             if to_warn != 0 && !url_faulted {
                 let Some(url) = caught(|| worker.url(), payloads) else {
@@ -2211,12 +2232,14 @@ impl Held {
     }
 
     #[cold]
-    fn mark_not_ready(&mut self) {
+    fn mark_not_ready(&mut self, pass: &mut RestateFree<'_>) {
         for m in &mut self.of {
             m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
-            if was & NOT_READY == 0 {
-                m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+            if was & NOT_READY == 0
+                && pass.apply(&m.since.load_limits, m.pool, was, was | NOT_READY, true)
+            {
+                m.since.load_limits.close(m.pool);
             }
         }
     }
@@ -2502,6 +2525,15 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
     }
 }
 
+/// Positive `PoolRoom::free` deltas and sizing-restate state held on `Known` across one pass.
+#[derive(Debug, Default)]
+struct Staged {
+    free: [[i32; BandEntries::LEVELS]; POOLS],
+    any: bool,
+    reopened: bool,
+    sizing: bool,
+}
+
 #[derive(Debug)]
 struct Known {
     admission: usize,
@@ -2509,6 +2541,151 @@ struct Known {
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
     said: Box<[edges::Said]>,
+    staged: Staged,
+}
+
+/// Defers positive `PoolRoom::free` transitions across a restate pass so no pool exposes newly
+/// opened room while another pool's unready or shrunk workers still hold stale capacity.
+pub(super) struct RestateFree<'a> {
+    known: &'a mut [Known],
+    by_number: &'a FxHashMap<u64, usize>,
+    any: bool,
+    sizing_held: bool,
+}
+
+impl<'a> RestateFree<'a> {
+    fn enter(known: &'a mut [Known], by_number: &'a FxHashMap<u64, usize>) -> Self {
+        let mut sizing_held = false;
+        for entry in &mut *known {
+            if entry.load_limits.is_sized_multi_pool() {
+                entry.load_limits.sizing_restating.fetch_add(1, SeqCst);
+                entry.staged.sizing = true;
+                sizing_held = true;
+            }
+        }
+        Self {
+            known,
+            by_number,
+            any: false,
+            sizing_held,
+        }
+    }
+
+    fn known(&self) -> &[Known] {
+        self.known
+    }
+
+    fn entry_mut(&mut self, number: u64) -> Option<&mut Known> {
+        if let [only] = self.known {
+            return (only.load_limits.number() == number).then_some(only);
+        }
+        self.known.get_mut(*self.by_number.get(&number)?)
+    }
+
+    /// Applies `-free` immediately (cancelling against earlier deferred `+free`) and buffers
+    /// `+free` until the pass finishes. Updates `counted` when `counted` is true.
+    pub(super) fn apply(
+        &mut self,
+        lim: &LoadLimits,
+        pool: usize,
+        was: u64,
+        is: u64,
+        counted: bool,
+    ) -> bool {
+        let mut decreased = false;
+        let rules = lim.queue_rules;
+        if lim.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & rules != 0 {
+            let Some(entry) = self.entry_mut(lim.number()) else {
+                let _ = lim.moved(pool, was, is);
+                return false;
+            };
+            let levels = lim.hold.entries.levels();
+            let mut buffered = false;
+            for (level, slot) in entry.staged.free[pool].iter_mut().enumerate().take(levels) {
+                let delta = i32::from(has_room(is & rules, level))
+                    - i32::from(has_room(was & rules, level));
+                if delta < 0 {
+                    let cancel = (*slot).min(-delta);
+                    *slot -= cancel;
+                    if delta + cancel != 0 {
+                        lim.add_free(pool, level, delta + cancel);
+                        decreased = true;
+                    }
+                } else if delta > 0 {
+                    *slot += delta;
+                    entry.staged.any = true;
+                    buffered = true;
+                }
+            }
+            self.any |= buffered;
+        }
+        if counted {
+            lim.moved_counted(pool, was, is);
+        }
+        decreased
+    }
+
+    fn mark_reopened(&mut self, lim: &LoadLimits) {
+        if let Some(entry) = self.entry_mut(lim.number()) {
+            entry.staged.reopened = true;
+            entry.staged.any = true;
+            self.any = true;
+        }
+    }
+
+    fn finish(mut self) -> bool {
+        self.flush_inner(false)
+    }
+
+    fn flush_inner(&mut self, unwinding: bool) -> bool {
+        let mut reopened = false;
+        if std::mem::replace(&mut self.any, false) {
+            for entry in &mut *self.known {
+                if !std::mem::replace(&mut entry.staged.any, false) {
+                    continue;
+                }
+                let prior = std::mem::replace(&mut entry.staged.reopened, false);
+                let lim = &entry.load_limits;
+                let levels = lim.hold.entries.levels();
+                let (mut gained, mut flushed) = (false, false);
+                for (pool, staged) in entry.staged.free.iter_mut().enumerate() {
+                    let room = &lim.pools[pool];
+                    for (level, slot) in staged.iter_mut().enumerate().take(levels) {
+                        let amount = std::mem::replace(slot, 0);
+                        if amount != 0 {
+                            let prev = room.free[level].fetch_add(amount, SeqCst);
+                            flushed = true;
+                            gained |= amount > 0
+                                && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst));
+                        }
+                    }
+                }
+                if unwinding && (flushed || prior) {
+                    lim.latched();
+                    if gained || prior {
+                        lim.owe();
+                    }
+                }
+                reopened |= gained && lim.has_waiters();
+            }
+        }
+        if std::mem::replace(&mut self.sizing_held, false) {
+            for entry in &mut *self.known {
+                if std::mem::replace(&mut entry.staged.sizing, false) {
+                    reopened |= entry.load_limits.end_sizing_restate(unwinding);
+                }
+            }
+        }
+        reopened
+    }
+}
+
+impl Drop for RestateFree<'_> {
+    fn drop(&mut self) {
+        if self.any || self.sizing_held {
+            let _ = self.flush_inner(true);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3342,6 +3519,7 @@ impl Admitted {
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
             said,
+            staged: Staged::default(),
         });
         // Publish last so lock-free readers see a room already registered in `kept.known`.
         of.rooms.store(next);
@@ -3898,6 +4076,7 @@ impl Admitted {
         };
         let ctx = (clock, now_micros, &*self.columns);
         let mut cleared = Vec::new();
+        let mut restate_free = RestateFree::enter(known, known_by_number);
         let through = if let Some(changed_urls) = incremental {
             let mut pending = if retry.is_empty() {
                 FxHashMap::default()
@@ -3918,7 +4097,10 @@ impl Admitted {
                     ctx,
                     (was_pending, false, was_pending),
                     out,
+                    &mut restate_free,
                 );
+                #[cfg(test)]
+                tests::run_the_restate_step(key);
                 update_expiry(expiries, key, old, until);
                 reopened |= woke;
             };
@@ -3935,10 +4117,22 @@ impl Admitted {
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
             }
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            reopened |= self.restate_expired(
+                workers,
+                expiries,
+                retry,
+                now_micros,
+                (payloads, &mut restate_free),
+            );
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            reopened |= self.restate_expired(
+                workers,
+                expiries,
+                retry,
+                now_micros,
+                (payloads, &mut restate_free),
+            );
             next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
@@ -3963,7 +4157,8 @@ impl Admitted {
                 let flags = (force_all || pend, is_sweep, pend);
                 let mut step = || {
                     let out = (&mut *retry, &mut cleared, &mut *payloads);
-                    held.step_update(key, (given, pub_snap, retained.as_deref()), ctx, flags, out)
+                    let snaps = (given, pub_snap, retained.as_deref());
+                    held.step_update(key, snaps, ctx, flags, out, &mut restate_free)
                 };
                 let (until, woke, ok) = match first_panic.as_deref_mut() {
                     Some(slot) => match catch_unwind(AssertUnwindSafe(step)) {
@@ -3974,7 +4169,7 @@ impl Admitted {
                             } else {
                                 payloads.payloads.push(panic);
                             }
-                            keep_stale(&mut stale_gens, known, held);
+                            keep_stale(&mut stale_gens, restate_free.known(), held);
                             let keep = if old == 0 { prev_through } else { old };
                             through = through.min(keep);
                             continue;
@@ -3982,8 +4177,10 @@ impl Admitted {
                     },
                     None => step(),
                 };
+                #[cfg(test)]
+                tests::run_the_restate_step(key);
                 if !ok {
-                    keep_stale(&mut stale_gens, known, held);
+                    keep_stale(&mut stale_gens, restate_free.known(), held);
                 }
                 if whole || published.is_some() || !ok {
                     update_expiry(expiries, key, old, until);
@@ -4001,6 +4198,7 @@ impl Admitted {
             }
             through
         };
+        reopened |= restate_free.finish();
         for (known, stale_gen) in known.iter().zip(stale_gens) {
             if stale_gen != 0 && known.load_limits.clear_unobservable_stale(stale_gen) {
                 reopened = true;
@@ -4025,7 +4223,7 @@ impl Admitted {
         expiries: &mut BTreeSet<(u64, Key)>,
         retry: &mut RetryMap,
         now_micros: u64,
-        payloads: &mut DeferredPayloads,
+        (payloads, pass): (&mut DeferredPayloads, &mut RestateFree<'_>),
     ) -> bool {
         let mut reopened = false;
         let mut reinsert_zero = Vec::new();
@@ -4035,9 +4233,14 @@ impl Admitted {
             }
             expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let Some((until, woke)) =
-                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
-                else {
+                let Some((until, woke)) = held.refresh_until(
+                    key,
+                    now_micros,
+                    &self.columns,
+                    (false, false),
+                    payloads,
+                    pass,
+                ) else {
                     park_due(held, now_micros);
                     retry.entry(key).or_insert(None);
                     continue;
@@ -4104,11 +4307,13 @@ impl Admitted {
         let mut kept = self.kept.lock();
         let Kept {
             known,
+            known_by_number,
             workers,
             retry,
             ..
         } = &mut *kept;
         let mut reopened_for_waiters = false;
+        let mut restate_free = RestateFree::enter(known, known_by_number);
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -4118,15 +4323,20 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
+                    let flags = (wake_sized, false);
+                    let res = held.restate(key, now_micros, flags, defer.sink(), &mut restate_free);
+                    match res {
                         Some(reopened) => reopened_for_waiters |= reopened,
                         None => {
                             retry.entry(key).or_insert(None);
                         }
                     }
+                    #[cfg(test)]
+                    tests::run_the_restate_step(key);
                 }
             }
         }
+        reopened_for_waiters |= restate_free.finish();
         self.latched(known);
         let faults = defer.sink().faults;
         drop(kept);

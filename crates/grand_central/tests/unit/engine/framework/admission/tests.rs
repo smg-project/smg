@@ -55,9 +55,11 @@ mod restate_panics;
 mod shared;
 mod signals;
 mod starting;
+mod torn_restate;
 mod window;
 pub(super) use index::run_the_rebind_step;
 pub(super) use interleaved::run_the_crossing_step;
+pub(super) use torn_restate::run_the_restate_step;
 
 const MODEL: &str = "model-a";
 const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);

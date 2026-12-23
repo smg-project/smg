@@ -494,8 +494,28 @@ impl LoadLimits {
         Some((most / mark, measure))
     }
 
+    fn steady_sizing<T>(&self, fallback: T, mut read: impl FnMut() -> T) -> T {
+        loop {
+            let turn = self.sizing_restating.load(SeqCst);
+            if turn & 1 != 0 {
+                if self.leave_to_sizing_restate(turn) {
+                    return fallback;
+                }
+                continue;
+            }
+            let result = read();
+            if self.sizing_restating.load(SeqCst) == turn {
+                return result;
+            }
+        }
+    }
+
     #[inline(never)]
     pub(crate) fn measure(&self, level: usize) -> Measure {
+        self.steady_sizing(Measure::FULL, || self.measure_steady(level))
+    }
+
+    fn measure_steady(&self, level: usize) -> Measure {
         if self.waiting_for_count() || self.closed() & crossed_for(level) != 0 {
             return Measure::FULL;
         }
@@ -512,6 +532,10 @@ impl LoadLimits {
 
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
+        self.steady_sizing(false, || self.fits_steady(part, pools))
+    }
+
+    fn fits_steady(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
         self.candidate(part)
             && (0..self.pools.len())
