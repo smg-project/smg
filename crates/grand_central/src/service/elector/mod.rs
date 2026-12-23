@@ -233,6 +233,7 @@ struct Lead {
     term: u64,
     take: Take,
     window: Option<(Instant, Instant)>,
+    closed: bool,
 }
 
 impl Lead {
@@ -291,8 +292,31 @@ impl Fence {
         (lead.term_at(now) == Some(term)).then(|| lead.take.clone())
     }
 
+    #[cfg_attr(
+        not(feature = "controller"),
+        expect(dead_code, reason = "the gateway table is its one reader")
+    )]
+    pub(crate) fn state(&self, now: Instant) -> (Option<u64>, u64, bool) {
+        let lead = self.lead.load();
+        (lead.term_at(now), lead.term, lead.closed)
+    }
+
     fn set(&self, term: u64, take: Take, window: Option<(Instant, Instant)>) {
-        self.lead.store(Arc::new(Lead { term, take, window }));
+        self.lead.store(Arc::new(Lead {
+            term,
+            take,
+            window,
+            closed: false,
+        }));
+    }
+
+    fn close(&self, term: u64, take: Take) {
+        self.lead.store(Arc::new(Lead {
+            term,
+            take,
+            window: None,
+            closed: true,
+        }));
     }
 }
 
@@ -360,6 +384,7 @@ pub struct Elector {
     named: Option<Named>,
     held_take: Option<(Take, bool, Instant)>,
     started: bool,
+    before_stamp: Option<Box<dyn Fn() + Send>>,
     at_take: Option<Box<dyn Fn() + Send>>,
     unsynced: Option<Box<dyn Fn(Instant) -> Option<bool> + Send>>,
     tell: Option<Teller>,
@@ -457,6 +482,7 @@ impl Elector {
             named: None,
             held_take: None,
             started: false,
+            before_stamp: None,
             at_take: None,
             unsynced: None,
             tell: None,
@@ -494,6 +520,12 @@ impl Elector {
 
     pub fn fence(&self) -> Arc<Fence> {
         Arc::clone(&self.fence)
+    }
+
+    /// Runs on the tick's thread at each started take before the fence opens, never at a renewal.
+    #[cfg(feature = "controller")]
+    pub(crate) fn before_stamp(&mut self, step: impl Fn() + Send + 'static) {
+        self.before_stamp = Some(Box::new(step));
     }
 
     /// Runs on the tick's thread at each started take, never at a renewal; `step` must check the
@@ -752,7 +784,7 @@ impl Elector {
             },
         };
         // Close the fence before the write: a landed release can let another replica take.
-        self.fence.set(mine.term, mine.take(), None);
+        self.fence.close(mine.term, mine.take());
         let released = LeaseRecord {
             holder: String::new(),
             term: self.highest_term().max(mine.term),
@@ -930,7 +962,7 @@ impl Elector {
                 (Some(stored), _) if stored.is_released() && stored.term >= target.term => {
                     self.held = None;
                     self.opens = None;
-                    self.fence.set(target.term, target.take(), None);
+                    self.fence.close(target.term, target.take());
                     return Ok(TickOutcome::Waiting {
                         term: self.highest_term(),
                     });
@@ -1145,7 +1177,7 @@ impl Elector {
     fn lose(&mut self, term: u64, current: Option<LeaseRecord>) -> TickOutcome {
         self.held = None;
         self.opens = None;
-        self.fence.set(term, Take::default(), None);
+        self.fence.close(term, Take::default());
         TickOutcome::Lost {
             term,
             holder: current.map(|record| record.holder).unwrap_or_default(),
@@ -1391,13 +1423,16 @@ impl Elector {
                 self.started = taken(term, synced);
                 if self.started {
                     self.carried_unsynced = false;
+                    if let Some(step) = &self.before_stamp {
+                        step();
+                    }
                     self.stamp(term, take, now);
                     if let Some(step) = &self.at_take {
                         step();
                     }
                 } else {
                     // Publish the term so a handover for the previous term cannot apply.
-                    self.fence.set(term, take, None);
+                    self.fence.close(term, take);
                 }
                 Ok(TickOutcome::Acquired { term })
             }

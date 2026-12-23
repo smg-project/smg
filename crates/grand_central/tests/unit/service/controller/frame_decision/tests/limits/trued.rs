@@ -479,13 +479,17 @@ fn a_limit_by_tenant_corrects_its_tenants_counter_alone() {
     let one = kept(store);
     about(spent("acme"), 15.0);
     about(spent("zeta"), 40.0);
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    let of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
     let unnamed = kept(store);
     assert_eq!(
         [both, one, unnamed],
-        [2, 1, 1],
-        "a word a tenant's frame, and none for a frame of no tenant"
+        [2, 1, 2],
+        "a word a tenant's frame, and one for a frame of no tenant"
     );
+    say_ended(store, &hand, &good(&of_no_tenant, 10, 5));
+    about(spent_of(store, 0), 15.0);
+    about(spent("acme"), 15.0);
+    about(spent("zeta"), 40.0);
 }
 
 #[test]
@@ -599,8 +603,8 @@ fn a_frame_that_faults_ahead_of_its_filing_leaves_no_word_for_the_next() {
     let (decision, _unfiled) = decided.expect("the engine decides");
     assert!(decision.pick().is_some(), "{decision:?}");
     faulted();
-    // Use a tenantless frame so a leaked record cannot hide behind a fresh one.
-    let _of_no_tenant = leased(&bed, asking(3, 40), GATEWAY);
+    // Use an uncharged retry so a leaked record cannot hide behind a fresh one.
+    let _uncharged = leased(&bed, sized(frame_for(MODEL, 3, 3), 0, 1), GATEWAY);
     assert_eq!(kept(store), 0, "the fault took the word");
     about(spent_of(store, fingerprint(b"acme")), 40.0);
 }
@@ -682,4 +686,39 @@ fn a_spec_that_states_no_limit_of_tokens_keeps_no_word() {
     assert_eq!([at_filing.0, at_dispatch, at_end.0], [0, 0, 0]);
     assert_eq!(at_filing.1, [1, 0], "one request, charged at its ask");
     assert_eq!(at_end.1, [1, 0], "the end moves no count");
+}
+
+#[test]
+fn a_controllers_completed_send_wakes_a_waiting_ticket_without_a_sweep() {
+    let bed = bed_of(&holding(1));
+    let store = &bed.0;
+    store.set_term(1);
+    let hand = open(store, GATEWAY);
+    // One unbooked priority-0 send fills one worker; one booked priority--100 send fills the other.
+    let unbooked = leased_under(&bed, asking(1, 0), GATEWAY, 1);
+    say_sent(store, &hand, &unbooked);
+    let booked = leased_under(&bed, held_frame(2, 0, None), GATEWAY, 1);
+    say_sent(store, &hand, &booked);
+    let waits = filed_under(&bed, held_frame(3, 0, None), GATEWAY, 1).0;
+    let Decision::Queue(queue) = waits else {
+        panic!("third request must be held while both workers are full: {waits:?}");
+    };
+    let turns = store.with_snapshot(|world| world.front().turned_of(GATEWAY));
+    // Completing the unbooked send must wake the waiting ticket without a sweep.
+    say_ended(store, &hand, &good(&unbooked, 0, 0));
+    assert_eq!(
+        turns.take(),
+        [queue.ticket],
+        "completing the unbooked send must turn the waiting ticket"
+    );
+    let turn = leased_under(&bed, held_frame(3, 0, Some(queue.ticket)), GATEWAY, 1);
+    say_sent(store, &hand, &turn);
+    say_ended(store, &hand, &good(&turn, 0, 0));
+    say_ended(store, &hand, &good(&booked, 0, 0));
+    // Subsequent sequential sends on the same controller must pass without a sweep.
+    for id in 4..=9 {
+        let lease = leased_under(&bed, held_frame(id, 0, None), GATEWAY, 1);
+        say_sent(store, &hand, &lease);
+        say_ended(store, &hand, &good(&lease, 0, 0));
+    }
 }

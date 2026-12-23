@@ -72,7 +72,7 @@ impl FreeTables {
 
     /// Take an exact freed table unmasked, else carve a larger donor when `allow_split`.
     #[inline(always)]
-    pub(super) fn take(&self, class: usize, allow_split: impl FnOnce() -> bool) -> Option<u32> {
+    pub(super) fn take(&self, class: usize, mut allow_split: impl FnMut() -> bool) -> Option<u32> {
         if let Some(table) = WordArena::freed(&self.lists[class]) {
             return Some(table);
         }
@@ -82,7 +82,7 @@ impl FreeTables {
         }
         let first_big = first_splittable(class);
         if bits >> first_big != 0 && allow_split() {
-            return self.split_freed(class);
+            return self.split_freed(class, allow_split);
         }
         None
     }
@@ -103,7 +103,7 @@ impl FreeTables {
     /// Carve `wanted` from the smallest larger freed table whose remainder can be tiled.
     #[cold]
     #[inline(never)]
-    fn split_freed(&self, wanted: usize) -> Option<u32> {
+    fn split_freed(&self, wanted: usize, mut allow_split: impl FnMut() -> bool) -> Option<u32> {
         let first_big = first_splittable(wanted);
         if first_big > MAX_TABLE_CLASS {
             return None;
@@ -117,6 +117,10 @@ impl FreeTables {
                 self.clear_empty_bit(big);
                 continue;
             };
+            if !allow_split() {
+                self.push(big, base);
+                return None;
+            }
             return Some(self.carve(base, wanted, big));
         }
         None

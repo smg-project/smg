@@ -23,7 +23,8 @@ use tokio::{
 
 use super::{
     decode_call, watched, Clock, DecideCounter, DecideStats, Deciding, DecisionCall, DecisionSlots,
-    FiledBeside, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS, TERM_MARK,
+    FiledBeside, FrameBlockSizes, Hand, Job, Part, Reads, Refused, LOOK_CAP, LOOK_FLOOR, PARTS,
+    TERM_MARK,
 };
 use crate::{
     document::spec::{self, AppliedSpec, PolicySpec},
@@ -119,11 +120,13 @@ impl DecisionSlots {
 
 pub(crate) mod admitted;
 mod answer_times;
+mod block_sizes;
 #[path = "deciders/busy.rs"]
 mod busy;
 mod canary_holders;
 mod each_worker;
 pub(crate) mod encode;
+mod ended;
 #[path = "deciders/faults.rs"]
 mod faults;
 mod fence;
@@ -137,6 +140,7 @@ mod pair;
 mod records;
 mod reports;
 mod ring;
+mod selection_metrics;
 mod sessions;
 mod trees;
 #[path = "deciders/watches.rs"]
@@ -526,6 +530,7 @@ fn deciding(bed: &Bed) -> Deciding {
         reads: bed.reads.clone(),
         frames: Default::default(),
         loads: FrameLoads::of(bed.reads.loads.clone()),
+        block_sizes: FrameBlockSizes::of(bed.reads.objects.kv_tables()),
         sample_count: Default::default(),
         faulted: false,
         caught: false,

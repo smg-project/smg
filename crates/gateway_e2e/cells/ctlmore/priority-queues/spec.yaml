@@ -6,7 +6,6 @@
 # requests of one send stand in two queues.
 apiVersion: smg.policy/v1
 view:
-  max_report_age_ms: 5000
   priority:
     header: x-smg-priority
     values: { "1": 100, "0": -100 }

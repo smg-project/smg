@@ -38,14 +38,11 @@ fn gated() -> Value {
 }
 
 fn gating() -> &'static InProcess {
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    admitting(document, gated())
+    admitting(by_turns(), gated())
 }
 
 fn gating_another_model() -> &'static InProcess {
     let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
     let mut other = document.bindings[0].clone();
     "model-b".clone_into(&mut other.matcher.model);
     let Some(ProfileNames::Sides(sides)) = &mut other.profile else {
@@ -89,7 +86,6 @@ fn sent<'a>(
 #[test]
 fn each_side_uses_both_limits_of_its_own_pool() {
     let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
     for profile in document.profiles.values_mut() {
         profile.filter = vec!["healthy".into(), "has-capacity".into()];
     }
@@ -234,12 +230,13 @@ fn a_request_that_reads_no_load_limit_of_the_encoders_asks_no_list_of_theirs() {
     let mut three = Three::of([2, 2, 2], |_, _| false);
     let said: Said<'_> = (&[PLAIN; 2], &[1; 2]);
     let asked = |three: &Three| {
-        let own = engine.loaded();
-        let encoders = own.members_of(three.published[2].lent());
-        encoders.load_limits[LoadLimits::ENCODERS].get().is_some()
+        engine
+            .loaded()
+            .members_kept(three.published[2].lent())
+            .is_some()
     };
     drop(sent(engine, &three, said, None).expect("a placement"));
-    assert!(asked(&three), "a list's first request asks");
+    assert!(!asked(&three), "a list's first request");
 
     let encoders = Arc::clone(&three.workers[2]);
     three.published[2] = PublishedList::with_facts(encoders, |_| FixedFacts::default());

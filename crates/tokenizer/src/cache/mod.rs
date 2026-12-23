@@ -27,7 +27,7 @@ use crate::{
     native::NativeEncoder,
     python_chat::PythonChatRenderer,
     traits::{
-        AppendedStep, ChatTemplateOutput, DecodeStep, Decoder, Encoder, Encoding,
+        AppendedStep, ChatTemplateOutput, ControlSpan, DecodeStep, Decoder, Encoder, Encoding,
         IncrementalDecoder, RendererCapabilities, SpecialTokens, TokenIdType, Tokenizer, ToolTurn,
     },
 };
@@ -357,6 +357,13 @@ impl Decoder for CachedTokenizer {
         self.inner.uses_byte_fallback()
     }
 
+    fn decode_window_owners(
+        &self,
+        query: &crate::traits::WindowOwnersQuery<'_>,
+    ) -> Option<crate::traits::WindowOwners> {
+        self.inner.decode_window_owners(query)
+    }
+
     fn token_bytes(&self, token_id: TokenIdType) -> Option<Vec<u8>> {
         self.inner.token_bytes(token_id)
     }
@@ -525,6 +532,21 @@ impl Tokenizer for CachedTokenizer {
     ) -> Result<ChatTemplateOutput> {
         self.inner
             .apply_chat_template_with_encoding_owned(messages, params, assistant_prefix)
+    }
+
+    fn apply_chat_template_with_encoding_and_controls(
+        &self,
+        messages: Vec<serde_json::Value>,
+        params: ChatTemplateParams,
+        assistant_prefix: Option<&str>,
+        control_spans: &[ControlSpan],
+    ) -> Result<ChatTemplateOutput> {
+        self.inner.apply_chat_template_with_encoding_and_controls(
+            messages,
+            params,
+            assistant_prefix,
+            control_spans,
+        )
     }
 
     fn chat_template_content_format(&self) -> ChatTemplateContentFormat {

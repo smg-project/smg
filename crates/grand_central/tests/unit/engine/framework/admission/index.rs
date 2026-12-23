@@ -4,7 +4,7 @@
 use std::{
     cell::Cell,
     io::Write as _,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{catch_unwind, panic_any, AssertUnwindSafe},
     rc::Rc,
     sync::{
         atomic::{
@@ -19,17 +19,19 @@ use std::{
 use smg_worker::{
     identity::basic::{RequestCompletionSink, Worker},
     load::state::{one_rank_load_reqs_only, LoadCursor, LoadSnapshot},
-    test_support::{counting_url_reads, ready_worker, WorkerMonitor, WorkerRegistry},
+    test_support::{
+        counting_url_reads, ready_worker, without_runtime_state, WorkerMonitor, WorkerRegistry,
+    },
     worker::WorkerStatus,
 };
 
 use super::{
-    load_limit, look, worker_id, Admitted, DecisionClock, DispatchCredit, IncrementalSink,
-    LoadLimits, Part, QueuedSample, Role, SentSettings, WorkerId, WorkerVerdict, COUNT_ONLY,
-    MAX_AGE, MODEL, QUEUED,
+    load_limit, look, worker_id, Admitted, DecisionClock, DispatchCredit, IncrementalSink, Key,
+    LoadLimits, Part, QueuedSample, Role, SentSettings, Target, WorkerId, WorkerVerdict,
+    COUNT_ONLY, FIRST, MODEL, QUEUED,
 };
 use crate::{
-    engine::framework::admission::{over_bit, UNCOUNTED, UNREPORTED},
+    engine::framework::admission::{over_bit, DeferredDrops, UNCOUNTED, UNREPORTED},
     stages::cost_terms::CostTerm,
 };
 
@@ -66,8 +68,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-        let mut admitted = Admitted::new(2, max_age);
+        let mut admitted = Admitted::new(2);
         for (at, name) in ["plain", "other"].into_iter().enumerate() {
             let rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
             admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
@@ -709,8 +710,7 @@ async fn a_drop_panic_in_a_rebind_still_resets_the_cursor_and_restates() {
 
 #[test]
 fn a_drop_panic_in_a_rebind_publishes_senders_before_dropping_outgoing() {
-    let max_age = u64::try_from(MAX_AGE.as_micros()).expect("a few seconds");
-    let mut admitted = Admitted::new(1, max_age);
+    let mut admitted = Admitted::new(1);
     let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
     let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
     admitted.admit("limited", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
@@ -809,17 +809,35 @@ fn two_drop_panics_in_one_pass_commit_and_unwind_without_aborting() {
 
 #[test]
 fn a_restate_panic_leaves_the_published_deadline_in_place() {
-    let f = Fixture::new();
+    use smg_worker::worker::NamedValue;
+
+    let mut admitted = Admitted::new(2);
+    let plain_rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+    let other_rule = super::expiring_queued_rule(&mut admitted, 5.0);
+    admitted.admit("plain", (i32::MIN, -1), vec![plain_rule], COUNT_ONLY, [0]);
+    admitted.admit("other", (i32::MIN, -1), vec![other_rule], COUNT_ONLY, [1]);
+    let f = Fixture {
+        plain: admitted.load_limits(0, MODEL).expect("plain admission"),
+        other: admitted.load_limits(1, "model-b").expect("other admission"),
+        admitted,
+        clock: DecisionClock::new(),
+        now: Instant::now(),
+    };
     let incoming = ready_worker("http://restate-iso-b:8000", MODEL);
     let outgoing = ready_worker("http://restate-iso-a:8000", MODEL);
     outgoing.set_status(WorkerStatus::NotReady);
     let healthy = ready_worker("http://restate-iso-other:8000", "model-b");
     let id = worker_id(&*outgoing);
 
-    let loads = LoadSnapshot::from_loads_for_test(vec![(
-        healthy.url().to_owned(),
-        one_rank_load_reqs_only(1, 0.0, 0.0),
-    )]);
+    let mut report = one_rank_load_reqs_only(1, 0.0, 0.0);
+    report.sampled_at = Some(f.now);
+    report.loads[0].values = vec![NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    let loads = LoadSnapshot::from_loads_for_test(vec![(healthy.url().to_owned(), report)]);
     let healthy_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&healthy)]);
     f.admitted.staffed(
         &f.other,
@@ -861,7 +879,7 @@ fn a_restate_panic_leaves_the_published_deadline_in_place() {
     look::at_the_look(|| {});
     assert_eq!(
         refreshed.ok(),
-        Some(false),
+        Some((false, 0)),
         "refresh must not retry before the published deadline"
     );
 }
@@ -944,6 +962,97 @@ fn two_panicking_outgoing_workers_from_one_list_do_not_abort() {
     assert!(kept.workers.get(&(id2, 0)).expect("id2").holds(&new2));
 }
 
+type RebindStep = Box<dyn FnOnce(&Arc<dyn Worker>)>;
+type BetweenPoolsStep = Box<dyn FnOnce(usize)>;
+
+thread_local! {
+    static REBIND_STEP: std::cell::RefCell<Option<RebindStep>> = const { std::cell::RefCell::new(None) };
+    static BETWEEN_POOLS_STEP: std::cell::RefCell<Option<BetweenPoolsStep>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(in crate::engine::framework::admission) fn run_the_rebind_step(worker: &Arc<dyn Worker>) {
+    if let Some(step) = REBIND_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(worker);
+    }
+}
+
+pub(crate) fn on_rebind(step: impl FnOnce(&Arc<dyn Worker>) + 'static) {
+    REBIND_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(step));
+    });
+}
+
+pub(in crate::engine::framework::admission) fn run_the_between_pools_step(pool: usize) {
+    if let Some(step) = BETWEEN_POOLS_STEP.with(|slot| slot.borrow_mut().take()) {
+        step(pool);
+    }
+}
+
+pub(crate) fn on_between_pools(step: impl FnOnce(usize) + 'static) {
+    BETWEEN_POOLS_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(step));
+    });
+}
+
+#[test]
+fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
+    let mut admitted = Admitted::new(2);
+    for (at, name) in ["plain", "other"].into_iter().enumerate() {
+        let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+        admitted.admit(name, (i32::MIN, -1), vec![rule], COUNT_ONLY, [at]);
+    }
+    let plain = admitted.load_limits(0, MODEL).expect("plain admission");
+    let other = admitted.load_limits(1, "model-b").expect("other admission");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let url = "http://rebind-panic:8000";
+    let w_old = without_runtime_state(ready_worker(url, MODEL));
+    let w_new = ready_worker(url, MODEL);
+    let id = worker_id(&*w_old);
+
+    let list_b_new: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_new)]);
+    admitted.staffed(&other, 0, (&list_b_new, &[id], None), None, &clock, now);
+    let list_a_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    admitted.staffed(&plain, 0, (&list_a_old, &[id], None), None, &clock, now);
+    let list_b_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w_old)]);
+    admitted.staffed(&other, 0, (&list_b_old, &[id], None), None, &clock, now);
+
+    // Drop `plain` and old `other` lists while `w_new` still stands in `other` and `w_old` stays alive.
+    drop((list_a_old, list_b_old));
+    REBIND_STEP.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
+    });
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        admitted.swept(&clock, now + Duration::from_secs(1));
+    }));
+    assert!(unwound.is_err(), "sweep must unwind on panicking rebind");
+
+    // A subsequent sweep after `other` also clears cannot see the already-drained `plain` member.
+    drop(list_b_new);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_cb = Arc::clone(&reads);
+    let _hook = super::load_panics::on_worker_load(move |_| {
+        reads_cb.fetch_add(1, SeqCst);
+    });
+    let _ = admitted.recheck_unobservable_in_flight(&plain);
+    assert_eq!(
+        reads.load(SeqCst),
+        0,
+        "departed unobservable worker must be unindexed even when rebind_held panics"
+    );
+    assert!(
+        !admitted
+            .kept
+            .lock()
+            .unobservable
+            .contains_key(&plain.number()),
+        "departed room must not retain stale entries in Kept::unobservable"
+    );
+    drop(w_old);
+}
+
 #[test]
 fn deferred_worker_drops_run_after_kept_unlocks() {
     #[derive(Debug)]
@@ -980,6 +1089,274 @@ fn deferred_worker_drops_run_after_kept_unlocks() {
     drop(outgoing);
     f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
     assert!(saw_worker.load(SeqCst));
+}
+
+#[test]
+fn standing_list_dedup_uses_arc_and_cut_identity() {
+    let f = Fixture::new();
+    let w1 = ready_worker("http://dedup-1:8000", MODEL);
+    let w2 = ready_worker("http://dedup-2:8000", MODEL);
+    let first_ids = [WorkerId(11), WorkerId(12)];
+    let colliding_ids = [WorkerId(11 + (1_u64 << 63)), WorkerId(12 + (1_u64 << 63))];
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([w1, w2]);
+    let pub1 = Arc::new(());
+
+    f.admitted.staffed_published(
+        &f.plain,
+        0,
+        (&list, Some(&pub1), &first_ids, Some(&[0, 1]), 1),
+        None,
+        &f.clock,
+        f.now,
+    );
+    f.admitted.staffed_published(
+        &f.plain,
+        0,
+        (&list, Some(&pub1), &first_ids, Some(&[0, 1]), 1),
+        None,
+        &f.clock,
+        f.now,
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        let idx = kept.known_by_number[&f.plain.number()];
+        assert_eq!(
+            kept.known[idx].lists[0].len(),
+            1,
+            "same publication and mask must deduplicate without pushing another entry"
+        );
+    }
+
+    f.admitted.staffed_published(
+        &f.plain,
+        0,
+        (&list, Some(&pub1), &first_ids, Some(&[1]), 2),
+        None,
+        &f.clock,
+        f.now,
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        let idx = kept.known_by_number[&f.plain.number()];
+        assert_eq!(
+            kept.known[idx].lists[0].len(),
+            2,
+            "distinct mask on the same publication must retain both entries"
+        );
+    }
+
+    let pub2 = Arc::new(());
+    f.admitted.staffed_published(
+        &f.plain,
+        0,
+        (&list, Some(&pub2), &colliding_ids, Some(&[0, 1]), 1),
+        None,
+        &f.clock,
+        f.now,
+    );
+    {
+        let kept = f.admitted.kept.lock();
+        let idx = kept.known_by_number[&f.plain.number()];
+        assert_eq!(
+            kept.known[idx].lists[0].len(),
+            3,
+            "distinct publication on the same Arc and mask must retain a distinct entry"
+        );
+        for id in first_ids.into_iter().chain(colliding_ids) {
+            assert!(
+                kept.workers.contains_key(&(id, 0)),
+                "both publications' IDs must stand in kept.workers: missing {id:?}"
+            );
+        }
+    }
+
+    drop(pub2);
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    let kept = f.admitted.kept.lock();
+    let idx = kept.known_by_number[&f.plain.number()];
+    assert_eq!(
+        kept.known[idx].lists[0].len(),
+        2,
+        "dropping pub2 must prune its standing entry on sweep while pub1 still holds list"
+    );
+    for id in colliding_ids {
+        assert!(
+            !kept.workers.contains_key(&(id, 0)),
+            "dropped publication's worker {id:?} must be retired on sweep"
+        );
+    }
+    for id in first_ids {
+        assert!(
+            kept.workers.contains_key(&(id, 0)),
+            "live publication's worker {id:?} must stay standing on sweep"
+        );
+    }
+    drop(pub1);
+}
+
+#[test]
+fn reactivated_since_keeps_memberships_nonzero_before_sync_senders() {
+    for shared in [true, false] {
+        let mut admitted = Admitted::new(2);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let rule_a = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        let rule_b = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        admitted.admit("batch-a", (i32::MIN, -1), vec![rule_a], COUNT_ONLY, [0]);
+        admitted.admit("batch-b", (i32::MIN, -1), vec![rule_b], COUNT_ONLY, [0]);
+        let admitted = Arc::new(admitted);
+        let limits_a = admitted.load_limits(0, MODEL).expect("batch-a");
+        let limits_b = admitted.load_limits(1, MODEL).expect("batch-b");
+        let (clock, now) = (DecisionClock::new(), Instant::now());
+
+        let p_id = WorkerId(11);
+        let d_id = WorkerId(21);
+        let p_list: Arc<[Arc<dyn Worker>]> =
+            Arc::from([ready_worker("http://react-p0:8000", MODEL)]);
+        let d_list: Arc<[Arc<dyn Worker>]> =
+            Arc::from([ready_worker("http://react-d0:8000", MODEL)]);
+        let pub_a1 = Arc::new(());
+        let pub_b1 = shared.then(|| Arc::new(()));
+        admitted.staffed_published(
+            &limits_a,
+            0,
+            (&p_list, Some(&pub_a1), &[p_id], None, 0),
+            None,
+            &clock,
+            now,
+        );
+        if let Some(pub_b1) = &pub_b1 {
+            admitted.staffed_published(
+                &limits_b,
+                0,
+                (&p_list, Some(pub_b1), &[p_id], None, 0),
+                None,
+                &clock,
+                now,
+            );
+        }
+        let since_a = admitted.member_of(&limits_a, 0, (p_id, 0)).expect("a");
+        let since_b = shared.then(|| admitted.member_of(&limits_b, 0, (p_id, 0)).expect("b"));
+        let part = Part {
+            tokens: 1,
+            uncached: 0,
+            output: 0,
+        };
+        let picked = Target {
+            id: p_id,
+            ..Target::default()
+        };
+        assert!(admitted.record(Key::Seed(1), &limits_a, part, FIRST, &picked));
+        assert_eq!(since_a.load.on.read().0, 1);
+
+        drop(pub_a1);
+        admitted.swept(&clock, now + Duration::from_secs(1));
+        assert_eq!(since_a.memberships((p_id, 0)), 0);
+        if let Some(since_b) = &since_b {
+            assert_eq!(since_b.memberships((p_id, 0)), 1);
+            assert_eq!(
+                admitted
+                    .verdicts(&limits_b, Some(-100))
+                    .overloaded(Role::Prefill, (p_id, 0)),
+                Some(false),
+                "admission B must start under its sent.requests limit before A's booking sends"
+            );
+        }
+
+        let pub_a2 = Arc::new(());
+        let d_pub = Arc::new(());
+        let admitted_hook = Arc::clone(&admitted);
+        let limits_b_hook = Arc::clone(&limits_b);
+        let since_a_hook = Arc::clone(&since_a);
+        let since_b_hook = since_b.clone();
+        let hooked = Arc::new(AtomicBool::new(false));
+        let hooked_in = Arc::clone(&hooked);
+        let sent_ok = Arc::new(AtomicBool::new(false));
+        let sent_ok_in = Arc::clone(&sent_ok);
+        let memberships_before_send = Arc::new(AtomicUsize::new(0));
+        let memberships_in = Arc::clone(&memberships_before_send);
+        let a_on_after_send = Arc::new(AtomicUsize::new(0));
+        let a_on_in = Arc::clone(&a_on_after_send);
+        let a_sent_after_send = Arc::new(AtomicUsize::new(0));
+        let a_sent_in = Arc::clone(&a_sent_after_send);
+        let b_on_after_send = Arc::new(AtomicUsize::new(0));
+        let b_on_in = Arc::clone(&b_on_after_send);
+        let b_sent_after_send = Arc::new(AtomicUsize::new(0));
+        let b_sent_in = Arc::clone(&b_sent_after_send);
+        let b_overloaded_after_send = Arc::new(AtomicBool::new(false));
+        let b_over_in = Arc::clone(&b_overloaded_after_send);
+        on_between_pools(move |pool| {
+            assert_eq!(pool, 0);
+            memberships_in.store(since_a_hook.memberships((p_id, 0)), SeqCst);
+            let ok = admitted_hook.sent_booked((0, Key::Seed(1)), FIRST, (p_id, 0), (part, None));
+            sent_ok_in.store(ok, SeqCst);
+            a_on_in.store(since_a_hook.load.on.read().0.max(0) as usize, SeqCst);
+            a_sent_in.store(since_a_hook.load.sent.read().0.max(0) as usize, SeqCst);
+            if let Some(since_b) = &since_b_hook {
+                b_on_in.store(since_b.load.on.read().0.max(0) as usize, SeqCst);
+                b_sent_in.store(since_b.load.sent.read().0.max(0) as usize, SeqCst);
+                let over = admitted_hook
+                    .verdicts(&limits_b_hook, Some(-100))
+                    .overloaded(Role::Prefill, (p_id, 0))
+                    == Some(true);
+                b_over_in.store(over, SeqCst);
+            }
+            hooked_in.store(true, SeqCst);
+        });
+
+        let mut deferred = DeferredDrops::default();
+        let pools = [
+            Some((0, (&p_list, Some(&pub_a2), &[p_id][..], None, 0))),
+            Some((1, (&d_list, Some(&d_pub), &[d_id][..], None, 0))),
+        ];
+        let _ = admitted.staffed_into_pools(
+            &limits_a,
+            &pools,
+            None,
+            (&clock, now + Duration::from_secs(2)),
+            &mut deferred,
+            (|_| true, |_| {}),
+        );
+        on_between_pools(|_| {});
+
+        assert!(hooked.load(SeqCst), "between-pools hook must run");
+        assert!(
+            sent_ok.load(SeqCst),
+            "Booking::sent must retain dispatched booking on reactivated Since before sync_senders"
+        );
+        assert_eq!(a_on_after_send.load(SeqCst), 1, "shared={shared}");
+        assert_eq!(a_sent_after_send.load(SeqCst), 1, "shared={shared}");
+        if let Some(since_b) = &since_b {
+            assert_eq!(
+                b_on_after_send.load(SeqCst),
+                1,
+                "live admission B must count A's parked booking dispatch before sync_senders"
+            );
+            assert_eq!(
+                b_sent_after_send.load(SeqCst),
+                1,
+                "live admission B must record sent.requests for A's parked booking dispatch"
+            );
+            assert!(
+                b_overloaded_after_send.load(SeqCst),
+                "live admission B must mark worker overloaded before sync_senders so cached B requests cannot exceed sent.requests"
+            );
+            assert_eq!(since_a.memberships((p_id, 0)), 2);
+            assert_eq!(since_b.memberships((p_id, 0)), 2);
+        } else {
+            assert_eq!(
+                since_a.memberships((p_id, 0)),
+                1,
+                "sync_senders must restore exact exclusive membership count after reactivation"
+            );
+        }
+        assert!(
+            memberships_before_send.load(SeqCst) > 1,
+            "reactivate() must store a provisional shared membership count before sync_senders \
+             (shared={shared}, got={})",
+            memberships_before_send.load(SeqCst)
+        );
+        drop((pub_a2, pub_b1, d_pub));
+    }
 }
 
 #[test]

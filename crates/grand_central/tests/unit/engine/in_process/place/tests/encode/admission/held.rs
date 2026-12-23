@@ -227,9 +227,7 @@ fn gated_by_encoders() -> &'static InProcess {
         "prefill": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    holding(document, lines)
+    holding(by_turns(), lines)
 }
 
 #[test]
@@ -275,9 +273,7 @@ async fn an_empty_pool_of_the_encoders_gives_no_ticket_its_turn() {
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = holding(document, lines);
+    let engine = holding(by_turns(), lines);
     let three = Three::of([1, 1, 0], |_, _| false);
     let said: Said<'_> = (&[], &[1; 1]);
     let item = EncodeItems {
@@ -321,9 +317,7 @@ async fn a_ticket_with_an_item_whose_encoders_left_waits_for_its_pairs_line() {
         "prefill": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = by_turns();
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = holding(document, lines);
+    let engine = holding(by_turns(), lines);
     let mut three = Three::of([1, 1, 1], |_, _| false);
     let reports = |waiting| {
         let mut stated = queued(&[1]);

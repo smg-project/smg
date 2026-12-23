@@ -105,6 +105,7 @@ impl Checked {
             let placed = proto::EncodePlaced {
                 encoders: Vec::with_capacity(stated.keys.len()),
                 one: false,
+                overload_lifted: false,
             };
             Box::new(Items { stated, placed })
         });
@@ -252,6 +253,7 @@ impl Checked {
             let room = &mut items.placed;
             room.encoders.extend(placed.encoders().iter().map(target));
             room.one = placed.one();
+            room.overload_lifted = placed.overload_lifted();
             ItemsPlaced(items)
         });
         (mem::take(&mut self.id), encode)
@@ -263,6 +265,13 @@ impl Checked {
 
     pub(crate) fn hashes_read(&self, spec: &AppliedSpec) -> usize {
         spec.block_hashes_read(self.hash_kind, self.facts.block_size)
+    }
+
+    pub(crate) const fn token_block_size(&self) -> u32 {
+        match self.hash_kind {
+            HashKind::Token => self.facts.block_size,
+            HashKind::Text => 0,
+        }
     }
 
     /// Invariants: a token frame's first page is its partition's seed, and a text frame's is that

@@ -1,7 +1,5 @@
 # The second load limit counts whole prompts, so a ticket's size is its prompt's tokens.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]

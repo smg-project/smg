@@ -1,10 +1,25 @@
 //! Booking and token charge counts for the hold and rate limit tests.
 
-use std::sync::{atomic::Ordering::SeqCst, Arc};
+use std::{
+    cell::Cell,
+    sync::{atomic::Ordering::SeqCst, Arc},
+};
 
 use rustc_hash::FxHashMap;
 
-use super::{Admitted, Bookings, Standing, SHARDS};
+use super::{Admitted, Bookings, Part, Standing, SHARDS};
+
+thread_local! {
+    static LOOKUPS: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(super) fn looked_up() {
+    LOOKUPS.with(|count| count.set(count.get() + 1));
+}
+
+pub(crate) fn lookups() -> u32 {
+    LOOKUPS.with(Cell::get)
+}
 
 /// Bookings that still hold a pool must end by the request's last word.
 pub(crate) fn booked(admitted: &Admitted) -> usize {
@@ -18,6 +33,11 @@ pub(crate) fn booked(admitted: &Admitted) -> usize {
         parts += booked.filter(|booking| booking.pools != 0).count();
     }
     parts
+}
+
+pub(crate) fn with_kept_locked<R>(admitted: &Admitted, f: impl FnOnce() -> R) -> R {
+    let _kept = admitted.kept.lock();
+    f()
 }
 
 pub(crate) fn worker_on_reader(admitted: &Admitted, pool: usize) -> Box<dyn Fn() -> i64> {
@@ -111,6 +131,23 @@ pub(crate) fn chosen(admitted: &Admitted) -> usize {
     })
 }
 
+pub(crate) fn at_the_crossing(step: impl FnMut() + 'static) {
+    super::super::tests::at_the_crossing(step);
+}
+
+pub(crate) fn at_the_rejudge(step: impl FnOnce() + 'static) {
+    super::super::tests::at_the_rejudge(step);
+}
+
+pub(crate) fn released(admitted: &Admitted, pool: usize) {
+    admitted.senders.load().for_each(&mut |_, members| {
+        let of_pool = members.iter().filter(|member| member.pool == pool);
+        for member in of_pool.filter(|member| member.load.on.read().0 > 0) {
+            member.unpicked(Part::default(), 0, true);
+        }
+    });
+}
+
 /// Each shard holds one booking map and three charge maps, even when empty.
 #[test]
 fn an_engine_that_keeps_no_charge_holds_1536_bytes_for_the_words() {
@@ -148,4 +185,109 @@ fn a_validated_spec_leaves_its_booking_table_unallocated() {
     let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
     let admitted = spec.engine().admitted().expect("an admission");
     assert!(admitted.bookings.get().is_none());
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn outs(admitted: &Admitted) -> usize {
+    admitted.bookings.get().map_or(0, |bookings| {
+        bookings.0.iter().map(|kept| kept.lock().outs.len()).sum()
+    })
+}
+
+#[cfg(feature = "controller")]
+pub(crate) fn kept_offer_stub() -> super::KeptOffer {
+    super::KeptOffer(std::sync::Weak::new(), Part::default(), 0, 0)
+}
+
+#[cfg(feature = "controller")]
+impl Admitted {
+    pub(crate) fn out_was_put_out(&self, lease: u64) -> bool {
+        use super::{Key, OfLease};
+
+        let standing = self.bookings.of(Key::Lease(lease)).lock();
+        matches!(
+            standing.outs.get(&lease),
+            Some(OfLease::Listed { listed, .. }) if listed.was_put_out()
+        )
+    }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_kept_pair_offer_leaves_when_both_distinct_sides_end_and_stays_on_duplicate_side() {
+    use serde_json::json;
+
+    use super::{OfLease, DECODES, FIRST};
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        stages::registry::StageRegistry,
+        tracking::lease::Side,
+    };
+
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("a preset");
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+            "decode": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+            ],
+        },
+    }))
+    .expect("an admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let admitted = spec.engine().admitted().expect("an admission");
+    let room = admitted.load_limits(0, "m").expect("load limits");
+
+    admitted.ended_side(99, Side::Prefill);
+    let shard = &admitted.bookings.get().expect("a table").0[99 % SHARDS];
+    assert_eq!(
+        shard.lock().outs.capacity(),
+        0,
+        "a miss on an empty shard reserves nothing"
+    );
+
+    for (lease, first, second) in [
+        (1, Side::Prefill, Side::Decode),
+        (2, Side::Decode, Side::Prefill),
+    ] {
+        admitted.keep_out(
+            lease,
+            OfLease::Offered {
+                room: Arc::clone(&room),
+                part: Part::default(),
+                pools: FIRST | DECODES,
+                band: -100,
+                ended: None,
+            },
+        );
+        assert_eq!(outs(admitted), 1, "{first:?}: offer kept");
+        admitted.ended_side(lease, Side::Encode);
+        assert_eq!(
+            outs(admitted),
+            1,
+            "{first:?}: encode before first keeps offer"
+        );
+        admitted.ended_side(lease, first);
+        assert_eq!(outs(admitted), 1, "{first:?}: first side leaves offer live");
+        admitted.ended_side(lease, first);
+        assert_eq!(outs(admitted), 1, "{first:?}: duplicate side keeps offer");
+        admitted.ended_side(lease, Side::Encode);
+        admitted.ended_side(lease, Side::Single);
+        assert_eq!(outs(admitted), 1, "{first:?}: non-pair sides keep offer");
+        admitted.ended_side(lease, second);
+        assert_eq!(
+            outs(admitted),
+            0,
+            "{first:?} then {second:?}: both distinct sides remove offer"
+        );
+    }
 }

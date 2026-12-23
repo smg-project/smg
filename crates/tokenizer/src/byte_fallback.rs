@@ -329,6 +329,88 @@ impl PieceTable {
         out
     }
 
+    /// Renders `ids` alongside per-byte dense ownership ranges, pending dense boundary map, and
+    /// `base_dense` (number of non-skipped tokens in `ids[..held]`).
+    pub(crate) fn render_tracked(
+        &self,
+        ids: &[TokenIdType],
+        held: usize,
+        skip_special_tokens: bool,
+    ) -> (String, Vec<(u32, u32)>, Vec<u32>, u32) {
+        let mut out = String::with_capacity(ids.len() * 4);
+        let mut owners = Vec::with_capacity(ids.len() * 4);
+        let mut run_bytes = Vec::new();
+        let mut run_owners = Vec::new();
+        let mut pending_dense = Vec::with_capacity(ids.len().saturating_sub(held) + 1);
+        let mut dense = 0u32;
+        let mut base_dense = 0u32;
+        for (tok_idx, &id) in ids.iter().enumerate() {
+            if tok_idx == held {
+                base_dense = dense;
+                pending_dense.push(0);
+            }
+            let entry = self.entry(id);
+            let flag = entry.flag();
+            if (skip_special_tokens && flag >= SPECIAL_PLAIN)
+                || (!skip_special_tokens && flag == ABSENT)
+            {
+                if tok_idx >= held {
+                    pending_dense.push(dense - base_dense);
+                }
+                continue;
+            }
+            let own = (dense, dense + 1);
+            dense += 1;
+            if tok_idx >= held {
+                pending_dense.push(dense - base_dense);
+            }
+            if flag == BYTE {
+                run_bytes.push(entry.byte_value());
+                run_owners.push(own);
+            } else if !skip_special_tokens && flag >= SPECIAL_PLAIN {
+                let text = self.text_of(entry);
+                if let Some(byte) = byte_token(text) {
+                    run_bytes.push(byte);
+                    run_owners.push(own);
+                } else {
+                    crate::tracked_decode::close_byte_run_into(
+                        &mut run_bytes,
+                        &mut run_owners,
+                        &mut out,
+                        &mut owners,
+                    );
+                    out.push_str(text);
+                    owners.extend(std::iter::repeat_n(own, text.len()));
+                }
+            } else {
+                crate::tracked_decode::close_byte_run_into(
+                    &mut run_bytes,
+                    &mut run_owners,
+                    &mut out,
+                    &mut owners,
+                );
+                let text = self.text_of(entry);
+                out.push_str(text);
+                owners.extend(std::iter::repeat_n(own, text.len()));
+            }
+        }
+        if pending_dense.is_empty() {
+            base_dense = dense;
+            pending_dense.push(0);
+        }
+        crate::tracked_decode::close_byte_run_into(
+            &mut run_bytes,
+            &mut run_owners,
+            &mut out,
+            &mut owners,
+        );
+        if self.strips_leading_space && out.starts_with(' ') {
+            out.remove(0);
+            owners.remove(0);
+        }
+        (out, owners, pending_dense, base_dense)
+    }
+
     /// `run` is left empty and holds the bytes of a byte run until it closes.
     pub(crate) fn render_into(
         &self,
@@ -550,6 +632,9 @@ struct BfWindow {
     token_ids: Vec<TokenIdType>,
     cached_prefix: String,
     prefix_index: usize,
+    saved_ids: Vec<TokenIdType>,
+    saved_prefix: String,
+    saved_prefix_index: usize,
 }
 
 impl BfWindow {
@@ -557,6 +642,30 @@ impl BfWindow {
         self.token_ids.clear();
         self.cached_prefix.clear();
         self.prefix_index = 0;
+        self.clear_saved();
+    }
+
+    fn clear_saved(&mut self) {
+        self.saved_ids.clear();
+        self.saved_prefix.clear();
+        self.saved_prefix_index = 0;
+    }
+
+    fn snapshot_pending(&mut self) {
+        self.saved_ids.clear();
+        self.saved_ids.extend_from_slice(&self.token_ids);
+        self.saved_prefix.clear();
+        self.saved_prefix.push_str(&self.cached_prefix);
+        self.saved_prefix_index = self.prefix_index;
+    }
+
+    #[inline]
+    fn pending_len(&self) -> usize {
+        if self.saved_ids.is_empty() {
+            self.token_ids.len().saturating_sub(self.prefix_index)
+        } else {
+            self.saved_ids.len().saturating_sub(self.saved_prefix_index)
+        }
     }
 }
 
@@ -617,6 +726,190 @@ impl ByteFallbackStream {
     #[inline]
     pub(crate) fn window_len(&self) -> usize {
         self.window.as_ref().map_or(0, |w| w.token_ids.len())
+    }
+
+    #[inline]
+    pub(crate) fn pending_mark_pos(&self) -> usize {
+        if self.state != STREAM_WINDOW {
+            return 0;
+        }
+        self.window.as_ref().map_or(0, |w| w.pending_len())
+    }
+
+    pub(crate) fn step_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let entry = self.table.entry(token_id);
+        if entry.flag().wrapping_sub(TEXT_PLAIN) < self.fast_limit {
+            self.last_id = token_id;
+            out.push_str(self.table.packed_text_of(entry));
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok((true, 0));
+        }
+        if self.state != STREAM_WINDOW {
+            let appended = self.step_slow_into(token_id, out)?;
+            if appended {
+                for _ in marks.drain(..) {
+                    resolved.push(0..0);
+                }
+            } else if self.state == STREAM_WINDOW {
+                if let Some(w) = self.window.as_mut() {
+                    if w.token_ids.len() > w.prefix_index {
+                        w.snapshot_pending();
+                    }
+                }
+            }
+            return Ok((appended, 0));
+        }
+        self.step_window_with_marks_into(token_id, marks, resolved, out)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_window_with_marks_into(
+        &mut self,
+        token_id: TokenIdType,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<(bool, usize)> {
+        let skip = self.skip_special_tokens;
+        let w = self.window.get_or_insert_with(Box::default);
+        let had_saved = !w.saved_ids.is_empty();
+        let pending_before = w.pending_len();
+        if pending_before == 0 && marks.is_empty() {
+            let appended = self.step_slow_into(token_id, out)?;
+            if !appended && self.state == STREAM_WINDOW {
+                if let Some(w) = self.window.as_mut() {
+                    if w.token_ids.len() > w.prefix_index {
+                        w.snapshot_pending();
+                    }
+                }
+            }
+            return Ok((appended, 0));
+        }
+        if had_saved {
+            w.saved_ids.push(token_id);
+        } else {
+            w.snapshot_pending();
+            w.saved_ids.push(token_id);
+        }
+        let before = out.len();
+        let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
+        let eager = self.eager_stop_matching;
+        let step = self
+            .tokenizer
+            .decode_step_into(token_id, ids, pfx, idx, skip, eager, out)?;
+        self.mismatches += u32::from(step.prefix_mismatch);
+        let mut prior = 0;
+        if step.appended {
+            let emitted = &out[before..];
+            let single_char = emitted
+                .chars()
+                .next()
+                .is_some_and(|c| c.len_utf8() == emitted.len());
+            if !marks.is_empty() || !single_char {
+                let flush = crate::sequence::WindowFlush {
+                    ids: &w.saved_ids,
+                    prefix_index: w.saved_prefix_index,
+                    old_prefix: &w.saved_prefix,
+                    emitted,
+                    skip_special_tokens: skip,
+                };
+                prior = crate::sequence::resolve_window_marks(
+                    self.tokenizer.as_ref(),
+                    &flush,
+                    None,
+                    pending_before,
+                    marks,
+                    resolved,
+                );
+            }
+            w.clear_saved();
+        } else if w.prefix_index == w.token_ids.len() {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            w.clear_saved();
+        }
+        if w.prefix_index == w.token_ids.len()
+            && !w.cached_prefix.is_empty()
+            && !w.cached_prefix.ends_with('\u{FFFD}')
+        {
+            let limit = active_plain_limit(skip);
+            let last = w.token_ids.last().copied();
+            if let Some(id) =
+                last.filter(|&i| self.table.entry(i).flag().wrapping_sub(TEXT_PLAIN) < limit)
+            {
+                (self.last_id, self.state, self.fast_limit) = (id, STREAM_FAST, limit);
+                w.clear();
+            }
+        }
+        Ok((step.appended, prior))
+    }
+
+    pub(crate) fn finish_with_marks_into(
+        &mut self,
+        marks: &mut Vec<(usize, usize)>,
+        resolved: &mut Vec<std::ops::Range<usize>>,
+        out: &mut String,
+    ) -> Result<bool> {
+        let was_window = self.state == STREAM_WINDOW;
+        let seeded = self.seeded;
+        (self.state, self.fast_limit, self.seeded) = (STREAM_EMPTY, 0, false);
+        if !was_window {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok(false);
+        }
+        let Some(w) = self.window.as_mut() else {
+            for _ in marks.drain(..) {
+                resolved.push(0..0);
+            }
+            return Ok(false);
+        };
+        if !marks.is_empty() && w.saved_ids.is_empty() {
+            w.snapshot_pending();
+        }
+        let (ids, pfx, idx) = (&mut w.token_ids, &mut w.cached_prefix, &mut w.prefix_index);
+        let skip = self.skip_special_tokens;
+        let step = if seeded {
+            self.tokenizer.finish_decode(ids, pfx, idx, skip)?
+        } else {
+            self.tokenizer.finish_unseeded_decode(ids, pfx, idx, skip)?
+        };
+        if step.prefix_mismatch {
+            self.mismatches += 1;
+        }
+        let text = step.into_text();
+        if !marks.is_empty() {
+            let flush = crate::sequence::WindowFlush {
+                ids: &w.saved_ids,
+                prefix_index: w.saved_prefix_index,
+                old_prefix: &w.saved_prefix,
+                emitted: &text,
+                skip_special_tokens: skip,
+            };
+            crate::sequence::resolve_window_marks(
+                self.tokenizer.as_ref(),
+                &flush,
+                Some(!seeded),
+                0,
+                marks,
+                resolved,
+            );
+        }
+        w.clear_saved();
+        let non_empty = !text.is_empty();
+        out.push_str(&text);
+        Ok(non_empty)
     }
 
     #[cold]

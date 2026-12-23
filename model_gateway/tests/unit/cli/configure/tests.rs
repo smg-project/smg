@@ -168,6 +168,207 @@ fn the_controllers_address_reaches_the_router_configuration() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_controllers_address_refuses_zmq_flags_and_urls() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    for (flags, expected) in [
+        (
+            &["--worker-urls", "ipc:///tmp/smg-zmq/engine.ipc"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &["--worker-urls", "tcp://127.0.0.1:5555"][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &[
+                "--worker-urls",
+                "grpc://worker:50051",
+                "ipc:///tmp/smg-zmq/engine.ipc",
+            ][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (
+            &[
+                "--pd-disaggregation",
+                "--prefill",
+                "ipc:///tmp/smg-zmq/prefill.ipc",
+                "--decode",
+                "http://decode:8000",
+            ][..],
+            "ipc:// or tcp:// worker URL",
+        ),
+        (&["--zmq-engine-count", "2"][..], "--zmq-engine-count"),
+        (
+            &["--decode-zmq-engine-count", "2"][..],
+            "--decode-zmq-engine-count",
+        ),
+        (
+            &["--zmq-startup-timeout-secs", "600"][..],
+            "--zmq-startup-timeout-secs",
+        ),
+    ] {
+        let argv = line(&[&under[..], flags].concat());
+        let refused = router_config(&argv).expect_err("ZMQ settings beside controller address");
+        assert!(
+            refused.contains("grand_central_address")
+                && refused.contains("ZMQ")
+                && refused.contains(expected),
+            "{flags:?}: {refused}"
+        );
+    }
+
+    let in_process = router_config(&line(&[
+        "--grand-central",
+        "on",
+        "--worker-urls",
+        "ipc:///tmp/smg-zmq/engine.ipc",
+        "--zmq-engine-count",
+        "2",
+        "--zmq-startup-timeout-secs",
+        "600",
+    ]))
+    .expect("in-process Grand Central accepts ZMQ flags");
+    assert_eq!(in_process.grand_central_address, None);
+    assert_eq!(in_process.zmq_engine_count, Some(2));
+    assert_eq!(in_process.zmq_startup_timeout_secs, 600);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn explicit_default_zmq_startup_timeout_is_refused_beside_controller_address() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    let omitted = router_config(&line(&under)).expect("omitted ZMQ timeout passes");
+    assert_eq!(omitted.zmq_startup_timeout_secs, 3600);
+
+    let explicit = router_config(&line(
+        &[&under[..], &["--zmq-startup-timeout-secs", "3600"]].concat(),
+    ))
+    .expect_err("explicit 3600 beside controller address must be refused");
+    assert!(
+        explicit.contains("grand_central_address")
+            && explicit.contains("ZMQ")
+            && explicit.contains("--zmq-startup-timeout-secs"),
+        "{explicit}"
+    );
+
+    let off = router_config(&line(&[
+        "--grand-central-address",
+        "controller:30100",
+        "--zmq-startup-timeout-secs",
+        "3600",
+    ]))
+    .expect_err("controller without --grand-central on still reports the switch");
+    assert!(
+        off.contains("grand_central_address") && off.contains("--grand-central on"),
+        "{off}"
+    );
+
+    let in_process = router_config(&line(&[
+        "--grand-central",
+        "on",
+        "--worker-urls",
+        "ipc:///tmp/smg-zmq/engine.ipc",
+        "--zmq-startup-timeout-secs",
+        "3600",
+    ]))
+    .expect("in-process Grand Central accepts explicit 3600");
+    assert_eq!(in_process.zmq_startup_timeout_secs, 3600);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn controller_address_refuses_worker_urls_discarded_by_routing_mode() {
+    let line = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let under = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+    ];
+    for flags in [
+        &[
+            "--pd-disaggregation",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--epd-disaggregation",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--epd-disaggregation",
+            "--backend",
+            "sglang",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &[
+            "--pd-disaggregation",
+            "--prefill",
+            "http://prefill:8000",
+            "--worker-urls",
+            "ipc:///tmp/smg-zmq/engine.ipc",
+        ][..],
+        &["--prefill", "ipc:///tmp/smg-zmq/prefill.ipc"][..],
+        &["--encode", "tcp://127.0.0.1:5555"][..],
+        &["--decode", "ipc:///tmp/smg-zmq/decode.ipc"][..],
+    ] {
+        let refused = router_config(&line(&[&under[..], flags].concat()))
+            .expect_err("discarded ZMQ worker URL beside controller address must be refused");
+        assert!(
+            refused.contains("grand_central_address")
+                && refused.contains("ZMQ")
+                && refused.contains("ipc:// or tcp:// worker URL"),
+            "{flags:?}: {refused}"
+        );
+    }
+
+    let http_discarded = router_config(&line(
+        &[
+            &under[..],
+            &["--pd-disaggregation", "--worker-urls", "http://worker:8000"],
+        ]
+        .concat(),
+    ))
+    .expect_err("discarded HTTP worker URL beside controller address must be refused");
+    assert!(
+        http_discarded.contains("grand_central_address")
+            && http_discarded.contains("--worker-urls")
+            && !http_discarded.contains("ZMQ"),
+        "{http_discarded}"
+    );
+}
+
 #[test]
 fn the_controller_answer_wait_reaches_both_configurations() {
     let flag = "--grand-central-answer-wait-ms";
@@ -226,6 +427,28 @@ fn the_root_of_the_controllers_dial_reaches_the_router_configuration() {
     assert!(
         alone.contains("grand_central_ca_cert_path") && alone.contains("--grand-central-address"),
         "{alone}"
+    );
+
+    let mtls = [
+        "--grand-central",
+        "on",
+        "--grand-central-address",
+        "controller:30100",
+        "--grand-central-ca-cert-path",
+        "/etc/smg/controller/ca.crt",
+        "--grand-central-client-cert-path",
+        "/etc/smg/controller/client.crt",
+        "--grand-central-client-key-path",
+        "/etc/smg/controller/client.key",
+    ];
+    let config = router_config(&line(&mtls)).expect("mTLS flags parse and validate");
+    assert_eq!(
+        config.grand_central_client_cert_path.as_deref(),
+        Some("/etc/smg/controller/client.crt")
+    );
+    assert_eq!(
+        config.grand_central_client_key_path.as_deref(),
+        Some("/etc/smg/controller/client.key")
     );
 }
 
@@ -655,6 +878,40 @@ const ROUTING_FLAGS: &[Row] = &[
         "it names the root that proves the controller's certificate and moves none of the document",
     ),
     kept(
+        "grand-central-client-cert-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.crt",
+            "--grand-central-client-key-path",
+            "/etc/smg/controller/client.key",
+        ],
+        "it names the client certificate for controller mTLS and moves none of the document",
+    ),
+    kept(
+        "grand-central-client-key-path",
+        &[
+            "--grand-central",
+            "on",
+            "--grand-central-address",
+            "controller:30100",
+            "--grand-central-ca-cert-path",
+            "/etc/smg/controller/ca.crt",
+        ],
+        &[
+            "/etc/smg/controller/client.key",
+            "--grand-central-client-cert-path",
+            "/etc/smg/controller/client.crt",
+        ],
+        "it names the client key for controller mTLS and moves none of the document",
+    ),
+    kept(
         "print-policy-spec",
         &[],
         &[],
@@ -893,6 +1150,87 @@ fn the_print_checks_its_document_as_the_gateway_checks_one_it_hosts() {
         tenant.refusal(),
         Some("view.headers[0]: header \"x-tenant-id\" is on the deny-list")
     );
+}
+
+#[test]
+fn the_print_refuses_a_line_that_leaves_a_family_out() {
+    let mut over = vec!["smg"];
+    over.extend_from_slice(PAIR);
+    over.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "x-k7",
+        "--print-policy-spec",
+    ]);
+    let nine = printed(&over);
+    assert!(nine.document().is_some(), "{nine:?}");
+    assert!(
+        nine.refusal().is_some_and(|said| {
+            said.contains("the policy spec these flags mean")
+                && said.contains("single (")
+                && said.contains("a spec names eight sources of its key at most")
+                && said.contains("a start under `--grand-central on` answers each such request 501")
+                && !said.contains(". ")
+        }),
+        "{nine:?}"
+    );
+
+    let mut clash = vec!["smg"];
+    clash.extend_from_slice(PAIR);
+    clash.extend_from_slice(&[
+        "--prefill-policy",
+        "prefix_hash",
+        "--decode-policy",
+        "least_load",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "--print-policy-spec",
+    ]);
+    let two_lists = printed(&clash);
+    assert!(two_lists.document().is_some(), "{two_lists:?}");
+    assert!(
+        two_lists.refusal().is_some_and(|said| {
+            said.contains("single (")
+                && said.contains("the two sides read two lists of key sources and a spec names one")
+        }),
+        "{two_lists:?}"
+    );
+
+    let mut fits = vec!["smg"];
+    fits.extend_from_slice(PAIR);
+    fits.extend_from_slice(&[
+        "--prefill-policy",
+        "round_robin",
+        "--decode-policy",
+        "round_robin",
+        "--policy",
+        "manual",
+        "--routing-key-headers",
+        "x-k0",
+        "x-k1",
+        "x-k2",
+        "x-k3",
+        "x-k4",
+        "x-k5",
+        "x-k6",
+        "--print-policy-spec",
+    ]);
+    let eight = printed(&fits);
+    assert_eq!(eight.refusal(), None, "{eight:?}");
+    assert_eq!(read_back(&eight).bindings.len(), 2);
 }
 
 #[test]
@@ -1377,4 +1715,71 @@ fn stock_cli_breaker_defaults_match_worker_crate_and_flags_override() {
     let registration = disabled.registration_settings();
     assert!(!registration.circuit_breaker_enabled);
     assert_eq!(registration.circuit_breaker.failure_threshold, u32::MAX);
+}
+
+#[test]
+fn stock_cli_health_defaults_match_worker_crate_and_flags_override() {
+    use smg_worker::worker::HealthCheckConfig as WorkerHealth;
+
+    let argv = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("smg")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let stock = router_config(&argv(&[])).expect("stock gateway parses");
+    let stock_registration = stock.registration_settings();
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth::default(),
+        "stock CLI health settings must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health_check_timeout_secs,
+        WorkerHealth::default().timeout_secs,
+        "stock CLI health_check_timeout_secs must equal the worker crate default"
+    );
+    assert_eq!(
+        stock_registration.health,
+        WorkerHealth {
+            timeout_secs: 5,
+            check_interval_secs: 60,
+            success_threshold: 2,
+            failure_threshold: 3,
+            disable_health_check: false,
+            drain_settle_secs: 5,
+        }
+    );
+
+    let overridden = router_config(&argv(&[
+        "--health-check-timeout-secs",
+        "12",
+        "--health-check-interval-secs",
+        "45",
+        "--health-success-threshold",
+        "4",
+        "--health-failure-threshold",
+        "7",
+        "--drain-settle-secs",
+        "9",
+    ]))
+    .expect("overridden health flags parse");
+    let overridden_registration = overridden.registration_settings();
+    assert_eq!(overridden_registration.health_check_timeout_secs, 12);
+    assert_eq!(
+        overridden_registration.health,
+        WorkerHealth {
+            timeout_secs: 12,
+            check_interval_secs: 45,
+            success_threshold: 4,
+            failure_threshold: 7,
+            disable_health_check: false,
+            drain_settle_secs: 9,
+        }
+    );
+
+    let disabled =
+        router_config(&argv(&["--disable-health-check"])).expect("disabled health flag parses");
+    assert!(disabled.registration_settings().health.disable_health_check);
 }

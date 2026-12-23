@@ -12,10 +12,10 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 |---|---|
 | `scheduler.mode` | Removed: a scheduler that is written holds requests. |
 | Under `share: auto`, a gateway running its own spec counts Ready, non-terminating pods under `--router-selector`, otherwise live mesh members once per address. With neither, it takes the whole. | A gateway takes one part in as many as there are gateways. A number still states the part. |
-| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states under a gateway that runs alone, and a controller refuses the key. | Named tenants may override any of the six amounts under a controller too. Requests with no tenant share one budget. |
+| [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states; no-tenant requests and tenants past 65,536 each share one default-sized fallback budget. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
 
-The target design also adds a block `refusal` and a queue's `limit_percent` and `preemptible`.
+The target design also adds a block `refusal` and a queue's `preemptible`.
 Each queue below reads the request's [priority after its tenant's cap](policy-spec.md#tenants).
 
 ## The spec
@@ -30,11 +30,11 @@ An admission's fields:
 | `load_limits` | Each role has its own limits. Every binding that names this admission must serve those roles. | At least one limit per listed role, at most six in all. | None |
 | `load_limits.<role>[].limit` | The most for one worker, in the units of `metrics`. | A number from 1e-12 to 1e12, `signal.<name>` (read from 1e-12 to 1e12), or `load.max_running` for the worker's own running window. A worker that states no window always has capacity. | Required |
 | `load_limits.<role>[].metrics` | The worker values measured against the limit, summed as in `has-room`. | A list of one metric or more. One worker's sum reads at most 1e27, over every ceiling. | Required |
-| `load_limits.<role>[].metrics[].name` | A `load.` or `sent.` name, or `signal.<name>`. One name is a load limit's own, `sent.uncached_tokens`. | No `request.` or `candidate.` name. No name twice in one load limit. | Required |
+| `load_limits.<role>[].metrics[].name` | A `load.` or `sent.` name, `candidate.in_flight` (`single` or `prefill`), `sent.uncached_tokens`, `signal.<name>`, `request.prompt_tokens`, or `request.max_output_tokens`. | No other `candidate.` or `request.` name. No name twice in one load limit; request metrics need a worker metric or signal limit. | Required |
 | `load_limits.<role>[].metrics[].multiplier` | What one unit of the value counts. | Above 0, at most 1e15. | 1 |
 | `load_limits.<role>[].headroom_percent` | The percent of the limit kept free: what is left is the worker's ceiling. | A whole number from 0 to 99. | 0 |
 | `load_limits.<role>[].reopen_at_percent` | The percent of its ceiling at which an overloaded worker has capacity again. | A whole number from 1 to 100. | 90 |
-| `scheduler` | Queues for limits that count sends. | Required exactly when a limit names a `sent.` metric. | None |
+| `scheduler` | Queues for limits that count sends or requests in flight. | Optional; when written, each non-`encode` role under `load_limits` needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`. | None |
 | `scheduler.mode` | `count-only` judges and counts. `enforce` also holds. | The two words. | `count-only` |
 | `scheduler.retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
@@ -44,13 +44,11 @@ An admission's fields:
 
 **An admission states `load_limits`, `rate_limits` or both.**
 The filter `has-capacity` checks each worker against every limit for its role, at every priority.
-A limit with a `sent.` metric also controls the queue, even if it reads a report too.
+A limit with a `sent.` metric or `candidate.in_flight` also controls the queue, even if it reads a report too.
 With only reports or signals, omit `scheduler`.
 
 For example, a `single` limit of 3 on `load.queued` steers requests away from workers with three queued requests.
-Set `view.max_report_age_ms` to bound the age of the report.
 A failed HTTP poll keeps the last sample.
-If that sample exceeds the age bound, the worker fails the limit.
 A withdrawn sample adds no queue capacity, and no limit that reads a report vetoes the worker until it reports again.
 
 **A binding's `admission` takes a name of that section, and an admission that a binding names is on.**
@@ -62,10 +60,10 @@ It also refuses these:
 | Path | What is refused |
 |---|---|
 | `admissions.NAME.scheduler.mode` | `enforce` under a host whose catalog does not say that it holds requests. |
-| `admissions.NAME.load_limits` | An unknown role, a seventh limit across roles, or a scheduler with limits that omit all `sent.` metrics. |
-| `admissions.NAME.load_limits.ROLE` | A role that lists no load limit. |
+| `admissions.NAME.load_limits` | An unknown role, a seventh limit across roles, or a scheduler with no role naming a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`. |
+| `admissions.NAME.load_limits.ROLE` | A role that lists no load limit, or under a scheduler a non-`encode` role whose limits name no `sent.` metric (or `candidate.in_flight` on `single` or `prefill`). |
 | `admissions.NAME.load_limits.ROLE[N].metrics[M].name` | A name that the load limit states twice. |
-| `admissions.NAME.scheduler` | A scheduler without limits, or a `sent.` metric without a scheduler. |
+| `admissions.NAME.scheduler` | A scheduler without load limits. |
 | `admissions.NAME.scheduler.queues` | No queue, or more than eight queues. |
 | `admissions.NAME.scheduler.queues[N].priority` | A priority that an earlier queue states, or no priority beside another queue. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
@@ -77,7 +75,6 @@ It also refuses these:
 | `admissions.NAME.scheduler.queues[N].order` | `tenant-fair` in an admission that is on, under a host that states no tenant. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that is on, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
-| `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that is on, under the standalone controller. |
 | `admissions.NAME.rate_limits[N].tenants.ID` | An entry that states no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `signals.NAME.max_age_ms` | Left unset while a load limit reads that signal. |
 | `bindings[N].admission` | A name that the spec does not list. |
@@ -97,7 +94,7 @@ An admission adds three words of that kind, over the bindings that can take one 
 
 - The bindings of one admission that take one model's requests state the same `labels`: they read the same workers.
 
-- With a scheduler, profiles on the same side use the same `sent_ttl_ms` and `sent_report_delay_ms`.
+- Where a non-`encode` load limit reads `sent.requests`, `sent.tokens` or `sent.uncached_tokens`, profiles on the same side use the same `sent_ttl_ms` and `sent_report_delay_ms`.
 
 More notes:
 
@@ -120,8 +117,6 @@ Each writes only the words that it needs: [the policy spec](policy-spec.md#admis
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -155,8 +150,6 @@ Higher bands skip the queue and still use the worker verdict.
 
 ```yaml
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   prefill:
     filter: [healthy, not-overloaded, not-tried]
@@ -178,6 +171,8 @@ admissions:
         - limit: 750
           metrics:
             - name: load.active_kv_permille
+            - name: sent.requests
+              multiplier: 10
           reopen_at_percent: 95
     scheduler:
       mode: enforce
@@ -193,9 +188,8 @@ bindings:
     admission: low_band
 ```
 
-Below band 0, a request waits when every prefill worker reaches 200,000 prompt tokens, waiting or on their way.
-At every priority the decode filter steers away from a worker at 750 per thousand active KV usage.
-That limit never holds a ticket.
+Below band 0, a request waits when every prefill worker reaches 200,000 prompt tokens, waiting or on their way, or when every decode worker reaches 750 per thousand active KV usage, counting each newly sent request as 10.
+Higher bands skip the queue and still use both worker verdicts.
 
 ## Sends across a push
 

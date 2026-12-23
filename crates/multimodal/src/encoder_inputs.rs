@@ -331,7 +331,31 @@ impl EncoderInput {
                 }
                 Ok(bytes)
             }
+            Self::U8 { patches, .. }
+                if dtype == EncoderDtype::Uint8 && patches.is_standard_layout() =>
+            {
+                let len = patches.len();
+                let (bytes, offset) = patches.into_raw_vec_and_offset();
+                // Prefix slices (`bytes.len() > len`) copy so oversized backing buffers recycle now.
+                if offset == Some(0) && bytes.len() == len {
+                    #[cfg(test)]
+                    U8_MOVE_CALLS.with(|c| c.set(c.get() + 1));
+                    Ok(bytes)
+                } else {
+                    #[cfg(test)]
+                    U8_COPY_CALLS.with(|c| c.set(c.get() + 1));
+                    let start = offset.unwrap_or(0);
+                    let mut out = buffer_pool::take(len);
+                    out.copy_from_slice(&bytes[start..start + len]);
+                    buffer_pool::recycle(bytes);
+                    Ok(out)
+                }
+            }
             other => {
+                #[cfg(test)]
+                if matches!(other, Self::U8 { .. }) && dtype == EncoderDtype::Uint8 {
+                    U8_COPY_CALLS.with(|c| c.set(c.get() + 1));
+                }
                 let written = other.view().try_write_as(dtype);
                 match other {
                     Self::Wire { bytes, .. } => buffer_pool::recycle(bytes),
@@ -348,8 +372,9 @@ impl EncoderInput {
         }
     }
 
-    /// The input as wire bytes of `dtype`, consuming it; an `f32` tensor or shared wire already in
-    /// `dtype` moves out without a copy.
+    /// The input as wire bytes of `dtype`, consuming it; `Wire`, `SharedWire`, little-endian
+    /// standard-layout `F32`, and offset-0 exact-length standard-layout `U8` inputs already in
+    /// `dtype` move out without a copy.
     pub fn into_wire_bytes_as(self, dtype: EncoderDtype) -> Result<WireBytes, String> {
         match self {
             Self::F32(array)
@@ -903,6 +928,21 @@ fn narrow_wire(bytes: &[u8], out: &mut [u8], convert: impl Fn(f32) -> u16) -> Re
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static WRITE_U8_F16_FORMULA_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static U8_MOVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static U8_COPY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_u8_road_counts() -> (usize, usize) {
+    (
+        U8_MOVE_CALLS.with(|c| c.replace(0)),
+        U8_COPY_CALLS.with(|c| c.replace(0)),
+    )
+}
+
 fn write_u8(
     patches: &ArrayViewD<'_, u8>,
     norm: &PixelNorm,
@@ -928,10 +968,23 @@ fn write_u8(
             });
         }
         EncoderDtype::Float16 => {
+            // Skip 768-byte validation on tiny slices where scalar lookup is cheaper.
+            const F16_FORMULA_MIN_BYTES: usize = 256;
             let table = norm.table_u16(f32_to_f16_bits);
-            fill_rows_bytes(out, src, row, 2, |dst, src| {
-                pixel_convert::write_u16(dst, src, block, &table);
-            });
+            if let Some(formula) = (src.len() >= F16_FORMULA_MIN_BYTES && f16c_kernel_runs())
+                .then(|| pixel_convert::f16_formula_for_tables(norm, &table))
+                .flatten()
+            {
+                #[cfg(test)]
+                WRITE_U8_F16_FORMULA_CALLS.with(|c| c.set(c.get() + 1));
+                fill_rows_bytes(out, src, row, 2, |dst, src| {
+                    pixel_convert::write_f16_formula(dst, src, block, formula);
+                });
+            } else {
+                fill_rows_bytes(out, src, row, 2, |dst, src| {
+                    pixel_convert::write_u16(dst, src, block, &table);
+                });
+            }
         }
     }
 }
@@ -953,7 +1006,7 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     match dtype {
         EncoderDtype::Float32 => write_words(dst, src, f32::to_le_bytes),
         EncoderDtype::BFloat16 if src.len() < BF16_WORDS_OUT_OF_LINE => {
-            write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
+            write_bf16_words_scalar(dst, src);
         }
         EncoderDtype::BFloat16 => write_bf16_words(dst, src),
         EncoderDtype::Float16 => write_f16_floats(dst, src),
@@ -964,6 +1017,8 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
 #[cfg(test)]
 thread_local! {
     static F16_SCALAR_TAIL_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_STRIDED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_WORDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cold]
@@ -982,19 +1037,179 @@ fn write_f16_floats(dst: &mut [u8], src: &[f32]) {
     }
 }
 
-const BF16_WORDS_OUT_OF_LINE: usize = 32;
+const BF16_WORDS_OUT_OF_LINE: usize = 16;
 
 const F16_WORDS_DISPATCH_MIN: usize = 8;
+
+#[cfg(all(test, target_arch = "x86_64", not(target_feature = "avx2")))]
+thread_local! {
+    static BF16_AVX2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BF16_AVX2_VALUES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_avx2_runs() -> bool {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_avx2_stats() -> (usize, usize) {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        (
+            BF16_AVX2_CALLS.with(std::cell::Cell::get),
+            BF16_AVX2_VALUES.with(std::cell::Cell::get),
+        )
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        (0, 0)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_strided_calls() -> usize {
+    BF16_STRIDED_CALLS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn bf16_words_calls() -> usize {
+    BF16_WORDS_CALLS.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn write_bf16_words_scalar(dst: &mut [u8], src: &[f32]) {
+    write_words(dst, src, |v| f32_to_bf16_bits(v).to_le_bytes());
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use core::arch::x86_64::__m256i;
+
+// Static `+avx2` builds omit `#[target_feature]` on `multiversion` clones while `match_target!`
+// still picks `"x86_64+avx2"`, where calling `#[target_feature]` helpers in safe code fails E0133.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn round_bf16_8(v: __m256i, bias: __m256i, ones: __m256i) -> __m256i {
+    use core::arch::x86_64::{_mm256_add_epi32, _mm256_and_si256, _mm256_srli_epi32};
+    _mm256_srli_epi32::<16>(_mm256_add_epi32(
+        _mm256_add_epi32(v, bias),
+        _mm256_and_si256(_mm256_srli_epi32::<16>(v), ones),
+    ))
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn pack_bf16_16(chunk: [f32; 16], bias: __m256i, ones: __m256i) -> __m256i {
+    use core::arch::x86_64::{_mm256_packus_epi32, _mm256_permute4x64_epi64};
+    let [v0, v1]: [__m256i; 2] = bytemuck::must_cast(chunk);
+    let r0 = round_bf16_8(v0, bias, ones);
+    let r1 = round_bf16_8(v1, bias, ones);
+    _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(r0, r1))
+}
+
+/// Rounds `f32` lanes with the same integer tie-to-even bias as [`f32_to_bf16_bits`] and packs
+/// 16 `u16` words per 256-bit store via `vpackusdw` plus the cross-lane permute `0xD8`.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn write_bf16_words_avx2(dst: &mut [u8], src: &[f32]) {
+    #[cfg(test)]
+    BF16_AVX2_CALLS.with(|c| c.set(c.get() + 1));
+    use core::arch::x86_64::_mm256_set1_epi32;
+    let ones = _mm256_set1_epi32(1);
+    let bias = _mm256_set1_epi32(0x7fff);
+    let usable = src.len().min(dst.len() / 2);
+    let src = &src[..usable];
+    let dst = &mut dst[..usable * 2];
+
+    let (chunks32, rest32) = src.as_chunks::<32>();
+    let (out32, out_rest32) = dst.as_chunks_mut::<64>();
+    for (chunk, slot) in chunks32.iter().zip(out32.iter_mut()) {
+        let [lo, hi]: [[f32; 16]; 2] = bytemuck::must_cast(*chunk);
+        *slot = bytemuck::must_cast([pack_bf16_16(lo, bias, ones), pack_bf16_16(hi, bias, ones)]);
+    }
+
+    let (chunks16, tail) = rest32.as_chunks::<16>();
+    let (out16, out_tail) = out_rest32.as_chunks_mut::<32>();
+    for (chunk, slot) in chunks16.iter().zip(out16.iter_mut()) {
+        *slot = bytemuck::must_cast(pack_bf16_16(*chunk, bias, ones));
+    }
+
+    write_bf16_words_scalar(out_tail, tail);
+    #[cfg(test)]
+    BF16_AVX2_VALUES.with(|c| c.set(c.get() + chunks32.len() * 32 + chunks16.len() * 16));
+}
+
+macro_rules! bf16_dispatch {
+    ($dst:expr, $src:expr) => {{
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        multiversion::target::match_target! {
+            "x86_64+avx2" => write_bf16_words_avx2($dst, $src),
+            _ => write_bf16_words_scalar($dst, $src),
+        };
+        #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+        write_bf16_words_scalar($dst, $src);
+    }};
+}
 
 /// `multiversion` selects the clone at the first call and every call goes through that pointer, so
 /// [`write_floats`] hands it only runs of [`BF16_WORDS_OUT_OF_LINE`] values or more.
 #[cfg_attr(
-    target_arch = "x86_64",
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
     multiversion::multiversion(targets("x86_64+avx2"))
 )]
 fn write_bf16_words(dst: &mut [u8], src: &[f32]) {
-    for (d, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
-        *d = f32_to_bf16_bits(v).to_le_bytes();
+    #[cfg(test)]
+    BF16_WORDS_CALLS.with(|c| c.set(c.get() + 1));
+    bf16_dispatch!(dst, src);
+}
+
+/// Writes `rows` strided `tile`-float segments from `plane` (`stride` apart, starting at `x0`)
+/// into `dst` as `bfloat16`, entering the multiversioned clone once per call instead of per row.
+///
+/// # Panics
+///
+/// Panics if `dst.len() != rows.len() * tile * 2` or `x0 + tile > stride`.
+#[cfg_attr(
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
+    multiversion::multiversion(targets("x86_64+avx2"))
+)]
+pub(crate) fn write_bf16_strided_rows(
+    dst: &mut [u8],
+    plane: &[f32],
+    stride: usize,
+    x0: usize,
+    tile: usize,
+    rows: Range<usize>,
+) {
+    #[cfg(test)]
+    BF16_STRIDED_CALLS.with(|c| c.set(c.get() + 1));
+    let run_bytes = tile * 2;
+    assert_eq!(
+        dst.len(),
+        rows.len().saturating_mul(run_bytes),
+        "bfloat16 strided row destination length mismatch"
+    );
+    assert!(
+        x0.checked_add(tile).is_some_and(|end| end <= stride),
+        "bfloat16 strided row runs past its row"
+    );
+    if run_bytes == 0 || rows.is_empty() {
+        return;
+    }
+    for (y, run) in rows.zip(dst.chunks_exact_mut(run_bytes)) {
+        let start = y * stride + x0;
+        let src = &plane[start..start + tile];
+        bf16_dispatch!(run, src);
     }
 }
 
@@ -1785,6 +2000,193 @@ mod tests {
     }
 
     #[test]
+    fn bf16_avx2_kernel_matches_scalar_across_lanes_specials_and_lengths_0_to_80() {
+        let specials = [
+            f32::from_bits(0x0000_0000),
+            f32::from_bits(0x8000_0000),
+            f32::from_bits(0x0000_8000),
+            f32::from_bits(0x0001_8000),
+            f32::from_bits(0x3f80_8000),
+            f32::from_bits(0x3f81_8000),
+            f32::from_bits(0xbf80_8000),
+            f32::from_bits(0xbf81_8000),
+            f32::from_bits(0x7f7f_8000),
+            f32::from_bits(0x7f80_0000),
+            f32::from_bits(0xff80_0000),
+            f32::from_bits(0x7fc0_0000),
+            f32::from_bits(0xffc0_0000),
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0x7fff_ffff),
+            f32::from_bits(0xffff_ffff),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0x007f_ffff),
+        ];
+        let active = bf16_avx2_runs();
+        for offset in 0..32usize {
+            let mut input: Vec<f32> = (0..80u32)
+                .map(|i| f32::from_bits(0x3f00_0000 + (i + offset as u32) * 0x0001_0001))
+                .collect();
+            for (k, &v) in specials.iter().enumerate() {
+                if offset + k < input.len() {
+                    input[offset + k] = v;
+                }
+                let second = 32 + (offset % 16) + k;
+                if second < input.len() {
+                    input[second] = v;
+                }
+            }
+            let expected: Vec<u8> = input
+                .iter()
+                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            for len in 0..=80 {
+                let mut buf = vec![0xA5_u8; 2 * len + 8];
+                let (_, v0) = bf16_avx2_stats();
+                write_floats(&mut buf[..2 * len], &input[..len], EncoderDtype::BFloat16);
+                let (_, v1) = bf16_avx2_stats();
+                let expect_v = if active && len >= BF16_WORDS_OUT_OF_LINE {
+                    len & !15
+                } else {
+                    0
+                };
+                assert_eq!(
+                    v1 - v0,
+                    expect_v,
+                    "avx2 values at offset={offset} len={len}"
+                );
+                assert_eq!(
+                    &buf[..2 * len],
+                    &expected[..2 * len],
+                    "offset={offset} len={len}"
+                );
+                assert!(
+                    buf[2 * len..].iter().all(|&b| b == 0xA5),
+                    "trailing sentinel overwritten at offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_out_of_line_threshold_dispatches_at_16_and_stays_inline_at_15() {
+        let src: Vec<f32> = (0..64)
+            .map(|i| f32::from_bits(0x3f80_8000 + (i as u32) * 0x0001_0000))
+            .collect();
+        let active = bf16_avx2_runs();
+        for (len, expect_calls, expect_vals) in [
+            (15usize, 0usize, 0usize),
+            (16, usize::from(active), if active { 16 } else { 0 }),
+            (31, usize::from(active), if active { 16 } else { 0 }),
+            (32, usize::from(active), if active { 32 } else { 0 }),
+            (47, usize::from(active), if active { 32 } else { 0 }),
+            (48, usize::from(active), if active { 48 } else { 0 }),
+            (63, usize::from(active), if active { 48 } else { 0 }),
+            (64, usize::from(active), if active { 64 } else { 0 }),
+        ] {
+            let mut dst = vec![0x5A_u8; len * 2];
+            let (c0, v0) = bf16_avx2_stats();
+            write_floats(&mut dst, &src[..len], EncoderDtype::BFloat16);
+            let (c1, v1) = bf16_avx2_stats();
+            assert_eq!(c1 - c0, expect_calls, "dispatch calls at len={len}");
+            assert_eq!(v1 - v0, expect_vals, "avx2 values at len={len}");
+            let want: Vec<u8> = src[..len]
+                .iter()
+                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+                .collect();
+            assert_eq!(dst, want, "bytes mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn bf16_strided_rows_match_scalar_bits_and_enter_avx2_road() {
+        let active = bf16_avx2_runs();
+        for tile in [32usize, 48, 50] {
+            let (h, w, x0, row_count) = (16usize, tile * 2 + 7, tile + 3, 10usize);
+            let plane: Vec<f32> = (0..h * w)
+                .map(|i| {
+                    if i % 7 == 0 {
+                        f32::from_bits(0x3f80_8000 + ((i as u32) & 1) * 0x0001_0000)
+                    } else {
+                        f32::from_bits(
+                            0x3e80_0000 + ((i as u32).wrapping_mul(0x0001_3579) & 0x0fff_ffff),
+                        )
+                    }
+                })
+                .collect();
+            let mut got = vec![0x5A_u8; row_count * tile * 2];
+            let s0 = bf16_strided_calls();
+            let w0 = bf16_words_calls();
+            let (c0, v0) = bf16_avx2_stats();
+            write_bf16_strided_rows(&mut got, &plane, w, x0, tile, 3..3 + row_count);
+            let s1 = bf16_strided_calls();
+            let w1 = bf16_words_calls();
+            let (c1, v1) = bf16_avx2_stats();
+            assert_eq!(s1 - s0, 1, "strided entry count at tile={tile}");
+            assert_eq!(
+                w1 - w0,
+                0,
+                "strided rows must not dispatch per row at tile={tile}"
+            );
+            assert_eq!(
+                c1 - c0,
+                if active { row_count } else { 0 },
+                "avx2 calls at tile={tile}"
+            );
+            assert_eq!(
+                v1 - v0,
+                if active { row_count * (tile & !15) } else { 0 },
+                "avx2 values at tile={tile}"
+            );
+            let mut want = Vec::with_capacity(got.len());
+            for y in 3..3 + row_count {
+                for &v in &plane[y * w + x0..y * w + x0 + tile] {
+                    want.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                }
+            }
+            assert_eq!(got, want, "write_bf16_strided_rows mismatch at tile={tile}");
+        }
+    }
+
+    #[test]
+    fn bf16_strided_rows_rejects_mismatched_dst_len() {
+        let plane = vec![1.0f32; 64 * 16];
+        let short = std::panic::catch_unwind(|| {
+            let mut dst = vec![0u8; 4 * 32 * 2 - 2];
+            write_bf16_strided_rows(&mut dst, &plane, 64, 0, 32, 0..4);
+        });
+        assert!(short.is_err(), "short destination slice must panic");
+        let long = std::panic::catch_unwind(|| {
+            let mut dst = vec![0u8; 4 * 32 * 2 + 2];
+            write_bf16_strided_rows(&mut dst, &plane, 64, 0, 32, 0..4);
+        });
+        assert!(long.is_err(), "oversized destination slice must panic");
+    }
+
+    #[test]
+    fn bf16_strided_rows_rejects_row_overrun() {
+        let plane = vec![1.0f32; 8];
+        for (stride, x0, tile, dst_len, label) in [
+            (4usize, 3usize, 2usize, 4usize, "two-row overrun"),
+            (4, usize::MAX, 1, 2, "x0+tile overflow"),
+        ] {
+            let err = std::panic::catch_unwind(|| {
+                let mut dst = vec![0u8; dst_len];
+                write_bf16_strided_rows(&mut dst, &plane, stride, x0, tile, 0..1);
+            })
+            .expect_err(label);
+            let msg = err
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("runs past its row"),
+                "{label}: expected row-overrun panic, got {msg:?}"
+            );
+        }
+    }
+
+    #[test]
     fn floats_on_the_float16_wire_take_the_word_of_each_value_alone() {
         let mut values = Vec::new();
         for sign in [0_u32, 1 << 31] {
@@ -2356,6 +2758,304 @@ mod tests {
     }
 
     #[test]
+    fn u8_into_bytes_as_uint8_dispatches_every_layout_and_matches_copy_bytes() {
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [0.0; 3],
+            divisor: [1.0; 3],
+            channel_block: 1,
+        };
+        let make = |n: usize, seed: u8| -> Vec<u8> {
+            (0..n)
+                .map(|i| ((i.wrapping_mul(37) + usize::from(seed)) % 251) as u8)
+                .collect()
+        };
+
+        let raw = make(3 * 4 * 3, 1);
+        let arr = ArrayD::from_shape_vec(IxDyn(&[3, 4, 3]), raw).unwrap();
+        let src_ptr = arr.as_ptr();
+        let input = EncoderInput::U8 { patches: arr, norm };
+        let expected = input.write_as(EncoderDtype::Uint8);
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (1, 0), "standard layout must move");
+        assert_eq!(out.as_ptr(), src_ptr, "standard layout must reuse buffer");
+        assert_eq!(out, expected);
+
+        static LAYOUT_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&LAYOUT_POOL, || {
+            let mut pooled = buffer_pool::take_kept_plain(196_608);
+            for (i, slot) in pooled.iter_mut().enumerate() {
+                *slot = ((i * 19 + 5) % 251) as u8;
+            }
+            assert!(pooled.capacity() > pooled.len());
+            let arr = ArrayD::from_shape_vec(IxDyn(&[256, 256, 3]), pooled).unwrap();
+            let src_ptr = arr.as_ptr();
+            let input = EncoderInput::U8 { patches: arr, norm };
+            let expected = input.write_as(EncoderDtype::Uint8);
+            take_u8_road_counts();
+            let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+            assert_eq!(take_u8_road_counts(), (1, 0), "capacity > len must move");
+            assert_eq!(out.as_ptr(), src_ptr, "capacity > len must reuse buffer");
+            assert_eq!(out.len(), 196_608);
+            assert_eq!(out.capacity(), buffer_pool::SMALLEST);
+            assert_eq!(out, expected);
+            buffer_pool::recycle(out);
+            let _ = LAYOUT_POOL.trim_if_quiet() + LAYOUT_POOL.trim_if_quiet();
+
+            let mut pooled_slice = buffer_pool::take_kept_plain(4 * 4 * 3);
+            pooled_slice.copy_from_slice(&make(4 * 4 * 3, 3));
+            let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), pooled_slice).unwrap();
+            let nonzero = base.slice_move(ndarray::s![1.., .., ..]).into_dyn();
+            assert!(nonzero.is_standard_layout());
+            let src_ptr = nonzero.as_ptr();
+            let input = EncoderInput::U8 {
+                patches: nonzero,
+                norm,
+            };
+            let expected = input.write_as(EncoderDtype::Uint8);
+            take_u8_road_counts();
+            let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+            assert_eq!(take_u8_road_counts(), (0, 1), "non-zero offset must copy");
+            assert_ne!(out.as_ptr(), src_ptr);
+            assert_eq!(out, expected);
+            assert_eq!(
+                LAYOUT_POOL.held(),
+                buffer_pool::SMALLEST,
+                "sliced U8 copy arm must recycle pooled backing"
+            );
+            let _ = LAYOUT_POOL.trim_if_quiet() + LAYOUT_POOL.trim_if_quiet();
+        });
+
+        let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 5)).unwrap();
+        let interior = base.slice_move(ndarray::s![1..3, .., ..]).into_dyn();
+        assert!(interior.is_standard_layout());
+        let input = EncoderInput::U8 {
+            patches: interior,
+            norm,
+        };
+        let expected = input.write_as(EncoderDtype::Uint8);
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (0, 1), "interior slice must copy");
+        assert_eq!(out, expected);
+
+        let scalar = ArrayD::from_shape_vec(IxDyn(&[]), vec![7_u8]).unwrap();
+        let src_ptr = scalar.as_ptr();
+        let input = EncoderInput::U8 {
+            patches: scalar,
+            norm,
+        };
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (1, 0), "0-d array must move");
+        assert_eq!(out.as_ptr(), src_ptr);
+        assert_eq!(out, [7_u8]);
+
+        let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 7)).unwrap();
+        let shorter = base.slice_move(ndarray::s![..2, .., ..]).into_dyn();
+        assert!(shorter.is_standard_layout());
+        let input = EncoderInput::U8 {
+            patches: shorter,
+            norm,
+        };
+        let expected = input.write_as(EncoderDtype::Uint8);
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (0, 1), "raw len > len must copy");
+        assert_eq!(out.len(), 2 * 4 * 3);
+        assert_eq!(out, expected);
+
+        let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 9)).unwrap();
+        let zero_slice = base.slice_move(ndarray::s![..0, .., ..]).into_dyn();
+        assert!(zero_slice.is_standard_layout());
+        let input = EncoderInput::U8 {
+            patches: zero_slice,
+            norm,
+        };
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(
+            take_u8_road_counts(),
+            (0, 1),
+            "zero-length slice of non-empty buffer must not move"
+        );
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), 0);
+
+        let base = ArrayD::from_shape_vec(IxDyn(&[4, 4, 3]), make(4 * 4 * 3, 11)).unwrap();
+        let strided = base.slice_move(ndarray::s![..;2, .., ..]).into_dyn();
+        assert!(!strided.is_standard_layout());
+        let input = EncoderInput::U8 {
+            patches: strided,
+            norm,
+        };
+        let expected = input.write_as(EncoderDtype::Uint8);
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (0, 1), "strided slice must copy");
+        assert_eq!(out, expected);
+
+        let base = ArrayD::from_shape_vec(IxDyn(&[3, 4, 3]), make(3 * 4 * 3, 13)).unwrap();
+        let transposed = base.permuted_axes(IxDyn(&[1, 0, 2]));
+        assert!(!transposed.is_standard_layout());
+        let input = EncoderInput::U8 {
+            patches: transposed,
+            norm,
+        };
+        let expected = input.write_as(EncoderDtype::Uint8);
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (0, 1), "transposed view must copy");
+        assert_eq!(out, expected);
+
+        let base = ArrayD::from_shape_vec(IxDyn(&[3, 4, 3]), make(3 * 4 * 3, 17)).unwrap();
+        let reversed = base.slice_move(ndarray::s![..;-1, .., ..]).into_dyn();
+        assert!(!reversed.is_standard_layout());
+        let input = EncoderInput::U8 {
+            patches: reversed,
+            norm,
+        };
+        let expected = input.write_as(EncoderDtype::Uint8);
+        take_u8_road_counts();
+        let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+        assert_eq!(take_u8_road_counts(), (0, 1), "reversed axis must copy");
+        assert_eq!(out, expected);
+
+        static EMPTY_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        buffer_pool::with_pool(&EMPTY_POOL, || {
+            let empty_buf = buffer_pool::take_kept_plain(0);
+            assert_eq!(empty_buf.capacity(), buffer_pool::SMALLEST);
+            let empty = ArrayD::from_shape_vec(IxDyn(&[0, 4, 3]), empty_buf).unwrap();
+            let input = EncoderInput::U8 {
+                patches: empty,
+                norm,
+            };
+            take_u8_road_counts();
+            let out = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+            assert_eq!(take_u8_road_counts(), (0, 1), "empty array must not move");
+            assert!(out.is_empty());
+            assert_eq!(out.capacity(), 0);
+            assert_eq!(EMPTY_POOL.trim_if_quiet(), 0);
+            assert_eq!(EMPTY_POOL.trim_if_quiet(), buffer_pool::SMALLEST);
+            assert_eq!(EMPTY_POOL.trim_if_quiet(), 0);
+        });
+    }
+
+    #[test]
+    fn u8_into_bytes_as_other_dtypes_and_other_variants_keep_base_road() {
+        let norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [0.5, 0.5, 0.5],
+            divisor: [0.5, 0.5, 0.5],
+            channel_block: 1,
+        };
+        let raw: Vec<u8> = (0..3 * 4 * 3).map(|i| ((i * 29 + 3) % 251) as u8).collect();
+        for dtype in [
+            EncoderDtype::Float32,
+            EncoderDtype::Float16,
+            EncoderDtype::BFloat16,
+        ] {
+            let arr = ArrayD::from_shape_vec(IxDyn(&[3, 4, 3]), raw.clone()).unwrap();
+            let input = EncoderInput::U8 { patches: arr, norm };
+            let expected = input.write_as(dtype);
+            take_u8_road_counts();
+            let out = input.into_bytes_as(dtype).unwrap();
+            assert_eq!(take_u8_road_counts(), (0, 0), "U8->{dtype} must use base");
+            assert_eq!(out, expected, "U8->{dtype} bytes");
+        }
+        let f32_input = EncoderInput::from(float_tensor((2, 3, 2, 3)));
+        let expected = f32_input.write_as(EncoderDtype::Float32);
+        take_u8_road_counts();
+        assert_eq!(
+            f32_input.into_bytes_as(EncoderDtype::Float32).unwrap(),
+            expected
+        );
+        assert_eq!(take_u8_road_counts(), (0, 0));
+
+        let wire_input =
+            EncoderInput::wire(raw.clone(), EncoderDtype::Uint8, vec![3, 4, 3], norm).unwrap();
+        take_u8_road_counts();
+        assert_eq!(wire_input.into_bytes_as(EncoderDtype::Uint8).unwrap(), raw);
+        assert_eq!(take_u8_road_counts(), (0, 0));
+
+        let mut shared_input =
+            EncoderInput::wire(raw.clone(), EncoderDtype::Uint8, vec![3, 4, 3], norm).unwrap();
+        assert!(shared_input.share_wire(usize::MAX));
+        take_u8_road_counts();
+        assert_eq!(
+            shared_input.into_bytes_as(EncoderDtype::Uint8).unwrap(),
+            raw,
+            "SharedWire->Uint8 bytes"
+        );
+        assert_eq!(take_u8_road_counts(), (0, 0), "SharedWire must use base");
+    }
+
+    #[test]
+    fn u8_into_bytes_as_uint8_matches_poisoned_pool_and_recycles_once() {
+        static ISOLATED_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let norm = PixelNorm {
+            scale: 1.0,
+            offset: [0.0; 3],
+            divisor: [1.0; 3],
+            channel_block: 1,
+        };
+        buffer_pool::with_pool(&ISOLATED_POOL, || {
+            let _ = ISOLATED_POOL.trim_if_quiet() + ISOLATED_POOL.trim_if_quiet();
+            buffer_pool::recycle(vec![0xA5_u8; buffer_pool::SMALLEST]);
+            buffer_pool::recycle(vec![0xA5_u8; buffer_pool::SMALLEST]);
+            assert_eq!(ISOLATED_POOL.held(), 2 * buffer_pool::SMALLEST);
+            let mut buf = buffer_pool::take_kept_plain(196_608);
+            assert_eq!(ISOLATED_POOL.held(), buffer_pool::SMALLEST);
+            for (i, slot) in buf.iter_mut().enumerate() {
+                *slot = ((i * 41 + 9) % 251) as u8;
+            }
+            let ptr = buf.as_ptr();
+            let arr = ArrayD::from_shape_vec(IxDyn(&[256, 256, 3]), buf).unwrap();
+            let input = EncoderInput::U8 { patches: arr, norm };
+            let expected = input.write_as(EncoderDtype::Uint8);
+            take_u8_road_counts();
+            let payload = input
+                .into_wire_bytes_as(EncoderDtype::Uint8)
+                .unwrap()
+                .into_payload();
+            assert_eq!(take_u8_road_counts(), (1, 0));
+            assert_eq!(payload.as_ptr(), ptr);
+            assert_eq!(payload.as_ref(), expected.as_slice());
+            assert_eq!(
+                ISOLATED_POOL.held(),
+                buffer_pool::SMALLEST,
+                "payload must still own the moved buffer before drop"
+            );
+            drop(payload);
+            assert_eq!(ISOLATED_POOL.held(), 2 * buffer_pool::SMALLEST);
+
+            let slice_rows = buffer_pool::SMALLEST / 16;
+            let mut raw = vec![0_u8; (slice_rows + 1) * 16];
+            for (i, slot) in raw.iter_mut().enumerate() {
+                *slot = ((i * 17 + 3) % 251) as u8;
+            }
+            let expected = raw[16..].to_vec();
+            let base = ArrayD::from_shape_vec(IxDyn(&[slice_rows + 1, 16]), raw).unwrap();
+            let sliced = base.slice_move(ndarray::s![1.., ..]).into_dyn();
+            let input = EncoderInput::U8 {
+                patches: sliced,
+                norm,
+            };
+            take_u8_road_counts();
+            let copied = input.into_bytes_as(EncoderDtype::Uint8).unwrap();
+            assert_eq!(take_u8_road_counts(), (0, 1));
+            assert_eq!(copied, expected, "sliced copy into 0xA5 pool buffer");
+            assert_eq!(ISOLATED_POOL.held(), buffer_pool::SMALLEST);
+            buffer_pool::recycle(copied);
+            assert_eq!(ISOLATED_POOL.held(), 2 * buffer_pool::SMALLEST);
+            assert_eq!(ISOLATED_POOL.trim_if_quiet(), 0);
+            assert_eq!(ISOLATED_POOL.trim_if_quiet(), 2 * buffer_pool::SMALLEST);
+            assert_eq!(ISOLATED_POOL.trim_if_quiet(), 0);
+        });
+    }
+
+    #[test]
     fn adjacent_wire_parts_reuse_the_backing_and_preserve_reordering() {
         let dtype = EncoderDtype::BFloat16;
         let norm = PixelNorm {
@@ -2791,5 +3491,150 @@ mod buffer_pool_tests {
             assert!(joined[..153_600].iter().all(|&byte| byte == 1));
             assert!(joined[153_600..].iter().all(|&byte| byte == 2));
         });
+    }
+
+    /// Pins `write_u8` on `Float16` against scalar `write_u16` across dirty buffers, unaligned
+    /// tails, non-standard layouts, and non-reproducing norms.
+    #[test]
+    fn write_u8_float16_matches_scalar_table_across_tails_layouts_and_norms() {
+        let into_bytes = (1.0_f64 / (1.0 / 255.0)) as f32;
+        let clip_norm = PixelNorm {
+            scale: 1.0,
+            offset: [
+                0.481_454_66_f64 as f32 * into_bytes,
+                0.457_827_5_f64 as f32 * into_bytes,
+                0.408_210_73_f64 as f32 * into_bytes,
+            ],
+            divisor: [
+                0.268_629_54_f64 as f32 * into_bytes,
+                0.261_302_58_f64 as f32 * into_bytes,
+                0.275_777_11_f64 as f32 * into_bytes,
+            ],
+            channel_block: 392,
+        };
+        let clip_table = clip_norm.table_u16(f32_to_f16_bits);
+
+        assert_eq!(
+            pixel_convert::F16Formula::for_norm(&clip_norm).is_some(),
+            f16c_kernel_runs(),
+            "CLIP norm must select F16Formula iff runtime AVX2+F16C dispatch is active"
+        );
+
+        // Unaligned channel blocks, zero-sided tensors, and < 256 B vs >= 256 B slices.
+        for (block, n) in [
+            (1usize, 3usize),
+            (7, 21),
+            (8, 24),
+            (9, 27),
+            (15, 45),
+            (85, 255),
+            (16, 304),
+            (17, 306),
+            (31, 310),
+            (32, 320),
+            (33, 330),
+            (63, 315),
+            (64, 320),
+            (65, 325),
+            (255, 765),
+            (256, 256),
+            (257, 771),
+        ] {
+            let bytes: Vec<u8> = (0..n).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
+            let bn = PixelNorm {
+                channel_block: block,
+                ..clip_norm
+            };
+            let patches = Array2::from_shape_vec((1, n), bytes.clone()).unwrap();
+            let mut got = vec![0xA5u8; n * 2];
+            let before = WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get);
+            write_u8(
+                &patches.view().into_dyn(),
+                &bn,
+                n,
+                EncoderDtype::Float16,
+                &mut got,
+            );
+            let hits = WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get) - before;
+            if f16c_kernel_runs() {
+                let want_hits = usize::from(n >= 256);
+                assert_eq!(
+                    hits, want_hits,
+                    "write_u8 f16 formula road block={block} n={n}"
+                );
+            } else {
+                assert_eq!(
+                    hits, 0,
+                    "no-F16C host must keep write_u8 f16 formula hits at 0"
+                );
+            }
+            let mut want = vec![0x5Au8; n * 2];
+            pixel_convert::write_u16(&mut want, &bytes, block, &clip_table);
+            assert_eq!(got, want, "block={block} n={n}");
+        }
+
+        // Empty (zero-row and zero-column) tensors write zero bytes cleanly.
+        for shape in [(0usize, 16usize), (4, 0)] {
+            let empty = Array2::<u8>::zeros(shape);
+            let mut got = Vec::new();
+            write_u8(
+                &empty.view().into_dyn(),
+                &clip_norm,
+                shape.1,
+                EncoderDtype::Float16,
+                &mut got,
+            );
+            assert!(got.is_empty());
+        }
+
+        // Non-standard (transposed) ndarray layout matches standard layout bit-for-bit.
+        let flat: Vec<u8> = (0..(17 * 33))
+            .map(|i| ((i * 73 + 5) & 0xff) as u8)
+            .collect();
+        let transposed = Array2::from_shape_vec((33, 17), flat)
+            .unwrap()
+            .reversed_axes();
+        assert!(
+            transposed.as_slice().is_none(),
+            "must be non-standard layout"
+        );
+        let t_norm = PixelNorm {
+            channel_block: 19,
+            ..clip_norm
+        };
+        let t_input = EncoderInput::bytes(transposed.clone(), t_norm);
+        let got = t_input.write_as(EncoderDtype::Float16);
+        let std_bytes = transposed.as_standard_layout();
+        let mut want = vec![0xA5u8; got.len()];
+        pixel_convert::write_u16(&mut want, std_bytes.as_slice().unwrap(), 19, &clip_table);
+        assert_eq!(got, want, "non-standard layout f16");
+
+        // Non-reproducing norm declines F16Formula and matches scalar write_u16 bit-for-bit.
+        let mismatch_norm = PixelNorm {
+            scale: 1.0 / 255.0,
+            offset: [0.2; 3],
+            divisor: [0.003; 3],
+            channel_block: 256,
+        };
+        assert!(
+            pixel_convert::F16Formula::for_norm(&mismatch_norm).is_none(),
+            "mismatch_norm must decline F16Formula"
+        );
+        let bytes: Vec<u8> = (0..768).map(|i| (i & 0xff) as u8).collect();
+        let m_input = EncoderInput::bytes(
+            Array2::from_shape_vec((1, 768), bytes.clone()).unwrap(),
+            mismatch_norm,
+        );
+        let m_table = mismatch_norm.table_u16(f32_to_f16_bits);
+        let mut want_m = vec![0xA5u8; 768 * 2];
+        pixel_convert::write_u16(&mut want_m, &bytes, 256, &m_table);
+        let before_m = WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get);
+        let got_m = m_input.write_as(EncoderDtype::Float16);
+        assert_eq!(
+            WRITE_U8_F16_FORMULA_CALLS.with(std::cell::Cell::get) - before_m,
+            0,
+            "mismatch_norm must not take write_u8 f16 formula road"
+        );
+        assert_eq!(got_m, want_m, "mismatch_norm must keep scalar f16 bits");
     }
 }

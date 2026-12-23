@@ -1,15 +1,20 @@
 mod leases;
 
 use std::{
+    cell::{Cell, RefCell},
     future::Future,
     mem,
+    panic::panic_any,
     pin::{pin, Pin},
-    task::{Context, Poll, Waker},
+    rc::Rc,
+    sync::atomic::{AtomicBool, Ordering},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use prost::{length_delimiter_len, Message as _};
 use rustc_hash::FxHashSet;
 use tokio::{
+    sync::Notify,
     task::JoinHandle,
     time::{advance, timeout},
 };
@@ -23,9 +28,10 @@ use crate::{
         client::{numbered, tests::sized, GrandCentralClient, Principal, MAX_FRAME},
         proto::{
             busy, controller_frame, decide_answer, decision, released, Completed, ControllerFrame,
-            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, Header, HelloPage,
-            Identity, Lease, LeaseAssertion, NotLeader, Phase as FramePhase, Principal as Echoed,
-            Queue, Released, RequestFacts, Side, SpecAck, Target,
+            Credit, DecideAnswer, EncodeItems, GatewayFrame, GatewayVeto, HashKind, HashingPush,
+            Header, HelloPage, Identity, Lease, LeaseAssertion, ModelHashing, NotLeader,
+            Phase as FramePhase, Principal as Echoed, Queue, Released, RequestFacts, Side, SpecAck,
+            Target,
         },
         protocol::frame_ranges::VETOES_MAX,
     },
@@ -34,9 +40,12 @@ use crate::{
 
 mod asked_again;
 mod breaker_tells;
+mod channel_sends;
 mod counts;
+mod detached_open;
 mod documents;
 mod sessions;
+mod shared_drop;
 mod tells;
 mod vetoes;
 
@@ -63,6 +72,15 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(window: u32) -> Self {
         Self::over(window, Endpoint::from_static(NOWHERE))
+    }
+
+    pub(crate) fn hashing(window: u32, hashing: Vec<ModelHashing>) -> Self {
+        let link = Link::idle();
+        let told = Welcome {
+            hashing,
+            ..welcome(window, Duration::ZERO)
+        };
+        Self::session(link, Endpoint::from_static(NOWHERE), told)
     }
 
     /// A peer whose welcome chose the protocol version `protocol`.
@@ -123,7 +141,7 @@ impl Peer {
         let first = shared.hello(GATEWAY, floor, offered);
         let reports = Box::pin(shared.session_frames(number, first, reports));
         let requests = Box::pin(shared.decide_requests(number, requests));
-        shared.welcomed(number, WELCOME_TERM.max(floor), gateways);
+        shared.welcomed(number, WELCOME_TERM.max(floor), gateways, &told.hashing);
         let readers = shared
             .start(
                 number,
@@ -149,6 +167,36 @@ impl Peer {
         let link = self.link.clone();
         let next = Self::session(link, Endpoint::from_static(NOWHERE), welcome(window, GRACE));
         mem::replace(self, next)
+    }
+
+    pub(crate) fn redial_over(
+        &self,
+        window: u32,
+        session: mpsc::UnboundedReceiver<Result<ControllerFrame, Status>>,
+        decisions: mpsc::UnboundedReceiver<Result<DecideAnswer, Status>>,
+    ) -> Option<[JoinHandle<()>; 2]> {
+        let (report, reports) = mpsc::channel(FRAME_QUEUE);
+        let (request, requests) = mpsc::unbounded_channel();
+        let shared = &self.link.shared;
+        let (seat, floor) = shared.seat(
+            stub(Endpoint::from_static(NOWHERE)),
+            LEADER_TERM,
+            report,
+            request,
+        );
+        let number = seat.session();
+        let told = welcome(window, GRACE);
+        let first = shared.hello(GATEWAY, floor, told.protocol);
+        let _reports = shared.session_frames(number, first, reports);
+        let _requests = shared.decide_requests(number, requests);
+        shared.welcomed(number, WELCOME_TERM.max(floor), Some(0), &told.hashing);
+        shared.start(
+            number,
+            told,
+            WELCOME_TERM.max(floor),
+            UnboundedReceiverStream::new(session),
+            UnboundedReceiverStream::new(decisions),
+        )
     }
 
     pub(crate) fn redial_speaking(&mut self, window: u32, protocol: u32) -> Self {
@@ -186,6 +234,27 @@ impl Peer {
     pub(crate) async fn end_session(&mut self) {
         let link = self.link.clone();
         closes(&link, || drop(self.controller.take())).await;
+    }
+
+    pub(crate) fn close_controller(&mut self) {
+        self.controller = None;
+    }
+
+    pub(crate) fn close_streams(&mut self) {
+        self.controller = None;
+        self.decide = None;
+    }
+
+    pub(crate) fn end_now(&self) {
+        let (session, _) = self.link.shared.standing_session().expect("session stands");
+        self.link.shared.read_session(
+            session,
+            ControllerFrame {
+                term: self.link.term_floor(),
+                frame: Some(controller_frame::Frame::NotLeader(NotLeader::default())),
+                ..ControllerFrame::default()
+            },
+        );
     }
 
     pub(crate) fn controller(&self, term: u64, frame: Option<controller_frame::Frame>) {
@@ -268,6 +337,37 @@ impl Peer {
             within(reader).await.expect("the reader ends cleanly");
         }
     }
+
+    pub(crate) async fn join_panicked_controller(self, expected: &str) {
+        self.join_panicked_pair(true, expected).await;
+    }
+
+    pub(crate) async fn join_panicked_decide(self, expected: &str) {
+        self.join_panicked_pair(false, expected).await;
+    }
+
+    async fn join_panicked_pair(self, controller_failed: bool, expected: &str) {
+        let [controller, decide] = self.readers;
+        let (failed, sibling) = if controller_failed {
+            (controller, decide)
+        } else {
+            (decide, controller)
+        };
+        let err = within(failed)
+            .await
+            .expect_err("failing reader must resume original panic");
+        assert!(err.is_panic(), "failing reader must end by panic");
+        let payload = err.into_panic();
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+        assert_eq!(msg, Some(expected), "failing reader panic payload");
+        within(sibling)
+            .await
+            .expect("sibling reader must exit normally");
+        drop((self.controller, self.decide));
+    }
 }
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
@@ -276,6 +376,66 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 
 pub(crate) fn poll<T>(future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+struct FnWaker<F: Fn() + Send + Sync> {
+    ran: AtomicBool,
+    done: Notify,
+    f: F,
+}
+
+impl<F: Fn() + Send + Sync + 'static> Wake for FnWaker<F> {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        (self.f)();
+        self.done.notify_one();
+    }
+}
+
+fn fn_waker<F: Fn() + Send + Sync + 'static>(f: F) -> (Arc<FnWaker<F>>, Waker) {
+    let state = Arc::new(FnWaker {
+        ran: AtomicBool::new(false),
+        done: Notify::new(),
+        f,
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+struct PanicWaker {
+    msg: &'static str,
+    ran: AtomicBool,
+}
+
+impl Wake for PanicWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.ran.store(true, Ordering::SeqCst);
+        panic_any(self.msg);
+    }
+}
+
+fn panic_waker(msg: &'static str) -> (Arc<PanicWaker>, Waker) {
+    let state = Arc::new(PanicWaker {
+        msg,
+        ran: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    (state, waker)
+}
+
+fn panic_str(payload: &(dyn Any + Send)) -> Option<&str> {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
 }
 
 pub(crate) fn key_of(link: &Link, worker: WorkerId) -> u64 {
@@ -812,6 +972,7 @@ async fn an_ask_hands_where_an_encode_requests_items_go() {
     let placed = EncodePlaced {
         encoders: vec![encoder(9), encoder(4)],
         one: false,
+        overload_lifted: true,
     };
     let pair = [Side::Prefill, Side::Decode];
     let mut asked = Box::pin(peer.link.ask(request(1), WAIT));
@@ -1490,4 +1651,143 @@ async fn a_link_bears_the_key_of_the_subject_its_welcome_echoes() {
     assert_eq!(link.gateway(), Some(own));
     drop(peer.redial_as(1, None));
     assert_eq!(link.gateway(), None, "a welcome that echoes no principal");
+}
+
+#[tokio::test]
+async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
+    let of = |model: &str, block_size, kind: HashKind| ModelHashing {
+        model: model.to_owned(),
+        block_size,
+        kind: kind.into(),
+        seed_rule: String::new(),
+    };
+    let pushed = |term, models| ControllerFrame {
+        term,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush { models })),
+        ..ControllerFrame::default()
+    };
+    let mut peer = Peer::hashing(
+        1,
+        vec![
+            of("kept", 256, HashKind::Token),
+            of("gone", 16, HashKind::Unspecified),
+            of("text-only", 64, HashKind::Text),
+            of("zero", 0, HashKind::Token),
+            of("", 32, HashKind::Token),
+        ],
+    );
+    let link = peer.link.clone();
+    let told = |model| link.hashing_block_size(model);
+    assert_eq!(
+        (told("kept"), told("gone"), told("text-only"), told("zero")),
+        (Some(256), Some(16), None, None)
+    );
+    let first = link.shared.state().session;
+
+    link.shared.read_session(
+        first,
+        pushed(
+            WELCOME_TERM,
+            vec![
+                of("kept", 64, HashKind::Token),
+                of("new", 32, HashKind::Unspecified),
+            ],
+        ),
+    );
+    assert_eq!(
+        (told("kept"), told("gone"), told("new")),
+        (Some(64), None, Some(32))
+    );
+    link.shared
+        .read_session(first, pushed(WELCOME_TERM + 1, Vec::new()));
+    assert_eq!((told("kept"), told("new")), (None, None));
+
+    // Below-floor push must end the session without overwriting told sizes.
+    link.shared.read_session(
+        first,
+        pushed(WELCOME_TERM + 2, vec![of("kept", 128, HashKind::Token)]),
+    );
+    assert_eq!(told("kept"), Some(128));
+    link.shared.read_session(
+        first,
+        pushed(WELCOME_TERM, vec![of("kept", 16, HashKind::Token)]),
+    );
+    assert_eq!(told("kept"), Some(128));
+    assert!(!link.stands());
+
+    drop(peer.redial(1));
+    assert_eq!(told("kept"), None);
+    link.shared.read_session(
+        first,
+        pushed(WELCOME_TERM + 3, vec![of("kept", 64, HashKind::Token)]),
+    );
+    assert_eq!(told("kept"), None);
+    assert!(link.stands());
+}
+
+thread_local! {
+    static AT_THE_MAKING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_CLOSE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_the_making() {
+    if let Some(step) = AT_THE_MAKING.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn run_at_the_close() {
+    if let Some(step) = AT_THE_CLOSE.with(RefCell::take) {
+        step();
+    }
+}
+
+fn taken_at_the_making(link: &Link) -> Rc<Cell<Option<bool>>> {
+    const TICK: Duration = Duration::from_millis(1);
+    let (taken, lock) = (Rc::new(Cell::new(None)), link.clone());
+    let told = Rc::clone(&taken);
+    let step = move || {
+        let taker = std::thread::spawn(move || drop(lock.shared.state()));
+        let mut waited = Duration::ZERO;
+        while !taker.is_finished() && waited < WAIT {
+            std::thread::sleep(TICK);
+            waited += TICK;
+        }
+        told.set(Some(taker.is_finished()));
+    };
+    AT_THE_MAKING.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+    taken
+}
+
+#[tokio::test]
+async fn a_links_block_sizes_are_made_with_its_lock_free() {
+    let sized = |block_size| {
+        vec![ModelHashing {
+            model: "model".to_owned(),
+            block_size,
+            ..ModelHashing::default()
+        }]
+    };
+    let link = Link::idle();
+    let taken = taken_at_the_making(&link);
+    let told = Welcome {
+        hashing: sized(16),
+        ..welcome(1, Duration::ZERO)
+    };
+    let _peer = Peer::session(link.clone(), Endpoint::from_static(NOWHERE), told);
+    assert_eq!(taken.get(), Some(true), "welcome built outside lock");
+    assert_eq!(link.hashing_block_size("model"), Some(16));
+
+    let taken = taken_at_the_making(&link);
+    let first = link.shared.state().session;
+    let push = ControllerFrame {
+        term: WELCOME_TERM,
+        frame: Some(controller_frame::Frame::Hashing(HashingPush {
+            models: sized(64),
+        })),
+        ..ControllerFrame::default()
+    };
+    link.shared.read_session(first, push);
+    assert_eq!(taken.get(), Some(true), "push built outside lock");
+    assert_eq!(link.hashing_block_size("model"), Some(64));
 }

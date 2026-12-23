@@ -23,8 +23,9 @@ fn open_unreachable_worker(script: Script) -> Arc<dyn Worker> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() {
     let failed_first = open_unreachable_worker(first_message_fails());
-    let sink = Said::default();
-    let sub = said_subscription(&failed_first, &sink);
+    let sink = Arc::new(Said::default());
+    let avail = parking_lot::Mutex::new(());
+    let sub = said_subscription(&failed_first, &sink, &avail);
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
     assert!(matches!(round, Round::Backoff));
@@ -48,6 +49,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         model_id: "m",
         load_sink: None,
         wake: None,
+        avail: &parking_lot::Mutex::new(()),
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
@@ -64,8 +66,9 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
     );
 
     let live_events = open_unreachable_worker(Script::Stream(vec![Ok(stored_batch(&[(1, 16)]))]));
-    let sink = Said::default();
-    let sub = said_subscription(&live_events, &sink);
+    let sink = Arc::new(Said::default());
+    let avail = parking_lot::Mutex::new(());
+    let sub = said_subscription(&live_events, &sink, &avail);
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let _ = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
     assert_eq!(live_events.stall_reason(), None);
@@ -88,6 +91,7 @@ async fn a_stream_connect_without_a_batch_leaves_unreachable_and_breaker_open() 
         model_id: "m",
         load_sink: None,
         wake: None,
+        avail: &parking_lot::Mutex::new(()),
     };
     let (_keep, mut shutdown_rx) = oneshot::channel();
     let _ = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;

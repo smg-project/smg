@@ -1,5 +1,5 @@
 use super::*;
-use crate::{engine::view::LoadReportCutoff, load::load_report::tests::ranked_load};
+use crate::load::load_report::tests::ranked_load;
 
 #[test]
 fn a_lists_reports_are_converted_once_a_snapshot_by_the_decision_that_holds_it() {
@@ -433,15 +433,108 @@ fn a_report_of_two_ranks_is_as_old_as_its_oldest_rank() {
     let mut rows = Vec::new();
     let (written, _) = pool.write(&workers, &live, &mut rows);
     assert_eq!(written[0].load_sampled_at_micros, clock.micros(silent));
+    assert_eq!(
+        clock.micros(pushed) - written[0].load_sampled_at_micros,
+        20_000_000
+    );
     let load = written[0].load.expect("a report");
     assert_eq!(load.queued, 2);
     assert_eq!(load.report_age_ms, 20_000);
-    for (limit, fresh) in [(15_000, false), (19_999, false), (20_000, true)] {
-        let cutoff = LoadReportCutoff::new(clock.micros(pushed), limit);
-        assert_eq!(
-            cutoff.load(&written[0]).is_some(),
-            fresh,
-            "age limit {limit} ms"
-        );
-    }
+}
+
+#[test]
+fn pool_records_propagates_load_publication_across_direct_and_cached_writes() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(2);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[100, 200], Duration::from_millis(5));
+    let expected = [0, 1].map(|i| {
+        loads
+            .scored_for(workers[i].as_ref())
+            .expect("scored sample")
+            .0
+            .publication
+    });
+    assert!(expected[0] > 0 && expected[0] == expected[1]);
+
+    let mut rows = Vec::new();
+    let claim = pool.converting.try_lock().expect("free");
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (direct, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [direct[0].load_publication, direct[1].load_publication],
+        expected
+    );
+    drop(claim);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+    let (cached, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [cached[0].load_publication, cached[1].load_publication],
+        expected
+    );
+    assert_eq!(pool.conversions(), 1);
+
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let (empty, _) = pool.write(&workers, &live, &mut rows);
+    assert_eq!(
+        [empty[0].load_publication, empty[1].load_publication],
+        [0, 0]
+    );
+}
+
+#[tokio::test]
+async fn pool_cells_date_buffered_burst_signals_by_receipt_freshness() {
+    use smg_worker::{
+        common_proto::EngineLoad,
+        test_support::{LoadReaders, WorkerMonitor, WorkerRegistry},
+    };
+
+    let spec = by_signals(true);
+    let clock = DecisionClock::new();
+    let workers = fleet(1);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    registry
+        .register(Arc::clone(&workers[0]))
+        .expect("a free address");
+    let monitor = Arc::new(WorkerMonitor::new(
+        registry,
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let burst_start = Instant::now();
+    let received_at = burst_start + Duration::from_secs(2);
+    let record = EngineLoad {
+        running_requests: 1,
+        num_used_tokens: Some(200),
+        max_total_num_tokens: Some(1_000),
+        age_ms: 0,
+        load_only: true,
+        ..EngineLoad::default()
+    };
+    monitor.apply_pushed_load_sent_by(&workers[0], 0, &record, received_at, burst_start);
+    monitor.flush_pushed_for_test();
+    let loads = monitor.load_snapshot();
+
+    let live = Live::at(spec.engine(), &clock, received_at, Some(&loads), None);
+    let held_cells = pool.cells(&workers, &live).expect("signal cells");
+    let row = held_cells
+        .cells()
+        .expect("cells")
+        .row(0)
+        .expect("worker 0 row");
+    let min_expected = clock.micros(received_at - Duration::from_millis(50));
+    assert!(
+        row[0].sampled_at_micros >= min_expected && row[1].sampled_at_micros >= min_expected,
+        "scoring signal cells must use receipt freshness, not 2s-old burst anchor: \
+         cap={}, used={}, min_expected={min_expected}",
+        row[0].sampled_at_micros,
+        row[1].sampled_at_micros
+    );
 }

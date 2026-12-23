@@ -395,7 +395,6 @@ async fn chat_completions_invalid_tool_message_keeps_chat_index() {
             None,
             None,
             None,
-            None,
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);

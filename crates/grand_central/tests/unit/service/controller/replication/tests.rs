@@ -485,6 +485,7 @@ impl Leader {
             room: None,
             entries: Vec::new(),
             rate_limit_copies: false,
+            rate_limit_fallbacks: false,
             copying: None,
             source: self.replication(),
             standby: STANDBY.to_owned(),
@@ -494,6 +495,8 @@ impl Leader {
             said: Arc::default(),
             owed: Vec::new(),
             vouched: true,
+            restoring_spec: None,
+            spec_sent: None,
         }
     }
 

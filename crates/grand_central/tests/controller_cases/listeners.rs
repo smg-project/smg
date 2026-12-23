@@ -4,17 +4,22 @@ use std::{
 };
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use smg_grand_central::service::{
-    controller::{ConfigError, Controller, Error, Scope, State, Tls, TlsError, SERVICE_NAME},
+    controller::{
+        ConfigError, Controller, Error, Scope, State, Tls, TlsError, PROTOCOL_FLOOR,
+        PROTOCOL_VERSION, SERVICE_NAME,
+    },
     proto::{
-        grand_central_client::GrandCentralClient, GetPolicySpecRequest, LeaderRequest,
-        WatchWorkersRequest,
+        controller_frame, gateway_frame, grand_central_client::GrandCentralClient,
+        principal as proto_principal, snapshot_request::Slice, GatewayFrame, GetPolicySpecRequest,
+        Hello, LeaderRequest, SnapshotRequest, WatchWorkersRequest,
     },
 };
 use tokio::sync::oneshot;
+use tokio_stream::{iter, pending, StreamExt as _};
 use tonic::{
     transport::{Certificate, Channel, ClientTlsConfig, Identity},
     Code,
@@ -294,6 +299,36 @@ impl Authority {
             key: key.serialize_pem(),
         })
     }
+
+    fn issue_client(
+        &self,
+        dns: &[&str],
+        uris: &[&str],
+        cn: Option<&str>,
+    ) -> Result<Issued, rcgen::Error> {
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        if let Some(cn) = cn {
+            params.distinguished_name.push(DnType::CommonName, cn);
+        }
+        for name in dns {
+            params
+                .subject_alt_names
+                .push(SanType::DnsName((*name).to_owned().try_into()?));
+        }
+        for uri in uris {
+            params
+                .subject_alt_names
+                .push(SanType::URI((*uri).to_owned().try_into()?));
+        }
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &self.issuer)?;
+        Ok(Issued {
+            cert: cert.pem(),
+            key: key.serialize_pem(),
+        })
+    }
 }
 
 fn write(dir: &Path, name: &str, text: &str) -> std::io::Result<PathBuf> {
@@ -394,6 +429,180 @@ async fn mutual_tls_admits_the_authoritys_clients_and_refuses_the_rest() {
             Ok(ServingStatus::Serving),
             "a plaintext listener stays plaintext"
         );
+        stop.send(()).expect("the serve is listening for the stop");
+    };
+    let (served, ()) = tokio::join!(serve, probe);
+    served.expect("a clean stop");
+}
+
+#[tokio::test]
+async fn mutual_tls_establishes_mtls_principals_and_refuses_untrusted_or_mismatched_callers() {
+    let authority = Authority::mint("test authority").expect("an authority");
+    let server = authority
+        .issue("controller", ExtendedKeyUsagePurpose::ServerAuth)
+        .expect("a server certificate");
+    let spiffe = "spiffe://cluster.local/ns/smg/sa/gateway-uri";
+    let gw_uri = authority
+        .issue_client(&["gateway-fallback"], &[spiffe], Some("gateway-cn"))
+        .expect("URI SAN client cert");
+    let gw_dns = authority
+        .issue_client(&["gateway-dns"], &[], Some("ignored-cn"))
+        .expect("DNS SAN client cert");
+    let gw_cn = authority
+        .issue_client(&[], &[], Some("gateway-cn"))
+        .expect("CN client cert");
+    let gw_ambiguous = authority
+        .issue_client(&["gw-a", "gw-b"], &[], None)
+        .expect("ambiguous DNS SAN cert");
+    let gw_wildcard = authority
+        .issue_client(&["*.smg.internal"], &[], Some("gw-cn"))
+        .expect("wildcard DNS SAN cert");
+    let operator = authority
+        .issue_client(&["operator-1"], &[], None)
+        .expect("operator client cert");
+    let stranger = Authority::mint("another authority")
+        .expect("another authority")
+        .issue_client(&["stranger"], &[], None)
+        .expect("stranger client cert");
+
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let ca = write(dir.path(), "ca.pem", &authority.pem).expect("write");
+    let cert = write(dir.path(), "server.pem", &server.cert).expect("write");
+    let key = write(dir.path(), "server.key", &server.key).expect("write");
+
+    let mut config = config();
+    let mutual = Tls::of(cert, key, Some(ca));
+    config.listeners[0].tls = Some(mutual.clone());
+    config.listeners[1].tls = Some(mutual);
+    let controller = Controller::bind(config).await.expect("bind");
+    let addresses = controller.addresses();
+    let mut readiness = controller.readiness();
+    let gateway = addresses.of(Scope::Gateway).expect("gateway listener");
+    let control = addresses.of(Scope::Control).expect("control listener");
+
+    let trust = || {
+        ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(authority.pem.clone()))
+            .domain_name("localhost")
+    };
+    let identity_of = |issued: &Issued| Identity::from_pem(issued.cert.clone(), issued.key.clone());
+    let dial = |addr: SocketAddr, issued: &Issued| {
+        let tls = trust().identity(identity_of(issued));
+        async move {
+            let channel = Channel::from_shared(format!("https://{addr}"))
+                .expect("a uri")
+                .tls_config(tls)
+                .expect("TLS")
+                .connect()
+                .await
+                .expect("mutual TLS connects");
+            GrandCentralClient::new(channel)
+        }
+    };
+    let hello = |gateway_id: &str| {
+        let mut msg = Hello::default();
+        gateway_id.clone_into(&mut msg.gateway_id);
+        msg.protocol_min = PROTOCOL_FLOOR;
+        msg.protocol_max = PROTOCOL_VERSION;
+        let mut frame = GatewayFrame::default();
+        frame.seq = 1;
+        frame.frame = Some(gateway_frame::Frame::Hello(msg));
+        iter([frame]).chain(pending())
+    };
+
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve = controller.serve(async {
+        let _ = stopped.await;
+    });
+    let probe = async {
+        assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
+
+        for (issued, expected) in [
+            (&gw_uri, spiffe),
+            (&gw_dns, "gateway-dns"),
+            (&gw_cn, "gateway-cn"),
+        ] {
+            let mut client = dial(gateway, issued).await;
+            let request = stating(Some("spoofed-header"), hello(expected));
+            let mut frames = client
+                .session(request)
+                .await
+                .expect("mTLS session opens")
+                .into_inner();
+            let first = frames
+                .message()
+                .await
+                .expect("Welcome arrives without status error")
+                .expect("Welcome frame");
+            let Some(controller_frame::Frame::Welcome(welcome)) = first.frame else {
+                panic!("expected Welcome, got {first:?}");
+            };
+            let principal = welcome.principal.expect("Welcome carries principal");
+            assert_eq!(principal.subject, expected);
+            assert_eq!(principal.scope, i32::from(proto_principal::Scope::Gateway));
+            assert_eq!(principal.method, i32::from(proto_principal::Method::Mtls));
+        }
+
+        let mut mismatch = dial(gateway, &gw_dns).await;
+        let mut frames = mismatch
+            .session(stating(Some("other-gw"), hello("other-gw")))
+            .await
+            .expect("stream opens before Hello check")
+            .into_inner();
+        let refused = frames
+            .message()
+            .await
+            .expect_err("Hello id differing from cert subject is refused");
+        assert_eq!(refused.code(), Code::Unauthenticated, "{refused:?}");
+
+        for bad in [&gw_ambiguous, &gw_wildcard] {
+            let mut client = dial(gateway, bad).await;
+            let leader = client
+                .leader(LeaderRequest::default())
+                .await
+                .expect("Leader needs no principal")
+                .into_inner();
+            assert!(leader.is_leader);
+            let watch = client
+                .watch_workers(stating(Some("spoofed"), WatchWorkersRequest::default()))
+                .await
+                .expect_err("ambiguous or wildcard cert has no principal");
+            assert_eq!(watch.code(), Code::Unauthenticated, "{watch:?}");
+        }
+
+        for untrusted in [trust(), trust().identity(identity_of(&stranger))] {
+            let connected = Channel::from_shared(format!("https://{gateway}"))
+                .expect("a uri")
+                .tls_config(untrusted)
+                .expect("TLS")
+                .connect()
+                .await;
+            if let Ok(channel) = connected {
+                let mut client = GrandCentralClient::new(channel);
+                assert!(client.leader(LeaderRequest::default()).await.is_err());
+            }
+        }
+
+        assert_eq!(
+            health_over_tls(
+                control,
+                trust().identity(identity_of(&operator)),
+                SERVICE_NAME
+            )
+            .await,
+            Ok(ServingStatus::Serving),
+            "control mTLS listener reports Serving while leading"
+        );
+        let mut ctl = dial(control, &operator).await;
+        let mut ask = SnapshotRequest::default();
+        ask.slices = vec![Slice::Workers.into()];
+        let snap = ctl
+            .get_snapshot(stating(Some("forged-operator"), ask))
+            .await
+            .expect("control mTLS call succeeds")
+            .into_inner();
+        assert_eq!(snap.controller_id, "test-controller");
+
         stop.send(()).expect("the serve is listening for the stop");
     };
     let (served, ()) = tokio::join!(serve, probe);

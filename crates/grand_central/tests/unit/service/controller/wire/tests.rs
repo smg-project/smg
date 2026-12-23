@@ -294,13 +294,13 @@ fn the_summary_tells_each_role_and_each_flag_apart() {
         .expect("a free name");
     let document = r#"{
           "apiVersion": "smg.policy/v1",
-          "view": { "headers": ["x-session-id"] },
+          "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
           "profiles": {
             "prefill": { "filter": ["tokens"], "pick": "random" },
             "decode": { "filter": ["media"], "pick": "random" },
             "quiet": { "pick": "random" }
           },
-          "sessions": { "sticky": { "sticky_header": "x-session-id", "ttl_s": 600 } },
+          "sessions": { "sticky": { "ttl_s": 600 } },
           "bindings": [
             { "match": { "model": "pd/*" }, "plan": "pd-pair",
               "profile": { "prefill": "prefill", "decode": "decode" } },
@@ -1093,6 +1093,7 @@ fn an_encode_requests_pick_carries_each_items_encoder_beside_the_decision() {
     let placed = proto::EncodePlaced {
         encoders: vec![named(61, 1), named(62, 0), named(61, 1)],
         one: true,
+        overload_lifted: true,
     };
     let items = Items {
         stated: proto::EncodeItems::default(),

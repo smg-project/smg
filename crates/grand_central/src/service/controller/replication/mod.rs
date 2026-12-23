@@ -67,6 +67,7 @@ const UNSAMPLED: Duration = BEAT.saturating_mul(standby::QUIET_BEATS - 1);
 const MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
 const RATE_LIMIT_COPIES: &str = "x-smg-rate-limit-copies";
+const RATE_LIMIT_FALLBACKS: &str = "x-smg-rate-limit-fallbacks";
 
 /// Big-endian u64s giving the generation then each installed prefix in policy order.
 const RATE_LIMIT_THROUGH: &str = "x-smg-rate-limit-through-bin";
@@ -246,7 +247,7 @@ impl Replication {
                 ));
             }
         };
-        let feed = self.joins(
+        let mut feed = self.joins(
             floors,
             term,
             standby,
@@ -254,6 +255,8 @@ impl Replication {
             headers.get_bin(RATE_LIMIT_THROUGH),
             stream_now,
         )?;
+        let fallbacks = headers.get(RATE_LIMIT_FALLBACKS).is_some_and(|v| v == "1");
+        feed.rate_limit_fallbacks = hello.rate_limit_copies && fallbacks;
         // Seen ahead of the stream's first look: a write that look misses wakes the stream.
         let woken = Box::pin(self.wakes.seen().next());
         let mut response = Response::new(Batches {
@@ -828,6 +831,7 @@ struct Feed {
     room: Option<watch::Receiver<()>>,
     entries: Vec<Entry>,
     rate_limit_copies: bool,
+    rate_limit_fallbacks: bool,
     copying: Option<Reservation>,
     source: Replication,
     standby: String,
@@ -837,6 +841,8 @@ struct Feed {
     said: Arc<AtomicU64>,
     owed: Vec<(u64, u64)>,
     vouched: bool,
+    restoring_spec: Option<u64>,
+    spec_sent: Option<(u64, u64)>,
 }
 
 impl Feed {
@@ -880,6 +886,7 @@ impl Feed {
             room: None,
             entries: Vec::with_capacity(Log::BATCH),
             rate_limit_copies: false,
+            rate_limit_fallbacks: false,
             copying: None,
             source: source.clone(),
             standby: standby.to_owned(),
@@ -899,6 +906,8 @@ impl Feed {
             ),
             owed: Vec::new(),
             vouched: held,
+            restoring_spec: None,
+            spec_sent: None,
         }
     }
 
@@ -1054,8 +1063,31 @@ impl Feed {
         self.said.fetch_max(landed, Ordering::Relaxed);
     }
 
+    fn take_spec_converged(&mut self, ack_seq: u64) -> bool {
+        if !self.vouched {
+            return false;
+        }
+        let seq = ack_seq.min(self.place.seq);
+        let Some((sent_seq, sent_generation)) = self.spec_sent else {
+            return false;
+        };
+        let converged = seq >= sent_seq
+            && sent_generation != 0
+            && self
+                .source
+                .documents
+                .as_ref()
+                .is_some_and(|documents| documents.generation() == sent_generation);
+        if converged {
+            self.spec_sent = None;
+        }
+        converged
+    }
+
     fn resync(&mut self, why: Why, now: Instant) -> Step {
         self.copying = None;
+        self.restoring_spec = None;
+        self.spec_sent = None;
         self.restore = Restore::Cut(why);
         self.beat = now;
         Step::Batch(proto::ReplicationBatch {
@@ -1125,8 +1157,18 @@ impl Feed {
         if let (Some(part), Some(documents)) = (first, &self.source.documents) {
             part.generation = documents.standing_sent().map(Box::new);
         }
+        if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
+            self.restoring_spec = part
+                .generation
+                .as_ref()
+                .and_then(|event| event.document.as_ref())
+                .map(|document| document.generation);
+        }
         if let Some(at) = ends {
             self.restored_to(at, now);
+            if let Some(generation) = self.restoring_spec.take() {
+                self.spec_sent = Some((at.seq, generation));
+            }
         } else {
             self.restore = Restore::Parts(parts);
         }
@@ -1138,6 +1180,9 @@ impl Feed {
         let last_sent = self.beat;
         match self.unstamped(clock) {
             Step::Batch(mut batch) => {
+                if !self.rate_limit_fallbacks {
+                    strip_fallbacks(&mut batch);
+                }
                 batch.acquired_at_micros = self.take.stamp;
                 batch.acquired_by.clone_from(&self.take.holder);
                 batch.acquired_term = self.term;
@@ -1340,6 +1385,13 @@ impl Feed {
                 }
             }
         }
+        for (event, seq) in events.iter().zip(first.seq..) {
+            if let Some(Sent::Generation(told)) = &event.event {
+                if let Some(document) = &told.document {
+                    self.spec_sent = Some((seq, document.generation));
+                }
+            }
+        }
         self.place = last;
         self.beat = now;
         Step::Batch(proto::ReplicationBatch {
@@ -1353,6 +1405,24 @@ impl Feed {
             acquired_by: String::new(),
             acquired_term: 0,
         })
+    }
+}
+
+fn strip_fallbacks(batch: &mut proto::ReplicationBatch) {
+    use proto::rate_limit_copy::By;
+    let snap = batch
+        .snapshot
+        .as_mut()
+        .and_then(|s| s.rate_limits.as_deref_mut());
+    let live = batch.events.iter_mut().filter_map(|e| match &mut e.event {
+        Some(Sent::RateLimits(copy)) => Some(copy),
+        _ => None,
+    });
+    for copy in live.chain(snap) {
+        if copy.by() == By::Tenant {
+            let keep = copy.tenant_fingerprints.len() * copy.amount_mask.count_ones() as usize;
+            copy.spent.truncate(keep);
+        }
     }
 }
 
@@ -1444,7 +1514,12 @@ impl Stream for Batches {
         loop {
             match Pin::new(&mut this.inbound).poll_next(cx) {
                 Poll::Ready(Some(Ok(frame))) => match frame.frame {
-                    Some(Frame::Ack(ack)) => this.feed.ack(ack.seq),
+                    Some(Frame::Ack(ack)) => {
+                        this.feed.ack(ack.seq);
+                        if this.mismatch.is_some() && this.feed.take_spec_converged(ack.seq) {
+                            Mismatch::clear_on_convergence(&mut this.mismatch);
+                        }
+                    }
                     Some(Frame::Hello(_)) => {
                         return this.close(Status::failed_precondition(
                             "a second hello on one Replicate stream",

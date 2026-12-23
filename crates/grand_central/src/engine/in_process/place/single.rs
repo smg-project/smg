@@ -893,6 +893,10 @@ where
             match taken {
                 Ok(Some(mut placement)) => {
                     request.note_lifted(decided.decision.trace().lifted);
+                    // Only a placement on the pick's first target states its overlap: an alternate takes no class.
+                    if placement.overlap.of != 0 {
+                        super::note_selection(&decided.decision);
+                    }
                     placement.routing_key = key;
                     Ok(placement)
                 }
@@ -906,9 +910,11 @@ where
                         ..
                     },
                 ) if RULE && call.admitted.is_none() => {
+                    let block = super::super::refusal::take_overload_block();
                     hold_to_rule(request, list, None, &mut call.admitted)?;
                     let held = call.admitted.as_deref().map_or(0, <[u32]>::len);
                     if held == list.map_or(0, |list| list.workers.len()) {
+                        super::super::refusal::restore_overload_block(block);
                         return Err(shed);
                     }
                     call.again(|call| ask::<RULE, false>(engine, request, list, call))
@@ -1051,6 +1057,10 @@ fn try_pin_ahead<'a>(
     match taken? {
         Some(mut placement) => {
             request.note_lifted(decided.decision.trace().lifted);
+            // Only a placement on the pick's first target states its overlap: an alternate takes no class.
+            if placement.overlap.of != 0 {
+                super::note_selection(&decided.decision);
+            }
             placement.routing_key = key;
             Ok(Some(placement))
         }

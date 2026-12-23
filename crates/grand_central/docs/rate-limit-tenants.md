@@ -116,7 +116,6 @@ Every other tenant has the limit's two amounts.
 - A changed amount applies at once, and the tenant keeps what it spent.
   A tenant whose entry is lowered or taken out then waits for the smaller refill: at 2 requests a minute, 900 spent take about 7.5 hours to pay.
 - The limit's series count a named tenant with the others: no row names it.
-- A controller refuses a limit that names tenants, in an admission that a binding names.
 
 The next section gives one tenant a budget apart from the others, with series of its own.
 
@@ -204,10 +203,10 @@ Its `share` counts for a limit too: it is the part of each budget that one gatew
 - These charge nothing more: the gateway's own retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
 - A request that an enforced limit refuses charges no limit.
 - A request that is refused later, by the hold or a profile, keeps its charge.
-- A request with no tenant passes a per-tenant limit uncounted.
+- Requests with no tenant share one fallback budget of the limit's default amounts; named tenant overrides never apply to it.
 
-A limit counts 65,536 tenants at most.
-Past that, a new tenant passes the limit uncounted, until another tenant's budget has refilled and its counter is dropped.
+A limit tracks 65,536 tenants at most.
+Past that, new tenants share one overflow fallback budget of the limit's default amounts until another tracked tenant's budget has refilled and its counter is dropped.
 A limit with `shared: true` still bounds them all.
 
 A budget of tokens charges a request's prompt the first time a worker is sought for it.
@@ -367,7 +366,7 @@ Requests that ask more than one gateway's part raise that minute: each gateway c
 It can then reach three budgets and one more for each gateway: seven with four gateways.
 The rate does not rise: each such gateway then refuses until the refill has paid.
 
-Under a controller the spec is the controller's: its `--spec-file`, or under `--spec-store` an `ApplyPolicySpec` call.
+Under a controller the spec is the controller's `--spec-file`.
 Each gateway runs what the controller sends, and its own spec until the first one arrives.
 Give every gateway the same API keys, `--trust-tenant-header` and `--tenant-header-name`: the controller counts a caller by the tenant id that its gateway states.
 If the answer arrives after `--grand-central-answer-wait-ms`, both the controller and the gateway can charge the request.
@@ -379,8 +378,8 @@ Leave a limit's `mode` out, and that limit only counts:
 
 | Series | What it shows |
 |---|---|
-| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by a limit's answer: `passed`, `refused`, `would-refuse`, `no-tenant` or `past-bound`. Under `refused` and `would-refuse`, `amount` says what had no room: `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`. |
-| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | With `shared: true` the limit holds one counter. Otherwise it holds one per tracked tenant until upkeep drops refilled counters. |
+| `smg_policy_admission_rate_limit_requests_total{admission,rate_limit,result,amount}` | Requests by answer: `passed`, `refused`, `would-refuse`, `no-tenant`, or `past-bound` (the last two passed on shared fallbacks). Under `refused` and `would-refuse`, `amount` names the short budget. |
+| `smg_policy_admission_rate_limit_counters{admission,rate_limit}` | With `shared: true` the limit holds one counter. Otherwise it holds one per tracked tenant (excluding the two fixed fallback buckets) until upkeep drops refilled counters. |
 | `smg_policy_admission_rate_limit_tokens_total{admission,rate_limit,kind}` | The tokens of charged requests at their good ends, by `kind`: `uncached`, `cached` or `output`. Only a limit that sets a kind of token has it. |
 
 `rate_limit` is the limit's place in its list, from 0.
@@ -401,7 +400,6 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | `admissions.NAME.rate_limits[N]` | A limit that sets no amount. |
 | `admissions.NAME.rate_limits[N].shared` | A per-tenant limit in an active admission on a host that cannot state tenants. An SMG gateway can state tenants. |
 | `admissions.NAME.rate_limits[N].tenants` | An entry under `shared: true`, an entry `"*"`, a 65,537th entry, or an id that the top-level `tenants` does not list. |
-| `admissions.NAME.rate_limits[N].tenants` | Any entry in an admission that a binding names, on a controller. |
 | `admissions.NAME.rate_limits[N].tenants.ID` | An entry that sets no amount. An amount of 0, or an amount that the limit leaves out, is refused at its own field. |
 | `admissions.NAME.rate_limits[N].mode` | `enforce` in an admission that a binding names, where an amount of the limit or of an entry, times a `share` written as a number, is under 1. |
 | `admissions.NAME` | An admission that a binding names, with no load limit and no rate limit. |

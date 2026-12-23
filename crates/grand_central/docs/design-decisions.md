@@ -22,7 +22,7 @@ Its marks are the design's three: **[built]** is on main as described, **[partly
 | 6 | No answer in time under a controller | (b) the gateway decides by itself with the same engine | stage 5 | (b) **[built]** |
 | 7 | Shadow and explain | (a) built on the kept engine before the old one is deleted | stage 4 | (a) **[partly]** |
 | 8 | User stages in WebAssembly and over gRPC | (a) left as library code | nothing now | (b) **[partly]**: the `plugins` block, through a plugin its host loaded; a stock program's own list of plugins **[planned]** |
-| 9 | The gateway's options | three with stage 3, the address and TLS options with stage 5 | stages 3 and 5 | **[partly]**: the first three, the address and the root's file; a client certificate and its key **[planned]** |
+| 9 | The gateway's options | three with stage 3, the address and TLS options with stage 5 | stages 3 and 5 | **[built]**: the first four, the address, the root's file, and the client certificate and key |
 | 10 | What the controller needs in the worker crate | one list type, and a load monitor that can be stopped; the other worker facts are kept beside the object; recommended: one set of overload thresholds for each worker | stage 4 | **[built]** |
 | 11 | The crate in CI and in the published set | closed inside the crate: the feature `controller` takes the engine's feature; (a) out of the published set until stage 3, and as it went (b): the crate stayed in it | CI's run of the kept engine's tests; stage 0 | **[built]**: `controller` takes the engine's feature, and (b) for the published set |
 | 12 | The last report of a worker whose load call fails | (a) the engine alone reads it, about 40 seconds at most at the default poll | rule 6, for the documents whose stages read load reports | (a) **[built]** |
@@ -327,7 +327,7 @@ A gateway under a controller (section 11) brings `--grand-central-address` and t
 **Recommendation:** the first three with section 9's change, the others with section 11's.
 As it went: the address came first and alone, with a plain dial.
 The root came next (`--grand-central-ca-cert-path`), and the dial is TLS under it.
-A client certificate and its key are not built.
+The client certificate and its key came next (`--grand-central-client-cert-path` and `--grand-central-client-key-path`), presenting the gateway's certificate for mTLS to the controller.
 A fourth option of section 9 came later: `--check-policy-spec` (section 9.3).
 
 ### Decision 10: what the controller needs in the worker crate
@@ -413,9 +413,9 @@ At that poll the worker's report is no longer live, and classic's reads skip it.
 Classic then scores the worker as one with no report: `least_load` starts it from the score of its best reporting peer.
 So a worker that had stated a full queue can be drawn again at the first failed call.
 
-The worker's entry stays, and where its report states a running or waiting request, that report stays eligible for scoring.
+The worker's entry stays, and a report whose running or waiting work was sampled in the last 30 seconds stays eligible for scoring.
 The kept report ends when the worker's load call answers again, when a load record of the worker arrives on its event stream, and when the worker leaves or is no longer ready.
-It ends no later than the first poll that finds its sample 30 seconds old: at the default poll of 10 seconds, about 40 seconds after the sample.
+It ends no later than the first poll finding the report or that work 30 seconds old: at the default 10-second poll, about 40 seconds after that sample.
 One read gives it for a worker object, `LoadSnapshot::report_or_kept_for_worker`, and the engine's signal cells and every row but a decode worker's take that read.
 A decode worker's row takes `LoadSnapshot::decode_report`, which gives the same report with the row's decode position.
 Both answer only for the worker object that produced the report, so a worker restarted at the same URL reads no report of its last life until the monitor publishes its own.

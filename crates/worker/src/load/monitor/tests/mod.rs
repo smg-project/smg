@@ -1,5 +1,6 @@
 mod gauges;
 mod joined;
+mod placeholder;
 mod prom_scrape;
 mod worker_load_manager;
 
@@ -1219,7 +1220,7 @@ async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_a
     assert_eq!(
         report,
         sampled(40),
-        "the report's instant is its last record's"
+        "the report's instant is its newest reported rank's"
     );
     let kept = (Some(40), Some(40));
     assert_eq!(
@@ -2185,18 +2186,37 @@ async fn a_connections_named_values_reach_the_load_sink_and_fleet_response() {
     poll_group_once(&monitor, &group, Duration::from_secs(5), Instant::now()).await;
     assert_eq!(*sink.polled_values.lock(), expected);
 
-    let fleet = WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "test");
-    assert_eq!(fleet.loads[0].values, expected);
+    let snapshot = monitor.load_snapshot();
+    let report = snapshot
+        .get("grpc://worker:9132")
+        .expect("polled worker load report");
+    let sampled_at = report.loads[0]
+        .sampled_at
+        .or(report.sampled_at)
+        .expect("polled sample timestamp");
+    let fleet = WorkerManager::fleet_loads(&registry, &snapshot, None, "test");
+    let fleet_now = fleet.sampled_at.expect("fleet response timestamp");
+    let elapsed_ms = u32::try_from(
+        fleet_now
+            .saturating_duration_since(sampled_at)
+            .as_nanos()
+            .div_ceil(1_000_000),
+    )
+    .unwrap_or(u32::MAX);
+    let expected_age = 29u32.saturating_add(elapsed_ms);
+    let mut republished = expected.clone();
+    republished[0].age_ms = Some(expected_age);
+    assert_eq!(fleet.loads[0].values, republished);
     let json = serde_json::to_value(fleet).unwrap();
     assert_eq!(
         json["loads"][0]["values"],
         serde_json::json!([
-            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": 29},
+            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": expected_age},
             {"name": "wait_time", "unit": "ms", "value": 2.75},
         ])
     );
     let decoded: WorkerLoadResponse = serde_json::from_value(json).unwrap();
-    assert_eq!(decoded.loads[0].values, expected);
+    assert_eq!(decoded.loads[0].values, republished);
 }
 
 #[tokio::test]
@@ -5462,7 +5482,21 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         .recv_timeout(Duration::from_secs(5))
         .expect("removal paused right after leaving workers");
 
-    registry.release_reservation(url);
+    let base_refs = registry.mutation_lock_strong_count(&regular_id);
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+    let reg_release = Arc::clone(&registry);
+    let release_handle = std::thread::spawn(move || {
+        reg_release.release_reservation(url);
+        let _ = step_tx.send(false);
+    });
+    assert!(
+        step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation either contended on the lock or finished"),
+        "release_reservation must contend on global_routing_update while remove_inner tears down"
+    );
+
     let prefill_polls = Arc::new(AtomicUsize::new(0));
     let prefill = make(
         url,
@@ -5476,23 +5510,28 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
     let prefill_handle = std::thread::spawn(move || reg_prefill.register(prefill_thread).unwrap());
 
     let deadline = Instant::now() + Duration::from_secs(5);
-    let claimed_id = loop {
-        if let Some(id) = registry.get_id_by_url_or_reservation(url) {
-            break id;
-        }
+    while registry.mutation_lock_strong_count(&regular_id) <= base_refs {
         assert!(
             Instant::now() < deadline,
-            "concurrent registration did not claim released URL"
+            "concurrent registration did not queue behind departing worker lock"
         );
         std::thread::yield_now();
-    };
+    }
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(regular_id.clone()),
+        "release_reservation must not unbind the URL while remove_inner is still tearing down"
+    );
 
     resume_tx.send(()).expect("resume removal");
     handle.join().expect("removal completes");
+    release_handle
+        .join()
+        .expect("release_reservation completes");
     let prefill_id = prefill_handle.join().expect("registration completes");
-    assert_eq!(
-        prefill_id, claimed_id,
-        "resumed removal must preserve the URL binding claimed by the concurrent registration"
+    assert_ne!(
+        prefill_id, regular_id,
+        "concurrent registration must receive a fresh id after removal finishes"
     );
 
     let (tx, rx) = broadcast::channel(8);
@@ -5906,4 +5945,120 @@ async fn batched_removal_and_replacement_of_refreshed_workers_reconcile_original
     assert!(!monitor.group_handles.lock().contains_key(&key("m-stale")));
     assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
     monitor.stop().await;
+}
+
+#[test]
+fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedged_predecessor() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::{test_support::no_health_check, worker::RuntimeType};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-old"))
+            .build(),
+    );
+    old_worker.set_status(WorkerStatus::Ready);
+    assert!(old_worker.is_available());
+    let id = registry.register(Arc::clone(&old_worker)).unwrap();
+    let old_rt = old_worker.runtime_state().unwrap();
+    old_rt.note_load_record();
+    liveness::on_load_report(
+        &old_worker,
+        Some(&old_rt),
+        0,
+        Some(liveness::budgets().wedge),
+        true,
+        None,
+    );
+    assert_eq!(old_worker.stall_reason(), Some(StallReason::Wedged));
+    assert!(old_rt.engine_stalled());
+    assert_eq!(old_rt.tracked_load(), 0);
+    assert!(!old_worker.is_available());
+
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-new"))
+            .build(),
+    );
+
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_replace = Arc::clone(&registry);
+    let id_replace = id.clone();
+    let new_replace = Arc::clone(&new_worker);
+    let replace_thread =
+        std::thread::spawn(move || assert!(reg_replace.replace(&id_replace, new_replace)));
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before model deindex");
+
+    assert!(!old_rt.engine_stalled());
+    assert_eq!(
+        registry
+            .get_workers_filtered(Some("m-old"), None, None, None, false)
+            .len(),
+        1,
+        "predecessor is still indexed under m-old during pre-deindex pause"
+    );
+
+    let base_refs = registry.mutation_lock_strong_count(&id);
+    let swept = Arc::new(AtomicBool::new(false));
+    let reg_sweep = Arc::clone(&registry);
+    let swept_flag = Arc::clone(&swept);
+    let sweep_thread = std::thread::spawn(move || {
+        sweep_liveness_once(&reg_sweep);
+        swept_flag.store(true, Ordering::Release);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !swept.load(Ordering::Acquire) && registry.mutation_lock_strong_count(&id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "liveness sweep did not queue behind paused replacement lock"
+        );
+        std::thread::yield_now();
+    }
+
+    let pre_deindex_swept = swept.load(Ordering::Acquire);
+    let pre_deindex_stall = old_worker.stall_reason();
+    let pre_deindex_available = old_worker.is_available();
+
+    resume_tx.send(()).expect("resume replacement");
+    replace_thread.join().expect("replacement completes");
+    sweep_thread.join().expect("sweep completes");
+
+    assert_eq!(
+        pre_deindex_stall,
+        Some(StallReason::Wedged),
+        "sweep during pre-deindex pause must not clear Wedged on still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_available,
+        "sweep during pre-deindex pause must not readmit still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_swept,
+        "liveness sweep must serialize behind replacement during pre-deindex pause"
+    );
+    assert_eq!(
+        new_worker.stall_reason(),
+        Some(StallReason::Wedged),
+        "retired predecessor skipped by with_current_worker must not clear shared Wedged"
+    );
+
+    sweep_liveness_once(&registry);
+    assert_eq!(
+        new_worker.stall_reason(),
+        None,
+        "subsequent sweep on live drained MLX replacement clears inherited Wedged"
+    );
 }

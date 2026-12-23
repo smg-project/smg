@@ -255,16 +255,22 @@ fn chat_template_renders_typescript_namespace() {
         }
     })];
 
+    let params = || ChatTemplateParams {
+        add_generation_prompt: true,
+        tools: Some(&tools),
+        ..Default::default()
+    };
     let rendered = tok
-        .apply_chat_template(
-            &messages,
-            ChatTemplateParams {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                ..Default::default()
-            },
-        )
+        .apply_chat_template(&messages, params())
         .expect("render should succeed");
+    let borrowed = tok
+        .apply_chat_template_with_encoding(&messages, params(), None)
+        .expect("borrowed render should succeed");
+    let owned = tok
+        .apply_chat_template_with_encoding_owned(messages.clone(), params(), None)
+        .expect("owned render should succeed");
+    assert_eq!(owned.text, borrowed.text);
+    assert_eq!(owned.text, rendered);
 
     assert!(
         rendered.contains("namespace functions") && rendered.contains("type calc = (_:"),
@@ -319,16 +325,18 @@ fn the_tokenizer_hands_the_encoder_the_tools_key_sorted() {
         declared.contains("interface zone string\ninterface airport string\n"),
         "the encoder alone keeps the request's order:\n{declared}"
     );
+    let params = || ChatTemplateParams {
+        add_generation_prompt: true,
+        tools: Some(&tools),
+        ..Default::default()
+    };
     let rendered = tok
-        .apply_chat_template(
-            &messages,
-            ChatTemplateParams {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                ..Default::default()
-            },
-        )
+        .apply_chat_template(&messages, params())
         .expect("render should succeed");
+    let owned = tok
+        .apply_chat_template_with_encoding_owned(messages.clone(), params(), None)
+        .expect("owned render should succeed");
+    assert_eq!(owned.text, rendered);
     assert!(
         rendered.contains("interface airport string\ninterface zone string\n"),
         "the tokenizer renders the interfaces in key order:\n{rendered}"

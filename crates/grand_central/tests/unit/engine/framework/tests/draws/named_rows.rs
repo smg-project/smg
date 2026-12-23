@@ -184,7 +184,6 @@ fn the_join_hands_on_the_mean_of_the_drawn_rows_counts() {
         &pool,
         &mut |_: &Candidate| true,
         &mut kept,
-        LoadReportCutoff::ANY_AGE,
     );
     assert_eq!(mean, (4.0, false));
 }
@@ -210,7 +209,6 @@ fn the_join_passes_over_a_row_named_past_the_pool() {
         &pool,
         &mut keep,
         &mut kept,
-        LoadReportCutoff::ANY_AGE,
     );
     assert_eq!(kept, [0, 1, 3], "the pool's rows a filter keeps join");
     assert_eq!(
@@ -667,4 +665,152 @@ fn a_custom_joined_picker_without_affinity_draws_only_for_named_rows() {
     let named = drawn(&engine, &naming(7, &holders), &pool);
     assert!(named.trace().drew_first(), "named request must draw");
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn plain_draw_writes_an_overlapping_holder_and_warming_row_once() {
+    use crate::engine::view::{AffinityHolder, Cap};
+
+    let engine = preset("cache_aware");
+    let pool = pool_of(64, |_| false);
+    let pool_facts = PoolFacts::default();
+    let cx = Constraints::default();
+
+    let single_holder = [holding(0, 8)];
+    let mixed_holders = [holding(0, 12), holding(3, 8), holding(7, 4), holding(10, 4)];
+    let cases: [(&str, &[AffinityHolder], &[u32]); 4] = [
+        ("same-row", &single_holder, &[0]),
+        ("mixed-overlap", &mixed_holders, &[0, 2, 7, 10, 12]),
+        ("warming-only", &[], &[0, 2, 7]),
+        ("holders-only", &mixed_holders, &[]),
+    ];
+
+    for (label, holders, warming) in cases {
+        for seed in 0..32u64 {
+            for again in [false, true] {
+                let facts = RequestFacts {
+                    named: Some(AffinityRows {
+                        holders,
+                        warming,
+                        cap: Cap::Unsaid,
+                        ..AffinityRows::default()
+                    }),
+                    ..request(seed)
+                };
+                let d = if again {
+                    engine.drawn_or_again(&facts, &pool_facts, pool.len())
+                } else {
+                    engine.drawn_for(&facts, &pool_facts, pool.len())
+                }
+                .expect("cache_aware draws");
+                let mut rows = vec![Candidate::default(); pool.len()];
+                let mut seen = [0u32; 64];
+                let mut write = |src: &Candidate, dst: &mut Candidate| {
+                    seen[src.position as usize] += 1;
+                    *dst = *src;
+                };
+                let got = if again {
+                    engine.decide_drawn::<true>(
+                        d,
+                        &facts,
+                        &pool_facts,
+                        &pool,
+                        &mut rows,
+                        &mut write,
+                        &cx,
+                        &mut Scratch::new(),
+                    )
+                } else {
+                    engine.decide_drawn::<false>(
+                        d,
+                        &facts,
+                        &pool_facts,
+                        &pool,
+                        &mut rows,
+                        &mut write,
+                        &cx,
+                        &mut Scratch::new(),
+                    )
+                };
+                assert!(
+                    got.trace().drew_first(),
+                    "{label} again={again} seed {seed}"
+                );
+                for (row, &writes) in seen.iter().enumerate() {
+                    assert!(
+                        writes <= 1,
+                        "{label} again={again} seed {seed}: row {row} written {writes} times"
+                    );
+                }
+                for place in holders
+                    .iter()
+                    .map(|holder| holder.row)
+                    .chain(warming.iter().copied())
+                {
+                    assert_eq!(
+                        seen[place as usize], 1,
+                        "{label} again={again} seed {seed}: named row {place} written once"
+                    );
+                }
+                let want = drawn(&engine, &facts, &pool);
+                assert_eq!(
+                    positions(&got),
+                    positions(&want),
+                    "{label} again={again} seed {seed}: decide_drawn parity"
+                );
+            }
+        }
+    }
+
+    let partial = pool_of(64, |i| i % 5 == 0);
+    let partial_warming: &[u32] = &[0, 2, 7, 10, 12];
+    for cap in [Cap::Unsaid, Cap::Filled] {
+        for seed in 0..16u64 {
+            let facts = RequestFacts {
+                named: Some(AffinityRows {
+                    holders: &mixed_holders,
+                    warming: partial_warming,
+                    cap,
+                    ..AffinityRows::default()
+                }),
+                ..request(seed)
+            };
+            let d = engine
+                .drawn_or_again(&facts, &pool_facts, partial.len())
+                .expect("cache_aware draws with partial refusals");
+            let mut rows = vec![Candidate::default(); partial.len()];
+            let mut seen = [0u32; 64];
+            let mut write = |src: &Candidate, dst: &mut Candidate| {
+                seen[src.position as usize] += 1;
+                *dst = *src;
+            };
+            let _ = engine.decide_drawn::<true>(
+                d,
+                &facts,
+                &pool_facts,
+                &partial,
+                &mut rows,
+                &mut write,
+                &cx,
+                &mut Scratch::new(),
+            );
+            for (row, &writes) in seen.iter().enumerate() {
+                assert!(
+                    writes <= 1,
+                    "partial cap={cap:?} seed {seed}: row {row} written {writes} times"
+                );
+            }
+            for place in mixed_holders
+                .iter()
+                .map(|holder| holder.row)
+                .chain(partial_warming.iter().copied())
+            {
+                assert_eq!(
+                    seen[place as usize], 1,
+                    "partial cap={cap:?} seed {seed}: named row {place} written once"
+                );
+            }
+        }
+    }
 }

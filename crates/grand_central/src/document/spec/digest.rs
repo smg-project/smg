@@ -94,8 +94,6 @@ struct ViewHashed<'a> {
     block_size: Option<u32>,
     boundaries: &'a [u32],
     max_block_hashes: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_report_age_ms: Option<u64>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     labels: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -118,7 +116,6 @@ impl<'a> ViewHashed<'a> {
             block_size,
             boundaries,
             max_block_hashes,
-            max_report_age_ms,
             labels,
             zones,
             engines,
@@ -128,7 +125,6 @@ impl<'a> ViewHashed<'a> {
             && headers.is_empty()
             && block_size.is_none()
             && boundaries.is_empty()
-            && max_report_age_ms.is_none()
             && labels.is_empty()
             && zones.is_empty()
             && engines.is_empty()
@@ -140,7 +136,6 @@ impl<'a> ViewHashed<'a> {
             block_size: *block_size,
             boundaries,
             max_block_hashes: *max_block_hashes,
-            max_report_age_ms: *max_report_age_ms,
             labels,
             zones,
             engines,

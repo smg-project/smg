@@ -79,6 +79,7 @@ pub struct AppliedSpec {
     held_base: u64,
     names_target: bool,
     limits_tokens: bool,
+    reads_output_limit: bool,
     #[cfg(feature = "in-process")]
     named: Box<[NamedProfile]>,
     keys_whole: bool,
@@ -185,6 +186,7 @@ impl AppliedSpec {
                 .collect(),
             names_target: key_sources.iter().flatten().any(KeySources::names_target),
             limits_tokens: limits_tokens(document),
+            reads_output_limit: reads_output_limit(document),
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: key_sources
@@ -285,6 +287,7 @@ impl AppliedSpec {
             held_base: 0,
             names_target: false,
             limits_tokens: false,
+            reads_output_limit: false,
             #[cfg(feature = "in-process")]
             named: Box::default(),
             keys_whole: true,
@@ -364,14 +367,20 @@ impl AppliedSpec {
             let Some(spec) = named.spec.as_mut() else {
                 return true;
             };
-            spec.keep_from(self);
+            // Before the keep, else the count its own admission reads takes over the one a kept
+            // profile reads, and the check below drops the variant.
             spec.engine.share_admitted(&self.engine);
+            spec.keep_from(self);
             let (kept, own) = (spec.engine.profiles(), self.engine.profiles());
-            kept.len() == own.len()
+            let same = kept.len() == own.len()
                 && kept
                     .iter()
                     .zip(own)
-                    .all(|(kept, own)| Arc::ptr_eq(kept, own))
+                    .all(|(kept, own)| Arc::ptr_eq(kept, own));
+            if same {
+                spec.engine.share_sent_credits(&self.engine);
+            }
+            same
         });
         named
     }
@@ -399,6 +408,12 @@ impl AppliedSpec {
     #[must_use]
     pub fn block_size(&self) -> u32 {
         self.block_size
+    }
+
+    #[cfg(any(feature = "follower", feature = "controller"))]
+    #[inline]
+    pub(crate) const fn view_block_size(&self) -> Option<u32> {
+        self.built_from.view.block_size
     }
 
     /// The most specific matching index settings, or the default.
@@ -595,6 +610,12 @@ impl AppliedSpec {
         self.limits_tokens
     }
 
+    /// Where true, a host must read each request body for its output token limit.
+    #[must_use]
+    pub const fn reads_output_limit(&self) -> bool {
+        self.reads_output_limit
+    }
+
     /// The unbound generation and a spec with no bindings both default to on.
     #[must_use]
     pub fn overload_switch(&self) -> OverloadSwitch {
@@ -649,6 +670,15 @@ fn limits_tokens(document: &PolicySpec) -> bool {
     admissions.any(|(name, admission)| {
         document.names_admission(name) && admission.rate_limits.iter().any(of_tokens)
     })
+}
+
+fn reads_output_limit(doc: &PolicySpec) -> bool {
+    use super::spec::AdmissionLoadLimit as Lim;
+    let out = Lim::REQUEST_MAX_OUTPUT_TOKENS;
+    let has = |l: &Lim| l.metrics.iter().any(|m| m.name == out);
+    doc.admissions
+        .iter()
+        .any(|(n, a)| doc.names_admission(n) && a.load_limits.values().flatten().any(has))
 }
 
 /// Exclude the `epd` encode side even for shadows and canaries. Its ring places

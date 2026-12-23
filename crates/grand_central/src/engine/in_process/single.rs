@@ -733,16 +733,16 @@ pub(super) fn decide_lent(
     let verdicts = if late.is_some_and(Made::passed) {
         None
     } else {
-        own.worker_verdicts(facts, &[members], loads, now)
+        own.worker_verdicts(facts, &[members], loads, now, true)
     };
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
-        .judged_by(Role::Single, verdicts.as_ref())
+        .judged_by(Role::Single, verdicts.as_ref().map(|v| v.as_dyn()))
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);
     let turned = || {
         let engine = spec.engine();
-        engine.every_retry_turns() && records.turns_a_retry(engine, members.workers(), cx)
+        engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
     let decision = if facts.tried.is_empty()
         || !(records.has_ranks() || (turns_retries(&whole) && turned()))
@@ -803,7 +803,7 @@ pub(super) fn decide_pin(
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
         .turning(&members.rotation.0)
         .unread(unread);
-    let leaves = own.affinity.leaves();
+    let epochs = own.affinity.epochs();
     let (engine, workers) = (spec.engine(), members.workers());
     let keyed = if !facts.tried.is_empty() && records.has_ranks() {
         let tried = PoolRecords::tried_engines([records], facts.tried, || TRIED.take());
@@ -837,7 +837,7 @@ pub(super) fn decide_pin(
                 |target| maker.sends_to(target),
                 || late?.hashed_whole(spec),
                 || now,
-                leaves,
+                epochs,
                 keyed,
             )
         },
@@ -867,7 +867,7 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
     let rows = whole.rows();
     // Read before the keyed entry, so a leave told after a pin's choice is
     // seen where the pin is handed on.
-    let leaves = own.affinity.leaves();
+    let epochs = own.affinity.epochs();
     let keyed = if keyed_first(&whole) {
         keys::decide(engine, records, workers, live, facts, cx, late)
     } else {
@@ -890,11 +890,11 @@ fn by_facts<const RETRY: bool, W: WholeDecision>(
             |target| maker.sends_to(target),
             || late?.hashed_whole(spec),
             || now,
-            leaves,
+            epochs,
             keyed,
         ),
         Some(keyed) => handed_on(
-            own, members, records, facts, maker, late, keyed, leaves, now,
+            own, members, records, facts, maker, late, keyed, epochs, now,
         ),
         None if rows == 0 || !engine.needs_for_phase(facts.phase).affinity => {
             debug_assert!(
@@ -1025,7 +1025,7 @@ fn looked_up<A: overlap::Again>(
         cx.places,
         |page| maker.token_key(page),
         || maker.text_key(),
-        |target| maker.sends_to(target),
+        |target, _| maker.sends_to(target),
         || late?.hashed_whole(spec),
         &hand,
         || now,
@@ -1073,7 +1073,7 @@ fn handed_on(
     maker: &(impl RequestMaker + ?Sized),
     late: Option<&Made<'_, '_>>,
     keyed: Decision,
-    leaves: u64,
+    epochs: overlap::AffinityEpochs,
     now: Instant,
 ) -> Decision {
     let spec = &own.document.spec;
@@ -1089,7 +1089,7 @@ fn handed_on(
         |target| maker.sends_to(target),
         || late?.hashed_whole(spec),
         || now,
-        leaves,
+        epochs,
         keyed,
     )
 }

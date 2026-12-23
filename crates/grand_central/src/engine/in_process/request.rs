@@ -5,7 +5,7 @@ use std::{cell::Cell, fmt, sync::OnceLock};
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::{refusal::RefusalBlock, WorkerLists};
+use super::{refusal::RefusalBlock, short_eq, WorkerLists};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -50,7 +50,9 @@ impl HeaderRead for () {
 /// Use lowercase names. The first duplicate wins.
 impl<const N: usize> HeaderRead for [(&str, &str); N] {
     fn header(&self, name: &str) -> Option<&[u8]> {
-        let (_, value) = self.iter().find(|(held, _)| *held == name)?;
+        let (_, value) = self
+            .iter()
+            .find(|(held, _)| short_eq::outlined(held, name))?;
         Some(value.as_bytes())
     }
 }
@@ -99,7 +101,7 @@ impl<'a> ShownRead<'_, 'a> {
     #[inline]
     fn shown(&self, name: &str) -> Option<Option<&'a [u8]>> {
         let shown = self.1?;
-        let at = u8::try_from(self.0.view_headers().position(|n| n == name)?).ok()?;
+        let at = u8::try_from(self.0.view_headers().position(|n| short_eq::eq(n, name))?).ok()?;
         let found = shown.as_slice().iter().find(|h| h.name == at);
         Some(found.map(|h| h.value.as_bytes()).or_else(|| {
             ((shown.1[(at >> 6) as usize] & (1 << (at & 63))) != 0).then_some(&[0xFF][..])
@@ -203,6 +205,13 @@ pub trait PromptEntry {
     /// The lookup key of the prompt's token ids in pages of `page` tokens; `None` without token
     /// ids.
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>;
+
+    /// The lookup key of the prompt's token ids for the prefill side when it differs from
+    /// [`Self::token_key`]; `None` by default.
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        let _ = page;
+        None
+    }
 
     /// The lookup key of the prompt's text in a borrowed string tree; `None` by default.
     fn text_key(&self) -> Option<TextKey<'_>> {
@@ -374,8 +383,8 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
-    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
-        if decode != first {
+    pub(super) fn note_decode(&self, first: LiftedVeto, encode_overload: bool, decode: LiftedVeto) {
+        if decode != first && !(encode_overload && decode == LiftedVeto::Overload) {
             self.note_lifted(decode);
         }
     }
@@ -573,3 +582,7 @@ impl fmt::Debug for RuleCell {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/request/tests.rs"]
+mod tests;
