@@ -1366,6 +1366,14 @@ fn a_target_source_validates_large_header_lists_without_rescanning() {
         .map(|i| format!("\"other-{i}\""))
         .collect::<Vec<_>>()
         .join(",");
+    let validate = |bindings: &str| {
+        let mut spec = document(bindings);
+        spec.view.headers = vec!["x-can".to_owned()];
+        let ring = serde_json::from_str(ring).expect("a profile");
+        spec.profiles.insert("ring".to_owned(), ring);
+        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
+        spec.validate_in(&placing, &[]).err()
+    };
     let check = |canary: &str, shared: &str| {
         let first = format!(
             r#"{{"match":{{"model":"m","uncached_tokens":{{"min":64}},"header":{{"name":"x-can","values":[{many}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"{canary}}}}}}}"#
@@ -1373,18 +1381,39 @@ fn a_target_source_validates_large_header_lists_without_rescanning() {
         let fallback = format!(
             r#"{{"match":{{"model":"m","header":{{"name":"x-can","values":[{shared},{other}]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
         );
-        let bindings = format!("{first},{unrelated},{fallback}");
-        let mut spec = document(&bindings);
-        spec.view.headers = vec!["x-can".to_owned()];
-        let ring = serde_json::from_str(ring).expect("a profile");
-        spec.profiles.insert("ring".to_owned(), ring);
-        spec.view.routing_key = Some(serde_json::from_str(numbered).expect("a routing key"));
-        spec.validate_in(&placing, &[]).err()
+        validate(&format!("{first},{unrelated},{fallback}"))
     };
     assert_eq!(check("", "\"0\""), None);
     assert_eq!(check(r#","values":["0"]"#, "\"0\""), None);
     assert_eq!(
         check(r#","values":["0"]"#, "\"0\",\"1\"").as_ref(),
+        Some(&refused)
+    );
+    let canary_many = (0..10_000)
+        .map(|i| {
+            if i == 0 {
+                "\"a\"".to_owned()
+            } else {
+                format!("\"v{i}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let wildcard = format!(
+        r#"{{"match":{{"model":"*","uncached_tokens":{{"min":64}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can","values":[{canary_many}]}}}}}}"#
+    );
+    let fallbacks = (0..300)
+        .map(|i| {
+            format!(
+                r#"{{"match":{{"model":"m{i}","header":{{"name":"x-can","values":["a"]}}}},"profile":"second","canary":{{"profile":"ring","header":{{"name":"x-can"}}}}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(validate(&format!("{wildcard},{fallbacks}")), None);
+    let uncovered = r#"{"match":{"model":"m300","header":{"name":"x-can","values":["a","z"]}},"profile":"second","canary":{"profile":"ring","header":{"name":"x-can"}}}"#;
+    assert_eq!(
+        validate(&format!("{wildcard},{fallbacks},{uncovered}")).as_ref(),
         Some(&refused)
     );
 }

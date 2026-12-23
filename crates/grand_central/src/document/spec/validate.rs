@@ -1244,33 +1244,26 @@ fn target_of(view: &ViewSpec) -> Option<usize> {
     sources.iter().position(|source| source.target)
 }
 
-#[derive(Clone, Copy)]
 enum TargetRead<'a> {
     No,
     Every,
-    Tenants(&'a [String]),
-    Header(&'a HeaderMatch),
+    Tenants(Vec<&'a str>),
+    Header(&'a str, Vec<&'a str>),
 }
 
-type MatchSide<'a> = (&'a super::Match, Option<&'a HeaderAsked>);
+type Side<'a> = (&'a super::Match, Option<&'a HeaderAsked>);
 
 /// True when `found` reads the number for every request `given` reads it for, among the requests
 /// that both bindings' `header` and `tenant` matches admit. In the closures, a `None` given side
 /// reads every request, and a `None` found side reads none.
-fn target_covered(given: TargetRead<'_>, found: TargetRead<'_>, pair: [MatchSide<'_>; 2]) -> bool {
-    fn set(vals: &[String]) -> BTreeSet<&str> {
-        vals.iter().map(String::as_str).collect()
-    }
-    let sub = |a: &[String], b: &[String]| {
-        let b = set(b);
-        a.iter().all(|v| b.contains(v.as_str()))
-    };
+fn target_covered(given: &TargetRead<'_>, found: &TargetRead<'_>, pair: [Side<'_>; 2]) -> bool {
+    let has = |s: &[&str], v: &str| s.binary_search(&v).is_ok();
     let ten = pair[0].0.tenant.as_ref().or(pair[1].0.tenant.as_ref());
-    let tenants = |g: Option<&[String]>, f: Option<&[String]>| match ten {
-        Some(t) => !g.is_none_or(|g| g.contains(t)) || f.is_some_and(|f| f.contains(t)),
-        None => g.zip(f).is_some_and(|(g, f)| sub(g, f)),
+    let tenants = |[g, f]: [Option<&[&str]>; 2]| match ten {
+        Some(t) => !g.is_none_or(|g| has(g, t)) || f.is_some_and(|f| has(f, t)),
+        None => g.zip(f).is_some_and(|(g, f)| g.iter().all(|v| has(f, v))),
     };
-    let headers = |name: &str, g: Option<&HeaderMatch>, f: Option<&HeaderMatch>| {
+    let headers = |name: &str, [g, f]: [Option<&[&str]>; 2]| {
         let [h0, h1] = pair.map(|(m, a)| m.header.as_ref().filter(|h| h.name == name).and(a));
         let [b0, b1] = [h0, h1].map(|h| h.map(HeaderAsked::values).filter(|v| !v.is_empty()));
         if let Some((base, other)) = match (b0, b1) {
@@ -1278,31 +1271,28 @@ fn target_covered(given: TargetRead<'_>, found: TargetRead<'_>, pair: [MatchSide
             (Some(a), b) | (b, Some(a)) => Some((a, b)),
             (None, None) => None,
         } {
-            let (gs, fs) = (g.map(|h| set(&h.values)), f.map(|h| set(&h.values)));
-            let ok =
-                |s: Option<&BTreeSet<_>>, v: &str| s.is_none_or(|s| s.is_empty() || s.contains(v));
+            let ok = |s: Option<&[&str]>, v: &str| s.is_none_or(|s| s.is_empty() || has(s, v));
             let mut vals = base
                 .iter()
                 .filter(|v| other.is_none_or(|o| o.binary_search(v).is_ok()));
-            return vals.all(|v| !ok(gs.as_ref(), v) || (fs.is_some() && ok(fs.as_ref(), v)));
+            return vals.all(|v| !ok(g, v) || (f.is_some() && ok(f, v)));
         }
         match (g, f) {
-            (_, Some(f)) if f.values.is_empty() => h0.is_some() || h1.is_some() || g.is_some(),
-            (Some(g), Some(f)) => !g.values.is_empty() && sub(&g.values, &f.values),
+            (_, Some([])) => h0.is_some() || h1.is_some() || g.is_some(),
+            (Some(g), Some(f)) => !g.is_empty() && g.iter().all(|v| has(f, v)),
             _ => false,
         }
     };
-    let one = |r: TargetRead<'_>, want: bool| match r {
-        TargetRead::Tenants(t) => tenants((!want).then_some(t), want.then_some(t)),
-        TargetRead::Header(h) => headers(&h.name, (!want).then_some(h), want.then_some(h)),
+    use TargetRead as R;
+    let one = |r: &R<'_>, w: bool| match r {
+        R::Tenants(t) => tenants([(!w).then_some(t.as_slice()), w.then_some(t.as_slice())]),
+        R::Header(n, v) => headers(n, [(!w).then_some(v.as_slice()), w.then_some(v.as_slice())]),
         _ => false,
     };
     match (given, found) {
-        (TargetRead::No, _) | (_, TargetRead::Every) => true,
-        (TargetRead::Tenants(g), TargetRead::Tenants(f)) => tenants(Some(g), Some(f)),
-        (TargetRead::Header(g), TargetRead::Header(f)) if g.name == f.name => {
-            headers(&g.name, Some(g), Some(f))
-        }
+        (R::No, _) | (_, R::Every) => true,
+        (R::Tenants(g), R::Tenants(f)) => tenants([Some(g), Some(f)]),
+        (R::Header(a, g), R::Header(b, f)) if a == b => headers(a, [Some(g), Some(f)]),
         (g, f) => one(g, false) || one(f, true),
     }
 }
@@ -1328,10 +1318,15 @@ fn reads_number<'a>(
     else {
         return TargetRead::No;
     };
+    let sorted = |vals: &'a [String]| {
+        let mut out: Vec<&str> = vals.iter().map(String::as_str).collect();
+        out.sort_unstable();
+        out
+    };
     match (&c.header, c.tenants.as_slice()) {
-        (Some(header), _) => TargetRead::Header(header),
+        (Some(header), _) => TargetRead::Header(&header.name, sorted(&header.values)),
         (None, []) => TargetRead::Every,
-        (None, tenants) => TargetRead::Tenants(tenants),
+        (None, tenants) => TargetRead::Tenants(sorted(tenants)),
     }
 }
 
@@ -1345,12 +1340,15 @@ fn check_estimated_targets<'a>(
     let Some(source) = target_of(&document.view) else {
         return Ok(());
     };
+    let mut cache = Vec::new();
+    cache.resize_with(document.bindings.len(), std::cell::OnceCell::new);
+    let read = |i: usize| cache[i].get_or_init(|| reads(i));
     let unfound = |given: usize, found: Option<usize>| {
         let side = |i: usize| (&document.bindings[i].matcher, asked[i].header.as_ref());
         let first = side(given);
         let pair = [first, found.map_or((first.0, None), side)];
         override_at.is_none_or(|at| at == given)
-            && !target_covered(reads(given), found.map_or(TargetRead::No, &reads), pair)
+            && !target_covered(read(given), found.map_or(&TargetRead::No, read), pair)
     };
     let refused = || SpecError::NotInBuild {
         path: format!("view.routing_key.sources[{source}].target"),
