@@ -848,10 +848,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 }
             }
             retire_on_drop.worker = None;
-            let replaced_connected = replaced
-                .as_ref()
-                .is_some_and(|old| swap && old.connected.load(Ordering::SeqCst));
-            if let Some(old) = replaced {
+            if let Some(old) = &replaced {
                 Self::clear_flags(&handles, &self.avail_lock, &url, None, old.runtime.as_ref());
             }
             if let Some((roster, active_kind, carrier_rt, streamless)) = roster {
@@ -891,7 +888,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     hook();
                 }
                 if !restart && Arc::strong_count(&roster) > 1 {
-                    if replaced_connected {
+                    // Read behind the publish: a reader that connected ahead of it marked the
+                    // replaced flag under `avail_lock`, and a later one marks the successor's.
+                    if replaced.is_some_and(|old| swap && old.connected.load(Ordering::SeqCst)) {
                         if let Some(cur) = handles.member(&key, &url) {
                             cur.connected.store(true, Ordering::SeqCst);
                         }

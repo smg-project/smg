@@ -6587,7 +6587,13 @@ async fn same_url_events_replacement_resync_restart_retires_stall_on_stop() {
         if use_drop {
             drop(collector);
             let _ = release_tx.send(());
-            let _ = tokio::time::timeout(Duration::from_secs(5), old_done.changed()).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), old_done.changed())
+                    .await
+                    .expect("released old Events task finished after Drop")
+                    .is_err(),
+                "done watch closes when the released old Events task finishes"
+            );
         } else {
             let mut cx = Context::from_waker(Waker::noop());
             let mut stop = Box::pin(collector.stop());
@@ -6697,4 +6703,201 @@ async fn same_url_events_replacement_resync_restart_retires_stall_on_stop() {
         poll_and_sweep(&rank0, &rt0);
         assert_eq!(rank0.stall_reason(), Some(StallReason::Wedged));
     }
+}
+
+/// Rank 2's `Attached` same-URL replacement on the respawn behind rank 0's removal, racing that
+/// respawn's connect turn. With `real_reader` the reader subscribes while the replacement's
+/// `join` waits to close the replaced gate; otherwise the reader's turn runs in its place,
+/// behind that close and right ahead of the roster publish.
+async fn attached_replacement_racing_reader_connect(real_reader: bool) {
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+    };
+
+    use crate::{health::liveness, test_support::LoadReaders};
+
+    let stalled_load = EngineLoad {
+        running_requests: 1,
+        load_only: true,
+        engine_silence_ms: Some(120_000),
+        engine_reports_steps: Some(true),
+        ..Default::default()
+    };
+
+    let engine = LiveEventsEngine::default();
+    let host = Arc::new(InPlaceResyncHost::default());
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        60,
+        false,
+        true,
+    ));
+    let sink = Arc::new(RecordingMonitorSink::new(Arc::clone(&monitor)));
+    let collector = Arc::new(KvEventCollector::new(Arc::clone(&host)));
+    collector.set_worker_registry(&registry);
+    collector.set_load_sink(&sink);
+
+    let base = format!("grpc://127.0.0.1:{}", 133 + usize::from(real_reader));
+    let rank0 = engine.rank(&base, 0, 3);
+    let rank1 = engine.rank(&base, 1, 3);
+    let rank2_old = engine.rank(&base, 2, 3);
+    for w in [&rank0, &rank1, &rank2_old] {
+        w.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(w)).expect("register");
+        collector.on_worker_added(w, SubscriptionKind::Events).await;
+    }
+    wait_until("first Events stream subscribed", || {
+        engine.opened_count() >= 1
+    })
+    .await;
+    engine.send_load(2, stalled_load.clone());
+    let rt2_old = rank2_old.runtime_state().expect("rt2_old");
+    wait_until("first stream delivered rank 2's stall", || {
+        monitor.flush_pushed_for_test();
+        rt2_old.engine_stalled()
+    })
+    .await;
+
+    // The respawn behind the carrier's removal parks its reader ahead of its subscribe.
+    let (parked_tx, parked_rx) = oneshot::channel();
+    let (subscribe_tx, subscribe_rx) = sync_mpsc::channel();
+    host.sink.arm_take_gate(2, parked_tx, subscribe_rx);
+    registry.remove_by_url(rank0.url());
+    collector.on_worker_removed(rank0.url()).await;
+    tokio::time::timeout(Duration::from_secs(5), parked_rx)
+        .await
+        .expect("restarted reader parked ahead of its subscribe")
+        .expect("parked sender alive");
+
+    let rank2_new = engine.rank(&base, 2, 3);
+    rank2_new.set_status(WorkerStatus::Ready);
+    registry.remove_by_url(rank2_old.url());
+    registry
+        .register(Arc::clone(&rank2_new))
+        .expect("register replacement");
+    monitor.apply_pushed_load(&rank2_new, 2, &stalled_load, Instant::now());
+    monitor.flush_pushed_for_test();
+    let rt2_new = rank2_new.runtime_state().expect("rt2_new");
+    assert!(rt2_new.engine_stalled() && rank2_new.stall_reason() == Some(StallReason::Wedged));
+
+    let (old_gate, reader_roster) = {
+        let handles = collector.worker_handles.lock().await;
+        let old = handles
+            .member(&base, rank2_old.url())
+            .expect("rank 2 is filed under the engine");
+        assert!(
+            !old.connected.load(Ordering::SeqCst),
+            "the respawn starts rank 2 unconnected"
+        );
+        let Some(Slot::Active(sub)) = handles.get(&base) else {
+            panic!("the respawn holds the engine's slot");
+        };
+        (Arc::clone(&old.live), sub.roster.clone())
+    };
+
+    if real_reader {
+        // A reader of the replaced gate parks the replacement's `join` ahead of its close.
+        let (held_tx, held_rx) = oneshot::channel();
+        let (close_tx, close_rx) = sync_mpsc::channel::<()>();
+        let holder = std::thread::spawn({
+            let gate = Arc::clone(&old_gate);
+            move || {
+                let _open = gate.read();
+                let _ = held_tx.send(());
+                let _ = close_rx.recv();
+            }
+        });
+        held_rx.await.expect("gate holder started");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test replacement task awaited before test exit"
+        )]
+        let replace = tokio::spawn({
+            let (collector, rank2_new) = (Arc::clone(&collector), Arc::clone(&rank2_new));
+            async move {
+                collector
+                    .on_worker_added(&rank2_new, SubscriptionKind::Events)
+                    .await;
+            }
+        });
+        wait_until("replacement waits to close the replaced gate", || {
+            old_gate.try_read().is_none()
+        })
+        .await;
+        let connects = sink.connected_count(rank1.url());
+        let _ = subscribe_tx.send(());
+        // In its connect turn, where a reader that read the closing gate would park, or past it.
+        wait_until("restarted reader reached its connect turn", || {
+            collector.avail_lock.is_locked() || sink.connected_count(rank1.url()) > connects
+        })
+        .await;
+        let _ = close_tx.send(());
+        holder.join().expect("gate holder exits");
+        tokio::time::timeout(Duration::from_secs(5), replace)
+            .await
+            .expect("replacement finished")
+            .expect("replacement task ok");
+    } else {
+        // The reader's connect turn in its place: the replaced gate is closed, the roster not
+        // yet published.
+        *collector.before_roster_store.lock() = Some(Box::new(move || {
+            let roster = reader_roster
+                .upgrade()
+                .expect("the reader holds its roster");
+            roster.load().mark_connected();
+        }));
+        collector
+            .on_worker_added(&rank2_new, SubscriptionKind::Events)
+            .await;
+    }
+    assert!(
+        matches!(
+            collector.worker_handles.lock().await.get(&base),
+            Some(Slot::Active(_))
+        ),
+        "Attached replacement must keep the restarted reader"
+    );
+
+    if real_reader {
+        collector.stop().await;
+    } else {
+        // Its reader never subscribes: it leaves its park into the stop's shutdown.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut stop = Box::pin(collector.stop());
+        assert!(
+            stop.as_mut().poll(&mut cx).is_pending(),
+            "stop() waits for the parked reader"
+        );
+        let _ = subscribe_tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), stop)
+            .await
+            .expect("stop() finished once the reader left its park");
+    }
+    assert_eq!(engine.opened_count(), 1 + usize::from(real_reader));
+
+    assert!(
+        rt2_new.engine_stalled(),
+        "an Attached replacement whose reader connected ahead of its roster publish must keep its stall across stop() (real_reader={real_reader})"
+    );
+    liveness::on_load_poll(&rank2_new, Some(&rt2_new), 0);
+    liveness::sweep_with(
+        &rank2_new,
+        Duration::from_secs(60),
+        Duration::ZERO,
+        Duration::from_secs(60),
+    );
+    assert_eq!(rank2_new.stall_reason(), Some(StallReason::Wedged));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attached_replacement_keeps_stall_when_reader_connects_during_its_join() {
+    attached_replacement_racing_reader_connect(true).await;
+}
+
+#[tokio::test]
+async fn attached_replacement_keeps_stall_when_reader_connects_ahead_of_roster_publish() {
+    attached_replacement_racing_reader_connect(false).await;
 }

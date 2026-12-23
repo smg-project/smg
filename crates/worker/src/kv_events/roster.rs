@@ -126,11 +126,11 @@ impl EngineRoster {
         false
     }
 
+    /// The reader's connect turn, under `avail_lock`. Marks a membership behind a closed gate
+    /// too: a same-URL replacement reads the replaced flag once it has published its roster.
     pub(super) fn mark_connected(&self) {
-        for (gate, connected) in self.gates.iter().zip(&self.connected) {
-            if *gate.read() {
-                connected.store(true, Ordering::SeqCst);
-            }
+        for connected in &self.connected {
+            connected.store(true, Ordering::SeqCst);
         }
     }
 
