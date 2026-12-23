@@ -32,7 +32,8 @@ use smg_grand_central::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
         PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
+        Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -65,8 +66,10 @@ use crate::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_misses_only_on_availability,
-        policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
-        PrefillImagePrefix, SelectWorkerInfo, UnderController, WorkerRole,
+        policy_reads_hash_ring,
+        selection_tag::{self, PickClass},
+        CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry, PrefillImagePrefix,
+        SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -606,6 +609,17 @@ fn observe_match_ratio(blocks: u16, of: u16) {
     }
 }
 
+#[inline(never)]
+fn observe_selection(worker: &Arc<dyn Worker>, class: SelectionClass) {
+    let pick = PickClass {
+        selection: BY_ENGINE,
+        outcome: class.outcome.as_str(),
+    };
+    Metrics::record_worker_cache_aware_policy_branch(BY_ENGINE, class.branch.as_str());
+    Metrics::record_selection_decision(pick);
+    selection_tag::note(worker, pick);
+}
+
 #[inline]
 fn count_key_read(read: KeyRead) {
     if read != KeyRead::NONE {
@@ -655,14 +669,23 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let wait = ask_wait(held.as_ref());
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
-            placed_of::<COUNTED>(
-                policies,
-                model_id,
-                cache_trace::observe(snapshot.pool(pool)),
+            let seen = cache_trace::observe(snapshot.pool(pool));
+            let place = move || {
                 consenting(engine, move || match held {
                     Some(_) => engine.place_by(request, held).0,
                     None => place_named(engine, request, inputs.headers),
-                }),
+                })
+            };
+            let (answer, selection) = if COUNTED {
+                InProcess::with_selection(place)
+            } else {
+                (place(), None)
+            };
+            placed_of::<COUNTED>(
+                policies,
+                model_id,
+                seen,
+                answer,
                 |miss| {
                     let empty = drawn_list(snapshot, pool, wire).is_empty();
                     let details = keep_miss(
@@ -678,7 +701,12 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                     SingleMiss::from_held_call(miss, details, lost)
                 },
             )
-            .inspect(|_| count_fallback(request.lifted_veto()))
+            .inspect(|placed| {
+                count_fallback(request.lifted_veto());
+                if let Some(class) = selection {
+                    observe_selection(placed.worker(), class);
+                }
+            })
         }
     };
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
