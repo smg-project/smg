@@ -390,17 +390,29 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, unobservable: bool, was: u64, is: u64) {
+    /// Returns whether an enforced queue pool gained free room past its turns out.
+    pub(super) fn moved(&self, pool: usize, unobservable: bool, was: u64, is: u64) -> bool {
+        let mut gained = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
+            let room = &self.pools[pool];
             for level in 0..self.hold.entries.levels() {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    self.add_free(pool, unobservable, level, i32::from(has) - i32::from(had));
+                    let prev = self.add_free(
+                        pool,
+                        unobservable,
+                        level,
+                        i32::from(has) - i32::from(had),
+                    );
+                    if has && prev <= i64::from(room.turns_out.load(SeqCst)) {
+                        gained = true;
+                    }
                 }
             }
         }
         self.moved_counted(pool, was, is);
+        gained
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -413,8 +425,8 @@ impl LoadLimits {
         }
     }
 
-    fn add_free(&self, pool: usize, unobservable: bool, level: usize, by: i32) {
-        self.pools[pool].free[level].add(pool == 0 && unobservable, by);
+    fn add_free(&self, pool: usize, unobservable: bool, level: usize, by: i32) -> i64 {
+        self.pools[pool].free[level].add(pool == 0 && unobservable, by)
     }
 
     fn moved_counted(&self, pool: usize, was: u64, is: u64) {
@@ -690,9 +702,10 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn mark_sizing_dirty(&self) {
-        if self.sizing_slot != super::sizing::NO_SLOT {
+        let slot = self.sizing_slot.load(Acquire);
+        if slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
-                sizing.mark_dirty(self.sizing_slot);
+                sizing.mark_dirty(slot);
             }
         }
     }
@@ -1098,9 +1111,9 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+    /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
+    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1109,8 +1122,10 @@ impl Since {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut gained = false;
                     if was != next {
-                        self.load_limits
+                        gained = self
+                            .load_limits
                             .moved(self.pool, self.unobservable, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
@@ -1121,18 +1136,42 @@ impl Since {
                         // The judgment read the tally before a pick or a clear that ran since.
                         cleared |= self.rejudged();
                     }
-                    return cleared;
+                    return (cleared, gained);
                 }
                 Err(now) => was = now,
             }
         }
     }
 
-    /// A booking can outlive the worker. A retired member never counts again.
+    pub(super) fn reactivate(&self) {
+        let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
+        for stated in &self.load.stated {
+            stated.load.store(0.0_f64.to_bits(), SeqCst);
+            stated.sends.store(0.0_f64.to_bits(), SeqCst);
+            stated.reported.store(0.0_f64.to_bits(), SeqCst);
+            stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+            if let Some(room) = stated.room.as_deref() {
+                for slot in room {
+                    slot.store(f64::INFINITY.to_bits(), Release);
+                }
+            }
+        }
+        self.load.report_at.store(0, SeqCst);
+        self.load.load_panicked.store(false, SeqCst);
+        self.last_unobservable_in_flight.store(0, SeqCst);
+        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        self.memberships.store(2, SeqCst);
+    }
+
+    /// A booking can outlive the worker. A retired member does not count unless reactivated.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
-        if let Some(sizing) = self.load_limits.sizing(self.pool) {
-            sizing.unregister(self.sizing_slot, &self.load);
+        let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);
+        if slot != super::sizing::NO_SLOT {
+            if let Some(sizing) = self.load_limits.sizing(self.pool) {
+                sizing.unregister(slot, &self.load);
+            }
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);

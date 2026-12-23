@@ -256,10 +256,12 @@ async fn a_dry_run_on_a_running_replica_answers_its_verdict_and_writes_nothing()
         "{issue:?}"
     );
 
-    let enforced = apply(&replica, ApplyMode::Enforce, RANDOM)
-        .await
-        .expect("an answer");
-    assert!(enforced.read_only && !enforced.accepted, "{enforced:?}");
+    for mode in [ApplyMode::Enforce, ApplyMode::Audit] {
+        let refused = apply(&replica, mode, RANDOM)
+            .await
+            .expect_err("write mode refused");
+        assert_eq!(refused.code(), Code::Unimplemented, "{refused:?}");
+    }
 
     let standing = read(&replica, 0).await.expect("the standing document");
     assert_eq!(

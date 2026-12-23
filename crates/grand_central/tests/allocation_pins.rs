@@ -1436,7 +1436,9 @@ mod in_process {
 
     #[test]
     fn publishing_with_a_routing_summary_allocates_nothing() {
-        use smg_grand_central::engine::PublishedList;
+        use smg_grand_central::engine::{FixedFacts, PublishedList};
+        #[cfg(feature = "follower")]
+        use smg_worker::registry::PoolMemberIndex;
         use smg_worker::runtime::PoolRoutingSummary;
 
         for n in [8, 64, 512] {
@@ -1444,11 +1446,114 @@ mod in_process {
                 .map(|i| ready_worker(&format!("http://w{i}:8000"), MODEL))
                 .collect();
             let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
-            let (list, calls) =
-                allocations_during(|| PublishedList::with_summary(workers, Some(summary)));
+            let (list, calls) = allocations_during(|| {
+                PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)))
+            });
             assert_eq!(calls, 0, "publishing {n} workers");
             assert_eq!(list.workers().len(), n);
+
+            let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+            let (stated, calls) = allocations_during(|| {
+                PublishedList::stating_with_summary(
+                    Arc::clone(&workers),
+                    facts,
+                    Some(Arc::clone(&summary)),
+                )
+            });
+            assert_eq!(calls, 0, "publishing stated {n} workers");
+            assert_eq!(stated.workers().len(), n);
+
+            #[cfg(feature = "follower")]
+            {
+                let index = PoolMemberIndex::from_workers(&workers);
+                let facts: Box<[FixedFacts]> = vec![FixedFacts::default(); n].into_boxed_slice();
+                let (indexed, calls) = allocations_during(|| {
+                    PublishedList::stating_with_summary(workers, facts, Some(summary))
+                        .with_member_index(Some(index))
+                });
+                assert_eq!(calls, 0, "publishing stated {n} workers with member index");
+                assert_eq!(indexed.workers().len(), n);
+                let (pos, pos_calls) = allocations_during(|| {
+                    indexed
+                        .member_index()
+                        .expect("member index")
+                        .position_of(indexed.workers(), &indexed.workers()[n - 1])
+                });
+                assert_eq!(pos, Some(n - 1));
+                assert_eq!(
+                    pos_calls, 0,
+                    "first position_of on {n} indexed workers allocates nothing"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_new_list_without_admission_allocates_no_liveness_token() {
+        use smg_grand_central::engine::PublishedList;
+        use smg_worker::runtime::PoolRoutingSummary;
+
+        let (one, two) = (engine_of(None), engine_of(None));
+        let workers = ready_list(8);
+        let summary = PoolRoutingSummary::from_workers(&workers).expect("basic workers");
+        let warm = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+        let warm_req = PlaceRequest::of(MODEL, WorkerLists::Single(warm.lent()));
+        assert!(one.place(&warm_req).is_ok());
+        assert!(two.place(&warm_req).is_ok());
+
+        // Empty list: no liveness token is allocated on the first or chained Made entry.
+        let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+        let warm_empty = PublishedList::new(Arc::clone(&empty));
+        let warm_empty_req = PlaceRequest::of(MODEL, WorkerLists::Single(warm_empty.lent()));
+        let _ = one.place(&warm_empty_req);
+        let _ = two.place(&warm_empty_req);
+
+        let empty_list = PublishedList::new(Arc::clone(&empty));
+        let empty_req = PlaceRequest::of(MODEL, WorkerLists::Single(empty_list.lent()));
+        let freed_e1 = frees();
+        let (_, allocs_e1) = allocations_during(|| one.place(&empty_req));
+        let frees_e1 = frees() - freed_e1;
+        let freed_e2 = frees();
+        let (_, allocs_e2) = allocations_during(|| two.place(&empty_req));
+        let frees_e2 = frees() - freed_e2;
+        assert_eq!(
+            allocs_e1 - frees_e1,
+            2,
+            "empty unadmitted list must not allocate a liveness token (allocs={allocs_e1}, frees={frees_e1})"
+        );
+        assert_eq!(
+            allocs_e2 - frees_e2,
+            2,
+            "chained empty unadmitted list must not allocate a liveness token (allocs={allocs_e2}, frees={frees_e2})"
+        );
+        assert_eq!(
+            frees_e2, frees_e1,
+            "chaining a second Made entry on an empty list must not allocate and drop a token"
+        );
+
+        // 8-worker list matching `list-new/8`: no liveness token on first or chained Made entry.
+        let list = PublishedList::with_summary(Arc::clone(&workers), Some(Arc::clone(&summary)));
+        let req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+        let freed_first = frees();
+        let (picked_first, allocs_first) = allocations_during(|| one.place(&req));
+        let frees_first = frees() - freed_first;
+        assert!(picked_first.is_ok());
+
+        let freed_chained = frees();
+        let (picked_chained, allocs_chained) = allocations_during(|| two.place(&req));
+        let frees_chained = frees() - freed_chained;
+        assert!(picked_chained.is_ok());
+
+        assert_eq!(
+            frees_chained, frees_first,
+            "chaining a second Made entry must not allocate and drop a throwaway liveness token \
+             (first_allocs={allocs_first}, chained_allocs={allocs_chained})"
+        );
+        assert_eq!(
+            allocs_first - frees_first,
+            allocs_chained - frees_chained,
+            "first and chained unadmitted Made entries must retain the same live allocations"
+        );
     }
 
     #[cfg(feature = "follower")]

@@ -1242,3 +1242,130 @@ fn a_cache_aware_request_placed_at_the_dispatch_leaves_the_outer_pick_its_class(
     );
     assert_eq!(class_of(&mut outer), Some(HIT));
 }
+
+#[test]
+fn with_selection_reports_miss_hit_and_none_for_non_affinity_alternate_or_shed() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let (engine, _tree) = lent("cache_aware", Also::Nothing);
+    let engine = hosted(engine);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let tokens: Vec<u32> = (0..256).collect();
+
+    let entry = Entry::of(&tokens);
+    let first_req = stating(&members, &entry, None);
+    let (first, first_selection) = InProcess::with_selection(|| engine.place(&first_req));
+    let first = first.expect("first placement");
+    assert_eq!(
+        first_selection,
+        Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+    );
+
+    let second_entry = Entry::of(&tokens);
+    let second_req = stating(&members, &second_entry, None);
+    let (second, second_selection) = InProcess::with_selection(|| engine.place(&second_req));
+    let second = second.expect("second placement");
+    assert_eq!(second.id(), first.id());
+    assert_eq!(
+        second_selection,
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+
+    let shed_entry = Entry::of(&tokens);
+    let shed_calls = Cell::new(0);
+    let denies = |_: &dyn Worker| {
+        shed_calls.set(shed_calls.get() + 1);
+        shed_calls.get() <= 4
+    };
+    let shed_req = stating(&members, &shed_entry, Some(&denies));
+    let (shed, shed_selection) = InProcess::with_selection(|| engine.place(&shed_req));
+    assert!(shed.is_err());
+    assert_eq!(shed_entry.asked.get(), 1);
+    assert_eq!(shed_selection, None);
+
+    let alt_entry = Entry::of(&tokens);
+    let alt_calls = Cell::new(0);
+    let holder = first.id();
+    let turns = |worker: &dyn Worker| {
+        alt_calls.set(alt_calls.get() + 1);
+        alt_calls.get() <= 4 || worker_id(worker) != holder
+    };
+    let alt_req = stating(&members, &alt_entry, Some(&turns));
+    let (alt, alt_selection) = InProcess::with_selection(|| engine.place(&alt_req));
+    let alt = alt.expect("alternate target placement");
+    assert_eq!(alt_entry.asked.get(), 1);
+    assert_ne!(alt.id(), holder);
+    assert_eq!(alt.overlap, Overlap::NONE);
+    assert_eq!(alt_selection, None);
+
+    // An alternate target with Overlap::NONE right after a hit carries no stale class.
+    let hit_entry = Entry::of(&tokens);
+    let hit_req = stating(&members, &hit_entry, None);
+    let (_, hit_selection) = InProcess::with_selection(|| engine.place(&hit_req));
+    assert_eq!(
+        hit_selection,
+        Some(SelectionClass::new(B::TreeMatch, O::DeepestHolder))
+    );
+    let alt_after_entry = Entry::of(&tokens);
+    let alt_after_calls = Cell::new(0);
+    let alt_id = alt.id();
+    let turns_both = |worker: &dyn Worker| {
+        alt_after_calls.set(alt_after_calls.get() + 1);
+        alt_after_calls.get() <= 4 || (worker_id(worker) != holder && worker_id(worker) != alt_id)
+    };
+    let alt_after_req = stating(&members, &alt_after_entry, Some(&turns_both));
+    let (alt_after, alt_after_selection) =
+        InProcess::with_selection(|| engine.place(&alt_after_req));
+    let alt_after = alt_after.expect("alternate placement after hit");
+    assert_eq!(alt_after_entry.asked.get(), 1);
+    assert_eq!(alt_after.overlap, Overlap::NONE);
+    assert_eq!(alt_after_selection, None);
+
+    // A non-affinity fast path right after a hit carries no stale class.
+    let (p2_engine, _) = lent("power_of_two", Also::Nothing);
+    let p2_engine = hosted(p2_engine);
+    let p2_entry = Entry::of(&tokens);
+    let p2_req = stating(&members, &p2_entry, None);
+    let (p2, p2_selection) = InProcess::with_selection(|| p2_engine.place(&p2_req));
+    let _ = p2.expect("power_of_two placement");
+    assert_eq!(p2_selection, None);
+
+    // Nested scopes leave an already-classified outer pick its own class on both return and unwind.
+    let miss_return_tokens: Vec<u32> = (1_000..1_256).collect();
+    let outer_return_entry = Entry::of(&tokens);
+    let outer_return_req = stating(&members, &outer_return_entry, None);
+    let (outer_return, outer_return_selection) = InProcess::with_selection(|| {
+        let outer = engine.place(&outer_return_req);
+        let inner_entry = Entry::of(&miss_return_tokens);
+        let inner_req = stating(&members, &inner_entry, None);
+        let (inner, inner_selection) = InProcess::with_selection(|| engine.place(&inner_req));
+        assert!(inner.is_ok());
+        assert_eq!(
+            inner_selection,
+            Some(SelectionClass::new(B::ExpectedWaitFallback, O::Miss))
+        );
+        outer
+    });
+    assert!(outer_return.is_ok());
+    assert_eq!(outer_return_selection, Some(HIT));
+
+    let miss_panic_tokens: Vec<u32> = (2_000..2_256).collect();
+    let outer_panic_entry = Entry::of(&tokens);
+    let outer_panic_req = stating(&members, &outer_panic_entry, None);
+    let (outer_panic, outer_panic_selection) = InProcess::with_selection(|| {
+        let outer = engine.place(&outer_panic_req);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = InProcess::with_selection(|| -> Result<Placement<'_>, Unplaced> {
+                let inner_entry = Entry::of(&miss_panic_tokens);
+                let inner_req = stating(&members, &inner_entry, None);
+                let _ = engine.place(&inner_req).expect("placed before panic");
+                panic!("simulated rule unwind");
+            });
+        }));
+        assert!(panicked.is_err());
+        outer
+    });
+    assert!(outer_panic.is_ok());
+    assert_eq!(outer_panic_selection, Some(HIT));
+}
