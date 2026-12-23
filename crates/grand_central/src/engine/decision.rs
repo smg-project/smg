@@ -142,6 +142,7 @@ pub struct Targets {
     /// [`Self::lead`] and [`Self::clear`] retain placement. [`Self::pair_under`] transfers it.
     /// A [`Placing`] below the pick's class. Ahead of `len`: decisions run slower the other way.
     placing: u8,
+    /// Low 4 bits hold the count; high 4 hold per-target lift marks ([`Self::clear`] and [`Self::lead`] drop them).
     len: u8,
     overlap: Overlap,
 }
@@ -169,6 +170,10 @@ impl fmt::Debug for Targets {
 }
 
 impl Targets {
+    pub(super) const LEN_MASK: u8 = 0xF;
+    #[cfg(feature = "in-process")]
+    pub(super) const LIFT_SHIFT: u8 = 4;
+
     pub const fn new() -> Self {
         Self {
             items: [Target {
@@ -245,7 +250,7 @@ impl Targets {
             return;
         }
         let word = held.decode_placing.0 & !DecodePlacing::CANARY;
-        for target in &mut self.items[..usize::from(self.len & 0xF)] {
+        for target in &mut self.items[..usize::from(self.len & Self::LEN_MASK)] {
             if let Some(pair) = &mut target.pair {
                 let own = pair.decode_placing.0 & DecodePlacing::CANARY;
                 pair.decode_placing.0 = word | own;
@@ -255,8 +260,8 @@ impl Targets {
 
     /// Append a target; a list already full keeps what it has.
     pub fn push(&mut self, target: Target) {
-        if usize::from(self.len & 0xF) < MAX_TARGETS {
-            self.items[usize::from(self.len & 0xF)] = target;
+        if self.len() < MAX_TARGETS {
+            self.items[usize::from(self.len & Self::LEN_MASK)] = target;
             self.len += 1;
         }
     }
@@ -274,7 +279,7 @@ impl Targets {
         let mut verdict = DecodeVerdict::of(decode);
         let bit = if canary { DecodePlacing::CANARY } else { 0 };
         let placing = DecodePlacing(self.placing | bit);
-        for target in &mut self.items[..usize::from(self.len & 0xF)] {
+        for target in &mut self.items[..usize::from(self.len & Self::LEN_MASK)] {
             *target = Target {
                 position: prefill.position,
                 id: prefill.id,
@@ -313,11 +318,11 @@ impl Targets {
     }
 
     pub fn len(&self) -> usize {
-        usize::from(self.len & 0xF)
+        usize::from(self.len & Self::LEN_MASK)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len & 0xF == 0
+        self.len() == 0
     }
 
     pub fn first(&self) -> Option<&Target> {
@@ -737,7 +742,7 @@ impl Pick {
 
     #[cfg(feature = "in-process")]
     pub(crate) fn note_lifted(&mut self, mask: u8) {
-        self.targets.len = (self.targets.len & 0xF) | (mask << 4);
+        self.targets.len = (self.targets.len & Targets::LEN_MASK) | (mask << Targets::LIFT_SHIFT);
         if mask & 1 != 0 {
             self.trace.lifted = LiftedVeto::Overload;
         }
@@ -745,7 +750,7 @@ impl Pick {
 
     #[cfg(feature = "in-process")]
     pub(crate) const fn lifted_at(&self, index: usize) -> LiftedVeto {
-        match self.targets.len >> 4 {
+        match self.targets.len >> Targets::LIFT_SHIFT {
             0 => self.trace.lifted,
             m if index < MAX_TARGETS && m & (1 << index) != 0 => LiftedVeto::Overload,
             _ => LiftedVeto::None,

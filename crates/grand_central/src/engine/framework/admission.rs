@@ -514,6 +514,8 @@ struct PoolRoom {
     vetoed_free: [AtomicI32; BandEntries::LEVELS],
     /// Packed `(vetoed_liftable << 32) | unvetoed_ready`; all-vetoed iff unvetoed <= 0 && vetoed > 0.
     ready_counts: AtomicU64,
+    /// Unvetoed workers counted by send-counting rules; `<= 0` reads [`Self::vetoed_free`].
+    queue_unvetoed: AtomicI32,
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
     turns_out: AtomicU32,
@@ -528,15 +530,14 @@ impl PoolRoom {
         (b as i32) <= 0 && ((b >> 32) as i32) > 0
     }
 
-    fn add_ready(&self, u: i32, v: i32) -> (bool, bool) {
-        let av = |b: u64| (b as i32) <= 0 && ((b >> 32) as i32) > 0;
+    fn queue_all_vetoed(&self) -> bool {
+        self.queue_unvetoed.load(SeqCst) <= 0
+    }
+
+    fn add_ready(&self, u: i32, v: i32) {
         let z = |x: i32| x as u32 as u64;
         let f = |b: u64| z(b as i32 + u) | (z((b >> 32) as i32 + v) << 32);
-        let p = match (u | v, &self.ready_counts) {
-            (0, rc) => rc.load(SeqCst),
-            (_, rc) => rc.try_update(SeqCst, SeqCst, |b| Some(f(b))).unwrap_or(0),
-        };
-        (av(p), av(f(p)))
+        let _ = self.ready_counts.try_update(SeqCst, SeqCst, |b| Some(f(b)));
     }
 
     #[inline(always)]
@@ -544,12 +545,12 @@ impl PoolRoom {
         let Some(free) = self.free.get(level) else {
             return 0;
         };
-        if !self.all_vetoed() {
+        if !self.queue_all_vetoed() {
             return free.load(SeqCst);
         }
         let vetoed = self.vetoed_free[level].load(SeqCst);
-        // Read the flag again: a switch between the two loads leaves `vetoed` from the old mode.
-        if self.all_vetoed() {
+        // Read again: a switch between the two loads leaves `vetoed` from the old mode.
+        if self.queue_all_vetoed() {
             vetoed
         } else {
             free.load(SeqCst)
@@ -1023,13 +1024,23 @@ impl LoadLimits {
         (i32::from(ok && !v), i32::from(ok && v))
     }
 
-    pub(super) fn workers_counted(&self, at: usize, pool: usize) -> u32 {
-        let v = u32::from(self.pools[pool].all_vetoed()) * self.vetoed_counted[at].load(Relaxed);
-        self.counted[at].load(Relaxed) + v
+    pub(super) fn queue_unvetoed(&self, pool: usize, word: u64) -> i32 {
+        let b = NOT_READY | RETIRED | VETOED | (self.pool_uncounted[pool] & self.queue_rules);
+        i32::from(self.queue_pools & (1 << pool) != 0 && word & b == 0)
+    }
+
+    fn rule_all_vetoed(&self, rule: &LoadLimitRule) -> bool {
+        let p = &self.pools[rule.pool];
+        (rule.reads_sends() && p.queue_all_vetoed()) || (!rule.reads_sends() && p.all_vetoed())
+    }
+
+    pub(super) fn workers_counted(&self, at: usize, _pool: usize) -> u32 {
+        let av = self.rule_all_vetoed(&self.rules[at]);
+        self.counted[at].load(Relaxed) + u32::from(av) * self.vetoed_counted[at].load(Relaxed)
     }
 
     pub(super) fn pool_word(&self, pool: usize, word: u64) -> u64 {
-        word & (self.queue_rules & !(u64::from(self.pools[pool].all_vetoed()) * VETOED))
+        word & (self.queue_rules & !(u64::from(self.pools[pool].queue_all_vetoed()) * VETOED))
     }
 
     /// Call after taking room or starting a turn.
@@ -2240,7 +2251,7 @@ impl Held {
                 cleared = late_cleared || (cleared && was & !over & OVER_MASK != 0);
                 let lim = &load_limits;
                 let (w, o) = (lim.pool_word(pool, was), lim.pool_word(pool, over));
-                let flip = lim.ready_bucket(pool, was) != lim.ready_bucket(pool, over);
+                let flip = lim.queue_unvetoed(pool, was) != lim.queue_unvetoed(pool, over);
                 gained = gained
                     && (0..entries.levels()).any(|level| {
                         (!has_room(w, level) && has_room(o, level))
@@ -2465,8 +2476,7 @@ impl Held {
             .iter()
             .filter(|member| member.since.stands_in(limits, rule.pool))
         {
-            let w = member.since.load.over.load(Relaxed);
-            if w & VETOED != 0 && !limits.pools[rule.pool].all_vetoed() {
+            if member.since.load.over.load(Relaxed) & VETOED != 0 && !limits.rule_all_vetoed(rule) {
                 continue;
             }
             if let Some(Some((used, cap, _))) = member.parts.get(at) {
