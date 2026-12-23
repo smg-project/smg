@@ -35,14 +35,13 @@ use crate::{
     document::spec::{RateLimitBy, LOAD_LIMIT_MAX, LOAD_LIMIT_MIN},
     engine::{
         records::{
-            object_stated, stated_rank, stated_ranks, stated_report, stated_role, stated_signals,
-            DecisionClock,
+            stated_rank, stated_ranks, stated_report, stated_role, stated_signals, DecisionClock,
         },
         view::{Candidate, LoadRow, Phase, RequestFacts, Role, SignalSource, WorkerId},
     },
     load::{
         load_report::{report_samples, ReportSample},
-        signals::{SignalCell, SignalCells, SignalColumn, SignalTerm},
+        signals::{ReportSignals, SignalCell, SignalCells, SignalColumn, SignalTerm},
     },
     stages::cost_terms::Coefficients,
     tracking::{
@@ -351,17 +350,43 @@ impl LoadLimitRule {
             None => return Some((used, self.bound, reported)),
             Some(OwnLimit::Signal(signal)) => signal.among(cells, signal.oldest(&facts))?,
             Some(OwnLimit::RunningWindow) => {
-                let bound = |window| percent_of(f64::from(window), self.rest);
-                return Some((used, window.map_or(f64::INFINITY, bound), reported));
+                return Some((used, self.window_cap(window), reported));
             }
         };
         let bound = percent_of(capacity.clamp(LOAD_LIMIT_MIN, LOAD_LIMIT_MAX), self.rest);
         (capacity > 0.0).then_some((used, bound, reported))
     }
 
+    fn window_cap(&self, window: Option<u32>) -> f64 {
+        window.map_or(f64::INFINITY, |window| {
+            percent_of(f64::from(window), self.rest)
+        })
+    }
+
     fn reads_report(&self) -> bool {
         let by_signal = matches!(self.capacity, Some(OwnLimit::Signal(_)));
         self.loads || !self.signals.is_empty() || by_signal
+    }
+
+    fn valid_through(&self, cells: &[SignalCell]) -> u64 {
+        let signals = ReportSignals::new(cells);
+        let cap = match &self.capacity {
+            Some(OwnLimit::Signal(s)) => Some(s),
+            _ => None,
+        };
+        self.signals
+            .iter()
+            .map(|(s, _)| s)
+            .chain(cap)
+            .filter_map(|s| {
+                Some(
+                    s.told(signals)?
+                        .sampled_at_micros
+                        .saturating_add(s.max_age_micros()?),
+                )
+            })
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     /// Restates and sends must use the same marks.
@@ -1655,8 +1680,10 @@ struct Member {
     pool: usize,
     since: Arc<Since>,
     parts: Vec<Option<(f64, f64, f64, f64)>>,
+    valid_through: Vec<u64>,
     last_in_flight: i64,
     warned: u8,
+    pending_window: u8,
     unobservable: bool,
     _observer: Option<LoadObserverGuard>,
 }
@@ -1675,6 +1702,272 @@ impl Drop for Member {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpireAction {
+    Keep,
+    Expire,
+    Rebind,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AppliedWindow {
+    Known {
+        window: Option<u32>,
+        from_report: bool,
+    },
+    Pending,
+}
+
+#[derive(Clone, Copy)]
+enum WindowMove {
+    Rebind {
+        window: Option<u32>,
+        from_report: bool,
+        widened: bool,
+    },
+    Expire,
+}
+
+impl Member {
+    fn warn_unbound(
+        &mut self,
+        to_warn: u8,
+        worker: &dyn Worker,
+        url_faulted: &mut bool,
+        payloads: &mut DeferredPayloads,
+    ) {
+        if to_warn == 0 || *url_faulted {
+            return;
+        }
+        let Some(url) = caught(|| worker.url(), payloads) else {
+            *url_faulted = true;
+            return;
+        };
+        for (at, (rule, _)) in self.load_limits.limits().enumerate() {
+            if to_warn & (1 << at) != 0 {
+                self.warned |= 1 << at;
+                worker::warn_of_no_window(self.load_limits.name(), rule, url);
+            }
+        }
+    }
+
+    #[cold]
+    fn expire_or_rebind(
+        &mut self,
+        unreported: bool,
+        window: Option<u32>,
+        widened: bool,
+        action: &impl Fn(&LoadLimitRule, u64) -> ExpireAction,
+    ) -> (bool, u8) {
+        let (limits, pool, load) = (&*self.load_limits, self.pool, &self.since.load);
+        let was = load.over.load(SeqCst);
+        let was_pending = self.pending_window;
+        let (mut any_due, mut any_rebound, mut due_bits, mut restore_bits) =
+            (false, false, 0_u64, 0_u64);
+        let mut to_warn = 0_u8;
+        let mut next_pending = was_pending;
+        for (at, (rule, &through)) in limits.rules.iter().zip(&self.valid_through).enumerate() {
+            if rule.pool != pool {
+                continue;
+            }
+            let bit = 1_u8 << at;
+            let counted = was & uncounted_bit(at) == 0;
+            let pending = was_pending & bit != 0;
+            match action(rule, through) {
+                ExpireAction::Expire => {
+                    any_due = true;
+                    if !limits.counts_nothing(rule) || limits.needs_reports_to_hold() {
+                        due_bits |= uncounted_bit(at);
+                    }
+                    if rule.reads_report() && unreported {
+                        due_bits |= UNREPORTED;
+                    }
+                    if !rule.reads_report()
+                        && matches!(rule.capacity, Some(OwnLimit::RunningWindow))
+                        && (counted || pending)
+                    {
+                        next_pending |= bit;
+                    }
+                }
+                ExpireAction::Rebind if counted || pending => {
+                    any_rebound = true;
+                    next_pending &= !bit;
+                    if pending && !counted {
+                        restore_bits |= uncounted_bit(at);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.pending_window = next_pending;
+        if !any_due && !any_rebound {
+            return (false, 0);
+        }
+        let entries = &limits.hold.entries;
+        let panicked = load.load_panicked.load(SeqCst);
+        let turn = worker::Turn::begin(&load.restating);
+        let judging = load.judging.lock();
+        if due_bits != 0 {
+            let prev = load.over.fetch_or(due_bits, SeqCst);
+            if prev != prev | due_bits {
+                limits.moved(pool, prev, prev | due_bits);
+                if limits.enforced_queue_pools() & (1 << pool) != 0 {
+                    limits.close(pool);
+                }
+            }
+        }
+        let was_after_due = load.over.load(SeqCst);
+        let mut near = (i64::MAX, i64::MAX, i64::MAX);
+        let rules = limits.readings(load).zip(&mut self.parts);
+        for (at, (((rule, stated), part), &through)) in rules.zip(&self.valid_through).enumerate() {
+            if rule.pool != pool {
+                continue;
+            }
+            let act = action(rule, through);
+            let counted = was & uncounted_bit(at) == 0;
+            let pending = was_pending & (1_u8 << at) != 0;
+            let active = match act {
+                ExpireAction::Expire => {
+                    *part = None;
+                    stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+                    false
+                }
+                ExpireAction::Rebind if counted || pending => {
+                    let cap = rule.window_cap(window);
+                    stated.cap.store(cap.to_bits(), SeqCst);
+                    if let Some((_, p_cap, _, _)) = part.as_mut() {
+                        *p_cap = cap;
+                    } else if pending && was_after_due & NOT_READY == 0 {
+                        let ((used, sends), _) = stated.read();
+                        *part = Some((used, cap, sends, stated.reported()));
+                    }
+                    if was_after_due & NOT_READY == 0
+                        && rule.unbound(cap)
+                        && self.warned & (1 << at) == 0
+                    {
+                        to_warn |= 1 << at;
+                    }
+                    true
+                }
+                _ => counted,
+            };
+            if active && rule.reads_sends() {
+                let (held, cap) = stated.read();
+                let lowest = rule.marks(entries, entries.levels() - 1, cap).0;
+                rule.nears(limits.near(lowest, held), &mut near);
+            }
+        }
+        load.near.state(near);
+        if any_due || restore_bits != 0 {
+            if limits.reads_request() {
+                if restore_bits != 0 {
+                    self.since.invalidate_rooms();
+                } else {
+                    for ((rule, stated), &through) in limits.readings(load).zip(&self.valid_through)
+                    {
+                        if rule.pool == pool && action(rule, through) == ExpireAction::Expire {
+                            for slot in stated.room.iter().flatten() {
+                                slot.store(f64::INFINITY.to_bits(), Release);
+                            }
+                        }
+                    }
+                }
+            }
+            if any_due {
+                for (rule, through) in limits.rules.iter().zip(&mut self.valid_through) {
+                    if rule.pool == pool && action(rule, *through) == ExpireAction::Expire {
+                        *through = u64::MAX;
+                    }
+                }
+            }
+        }
+        if restore_bits != 0 {
+            let eval = |set_over: &mut u64, clear_over: &mut u64| {
+                *set_over = 0;
+                *clear_over = 0;
+                for (at, (rule, stated)) in limits.readings(load).enumerate() {
+                    if rule.pool != pool || restore_bits & uncounted_bit(at) == 0 {
+                        continue;
+                    }
+                    let (held, cap) = stated.read();
+                    let added = if rule.reads_sends() {
+                        rule.added_on(load)
+                    } else {
+                        0.0
+                    };
+                    for level in 0..entries.levels() {
+                        let (over, back) = rule.marks(entries, level, cap);
+                        let bit = over_bit(at, level);
+                        let overloaded = if was_after_due & bit != 0 {
+                            !limits.is_back((over, back), held, added, 0.0)
+                        } else {
+                            limits.reaches(over, held, added)
+                        };
+                        if overloaded {
+                            *set_over |= bit;
+                        } else {
+                            *clear_over |= bit;
+                        }
+                    }
+                }
+            };
+            let (mut set_over, mut clear_over) = (0_u64, 0_u64);
+            eval(&mut set_over, &mut clear_over);
+            if !panicked && load.load_panicked.load(SeqCst) {
+                eval(&mut set_over, &mut clear_over);
+            }
+            let mut prev = load.over.load(SeqCst);
+            loop {
+                let moved = prev ^ was_after_due;
+                let clear = restore_bits | (clear_over & !moved);
+                let next = (prev & !clear) | set_over;
+                match load.over.compare_exchange_weak(prev, next, SeqCst, SeqCst) {
+                    Ok(_) => {
+                        if prev != next {
+                            limits.moved_over(prev, next);
+                            let gained = limits.moved(pool, prev, next);
+                            if limits.enforced_queue_pools() & (1 << pool) != 0 {
+                                if gained {
+                                    limits.owe();
+                                } else {
+                                    limits.close(pool);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(now) => prev = now,
+                }
+            }
+        }
+        drop(judging);
+        drop(turn);
+        let recheck = load.rejudge.swap(false, SeqCst);
+        if recheck || any_rebound {
+            let _ = self
+                .since
+                .stabilize(recheck || widened || restore_bits != 0);
+        }
+        if any_rebound
+            && load.live_worker.is_some()
+            && (self.since.unobservable || limits.sized_pool(pool))
+        {
+            let live = load.in_flight();
+            self.last_in_flight = live;
+            if self.since.unobservable {
+                self.since.last_unobservable_in_flight.store(live, SeqCst);
+            }
+        }
+        if !panicked && load.load_panicked.load(SeqCst) {
+            let _ = self.since.stabilize(false);
+        }
+        if let Some(sizing) = limits.sizing(pool) {
+            sizing.refresh_slot(self.since.sizing_slot.load(Acquire), load);
+        }
+        (any_rebound, to_warn)
+    }
+}
+
 type Key = (WorkerId, u16);
 
 /// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
@@ -1682,6 +1975,8 @@ type Key = (WorkerId, u16);
 pub(super) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
     pub(super) faults: u64,
+    /// Set by `Held::restate` when `metadata()` panics; cleared by `Held::restate` and `park_due`.
+    pub(super) meta_panicked: bool,
 }
 
 impl Drop for DeferredPayloads {
@@ -1787,18 +2082,33 @@ pub(super) fn caught<T>(read: impl FnOnce() -> T, payloads: &mut DeferredPayload
         .ok()
 }
 
-fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<bool> {
-    caught(
-        || object_stated(worker).0.routable_ignoring_overload(),
-        payloads,
-    )
+fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Result<bool, bool> {
+    let Some(state) = caught(|| worker.routing_state(), payloads) else {
+        return Err(false);
+    };
+    if !state.healthy && caught(|| worker.status(), payloads).is_none() {
+        return Err(true);
+    }
+    Ok(state.healthy && state.can_execute && !state.stalled)
 }
 
-fn park_due(held: &mut Held, now_micros: u64) -> u64 {
-    if held.valid_through == 0 || now_micros > held.valid_through {
-        held.valid_through = u64::MAX;
+fn park_due(held: &mut Held, now_micros: u64, payloads: &mut DeferredPayloads) -> u64 {
+    if held.valid_through == 0
+        || now_micros > held.valid_through
+        || (matches!(held.applied_window, Some(AppliedWindow::Pending)) && !payloads.meta_panicked)
+    {
+        held.expire_due(now_micros, payloads);
     }
+    payloads.meta_panicked = false;
     held.valid_through
+}
+
+fn window_tightened(prev: Option<u32>, next: Option<u32>) -> bool {
+    match (prev, next) {
+        (Some(prev), Some(curr)) => curr < prev,
+        (None, Some(_)) => true,
+        _ => false,
+    }
 }
 
 fn keep_stale(stale_gens: &mut [u64], known: &[Known], held: &Held) {
@@ -1830,6 +2140,8 @@ struct Held {
     overlapped: u16,
     /// The summed row, sample running window, and oldest rank's sample on the engine's clock.
     report: Option<(StatedReport, u64)>,
+    /// Last running window applied by `restate` or fallback (`Pending` after a `metadata()` panic).
+    applied_window: Option<AppliedWindow>,
     publication: u64,
     /// The report and rank samples at full precision for detecting repeats.
     samples: Vec<ReportSample>,
@@ -1851,6 +2163,7 @@ impl Held {
             ranks: u16::try_from(stated_ranks(spec)).unwrap_or(u16::MAX),
             overlapped: 0,
             report: None,
+            applied_window: None,
             publication: 0,
             samples: Vec::new(),
             cells: SignalCells::default(),
@@ -1864,6 +2177,7 @@ impl Held {
         self.report = None;
         self.samples.clear();
         self.cells = SignalCells::default();
+        self.valid_through = 0;
     }
 
     fn read(
@@ -1918,6 +2232,22 @@ impl Held {
             },
             at,
         ));
+        let trigger_due = match (self.applied_window, running_window) {
+            (Some(AppliedWindow::Pending), _) => true,
+            (Some(AppliedWindow::Known { window: prev, .. }), Some(curr)) => {
+                window_tightened(prev, Some(curr))
+            }
+            (
+                Some(AppliedWindow::Known {
+                    from_report: true, ..
+                }),
+                None,
+            ) => true,
+            _ => false,
+        };
+        if trigger_due {
+            self.valid_through = 0;
+        }
         if !columns.is_empty() {
             let (ranks, cells) = (usize::from(self.ranks), &mut self.cells);
             stated_signals(
@@ -1940,10 +2270,15 @@ impl Held {
             Option<&LoadSnapshot>,
             Option<&LoadSnapshot>,
         ),
-        (clock, now, columns): (&DecisionClock, u64, &[SignalColumn]),
+        (clock, now, columns, valid_through): (&DecisionClock, u64, &[SignalColumn], &AtomicU64),
         (force, check_ready, was_pending): (bool, bool, bool),
-        (retry, cleared, payloads): (&mut RetryMap, &mut Vec<Key>, &mut DeferredPayloads),
-    ) -> (u64, bool, bool) {
+        (retry, cleared, reopened, payloads): (
+            &mut RetryMap,
+            &mut Vec<Key>,
+            &mut bool,
+            &mut DeferredPayloads,
+        ),
+    ) -> (u64, bool) {
         let read = self.read(
             [given.map(Arc::as_ref), published, retained],
             clock,
@@ -1960,18 +2295,24 @@ impl Held {
             let changed = read.unwrap_or(false)
                 || force
                 || (check_ready && self.readiness_changed(payloads)?);
-            self.refresh_until(key, now, columns, (changed, !read_ok), payloads)
+            self.refresh_until(
+                key,
+                now,
+                (columns, valid_through),
+                (changed, !read_ok),
+                (reopened, payloads),
+            )
         })();
-        let Some((until, woke)) = step else {
+        let Some(until) = step else {
             retain_retry(retry, key, self, (!read_ok).then_some(given).flatten());
-            return (park_due(self, now), false, false);
+            return (park_due(self, now, payloads), false);
         };
         if was_pending && read_ok {
             cleared.push(key);
         } else if !read_ok {
             retain_retry(retry, key, self, given);
         }
-        (until, woke, true)
+        (until, true)
     }
 
     /// Read the old marks before removing sends from the tally. Then read and publish the
@@ -1982,12 +2323,12 @@ impl Held {
     fn restate(
         &mut self,
         (id, first): Key,
-        now_micros: u64,
+        (now_micros, planned): (u64, u64),
         (wake_sized, mut url_faulted): (bool, bool),
-        payloads: &mut DeferredPayloads,
-    ) -> Option<bool> {
-        let worker = &self.worker;
-        let ready = worker_ready(&**worker, payloads)?;
+        (reopened, payloads): (&mut bool, &mut DeferredPayloads),
+    ) -> Option<()> {
+        payloads.meta_panicked = false;
+        let ready = self.ready(payloads)?;
         let (ranks, report) = ((first, self.ranks), self.report);
         let needs_window = self.of.iter().any(|m| {
             m.load_limits.limits().any(|(r, _)| {
@@ -1997,8 +2338,9 @@ impl Held {
             })
         });
         let window = if needs_window {
-            let Some(window) = caught(|| running_window(&**worker, report.as_ref()), payloads)
+            let Some(window) = caught(|| running_window(&*self.worker, report.as_ref()), payloads)
             else {
+                payloads.meta_panicked = true;
                 if !ready {
                     self.mark_not_ready();
                 }
@@ -2009,8 +2351,10 @@ impl Held {
             None
         };
         let cells = self.cells.row(0).unwrap_or_default();
-        let mut reopened_for_waiters = false;
-        for member in &mut self.of {
+        let mut applied_window = false;
+        let mut pending_warns = Vec::new();
+        for (idx, member) in self.of.iter_mut().enumerate() {
+            member.pending_window = 0;
             let (since, pool) = (&*member.since, member.pool);
             let load_limits = &*member.load_limits;
             let entries = &load_limits.hold.entries;
@@ -2049,7 +2393,11 @@ impl Held {
             let mut prev_parts = [None; put_out::RULES];
             let mut to_warn = 0_u8;
             let rules = load_limits.readings(load);
-            for (at, ((rule, stated), part)) in rules.zip(&mut member.parts).enumerate() {
+            for (at, (((rule, stated), part), valid_through)) in rules
+                .zip(&mut member.parts)
+                .zip(&mut member.valid_through)
+                .enumerate()
+            {
                 if rule.pool != pool {
                     continue;
                 }
@@ -2065,6 +2413,7 @@ impl Held {
                     stated,
                 );
                 let Some((used, cap, sends, _)) = *part else {
+                    *valid_through = u64::MAX;
                     if !load_limits.counts_nothing(rule) || load_limits.needs_reports_to_hold() {
                         is |= uncounted_bit(at) | (was & (entries.every_level() * over_bit(at, 0)));
                     }
@@ -2073,6 +2422,8 @@ impl Held {
                     }
                     continue;
                 };
+                *valid_through = rule.valid_through(cells);
+                applied_window |= matches!(rule.capacity, Some(OwnLimit::RunningWindow));
                 if ready && rule.unbound(cap) && member.warned & (1 << at) == 0 {
                     to_warn |= 1 << at;
                 }
@@ -2215,10 +2566,13 @@ impl Held {
             }
             let (mut cleared, mut gained) = since.restated(was, is);
             drop(judging);
+            #[cfg(test)]
+            tests::run_after_restated_step();
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
             if recheck
+                || !try_live
                 || (is & !was & OVER_MASK != 0 && load_limits.takes_ends && since.has_sends())
             {
                 cleared |= since.stabilize(!recheck && !reads_full);
@@ -2251,22 +2605,29 @@ impl Held {
                 || (sized_pool && !reads_full && (wake_sized || wake_recheck || freed_sized_room)))
                 && load_limits.latch.load(SeqCst) & WAITS != 0
             {
-                reopened_for_waiters = true;
+                *reopened = true;
             }
-            if to_warn != 0 && !url_faulted {
-                let Some(url) = caught(|| worker.url(), payloads) else {
-                    url_faulted = true;
-                    continue;
-                };
-                for (at, (rule, _)) in load_limits.limits().enumerate() {
-                    if to_warn & (1 << at) != 0 {
-                        member.warned |= 1 << at;
-                        worker::warn_of_no_window(load_limits.name(), rule, url);
-                    }
-                }
+            if to_warn != 0 {
+                pending_warns.push((idx, to_warn));
             }
         }
-        Some(reopened_for_waiters)
+        self.applied_window = applied_window.then_some(AppliedWindow::Known {
+            window,
+            from_report: report.and_then(|(r, _)| r.running_window).is_some(),
+        });
+        self.valid_through = planned;
+        for (idx, to_warn) in pending_warns {
+            self.of[idx].warn_unbound(to_warn, &*self.worker, &mut url_faulted, payloads);
+        }
+        Some(())
+    }
+
+    fn applied_valid_through(&self) -> u64 {
+        self.of
+            .iter()
+            .flat_map(|member| member.valid_through.iter().copied())
+            .min()
+            .unwrap_or(u64::MAX)
     }
 
     #[cold]
@@ -2276,12 +2637,127 @@ impl Held {
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
                 m.since.load_limits.moved(m.pool, was, was | NOT_READY);
+                if m.since.load_limits.enforced_queue_pools() & (1 << m.pool) != 0 {
+                    m.since.load_limits.close(m.pool);
+                }
             }
         }
     }
 
-    fn readiness_changed(&self, payloads: &mut DeferredPayloads) -> Option<bool> {
-        let ready = worker_ready(&*self.worker, payloads)?;
+    #[cold]
+    fn expire_due(&mut self, now_micros: u64, payloads: &mut DeferredPayloads) {
+        let meta_panicked = std::mem::take(&mut payloads.meta_panicked);
+        let unreported = self.report.is_none();
+        let report_window = self.report.and_then(|(r, _)| r.running_window);
+        let read_reg = |payloads: &mut DeferredPayloads| {
+            (!meta_panicked)
+                .then(|| caught(|| running_window(&*self.worker, None), payloads))
+                .flatten()
+        };
+        let rebind = |window, from_report, widened| {
+            Some(WindowMove::Rebind {
+                window,
+                from_report,
+                widened,
+            })
+        };
+        let move_win = match (self.applied_window, report_window) {
+            (Some(AppliedWindow::Pending), Some(curr)) => rebind(Some(curr), true, true),
+            (Some(AppliedWindow::Pending), None) => match read_reg(payloads) {
+                None => Some(WindowMove::Expire),
+                Some(w) => rebind(w, false, true),
+            },
+            (Some(AppliedWindow::Known { window: prev, .. }), Some(curr))
+                if window_tightened(prev, Some(curr)) =>
+            {
+                rebind(Some(curr), true, false)
+            }
+            (
+                Some(AppliedWindow::Known {
+                    window: prev,
+                    from_report: true,
+                }),
+                None,
+            ) => match read_reg(payloads) {
+                None => Some(WindowMove::Expire),
+                Some(w) if window_tightened(prev, w) => rebind(w, false, false),
+                Some(w) if unreported => rebind(w, false, w != prev),
+                Some(_) => None,
+            },
+            _ => None,
+        };
+        let (window, widened, expire_win, rebind_win) = match move_win {
+            Some(WindowMove::Rebind {
+                window, widened, ..
+            }) => (window, widened, false, true),
+            Some(WindowMove::Expire) => (None, false, true, false),
+            None => (None, false, false, false),
+        };
+        let action = |rule: &LoadLimitRule, through: u64| {
+            let win = matches!(rule.capacity, Some(OwnLimit::RunningWindow));
+            if now_micros > through
+                || (unreported && rule.reads_report())
+                || (win && (expire_win || (rebind_win && rule.reads_report())))
+            {
+                ExpireAction::Expire
+            } else if rebind_win && win {
+                ExpireAction::Rebind
+            } else {
+                ExpireAction::Keep
+            }
+        };
+        let (mut any_rebound, mut url_faulted) = (false, false);
+        let mut pending_warns = Vec::new();
+        for (idx, member) in self.of.iter_mut().enumerate() {
+            let (rebound, to_warn) = member.expire_or_rebind(unreported, window, widened, &action);
+            any_rebound |= rebound;
+            if to_warn != 0 {
+                pending_warns.push((idx, to_warn));
+            }
+        }
+        let any_pending = self.of.iter().any(|m| m.pending_window != 0);
+        match move_win {
+            Some(WindowMove::Expire) => {
+                self.applied_window = any_pending.then_some(AppliedWindow::Pending);
+            }
+            Some(WindowMove::Rebind {
+                window,
+                from_report,
+                ..
+            }) => {
+                self.applied_window = if any_rebound {
+                    Some(AppliedWindow::Known {
+                        window,
+                        from_report,
+                    })
+                } else if any_pending {
+                    Some(AppliedWindow::Pending)
+                } else {
+                    None
+                };
+            }
+            None => {}
+        }
+        self.valid_through = self.applied_valid_through();
+        for (idx, to_warn) in pending_warns {
+            self.of[idx].warn_unbound(to_warn, &*self.worker, &mut url_faulted, payloads);
+        }
+    }
+
+    fn ready(&mut self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        match worker_ready(&*self.worker, payloads) {
+            Ok(ready) => Some(ready),
+            Err(not_ready) => {
+                if not_ready {
+                    self.mark_not_ready();
+                }
+                None
+            }
+        }
+    }
+
+    fn readiness_changed(&mut self, payloads: &mut DeferredPayloads) -> Option<bool> {
+        let ready = self.ready(payloads)?;
         Some(
             self.of
                 .iter()
@@ -2417,8 +2893,10 @@ impl Held {
                 pool,
                 since,
                 parts: load_limits.no_parts(),
+                valid_through: vec![u64::MAX; load_limits.rules.len()],
                 last_in_flight: 0,
                 warned: 0,
+                pending_window: 0,
                 unobservable,
                 _observer: observer,
             });
@@ -2603,6 +3081,35 @@ fn update_expiry(expiries: &mut BTreeSet<(u64, Key)>, key: Key, old: u64, new: u
     if new != u64::MAX {
         expiries.insert((new, key));
     }
+}
+
+/// Syncs `held.valid_through`, `expiries`, and `floor` with applied rule deadlines after an unwind.
+#[cold]
+fn sync_unwind_expiry(
+    held: &mut Held,
+    expiries: &mut BTreeSet<(u64, Key)>,
+    key: Key,
+    old: u64,
+    floor: &AtomicU64,
+) -> (u64, u64) {
+    let applied = held.applied_valid_through();
+    let synced = held.valid_through.min(applied);
+    held.valid_through = synced;
+    if old != u64::MAX && old != synced {
+        expiries.remove(&(old, key));
+    }
+    if synced != u64::MAX {
+        expiries.insert((synced, key));
+    }
+    let floor_cap = if synced == 0 && old == 0 {
+        applied
+    } else {
+        synced
+    };
+    if floor_cap < floor.load(Relaxed) {
+        floor.store(floor_cap, Release);
+    }
+    (synced, applied)
 }
 
 fn next_live_expiry(workers: &FxHashMap<Key, Held>, expiries: &mut BTreeSet<(u64, Key)>) -> u64 {
@@ -3424,7 +3931,6 @@ impl Admitted {
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
             held.forget_report();
-            held.valid_through = 0;
             expiries.insert((0, key));
         }
         *last_cursor = LoadCursor::default();
@@ -4046,7 +4552,7 @@ impl Admitted {
         } else {
             published.and_then(|loads| loads.changed_since(*last_cursor))
         };
-        let ctx = (clock, now_micros, &*self.columns);
+        let ctx = (clock, now_micros, &*self.columns, &self.valid_through);
         let mut cleared = Vec::new();
         let through = if let Some(changed_urls) = incremental {
             let mut pending = if retry.is_empty() {
@@ -4061,16 +4567,32 @@ impl Admitted {
                 let old = held.valid_through;
                 let was_pending = pend.is_some();
                 let retained = pend.flatten().filter(|_| !no_report);
-                let out = (&mut *retry, &mut cleared, &mut *payloads);
-                let (until, woke, _) = held.step_update(
-                    key,
-                    (None, published, retained.as_deref()),
-                    ctx,
-                    (was_pending, false, was_pending),
-                    out,
-                );
+                let mut step_reopened = false;
+                let step = || {
+                    let out = (
+                        &mut *retry,
+                        &mut cleared,
+                        &mut step_reopened,
+                        &mut *payloads,
+                    );
+                    held.step_update(
+                        key,
+                        (None, published, retained.as_deref()),
+                        ctx,
+                        (was_pending, false, was_pending),
+                        out,
+                    )
+                };
+                let (until, _) = match catch_unwind(AssertUnwindSafe(step)) {
+                    Ok(res) => res,
+                    Err(panic) => {
+                        sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
+                        self.latch_unwound(known, reopened || step_reopened);
+                        resume_unwind(panic);
+                    }
+                };
                 update_expiry(expiries, key, old, until);
-                reopened |= woke;
+                reopened |= step_reopened;
             };
             for url in changed_urls {
                 if let Some(keys) = by_url.get(url) {
@@ -4085,10 +4607,20 @@ impl Admitted {
             if let Some(loads) = published {
                 *last_cursor = loads.cursor();
             }
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            self.restate_expired(
+                known,
+                (workers, expiries, retry),
+                now_micros,
+                (&mut reopened, payloads),
+            );
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
-            reopened |= self.restate_expired(workers, expiries, retry, now_micros, payloads);
+            self.restate_expired(
+                known,
+                (workers, expiries, retry),
+                now_micros,
+                (&mut reopened, payloads),
+            );
             next_live_expiry(workers, expiries)
         } else {
             let force_all = whole
@@ -4111,26 +4643,41 @@ impl Admitted {
                     .filter(|_| !no_report);
                 let pub_snap = published.or_else(|| pend.then_some(latest_heard).flatten());
                 let flags = (force_all || pend, is_sweep, pend);
-                let mut step = || {
-                    let out = (&mut *retry, &mut cleared, &mut *payloads);
+                let mut step_reopened = false;
+                let step = || {
+                    let out = (
+                        &mut *retry,
+                        &mut cleared,
+                        &mut step_reopened,
+                        &mut *payloads,
+                    );
                     held.step_update(key, (given, pub_snap, retained.as_deref()), ctx, flags, out)
                 };
-                let (until, woke, ok) = match first_panic.as_deref_mut() {
-                    Some(slot) => match catch_unwind(AssertUnwindSafe(step)) {
-                        Ok(res) => res,
-                        Err(panic) => {
+                let (until, ok) = match catch_unwind(AssertUnwindSafe(step)) {
+                    Ok(res) => res,
+                    Err(panic) => {
+                        let (synced, applied) =
+                            sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
+                        if let Some(slot) = first_panic.as_deref_mut() {
+                            reopened |= step_reopened;
                             if slot.is_none() {
                                 *slot = Some(panic);
                             } else {
                                 payloads.payloads.push(panic);
                             }
                             keep_stale(&mut stale_gens, known, held);
-                            let keep = if old == 0 { prev_through } else { old };
+                            let keep = if synced == 0 && old == 0 {
+                                prev_through.min(applied)
+                            } else {
+                                synced
+                            };
                             through = through.min(keep);
                             continue;
                         }
-                    },
-                    None => step(),
+                        let rebound = deferred.as_ref().is_some_and(|(_, woke, _)| **woke);
+                        self.latch_unwound(known, rebound || reopened || step_reopened);
+                        resume_unwind(panic);
+                    }
                 };
                 if !ok {
                     keep_stale(&mut stale_gens, known, held);
@@ -4142,7 +4689,7 @@ impl Admitted {
                     }
                 }
                 through = through.min(until);
-                reopened |= woke;
+                reopened |= step_reopened;
             }
             if !whole {
                 if let Some(loads) = published {
@@ -4161,13 +4708,16 @@ impl Admitted {
                 entry.load_limits.sweep_put_out();
             }
         }
-        self.latched(known, payloads);
+        for key in cleared {
+            retry.remove(&key);
+        }
+        let later = self.latched_with_deadline(known, through);
+        self.say_edges(known, payloads);
         if let Some((_, _, deferred_rooms)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms);
         }
-        self.valid_through.store(through, Release);
-        for key in cleared {
-            retry.remove(&key);
+        if later {
+            self.valid_through.store(through, Release);
         }
         let woke = reopened | self.takes_owed();
         if let Some((_, deferred_reopened, _)) = deferred {
@@ -4285,46 +4835,103 @@ impl Admitted {
 
     fn restate_expired(
         &self,
-        workers: &mut FxHashMap<Key, Held>,
-        expiries: &mut BTreeSet<(u64, Key)>,
-        retry: &mut RetryMap,
+        known: &[Known],
+        (workers, expiries, retry): (
+            &mut FxHashMap<Key, Held>,
+            &mut BTreeSet<(u64, Key)>,
+            &mut RetryMap,
+        ),
         now_micros: u64,
-        payloads: &mut DeferredPayloads,
-    ) -> bool {
-        let mut reopened = false;
-        let mut reinsert_zero = Vec::new();
-        while let Some(&(at, key)) = expiries.first() {
+        (reopened, payloads): (&mut bool, &mut DeferredPayloads),
+    ) {
+        struct ZeroExpiries<'a> {
+            expiries: &'a mut BTreeSet<(u64, Key)>,
+            keys: Vec<Key>,
+        }
+        impl Drop for ZeroExpiries<'_> {
+            fn drop(&mut self) {
+                for key in self.keys.drain(..) {
+                    self.expiries.insert((0, key));
+                }
+            }
+        }
+
+        let mut zeros = ZeroExpiries {
+            expiries,
+            keys: Vec::new(),
+        };
+        while let Some(&(at, key)) = zeros.expiries.first() {
             if at != 0 && now_micros <= at {
                 break;
             }
-            expiries.pop_first();
+            zeros.expiries.pop_first();
             if let Some(held) = workers.get_mut(&key) {
-                let Some((until, woke)) =
-                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
-                else {
-                    park_due(held, now_micros);
-                    retry.entry(key).or_insert(None);
-                    continue;
+                let mut step_reopened = false;
+                let step = || {
+                    let Some(until) = held.refresh_until(
+                        key,
+                        now_micros,
+                        (&self.columns, &self.valid_through),
+                        (false, false),
+                        (&mut step_reopened, payloads),
+                    ) else {
+                        retry.entry(key).or_insert(None);
+                        return park_due(held, now_micros, payloads);
+                    };
+                    until
+                };
+                let until = match catch_unwind(AssertUnwindSafe(step)) {
+                    Ok(res) => res,
+                    Err(panic) => {
+                        sync_unwind_expiry(
+                            held,
+                            zeros.expiries,
+                            key,
+                            u64::MAX,
+                            &self.valid_through,
+                        );
+                        self.latch_unwound(known, *reopened || step_reopened);
+                        resume_unwind(panic);
+                    }
                 };
                 if until == 0 {
-                    reinsert_zero.push(key);
+                    zeros.keys.push(key);
                 } else if until != u64::MAX {
-                    expiries.insert((until, key));
+                    zeros.expiries.insert((until, key));
                 }
-                reopened |= woke;
+                *reopened |= step_reopened;
             }
         }
-        for key in reinsert_zero {
-            expiries.insert((0, key));
+        drop(zeros);
+    }
+
+    /// Lowers the deadline before latching. On `true` the caller raises it after logging the edges.
+    fn latched_with_deadline(&self, known: &[Known], next: u64) -> bool {
+        let cur = self.valid_through.load(Relaxed);
+        if next < cur {
+            self.valid_through.store(next, Release);
         }
-        reopened
+        #[cfg(test)]
+        tests::run_the_latch_step();
+        for known in known {
+            known.load_limits.latched();
+            #[cfg(test)]
+            tests::run_after_latch_step();
+        }
+        next > cur
+    }
+
+    /// Latches, then owes the waiters the wake that a pass which unwinds cannot return.
+    #[cold]
+    fn latch_unwound(&self, known: &[Known], woke: bool) {
+        for known in known {
+            known.load_limits.latched();
+        }
+        self.owes.0.fetch_or(woke, SeqCst);
     }
 
     /// Keep the restate lock through logging to preserve transition order.
-    fn latched(&self, known: &mut [Known], payloads: &mut DeferredPayloads) {
-        for known in &*known {
-            known.load_limits.latched();
-        }
+    fn say_edges(&self, known: &mut [Known], payloads: &mut DeferredPayloads) {
         for known in known {
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);
@@ -4371,10 +4978,15 @@ impl Admitted {
         let Kept {
             known,
             workers,
+            expiries,
             retry,
             ..
         } = &mut *kept;
+        let before = self.valid_through.load(Relaxed);
         let mut reopened_for_waiters = false;
+        let mut expiry_moved = false;
+        let mut lowered = false;
+        let mut earliest = u64::MAX;
         for (id, rank) in [Some((went.id, went.dp_rank)), decode]
             .into_iter()
             .flatten()
@@ -4384,20 +4996,58 @@ impl Admitted {
                 let key = (id, first);
                 let covers = |held: &&mut Held| rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
-                    match held.restate(key, now_micros, (wake_sized, false), defer.sink()) {
-                        Some(reopened) => reopened_for_waiters |= reopened,
+                    let old = held.valid_through;
+                    let planned = held.next_valid_through(now_micros, &self.columns);
+                    if planned < self.valid_through.load(Relaxed) {
+                        self.valid_through.store(planned, Release);
+                        lowered = true;
+                    }
+                    let mut step_reopened = false;
+                    let step = || match held.restate(
+                        key,
+                        (now_micros, planned),
+                        (wake_sized, false),
+                        (&mut step_reopened, defer.sink()),
+                    ) {
+                        Some(()) => planned,
                         None => {
                             retry.entry(key).or_insert(None);
+                            park_due(held, now_micros, defer.sink())
                         }
+                    };
+                    let until = match catch_unwind(AssertUnwindSafe(step)) {
+                        Ok(res) => res,
+                        Err(panic) => {
+                            sync_unwind_expiry(held, expiries, key, old, &self.valid_through);
+                            self.latch_unwound(known, reopened_for_waiters || step_reopened);
+                            resume_unwind(panic);
+                        }
+                    };
+                    reopened_for_waiters |= step_reopened;
+                    if until != old {
+                        update_expiry(expiries, key, old, until);
+                        earliest = earliest.min(until);
+                        expiry_moved = true;
                     }
                 }
             }
         }
-        self.latched(known, defer.sink());
+        let next = if expiry_moved || lowered {
+            let peek = expiries.first().map_or(u64::MAX, |&(at, _)| at);
+            before.min(earliest).max(peek)
+        } else {
+            before
+        };
+        let later = self.latched_with_deadline(known, next);
+        self.say_edges(known, defer.sink());
+        if later {
+            self.valid_through.store(next, Release);
+        }
+        let woke = reopened_for_waiters | self.takes_owed();
         let faults = defer.sink().faults;
         drop(kept);
         drop(defer);
-        (reopened_for_waiters | self.takes_owed(), faults)
+        (woke, faults)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep

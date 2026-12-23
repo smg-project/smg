@@ -129,14 +129,27 @@ impl Held {
         &mut self,
         key: Key,
         now: u64,
-        columns: &[SignalColumn],
+        (columns, floor): (&[SignalColumn], &AtomicU64),
         (changed, url_faulted): (bool, bool),
-        payloads: &mut DeferredPayloads,
-    ) -> Option<(u64, bool)> {
+        (reopened, payloads): (&mut bool, &mut DeferredPayloads),
+    ) -> Option<u64> {
         if !changed && self.valid_through != 0 && now <= self.valid_through {
-            return Some((self.valid_through, false));
+            return Some(self.valid_through);
         }
-        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
+        let planned = self.next_valid_through(now, columns);
+        if planned < floor.load(Relaxed) {
+            floor.store(planned, Release);
+        }
+        self.restate(
+            key,
+            (now, planned),
+            (true, url_faulted),
+            (reopened, payloads),
+        )?;
+        Some(self.valid_through)
+    }
+
+    pub(super) fn next_valid_through(&self, now: u64, columns: &[SignalColumn]) -> u64 {
         let signals = ReportSignals::new(self.cells.row(0).unwrap_or_default());
         let ends = columns.iter().filter_map(|column| {
             let cell = column.told(signals)?;
@@ -145,8 +158,7 @@ impl Held {
                     .saturating_add(column.max_age_micros()?),
             )
         });
-        self.valid_through = ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX);
-        Some((self.valid_through, reopened))
+        ends.filter(|&end| end >= now).min().unwrap_or(u64::MAX)
     }
 }
 
@@ -716,8 +728,14 @@ impl Since {
     #[inline(always)]
     fn judged_with(&self, publish: bool) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
+            let live = self.load.live_worker.is_some();
+            let panicked = live && self.load.load_panicked.load(SeqCst);
+            let turn = self.load.restating.load(SeqCst);
             let newly_set = self.crossed();
-            if newly_set != 0 && (self.load.live_worker.is_some() || self.has_sends()) {
+            let turn_moved = || turn & 1 != 0 || self.load.restating.load(SeqCst) != turn;
+            if (newly_set != 0 && (live || self.has_sends() || turn_moved()))
+                || (live && !panicked && self.load.load_panicked.load(SeqCst))
+            {
                 return self.stabilize(false);
             }
         }
@@ -949,16 +967,19 @@ impl Since {
             }
             net_cleared = (net_cleared | step.cleared) & !step.added;
             let mut recrossed = 0u64;
+            let mut turn_moved = false;
             let mut recheck_panicked = false;
             if step.cleared != 0
                 && (self.load.on.past(&self.load.near)
                     || self.load.in_flight_past_near_deferred(&mut deferred))
             {
+                let turn = self.load.restating.load(SeqCst);
                 recrossed = self.crossed_in(Some(&mut pending), &mut deferred);
+                turn_moved = turn & 1 != 0 || self.load.restating.load(SeqCst) != turn;
                 net_cleared &= !recrossed;
                 recheck_panicked = !step.reads_full && self.load.load_panicked.load(SeqCst);
             }
-            if !live || (recrossed == 0 && step.added == 0 && !recheck_panicked) {
+            if !(live || turn_moved) || (recrossed == 0 && step.added == 0 && !recheck_panicked) {
                 break step.reads_full;
             }
         };
@@ -1122,7 +1143,7 @@ impl Since {
                     let mut gained = false;
                     if was != next {
                         gained = self.load_limits.moved(self.pool, was, next);
-                        if cleared {
+                        if cleared || gained {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
                         }
