@@ -1375,7 +1375,7 @@ impl TokenTree {
             ts,
             track_lfu,
             page_size,
-            None,
+            &[],
             |n| self.add_tenant_tokens_ref(&tenant_id, n),
         )
         .1
@@ -1390,7 +1390,7 @@ impl TokenTree {
         ts: u64,
         track_lfu: bool,
         page_size: usize,
-        replayed: (&WalkPath<ReplayStep>, usize),
+        replayed: &[ReplayStep],
     ) -> Option<ExtendGuard> {
         Self::insert_from_inner::<true>(
             ExtendGuard::unlocked(Arc::clone(&self.root)),
@@ -1399,7 +1399,7 @@ impl TokenTree {
             ts,
             track_lfu,
             page_size,
-            Some(replayed),
+            replayed,
             |n| self.add_tenant_tokens_ref(&tenant_id, n),
         )
         .1
@@ -1419,7 +1419,14 @@ impl TokenTree {
         credit: impl FnMut(usize),
     ) -> (usize, Option<ExtendGuard>) {
         Self::insert_from_inner::<false>(
-            current, remaining, &tenant_id, ts, track_lfu, page_size, None, credit,
+            current,
+            remaining,
+            &tenant_id,
+            ts,
+            track_lfu,
+            page_size,
+            &[],
+            credit,
         )
     }
 
@@ -1434,7 +1441,7 @@ impl TokenTree {
         ts: u64,
         track_lfu: bool,
         page_size: usize,
-        replayed: Option<(&WalkPath<ReplayStep>, usize)>,
+        replayed: &[ReplayStep],
         mut credit: impl FnMut(usize),
     ) -> (usize, Option<ExtendGuard>) {
         let mut tokens_added = 0usize;
@@ -1484,12 +1491,7 @@ impl TokenTree {
                         // `touch_tenant`), or repeat traffic inflates `tenant_token_count`.
                         drop(child_tokens);
                         let already_replayed = if REVALIDATE && track_lfu {
-                            if let Some((replayed_len, step)) = replayed.and_then(|(path, len)| {
-                                (replayed_idx < len)
-                                    .then(|| path.get(replayed_idx))
-                                    .flatten()
-                                    .map(|step| (len, step))
-                            }) {
+                            if let Some(step) = replayed.get(replayed_idx) {
                                 if Arc::ptr_eq(&child, &step.node) {
                                     replayed_idx += 1;
                                     true
@@ -1501,7 +1503,7 @@ impl TokenTree {
                                     if child.creation_time == step.node.creation_time {
                                         true
                                     } else {
-                                        replayed_idx = replayed_len;
+                                        replayed_idx = replayed.len();
                                         false
                                     }
                                 }
@@ -2093,7 +2095,7 @@ impl TokenTree {
                 ts,
                 track_lfu,
                 page_size,
-                (&path, replayed_len),
+                &path[..replayed_len],
             );
             before_record();
             if let Some(end) = ends_at {

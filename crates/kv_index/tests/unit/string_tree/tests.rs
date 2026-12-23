@@ -1869,7 +1869,7 @@ fn test_string_match_and_insert_equiv_deep_overflow_path() {
     owned.push((trunk.clone(), "w1"));
     owned.push((trunk.clone(), "w2"));
     owned.push((format!("{trunk}ef"), "w3"));
-    for boundary in [1usize, 7, 8, 9, 10, 16, 39] {
+    for boundary in [1usize, 7, 8, 15, 16, 17, 18, 39] {
         let prefix = &trunk[..boundary * 2];
         owned.push((format!("{prefix}y"), "w4"));
     }

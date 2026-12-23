@@ -1078,7 +1078,7 @@ impl Tree {
         // node, so it serializes with `detach_if_empty` and never credits a detached node.
         let mut lost_edge = false;
         let mut parent = &self.root;
-        for step in path.iter() {
+        for step in &path {
             let node = &step.node;
             if node.tenant_last_access_time.contains_key(&tenant_id) {
                 parent = node;
@@ -1118,12 +1118,8 @@ impl Tree {
                 self.record_hash(leaf, path_hash);
             }
         } else {
-            let resume = path.last().map(|step| {
-                let parent = path
-                    .len()
-                    .checked_sub(2)
-                    .and_then(|prev| path.get(prev))
-                    .map_or(&self.root, |prev| &prev.node);
+            let resume = path.split_last().map(|(step, prefix)| {
+                let parent = prefix.last().map_or(&self.root, |prev| &prev.node);
                 (
                     Arc::clone(parent),
                     step.key,

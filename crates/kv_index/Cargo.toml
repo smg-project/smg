@@ -24,6 +24,7 @@ once_cell = "1.21.4"
 parking_lot = { workspace = true }
 rustc-hash = "2.1.2"
 serde = { version = "1", features = ["derive"] }
+smallvec = "1.15"
 tracing = { workspace = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 

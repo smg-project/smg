@@ -1694,7 +1694,7 @@ fn test_match_and_insert_equiv_deep_overflow_path() {
     let mut extended = trunk.clone();
     extended.extend(branch_page(DEPTH, 2));
     ops.push((extended, "w3"));
-    for boundary in [1usize, 7, 8, 9, 10, 16, 39] {
+    for boundary in [1usize, 7, 8, 15, 16, 17, 18, 39] {
         let mut split = trunk[..boundary * PAGE_SIZE].to_vec();
         split.extend(branch_page(boundary, 3));
         ops.push((split, "w4"));

@@ -26,6 +26,7 @@ const SYSTEM_TOKENS: usize = 512;
 const TURN_TOKENS: usize = 64;
 const SYSTEM_CHARS: usize = 2048;
 const TURN_CHARS: usize = 256;
+const DEEP_CHAIN_LEVELS: usize = 16;
 const THREADS: usize = 8;
 
 fn tenant(i: usize) -> String {
@@ -89,6 +90,38 @@ fn warm_string_tree() -> (Arc<Tree>, Vec<String>, Vec<String>) {
     (tree, tenants, prompts)
 }
 
+fn warm_deep_token_tree() -> (TokenTree, String, Vec<u32>) {
+    let tree = TokenTree::new();
+    let owner = tenant(0);
+    let mut chain = Vec::with_capacity(DEEP_CHAIN_LEVELS * TURN_TOKENS);
+    for level in 0..DEEP_CHAIN_LEVELS {
+        let base = 100_000 + (level as u32) * 1_000;
+        chain.extend(base..base + TURN_TOKENS as u32);
+        let mut fork = chain.clone();
+        let fork_base = 1_000_000 + (level as u32) * 1_000;
+        fork.extend(fork_base..fork_base + TURN_TOKENS as u32);
+        tree.insert_tokens(&fork, &owner);
+    }
+    tree.insert_tokens(&chain, &owner);
+    let _ = tree.match_prefix_with_counts(&chain);
+    (tree, owner, chain)
+}
+
+fn warm_deep_string_tree() -> (Tree, String, String) {
+    let tree = Tree::new();
+    let owner = tenant(0);
+    let mut chain = String::with_capacity(DEEP_CHAIN_LEVELS * TURN_TOKENS);
+    for level in 0..DEEP_CHAIN_LEVELS {
+        let seg = if level % 2 == 0 { "a" } else { "b" }.repeat(TURN_TOKENS);
+        chain.push_str(&seg);
+        let fork = format!("{chain}z");
+        tree.insert_text(&fork, &owner);
+    }
+    tree.insert_text(&chain, &owner);
+    let _ = tree.match_prefix_with_counts(&chain);
+    (tree, owner, chain)
+}
+
 fn by_name(tenants: &[String]) -> HashMap<&str, &str> {
     tenants.iter().map(|t| (t.as_str(), t.as_str())).collect()
 }
@@ -109,6 +142,16 @@ fn bench_token_tree(c: &mut Criterion) {
             let result =
                 tree.match_and_insert_with(prompt, |r| names.get(r.tenant.as_ref()).copied());
             assert!(result.matched_token_count >= SYSTEM_TOKENS);
+            result.matched_token_count
+        });
+    });
+
+    let (deep_tree, deep_owner, deep_chain) = warm_deep_token_tree();
+    group.bench_function("hit_deep", |b| {
+        b.iter(|| {
+            let result =
+                deep_tree.match_and_insert_with(&deep_chain, |_| Some(deep_owner.as_str()));
+            assert_eq!(result.matched_token_count, deep_chain.len());
             result.matched_token_count
         });
     });
@@ -195,6 +238,16 @@ fn bench_string_tree(c: &mut Criterion) {
             let result =
                 tree.match_and_insert_with(prompt, |r| names.get(r.tenant.as_ref()).copied());
             assert!(result.matched_char_count >= SYSTEM_CHARS);
+            result.matched_char_count
+        });
+    });
+
+    let (deep_tree, deep_owner, deep_chain) = warm_deep_string_tree();
+    group.bench_function("hit_deep", |b| {
+        b.iter(|| {
+            let result =
+                deep_tree.match_and_insert_with(&deep_chain, |_| Some(deep_owner.as_str()));
+            assert_eq!(result.matched_char_count, deep_chain.len());
             result.matched_char_count
         });
     });
