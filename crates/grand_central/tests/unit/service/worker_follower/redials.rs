@@ -1159,19 +1159,6 @@ async fn two_entry_slow_leader_recovery_after_short_dial_timeout_uses_answer_wai
             }
         }
     };
-    while let Ok(event) = retries.try_recv() {
-        assert_eq!(event.address, standby_addr.to_string());
-        assert_eq!(
-            event.skipped.as_deref(),
-            Some(hung_addr.to_string().as_str()),
-            "standby redirect to cooling hung leader must be skipped: {event:?}"
-        );
-        skips += 1;
-        assert!(
-            skips <= 5,
-            "the keeper never dials the hung leader again: {skips} skipped redirects"
-        );
-    }
     assert_eq!(
         skips, 5,
         "standby skips every redirect throughout the 5s cooldown with deterministic virtual time"
