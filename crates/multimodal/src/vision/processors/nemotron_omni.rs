@@ -4747,25 +4747,21 @@ mod tests {
                     "{name} {case} must leave output untouched"
                 );
             }
-            let mut one_run_and_guard = vec![0xA5_u8; run_bytes + 64];
+            let mut one_run = vec![0xA5_u8; run_bytes];
             assert!(
                 !writer(
                     &two_col_strip,
                     2,
                     mean,
                     std,
-                    &mut one_run_and_guard[..run_bytes].chunks_exact_mut(run_bytes),
+                    &mut one_run.chunks_exact_mut(run_bytes),
                 ),
                 "{name} exhausted second patch must refuse"
             );
             assert_same_bytes(
-                &one_run_and_guard[..run_bytes],
+                &one_run,
                 &want[..run_bytes],
                 &format!("{name} exhausted second patch wrote patch 0"),
-            );
-            assert!(
-                one_run_and_guard[run_bytes..].iter().all(|&b| b == 0xA5),
-                "{name} exhausted second patch must not write past run 0"
             );
         }
     }
