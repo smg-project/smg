@@ -473,6 +473,14 @@ fn reading_an_interactions_request_through_the_entry_check() {
         r#"{"model":"m","input":"Tell me a short joke."}"#,
     )
     .expect("the body is accepted");
+    let late_esc: &'static str =
+        Box::leak(format!(r#"{{"model":"m","input":"{}\n"}}"#, "a".repeat(4096)).into_boxed_str());
+    entry_check_allocations::<openai_protocol::interactions::InteractionsRequest>(
+        "interactions-4k-late-esc",
+        3,
+        late_esc,
+    )
+    .expect("the 4k late-escape body is accepted");
 }
 
 #[cfg(feature = "axum")]
@@ -506,6 +514,12 @@ fn reading_a_realtime_session_request_through_the_entry_check() {
         r#"{"type":"realtime","model":"m"}"#,
     )
     .expect("the body is accepted");
+    entry_check_allocations::<openai_protocol::realtime_session::RealtimeSessionCreateRequest>(
+        "realtime-session-reversed",
+        3,
+        r#"{"model":"m","type":"realtime"}"#,
+    )
+    .expect("the reversed-order body is accepted");
 }
 
 #[cfg(feature = "axum")]
@@ -555,13 +569,14 @@ fn reading_structured_requests_through_the_entry_check() {
             content: MessageContent::Parts(parts),
             ..
         } if matches!(parts.as_slice(), [ContentPart::Text { .. }, ContentPart::ImageUrl { .. }])
+            && parts.capacity() == parts.len()
     ));
     assert!(matches!(
         &chat_req.messages[1],
         ChatMessage::Assistant {
             tool_calls: Some(calls),
             ..
-        } if calls.len() == 1
+        } if calls.len() == 1 && calls.capacity() == calls.len()
     ));
     assert!(matches!(&chat_req.messages[2], ChatMessage::Tool { .. }));
     assert!(matches!(
@@ -634,8 +649,8 @@ fn reading_structured_requests_through_the_entry_check() {
         } if matches!(parts.as_slice(), [ResponseContentPart::InputText { .. }])
     ));
 
-    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
-    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
+    assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 16);
+    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 22);
     assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 27);
 }
 
@@ -1615,5 +1630,35 @@ fn reading_multiturn_escaped_and_tool_round_chat_requests() {
         ln11_calls,
         p11_calls + 1,
         "only the trailing name field should add an allocation (plain={p11_calls}/{p11_bytes}B vs late_name={ln11_calls}/{ln11_bytes}B)"
+    );
+
+    let tc_then_reasoning = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"k\":\"v\"}"}}],"reasoning_content":"step 1\nstep 2"}]}"#;
+    let reasoning_then_tc = r#"{"model":"m","messages":[{"role":"system","content":"sys"},{"role":"assistant","content":null,"reasoning_content":"step 1\nstep 2","tool_calls":[{"id":"c1","type":"function","function":{"name":"f1","arguments":"{\"k\":\"v\"}"}}]}]}"#;
+    let (_, tc_r_calls, tc_r_bytes) = read_through_entry_check::<ChatCompletionRequest>(
+        "chat-tc-then-reasoning",
+        tc_then_reasoning,
+    )
+    .expect("tool_calls then reasoning_content accepted");
+    let (_, r_tc_calls, r_tc_bytes) = read_through_entry_check::<ChatCompletionRequest>(
+        "chat-reasoning-then-tc",
+        reasoning_then_tc,
+    )
+    .expect("reasoning_content then tool_calls accepted");
+    assert_eq!(
+        tc_r_calls, r_tc_calls,
+        "tool_calls before reasoning_content must not parse tool_calls twice (tc_first={tc_r_calls}/{tc_r_bytes}B vs reasoning_first={r_tc_calls}/{r_tc_bytes}B)"
+    );
+
+    let img_ext_first = r#"{"model":"m","messages":[{"role":"user","content":[{"extra":1,"type":"image_url","image_url":{"url":"https://example.com/a.jpg","detail":"high"}}]}]}"#;
+    let img_ext_last = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.jpg","detail":"high"},"extra":1}]}]}"#;
+    let (_, ext_f_calls, ext_f_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-img-ext-first", img_ext_first)
+            .expect("image_url with leading extension accepted");
+    let (_, ext_l_calls, ext_l_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-img-ext-last", img_ext_last)
+            .expect("image_url with trailing extension accepted");
+    assert_eq!(
+        ext_l_calls, ext_f_calls,
+        "trailing extension on image_url must not allocate URL twice (ext_last={ext_l_calls}/{ext_l_bytes}B vs ext_first={ext_f_calls}/{ext_f_bytes}B)"
     );
 }
