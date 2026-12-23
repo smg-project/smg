@@ -238,6 +238,7 @@ pub(crate) fn issue_pair(
         tokens,
         prefill_row,
         held_tokens,
+        named: named_profile,
     } = booked;
     let named = decision.pick().and_then(|pick| {
         let first = pick.targets.first()?;
@@ -311,7 +312,7 @@ pub(crate) fn issue_pair(
                 let present = || objects.lists_rank(target.id, target.dp_rank);
                 if booked {
                     let key = (lease.generation, Key::Lease(lease.id.0));
-                    stages.decode_issued_booked(lease, &target, present, (key, false));
+                    stages.decode_issued_booked(lease, &target, present, key);
                     decode_taken(front, lease);
                 } else {
                     stages.decode_issued(lease, &target, present);
@@ -325,6 +326,7 @@ pub(crate) fn issue_pair(
         chosen.decode_placing.under_canary(),
         prefill_row,
         held_tokens,
+        named_profile,
     );
     let filed = both.and_then(|()| store.issue_decided_pair(record, side, words, told));
     if filed.is_err() && keeps() {
@@ -408,7 +410,7 @@ pub(crate) fn issue_decode(
             let counts = world.spec().engine();
             let key = (issued.generation, Key::Lease(issued.id.0));
             let present = || objects.lists_rank(target.id, target.dp_rank);
-            counts.decode_issued_booked(&issued, &target, present, (key, false));
+            counts.decode_issued_booked(&issued, &target, present, key);
         }
         let Some(engine) = issuing(world, lease) else {
             return;

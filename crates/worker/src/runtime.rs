@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::Notify;
 
@@ -146,11 +146,12 @@ pub(crate) struct LivenessGuard<'a> {
 }
 
 use crate::{
-    identity::basic::{BasicWorker, Worker, WorkerRoutingKeyLoad},
+    identity::basic::{BasicWorker, Worker, WorkerLivenessGuard, WorkerRoutingKeyLoad},
     kv_events::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
+    load::state::decode_member_tag,
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -178,6 +179,12 @@ impl StallReason {
         }
     }
 }
+
+const STALL_REASON_MASK: u8 = 0x7f;
+/// An uncommitted `Unreachable` in `stall`, set only inside `note_contact_failure` (under
+/// `unreachable_since_ms` and `publish_lock`). `stall_reason()` masks it; a contact path tests it
+/// after moving the epoch, then waits on `liveness_lock` for that failure to commit or roll back.
+const STALL_PROVISIONAL_UNREACHABLE_BIT: u8 = 0x80;
 
 /// A worker's health, breaker, load, overload and stall facts, read together for one routing
 /// decision.
@@ -245,6 +252,8 @@ const _: () = assert!(matches!(
 const PENDING_CODE: u8 = 2;
 const DRAINING_CODE: u8 = 5;
 const OVERLOADED_CODE: u8 = 6;
+const UNREACHABLE_CODE: u8 = 7;
+const WEDGED_CODE: u8 = 8;
 const _: () = {
     let s = ROUTING_STATE_SERIES;
     assert!(matches!(
@@ -259,6 +268,8 @@ const _: () = {
         s[OVERLOADED_CODE as usize - 1].1.as_bytes(),
         b"overloaded"
     ));
+    assert!(matches!(s[6].1.as_bytes(), b"unreachable"));
+    assert!(matches!(s[7].1.as_bytes(), b"wedged"));
 };
 
 /// Set by a retired instance when a fact it still writes moves; a stale code answers no routing
@@ -282,6 +293,22 @@ pub enum PublishedRouting {
     Other = 3,
 }
 
+const SUMMARY_BUCKETS: usize = 6;
+const AVAILABLE_BUCKET: usize = classify_summary_bucket(AVAILABLE_CODE) as usize;
+
+#[inline]
+const fn classify_summary_bucket(code: u8) -> u8 {
+    match code {
+        AVAILABLE_CODE => 0,
+        OVERLOADED_CODE => 1,
+        c if c & STALE_BIT != 0 => 5,
+        c if matches!(c & SERIES_MASK, PENDING_CODE..=DRAINING_CODE) => 2,
+        c if c == (OVERLOADED_CODE | BREAKER_OPEN_BIT) => 3,
+        UNREACHABLE_CODE | WEDGED_CODE => 4,
+        _ => 5,
+    }
+}
+
 #[inline]
 const fn classify_published_state(code: u8) -> PublishedRouting {
     match code {
@@ -301,14 +328,20 @@ const fn classify_published_state(code: u8) -> PublishedRouting {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PoolRoutingSnapshot {
     len: usize,
-    counts: [usize; 4],
+    counts: [usize; SUMMARY_BUCKETS],
 }
 
 impl PoolRoutingSnapshot {
     /// Number of pool members in `state` at the snapshot instant.
     #[inline]
     pub const fn count(self, state: PublishedRouting) -> usize {
-        self.counts[state as usize]
+        let [avail, over, not_ready, over_open, stalled, other] = self.counts;
+        match state {
+            PublishedRouting::Available => avail,
+            PublishedRouting::Overloaded => over,
+            PublishedRouting::Unavailable => not_ready + over_open,
+            PublishedRouting::Other => stalled + other,
+        }
     }
 
     /// Whether every member is [`PublishedRouting::Available`] (true if empty).
@@ -323,6 +356,16 @@ impl PoolRoutingSnapshot {
         self.count(PublishedRouting::Available) > 0
     }
 
+    /// Definite O(1) availability verdict, or `None` when an open-breaker or stale member needs a live check.
+    #[inline]
+    pub const fn has_available(self) -> Option<bool> {
+        match self.counts {
+            [avail, ..] if avail != 0 => Some(true),
+            [.., 0] => Some(false),
+            _ => None,
+        }
+    }
+
     /// `Unavailable` members are allowed because health and breaker filters exclude them before
     /// overload checks.
     #[inline]
@@ -331,32 +374,108 @@ impl PoolRoutingSnapshot {
             && self.count(PublishedRouting::Available) == 0
             && self.count(PublishedRouting::Other) == 0
     }
+
+    /// Definite O(1) verdict for `selection_overloaded`, or `None` when an open-breaker or stale member needs a live check.
+    #[inline]
+    pub const fn selection_overloaded(self, saturated_by_policy: bool) -> Option<bool> {
+        let [avail, over, _, over_open, stalled, other] = self.counts;
+        if self.len == 0 {
+            return Some(false);
+        }
+        match saturated_by_policy {
+            true if avail | over | stalled != 0 => Some(true),
+            true if over_open | other == 0 => Some(false),
+            false if avail | stalled != 0 => Some(false),
+            false if over != 0 && other == 0 => Some(true),
+            false if over | over_open | other == 0 => Some(false),
+            _ => None,
+        }
+    }
 }
 
-/// Low 20 bits of `seq` count in-flight writers; high 44 bits hold the epoch.
+/// Low 19 bits of `seq` count in-flight writers, bit 19 is `INVALIDATED_BIT`, and the high 44 bits
+/// hold the epoch.
 const IN_FLIGHT_BITS: u32 = 20;
+const INVALIDATED_BIT: u64 = 1u64 << (IN_FLIGHT_BITS - 1);
 const IN_FLIGHT_MASK: u64 = (1u64 << IN_FLIGHT_BITS) - 1;
 const EPOCH_STEP: u64 = 1u64 << IN_FLIGHT_BITS;
+
+/// Order-independent membership signature over a published pool's worker handle incarnations,
+/// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeMembers {
+    count: u32,
+    xor: u64,
+    sum: u64,
+}
+
+impl DecodeMembers {
+    /// Add one worker handle's incarnation tag without reading worker fields or taking any lock.
+    #[inline]
+    pub fn add_worker(&mut self, worker: &dyn Worker) {
+        let tag = decode_member_tag(worker);
+        self.count = self.count.saturating_add(1);
+        self.xor ^= tag;
+        self.sum = self.sum.wrapping_add(tag);
+    }
+
+    /// Compute the membership signature from worker handle addresses without reading worker fields
+    /// or taking any lock.
+    #[must_use]
+    pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Self {
+        let mut members = Self::default();
+        for worker in workers {
+            members.add_worker(worker.as_ref());
+        }
+        if usize::try_from(members.count).ok() != Some(workers.len()) {
+            members.count = 0;
+        }
+        members
+    }
+
+    /// Member count, XOR, and wrapping sum of handle incarnation tags.
+    #[inline]
+    pub const fn parts(self) -> (u32, u64, u64) {
+        (self.count, self.xor, self.sum)
+    }
+
+    /// Number of pool members captured in this signature.
+    #[inline]
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+}
 
 /// Writers run three passes, each over every live summary attached to the runtime: add
 /// `EPOCH_STEP + 1` to `seq` (then one fence(Release) and the store of `published_state`);
 /// decrement `counts[before]` before incrementing `counts[after]`; decrement `seq`.
+/// `RoutingMutationGuard` adds `EPOCH_STEP + 1` before storing any fact and subtracts `1` after
+/// publication (`mark_pending` applies active guards to summaries attaching mid-mutation).
 #[derive(Debug)]
 pub struct PoolRoutingSummary {
     len: usize,
-    counts: [AtomicUsize; 4],
+    counts: [AtomicUsize; SUMMARY_BUCKETS],
     seq: AtomicU64,
     pending_init: AtomicUsize,
+    decode_members: DecodeMembers,
 }
 
 impl PoolRoutingSummary {
-    fn new_empty(len: usize) -> Arc<Self> {
+    fn new_empty(len: usize, decode_members: DecodeMembers) -> Arc<Self> {
         Arc::new(Self {
             len,
             counts: std::array::from_fn(|_| AtomicUsize::new(0)),
             seq: AtomicU64::new(if len == 0 { 0 } else { EPOCH_STEP + 1 }),
             pending_init: AtomicUsize::new(usize::from(len != 0)),
+            decode_members,
         })
+    }
+
+    /// Precomputed membership signature over the worker handle incarnations in this published pool,
+    /// passed to [`crate::load::state::LoadSnapshot::decode_active_kv_mean_for_pool`].
+    #[inline]
+    pub const fn decode_members(&self) -> DecodeMembers {
+        self.decode_members
     }
 
     fn complete_init_step(&self) {
@@ -365,7 +484,7 @@ impl PoolRoutingSummary {
         }
     }
 
-    fn finish_initial(&self, initial: [usize; 4]) {
+    fn finish_initial(&self, initial: [usize; SUMMARY_BUCKETS]) {
         if self.len == 0 {
             return;
         }
@@ -378,8 +497,8 @@ impl PoolRoutingSummary {
     /// A runtime whose summaries lock is held attaches when the holder unlocks; until then
     /// [`Self::try_snapshot`] returns `None`.
     pub fn from_runtimes(runtimes: &[Arc<WorkerRuntime>]) -> Arc<Self> {
-        let summary = Self::new_empty(runtimes.len());
-        let mut initial = [0usize; 4];
+        let summary = Self::new_empty(runtimes.len(), DecodeMembers::default());
+        let mut initial = [0usize; SUMMARY_BUCKETS];
         for rt in runtimes {
             if let Some(state) = rt.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
@@ -389,23 +508,28 @@ impl PoolRoutingSummary {
         summary
     }
 
-    /// Returns `None` for empty lists or lists containing any custom `Worker`; while a runtime's
-    /// summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
+    /// Returns `None` for empty lists or lists containing a custom or superseded `Worker`; while a
+    /// runtime's summaries lock is held, `try_snapshot` returns `None` until the holder unlocks.
     pub fn from_workers(workers: &[Arc<dyn Worker>]) -> Option<Arc<Self>> {
         fn basic_of(worker: &Arc<dyn Worker>) -> Option<&BasicWorker> {
             let object: &dyn Any = &**worker;
-            object.downcast_ref::<BasicWorker>()
+            object
+                .downcast_ref::<BasicWorker>()
+                .filter(|b| !b.superseded.load(Ordering::Acquire))
         }
         if workers.is_empty() || !workers.iter().all(|w| basic_of(w).is_some()) {
             return None;
         }
-        let summary = Self::new_empty(workers.len());
-        let mut initial = [0usize; 4];
+        let summary = Self::new_empty(workers.len(), DecodeMembers::from_workers(workers));
+        let mut initial = [0usize; SUMMARY_BUCKETS];
         for worker in workers {
             let runtime = basic_of(worker)?.runtime.load();
             if let Some(state) = runtime.attach_routing_summary(&summary) {
                 initial[state as usize] += 1;
             }
+        }
+        if !workers.iter().all(|w| basic_of(w).is_some()) {
+            return None;
         }
         summary.finish_initial(initial);
         Some(summary)
@@ -438,11 +562,30 @@ impl PoolRoutingSummary {
         self.len == 0
     }
 
+    /// True when every member of each pool is [`PublishedRouting::Available`] at one quiescent instant.
+    #[inline]
+    pub fn all_available_in<const N: usize>(pools: [&Self; N]) -> bool {
+        let mut seqs = [0u64; N];
+        for i in 0..N {
+            let seq = pools[i].seq.load(Ordering::Acquire);
+            if seq & IN_FLIGHT_MASK != 0 {
+                return false;
+            }
+            let avail = pools[i].counts[AVAILABLE_BUCKET].load(Ordering::Relaxed);
+            summary_hook(i as u8);
+            if avail != pools[i].len {
+                return false;
+            }
+            seqs[i] = seq;
+        }
+        fence(Ordering::Acquire);
+        (0..N).all(|i| pools[i].seq.load(Ordering::Relaxed) == seqs[i])
+    }
+
     /// Returns `false` if initialization or a writer is in flight or raced.
     #[inline]
     pub fn all_available(&self) -> bool {
-        self.try_snapshot()
-            .is_some_and(PoolRoutingSnapshot::all_available)
+        Self::all_available_in([self])
     }
 
     /// Loads each `seq` (Acquire, rejecting in-flight) and the counts before `fence(Acquire)`, then
@@ -507,12 +650,20 @@ impl PoolRoutingSummary {
 
 #[derive(Debug, Default)]
 struct RoutingSummaries {
+    pending_mutations: u64,
     inline: [Option<(Weak<PoolRoutingSummary>, usize)>; 4],
     overflow: Vec<(Weak<PoolRoutingSummary>, usize)>,
     published_ready: Option<bool>,
 }
 
 impl RoutingSummaries {
+    fn mark_pending(&self, s: &PoolRoutingSummary) {
+        if self.pending_mutations != 0 {
+            s.seq
+                .fetch_add(EPOCH_STEP + self.pending_mutations, Ordering::Relaxed);
+        }
+    }
+
     fn push(&mut self, summary: &Arc<PoolRoutingSummary>) -> Option<Weak<PoolRoutingSummary>> {
         let ptr = Arc::as_ptr(summary);
         let mut free = None;
@@ -530,6 +681,7 @@ impl RoutingSummaries {
         if !self.overflow.is_empty() {
             return self.push_with_overflow(summary, free);
         }
+        self.mark_pending(summary);
         let entry = (Arc::downgrade(summary), 1);
         if let Some(i) = free {
             return self.inline[i].replace(entry).map(|(old, _)| old);
@@ -554,10 +706,12 @@ impl RoutingSummaries {
             *wt += 1;
             None
         } else if let Some(i) = free {
+            self.mark_pending(summary);
             self.inline[i]
                 .replace((Arc::downgrade(summary), 1))
                 .map(|(old, _)| old)
         } else {
+            self.mark_pending(summary);
             self.overflow.retain(|(w, _)| w.strong_count() > 0);
             self.overflow.push((Arc::downgrade(summary), 1));
             return None;
@@ -573,12 +727,7 @@ impl RoutingSummaries {
         replaced
     }
 
-    fn notify(
-        &mut self,
-        before: PublishedRouting,
-        after: PublishedRouting,
-        publish: impl FnOnce(),
-    ) {
+    fn notify(&mut self, before: u8, after: u8, publish: impl FnOnce()) {
         let mut inline = [const { None }; 4];
         let mut n = 0;
         for slot in &mut self.inline {
@@ -657,7 +806,7 @@ std::thread_local! {
 }
 
 #[inline(always)]
-fn summary_hook(_point: u8) {
+pub(crate) fn summary_hook(_point: u8) {
     #[cfg(test)]
     if let Some(f) = SUMMARY_HOOK.get() {
         f(_point);
@@ -686,8 +835,9 @@ struct PublishedWord(AtomicU64);
 
 static PUBLISHED_WORD: PublishedWord = PublishedWord(AtomicU64::new(1));
 
-/// A caller that reads it, checks workers' published availability, and reads the same value again
-/// knows no published state changed in between.
+/// A caller that reads it before a check and reads the same value again knows no worker's
+/// published routing state changed in between. For pool-level availability without a
+/// process-wide word load, use [`PoolRoutingSummary`].
 #[inline]
 pub fn published_word() -> u64 {
     PUBLISHED_WORD.0.load(Ordering::Acquire)
@@ -751,6 +901,19 @@ impl LoadTimeline {
             .all(|&(_, load)| load == baseline)
             .then_some(baseline)
     }
+
+    /// `None` if `earliest` predates retained history; otherwise the count at `at`.
+    fn load_at_if_retained(&self, earliest: Instant, at: Instant) -> Option<usize> {
+        if self
+            .entries
+            .front()
+            .is_none_or(|&(first, _)| first > earliest)
+        {
+            return None;
+        }
+        let idx = self.entries.partition_point(|&(t, _)| t <= at);
+        idx.checked_sub(1).map(|i| self.entries[i].1)
+    }
 }
 
 /// Shared mutable worker state preserved across same-URL replacements.
@@ -775,7 +938,8 @@ pub struct WorkerRuntime {
     revision: AtomicU64,
     drained_at: AtomicU64,
     overloaded: AtomicBool,
-    /// Liveness veto, a [`StallReason`] as `u8` (0 = none).
+    /// Liveness veto: low 7 bits hold a [`StallReason`] (0 = none); high bit is the private
+    /// `STALL_PROVISIONAL_UNREACHABLE_BIT` (masked by `stall_reason()`).
     stall: AtomicU8,
     /// Serializes liveness's moves of `stall` and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
@@ -794,22 +958,19 @@ pub struct WorkerRuntime {
     pending_summaries: ArcSwapOption<PendingSummary>,
     /// In [`super::health::liveness::now_ms`] milliseconds.
     last_contact_ms: AtomicU64,
-    last_token_ms: AtomicU64,
+    last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
-    transport_failed: AtomicBool,
+    contact_state: AtomicU64,
+    unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     engine_stalled: AtomicBool,
-    last_load_sample: AtomicUsize,
     contact_wake: Arc<Notify>,
     admitted_at_ms: AtomicU64,
     warmup_base_admitted_ms: AtomicU64,
     warmup_base_blocks: AtomicUsize,
     divert_until_ms: AtomicU64,
-    /// Zero while idle; the wedged rule's no-progress clock starts here, not at registration or the
-    /// last token before an idle spell.
-    busy_since_ms: AtomicU64,
-    tracked_in_flight: AtomicUsize,
-    producing_streams: AtomicUsize,
+    /// Per-engine streaming activity counters and busy clock.
+    activity: ArcSwap<EngineActivity>,
     /// One lock for the whole book: a request's end racing another's start would otherwise lose
     /// the busy interval.
     prefill: Mutex<PrefillBook>,
@@ -822,6 +983,104 @@ pub struct WorkerRuntime {
     readiness_observers: ArcSwapOption<Box<[ReadinessObserverEntry]>>,
     readiness_observers_write: Mutex<()>,
     kv_events: OnceLock<Box<KvEventStats>>,
+    pub(crate) liveness_guard: ArcSwapOption<WorkerLivenessGuard>,
+}
+
+/// Per-engine streaming activity and busy-clock state, shared across same-engine replacements and
+/// replaced when a worker moves to a different engine identity.
+#[derive(Debug)]
+pub struct EngineActivity {
+    last_token_ms: AtomicU64,
+    busy_since_ms: AtomicU64,
+    active_requests: AtomicUsize,
+    tracked_in_flight: AtomicUsize,
+    producing_streams: AtomicUsize,
+    last_load_sample: AtomicUsize,
+}
+
+impl EngineActivity {
+    pub(crate) fn new(now_ms: u64) -> Self {
+        Self {
+            last_token_ms: AtomicU64::new(now_ms),
+            busy_since_ms: AtomicU64::new(0),
+            active_requests: AtomicUsize::new(0),
+            tracked_in_flight: AtomicUsize::new(0),
+            producing_streams: AtomicUsize::new(0),
+            last_load_sample: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn note_tracked_started(&self) {
+        self.note_tracked_started_at(super::health::liveness::now_ms());
+    }
+
+    pub fn note_tracked_started_at(&self, now_ms: u64) {
+        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.busy_since_ms.store(now_ms.max(1), Ordering::Relaxed);
+        }
+    }
+
+    pub fn note_tracked_ended(&self) {
+        let _ =
+            self.tracked_in_flight
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |tracked| {
+                    Some(tracked.saturating_sub(1))
+                });
+    }
+
+    pub fn note_output_started(&self) {
+        self.producing_streams.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_output_ended(&self) {
+        let _ = self
+            .producing_streams
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+
+    pub fn output_silence(&self) -> Option<Duration> {
+        (self.producing_streams.load(Ordering::Relaxed) > 0)
+            .then(|| WorkerRuntime::age_of(self.last_token_ms.load(Ordering::Relaxed)))
+    }
+
+    pub fn note_engine_progress_at(&self, now: u64) {
+        if self.last_token_ms.load(Ordering::Relaxed) < now {
+            self.last_token_ms.fetch_max(now, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn tracked_load(&self) -> usize {
+        self.tracked_in_flight.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn progress_reference_ms(&self) -> u64 {
+        self.last_token_ms
+            .load(Ordering::Relaxed)
+            .max(self.busy_since_ms.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn token_progress_age(&self) -> Duration {
+        WorkerRuntime::age_of(self.progress_reference_ms())
+    }
+
+    pub(crate) fn note_request_started(&self) {
+        if self.active_requests.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.busy_since_ms
+                .store(super::health::liveness::now_ms().max(1), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn note_request_ended(&self) {
+        if self
+            .active_requests
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            self.busy_since_ms.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Low on purpose: a higher prior can call a cold engine wedged on a burst of long prompts before
@@ -831,6 +1090,26 @@ pub(crate) const COLD_PREFILL_TOKENS_PER_SEC: u64 = 10_000;
 const PREFILL_WINDOW_MS: u64 = 1_000;
 
 const PREFILL_AVERAGE_SPAN_MS: u64 = 30_000;
+
+const TRANSPORT_FAILED_BIT: u64 = 1;
+const FAILURE_QUEUED_BIT: u64 = 1 << 1;
+const FAILURE_BITS: u64 = TRANSPORT_FAILED_BIT | FAILURE_QUEUED_BIT;
+const FAILURE_SEQ_SHIFT: u32 = 2;
+const FAILURE_SEQ_BITS: u32 = 31;
+const FAILURE_SEQ_STEP: u64 = 1 << FAILURE_SEQ_SHIFT;
+const FAILURE_SEQ_MASK: u64 = ((1u64 << FAILURE_SEQ_BITS) - 1) << FAILURE_SEQ_SHIFT;
+const CONTACT_EPOCH_SHIFT: u32 = FAILURE_SEQ_SHIFT + FAILURE_SEQ_BITS;
+const CONTACT_EPOCH_STEP: u64 = 1u64 << CONTACT_EPOCH_SHIFT;
+const CONTACT_EPOCH_MASK: u64 = !((1u64 << CONTACT_EPOCH_SHIFT) - 1);
+
+fn bump_failure_seq(cur: u64) -> u64 {
+    let next = (cur & FAILURE_SEQ_MASK).wrapping_add(FAILURE_SEQ_STEP) & FAILURE_SEQ_MASK;
+    (cur & !FAILURE_SEQ_MASK) | next
+}
+
+fn advance_epoch_word(cur: u64) -> u64 {
+    (cur & CONTACT_EPOCH_MASK).wrapping_add(CONTACT_EPOCH_STEP) | (cur & FAILURE_SEQ_MASK)
+}
 
 /// Only streaming prompts are timed; a non-streaming prompt counts in the backlog but opens no busy
 /// interval and makes no sample.
@@ -1154,20 +1433,18 @@ impl WorkerRuntime {
             }),
             pending_summaries: ArcSwapOption::empty(),
             last_contact_ms: AtomicU64::new(super::health::liveness::now_ms()),
-            last_token_ms: AtomicU64::new(super::health::liveness::now_ms()),
+            last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
-            transport_failed: AtomicBool::new(false),
+            contact_state: AtomicU64::new(0),
+            unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             engine_stalled: AtomicBool::new(false),
-            last_load_sample: AtomicUsize::new(0),
             contact_wake: Arc::new(Notify::new()),
             admitted_at_ms: AtomicU64::new(super::health::liveness::now_ms()),
             warmup_base_admitted_ms: AtomicU64::new(u64::MAX),
             warmup_base_blocks: AtomicUsize::new(0),
             divert_until_ms: AtomicU64::new(0),
-            busy_since_ms: AtomicU64::new(0),
-            tracked_in_flight: AtomicUsize::new(0),
-            producing_streams: AtomicUsize::new(0),
+            activity: ArcSwap::from_pointee(EngineActivity::new(super::health::liveness::now_ms())),
             prefill: Mutex::new(PrefillBook::default()),
             has_load_observers: AtomicBool::new(false),
             load_observers: ArcSwapOption::empty(),
@@ -1178,6 +1455,7 @@ impl WorkerRuntime {
             readiness_observers: ArcSwapOption::empty(),
             readiness_observers_write: Mutex::new(()),
             kv_events: OnceLock::new(),
+            liveness_guard: ArcSwapOption::empty(),
         }
     }
 
@@ -1216,22 +1494,135 @@ impl WorkerRuntime {
         indexed - base
     }
 
+    pub fn engine_activity(&self) -> Arc<EngineActivity> {
+        self.activity.load_full()
+    }
+
+    pub(crate) fn replace_activity(&self, activity: Arc<EngineActivity>) {
+        if activity.tracked_in_flight.load(Ordering::Relaxed) == 0
+            && activity.active_requests.load(Ordering::Relaxed) == 0
+        {
+            activity
+                .last_token_ms
+                .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+        }
+        self.activity.store(activity);
+    }
+
     pub fn note_transport_failure(&self) {
-        self.transport_failed.store(true, Ordering::Relaxed);
+        let _g = self.unreachable_since_ms.lock();
+        self.contact_state
+            .update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                bump_failure_seq(cur) | TRANSPORT_FAILED_BIT
+            });
+    }
+
+    pub(crate) fn contact_failure_seq(&self) -> u64 {
+        self.contact_state.load(Ordering::Acquire) & FAILURE_SEQ_MASK
+    }
+
+    pub(crate) fn queue_contact_failure(&self) -> u64 {
+        self.contact_state
+            .update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                bump_failure_seq(cur) | FAILURE_QUEUED_BIT
+            })
+            & CONTACT_EPOCH_MASK
+    }
+
+    pub(crate) fn note_contact_failure(
+        &self,
+        stall: Duration,
+        observed_epoch: u64,
+    ) -> Option<Option<StallReason>> {
+        let mut since = self.unreachable_since_ms.lock();
+        if self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & CONTACT_EPOCH_MASK) == observed_epoch)
+                    .then_some((cur & !FAILURE_QUEUED_BIT) | TRANSPORT_FAILED_BIT)
+            })
+            .is_err()
+        {
+            return None;
+        }
+        let prev = self.stall_reason();
+        if prev == Some(StallReason::Unreachable) {
+            *since = super::health::liveness::now_ms();
+            return None;
+        }
+        if self.contact_age() < stall {
+            return None;
+        }
+        // Hold `publish_lock` across the provisional check and commit while keeping the provisional
+        // bit private from lock-free `stall_reason()` readers.
+        let _publish = self.publish_lock.lock();
+        let prev_raw = prev.map_or(0, |r| r as u8);
+        self.stall.store(
+            prev_raw | STALL_PROVISIONAL_UNREACHABLE_BIT,
+            Ordering::Release,
+        );
+        fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeEpochCheck);
+        if self.contact_state.load(Ordering::Acquire) & CONTACT_EPOCH_MASK != observed_epoch {
+            self.stall.store(prev_raw, Ordering::Release);
+            return None;
+        }
+        #[cfg(test)]
+        tests::fire_provisional_stall_hook(tests::ProvisionalStallPoint::BeforeCommit);
+        self.set_stall_locked(&mut since, Some(StallReason::Unreachable));
+        Some(prev)
+    }
+
+    pub(crate) fn try_release_unreachable_trial(&self, trial: Duration) -> bool {
+        let mut since = self.unreachable_since_ms.lock();
+        if trial.is_zero()
+            || self.stall_reason() != Some(StallReason::Unreachable)
+            || Self::age_of(*since) < trial
+        {
+            return false;
+        }
+        self.contact_state
+            .fetch_and(!TRANSPORT_FAILED_BIT, Ordering::Release);
+        self.set_stall_locked(&mut since, None)
     }
 
     pub fn transport_failure_pending(&self) -> bool {
-        self.transport_failed.load(Ordering::Relaxed)
+        self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
+    }
+
+    pub(crate) fn contact_failure_active(&self) -> bool {
+        self.contact_state.load(Ordering::Acquire) & FAILURE_BITS != 0
     }
 
     pub fn stall_reason(&self) -> Option<StallReason> {
-        StallReason::from_u8(self.stall.load(Ordering::Acquire))
+        StallReason::from_u8(self.stall.load(Ordering::Acquire) & STALL_REASON_MASK)
+    }
+
+    pub(crate) fn unreachable_or_provisional(&self) -> bool {
+        let raw = self.stall.load(Ordering::Acquire);
+        raw & STALL_PROVISIONAL_UNREACHABLE_BIT != 0
+            || StallReason::from_u8(raw & STALL_REASON_MASK) == Some(StallReason::Unreachable)
+    }
+
+    pub(crate) fn has_stall_or_provisional(&self) -> bool {
+        self.stall.load(Ordering::Acquire) != 0
+    }
+
+    fn set_stall_locked(&self, since: &mut u64, reason: Option<StallReason>) -> bool {
+        let next = reason.map_or(0, |r| r as u8);
+        if self.stall.swap(next, Ordering::AcqRel) & STALL_REASON_MASK == next {
+            return false;
+        }
+        *since = (reason == Some(StallReason::Unreachable))
+            .then(super::health::liveness::now_ms)
+            .unwrap_or(u64::MAX);
+        true
     }
 
     /// Set or clear the veto; `true` when it changed.
     pub fn set_stall(&self, reason: Option<StallReason>) -> bool {
-        let next = reason.map_or(0, |reason| reason as u8);
-        self.stall.swap(next, Ordering::AcqRel) != next
+        self.set_stall_locked(&mut self.unreachable_since_ms.lock(), reason)
     }
 
     /// Returns `true` when no signal was waiting, which is when the caller sends one.
@@ -1318,7 +1709,7 @@ impl WorkerRuntime {
         let Some(mut node) = self.pending_summaries.swap(None) else {
             return;
         };
-        let state = classify_published_state(self.published_state.load(Ordering::Relaxed));
+        let state = classify_summary_bucket(self.published_state.load(Ordering::Relaxed));
         loop {
             if let Some(summary) = node.observer.upgrade() {
                 let _ = summaries.push(&summary);
@@ -1349,16 +1740,13 @@ impl WorkerRuntime {
         }
     }
 
-    fn attach_routing_summary(
-        &self,
-        summary: &Arc<PoolRoutingSummary>,
-    ) -> Option<PublishedRouting> {
+    fn attach_routing_summary(&self, summary: &Arc<PoolRoutingSummary>) -> Option<u8> {
         if let Some(mut guard) = self.routing_summaries.try_lock() {
             let replaced = guard.push(summary);
             let code = self.published_state.load(Ordering::Relaxed);
             self.unlock_and_drain(guard);
             drop(replaced);
-            return Some(classify_published_state(code));
+            return Some(classify_summary_bucket(code));
         }
         self.attach_routing_summary_deferred(summary);
         None
@@ -1404,8 +1792,8 @@ impl WorkerRuntime {
             summaries.published_ready = None;
         }
         let (before, after) = (
-            classify_published_state(previous),
-            classify_published_state(code),
+            classify_summary_bucket(previous),
+            classify_summary_bucket(code),
         );
         let store = || self.published_state.store(code, Ordering::Release);
         if before == after {
@@ -1522,8 +1910,7 @@ impl WorkerRuntime {
     /// [`published_word`] after the code is written and notifies when the publish guard drops.
     pub fn swap_published_state(&self, code: u8) -> u8 {
         let ready = (code & STALE_BIT == 0).then(|| {
-            matches!(code, AVAILABLE_CODE | OVERLOADED_CODE)
-                && self.stall.load(Ordering::Acquire) == 0
+            matches!(code, AVAILABLE_CODE | OVERLOADED_CODE) && self.stall_reason().is_none()
         });
         let (prev, notify) =
             self.update_published_state_raw(|p| (p != code).then_some(code), ready);
@@ -1558,11 +1945,41 @@ impl WorkerRuntime {
         LivenessGuard { _guard, _defer }
     }
 
+    fn advance_contact_epoch(&self) {
+        self.contact_state
+            .update(Ordering::AcqRel, Ordering::Relaxed, advance_epoch_word);
+        fence(Ordering::SeqCst);
+    }
+
     pub fn note_contact(&self) {
         self.last_contact_ms
-            .store(super::health::liveness::now_ms(), Ordering::Relaxed);
-        self.transport_failed.store(false, Ordering::Relaxed);
+            .fetch_max(super::health::liveness::now_ms(), Ordering::Release);
+        self.advance_contact_epoch();
         self.contact_wake.notify_one();
+    }
+
+    pub(crate) fn note_contact_if_failure_seq(
+        &self,
+        expected_failure_seq: u64,
+        contact_ms: u64,
+    ) -> bool {
+        self.last_contact_ms
+            .fetch_max(contact_ms, Ordering::Release);
+        let expected = expected_failure_seq & FAILURE_SEQ_MASK;
+        if self
+            .contact_state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                ((cur & FAILURE_SEQ_MASK) == expected).then_some(advance_epoch_word(cur))
+            })
+            .is_err()
+        {
+            return false;
+        }
+        fence(Ordering::SeqCst);
+        #[cfg(test)]
+        tests::fire_probe_epoch_hook();
+        self.contact_wake.notify_one();
+        true
     }
 
     pub fn note_token_progress(&self) {
@@ -1571,17 +1988,27 @@ impl WorkerRuntime {
 
     /// [`Self::note_token_progress`] at `now` on the gateway clock.
     pub fn note_token_progress_at(&self, now: u64) {
-        // A token within the stamped millisecond returns after one load; otherwise per-token stores
-        // and the notifier would bounce cache lines between cores.
-        if self.last_token_ms.load(Ordering::Relaxed) == now
-            && !self.transport_failed.load(Ordering::Relaxed)
+        self.activity.load().note_engine_progress_at(now);
+        self.note_token_contact_at(now);
+    }
+
+    /// Record primary-transport contact at `now` on the gateway clock without touching engine
+    /// activity; returns after loads alone within the stamped millisecond when no failure flags are
+    /// set.
+    pub(crate) fn note_token_contact_at(&self, now: u64) {
+        if self.last_contact_ms.load(Ordering::Relaxed) >= now
+            && self.contact_state.load(Ordering::Acquire) & FAILURE_BITS == 0
         {
             return;
         }
-        self.last_token_ms.store(now, Ordering::Relaxed);
-        self.last_contact_ms.store(now, Ordering::Relaxed);
-        self.transport_failed.store(false, Ordering::Relaxed);
+        self.last_contact_ms.fetch_max(now, Ordering::Release);
+        self.advance_contact_epoch();
         self.contact_wake.notify_one();
+    }
+
+    /// Record decoded token progress without touching primary-transport contact state.
+    pub fn note_engine_progress_at(&self, now: u64) {
+        self.activity.load().note_engine_progress_at(now);
     }
 
     /// `notify_one` semantics: a contact before anyone waits is not lost.
@@ -1590,7 +2017,18 @@ impl WorkerRuntime {
     }
 
     pub fn contact_age(&self) -> Duration {
-        Self::age_of(self.last_contact_ms.load(Ordering::Relaxed))
+        Self::age_of(self.last_contact_ms.load(Ordering::Acquire))
+    }
+
+    pub fn note_sibling_contact(&self) {
+        self.last_sibling_contact_ms
+            .store(super::health::liveness::now_ms(), Ordering::Relaxed);
+    }
+
+    pub fn latest_contact_age(&self) -> Duration {
+        let primary = self.last_contact_ms.load(Ordering::Acquire);
+        let sibling = self.last_sibling_contact_ms.load(Ordering::Relaxed);
+        Self::age_of(primary.max(sibling))
     }
 
     pub fn note_load_record(&self) {
@@ -1666,9 +2104,7 @@ impl WorkerRuntime {
 
     /// The stamp [`Self::token_progress_age`] counts from.
     pub fn progress_reference_ms(&self) -> u64 {
-        self.last_token_ms
-            .load(Ordering::Relaxed)
-            .max(self.busy_since_ms.load(Ordering::Relaxed))
+        self.activity.load().progress_reference_ms()
     }
 
     pub fn note_prefill_started(&self, tokens: u64, timed: bool) {
@@ -1768,7 +2204,10 @@ impl WorkerRuntime {
     }
 
     pub fn swap_load_sample(&self, load: usize) -> usize {
-        self.last_load_sample.swap(load, Ordering::Relaxed)
+        self.activity
+            .load()
+            .last_load_sample
+            .swap(load, Ordering::Relaxed)
     }
 
     fn age_of(stamp_ms: u64) -> Duration {
@@ -1860,7 +2299,7 @@ impl WorkerRuntime {
             self.load_timeline_enabled.store(true, Ordering::SeqCst);
             if timeline.entries.is_empty() {
                 let load = self.load_counter.load(Ordering::SeqCst);
-                timeline.record(Instant::now(), load);
+                timeline.record(tokio::time::Instant::now().into_std(), load);
             }
         }
     }
@@ -1874,6 +2313,15 @@ impl WorkerRuntime {
         self.load_timeline.lock().load_at_window(start, end)
     }
 
+    /// `None` when timeline recording is inactive or `earliest` predates retained history;
+    /// otherwise the local load at `at` under one timeline lock acquisition.
+    pub(crate) fn load_at_if_retained(&self, earliest: Instant, at: Instant) -> Option<usize> {
+        if !self.load_timeline_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.load_timeline.lock().load_at_if_retained(earliest, at)
+    }
+
     #[inline]
     fn maybe_record_load_transition(&self) {
         if self.load_timeline_enabled.load(Ordering::SeqCst) {
@@ -1884,34 +2332,35 @@ impl WorkerRuntime {
     #[cold]
     fn record_load_transition(&self) {
         let mut timeline = self.load_timeline.lock();
-        let at = Instant::now();
+        let at = tokio::time::Instant::now().into_std();
         let load = self.load_counter.load(Ordering::SeqCst);
         timeline.record(at, load);
     }
 
     pub fn increment_load(&self) {
-        let prev = self.load_counter.fetch_add(1, Ordering::SeqCst);
+        self.increment_load_on(&self.activity.load());
+    }
+
+    pub(crate) fn increment_load_on(&self, activity: &EngineActivity) {
+        self.load_counter.fetch_add(1, Ordering::SeqCst);
         self.maybe_record_load_transition();
-        if prev == 0 {
-            self.note_busy_started();
-        }
+        activity.note_request_started();
         self.notify_load_observers(true);
     }
 
     pub fn try_increment_load(&self, max: usize) -> bool {
+        self.try_increment_load_on(&self.activity.load(), max)
+    }
+
+    pub(crate) fn try_increment_load_on(&self, activity: &EngineActivity, max: usize) -> bool {
         match self
             .load_counter
             .try_update(Ordering::SeqCst, Ordering::Acquire, |current| {
                 current.checked_add(1).filter(|next| *next <= max)
             }) {
-            Ok(0) => {
-                self.maybe_record_load_transition();
-                self.note_busy_started();
-                self.notify_load_observers(true);
-                true
-            }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                activity.note_request_started();
                 self.notify_load_observers(true);
                 true
             }
@@ -2221,67 +2670,47 @@ impl WorkerRuntime {
     }
 
     pub fn note_tracked_started(&self) {
-        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.note_busy_started();
-        }
+        self.activity.load().note_tracked_started();
     }
     /// [`Self::note_tracked_started`] at `now_ms`: the dispatch's instant, read once by the caller
     /// and shared with its prefill booking.
     pub fn note_tracked_started_at(&self, now_ms: u64) {
-        if self.tracked_in_flight.fetch_add(1, Ordering::Relaxed) == 0 {
-            self.note_busy_started_at(now_ms);
-        }
+        self.activity.load().note_tracked_started_at(now_ms);
     }
     pub fn note_tracked_ended(&self) {
-        let _ =
-            self.tracked_in_flight
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |tracked| {
-                    Some(tracked.saturating_sub(1))
-                });
+        self.activity.load().note_tracked_ended();
     }
     pub fn tracked_load(&self) -> usize {
-        self.tracked_in_flight.load(Ordering::Relaxed)
+        self.activity.load().tracked_load()
     }
     /// A stream from this worker produced its first token or completion.
     pub fn note_output_started(&self) {
-        self.producing_streams.fetch_add(1, Ordering::Relaxed);
+        self.activity.load().note_output_started();
     }
     /// A stream that had produced output ended.
     pub fn note_output_ended(&self) {
-        let _ = self
-            .producing_streams
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            });
+        self.activity.load().note_output_ended();
     }
     /// The age of the last token or completion while a stream that produced output is still open;
     /// `None` when none is open.
     pub fn output_silence(&self) -> Option<Duration> {
-        (self.producing_streams.load(Ordering::Relaxed) > 0)
-            .then(|| Self::age_of(self.last_token_ms.load(Ordering::Relaxed)))
-    }
-    fn note_busy_started(&self) {
-        self.note_busy_started_at(super::health::liveness::now_ms());
-    }
-    fn note_busy_started_at(&self, now_ms: u64) {
-        self.busy_since_ms.store(now_ms.max(1), Ordering::Relaxed);
+        self.activity.load().output_silence()
     }
 
     /// Returns `false` if the counter was already zero.
     pub fn try_decrement_load(&self) -> bool {
+        self.try_decrement_load_on(&self.activity.load())
+    }
+
+    pub(crate) fn try_decrement_load_on(&self, activity: &EngineActivity) -> bool {
         match self
             .load_counter
             .try_update(Ordering::SeqCst, Ordering::Relaxed, |current| {
                 current.checked_sub(1)
             }) {
-            Ok(1) => {
-                self.maybe_record_load_transition();
-                self.busy_since_ms.store(0, Ordering::Relaxed);
-                self.notify_load_observers(false);
-                true
-            }
             Ok(_) => {
                 self.maybe_record_load_transition();
+                activity.note_request_ended();
                 self.notify_load_observers(false);
                 true
             }
@@ -2420,23 +2849,134 @@ impl WorkerRuntime {
     }
 
     pub fn is_overloaded(&self) -> bool {
-        self.overloaded.load(Ordering::Relaxed)
+        self.overloaded.load(Ordering::Acquire)
     }
 
     /// Returns `true` when the flag transitioned.
     pub fn set_overloaded(&self, overloaded: bool) -> bool {
-        self.overloaded.swap(overloaded, Ordering::Relaxed) != overloaded
+        self.overloaded.swap(overloaded, Ordering::AcqRel) != overloaded
+    }
+
+    fn touch_summaries(&self, delta: i8, detach: bool) {
+        let mut s = self.routing_summaries.lock();
+        self.drain_pending(&mut s);
+        s.pending_mutations = s.pending_mutations.wrapping_add_signed(i64::from(delta));
+        let step = |p: &PoolRoutingSummary| match (delta, detach) {
+            (_, true) => _ = p.seq.fetch_or(INVALIDATED_BIT, Ordering::Release),
+            (1, _) => _ = p.seq.fetch_add(EPOCH_STEP + 1, Ordering::Relaxed),
+            _ => _ = p.seq.fetch_sub(1, Ordering::Release),
+        };
+        let hit = |w: &Weak<PoolRoutingSummary>| w.upgrade().inspect(|p| step(p)).is_some();
+        for slot in &mut s.inline {
+            if slot.as_ref().is_some_and(|(w, _)| !hit(w)) {
+                *slot = None;
+            }
+        }
+        s.overflow.retain(|(w, _)| hit(w));
+        if detach {
+            s.inline = [const { None }; 4];
+            s.overflow.clear();
+        }
+        if delta > 0 {
+            fence(Ordering::Release);
+        }
+        self.unlock_and_drain(s);
+    }
+
+    /// Every writer of a fact the published code reads (status, overload flag, stall, breaker)
+    /// holds this from before its store until its publish returns, or a summary can read settled
+    /// while a stored fact is still unpublished.
+    pub(crate) fn begin_routing_mutation(self: &Arc<Self>) -> RoutingMutationGuard {
+        self.touch_summaries(1, false);
+        RoutingMutationGuard(Arc::clone(self))
+    }
+
+    pub(crate) fn invalidate_routing_summaries(&self) {
+        // Pairs with the fence in `attach_routing_summary_deferred`: `touch_summaries` drains and
+        // invalidates a node pushed concurrently, or `from_workers` sees the caller's `superseded`.
+        fence(Ordering::SeqCst);
+        self.touch_summaries(0, true);
+    }
+}
+
+pub(crate) struct RoutingMutationGuard(Arc<WorkerRuntime>);
+
+impl Drop for RoutingMutationGuard {
+    fn drop(&mut self) {
+        self.0.touch_summaries(-1, false);
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::thread;
 
     use tokio::time;
 
     use super::*;
     use crate::health::liveness::now_ms;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ProvisionalStallPoint {
+        BeforeEpochCheck,
+        BeforeCommit,
+    }
+
+    type ProvisionalStallHook = Box<dyn FnMut(ProvisionalStallPoint)>;
+
+    std::thread_local! {
+        pub(crate) static PROBE_EPOCH_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+        pub(crate) static PROVISIONAL_STALL_HOOK: RefCell<Option<ProvisionalStallHook>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn fire_probe_epoch_hook() {
+        if let Some(hook) = PROBE_EPOCH_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    pub(super) fn fire_provisional_stall_hook(point: ProvisionalStallPoint) {
+        let hook = PROVISIONAL_STALL_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(point);
+            PROVISIONAL_STALL_HOOK.with(|slot| {
+                if slot.borrow().is_none() {
+                    *slot.borrow_mut() = Some(hook);
+                }
+            });
+        }
+    }
+
+    impl WorkerRuntime {
+        pub(crate) fn unreachable_age(&self) -> Option<Duration> {
+            let since = *self.unreachable_since_ms.lock();
+            (since != u64::MAX).then(|| Self::age_of(since))
+        }
+
+        pub(crate) fn set_unreachable_since_for_test(&self, ms: u64) {
+            *self.unreachable_since_ms.lock() = ms;
+        }
+
+        pub(crate) fn lock_stall_for_test(&self) -> MutexGuard<'_, u64> {
+            self.unreachable_since_ms.lock()
+        }
+
+        pub(crate) fn set_progress_stamps_for_test(&self, ms: u64) {
+            let activity = self.activity.load();
+            activity.last_token_ms.store(ms, Ordering::Relaxed);
+            activity.busy_since_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub(crate) fn set_last_contact_for_test(&self, ms: u64) {
+            self.last_contact_ms.store(ms, Ordering::Relaxed);
+        }
+
+        pub(crate) fn failure_queued_for_test(&self) -> bool {
+            self.contact_state.load(Ordering::Acquire) & FAILURE_QUEUED_BIT != 0
+        }
+    }
 
     #[test]
     fn a_token_within_the_stamped_millisecond_records_nothing_new_and_keeps_the_semantics() {
@@ -2651,13 +3191,34 @@ mod tests {
     fn a_tracked_run_started_at_a_stamp_starts_the_busy_clock_there() {
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
         runtime.note_tracked_started_at(5_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 5_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            5_000
+        );
         runtime.note_tracked_started_at(6_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 5_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            5_000
+        );
         runtime.note_tracked_ended();
         runtime.note_tracked_ended();
         runtime.note_tracked_started_at(9_000);
-        assert_eq!(runtime.busy_since_ms.load(Ordering::Relaxed), 9_000);
+        assert_eq!(
+            runtime
+                .activity
+                .load()
+                .busy_since_ms
+                .load(Ordering::Relaxed),
+            9_000
+        );
     }
 
     #[test]
@@ -3137,15 +3698,23 @@ mod tests {
         ] {
             assert_eq!(tl.load_at_window(start, end), want, "{msg}");
         }
+        assert_eq!(tl.load_at_if_retained(ms(5), ms(25)), None);
+        assert_eq!(tl.load_at_if_retained(ms(15), ms(25)), Some(10));
+        assert_eq!(tl.load_at_if_retained(ms(25), ms(40)), Some(0));
 
         for i in 0..LOAD_TIMELINE_CAP as u64 {
             tl.record(ms(60 + i), (i % 2) as usize);
         }
         assert_eq!(tl.load_at_window(ms(25), ms(25)), None, "evicted instant");
+        assert_eq!(
+            tl.load_at_if_retained(ms(25), ms(60 + LOAD_TIMELINE_CAP as u64 - 1)),
+            None
+        );
 
         let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
         let before = Instant::now();
         assert_eq!(runtime.load_at_window(before, before), None, "disabled");
+        assert_eq!(runtime.load_at_if_retained(before, before), None);
         runtime.enable_load_timeline();
         let anchor = Instant::now();
         assert_eq!(runtime.load_at_window(anchor, anchor), Some(0));
@@ -3156,6 +3725,8 @@ mod tests {
         assert!(runtime.try_decrement_load());
         let at_one = Instant::now();
         assert_eq!(runtime.load_at_window(at_one, at_one), Some(1));
+        assert_eq!(runtime.load_at_if_retained(anchor, at_one), Some(1));
+        assert_eq!(runtime.load_at_if_retained(before, at_one), None);
     }
 
     #[test]
@@ -4558,5 +5129,35 @@ mod tests {
         assert_eq!(runtime.pd_queue.lock().min_rooms, Some(usize::MAX));
         runtime.pd_dequeue(p);
         assert_eq!(runtime.pd_queue.lock().min_rooms, None);
+    }
+
+    #[test]
+    fn summary_bucket_classification_matches_published_routing_for_all_codes() {
+        for code in 0..=u8::MAX {
+            let expected = match classify_summary_bucket(code) {
+                0 => PublishedRouting::Available,
+                1 => PublishedRouting::Overloaded,
+                2 | 3 => PublishedRouting::Unavailable,
+                _ => PublishedRouting::Other,
+            };
+            assert_eq!(classify_published_state(code), expected, "code={code:#x}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn load_timeline_follows_paused_tokio_clock() {
+        let runtime = WorkerRuntime::new("http://w1:8000", WorkerStatus::Ready);
+        let t0 = time::Instant::now().into_std();
+        runtime.enable_load_timeline();
+        time::advance(Duration::from_secs(5)).await;
+        let t1 = time::Instant::now().into_std();
+        runtime.increment_load();
+        assert_eq!(runtime.load_at_window(t0, t0), Some(0));
+        assert_eq!(
+            runtime.load_at_window(t0 + Duration::from_secs(2), t0 + Duration::from_secs(2)),
+            Some(0)
+        );
+        assert_eq!(runtime.load_at_window(t1, t1), Some(1));
+        assert_eq!(runtime.load_at_window(t0, t1), None);
     }
 }

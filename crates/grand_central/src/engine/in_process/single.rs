@@ -736,13 +736,13 @@ pub(super) fn decide_lent(
         own.worker_verdicts(facts, &[members], loads, now, true)
     };
     let live = records::Live::of_front(spec.engine(), &own.clock, now, loads, key)
-        .judged_by(Role::Single, verdicts.as_ref())
+        .judged_by(Role::Single, verdicts.as_ref().map(|v| v.as_dyn()))
         .turning(&members.rotation.0)
         .unread(unread)
         .first_alone(first_alone);
     let turned = || {
         let engine = spec.engine();
-        engine.every_retry_turns() && records.turns_a_retry(engine, members.workers(), cx)
+        engine.every_retry_turns() && records.turns_a_retry(engine, cx)
     };
     let decision = if facts.tried.is_empty()
         || !(records.has_ranks() || (turns_retries(&whole) && turned()))
@@ -1025,7 +1025,7 @@ fn looked_up<A: overlap::Again>(
         cx.places,
         |page| maker.token_key(page),
         || maker.text_key(),
-        |target| maker.sends_to(target),
+        |target, _| maker.sends_to(target),
         || late?.hashed_whole(spec),
         &hand,
         || now,

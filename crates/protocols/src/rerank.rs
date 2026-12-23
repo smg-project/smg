@@ -297,6 +297,307 @@ impl<'de> Deserialize<'de> for RerankRequest {
     }
 }
 
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use serde::de::DeserializeOwned;
+
+    use super::*;
+
+    #[inline(always)]
+    pub(crate) fn skip_ws(s: &str) -> &str {
+        if s.as_bytes().first().is_some_and(|&b| b <= b' ') {
+            s.trim_start_matches([' ', '\t', '\n', '\r'])
+        } else {
+            s
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn obj_next(s: &str) -> Option<Option<&str>> {
+        let s = skip_ws(s);
+        if let Some(r) = s.strip_prefix(',') {
+            Some(Some(skip_ws(r)))
+        } else {
+            skip_ws(s.strip_prefix('}')?).is_empty().then_some(None)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark(seen: &mut u8, bit: u8) -> Option<()> {
+        (*seen & bit == 0).then(|| *seen |= bit)
+    }
+
+    #[inline]
+    pub(crate) fn read_str_body(rest: &str) -> Option<(&str, &str)> {
+        let bytes = rest.as_bytes();
+        let mut off = 0usize;
+        #[cfg(target_endian = "little")]
+        for &chunk in bytes.as_chunks::<8>().0 {
+            let w = u64::from_le_bytes(chunk);
+            let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+            let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+            let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+            if mask != 0 {
+                off += (mask.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            off += 8;
+        }
+        for &b in bytes.get(off..)? {
+            if b == b'"' {
+                let (v, a) = rest.split_at_checked(off)?;
+                return Some((v, a.strip_prefix('"')?));
+            }
+            if b == b'\\' || b < 0x20 {
+                return None;
+            }
+            off += 1;
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resume_scalar<T: DeserializeOwned>(start: &str) -> Option<(T, &str)> {
+        let mut stream = serde_json::Deserializer::from_str(start).into_iter::<T>();
+        Some((stream.next()?.ok()?, start.get(stream.byte_offset()..)?))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unescape_json_str(start: &str) -> Option<(String, &str)> {
+        fn hex4(b: &[u8]) -> Option<u16> {
+            b.iter().try_fold(0u16, |a, &c| {
+                Some((a << 4) | u16::try_from(char::from(c).to_digit(16)?).ok()?)
+            })
+        }
+        let body = start.strip_prefix('"')?;
+        let bytes = body.as_bytes();
+        let (mut out, mut i) = (String::with_capacity(64), 0usize);
+        while i < bytes.len() {
+            let seg = i;
+            #[cfg(target_endian = "little")]
+            for &chunk in bytes[i..].as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(chunk);
+                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let mask = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if mask != 0 {
+                    i += (mask.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                i += 8;
+            }
+            while i < bytes.len() && bytes[i] >= 0x20 && bytes[i] != b'"' && bytes[i] != b'\\' {
+                i += 1;
+            }
+            out.push_str(body.get(seg..i)?);
+            match *bytes.get(i)? {
+                b'"' => return Some((out, body.get(i + 1..)?)),
+                b'\\' => {
+                    let (ch, step) = match *bytes.get(i + 1)? {
+                        e @ (b'"' | b'\\' | b'/') => (e as char, 2),
+                        b'b' => ('\x08', 2),
+                        b'f' => ('\x0C', 2),
+                        b'n' => ('\n', 2),
+                        b'r' => ('\r', 2),
+                        b't' => ('\t', 2),
+                        b'u' => {
+                            let c = hex4(bytes.get(i + 2..i + 6)?)?;
+                            if (0xD800..=0xDBFF).contains(&c) {
+                                (bytes.get(i + 6..i + 8) == Some(b"\\u")).then_some(())?;
+                                let lo = hex4(bytes.get(i + 8..i + 12)?)
+                                    .filter(|v| (0xDC00..=0xDFFF).contains(v))?;
+                                let cp = 0x1_0000
+                                    + (((u32::from(c) - 0xD800) << 10) | (u32::from(lo) - 0xDC00));
+                                (char::from_u32(cp)?, 12)
+                            } else {
+                                (char::from_u32(u32::from(c))?, 6)
+                            }
+                        }
+                        _ => return None,
+                    };
+                    out.push(ch);
+                    i += step;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn read_str<'a>(s: &'a str, dst: &mut String) -> Option<&'a str> {
+        let (v, r) = match read_str_body(s.strip_prefix('"')?) {
+            Some((v, r)) => (v.to_owned(), r),
+            None => unescape_json_str(s)?,
+        };
+        *dst = v;
+        Some(r)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn str_raw(s: &str) -> Option<(Cow<'_, str>, &str)> {
+        match read_str_body(s.strip_prefix('"')?) {
+            Some((v, r)) => Some((Cow::Borrowed(v), r)),
+            None => unescape_json_str(s).map(|(v, r)| (Cow::Owned(v), r)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn read_key_slow(s: &str) -> Option<(Cow<'_, str>, &str)> {
+        let (k, after) = str_raw(s)?;
+        Some((k, skip_ws(skip_ws(after).strip_prefix(':')?)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn skip_unknown(s: &str) -> Option<&str> {
+        fn skip_val(s: &str, d: u8) -> Option<&str> {
+            let b = s.as_bytes();
+            match *b.first()? {
+                b'"' => str_raw(s).map(|(_, r)| r),
+                b'{' | b'[' if d < 120 => {
+                    let obj = b[0] == b'{';
+                    let end = if obj { '}' } else { ']' };
+                    let mut c = skip_ws(s.get(1..)?);
+                    if let Some(r) = c.strip_prefix(end) {
+                        return Some(r);
+                    }
+                    loop {
+                        if obj {
+                            c = skip_ws(skip_ws(str_raw(c)?.1).strip_prefix(':')?);
+                        }
+                        c = skip_ws(skip_val(c, d + 1)?);
+                        let Some(n) = c.strip_prefix(',') else {
+                            return c.strip_prefix(end);
+                        };
+                        c = skip_ws(n);
+                    }
+                }
+                b't' => s.strip_prefix("true"),
+                b'f' => s.strip_prefix("false"),
+                b'n' => s.strip_prefix("null"),
+                b'0'..=b'9' => {
+                    let mut n = 1;
+                    while b[0] != b'0' && b.get(n).is_some_and(u8::is_ascii_digit) {
+                        n += 1;
+                    }
+                    let more = |c: &u8| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E');
+                    if n <= 18 && !b.get(n).is_some_and(more) {
+                        s.get(n..)
+                    } else {
+                        resume_scalar::<de::IgnoredAny>(s).map(|(_, r)| r)
+                    }
+                }
+                b'-' => resume_scalar::<de::IgnoredAny>(s).map(|(_, r)| r),
+                _ => None,
+            }
+        }
+        skip_val(s, 0)
+    }
+
+    #[inline]
+    pub(crate) fn read_str_array(s: &str) -> Option<(Vec<String>, &str)> {
+        let mut cur = skip_ws(s.strip_prefix('[')?);
+        if let Some(a) = cur.strip_prefix(']') {
+            return Some((Vec::new(), a));
+        }
+        let mut out = Vec::with_capacity(2);
+        loop {
+            let mut d = String::new();
+            let r = skip_ws(read_str(cur, &mut d)?);
+            out.push(d);
+            let Some(n) = r.strip_prefix(',') else {
+                return Some((out, r.strip_prefix(']')?));
+            };
+            cur = skip_ws(n);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rerank_opt<'a>(
+        r: &mut RerankRequest,
+        f: RerankField,
+        s: &'a str,
+        m: &mut u8,
+    ) -> Option<&'a str> {
+        fn rf<'a, T: DeserializeOwned>(
+            m: &mut u8,
+            b: u8,
+            s: &'a str,
+            d: &mut T,
+        ) -> Option<&'a str> {
+            mark(m, b)?;
+            let (v, a) = resume_scalar(s)?;
+            *d = v;
+            Some(a)
+        }
+        match f {
+            RerankField::TopK => rf(m, 8, s, &mut r.top_k),
+            RerankField::ReturnDocuments => rf(m, 16, s, &mut r.return_documents),
+            RerankField::Rid => rf(m, 32, s, &mut r.rid),
+            RerankField::User => rf(m, 64, s, &mut r.user),
+            RerankField::Ignore => skip_unknown(s),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn rerank_wire_default() -> RerankRequest {
+        RerankRequest {
+            query: String::new(),
+            documents: Vec::new(),
+            model: String::new(),
+            top_k: None,
+            return_documents: true,
+            rid: None,
+            user: None,
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize_rerank(text: &str, req: &mut RerankRequest) -> Option<()> {
+        let mut s = skip_ws(skip_ws(text).strip_prefix('{')?);
+        let mut seen = 0u8;
+        loop {
+            let (field, val) = if let Some(a) = s.strip_prefix(r#""model":"#) {
+                (RerankField::Model, skip_ws(a))
+            } else if let Some(a) = s.strip_prefix(r#""query":"#) {
+                (RerankField::Query, skip_ws(a))
+            } else if let Some(a) = s.strip_prefix(r#""documents":"#) {
+                (RerankField::Documents, skip_ws(a))
+            } else {
+                let (k, a) = read_key_slow(s)?;
+                (match_rerank_field(k.as_bytes()), a)
+            };
+            s = match field {
+                RerankField::Query => {
+                    mark(&mut seen, 1)?;
+                    read_str(val, &mut req.query)?
+                }
+                RerankField::Documents => {
+                    mark(&mut seen, 2)?;
+                    let (docs, rest) = read_str_array(val)?;
+                    req.documents = docs;
+                    rest
+                }
+                RerankField::Model => {
+                    mark(&mut seen, 4)?;
+                    read_str(val, &mut req.model)?
+                }
+                other => rerank_opt(req, other, val, &mut seen)?,
+            };
+            let Some(n) = obj_next(s)? else { break };
+            s = n;
+        }
+        ((seen & 7) == 7).then_some(())
+    }
+}
+
 impl GenerationRequest for RerankRequest {
     fn rid(&self) -> Option<&str> {
         self.rid.as_ref().and_then(StringOrArray::first)

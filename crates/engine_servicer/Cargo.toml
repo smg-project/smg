@@ -6,6 +6,10 @@ description = "Rust gRPC servicers for inference engines: the engine's own proto
 license = "Apache-2.0"
 repository = "https://github.com/smg-project/smg"
 
+[features]
+default = []
+test-util = ["smg-grpc-client/test-util"]
+
 [dependencies]
 engine-zmq-adapter.workspace = true
 engine-zmq-client.workspace = true
@@ -77,6 +81,10 @@ harness = false
 [[bench]]
 name = "engine_hash"
 harness = false
+
+[[test]]
+name = "in_process_servicer"
+required-features = ["test-util"]
 
 [lints]
 workspace = true

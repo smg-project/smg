@@ -54,7 +54,7 @@ use crate::{
     },
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template},
-    native::{Added, AddedTokens, NativeEncoder},
+    native::{Added, AddedTokens, ControlMatcher, NativeEncoder},
     python_chat::PythonChatRenderer,
     token_text::{TokenTextStream, TokenTextTable},
     traits::{
@@ -681,7 +681,7 @@ struct EncoderCore {
     /// for a vocabulary without added tokens. It tells whether the flat
     /// encode of a prompt rendered by segments would cut out exactly the
     /// renderer's control tokens.
-    added: OnceLock<Option<AddedTokens>>,
+    added: OnceLock<Option<Box<ControlMatcher>>>,
     /// `tokenizer` without its added vocabulary, built on first use: the
     /// plain segments the direct path declines are encoded by it, every
     /// spelling in them as text.
@@ -866,8 +866,7 @@ impl EncoderCore {
         (!kept.is_empty()).then(|| kept.into_boxed_slice())
     }
 
-    /// The matcher over the added vocabulary, built on first use.
-    fn added(&self) -> Option<&AddedTokens> {
+    fn control_matcher(&self) -> Option<&ControlMatcher> {
         self.added
             .get_or_init(|| {
                 let added: Vec<Added> = self
@@ -877,12 +876,19 @@ impl EncoderCore {
                     .iter()
                     .map(|(content, &id)| Added::plain(content.clone(), id))
                     .collect();
-                AddedTokens::build(&added).unwrap_or_else(|declined| {
-                    debug!(%declined, "no matcher over the added tokens; prompts rendered by segments are encoded by segments");
-                    None
-                })
+                ControlMatcher::build(&added)
+                    .unwrap_or_else(|declined| {
+                        debug!(%declined, "no matcher over the added tokens; prompts rendered by segments are encoded by segments");
+                        None
+                    })
+                    .map(Box::new)
             })
-            .as_ref()
+            .as_deref()
+    }
+
+    /// The matcher over the added vocabulary, built on first use.
+    fn added(&self) -> Option<&AddedTokens> {
+        self.control_matcher().map(ControlMatcher::added)
     }
 
     /// Whether the pipeline matches an added token after normalization: an
@@ -915,12 +921,12 @@ impl EncoderCore {
     /// segment encode and the text can be encoded as text, through every
     /// path and cache a flat encode takes. False when another added-token
     /// spelling occurs in the text (one a client typed), or a control is no
-    /// added token of this vocabulary. The matcher reads the raw text: the
-    /// answer holds for a pipeline that matches no added token after
-    /// normalization ([`Self::matches_after_normalization`]).
+    /// added token of this vocabulary. Reads raw text: callers must rule out
+    /// normalized added tokens ([`Self::matches_after_normalization`]) and
+    /// flagged controls ([`Self::has_flagged_control`]) first.
     fn flat_encode_is_segment_encode(&self, text: &str, controls: &[Range<usize>]) -> bool {
-        match self.added() {
-            Some(added) => added.ranges(text).eq(controls.iter().cloned()),
+        match self.control_matcher() {
+            Some(matcher) => matcher.ranges_equal(text, controls),
             None => controls.is_empty(),
         }
     }
@@ -3439,6 +3445,20 @@ thread_local! {
     /// The skip tests of this thread (`skipped_in_window`): what a unit test
     /// counts to tell which tokens a step asks.
     static SKIP_TESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Total owner bytes constructed by `decode_window_owners` on this thread.
+    static TRACKED_OWNER_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` of tracked window ownership built on this thread.
+#[cfg(test)]
+fn count_tracked_owner_bytes(bytes: usize) {
+    TRACKED_OWNER_BYTES.with(|count| count.set(count.get() + bytes as u64));
+}
+
+/// Total owner bytes built by `decode_window_owners` on this thread so far.
+#[cfg(test)]
+pub(crate) fn tracked_owner_bytes() -> u64 {
+    TRACKED_OWNER_BYTES.with(std::cell::Cell::get)
 }
 
 /// Counts one skip test on this thread.
@@ -4086,6 +4106,147 @@ impl Decoder for HuggingFaceTokenizer {
 
     fn sequence_decoder(&self, skip_special_tokens: bool) -> Option<Box<dyn IncrementalDecoder>> {
         (self.sequence_stream)(self, skip_special_tokens)
+    }
+
+    fn decode_window_owners(
+        &self,
+        query: &crate::traits::WindowOwnersQuery<'_>,
+    ) -> Option<crate::traits::WindowOwners> {
+        let ids = query.ids;
+        let held = query.prefix_index.min(ids.len());
+        let skip_special_tokens = query.skip_special_tokens;
+        let finish = query.finish;
+        let emitted = query.emitted;
+        let active_ids = match finish {
+            Some(unseeded) if self.has_byte_fallback => {
+                let pending = &ids[held..];
+                let through_stages = (unseeded && self.end_reads_through_stages)
+                    .then(|| {
+                        self.cut_tail_through_stages(pending, &ids[..held], skip_special_tokens)
+                    })
+                    .flatten();
+                let cut =
+                    through_stages.unwrap_or_else(|| self.cut_tail(pending, skip_special_tokens));
+                &ids[..ids.len() - cut]
+            }
+            _ => ids,
+        };
+        let seeded_prefix;
+        let prefix = if query.prefix.is_empty() && held > 0 {
+            seeded_prefix = self.decode(&ids[..held], skip_special_tokens).ok()?;
+            seeded_prefix.as_str()
+        } else {
+            query.prefix
+        };
+        let full_pending_boundaries = ids.len().saturating_sub(held) + 1;
+        let (full_text, full_owners, mut pending_dense, base_dense) =
+            if let Some(table) = &self.pieces {
+                table.render_tracked(active_ids, held, skip_special_tokens)
+            } else {
+                let added = self.core.tokenizer.get_added_vocabulary();
+                let mut pieces = Vec::with_capacity(active_ids.len());
+                let mut pending_dense = Vec::with_capacity(full_pending_boundaries);
+                let mut dense = 0u32;
+                let mut base_dense = 0u32;
+                for (tok_idx, &id) in active_ids.iter().enumerate() {
+                    if tok_idx == held {
+                        base_dense = dense;
+                        pending_dense.push(0);
+                    }
+                    let Some(token) = self.core.pipeline().id_to_token(id) else {
+                        if tok_idx >= held {
+                            pending_dense.push(dense - base_dense);
+                        }
+                        continue;
+                    };
+                    if skip_special_tokens && added.is_special_token(&token) {
+                        if tok_idx >= held {
+                            pending_dense.push(dense - base_dense);
+                        }
+                        continue;
+                    }
+                    let own = (dense, dense + 1);
+                    dense += 1;
+                    if tok_idx >= held {
+                        pending_dense.push(dense - base_dense);
+                    }
+                    pieces.push(crate::tracked_decode::TrackedPiece::new(token, own));
+                }
+                if pending_dense.is_empty() {
+                    base_dense = dense;
+                    pending_dense.push(0);
+                }
+                let abs_cuts: Option<Vec<u32>> = query.query_boundaries.map(|bounds| {
+                    let tail = pending_dense.last().copied().unwrap_or(0);
+                    let mut cuts = Vec::with_capacity(bounds.len() + 1);
+                    cuts.push(base_dense);
+                    for &k in bounds {
+                        let rel = pending_dense.get(k).copied().unwrap_or(tail);
+                        cuts.push(base_dense + rel);
+                    }
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    cuts
+                });
+                let (text, owners) = crate::tracked_decode::decode_chain_tracked(
+                    self.core.tokenizer.get_decoder(),
+                    pieces,
+                    finish.is_some(),
+                    abs_cuts.as_deref(),
+                )?;
+                (text, owners, pending_dense, base_dense)
+            };
+        let tail_dense = pending_dense.last().copied().unwrap_or(0);
+        pending_dense.resize(full_pending_boundaries, tail_dense);
+        let skip_bytes = if full_text.starts_with(prefix) {
+            prefix.len()
+        } else {
+            let run_start = self
+                .streamed_run_start(active_ids, held, skip_special_tokens, prefix)
+                .ok()?;
+            let (rest, _) = remainder_after_rewrite(&full_text, prefix, run_start);
+            full_text.len() - rest.len()
+        };
+        if &full_text[skip_bytes..] == emitted {
+            let byte_owners: Vec<(u32, u32)> = full_owners[skip_bytes..]
+                .iter()
+                .map(|&(s, e)| (s.saturating_sub(base_dense), e.saturating_sub(base_dense)))
+                .collect();
+            #[cfg(test)]
+            count_tracked_owner_bytes(byte_owners.len());
+            return Some(crate::traits::WindowOwners {
+                byte_owners,
+                pending_dense,
+            });
+        }
+        if self.has_byte_fallback && emitted.len().is_multiple_of(3) {
+            let (chunks, _) = emitted.as_bytes().as_chunks::<3>();
+            if chunks.iter().all(|c| *c == [0xEF, 0xBF, 0xBD]) {
+                let mut byte_owners = Vec::with_capacity(emitted.len());
+                let mut lost_dense = Vec::with_capacity(full_pending_boundaries);
+                let mut dense = 0u32;
+                lost_dense.push(0);
+                for &id in &active_ids[held..] {
+                    if !self.skipped_in_window(id, skip_special_tokens)
+                        && self.byte_fallback_value(id).is_some()
+                    {
+                        byte_owners.extend(std::iter::repeat_n((dense, dense + 1), 3));
+                        dense += 1;
+                    }
+                    lost_dense.push(dense);
+                }
+                lost_dense.resize(full_pending_boundaries, dense);
+                if byte_owners.len() == emitted.len() {
+                    #[cfg(test)]
+                    count_tracked_owner_bytes(byte_owners.len());
+                    return Some(crate::traits::WindowOwners {
+                        byte_owners,
+                        pending_dense: lost_dense,
+                    });
+                }
+            }
+        }
+        None
     }
 
     fn finish_decode(
@@ -4742,18 +4903,21 @@ fn explicit_thinking(params: &ChatTemplateParams) -> Option<bool> {
     explicit_thinking_kwarg(params).or(params.thinking)
 }
 
-/// Per DeepSeek's encoding README, preserve all reasoning when a system
-/// message declares `tools`; otherwise drop earlier reasoning. (The shims read
-/// the list with the developer role as written, as the engine's renderers
-/// hand it to their tokenizer wrappers, and a request's tools ride on the
-/// system message [`inject_tools_and_response_format`] attaches them to.)
-fn resolve_drop_thinking(messages: &[serde_json::Value]) -> bool {
-    !messages.iter().any(|m| {
-        m.get("role").and_then(|r| r.as_str()) == Some("system")
-            && m.get("tools")
-                .and_then(|t| t.as_array())
-                .is_some_and(|arr| !arr.is_empty())
-    })
+/// Per DeepSeek's encoding README, preserve all reasoning when request-level
+/// `tools` are non-empty or a system message declares `tools`; otherwise drop
+/// earlier reasoning. `deepseek_v32::render_into` enforces the same guard on
+/// borrowed `request_tools`.
+fn resolve_drop_thinking(
+    messages: &[serde_json::Value],
+    request_tools: Option<&[serde_json::Value]>,
+) -> bool {
+    request_tools.is_none_or(<[_]>::is_empty)
+        && !messages.iter().any(|m| {
+            m.get("role").and_then(|r| r.as_str()) == Some("system")
+                && m.get("tools")
+                    .and_then(|t| t.as_array())
+                    .is_some_and(|arr| !arr.is_empty())
+        })
 }
 /// The request's `response_format` (the gateway's `template_kwargs` entry) as
 /// the DeepSeek V4 and V4.1 encoders read one: a JSON schema's own `schema`,
@@ -4774,14 +4938,11 @@ fn deepseek_response_format(
     truthy(&schema).then_some(schema)
 }
 
-/// Attach `tools`, and the request's response format where one is given (V4
-/// alone gives one), to a leading system message (an empty one put first when
-/// the conversation does not open with one) so the V3.2/V4 encoder renders
-/// the tools block, and V4's then the `## Response Format:` block, there. Mirrors the wrapper step in
+/// Attach `tools` and the request's `response_format` to a leading system
+/// message (an empty one put first when needed), mirroring the wrapper step in
 /// one engine's `tokenizers/deepseek_v32.py` and another engine's V4 serving
-/// path, which put the tools there; DeepSeek's API writes the response format
-/// after them. Returns `None` when no rewrite is needed so callers can pass
-/// the input slice directly in the common path.
+/// path, for `apply_deepseek_v4` (V3.2 does it inside `deepseek_v32::render_into`).
+/// Returns `None` when no rewrite is needed so callers borrow the input slice.
 fn inject_tools_and_response_format(
     messages: &[serde_json::Value],
     tools: Option<&[serde_json::Value]>,
@@ -4815,27 +4976,27 @@ fn apply_deepseek_v32_spans(
     params: &ChatTemplateParams,
     prefix_reserve: usize,
 ) -> Result<(marks::SpanPrompt, bool)> {
-    // A developer message reaches the encoder as written, as the engine's
-    // renderer hands it to its tokenizer wrapper (no developer-to-system
-    // rewrite on this path): the encoder renders it as a user turn under a
-    // heading. The request's tools ride on the system message the wrapper
-    // step attaches them to.
-    // No response format: DeepSeek's API, whose prompt the format follows,
-    // does not serve V3.2.
-    let owned = inject_tools_and_response_format(messages, params.tools, None);
-    let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
-    let prepended = msgs.len().saturating_sub(messages.len());
+    // Request tools ride on the leading system turn inside `render_spans`
+    // without cloning; no request `response_format` because DeepSeek's API,
+    // whose prompt that block follows, does not serve V3.2.
+    let request_tools = params.tools.filter(|tools| !tools.is_empty());
     let thinking_mode = derive_thinking_mode(params);
     let encode_params = deepseek_v32::EncodeParams {
         add_default_bos_token: true,
-        drop_thinking: resolve_drop_thinking(msgs),
+        drop_thinking: resolve_drop_thinking(messages, request_tools),
     };
-    let rendered = deepseek_v32::render_spans(msgs, thinking_mode, &encode_params, prefix_reserve);
-    rendered.map_err(|e| match e {
+    deepseek_v32::render_spans(
+        messages,
+        request_tools,
+        thinking_mode,
+        &encode_params,
+        prefix_reserve,
+    )
+    .map_err(|e| match e {
         deepseek_v32::DsEncodingError::InvalidToolMessages { index, context } => {
             Error::new(crate::chat_template::IndexedMessageError {
                 prefix: "DeepSeek V3.2 encode failed",
-                index: index.saturating_sub(prepended),
+                index,
                 context,
             })
         }
@@ -4913,7 +5074,7 @@ fn apply_deepseek_v4(
         deepseek_response_format(params, false),
     );
     let msgs: &[serde_json::Value] = owned.as_deref().unwrap_or(messages);
-    let drop_thinking = resolve_drop_thinking(msgs);
+    let drop_thinking = resolve_drop_thinking(msgs, None);
     // DeepSeek's API's reading: `none` is non-thinking mode, the encoder's
     // `low`, `high` and `max` are levels, and the names it accepts for
     // compatibility read as `minimal` -> `low`, `medium` and `xhigh` -> `high`,

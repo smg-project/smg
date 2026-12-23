@@ -2454,6 +2454,7 @@ impl PyManagedEncoderServer {
                                     placeholder_lengths: batch.placeholder_lengths,
                                     second_per_grid_ts,
                                     second_per_grid_shape,
+                                    video_timestamps: batch.video_timestamps,
                                     item_hashes: batch.item_hashes,
                                 }
                             })

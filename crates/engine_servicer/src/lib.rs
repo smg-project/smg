@@ -50,6 +50,8 @@ pub use engine_zmq_adapter::{
 pub use engine_zmq_client::codec::OpaqueValue;
 pub use error::ServicerError;
 use futures::Stream;
+#[cfg(feature = "test-util")]
+pub use kv_events::{KvEventRelay, LoadSample, LoadSource, RelayConfig};
 pub use server::init_tracing;
 pub(crate) use server::{lock, record_error, ServerThread, SharedError, Shutdown, STOP_MARGIN};
 pub use servicer_config::ServicerConfig;

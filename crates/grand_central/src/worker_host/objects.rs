@@ -4,7 +4,7 @@
 #[cfg(feature = "controller")]
 use std::any::Any;
 #[cfg(feature = "in-process")]
-use std::any::TypeId;
+use std::{any::TypeId, sync::Weak};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -14,17 +14,22 @@ use std::{
             AtomicBool, AtomicU32, AtomicU64, AtomicU8,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
-        Arc,
+        Arc, OnceLock,
     },
     time::Instant,
 };
 
 use parking_lot::{Mutex, RwLock};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "discovery")]
+use smg_worker::identity::endpoint::{endpoint_key, EndpointKey};
 use smg_worker::{
-    connection::{engine::EngineConnector, http_client::WorkerHttpClientCache},
+    connection::{
+        engine::EngineConnector,
+        http_client::{LazyHttpClient, WorkerHttpClientCache},
+    },
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
-    identity::basic::{BasicWorker, Worker},
+    identity::basic::{BasicWorker, Worker, CONTEXT_WINDOW_LABELS},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
@@ -36,12 +41,12 @@ use tracing::warn;
 
 #[cfg(feature = "in-process")]
 use super::found::{left_to_object, lends_images};
-#[cfg(feature = "controller")]
-use super::members::CarriedRings;
 #[cfg(feature = "in-process")]
 use super::members::{
     enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
 };
+#[cfg(feature = "controller")]
+use super::members::{CarriedRings, StagedCut};
 #[cfg(feature = "controller")]
 use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
@@ -77,7 +82,10 @@ use crate::{
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
-    store::{GatewayId, MemoryStore, Overload, Reachability, Registrant, WorkerFacts, WorkerRow},
+    store::{
+        GatewayId, HttpVersion, MemoryStore, Overload, Reachability, Registrant, WorkerFacts,
+        WorkerRow,
+    },
     tracking::HostCount,
 };
 
@@ -142,7 +150,13 @@ struct Held {
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     rows: HashMap<ObjectId, Laid>,
     by_object: FxHashMap<usize, WorkerId>,
+    #[cfg(feature = "in-process")]
+    outgoing: FxHashMap<usize, (Weak<dyn Worker>, Stated)>,
+    #[cfg(feature = "in-process")]
+    outgoing_guards: usize,
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
+    #[cfg(feature = "discovery")]
+    by_endpoint: HashMap<EndpointKey, Vec<WorkerId>>,
     tables: Option<Arc<KvTables>>,
     #[cfg(feature = "controller")]
     sent: Option<Arc<SentTrees>>,
@@ -224,17 +238,60 @@ impl Held {
         }
     }
 
+    #[cfg(feature = "in-process")]
+    fn retain_outgoing(&mut self, stood: &Laid) {
+        if self.outgoing_guards > 0 {
+            self.outgoing.insert(
+                place_of(&stood.object),
+                (Arc::downgrade(&stood.object), stood.stated),
+            );
+        }
+    }
+
+    #[cfg(feature = "discovery")]
+    fn unindex_discovery(&mut self, row: WorkerId, key: &EndpointKey) {
+        if let Some(rows) = self.by_endpoint.get_mut(key) {
+            rows.retain(|&id| id != row);
+            if rows.is_empty() {
+                self.by_endpoint.remove(key);
+            }
+        }
+    }
+
     /// The old object's `by_object` entry leaves before the new one's is written, so a lay that
     /// writes one object twice keeps its entry.
     fn replace(&mut self, row: WorkerId, laid: Option<(ObjectId, Laid)>) -> Option<Laid> {
         let Some((id, laid)) = laid else {
             let (id, stood) = self.objects.remove(&row)?;
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "in-process")]
+            self.retain_outgoing(&stood);
+            #[cfg(feature = "discovery")]
+            if let Some(key) = discovery_key(&stood) {
+                self.unindex_discovery(row, &key);
+            }
             return self.rows.remove(&id);
         };
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
         if let Some((_, stood)) = &stood {
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "in-process")]
+            if !Arc::ptr_eq(&stood.object, &laid.object) {
+                self.retain_outgoing(stood);
+            }
+        }
+        #[cfg(feature = "discovery")]
+        {
+            let old_key = stood.as_ref().and_then(|(_, s)| discovery_key(s));
+            let new_key = discovery_key(&laid);
+            if old_key != new_key {
+                if let Some(key) = old_key {
+                    self.unindex_discovery(row, &key);
+                }
+                if let Some(key) = new_key {
+                    self.by_endpoint.entry(key).or_default().push(row);
+                }
+            }
         }
         let other = self.by_object.insert(place_of(&laid.object), row);
         debug_assert!(other.is_none(), "one object stands for one row");
@@ -242,8 +299,49 @@ impl Held {
     }
 }
 
+#[cfg(feature = "in-process")]
+struct OutgoingGuard<'a, G>(&'a Objects<G>);
+
+#[cfg(feature = "in-process")]
+impl<G> Drop for OutgoingGuard<'_, G> {
+    fn drop(&mut self) {
+        let drained = {
+            let mut held = self.0.held.write();
+            held.outgoing_guards -= 1;
+            (held.outgoing_guards == 0 && !held.outgoing.is_empty())
+                .then(|| std::mem::take(&mut held.outgoing))
+        };
+        drop(drained);
+    }
+}
+
+#[cfg(feature = "discovery")]
+fn discovery_key(laid: &Laid) -> Option<EndpointKey> {
+    if matches!(&laid.remainder.maker, Registrant::Provider(b) if b.provider() == DISCOVERY) {
+        endpoint_key(laid.object.url()).ok()
+    } else {
+        None
+    }
+}
+
 pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
+}
+
+fn card_labels_changed(standing: &BasicWorker, row: &WorkerRow) -> bool {
+    if row.facts.models.is_empty() {
+        return false;
+    }
+    if standing.metadata().spec.models.is_wildcard() {
+        return true;
+    }
+    let before = &standing.metadata().spec.labels;
+    let after = &row.facts.labels;
+    let same =
+        |key: &str| before.get(key).map(String::as_str) == after.get(key).map(String::as_str);
+    !same("id2label_json")
+        || !same("num_labels")
+        || CONTEXT_WINDOW_LABELS.iter().any(|key| !same(key))
 }
 
 #[cfg(feature = "controller")]
@@ -264,6 +362,7 @@ pub struct Objects<G> {
     found: Option<String>,
     found_clients: Option<Arc<WorkerHttpClientCache>>,
     http_clients: Option<Arc<WorkerHttpClientCache>>,
+    http2_probe_slot: OnceLock<Arc<LazyHttpClient>>,
     breaker: Option<CircuitBreakerConfig>,
     host_local_unchecked: bool,
     /// Zero, which names no controller's gateway, until a watcher tells one.
@@ -340,6 +439,7 @@ impl<G: Generation> Objects<G> {
             found: None,
             found_clients: None,
             http_clients: None,
+            http2_probe_slot: OnceLock::new(),
             breaker: None,
             host_local_unchecked: false,
             own_gateway: AtomicU64::new(GatewayId::LOCAL.0),
@@ -634,6 +734,45 @@ impl<G: Generation> Objects<G> {
             .map(|laid| laid.remainder.row(laid.object.as_ref()))
     }
 
+    pub(crate) fn http2_probe_client(&self, object: &ObjectId) -> Option<Arc<LazyHttpClient>> {
+        let row_id = {
+            let held = self.held.read();
+            held.rows.get(object).and_then(|laid| {
+                (laid.remainder.http_version == HttpVersion::Http2
+                    && !laid.object.http2()
+                    && matches!(
+                        &laid.remainder.maker,
+                        Registrant::Provider(by) if by.provider() == DISCOVERY
+                    )
+                    && answers_http2(&laid.remainder.row(laid.object.as_ref())))
+                .then_some(laid.remainder.standing.row)
+            })
+        };
+        let row_id = row_id?;
+        if let Some(slot) = self.http2_probe_slot.get() {
+            return Some(Arc::clone(slot));
+        }
+        let clients = self.found_clients.as_ref().or(self.http_clients.as_ref())?;
+        let probe_pool = HttpPoolConfig {
+            pool_max_idle_per_host: Some(0),
+            ..HttpPoolConfig::default()
+        };
+        match clients.slot(&probe_pool, true) {
+            Ok(slot) => Some(Arc::clone(
+                self.http2_probe_slot.get_or_init(|| Arc::new(slot)),
+            )),
+            Err(reason) => {
+                warn!(
+                    worker = ?row_id,
+                    object_id = %object.as_str(),
+                    reason,
+                    "the HTTP/2 probe client was not built; skipping HTTP/2 revalidation for this probe"
+                );
+                None
+            }
+        }
+    }
+
     fn row_before_of(&self, object: &ObjectId) -> Option<WorkerRow> {
         let held = self.held.read();
         held.rows
@@ -817,7 +956,9 @@ impl<G: Generation> Objects<G> {
             rows.iter().map(|row| row.facts.key.as_str()).collect()
         };
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
-        self.registry.batch_membership(rows.len() + gone.len(), || {
+        #[cfg(feature = "in-process")]
+        let _outgoing = self.hold_outgoing();
+        let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
             let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
 
             for id in gone {
@@ -834,6 +975,15 @@ impl<G: Generation> Objects<G> {
             }
             for id in replaced {
                 self.end(id);
+            }
+            // Keep staged row data live through `MembershipBatch::drop`'s fleet publication.
+            #[cfg(feature = "controller")]
+            {
+                self.enter_staged(None, None)
+            }
+            #[cfg(not(feature = "controller"))]
+            {
+                None::<()>
             }
         });
     }
@@ -879,6 +1029,8 @@ impl<G: Generation> Objects<G> {
         }
         let stood = self.held.write().end(id);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
+        #[cfg(all(test, feature = "controller"))]
+        notify_after_end(id);
     }
 
     fn lay(&self, row: &WorkerRow, old: OldLife) {
@@ -911,7 +1063,7 @@ impl<G: Generation> Objects<G> {
         let Some(standing) = standing else {
             return self.build(row);
         };
-        let mut object = self.built(&as_built(row, standing));
+        let mut object = self.built(&as_built(row, standing), false);
         object.share_kv_engine_state(standing);
         Arc::new(object)
     }
@@ -924,7 +1076,7 @@ impl<G: Generation> Objects<G> {
         let Some(standing) = standing else {
             return self.build(row);
         };
-        let mut object = self.built(row);
+        let mut object = self.built(row, card_labels_changed(standing, row));
         let in_force = standing.kv_engine_id().filter(|id| !id.is_empty());
         if object.kv_engine_id() == in_force {
             object.share_kv_engine_state(standing);
@@ -936,15 +1088,15 @@ impl<G: Generation> Objects<G> {
     }
 
     fn build(&self, row: &WorkerRow) -> Arc<dyn Worker> {
-        Arc::new(self.built(row))
+        Arc::new(self.built(row, true))
     }
 
-    fn built(&self, row: &WorkerRow) -> BasicWorker {
+    fn built(&self, row: &WorkerRow, warn_labels: bool) -> BasicWorker {
         let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
         let mut worker = if reached {
-            builder(row, &self.model_aliases)
+            builder(row, &self.model_aliases, warn_labels)
         } else {
-            unchecked(row, &self.model_aliases)
+            unchecked(row, &self.model_aliases, warn_labels)
         };
         if let Some(defaults) = self.overload_defaults {
             worker = worker.overload(thresholds(&row.facts.overload));
@@ -999,6 +1151,8 @@ impl<G: Generation> Objects<G> {
         beside: RowRemainder,
         old: OldLife,
     ) {
+        #[cfg(feature = "in-process")]
+        let _outgoing = self.hold_outgoing();
         // The id first, then the entry, then the registry's write: its event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
@@ -1269,6 +1423,52 @@ impl Objects<Members> {
         pass()
     }
 
+    /// May hand back a newer generation from `reload`, or none: a caller that reads something
+    /// before the generation (the leaving count) reads it again inside `reload`.
+    #[inline]
+    pub(crate) fn ready_generation(
+        &self,
+        generation: Arc<Members>,
+        reload: impl FnMut() -> Option<Arc<Members>>,
+    ) -> Option<Arc<Members>> {
+        if generation.is_staged_cut() {
+            return Some(generation);
+        }
+        self.ready_generation_slow(generation, reload)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ready_generation_slow(
+        &self,
+        mut generation: Arc<Members>,
+        mut reload: impl FnMut() -> Option<Arc<Members>>,
+    ) -> Option<Arc<Members>> {
+        const MAX_STALE_RETRIES: usize = 4;
+        let record_unstated = |missed: u64| {
+            if missed > 0 {
+                self.unstated.fetch_add(missed, Relaxed);
+            }
+        };
+        for _ in 0..MAX_STALE_RETRIES {
+            let pending = match generation
+                .try_cut_staged(|members| self.lookup_stated(members), record_unstated)
+            {
+                StagedCut::Ready => return Some(generation),
+                StagedCut::Miss(pending) => pending,
+            };
+            let next = reload()?;
+            if Arc::ptr_eq(&generation, &next) {
+                if let Some(pending) = pending {
+                    generation.commit_fallback_cut(pending, record_unstated);
+                }
+                break;
+            }
+            generation = next;
+        }
+        Some(generation)
+    }
+
     pub(crate) fn warm_rings(&self) {
         let _ = self.warm_all(false);
     }
@@ -1318,7 +1518,11 @@ impl Objects<Members> {
             }
             Some(Arc::clone(ring))
         };
-        let fleet = warm(&self.registry.global_generation(), UNKNOWN_MODEL_ID, None);
+        let fleet = self
+            .ready_generation(self.registry.global_generation(), || {
+                Some(self.registry.global_generation())
+            })
+            .and_then(|fleet| warm(&fleet, UNKNOWN_MODEL_ID, None));
         let models = self.registry.get_models();
         for model in models.iter().filter(|m| m.as_str() != UNKNOWN_MODEL_ID) {
             if let Some(m) = self.registry.model_generation(model) {
@@ -1378,25 +1582,43 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
+    fn lookup_stated(&self, members: &[Arc<dyn Worker>]) -> (Box<[Option<Stated>]>, u64) {
         #[cfg(test)]
         FIXED_FACTS_CALLS.with(|calls| calls.set(calls.get() + 1));
         let held = self.held.read();
-        members
+        let mut missed = 0_u64;
+        let stated = members
             .iter()
             .map(|member| {
+                let ptr = Arc::as_ptr(member).cast::<()>();
+                let addr = ptr.addr();
                 let stated = held
                     .by_object
-                    .get(&place_of(member))
+                    .get(&addr)
                     .and_then(|row| held.objects.get(row))
                     .filter(|(_, laid)| Arc::ptr_eq(&laid.object, member))
-                    .map(|(_, laid)| laid.stated);
-                if stated.is_none() {
-                    self.unstated.fetch_add(1, Relaxed);
-                }
+                    .map(|(_, laid)| laid.stated)
+                    .or_else(|| {
+                        held.outgoing
+                            .get(&addr)
+                            .filter(|(w, _)| {
+                                w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast(), ptr)
+                            })
+                            .map(|(_, stated)| *stated)
+                    });
+                missed += u64::from(stated.is_none());
                 stated
             })
-            .collect()
+            .collect();
+        (stated, missed)
+    }
+
+    fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
+        let (stated, missed) = self.lookup_stated(members);
+        if missed > 0 {
+            self.unstated.fetch_add(missed, Relaxed);
+        }
+        stated
     }
 }
 
@@ -1412,6 +1634,16 @@ impl<G: Generation> Objects<G> {
         }
         #[cfg(not(feature = "in-process"))]
         let _ = ptr;
+    }
+
+    /// Hold the guard across a write that ends or replaces rows, past its last fleet publication:
+    /// a decider that cuts a fleet the write superseded still finds the facts of its members.
+    #[cfg(feature = "in-process")]
+    fn hold_outgoing(&self) -> Option<OutgoingGuard<'_, G>> {
+        (TypeId::of::<G>() == TypeId::of::<Members>()).then(|| {
+            self.held.write().outgoing_guards += 1;
+            OutgoingGuard(self)
+        })
     }
 
     fn remove_staged(&self, id: &ObjectId) -> Option<Arc<dyn Worker>> {
@@ -1534,9 +1766,27 @@ impl Objects<Members> {
 }
 
 #[cfg(all(test, feature = "controller"))]
+type AfterEndHook = Box<dyn FnMut(WorkerId)>;
+
+#[cfg(all(test, feature = "controller"))]
 thread_local! {
     static ROW_LENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMAINDERS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AFTER_END: std::cell::RefCell<Option<AfterEndHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_after_end(id: WorkerId) {
+    let mut hook = AFTER_END.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook.as_mut() {
+        hook(id);
+    }
+    AFTER_END.with(|slot| {
+        if slot.borrow().is_none() {
+            *slot.borrow_mut() = hook;
+        }
+    });
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -1565,6 +1815,23 @@ impl<G> Objects<G> {
 
     pub(super) fn staged_len(&self) -> usize {
         self.staged.lock().by_object.len()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_after_end_for_test(hook: impl FnMut(WorkerId) + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_END.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        AFTER_END.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_fixed_facts_calls() -> usize {
+        take_fixed_facts_calls()
     }
 
     #[cfg(feature = "controller")]

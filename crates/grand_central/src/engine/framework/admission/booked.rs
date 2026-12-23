@@ -101,16 +101,10 @@ impl LoadLimits {
     /// Says whether a ticket of the admission waits for the model: the
     /// word a request of a held band reads first ([`Self::open`]).
     pub(crate) fn waits(&self, any: bool) {
-        let was = if any {
-            self.latch.fetch_or(WAITS, SeqCst)
+        if any {
+            self.latch.fetch_or(WAITS, SeqCst);
         } else {
-            self.latch.fetch_and(!WAITS, SeqCst)
-        };
-        if self.takes_ends
-            && ((was & WAITS != 0) != any)
-            && self.pools.iter().any(|p| p.sizing.is_some())
-        {
-            self.owes.1.fetch_add(if any { 1 } else { -1 }, SeqCst);
+            self.latch.fetch_and(!WAITS, SeqCst);
         }
     }
 
@@ -260,20 +254,27 @@ impl LoadLimits {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Measure {
     pub(crate) room: f64,
+    pub(crate) request_room: f64,
     pub(crate) whole: f64,
     pub(crate) request: f64,
     pub(crate) token: f64,
     pub(crate) uncached: f64,
+    pub(crate) request_terms: super::RequestTerms,
     pub(crate) pool: u8,
 }
 
 impl Measure {
     pub(crate) const NONE: Self = Self {
         room: 0.0,
+        request_room: f64::INFINITY,
         whole: 0.0,
         request: 0.0,
         token: 0.0,
         uncached: 0.0,
+        request_terms: super::RequestTerms {
+            prompt: 0.0,
+            output: 0.0,
+        },
         pool: 0,
     };
 
@@ -288,23 +289,35 @@ impl Measure {
 
     #[inline(always)]
     pub(crate) fn full(&self) -> bool {
-        self.pool != 0 && self.room <= 0.0
+        self.pool != 0 && (self.room <= 0.0 || self.request_room <= 0.0)
     }
 
     /// None where the part cannot fit there; a part within a rounding of either bound leaves none
     /// where it fits.
     #[inline(always)]
     pub(crate) fn left_by(&self, part: Part, pools: u8) -> Option<f64> {
+        let mut req_left = f64::INFINITY;
         let asked = if pools & self.pool == 0 {
+            req_left = self.request_room;
             0.0
         } else {
-            let Part { tokens, uncached } = Left(part).whole();
-            let whole = self.request + f64::from(tokens) * self.token;
-            whole + f64::from(uncached) * self.uncached
+            let p = Left(part).whole();
+            let req = self.request_terms.load_of(part.tokens, p.output);
+            if req >= self.request_room {
+                return None;
+            }
+            if req > 0.0 {
+                req_left = self.request_room - req;
+            }
+            let whole = self.request + f64::from(p.tokens) * self.token;
+            whole + f64::from(p.uncached) * self.uncached
         };
+        if self.room.is_infinite() {
+            return Some(req_left.min(self.request_room));
+        }
         let left = self.room - asked;
         if left >= 0.0 && asked <= self.whole {
-            return Some(left);
+            return Some(left.min(req_left));
         }
         let rounding = Self::ROUNDING * (self.whole + asked);
         (-left <= rounding || asked > self.whole - rounding).then_some(0.0)
@@ -356,12 +369,25 @@ impl LoadLimits {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
         rules.all(|(rule, stated)| {
-            if rule.pool != pool || !rule.reads_sends() {
+            if rule.pool != pool {
+                return true;
+            }
+            let counts_request = rule.reads_request() && !self.counts_nothing(rule);
+            if counts_request && !rule.room_for(level, stated, (part.tokens, part.output)) {
+                return false;
+            }
+            if !rule.reads_sends() {
                 return true;
             }
             let (held, cap) = stated.read();
             let (held, added) = rule.live(load, turn, held, stated);
             let marks = rule.marks(&self.hold.entries, level, cap);
+            if counts_request
+                && rule.request_terms.load_of(part.tokens, part.output)
+                    >= self.room_of(marks.0, held, added)
+            {
+                return false;
+            }
             let asked = rule.added(counted);
             if fits(asked, cap, 0.0) {
                 fits(held.0 + added + asked, marks.0, 0.0)
@@ -410,10 +436,17 @@ impl LoadLimits {
     }
 
     fn room_on(&self, level: usize, at: usize, rule: &LoadLimitRule) -> Option<(f64, Measure)> {
-        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.lock();
+        let members = self.pools.get(rule.pool)?.sizing.as_ref()?.members();
         let mut whole = f64::INFINITY;
-        let mut best = None;
-        for member in members.values().filter_map(Weak::upgrade) {
+        let mut best: Option<(f64, f64, f64, f64)> = None;
+        let mut keep = |s: f64, q: f64, m: f64| {
+            let t = s.min(q);
+            best = Some(best.map_or((s, q, t, m), |(a, b, most, at)| {
+                let (most, at) = if t > most { (t, m) } else { (most, at) };
+                (a.max(s), b.max(q), most, at)
+            }));
+        };
+        for member in members.iter() {
             if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
                 continue;
             }
@@ -424,7 +457,20 @@ impl LoadLimits {
                 return None;
             }
             let mark = self.hold.entries.ceiling_of(level, cap);
-            let ((used, _), added) = rule.live(&member, turn, held, stated);
+            let req = if rule.reads_request() {
+                stated.room(level)
+            } else {
+                f64::INFINITY
+            };
+            if !rule.reads_sends() {
+                if req == f64::INFINITY {
+                    return None;
+                }
+                whole = whole.min(cap);
+                keep(f64::INFINITY, req, mark);
+                continue;
+            }
+            let ((used, _), added) = rule.live(member, turn, held, stated);
             let load = used + added;
             let room = if reaches(load, mark, 0.0) {
                 (mark - load).min(0.0)
@@ -432,20 +478,20 @@ impl LoadLimits {
                 mark - load
             };
             whole = whole.min(cap);
-            if best.is_none_or(|(most, _)| room > most) {
-                best = Some((room, mark));
-            }
+            keep(room, req, mark);
         }
-        let (room, mark) = best?;
+        let (room, request_room, most, mark) = best?;
         let measure = Measure {
             room,
+            request_room,
             whole,
             request: rule.terms.sent_requests + rule.terms.in_flight,
             token: rule.terms.sent_tokens,
             uncached: rule.uncached,
+            request_terms: rule.request_terms,
             pool: 1 << rule.pool,
         };
-        Some((room / mark, measure))
+        Some((most / mark, measure))
     }
 
     #[inline(never)]
@@ -453,11 +499,12 @@ impl LoadLimits {
         if self.waiting_for_count() || self.closed() & crossed_for(level) != 0 {
             return Measure::FULL;
         }
-        let rules = self
-            .rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.reads_sends());
+        let enforced = self.enforced_queue_pools();
+        let rules = self.rules.iter().enumerate().filter(|(_, rule)| {
+            enforced & (1 << rule.pool) != 0
+                && !self.counts_nothing(rule)
+                && (rule.reads_sends() || rule.reads_request())
+        });
         let measures = rules.filter_map(|(at, rule)| self.room_on(level, at, rule));
         let tightest = measures.min_by(|a, b| a.0.total_cmp(&b.0));
         tightest.map_or(Measure::NONE, |(_, measure)| measure)
@@ -476,9 +523,10 @@ impl LoadLimits {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
-        let members = sizing.lock();
-        let mut members = members.values().filter_map(Weak::upgrade);
-        members.any(|member| self.takes(&member, pool, asked, rejudge))
+        sizing
+            .members()
+            .iter()
+            .any(|member| self.takes(member, pool, asked, rejudge))
     }
 }
 
@@ -497,9 +545,11 @@ pub(crate) struct Left(pub(crate) Part);
 impl Booked for Left {
     #[inline(always)]
     fn whole(self) -> Part {
-        let Part { tokens, uncached } = self.0;
-        let uncached = if uncached == 0 { tokens } else { uncached };
-        Part { tokens, uncached }
+        let mut p = self.0;
+        if p.uncached == 0 {
+            p.uncached = p.tokens;
+        }
+        p
     }
 }
 
@@ -525,9 +575,8 @@ const SHARDS: usize = 16;
 
 /// One request whose part stands on the workers that its placing call
 /// picked: the member it stands on in each pool, the pools where it still
-/// stands, whether its decodes' part stands on to the decode's send
-/// ([`Admitted::books_to_send`]), and whether a decode call issued the
-/// side ([`Bookings::asked_by_call`]).
+/// stands, and whether its decodes' part stands on to the decode's send
+/// ([`Admitted::books_to_send`]).
 #[derive(Debug)]
 struct Booking {
     /// `None` where no load limit counts the picked worker there, and where the part was never put
@@ -539,12 +588,7 @@ struct Booking {
     left: i64,
     pools: u8,
     to_send: bool,
-    /// A decode call issued the pair's decode, and no other word of the
-    /// pair came since but a release of that side alone. The record then
-    /// stands with no pool left too: a call that takes no decode puts
-    /// the part on its worker again from it ([`Bookings::books_again`]).
-    asked: bool,
-    /// State of this single booking's `sent.in_flight` unsent unit once a
+    /// State of this single booking's `candidate.in_flight` unsent unit once a
     /// primary `Placed::guard` or `Placed::ahead` transfers it to `worker.load()`.
     in_flight: Option<super::UnsentInFlight>,
 }
@@ -648,7 +692,6 @@ impl Booking {
             pools,
             part: self.part,
             left: self.left,
-            asked: false,
             to_send: false,
             in_flight,
         }
@@ -774,6 +817,10 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
         Side::Prefill | Side::Decode | Side::Encode => Key::Lease(lease.id.0),
     })
 }
+
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct KeptOffer(Weak<LoadLimits>, Part, u8, i32);
 
 #[derive(Debug, Default)]
 struct Standing {
@@ -924,6 +971,39 @@ impl Admitted {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn kept_offer(&self, lease: u64) -> Option<KeptOffer> {
+        let s = self.bookings.of(Key::Lease(lease)).lock();
+        let OfLease::Offered {
+            room,
+            part,
+            pools,
+            band,
+            ..
+        } = s.outs.get(&lease)?
+        else {
+            return None;
+        };
+        Some(KeptOffer(Arc::downgrade(room), *part, *pools, *band))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_offer(&self, lease: u64, offer: KeptOffer, ended: Option<Side>) {
+        let KeptOffer(room, part, pools, band) = offer;
+        if let Some(room) = room.upgrade() {
+            self.keep_out(
+                lease,
+                OfLease::Offered {
+                    room,
+                    part,
+                    pools,
+                    band,
+                    ended,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         if standing.outs.is_empty() {
@@ -935,10 +1015,24 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn ended_side(&self, lease: u64, side: Side) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        match standing.outs.get_mut(&lease) {
-            Some(OfLease::Listed { room, listed }) => room.sent_listed(listed, side, None),
-            Some(OfLease::Offered { ended, .. }) => *ended = Some(side),
-            None => {}
+        if standing.outs.is_empty() {
+            return;
+        }
+        let Entry::Occupied(mut entry) = standing.outs.entry(lease) else {
+            return;
+        };
+        match entry.get_mut() {
+            OfLease::Listed { room, listed } => {
+                room.sent_listed(listed, side, None);
+            }
+            OfLease::Offered { ended, .. } if matches!(side, Side::Prefill | Side::Decode) => {
+                if ended.is_some_and(|first| first != side) {
+                    entry.remove();
+                } else {
+                    *ended = Some(side);
+                }
+            }
+            OfLease::Offered { .. } => {}
         }
     }
 
@@ -998,7 +1092,6 @@ impl Admitted {
             left,
             pools,
             to_send: false,
-            asked: false,
             in_flight: None,
         };
         let senders = self.senders.load();
@@ -1038,7 +1131,7 @@ impl Admitted {
     pub(crate) fn sent_booked(
         &self,
         (generation, key): BookingKey,
-        (pool, keep): (u8, bool),
+        pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
     ) -> bool {
@@ -1056,9 +1149,8 @@ impl Admitted {
             return false;
         };
         let booking = record.get_mut();
-        booking.asked = keep;
         let beside = |member: &Arc<Since>| self.sent_beside(went, sent.0, sent.1, member);
-        let mut booking = if booking.pools & !pool == 0 && !keep {
+        let mut booking = if booking.pools & !pool == 0 {
             record.remove()
         } else {
             booking.split_pool(pool)
@@ -1104,7 +1196,6 @@ impl Admitted {
         };
         let booking = record.get_mut();
         booking.ends_without_rejudge(pools);
-        booking.asked = false;
         if booking.pools == 0 {
             record.remove();
         }
@@ -1112,34 +1203,20 @@ impl Admitted {
 }
 
 impl Bookings {
-    pub(crate) fn unbook(&self, key: Key, pools: u8) {
-        self.end(key, pools, false);
-    }
-
-    /// [`Self::unbook`], by a word that is the release of the decode alone
-    /// where `released`. Behind a decode call such a release may be the
-    /// call's own, of a side it issued and could send to nobody: the
-    /// record of a pair that a call asked stays then, off the load limits, for
-    /// the part to stand again ([`Self::books_again`]). Every other word
-    /// ends that wait, and a record with no pool left goes with it. The
-    /// prefill's last word always comes, so no record outlives its pair.
-    ///
     /// The record is found once ([`Standing::record_of`]): the entry that
     /// reads it takes it out. Read by one find and removed by a second,
     /// the end of a booking hashed its key and probed the map twice.
-    fn end(&self, key: Key, pools: u8, released: bool) {
+    pub(crate) fn unbook(&self, key: Key, pools: u8) {
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
         };
         let booking = record.get_mut();
-        let asked = booking.asked && released;
-        if booking.pools & !pools == 0 && !asked {
+        if booking.pools & !pools == 0 {
             let mut booking = record.remove();
             drop(kept);
             booking.ends(pools);
         } else {
-            booking.asked = asked;
             let ending = booking.take_ending(pools);
             drop(kept);
             ending.unpick();
@@ -1174,49 +1251,14 @@ impl Bookings {
     /// A decode call issued the decode of the pair booked under `key`. A
     /// count of sends took the side at that issue where its stages hear
     /// of it: its part leaves the decodes' load limits. A side `kept` from the
-    /// profile books on to its send ([`Admitted::books_to_send`]). Either way
-    /// the record stays until the pair's next word: the call may take no
-    /// decode, and the part then stands again ([`Self::books_again`]).
-    /// One lock, the one this word took before it kept the record.
+    /// profile books on to its send ([`Admitted::books_to_send`]).
     pub(in crate::engine) fn asked_by_call(&self, key: Key, kept: bool) {
-        let mut records = self.of(key).lock();
-        let Some(booking) = records.booked.get_mut(&key) else {
-            return;
-        };
-        booking.asked = true;
         if kept {
-            booking.to_send = true;
-        } else {
-            let ending = booking.take_ending(DECODES);
-            drop(records);
-            ending.unpick();
-        }
-    }
-
-    /// Behind a decode call that took no decode: the pair stands as it
-    /// stood before the call, its decode chosen again, and its part
-    /// stands on the decodes' load limits again. It is booked with no test of
-    /// room: the request passed once, and no load limit holds it a second time.
-    /// A decode that stands chosen leaves with its prefill, so the mark of
-    /// a side that goes at its own instant is cleared. A pair that no call
-    /// asked, or that keeps no record under this engine, books nothing.
-    pub(in crate::engine) fn books_again(&self, key: Key) {
-        let mut kept = self.of(key).lock();
-        let Some(booking) = kept.booked.get_mut(&key) else {
-            return;
-        };
-        if !booking.asked {
-            return;
-        }
-        booking.asked = false;
-        booking.to_send = false;
-        if booking.pools & DECODES == 0 {
-            booking.pools |= DECODES;
-            let (member, part) = (booking.on[1].clone(), booking.part);
-            drop(kept);
-            if let Some(member) = member {
-                member.picked(part, 0);
+            if let Some(booking) = self.of(key).lock().booked.get_mut(&key) {
+                booking.to_send = true;
             }
+        } else {
+            self.unbook(key, DECODES);
         }
     }
 
@@ -1224,8 +1266,7 @@ impl Bookings {
     #[inline(never)]
     pub(in crate::engine) fn ended(&self, held: &HeldDecision<'_>, pools: u8) {
         if let Some(key) = booked(held.decision, held.lease) {
-            // A release that ends the prefill is the pair's last word.
-            self.end(key, pools, pools & FIRST == 0);
+            self.unbook(key, pools);
         }
     }
 
@@ -1243,14 +1284,12 @@ impl Bookings {
             return;
         };
         // The record's one lock holds the read of a part that stays and
-        // the end of one that leaves. The prefill's end is no release of
-        // the decode: a call's wait ends here.
+        // the end of one that leaves.
         let mut kept = self.of(key).lock();
         let Some(mut record) = kept.record_of(key) else {
             return;
         };
         let booking = record.get_mut();
-        booking.asked = false;
         if booking.to_send && booking.pools & DECODES != 0 {
             return;
         }
