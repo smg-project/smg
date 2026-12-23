@@ -1350,3 +1350,73 @@ fn a_failed_fill_at_the_chain_bound_stays_silent_and_retry_warns_once() {
         "successful retry after failed fill warns once: {retried}"
     );
 }
+
+#[test]
+fn live_token_is_lazy_and_shared_across_cell_chain() {
+    use crate::engine::{PlaceRequest, WorkerLists};
+
+    let workers: Arc<[Arc<dyn Worker>]> = (0..2).map(regular).collect();
+
+    // Non-admission single and chained entries never allocate a liveness token.
+    let (plain_a, plain_b) = (engine(), engine());
+    let plain_list = PublishedList::new(Arc::clone(&workers));
+    let m1 = plain_a.members_of(plain_list.lent());
+    let m2 = plain_b.members_of(plain_list.lent());
+    assert!(m1.live.get().is_none(), "unadmitted head skips token");
+    assert!(
+        m2.live.get().is_none(),
+        "unadmitted chain entry skips token"
+    );
+
+    let admitted_engine = || -> &'static InProcess {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        let admission = serde_json::from_str(
+            r#"{"load_limits":{"single":[{"limit":4,"metrics":[{"name":"sent.requests"}]}]}}"#,
+        )
+        .expect("admission");
+        doc.admissions.insert("batch".to_owned(), admission);
+        doc.bindings[0].admission = Some("batch".to_owned());
+        let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[])
+            .expect("admitted spec validates");
+        Box::leak(Box::new(InProcess::new(spec)))
+    };
+
+    // Order 1: head joins admission first, then a second admitting entry chains onto the cell.
+    let (adm_a, adm_b) = (admitted_engine(), admitted_engine());
+    let list_a = PublishedList::new(Arc::clone(&workers));
+    let head_a = adm_a.members_of(list_a.lent());
+    assert!(
+        head_a.live.get().is_none(),
+        "token stays unallocated until first admission join"
+    );
+    let req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    assert!(adm_a.place(&req_a).is_ok());
+    let tok_a1 = head_a.live.get().expect("join initialized token");
+    let chained_a = adm_b.members_of(list_a.lent());
+    let tok_a2 = chained_a.live.get().expect("chained entry inherited token");
+    assert!(Arc::ptr_eq(tok_a1, tok_a2), "chain shares one token");
+    let weak_a = Arc::downgrade(tok_a1);
+    drop(list_a);
+    assert_eq!(weak_a.strong_count(), 0, "dropping list expires token");
+
+    // Order 2: second admitting entry chains before head joins admission; both still share one token.
+    let (adm_c, adm_d) = (admitted_engine(), admitted_engine());
+    let list_b = PublishedList::new(Arc::clone(&workers));
+    let head_b = adm_c.members_of(list_b.lent());
+    assert!(head_b.live.get().is_none());
+    let chained_b = adm_d.members_of(list_b.lent());
+    let tok_b2 = chained_b
+        .live
+        .get()
+        .expect("chained entry initialized head");
+    let req_b = PlaceRequest::of(MODEL, WorkerLists::Single(list_b.lent()));
+    assert!(adm_c.place(&req_b).is_ok());
+    let tok_b1 = head_b.live.get().expect("head sees shared token");
+    assert!(
+        Arc::ptr_eq(tok_b1, tok_b2),
+        "head and chained entry share one token regardless of join order"
+    );
+    let weak_b = Arc::downgrade(tok_b1);
+    drop(list_b);
+    assert_eq!(weak_b.strong_count(), 0, "dropping list expires token");
+}
