@@ -847,7 +847,7 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   A standby judges no request, so the fleet's count is the sum over the replicas' pages.
   A gateway's page adds what that gateway decided alone or held on a ticket of its own, so one request can show on both pages.
 
-The engine also writes a log line where a load limit turns, and none at a request: each names the admission, the model and the load limit.
+The engine also writes a log line where a load limit turns, and none at a request: each names the admission, the model, the load limit and `room`.
 It warns where a load limit counts no worker, and says where it counts one again.
 No worker of its pool has capacity from the warning until that line.
 No line says that a worker turns overloaded or has capacity again.
@@ -862,7 +862,11 @@ The program whose engine judged the request writes it: a controller for what it 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
 
 A restate says each turn once: at a load report, at a change of a pool's lists and at the upkeep's pass.
-A new spec's engine starts each load limit anew: it says again a load limit that it finds with no counted worker.
+Each line carries `room`, a number that changes whenever a model's load limit is retired and created again.
+Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
+
+A new spec's engine starts each load limit anew, and a load limit is also made anew when a retired model comes back.
+It says again a load limit that it finds with no counted worker, unless a non-encoder pool lists none and never counted one.
 
 A host's `InProcess::close_admission` writes the step's close to the log once, with the requests the close refuses.
 It writes the line under a spec whose bindings name an admission, and wherever the close ended a ticket.
