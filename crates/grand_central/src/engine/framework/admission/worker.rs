@@ -560,6 +560,7 @@ struct RecheckStep {
     cleared: u64,
     added: u64,
     deferred: bool,
+    /// True when a finite rule read full, or when deferred to a restate that owes any wake itself.
     reads_full: bool,
 }
 
