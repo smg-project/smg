@@ -881,13 +881,12 @@ impl Feed {
         let by = hello.last_applied_acquired_by.clone();
         let stated =
             Take::stated(by, hello.last_applied_acquired_at_micros, place.term).map(|(t, _)| t);
-        let (place, restore) = match source.log.join_at(place, term, &take, stated.as_ref()) {
-            JoinPlace::Held(place) => (place, Restore::No),
-            JoinPlace::Missing => (place, Restore::Word(Why::Place(place))),
-            JoinPlace::OtherTake => (place, Restore::Word(Why::Take(place))),
-            JoinPlace::Unvouched => (place, Restore::Word(Why::NoTake(place))),
+        let (place, held, restore) = match source.log.join_at(place, term, &take, stated.as_ref()) {
+            JoinPlace::Held(place) => (place, true, Restore::No),
+            JoinPlace::Missing => (place, false, Restore::Word(Why::Place(place))),
+            JoinPlace::OtherTake => (place, false, Restore::Word(Why::Take(place))),
+            JoinPlace::Unvouched => (place, false, Restore::Word(Why::NoTake(place))),
         };
-        let held = matches!(restore, Restore::No);
         Self {
             term,
             take,

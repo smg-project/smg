@@ -773,17 +773,16 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
     let named_a = standby.shared.leader_elsewhere();
     lag.tell(Some((&take(&holder_a, 11), 1)));
 
+    let at_head = |mut frame: proto::ReplicationBatch, head: u64| {
+        frame.head_seq = head;
+        frame
+    };
     let first_entries = entries(&leader_a.1, start(&leader_a.1));
-    // Leader A advances to cut_3 (alpha still present), then removes alpha at seq 4 and adds gamma.
+    // Leader A advances to cut_3 (alpha still present); cut_3_at is leader A's head when sent.
     leader_a.0.upsert(facts("http://beta:8000", 1));
     let cut_3 = Arc::new(leader_a.0.checkpoint());
     let cut_3_at = cut_3.at;
     let cut_3_parts = parts(cut_3, now);
-    assert!(leader_a.0.remove(alpha_id, 1).is_some());
-    let removed_at = leader_a.1.head();
-    assert_eq!((removed_at.seq, removed_at.term), (cut_3_at.seq + 1, 1));
-    leader_a.0.upsert(facts("http://gamma:8000", 1));
-    let tail_after_cut = entries(&leader_a.1, cut_3_at);
 
     let applied = AtomicBool::new(false);
     let stream_a = async {
@@ -795,9 +794,16 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
             assert_eq!(opened.frame().await, Some(ack));
         }
         // Routine same-writer backlog resync at cut_3_at under the same term and take.
-        opened.says(stamped(resync(), &holder_a, 11, 1)).await;
+        opened
+            .says(at_head(stamped(resync(), &holder_a, 11, 1), cut_3_at.seq))
+            .await;
         for part in &cut_3_parts {
-            opened.says(stamped(part.clone(), &holder_a, 11, 1)).await;
+            opened
+                .says(at_head(
+                    stamped(part.clone(), &holder_a, 11, 1),
+                    cut_3_at.seq,
+                ))
+                .await;
         }
         let ack = Frame::Ack(proto::ReplicationAck { seq: cut_3_at.seq });
         assert_eq!(opened.frame().await, Some(ack));
@@ -810,6 +816,14 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
         standby.follower.place_with_take(),
         (cut_3_at, Some(take(&holder_a, 11)))
     );
+
+    // After the snapshot is sent, leader A removes alpha at seq 4 and adds gamma at seq 5.
+    assert!(leader_a.0.remove(alpha_id, 1).is_some());
+    let removed_at = leader_a.1.head();
+    assert_eq!((removed_at.seq, removed_at.term), (cut_3_at.seq + 1, 1));
+    leader_a.0.upsert(facts("http://gamma:8000", 1));
+    let gamma_at = leader_a.1.head();
+    let tail_after_cut = entries(&leader_a.1, cut_3_at);
     assert!(
         standby.follower.log.behind(removed_at),
         "same-writer forward resync must keep behind true so a (T, n+1) watcher waits instead of reviving a removed worker"
@@ -832,7 +846,12 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
         assert_eq!(hello.last_applied_acquired_at_micros, 11);
         assert_eq!(hello.last_applied_acquired_by, holder_a);
         for entry in &tail_after_cut {
-            opened.says(stamped(batch(entry), &holder_a, 11, 1)).await;
+            opened
+                .says(at_head(
+                    stamped(batch(entry), &holder_a, 11, 1),
+                    gamma_at.seq,
+                ))
+                .await;
             let ack = Frame::Ack(proto::ReplicationAck { seq: entry.at.seq });
             assert_eq!(opened.frame().await, Some(ack));
         }
@@ -840,7 +859,7 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
     };
     let (ended, ()) = tokio::join!(standby.stream(&named_a, &applied_tail), stream_tail);
     assert_eq!(ended.next, Next::Wait);
-    let gamma_at = leader_a.1.head();
+    assert!(lag.synced(now));
     assert!(standby.follower.log.holds(removed_at));
     assert!(standby.follower.log.holds(gamma_at));
 
@@ -896,18 +915,32 @@ async fn a_same_writer_backlog_resync_preserves_behind_and_holds_while_another_t
     let stream_b = async {
         let mut opened = bed_b.opened().await;
         assert!(matches!(opened.frame().await, Some(Frame::Hello(_))));
-        opened.says(stamped(resync(), &holder_b, 22, 1)).await;
+        opened
+            .says(at_head(stamped(resync(), &holder_b, 22, 1), b_cut_1_at.seq))
+            .await;
         for part in &b_parts_1 {
-            opened.says(stamped(part.clone(), &holder_b, 22, 1)).await;
+            opened
+                .says(at_head(
+                    stamped(part.clone(), &holder_b, 22, 1),
+                    b_cut_1_at.seq,
+                ))
+                .await;
         }
         let ack = Frame::Ack(proto::ReplicationAck {
             seq: b_cut_1_at.seq,
         });
         assert_eq!(opened.frame().await, Some(ack));
         // Second forward resync from the same replacement take B must NOT clear reused.
-        opened.says(stamped(resync(), &holder_b, 22, 1)).await;
+        opened
+            .says(at_head(stamped(resync(), &holder_b, 22, 1), b_cut_2_at.seq))
+            .await;
         for part in &b_parts_2 {
-            opened.says(stamped(part.clone(), &holder_b, 22, 1)).await;
+            opened
+                .says(at_head(
+                    stamped(part.clone(), &holder_b, 22, 1),
+                    b_cut_2_at.seq,
+                ))
+                .await;
         }
         let ack = Frame::Ack(proto::ReplicationAck {
             seq: b_cut_2_at.seq,

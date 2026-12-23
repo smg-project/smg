@@ -794,6 +794,8 @@ impl Log {
         ReadStamp(None, Some(restarts))
     }
 
+    /// `f` must restart this log on the calling thread: only there does the restart see `by` (the
+    /// take and the term it acquired), and a restart without it counts as unverified.
     pub(crate) fn restoring_as<R>(&self, by: Option<&(Take, u64)>, f: impl FnOnce() -> R) -> R {
         struct Reset(Option<(*const Log, Take, u64)>);
         impl Drop for Reset {
@@ -854,14 +856,10 @@ impl Log {
     pub(crate) fn join_at(&self, at: Position, t: u64, led: &Take, by: Option<&Take>) -> JoinPlace {
         use JoinPlace::{Held, Missing, OtherTake, Unvouched};
         let ring = self.ring.lock();
-        if at == Position::default() && ring.watched.floor == ring.first {
-            return Held(ring.first);
-        }
-        if at.term == 0 || !ring.continues(at) {
-            return Missing;
-        }
         let own = || (at.term == t && self.leads_in(&ring, t).is_ok()).then_some(led);
         match (ring.watched.take_for(at.term).or_else(own), by) {
+            _ if at == Position::default() && ring.watched.floor == ring.first => Held(ring.first),
+            _ if at.term == 0 || !ring.continues(at) => Missing,
             (Some(w), Some(s)) if w == s => Held(at),
             (Some(_), Some(_)) => OtherTake,
             _ => Unvouched,

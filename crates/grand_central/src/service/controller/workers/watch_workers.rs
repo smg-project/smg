@@ -746,7 +746,7 @@ impl Watching {
                     if self.source.term.is_none() && feed.behind(place) {
                         return Poll::Pending;
                     }
-                    if feed.log.head_and_restarts().1 != self.restarts || !feed.holds(place) {
+                    if !feed.holds(place) {
                         let another = self.source.term.is_some() && !feed.passed(place);
                         let (store, now) = (&self.source.store, now.into_std());
                         let first = !store.decides_nothing(now);

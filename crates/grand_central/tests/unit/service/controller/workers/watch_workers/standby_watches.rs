@@ -521,6 +521,130 @@ async fn a_same_writer_backlog_resync_keeps_a_behind_watch_held_and_post_restore
     assert!(matches!(word.event, Some(Event::SnapshotRequired(_))));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_watch_parked_across_a_same_writer_restore_does_not_hold_decisions_after_promotion() {
+    use crate::service::elector::Take;
+
+    let take_a = Take {
+        holder: "leader-a".to_owned(),
+        stamp: 11,
+    };
+    let take_b = Take {
+        holder: "leader-b".to_owned(),
+        stamp: 22,
+    };
+
+    let leader_a = leader();
+    leader_a.register(0, 1, "model-a");
+    let mut standby = standby();
+    standby.follows(&leader_a);
+    standby
+        .feed
+        .log
+        .note_take(leader_a.head().term, None, true, take_a.clone());
+
+    leader_a.register(1, 1, "model-a");
+    let cut_a = leader_a.objects.checkpoint(&leader_a.store);
+    let cut_at = cut_a.at;
+    leader_a.register(2, 1, "model-a");
+    let target = leader_a.head();
+    assert_eq!((target.seq, target.term), (cut_at.seq + 1, cut_at.term));
+
+    // Park the watch on `(T, n+1)` before the same-writer restore at `(T, n)`.
+    let mut parked = standby.watch(Start::After(target), &[]);
+    parks(&mut parked, Waker::noop());
+
+    let restored = standby
+        .feed
+        .log
+        .restoring_as(Some(&(take_a.clone(), cut_at.term)), || {
+            standby.follower.restore(cut_a, None, Default::default())
+        });
+    assert!(matches!(restored, Ok(true)), "{restored:?}");
+    parks(&mut parked, Waker::noop());
+
+    // Replay reaches `target` and standby promotes with an unproven list before the next poll.
+    standby.follows(&leader_a);
+    assert!(standby.feed.holds(target));
+    assert_eq!(
+        standby.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby.store.lead_taken(2, false);
+    standby.store.set_term(2);
+    standby.store.lead_opened(clock());
+    standby.lag.forget();
+    standby.role.send_replace(Some(2));
+    assert!(standby.store.list_unproven(clock()));
+
+    let polled = poll(&mut parked, Waker::noop());
+    assert!(
+        !standby.store.decides_nothing(clock()),
+        "watch parked across verified same-writer restore must not engage holds_watch after promotion"
+    );
+    let Poll::Ready(Some(Ok(word))) = polled else {
+        panic!("expected SnapshotRequired after restart invalidation, got {polled:?}");
+    };
+    assert!(matches!(word.event, Some(Event::SnapshotRequired(_))));
+    assert!(parked.next().await.is_none());
+
+    // Converse: a foreign-writer restore marks term 1 reused, so the parked watch still holds.
+    let leader_a2 = leader();
+    leader_a2.register(0, 1, "model-a");
+    let mut standby_other = super::standby();
+    standby_other.follows(&leader_a2);
+    standby_other
+        .feed
+        .log
+        .note_take(leader_a2.head().term, None, true, take_a);
+
+    let leader_b = leader();
+    leader_b.register(90, 1, "model-a");
+    leader_b.register(91, 1, "model-a");
+    let cut_b = leader_b.objects.checkpoint(&leader_b.store);
+    let cut_b_at = cut_b.at;
+    leader_b.register(92, 1, "model-a");
+    let foreign_target = leader_b.head();
+    assert_eq!(
+        (foreign_target.seq, foreign_target.term),
+        (cut_b_at.seq + 1, cut_b_at.term)
+    );
+
+    let mut foreign_watch = standby_other.watch(Start::After(foreign_target), &[]);
+    parks(&mut foreign_watch, Waker::noop());
+
+    let restored = standby_other
+        .feed
+        .log
+        .restoring_as(Some(&(take_b, cut_b_at.term)), || {
+            standby_other
+                .follower
+                .restore(cut_b, None, Default::default())
+        });
+    assert!(matches!(restored, Ok(true)), "{restored:?}");
+    standby_other.follows(&leader_b);
+    assert!(!standby_other.feed.holds(foreign_target));
+    assert_eq!(
+        standby_other.elector.tick(Instant::now()).expect("a tick"),
+        TickOutcome::Acquired { term: 2 }
+    );
+    standby_other.store.lead_taken(2, false);
+    standby_other.store.set_term(2);
+    standby_other.store.lead_opened(clock());
+    standby_other.lag.forget();
+    standby_other.role.send_replace(Some(2));
+
+    parks(&mut foreign_watch, Waker::noop());
+    assert!(
+        standby_other.store.decides_nothing(clock()),
+        "foreign-writer restore must still engage holds_watch on unproven promotion"
+    );
+    time::sleep(MemoryStore::UNPROVEN_FOR + LOOK + QUARTER).await;
+    let word = next(&mut foreign_watch).await;
+    assert!(matches!(word.event, Some(Event::SnapshotRequired(_))));
+    assert!(foreign_watch.next().await.is_none());
+}
+
 #[tokio::test]
 async fn a_standbys_watch_stands_through_its_replicas_take_and_ends_with_that_lead() {
     let leader = leader();

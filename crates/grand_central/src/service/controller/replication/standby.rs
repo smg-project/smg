@@ -1205,9 +1205,14 @@ impl Standby {
         let opened = client.replicate(request);
         let (take_verified, mut batches) = match timeout(self.quiet, opened).await {
             Ok(Ok(opened)) => {
-                let has = |key| opened.metadata().get(key).is_some_and(|v| v == "1");
-                self.follower.expect_copies(has(RATE_LIMIT_COPIES));
-                (has(TAKE_VERIFIED), opened.into_inner())
+                self.follower.expect_copies(
+                    opened
+                        .metadata()
+                        .get(RATE_LIMIT_COPIES)
+                        .is_some_and(|value| value == "1"),
+                );
+                let verified = opened.metadata().get(TAKE_VERIFIED);
+                (verified.is_some_and(|v| v == "1"), opened.into_inner())
             }
             Ok(Err(status)) => return Ended::refused(&status, false),
             Err(_quiet) => return Ended::waits(false, self.silent("opened no stream")),
@@ -1262,7 +1267,8 @@ impl Standby {
                     Ok(true) => {}
                     // The rows landed alone. A redial must not vouch for the cut's spending.
                     Ok(false) if self.follower.place() == at => {
-                        return self.lost(leader, at, landed);
+                        let why = "snapshot spending did not install; asking for snapshot";
+                        return self.lost(leader, at, landed, Some(why));
                     }
                     Ok(false) => return Ended::unfollowed(at, landed),
                     Err(refused) => return sync.unread(refused, landed),
@@ -1287,7 +1293,8 @@ impl Standby {
                     && !sync.matches_position(place, by.as_ref(), take_verified)
                 {
                     self.fresh.store(false, Ordering::Relaxed);
-                    return self.lost(leader, place, landed);
+                    let why = "cannot verify leader take; asking for snapshot";
+                    return self.lost(leader, place, landed, Some(why));
                 }
                 match self.follower.apply(&batch, now) {
                     Ok(()) => {}
@@ -1298,7 +1305,7 @@ impl Standby {
                         if partly {
                             self.fresh.store(false, Ordering::Relaxed);
                         }
-                        return self.lost(leader, at, landed || partly);
+                        return self.lost(leader, at, landed || partly, None);
                     }
                     Err(Halt::Unread(refused)) => return sync.unread(refused, landed),
                 }
@@ -1332,7 +1339,9 @@ impl Standby {
         }
     }
 
-    fn lost(&self, leader: &Leader, at: Position, landed: bool) -> Ended {
+    fn lost(&self, leader: &Leader, at: Position, landed: bool, why: Option<&str>) -> Ended {
+        const LOST: &str =
+            "an event of the leader's did not land on this standby; it asks to be restored from a snapshot";
         self.asks.store(true, Ordering::Relaxed);
         self.lag.asked();
         self.lag.forget();
@@ -1341,7 +1350,7 @@ impl Standby {
             leader = %leader.controller_id,
             seq = at.seq,
             term = at.term,
-            "an event of the leader's did not land on this standby; it asks to be restored from a snapshot"
+            "{}", why.unwrap_or(LOST)
         );
         if self.fresh.load(Ordering::Relaxed) {
             let why = "restored twice with no event landed between".to_owned();
