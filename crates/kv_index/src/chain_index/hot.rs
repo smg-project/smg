@@ -35,9 +35,8 @@ impl HotCoverage {
     }
 
     fn any_holder(&self) -> u32 {
-        let f = |i: usize| Some(self.s.as_flattened()[i].load(Relaxed)).filter(|&b| b != 0);
-        let at = |i| f(i).map(|b| b.trailing_zeros() * 64 + i as u32);
-        (0..64).find_map(at).unwrap_or(GONE)
+        let f = |i: usize| self.s.as_flattened()[i].load(Relaxed).trailing_zeros() * 64 + i as u32;
+        (0..64).map(f).find(|&w| w < 4096).unwrap_or(GONE)
     }
 
     pub(super) fn only(&self, w: u32) -> bool {
@@ -91,9 +90,8 @@ impl ChainIndex {
 
     /// Callers hold `meta`: a witness handoff in flight reads as empty.
     pub(super) fn is_empty_cov(&self, c: Coverage<'_>) -> bool {
-        let h = self.slab.hot_at(c);
-        let e = || coverage_is_empty(c, self.coverage_words());
-        h.map_or_else(e, |h| h.witness.0.load(Acquire) == GONE)
+        let h = Option::map(self.slab.hot_at(c), |h| h.witness.0.load(Acquire) == GONE);
+        h.unwrap_or_else(|| coverage_is_empty(c, self.coverage_words()))
     }
 
     #[cold]
