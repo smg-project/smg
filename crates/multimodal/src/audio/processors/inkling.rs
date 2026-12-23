@@ -530,6 +530,16 @@ fn window_chunk(
     }
 }
 
+fn dmel_chunk_shapes_ok(
+    mag_cols_len: usize,
+    fft_bins: usize,
+    count: usize,
+    n_mels: usize,
+    out_len: usize,
+) -> bool {
+    n_mels > 0 && mag_cols_len >= fft_bins && count <= FRAMES_PER_CHUNK && out_len == count * n_mels
+}
+
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2+fma"))
@@ -541,28 +551,20 @@ fn fill_mag_cols_sub(
     n_fft: usize,
     fft_bins: usize,
 ) -> bool {
-    debug_assert!(
-        n_fft > 0
-            && fft_bins <= n_fft
+    let sub_count = frames.len() / n_fft;
+    assert!(
+        fft_bins <= n_fft
             && frames.len().is_multiple_of(n_fft)
-            && mag_cols.len() >= fft_bins
-            && k_start + frames.len() / n_fft <= FRAMES_PER_CHUNK
+            && k_start
+                .checked_add(sub_count)
+                .is_some_and(|end| end <= FRAMES_PER_CHUNK),
+        "fill_mag_cols_sub shape mismatch"
     );
-    let Some(mag_cols) = mag_cols
-        .get_mut(..fft_bins)
-        .filter(|_| n_fft > 0 && fft_bins <= n_fft)
-    else {
-        return false;
-    };
+    let mag_cols = &mut mag_cols[..fft_bins];
     let mut sub_finite = true;
-    for (j, frame_bins) in frames.chunks_exact(n_fft).enumerate() {
+    for j in 0..sub_count {
         let k = k_start + j;
-        if k >= FRAMES_PER_CHUNK {
-            break;
-        }
-        let Some(bins) = frame_bins.get(..fft_bins) else {
-            return false;
-        };
+        let bins = &frames[j * n_fft..j * n_fft + fft_bins];
         for b in 0..fft_bins {
             let bin = bins[b];
             let m = bin.re.mul_add(bin.re, bin.im * bin.im).max(1e-10).sqrt();
@@ -573,6 +575,8 @@ fn fill_mag_cols_sub(
     sub_finite
 }
 
+/// Caller must have written `mag_cols[..fft_bins].0[..count]` for this chunk and
+/// pass `chunk_finite == true` only when all of those lanes are finite.
 #[cfg_attr(
     target_arch = "x86_64",
     multiversion::multiversion(targets("x86_64+avx2+fma"))
@@ -592,10 +596,9 @@ fn dmel_from_mag_cols(
     out_chunk: &mut [f32],
 ) {
     let n_mels = bands.len();
-    let Some(mag_cols) = mag_cols
-        .get_mut(..fft_bins)
-        .filter(|_| n_mels > 0 && count <= FRAMES_PER_CHUNK && out_chunk.len() == count * n_mels)
-    else {
+    let shapes_ok = dmel_chunk_shapes_ok(mag_cols.len(), fft_bins, count, n_mels, out_chunk.len());
+    debug_assert!(shapes_ok);
+    let Some(mag_cols) = mag_cols.get_mut(..fft_bins).filter(|_| shapes_ok) else {
         return;
     };
     if count < FRAMES_PER_CHUNK {
