@@ -8,7 +8,10 @@ use super::{
     expectations::COUNT_WORDS, first_named, first_written, not_supported_yet, HarnessFlag, Step,
     REQUEST_NUMBER,
 };
-use crate::written::{key_written, Written};
+use crate::{
+    invariants::rate_limit::flag_value,
+    written::{key_written, Written},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +21,8 @@ pub struct Worker {
     pub args: Vec<String>,
     #[serde(default, deserialize_with = "key_written")]
     pub wire: Written<Wire>,
+    #[serde(default, deserialize_with = "key_written")]
+    pub tokenizer: Written<TokenizerSource>,
     #[serde(default, deserialize_with = "key_written")]
     pub role: Written<Role>,
     #[serde(default, deserialize_with = "key_written")]
@@ -55,11 +60,20 @@ impl Worker {
             self.role != Some(None),
             "the worker `{name}`: `role` is null: write `single`, `prefill`, `decode` or `encode`, or leave the key out"
         );
+        ensure!(
+            self.tokenizer != Some(None),
+            "the worker `{name}`: `tokenizer` is null: write `local` or `remote`, or leave the key out"
+        );
+        ensure!(
+            self.speaks_grpc() || !self.remote_tokenizer(),
+            "the worker `{name}`: `tokenizer: remote` requires `wire: grpc`"
+        );
+        ensure!(
+            !self.remote_tokenizer() || flag_value(&self.args, "--grpc-wire") != Some("trtllm"),
+            "the worker `{name}`: `tokenizer: remote` is not served on `--grpc-wire trtllm`: \
+             that wire states no tokenizer path"
+        );
         let unsupported = first_written([
-            (
-                self.role == Some(Some(Role::Encode)),
-                "`workers[].role` `encode`",
-            ),
             (self.ranks.is_some(), "`workers[].ranks`"),
             (self.provider.is_some(), "`workers[].provider`"),
         ]);
@@ -81,6 +95,21 @@ impl Worker {
                 "the worker `{name}` names in its `args` `{word}`: write `workers[].role` instead"
             );
         }
+        if self.speaks_grpc() {
+            if let Some(word) = first_named(
+                &self.args,
+                [
+                    "--tokenizer",
+                    "--advertised-tokenizer-path",
+                    "--tokenizer-bundle",
+                ],
+            ) {
+                bail!(
+                    "the worker `{name}` names in its `args` `{word}`: the harness sets the \
+                     tokenizer for a cell with a gRPC worker"
+                );
+            }
+        }
         for flag in harness {
             let words = flag.worker_words().iter().copied();
             if let Some(word) = first_named(&self.args, words) {
@@ -97,6 +126,10 @@ impl Worker {
         self.wire == Some(Some(Wire::Grpc))
     }
 
+    pub(crate) fn remote_tokenizer(&self) -> bool {
+        self.tokenizer.flatten() == Some(TokenizerSource::Remote)
+    }
+
     pub(crate) fn starts_later(&self) -> bool {
         self.joins.flatten() == Some(Joins::Later)
     }
@@ -105,22 +138,62 @@ impl Worker {
         self.role.flatten().unwrap_or(Role::Single)
     }
 
-    pub(crate) fn is_pair_side(&self) -> bool {
-        matches!(self.role(), Role::Prefill | Role::Decode)
+    pub(crate) fn is_disaggregated(&self) -> bool {
+        self.role() != Role::Single
     }
 
     pub(crate) fn needs_bootstrap_port(&self) -> bool {
-        self.role() == Role::Prefill
+        matches!(self.role(), Role::Prefill | Role::Encode)
+    }
+
+    pub(crate) fn mock_flag_value(&self, flag: &str) -> Option<&str> {
+        let mut found = None;
+        let mut iter = self.args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--zmq-lockstep" => {}
+                "-h" | "--help" => return None,
+                other => {
+                    let value = iter.next().map(String::as_str);
+                    if other == flag {
+                        found = value;
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    pub(crate) fn is_realistic(&self) -> bool {
+        self.mock_flag_value("--engine") == Some("realistic")
+    }
+
+    pub(crate) fn non_tokenspeed_wire(&self) -> bool {
+        let (mut wire, mut args) = (None, self.args.iter());
+        while let Some(arg) = args.next() {
+            if arg == "--grpc-wire" {
+                wire = args.next().map(String::as_str);
+            } else if let Some(v) = arg.strip_prefix("--grpc-wire=") {
+                wire = Some(v);
+            }
+        }
+        wire.is_some_and(|w| w != "tokenspeed")
     }
 }
 
 pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()> {
-    if !workers.iter().any(Worker::is_pair_side) {
+    if !workers.iter().any(Worker::is_disaggregated) {
         return Ok(());
     }
     ensure!(
         !workers.iter().any(|worker| worker.role() == Role::Single),
-        "`workers` mixes `single` with `prefill` or `decode` roles"
+        "`workers` mixes `single` with `prefill`, `decode` or `encode` roles"
+    );
+    ensure!(
+        workers
+            .iter()
+            .all(|w| w.role() != Role::Encode || w.speaks_grpc()),
+        "`encode` workers require `wire: grpc`"
     );
     let has_prefill = workers.iter().any(|worker| worker.role() == Role::Prefill);
     let has_decode = workers.iter().any(|worker| worker.role() == Role::Decode);
@@ -137,6 +210,13 @@ pub(super) fn check_roles(workers: &[Worker], has_controller: bool) -> Result<()
     ensure!(
         prefill_at_start && decode_at_start,
         "disaggregated `workers` must start with at least one `prefill` and at least one `decode` worker"
+    );
+    ensure!(
+        !workers.iter().any(|w| w.role() == Role::Encode)
+            || workers
+                .iter()
+                .any(|w| w.role() == Role::Encode && !w.starts_later()),
+        "disaggregated `workers` with `encode` must start with at least one `encode` worker"
     );
     if has_controller {
         return Err(not_supported_yet("worker roles under `controller`"));
@@ -165,7 +245,7 @@ pub(super) fn unsupported_over_grpc(workers: &[Worker], script: &[Step]) -> Opti
         ),
     ])
     .or_else(|| {
-        let pair = workers.iter().any(Worker::is_pair_side);
+        let pair = workers.iter().any(Worker::is_disaggregated);
         sends()
             .filter(|send| send.open)
             .find_map(|s| unsupported_open_body(s.path.as_deref(), s.body.as_ref()?, pair))
@@ -215,6 +295,13 @@ pub(crate) fn is_plain_name(name: &str) -> bool {
 pub enum Wire {
     Http,
     Grpc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenizerSource {
+    Local,
+    Remote,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

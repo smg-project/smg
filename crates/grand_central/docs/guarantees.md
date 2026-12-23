@@ -105,7 +105,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | An incoming `Decide` frame, unknown fields included | 64 KiB |
 | A request ID | 1 to 256 bytes |
 | The headers of a request | 256, at positions 0 to 255 |
-| The credits of a decide stream | 128 |
+| The credits of a decide stream | 1,024 |
 | The decide streams of a gateway | 256 |
 | The wait for `Hello` | 5 seconds |
 | The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |

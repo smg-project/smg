@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "controller"))]
+use std::cell::Cell;
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering;
 use std::{ops::Deref, sync::Arc};
@@ -113,7 +115,7 @@ impl<'d> Loaded<'_, 'd> {
         maker: &impl RequestMaker,
         phase: Phase,
         name: &[u8],
-    ) -> Option<Self> {
+    ) -> Option<(Self, bool)> {
         let document = self.document;
         let engine = document.spec.engine();
         let binding = match engine.binding_position(maker.model(), phase) {
@@ -123,14 +125,16 @@ impl<'d> Loaded<'_, 'd> {
             found => found,
         };
         let Some(binding) = binding else {
-            return Some(self);
+            return Some((self, false));
         };
-        let named = document.named(binding, name).ok()?;
-        let named = named.and_then(|(named, _)| named);
-        Some(named.map_or(self, |named| Self {
+        let found = document.named(binding, name).ok()?;
+        let accepted = found.is_some();
+        let named = found.and_then(|(named, _)| named);
+        let deciding = named.map_or(self, |named| Self {
             document: named,
             ..self
-        }))
+        });
+        Some((deciding, accepted))
     }
 }
 
@@ -181,6 +185,8 @@ impl Loaded<'_, '_> {
 
 impl InProcess {
     fn made_of(&self, spec: &AppliedSpec, lent: LentList<'_>) -> PoolMembers {
+        #[cfg(all(test, feature = "controller"))]
+        MADE_OF_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(
             lent.facts
                 .is_none_or(|facts| facts.len() == lent.workers.len()),
@@ -200,8 +206,12 @@ impl InProcess {
         let mut stated = lent.facts.unwrap_or_default().iter();
         let facts_of = |_: &Arc<dyn Worker>| stated.next().copied().unwrap_or_default();
         let mut members = self.pool_members_with_fixed_facts(spec, lent.workers, facts_of);
-        if let (Some(records), Some(summary)) = (members.records.get_mut(), lent.cell.summary()) {
-            records.set_summary(summary);
+        if let Some(records) = members.records.get_mut() {
+            if let Some(summary) = lent.cell.summary() {
+                records.set_summary(summary);
+            } else if let Some(decode_members) = lent.cell.standalone_members() {
+                records.set_decode_members(decode_members);
+            }
         }
         members
     }
@@ -242,4 +252,14 @@ impl InProcess {
         let document = self.in_force();
         self.under(&document).members_of(lent)
     }
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static MADE_OF_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_made_of_calls() -> usize {
+    MADE_OF_CALLS.with(|calls| calls.replace(0))
 }

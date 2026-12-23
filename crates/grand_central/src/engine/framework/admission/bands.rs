@@ -1,6 +1,7 @@
-use crate::document::spec::{QueueOrder, QueuePreemptible};
+use super::percent_of;
+use crate::document::spec::{AdmissionQueue, QueueOrder, QueuePreemptible};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BandTerms {
     /// Both ends are inclusive. The upper end is the queue priority.
     pub(crate) bands: (i32, i32),
@@ -9,13 +10,34 @@ pub(crate) struct BandTerms {
     pub(crate) starvation_threshold_ms: u32,
     pub(crate) queue_size: u16,
     pub(crate) queue_order: QueueOrder,
-    /// The fraction of each limit that lower bands must leave free.
-    pub(crate) reserved_share: f64,
+    /// Whole percent (1..=100) of each worker's ceiling under which this queue passes.
+    pub(crate) limit_percent: u8,
+}
+
+impl Default for BandTerms {
+    fn default() -> Self {
+        Self::NOTHING
+    }
 }
 
 impl BandTerms {
+    pub(crate) const WHOLE: u8 = AdmissionQueue::WHOLE_LIMIT;
+
+    pub(crate) const NOTHING: Self = Self {
+        bands: (0, 0),
+        queue_timeout_ms: 0,
+        starvation_threshold_ms: 0,
+        queue_size: 0,
+        queue_order: QueueOrder::Fifo,
+        limit_percent: Self::WHOLE,
+    };
+
     pub(crate) const fn names(&self, band: i32) -> bool {
         self.bands.0 <= band && band <= self.bands.1
+    }
+
+    pub(crate) const fn passed_until_ms(&self) -> u32 {
+        self.queue_timeout_ms.div_ceil(2)
     }
 
     pub(crate) const fn every_turn(order: QueueOrder) -> bool {
@@ -28,10 +50,11 @@ pub(crate) struct BandEntries {
     entries: [BandTerms; Self::MOST],
     listed: u8,
     ages: bool,
+    passes: bool,
     aged: [u8; Self::MOST],
-    floors: [i32; Self::MOST],
-    reserving: u8,
-    factors: [f64; Self::LEVELS],
+    level_tops: [i32; Self::MOST],
+    lowered: u8,
+    percents: [u8; Self::LEVELS],
     chosen: u8,
     rights: u8,
     reaches: [QueuePreemptible; Self::MOST],
@@ -64,20 +87,14 @@ impl BandEntries {
     const BY_SIZE: u8 = 0x20;
 
     pub(crate) const NONE: Self = Self {
-        entries: [BandTerms {
-            bands: (0, 0),
-            queue_timeout_ms: 0,
-            starvation_threshold_ms: 0,
-            queue_size: 0,
-            queue_order: QueueOrder::Fifo,
-            reserved_share: 0.0,
-        }; Self::MOST],
+        entries: [BandTerms::NOTHING; Self::MOST],
         listed: 0,
         ages: false,
+        passes: false,
         aged: [u8::MAX; Self::MOST],
-        floors: [0; Self::MOST],
-        reserving: 0,
-        factors: [1.0; Self::LEVELS],
+        level_tops: [0; Self::MOST],
+        lowered: 0,
+        percents: [BandTerms::WHOLE; Self::LEVELS],
         chosen: 0,
         rights: 0,
         reaches: [QueuePreemptible::Never; Self::MOST],
@@ -118,27 +135,37 @@ impl BandEntries {
         if let Some(aged) = entries.aged.get_mut(..aged) {
             aged.sort_unstable_by_key(|&at| table.get(usize::from(at)).map(|entry| entry.bands.0));
         }
-        let mut over = entries.entries;
-        let over = over
-            .get_mut(..usize::from(entries.listed))
-            .unwrap_or_default();
-        over.sort_unstable_by_key(|entry| core::cmp::Reverse(entry.bands.0));
-        let mut reserving = over.iter().filter(|entry| entry.reserved_share > 0.0);
-        let mut reserved = 0.0;
-        let levels = entries
-            .floors
-            .iter_mut()
-            .zip(entries.factors.iter_mut().skip(1));
-        for (floor, factor) in levels {
-            if let Some(entry) = reserving.next() {
-                (*floor, reserved) = (entry.bands.0, reserved + entry.reserved_share);
-                entries.reserving += 1;
-            }
-            *factor = 1.0 - reserved;
-        }
-        entries.banded = entries.reserving != 0;
         entries.apart = entries.chosen != 0;
-        entries
+        entries.passes = entries.ages || entries.chosen != 0;
+        let own = table.map(|entry| (entry.bands, entry.limit_percent));
+        entries.lowering(own.into_iter().take(usize::from(entries.listed)))
+    }
+
+    pub(crate) fn lowering(mut self, ceilings: impl IntoIterator<Item = ((i32, i32), u8)>) -> Self {
+        let mut over = [((0, 0), BandTerms::WHOLE); Self::MOST];
+        let mut queues = 0;
+        for (kept, ceiling) in over.iter_mut().zip(ceilings) {
+            *kept = ceiling;
+            queues += 1;
+        }
+        let over = over.get_mut(..queues).unwrap_or_default();
+        over.sort_unstable_by_key(|&((least, _), _)| core::cmp::Reverse(least));
+        let mut stated = over.iter();
+        let mut lowest = BandTerms::WHOLE;
+        (self.level_tops, self.lowered) = ([0; Self::MOST], 0);
+        let levels = self
+            .level_tops
+            .iter_mut()
+            .zip(self.percents.iter_mut().skip(1));
+        for (top, percent) in levels {
+            if let Some(&((_, most), own)) = stated.find(|(_, own)| *own < lowest) {
+                (*top, lowest) = (most, own);
+                self.lowered += 1;
+            }
+            *percent = lowest;
+        }
+        self.banded = self.lowered != 0 || self.rights != 0;
+        self
     }
 
     pub(crate) fn over(mut self, tops: impl IntoIterator<Item = i32>) -> Self {
@@ -174,8 +201,8 @@ impl BandEntries {
         self.tops[0]
     }
 
-    pub(crate) const fn reserves(&self) -> bool {
-        self.reserving != 0
+    pub(crate) const fn lowers(&self) -> bool {
+        self.lowered != 0
     }
 
     pub(crate) const fn banded(&self) -> bool {
@@ -187,16 +214,16 @@ impl BandEntries {
     }
 
     pub(crate) fn level_of(&self, band: i32) -> usize {
-        if !self.reserves() {
+        if !self.lowers() {
             return 0;
         }
-        self.level_under(band)
+        self.lowered_level(band)
     }
 
-    /// Call only when some entry reserves room.
-    pub(crate) fn level_under(&self, band: i32) -> usize {
-        let floors = self.floors.iter().take(usize::from(self.reserving));
-        floors.filter(|&&floor| floor > band).count()
+    /// Call only when some queue states a `limit_percent` under 100.
+    pub(crate) fn lowered_level(&self, band: i32) -> usize {
+        let tops = self.level_tops.iter().take(usize::from(self.lowered));
+        tops.filter(|&&top| top >= band).count()
     }
 
     #[inline(always)]
@@ -204,17 +231,17 @@ impl BandEntries {
         if level == 0 {
             return ceiling;
         }
-        self.factors
+        self.percents
             .get(level)
-            .map_or(ceiling, |factor| ceiling * factor)
+            .map_or(ceiling, |&percent| percent_of(ceiling, percent))
     }
 
     pub(crate) fn levels(&self) -> usize {
-        usize::from(self.reserving) + 1
+        usize::from(self.lowered) + 1
     }
 
     pub(crate) const fn every_level(&self) -> u64 {
-        (2 << self.reserving) - 1
+        (2 << self.lowered) - 1
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
@@ -223,6 +250,10 @@ impl BandEntries {
 
     pub(crate) const fn ages(&self) -> bool {
         self.ages
+    }
+
+    pub(crate) const fn passes(&self) -> bool {
+        self.passes
     }
 
     pub(crate) fn sizes(&self, band: i32) -> bool {
@@ -272,7 +303,7 @@ impl BandEntries {
     #[inline(always)]
     pub(crate) fn order_of(&self, band: i32) -> (QueueOrder, u32) {
         self.of_band(band).map_or((QueueOrder::Fifo, 0), |entry| {
-            (entry.queue_order, entry.starvation_threshold_ms)
+            (entry.queue_order, entry.passed_until_ms())
         })
     }
 

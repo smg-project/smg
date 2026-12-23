@@ -25,7 +25,7 @@ use self::{
 use super::{picked, sendable, target, GivenUp, Made, PlaceRequest, Ticket, Unplaced};
 use crate::{
     engine::{
-        decision::{Decision, Target, ADMISSION_LIMIT},
+        decision::{Decision, ShedReason, Target, ADMISSION_LIMIT},
         decision_engine::{DecisionRefused, DecodeRefused, RequestMaker},
         in_process::{
             document::InForce,
@@ -582,6 +582,12 @@ fn named_places<'m>(
     if base.key_place_of(profiles) {
         return made;
     }
+    if base.matches_by_estimate()
+        && base.estimates_binding(&again.matched_whole(&document.spec), phase)
+        && base.head_rule_of(profiles).is_some()
+    {
+        return made;
+    }
     match engine
         .named_under(document, request, name)
         .map(|(named, _)| named)
@@ -689,6 +695,25 @@ impl<G: Generation> Asked<'_, G> {
     #[must_use]
     pub fn refused(&self) -> bool {
         matches!(&self.answer, Ok((held, _)) if picked(held.decision()).is_err())
+    }
+
+    /// The non-zero controller session that answered this ask, or `None` when no controller answered.
+    #[must_use]
+    pub fn session(&self) -> Option<u64> {
+        self.answer
+            .as_ref()
+            .ok()
+            .and_then(|(held, _)| held.session())
+    }
+
+    /// Whether the controller shed the request for having no endpoints.
+    #[must_use]
+    pub fn shed_no_endpoints(&self) -> bool {
+        matches!(
+            &self.answer,
+            Ok((held, _))
+                if matches!(held.decision(), Decision::Shed(s) if s.reason == ShedReason::NoEndpoints)
+        )
     }
 
     /// Places `request` by the controller's answer, restated against the current lists.
@@ -841,15 +866,31 @@ impl<G: Generation> Asked<'_, G> {
         }
         let document = engine.in_force();
         let spec = &engine.under(&document).document.spec;
-        let keys = Made::new(engine, request, &[]).keys(spec, |_, _| None);
+        let made = Made::new(engine, request, &[]);
+        let keys = made.keys(spec, |_, _| None);
         placement.routing_key = keys.session.and_then(|derived| derived.key.plain);
         if !named.is_empty() && placement.decode.is_some() {
             // Keep even the binding's own profile number. The controller's binding may
             // name a different default at decode time.
-            let binding = engine.naming_binding(&document, request).ok();
-            let binding = binding.and_then(|(binding, _)| binding);
-            let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
-            placement.named = binding.and_then(numbered);
+            let phase = request.phase();
+            let engine_ref = spec.engine();
+            placement.named = match engine_ref.binding_position(request.model, phase) {
+                Some(binding) => document
+                    .named(binding, &named)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, number)| number),
+                None if engine_ref.matches_by_estimate() => {
+                    let whole = made.matched_whole(spec);
+                    document.number_for(engine_ref.estimate_takers(&whole, phase), &named)
+                }
+                None => {
+                    let binding = engine.naming_binding(&document, request).ok();
+                    let binding = binding.and_then(|(binding, _)| binding);
+                    let numbered = |binding| document.named(binding, &named).ok().flatten()?.1;
+                    binding.and_then(numbered)
+                }
+            };
         }
         Ok(placement)
     }
@@ -999,6 +1040,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
             };
         };
         let objects = self.objects;
+        let encode_overload = placement.encoders.overload_lifted();
         let (worker, decode, held) = placement.decode_parts();
         // Dropping an answer without a matching lease releases its pick.
         let named = self.over.as_ref().map(|(_, lease)| *lease);
@@ -1026,7 +1068,7 @@ impl<G: Generation> DecodeAsked<'_, G> {
         });
         match (placed.map_err(refused)?, taken) {
             (true, Some(taken)) => {
-                request.note_decode(first, held.decision().trace().lifted);
+                request.note_decode(first, encode_overload, held.decision().trace().lifted);
                 Ok((Arc::clone(decode.insert(taken)), None))
             }
             _ => Err(unpicked.unwrap_or(Unplaced::NoWorkers)),

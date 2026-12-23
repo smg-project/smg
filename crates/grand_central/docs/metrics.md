@@ -151,9 +151,9 @@ A spec source adds the four spec series.
 | `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after a kept unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
 | `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
-After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
-If any rank reported work, they keep their last values.
-The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
+While that report stands, the gauges keep their last values.
+The controller drops it when the worker answers again or leaves, or on the first poll finding either the report or that work 30 seconds old.
 A rank the load report excludes (omitted by a newer poll with no push since) shows no engine load gauges and adds nothing to a gateway rollup.
 
 The `worker` label masks URL user information and drops the query and fragment.
@@ -260,7 +260,7 @@ This is the family an embedded gateway publishes.
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
 
-- `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep, or the engine's read of a load report that panicked.
+- `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
 **`smg_policy_shadow_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -324,8 +324,9 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | Classic gateway | Embedded gateway | Class and plan |
 | --- | --- | --- |
 | `smg_worker_selection_total{policy}` | Same | Kept. Under the engine `policy` holds the name a single request's or a pair side's entry states in the routing evidence, or would state. See [The selection's policy label](#the-selections-policy-label). |
-| `smg_worker_overload_fallback_total` | Same | Kept. At `stage="selection"`, the gateway counts each accepted local or controller decision that names overload as the fallback reason. A prefill/decode pair counts once. |
-| `smg_worker_overload_shed_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
+| `smg_worker_overload_fallback_total` | Same | Kept (`stage="selection"`): accepted overload-lifted decisions, including encoders on liveness-lifted pairs. A pair counts at most once: its encoders and a decode picked again after its prefill add no second count. |
+| `smg_worker_liveness_fallback_total` | Same | Kept (`stage="selection"`): accepted local or controller decisions that lift liveness. A pair counts at most once: a decode picked again after its prefill adds no second count. |
+| `smg_worker_overload_shed_total` | Same | Kept. The embedded writer will use the decision's outcome. |
 | `smg_pd_admission_queued`, `smg_pd_admission_wait_seconds`, `smg_pd_admission_waits_total`, `smg_pd_admission_sheds_total`, `smg_pd_admission_window`, `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued`, `smg_pd_prefill_admission_rejections_total`, `smg_pd_prefill_admission_wait_seconds` | Same | Kept. The gateway owns admission. |
 | `smg_routing_key_source_total{source}` | Same | Kept. Under the engine a placed request counts once for each side whose sessions rule read its key as an override. Silent where a controller decides. |
 | `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
@@ -571,7 +572,7 @@ It is read from the engine at each scrape.
 
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
-- `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
+- `upkeep` is a step of the engine's upkeep that panicked, or a worker read isolated during an admission restate across upkeep, decisions, request ends, and send events (`InProcess::upkeep_faults`).
 
 - A classic gateway publishes no such family.
 

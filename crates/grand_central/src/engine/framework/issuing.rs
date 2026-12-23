@@ -137,7 +137,7 @@ impl Engine {
         decode: &Lease,
         target: &Target,
         present: impl Fn() -> bool,
-        booked: (BookingKey, bool),
+        booked: BookingKey,
     ) {
         self.dispatched_held(decode, target, Side::Decode, 0, present, booked);
     }
@@ -289,13 +289,13 @@ impl Engine {
         let part = super::admission::Part {
             tokens: lease.prompt_size(),
             uncached: 0,
+            output: 0,
         };
         let whole = side == Side::Decode;
         let held = held.filter(|_| admitted.sized());
         let held = held.map(|held| if whole { 0 } else { held });
         if let Some(key) = stated.booked() {
-            let pool = (pool_of(side), stated.keeps_booking());
-            if admitted.sent_booked(key, pool, (worker, rank), (part, held)) {
+            if admitted.sent_booked(key, pool_of(side), (worker, rank), (part, held)) {
                 return;
             }
         }
@@ -408,10 +408,6 @@ impl Engine {
     /// Profile send counts that track ended requests, paired with this generation's report delay
     /// in microseconds ([`Self::sent_settings`]).
     #[cfg(feature = "controller")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by controller load teller and lease words")
-    )]
     pub(crate) fn counting_ended(&self) -> impl Iterator<Item = (&DispatchCredit, u64)> {
         self.sent_credits
             .iter()
@@ -500,6 +496,7 @@ impl Engine {
             let part = super::admission::Part {
                 tokens,
                 uncached: 0,
+                output: 0,
             };
             match held {
                 Some(held) if admitted.sized() => admitted.sent_left(worker, rank, part, held),
@@ -613,11 +610,6 @@ pub(crate) trait Stated {
     fn booked(&self) -> Option<BookingKey> {
         None
     }
-    #[cfg(feature = "in-process")]
-    #[inline(always)]
-    fn keeps_booking(&self) -> bool {
-        false
-    }
 }
 
 impl<F: Fn() -> u32> Stated for F {
@@ -628,15 +620,12 @@ impl<F: Fn() -> u32> Stated for F {
 }
 
 #[cfg(feature = "in-process")]
-impl Stated for (BookingKey, bool) {
+impl Stated for BookingKey {
     fn holding(&self) -> u32 {
         0
     }
     fn booked(&self) -> Option<BookingKey> {
-        Some(self.0)
-    }
-    fn keeps_booking(&self) -> bool {
-        self.1
+        Some(*self)
     }
 }
 

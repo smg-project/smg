@@ -99,6 +99,7 @@ impl EncodeItems<'_> {
 pub struct EncodePlaced {
     encoders: Vec<Target>,
     one: bool,
+    overload_lifted: bool,
 }
 
 impl EncodePlaced {
@@ -118,6 +119,13 @@ impl EncodePlaced {
         self.one
     }
 
+    /// Whether this decision lifted the overload veto to pick the encoders: false where the
+    /// caller's constraints had already lifted it.
+    #[must_use]
+    pub fn overload_lifted(&self) -> bool {
+        self.overload_lifted
+    }
+
     /// Each named encoder with the run of the request's items it takes, in the encoders' order.
     pub fn runs(&self, items: usize) -> impl Iterator<Item = (&Target, Range<usize>)> + '_ {
         let (named, chunks) = (self.encoders.iter().enumerate(), self.encoders.len());
@@ -127,13 +135,15 @@ impl EncodePlaced {
     pub(crate) fn clear(&mut self) {
         self.encoders.clear();
         self.one = false;
+        self.overload_lifted = false;
     }
 
     /// The caller that reads a link's answer empties it first ([`Self::clear`]) and writes the
     /// encoders in the keys' order, as a decision in process does.
     #[cfg(feature = "follower")]
-    pub(crate) fn room(&mut self, one: bool) -> &mut Vec<Target> {
+    pub(crate) fn room(&mut self, one: bool, overload_lifted: bool) -> &mut Vec<Target> {
         self.one = one;
+        self.overload_lifted = overload_lifted;
         &mut self.encoders
     }
 }
@@ -1132,10 +1142,9 @@ impl Engine {
         } else {
             side.encoders.opened()
         };
-        if key_cx.overload_lifted
-            && !encode_cx.overload_lifted
-            && pick.trace.lifted == LiftedVeto::None
-        {
+        let encoders_lifted = key_cx.overload_lifted && !encode_cx.overload_lifted;
+        placed.overload_lifted = encoders_lifted;
+        if encoders_lifted && pick.trace.lifted == LiftedVeto::None {
             pick.trace.lifted = LiftedVeto::Overload;
         }
         let mut form = EncodeHandoff::None;

@@ -611,6 +611,7 @@ mod tests {
             pass_intercept_ms,
             pass_ms_per_token,
             decode,
+            decode_table: None,
         } = TimingModel::fitted(&cal)
         else {
             panic!("expected Calibrated timing model");

@@ -481,8 +481,8 @@ struct RoutingArgs {
     /// Worker overload protection is on by default. Steer away from workers at or above
     /// --worker-overload-waiting-requests or --worker-overload-token-usage.
     /// Under --grand-central each threshold becomes a load limit for every role.
-    /// Local registration drops worker overrides. A worker regains capacity as
-    /// soon as its load falls below both limits. If all workers are overloaded, the profile
+    /// Local registration drops worker overrides. A worker that reaches a limit stays
+    /// overloaded until its load falls to 90% of it. If all workers are overloaded, the profile
     /// picks one unless --worker-overload-shed asks for a 503.
     /// Classic routing checks each report against the gateway thresholds with
     /// per-signal WorkerSpec overrides. Without shedding it falls back to the
@@ -808,8 +808,8 @@ struct RoutingArgs {
     /// document states its own load limits. The gateway's own prefill admission
     /// (--prefill-max-inflight-requests-per-worker, --prefill-queue-size and
     /// --prefill-queue-timeout-secs) is refused beside it too: the document
-    /// writes that wait as a queue, and that cap as a load limit, which is no
-    /// strict cap on requests in flight.
+    /// writes that wait as a queue, and that cap as a load limit of its
+    /// `prefill` role on `candidate.in_flight`.
     /// A file named `.json` is read as JSON, any other name as YAML
     #[arg(
         long,
@@ -894,10 +894,10 @@ struct WorkerArgs {
     decode_policy: Option<String>,
 
     /// Maximum in-flight Prefill requests per worker in PD or EPD mode (non-positive to disable).
-    /// Refused beside --policy-spec, as --prefill-queue-size and --prefill-queue-timeout-secs
-    /// are: a policy spec writes the cap as a load limit of its `prefill` role, and holds the
-    /// wait in a queue of that admission's scheduler. That load limit is not a strict cap on
-    /// requests in flight: where the cap must be strict, keep this flag and state no --policy-spec
+    /// Refused beside --policy-spec, as --prefill-queue-size and --prefill-queue-timeout-secs are:
+    /// a spec writes the cap as a `prefill` load limit on `candidate.in_flight`, and holds the
+    /// wait in a queue of that admission's scheduler. Requests arriving at the same instant
+    /// can pass that limit together: where none may, keep this flag and state no --policy-spec
     #[arg(long, default_value_t = -1, allow_negative_numbers = true, help_heading = "PD Disaggregation")]
     prefill_max_inflight_requests_per_worker: i32,
 

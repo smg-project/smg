@@ -132,6 +132,7 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
     let (decision, placed) = decide_under(&bed, &shedding, &facts, bed.pools(), sides);
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     assert_eq!(decision.trace().lifted, LiftedVeto::None);
+    assert!(!placed.overload_lifted());
     assert_eq!(placed.encoders().len(), 1);
 
     bed.encoders[1] = unready(row(1, Role::Encode, 0, 0));
@@ -248,7 +249,27 @@ fn a_pair_placed_by_its_liveness_lift_keeps_its_mark_over_overloaded_encoders() 
     let (decision, placed) = bed.decide();
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+    assert!(placed.overload_lifted());
     assert_eq!(placed.encoders().len(), 1);
+
+    bed.encoders = vec![row(0, Role::Encode, 0, 0)];
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+    assert!(!placed.overload_lifted());
+
+    bed.decodes[0].health.stalled = false;
+    bed.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+    assert!(placed.overload_lifted());
+
+    bed.decodes[0].health.overloaded = true;
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+    assert!(placed.overload_lifted());
 }
 
 #[test]

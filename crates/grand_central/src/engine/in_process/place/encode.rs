@@ -169,7 +169,9 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
         let label = decode_label_under(engine, request, call, canary, from, placement);
         placement.decode_profile = Some(label);
         if !workers.is_empty() {
-            placement.encoders = Encoders::named(workers, placed.one());
+            placement
+                .encoders
+                .set_workers(workers, placed.one(), placed.overload_lifted());
         }
         if engine.document.spec.engine().matches_by_estimate() {
             placement.keep_held_tokens(call.held_tokens_taken());
