@@ -32,7 +32,7 @@ use super::{
 #[cfg(feature = "controller")]
 use super::{over_bound, Stored};
 #[cfg(feature = "controller")]
-use crate::store::Position;
+use crate::{document::spec::Needs, store::Position};
 use crate::{
     document::spec::{AppliedSpec, Digest, PolicySpec, SpecError},
     engine::{framework, framework::Engine},
@@ -114,6 +114,12 @@ pub(crate) type Validate =
 
 #[cfg(feature = "controller")]
 pub(crate) type Entered = Box<dyn Fn(&MemoryStore) + Send + Sync>;
+
+#[cfg(feature = "controller")]
+type Commit<'a> = &'a mut dyn FnMut() -> Result<bool, StaleGeneration>;
+#[cfg(feature = "controller")]
+pub(crate) type Preparing =
+    Box<dyn Fn(Needs, Commit<'_>) -> Result<bool, StaleGeneration> + Send + Sync>;
 
 /// Under `Claim` and `Next` a missing or zero `generation` requests the next number; other lines
 /// ignore it.
@@ -386,6 +392,8 @@ pub struct DocumentManager {
     denied_headers: Vec<String>,
     validate: Validate,
     #[cfg(feature = "controller")]
+    preparing: Option<Preparing>,
+    #[cfg(feature = "controller")]
     entered: Option<Entered>,
     /// Serializes writers from the standing read through validation, file writes and entry.
     /// Document readers never take this lock.
@@ -434,6 +442,8 @@ impl DocumentManager {
             denied_headers,
             validate,
             #[cfg(feature = "controller")]
+            preparing: None,
+            #[cfg(feature = "controller")]
             entered: None,
             applying: Mutex::new(None),
             binding: Mutex::new(()),
@@ -448,6 +458,13 @@ impl DocumentManager {
             applied: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(feature = "controller")]
+    #[must_use]
+    pub(crate) fn preparing(mut self, preparing: Preparing) -> Self {
+        self.preparing = Some(preparing);
+        self
     }
 
     #[cfg(feature = "controller")]
@@ -541,14 +558,28 @@ impl DocumentManager {
         let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
         let bytes = kept.document.len();
         #[cfg(feature = "controller")]
-        let previous = self.standing().1;
-        {
+        let (standing, previous) = self.standing();
+        #[cfg(feature = "controller")]
+        let needs = next.needs();
+        let mut run = Some(|| {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
                 return Ok(false);
             }
             *held = Some(kept);
             on_standing(generation, digest);
+            Ok(true)
+        });
+        let mut commit = || run.take().map_or(Ok(false), |run| run());
+        #[cfg(feature = "controller")]
+        let published = match &self.preparing {
+            Some(preparing) if generation > standing => preparing(needs, &mut commit)?,
+            _ => commit()?,
+        };
+        #[cfg(not(feature = "controller"))]
+        let published = commit()?;
+        if !published {
+            return Ok(false);
         }
         #[cfg(feature = "controller")]
         {
@@ -905,37 +936,6 @@ impl DocumentManager {
         Ok(self.enforced(standing, before, written))
     }
 
-    /// Either `leads` denial returns `None` without entry or count.
-    #[cfg(feature = "controller")]
-    pub(crate) fn audit_unwritten(
-        &self,
-        expected: &str,
-        document: &[u8],
-        format: Format,
-        leads: impl Fn() -> bool,
-        on_standing: impl FnOnce(u64, Digest, Option<audit::Base>),
-    ) -> Result<Option<EnforceOutcome>, EnforceRefused> {
-        let applying = self.applying.lock();
-        if !leads() {
-            return Ok(None);
-        }
-        let world = self.store.snapshot();
-        let standing = guard(world.spec(), expected)?;
-        let before = needs_rows(world.spec().engine());
-        let entered = if applying.is_some() {
-            Err(SpecRejected::SecondSource)
-        } else {
-            let stands = self.stood_under(standing.0)?;
-            self.composing(standing, &stands, document, format)
-                .and_then(|(composed, digest)| {
-                    self.unwritten(standing, composed, digest, &leads, on_standing)
-                })
-        };
-        drop(applying);
-        let entered = entered.transpose();
-        Ok(entered.map(|entered| self.enforced(standing, before, entered)))
-    }
-
     fn stood_under(&self, standing: u64) -> Result<(Vec<u8>, Format), EnforceRefused> {
         let stands = {
             let held = self.held.lock();
@@ -1020,43 +1020,6 @@ impl DocumentManager {
                 needs: None,
             },
         }
-    }
-
-    #[cfg(feature = "controller")]
-    fn unwritten(
-        &self,
-        standing: (u64, Option<Digest>),
-        document: Vec<u8>,
-        composed: Digest,
-        leads: impl FnOnce() -> bool,
-        on_standing: impl FnOnce(u64, Digest, Option<audit::Base>),
-    ) -> Result<Option<Written>, SpecRejected> {
-        let format = Format::Yaml;
-        let Checked {
-            digest,
-            next,
-            audit,
-            ..
-        } = self.pass(standing, &document, format, Line::Audit(composed))?;
-        let Some(next) = next else {
-            return Ok(Some((standing.0, digest, None)));
-        };
-        let generation = next.generation();
-        above(standing.0, generation)?;
-        let after = needs_rows(next.engine());
-        let kept = Held {
-            generation,
-            digest,
-            document,
-            format,
-            applied: SystemTime::now(),
-            audit,
-        };
-        let publish = |store: &MemoryStore, spec| store.apply_admitted(spec, leads);
-        let entered = self.enter(next, kept, publish, |generation, digest| {
-            on_standing(generation, digest, audit);
-        })?;
-        Ok(entered.then_some((generation, digest, Some(after))))
     }
 
     /// Caller holds `applying` through validation, persistence, publication and listing.

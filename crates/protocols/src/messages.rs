@@ -37,15 +37,14 @@ use crate::{
 ///
 /// This is the main request type for `/v1/messages` endpoint.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Validate, schemars::JsonSchema)]
-#[validate(schema(function = "validate_message_request"))]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct CreateMessageRequest {
     /// The model that will complete your prompt.
-    #[validate(length(min = 1, message = "model field is required and cannot be empty"))]
+    #[schemars(length(min = 1))]
     pub model: String,
 
     /// Input messages for the conversation.
-    #[validate(length(min = 1, message = "messages array is required and cannot be empty"))]
+    #[schemars(length(min = 1))]
     pub messages: Vec<InputMessage>,
 
     /// The maximum number of tokens to generate before stopping. `0` is
@@ -121,8 +120,9 @@ pub struct CreateMessageRequest {
     pub other: Map<String, Value>,
 }
 
-/// Overwrites an empty (`None`) slot, skipping a dead drop check without
-/// `unsafe`.
+/// Overwrites a heap-free default slot (`String::new()`, `Vec::new()`, or
+/// `None`) that the seen-field bitmask proves has not been written yet,
+/// skipping a dead drop check without `unsafe`.
 #[inline(always)]
 fn write_fresh_field<T>(slot: &mut T, value: T) {
     std::mem::forget(std::mem::replace(slot, value));
@@ -181,77 +181,68 @@ macro_rules! create_message_optional_fields {
 
         const _: () = assert!(CreateMessageField::COUNT <= u32::BITS as usize);
 
+        #[inline(always)]
+        fn mark_seen<E: de::Error>(seen: &mut u32, field: CreateMessageField) -> Result<(), E> {
+            let bit = field.bit();
+            if *seen & bit != 0 {
+                return Err(de::Error::duplicate_field(field.name()));
+            }
+            *seen |= bit;
+            Ok(())
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn missing_required_messages_field<E: de::Error>(seen: u32) -> E {
+            if seen & CreateMessageField::Model.bit() == 0 {
+                de::Error::missing_field("model")
+            } else if seen & CreateMessageField::Messages.bit() == 0 {
+                de::Error::missing_field("messages")
+            } else {
+                de::Error::missing_field("max_tokens")
+            }
+        }
+
         #[inline(never)]
         fn finish_create_message_request_with_optional_fields<'de, A: de::MapAccess<'de>>(
+            req: &mut CreateMessageRequest,
+            mut seen: u32,
             mut field: CreateMessageField,
             mut map: A,
-            mut model: Option<String>,
-            mut messages: Option<Vec<InputMessage>>,
-            mut max_tokens: Option<u32>,
-            mut other: Option<Map<String, Value>>,
-        ) -> Result<CreateMessageRequest, A::Error> {
-            let mut seen: u32 = field.bit();
-            if model.is_some() {
-                seen |= CreateMessageField::Model.bit();
-            }
-            if messages.is_some() {
-                seen |= CreateMessageField::Messages.bit();
-            }
-            if max_tokens.is_some() {
-                seen |= CreateMessageField::MaxTokens.bit();
-            }
-            $( let mut $field = None; )*
+        ) -> Result<u32, A::Error> {
+            seen |= field.bit();
             let mut unknown_key: Option<String> = None;
 
             loop {
                 match field {
                     CreateMessageField::Model => {
-                        write_fresh_field(&mut model, Some(map.next_value()?));
+                        write_fresh_field(&mut req.model, map.next_value()?);
                     }
                     CreateMessageField::Messages => {
-                        write_fresh_field(&mut messages, Some(map.next_value()?));
+                        write_fresh_field(&mut req.messages, map.next_value()?);
                     }
                     CreateMessageField::MaxTokens => {
-                        max_tokens = Some(map.next_value()?);
+                        req.max_tokens = map.next_value_seed(InlineU32Seed::<1>)?;
                     }
                     $(
                         CreateMessageField::$variant => {
-                            write_fresh_field(&mut $field, map.next_value()?);
+                            write_fresh_field(&mut req.$field, map.next_value()?);
                         }
                     )*
                 }
                 loop {
                     let Some(next) = map.next_key_seed(OptionalKeySeed(&mut unknown_key))? else {
-                        let Some(model) = model else {
-                            return Err(de::Error::missing_field("model"));
-                        };
-                        let Some(messages) = messages else {
-                            return Err(de::Error::missing_field("messages"));
-                        };
-                        let Some(max_tokens) = max_tokens else {
-                            return Err(de::Error::missing_field("max_tokens"));
-                        };
-                        return Ok(CreateMessageRequest {
-                            model,
-                            messages,
-                            max_tokens,
-                            $( $field, )*
-                            other: other.unwrap_or_else(Map::new),
-                        });
+                        return Ok(seen);
                     };
                     match next {
                         Some(known) => {
-                            let bit = known.bit();
-                            if seen & bit != 0 {
-                                return Err(de::Error::duplicate_field(known.name()));
-                            }
-                            seen |= bit;
+                            mark_seen(&mut seen, known)?;
                             field = known;
                             break;
                         }
                         None => {
                             insert_unknown_messages_field(
-                                other.get_or_insert_with(Map::new),
+                                &mut req.other,
                                 &mut unknown_key,
                                 &mut map,
                             )?;
@@ -273,16 +264,41 @@ macro_rules! create_message_optional_fields {
             } = req;
         };
 
-        /// Hand-written `Deserialize` for [`CreateMessageRequest`]: parses the
-        /// three required fields directly into the return value, transitions
-        /// once on any optional field, and inserts unknown keys directly into
-        /// `other` without `#[serde(flatten)]`'s `Content` buffer.
-        impl<'de> Deserialize<'de> for CreateMessageRequest {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                struct CreateMessageRequestVisitor;
+        impl CreateMessageRequest {
+            #[inline(always)]
+            pub(crate) fn wire_default() -> Self {
+                Self { model: String::new(), messages: Vec::new(), max_tokens: 0, $( $field: None, )* other: Map::new() }
+            }
 
-                impl<'de> Visitor<'de> for CreateMessageRequestVisitor {
-                    type Value = CreateMessageRequest;
+            #[cfg(feature = "axum")]
+            #[inline(never)]
+            fn read_fast_optional<'de>(
+                &mut self,
+                field: CreateMessageField,
+                read: &mut fast_json::Cursor<'de>,
+            ) -> Option<()> {
+                if matches!(field, CreateMessageField::Stream) {
+                    return read.opt_bool().map(|v| self.stream = v);
+                }
+                match field {
+                    $( CreateMessageField::$variant => write_fresh_field(&mut self.$field, read.resume(fast_json::ROOT_VALUE_DEPTH, fast_json::stream_one)?), )*
+                    _ => return None,
+                }
+                Some(())
+            }
+        }
+
+        /// Hand-written `Deserialize` for [`CreateMessageRequest`]: initializes
+        /// a heap-free request in a local slot, fills fields in place via a
+        /// `Visitor<Value = ()>` with a `u32` bitmask, and inserts unknown
+        /// keys directly into `other` without flattening.
+        impl<'de> Deserialize<'de> for CreateMessageRequest {
+            #[inline(always)]
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct CreateMessageRequestVisitor<'a>(&'a mut CreateMessageRequest, &'a mut bool);
+
+                impl<'de> Visitor<'de> for CreateMessageRequestVisitor<'_> {
+                    type Value = ();
 
                     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                         formatter.write_str("struct CreateMessageRequest")
@@ -294,11 +310,14 @@ macro_rules! create_message_optional_fields {
                     fn visit_map<A: de::MapAccess<'de>>(
                         self,
                         mut map: A,
-                    ) -> Result<Self::Value, A::Error> {
-                        let mut model: Option<String> = None;
-                        let mut messages: Option<Vec<InputMessage>> = None;
-                        let mut max_tokens: Option<u32> = None;
-                        let mut other: Option<Map<String, Value>> = None;
+                    ) -> Result<(), A::Error> {
+                        const REQUIRED_MASK: u32 = CreateMessageField::Model.bit()
+                            | CreateMessageField::Messages.bit()
+                            | CreateMessageField::MaxTokens.bit();
+
+                        let req = self.0;
+                        let has_extra = self.1;
+                        let mut seen: u32 = 0;
                         let mut unknown_key: Option<String> = None;
 
                         while let Some(field) =
@@ -306,31 +325,28 @@ macro_rules! create_message_optional_fields {
                         {
                             match field {
                                 Some(CreateMessageField::Model) => {
-                                    if model.is_some() {
-                                        return Err(de::Error::duplicate_field("model"));
-                                    }
-                                    write_fresh_field(&mut model, Some(map.next_value()?));
+                                    mark_seen(&mut seen, CreateMessageField::Model)?;
+                                    write_fresh_field(&mut req.model, map.next_value()?);
                                 }
                                 Some(CreateMessageField::Messages) => {
-                                    if messages.is_some() {
-                                        return Err(de::Error::duplicate_field("messages"));
-                                    }
-                                    write_fresh_field(&mut messages, Some(map.next_value()?));
+                                    mark_seen(&mut seen, CreateMessageField::Messages)?;
+                                    write_fresh_field(&mut req.messages, map.next_value()?);
                                 }
                                 Some(CreateMessageField::MaxTokens) => {
-                                    if max_tokens.is_some() {
-                                        return Err(de::Error::duplicate_field("max_tokens"));
-                                    }
-                                    max_tokens = Some(map.next_value()?);
+                                    mark_seen(&mut seen, CreateMessageField::MaxTokens)?;
+                                    req.max_tokens = map.next_value_seed(InlineU32Seed::<0>)?;
                                 }
                                 Some(optional) => {
-                                    return finish_create_message_request_with_optional_fields(
-                                        optional, map, model, messages, max_tokens, other,
-                                    );
+                                    *has_extra = true;
+                                    seen = finish_create_message_request_with_optional_fields(
+                                        req, seen, optional, map,
+                                    )?;
+                                    break;
                                 }
                                 None => {
+                                    *has_extra = true;
                                     insert_unknown_messages_field(
-                                        other.get_or_insert_with(Map::new),
+                                        &mut req.other,
                                         &mut unknown_key,
                                         &mut map,
                                     )?;
@@ -338,26 +354,27 @@ macro_rules! create_message_optional_fields {
                             }
                         }
 
-                        let Some(model) = model else {
-                            return Err(de::Error::missing_field("model"));
-                        };
-                        let Some(messages) = messages else {
-                            return Err(de::Error::missing_field("messages"));
-                        };
-                        let Some(max_tokens) = max_tokens else {
-                            return Err(de::Error::missing_field("max_tokens"));
-                        };
-                        Ok(CreateMessageRequest {
-                            model,
-                            messages,
-                            max_tokens,
-                            $( $field: None, )*
-                            other: other.unwrap_or_else(Map::new),
-                        })
+                        if seen & REQUIRED_MASK != REQUIRED_MASK {
+                            return Err(missing_required_messages_field(seen));
+                        }
+                        Ok(())
                     }
                 }
 
-                deserializer.deserialize_map(CreateMessageRequestVisitor)
+                let mut req = Self::wire_default();
+                let mut has_extra = false;
+                if let Err(err) =
+                    deserializer.deserialize_map(CreateMessageRequestVisitor(&mut req, &mut has_extra))
+                {
+                    // Skip dropping untouched heap-free default slots when only required fields ran.
+                    if !has_extra {
+                        drop(std::mem::take(&mut req.model));
+                        drop(std::mem::take(&mut req.messages));
+                        std::mem::forget(req);
+                    }
+                    return Err(err);
+                }
+                Ok(req)
             }
         }
     };
@@ -381,6 +398,383 @@ create_message_optional_fields! {
     Rid => rid,
     OutputConfig => output_config,
     OutputFormat => output_format,
+}
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use super::*;
+
+    // `serde_json` caps nesting at 128 levels; subtract open containers around resumed values.
+    pub(super) const ROOT_VALUE_DEPTH: usize = 127;
+    const ARRAY_ELEM_DEPTH: usize = 126;
+    const MAX_RESUME_BYTES: usize = 2048;
+
+    #[inline(always)]
+    fn swar_zero(v: u64) -> u64 {
+        v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080
+    }
+
+    #[inline]
+    pub(super) fn stream_one<'de, T: Deserialize<'de>>(slice: &'de str) -> Option<(T, usize)> {
+        let mut stream = serde_json::Deserializer::from_str(slice).into_iter::<T>();
+        Some((stream.next()?.ok()?, stream.byte_offset()))
+    }
+
+    #[inline(always)]
+    fn push_input_message(m: &mut Vec<InputMessage>, msg: InputMessage) {
+        if m.capacity() == 0 {
+            write_fresh_field(m, Vec::with_capacity(4));
+        }
+        m.push(msg);
+    }
+
+    pub(super) struct Cursor<'a>(&'a str, usize, bool);
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        fn skip_ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.0 = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
+            }
+        }
+
+        #[inline(always)]
+        fn sep(&mut self, byte: u8) -> Option<()> {
+            self.skip_ws();
+            self.0 = self.0.strip_prefix(byte as char)?;
+            self.skip_ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        fn next_or_end(&mut self, close: u8) -> Option<bool> {
+            self.skip_ws();
+            if let Some(rest) = self.0.strip_prefix(',') {
+                self.0 = rest;
+                self.skip_ws();
+                return Some(true);
+            }
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
+        }
+
+        #[inline(always)]
+        fn read_str_body(&mut self, rest: &'a str) -> Option<&'a str> {
+            for (i, &b) in rest.as_bytes().iter().take(16).enumerate() {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(i);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+            }
+            (rest.len() > 16).then(|| self.read_str_long(rest, 16))?
+        }
+
+        #[inline(never)]
+        fn read_str_long(&mut self, rest: &'a str, mut off: usize) -> Option<&'a str> {
+            let bytes = rest.as_bytes();
+            #[cfg(target_endian = "little")]
+            for &c in bytes.get(off..)?.as_chunks::<8>().0 {
+                let w = u64::from_le_bytes(c);
+                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+                let m = ctrl
+                    | swar_zero(w ^ 0x2222_2222_2222_2222)
+                    | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                if m != 0 {
+                    off += (m.trailing_zeros() >> 3) as usize;
+                    break;
+                }
+                off += 8;
+            }
+            for &b in bytes.get(off..)? {
+                if b == b'"' {
+                    let (s, tail) = rest.split_at(off);
+                    self.0 = tail.strip_prefix('"')?;
+                    return Some(s);
+                }
+                if b == b'\\' || b < 0x20 {
+                    return None;
+                }
+                off += 1;
+            }
+            None
+        }
+
+        #[inline(always)]
+        fn read_u32(&mut self) -> Option<u32> {
+            let bytes = self.0.as_bytes();
+            let &first = bytes.first().filter(|b| b.is_ascii_digit())?;
+            let (mut val, mut i) = (u64::from(first - b'0'), 1usize);
+            while first != b'0' && bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                val = val * 10 + u64::from(bytes[i] - b'0');
+                i += (val <= u64::from(u32::MAX)).then_some(1)?;
+            }
+            (!bytes
+                .get(i)
+                .is_some_and(|&b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E')))
+            .then_some(())?;
+            self.0 = self.0.get(i..)?;
+            u32::try_from(val).ok()
+        }
+
+        #[inline(always)]
+        fn try_plain_input_message(&mut self, messages: &mut Vec<InputMessage>) -> Option<()> {
+            let after = self.0.strip_prefix(r#"{"role":""#)?;
+            let (role, rest) = match *after.as_bytes().first()? {
+                b'u' => (Role::User, after.strip_prefix("user")?),
+                b'a' => (Role::Assistant, after.strip_prefix("assistant")?),
+                b's' => (Role::System, after.strip_prefix("system")?),
+                _ => return None,
+            };
+            let quoted = rest.strip_prefix(r#"","content":"#)?;
+            let s = match self.read_str_body(quoted.strip_prefix('"')?) {
+                Some(s) => s.to_owned(),
+                None => {
+                    self.0 = quoted;
+                    self.resume(ROOT_VALUE_DEPTH, stream_one)?
+                }
+            };
+            self.skip_ws();
+            self.0 = self.0.strip_prefix('}')?;
+            let content = InputContent::String(s);
+            push_input_message(messages, InputMessage { role, content });
+            Some(())
+        }
+
+        #[inline(never)]
+        pub(super) fn resume<R>(
+            &mut self,
+            limit: usize,
+            read: impl FnOnce(&'a str) -> Option<(R, usize)>,
+        ) -> Option<R> {
+            let (start, bytes) = (self.0, self.0.as_bytes());
+            let big = bytes.len() > MAX_RESUME_BYTES;
+            if big && bytes.len() >= self.1 {
+                self.2 = true;
+                return None;
+            }
+            let obj = matches!(bytes.first(), Some(b'[' | b'{'));
+            (!(obj && big) || !exceeds_depth(bytes, limit)).then_some(())?;
+            let _guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let (val, offset) = read(start)?;
+            let slice = bytes.get(..offset)?;
+            (!(obj && !big && offset >= limit * 2) || !exceeds_depth(slice, limit)).then_some(())?;
+            self.0 = start.get(offset..)?;
+            Some(val)
+        }
+
+        pub(super) fn opt_bool(&mut self) -> Option<Option<bool>> {
+            let (n, val) = match self.0.as_bytes() {
+                [b't', b'r', b'u', b'e', ..] => (4, Some(true)),
+                [b'f', b'a', b'l', b's', b'e', ..] => (5, Some(false)),
+                [b'n', b'u', b'l', b'l', ..] => (4, None),
+                _ => return None,
+            };
+            self.0 = self.0.get(n..)?;
+            Some(val)
+        }
+    }
+
+    #[inline(never)]
+    fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
+        let opens = |s: &[u8]| s.iter().map(|&b| u8::from((b | 0x20) == b'{')).sum::<u8>() as usize;
+        let (chunks, rem) = slice.as_chunks::<224>();
+        if slice.len() <= MAX_RESUME_BYTES
+            && chunks.iter().map(|c| opens(c)).sum::<usize>() + opens(rem) < limit
+        {
+            return false;
+        }
+        let (mut depth, mut i) = (0usize, 0usize);
+        while let Some(&b) = slice.get(i) {
+            i += 1;
+            match b {
+                b'"' => loop {
+                    #[cfg(target_endian = "little")]
+                    for &c in slice.get(i..).unwrap_or(&[]).as_chunks::<8>().0 {
+                        let w = u64::from_le_bytes(c);
+                        let m = swar_zero(w ^ 0x2222_2222_2222_2222)
+                            | swar_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+                        if m != 0 {
+                            i += (m.trailing_zeros() >> 3) as usize;
+                            break;
+                        }
+                        i += 8;
+                    }
+                    let Some(&c) = slice.get(i) else {
+                        return false;
+                    };
+                    i += 1 + usize::from(c == b'\\');
+                    if c == b'"' {
+                        break;
+                    }
+                },
+                b'{' | b'[' if depth + 1 >= limit => return true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' if depth <= 1 => return false,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    pub(crate) fn try_deserialize(text: &str, req: &mut CreateMessageRequest) -> Option<bool> {
+        use std::borrow::Cow;
+        const REQUIRED: u32 = CreateMessageField::Model.bit()
+            | CreateMessageField::Messages.bit()
+            | CreateMessageField::MaxTokens.bit();
+
+        let (mut cur, mut seen, mut model_slice) =
+            (Cursor(text, text.len() / 2, false), 0u32, None);
+        let mark = |seen: &mut u32, f: CreateMessageField| {
+            (*seen & f.bit() == 0).then(|| *seen |= f.bit())
+        };
+        let parsed = (|| -> Option<()> {
+            cur.sep(b'{')?;
+            loop {
+                let key = if let Some(a) = cur.0.strip_prefix(r#""model":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("model")
+                } else if let Some(a) = cur.0.strip_prefix(r#""max_tokens":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("max_tokens")
+                } else if let Some(a) = cur.0.strip_prefix(r#""messages":"#) {
+                    cur.0 = a;
+                    Cow::Borrowed("messages")
+                } else {
+                    let ks = cur.0;
+                    let k = match cur.read_str_body(ks.strip_prefix('"')?) {
+                        Some(s) => Cow::Borrowed(s),
+                        None => Cow::Owned(cur.resume(ROOT_VALUE_DEPTH, stream_one)?),
+                    };
+                    cur.sep(b':')?;
+                    k
+                };
+                cur.skip_ws();
+                match key.as_ref() {
+                    "model" => {
+                        mark(&mut seen, CreateMessageField::Model)?;
+                        if let Some(s) = cur.0.strip_prefix('"').and_then(|b| cur.read_str_body(b))
+                        {
+                            model_slice = Some(s);
+                        } else {
+                            let m = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                            write_fresh_field(&mut req.model, m);
+                        }
+                    }
+                    "max_tokens" => {
+                        mark(&mut seen, CreateMessageField::MaxTokens)?;
+                        req.max_tokens = cur.read_u32()?;
+                    }
+                    "messages" => {
+                        mark(&mut seen, CreateMessageField::Messages)?;
+                        let list_start = cur.0;
+                        cur.sep(b'[')?;
+                        if let Some(rest) = cur.0.strip_prefix(']') {
+                            cur.0 = rest;
+                        } else {
+                            loop {
+                                let elem = cur.0;
+                                if cur.try_plain_input_message(&mut req.messages).is_none() {
+                                    if req.messages.is_empty() {
+                                        cur.0 = list_start;
+                                        let msgs = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                                        write_fresh_field(&mut req.messages, msgs);
+                                        break;
+                                    }
+                                    cur.0 = elem;
+                                    let msg = cur.resume(ARRAY_ELEM_DEPTH, stream_one)?;
+                                    push_input_message(&mut req.messages, msg);
+                                }
+                                if !cur.next_or_end(b']')? {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        if let Some(f) = CreateMessageField::from_str_optional(other) {
+                            mark(&mut seen, f)?;
+                            req.read_fast_optional(f, &mut cur)?;
+                        } else {
+                            let v = cur.resume(ROOT_VALUE_DEPTH, stream_one)?;
+                            req.other.insert(key.into_owned(), v);
+                        }
+                    }
+                }
+                if !cur.next_or_end(b'}')? {
+                    break;
+                }
+            }
+            cur.skip_ws();
+            (cur.0.is_empty() && (seen & REQUIRED) == REQUIRED).then_some(())?;
+            if let Some(m) = model_slice {
+                write_fresh_field(&mut req.model, m.to_owned());
+            }
+            Some(())
+        })();
+        parsed.map(|()| true).or_else(|| cur.2.then_some(false))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn cursor_resume_rejects_oversized_over_depth_before_calling_reader() {
+            let tail = format!(
+                "{}\"{}\"{}}}",
+                "[".repeat(ROOT_VALUE_DEPTH),
+                "x".repeat(MAX_RESUME_BYTES + 256),
+                "]".repeat(ROOT_VALUE_DEPTH),
+            );
+            assert!(tail.len() > MAX_RESUME_BYTES);
+            let mut cur = Cursor(&tail, tail.len() + 1, false);
+            let res: Option<()> = cur.resume(ROOT_VALUE_DEPTH, |_| {
+                panic!("reader must not run when oversized container exceeds depth");
+            });
+            assert!(res.is_none());
+            assert!(!cur.2);
+        }
+    }
+}
+
+struct InlineU32Seed<const SLOT: u8>;
+
+impl<'de, const SLOT: u8> de::DeserializeSeed<'de> for InlineU32Seed<SLOT> {
+    type Value = u32;
+
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<u32, D::Error> {
+        d.deserialize_u32(self)
+    }
+}
+
+impl<const SLOT: u8> Visitor<'_> for InlineU32Seed<SLOT> {
+    type Value = u32;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("u32")
+    }
+
+    #[inline(always)]
+    fn visit_u32<E: de::Error>(self, v: u32) -> Result<u32, E> {
+        Ok(v)
+    }
+
+    #[inline(always)]
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<u32, E> {
+        u32::try_from(v).map_err(|_| de::Error::invalid_value(de::Unexpected::Unsigned(v), &self))
+    }
+
+    #[inline]
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<u32, E> {
+        u32::try_from(v).map_err(|_| de::Error::invalid_value(de::Unexpected::Signed(v), &self))
+    }
 }
 
 #[cold]
@@ -519,6 +913,15 @@ fn insert_unknown_messages_field<'de, A: de::MapAccess<'de>>(
 
 impl Normalizable for CreateMessageRequest {
     // Use default no-op implementation
+}
+
+common::impl_lazy_validate! {
+    CreateMessageRequest,
+    schema = validate_message_request,
+    fields = [
+        (non_empty model, "model", "model field is required and cannot be empty"),
+        (non_empty messages, "messages", "messages array is required and cannot be empty"),
+    ]
 }
 
 /// The `thread` of a Messages request: the first turn of a thread, or the
@@ -1171,7 +1574,8 @@ where
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-            Vec::<B>::deserialize(SeqAccessDeserializer::new(seq)).map(StringOrBlocks::Blocks)
+            crate::kind_read::fitted_vec(SeqAccessDeserializer::new(seq))
+                .map(StringOrBlocks::Blocks)
         }
     }
 
@@ -1230,19 +1634,586 @@ pub enum InputContent {
     Blocks(Vec<InputContentBlock>),
 }
 
-impl<'de> Deserialize<'de> for InputContent {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(
-            match string_or_blocks(deserializer, "a string or an array of content blocks")? {
-                StringOrBlocks::String(text) => Self::String(text),
-                StringOrBlocks::Blocks(blocks) => Self::Blocks(blocks),
-            },
-        )
+macro_rules! direct_de {
+    (@run $d:expr, $v:expr,) => { $d.deserialize_any($v) };
+    (@run $d:expr, $v:expr, $tag:literal) => { $d.deserialize_newtype_struct($tag, $v) };
+    (@hold $m:expr, $slot:expr) => {{ let v = if $slot.is_some() { $m.next_value::<de::IgnoredAny>()?; None } else { Some($m.next_value_seed(crate::kind_read::Hold)?) }; $slot = Some(v); }};
+    (@req_str $slot:expr, $field:literal) => { match $slot { Some(Some(crate::kind_read::Held::Str(s))) => Ok(s.into_owned()), Some(None) => Err(de::Error::duplicate_field($field)), Some(Some(_)) => Err(de::Error::custom("expected a string")), None => Err(de::Error::missing_field($field)) } };
+    (@unit_enum $ty:ty, $h:expr) => { match $h { crate::kind_read::Held::Str(s) => <$ty>::deserialize(de::value::StrDeserializer::new(&s)), crate::kind_read::Held::Map(m) if m.len() == 1 && matches!(m[0].1, crate::kind_read::Held::Null) => <$ty>::deserialize(de::value::StrDeserializer::new(&m[0].0)), _ => Err(de::Error::custom("expected unit enum")) } };
+    (@sb_fn $fn:ident, $list:ident) => { fn $fn<'de, D: Deserializer<'de>, B: crate::kind_read::ByKind + Deserialize<'de>>(d: D, e: &'static str) -> Result<StringOrBlocks<B>, D::Error> { struct V<B>(&'static str, PhantomData<B>); impl<'de, B: crate::kind_read::ByKind + Deserialize<'de>> Visitor<'de> for V<B> { type Value = StringOrBlocks<B>; fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str(self.0) } fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> { Ok(StringOrBlocks::String(s.to_owned())) } fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> { Ok(StringOrBlocks::String(s)) } fn visit_seq<A: SeqAccess<'de>>(self, s: A) -> Result<Self::Value, A::Error> { crate::kind_read::$list(SeqAccessDeserializer::new(s)).map(StringOrBlocks::Blocks) } } d.deserialize_any(V(e, PhantomData)) } };
+    ($($tag:literal,)? $ty:ident, $name:literal, $expect:literal, $(#[$sa:meta])* $kind:ident { $($body:tt)* }, { $($methods:tt)* }) => {
+        impl<'de> Deserialize<'de> for $ty { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            #[derive(Deserialize)] #[serde(remote = $name)] $(#[$sa])* $kind Derive { $($body)* }
+            if !crate::kind_read::is_direct() { return Derive::deserialize(d); }
+            struct V; impl<'de> Visitor<'de> for V { type Value = $ty; fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str($expect) } $( fn visit_newtype_struct<D2: Deserializer<'de>>(self, d2: D2) -> Result<Self::Value, D2::Error> { let _ = $tag; d2.deserialize_any(self) } )? $($methods)* }
+            direct_de!(@run d, V, $($tag)?)
+        } }
+    };
+}
+
+direct_de!(@sb_fn string_or_kind_nested, list_nested);
+
+#[inline(always)]
+fn read_field<'de, T: Deserialize<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<T>,
+    map: &mut A,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(block_dup(name));
+    }
+    *slot = Some(map.next_value()?);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn read_strict_seed<'de, S: de::DeserializeSeed<'de>, A: de::MapAccess<'de>>(
+    slot: &mut Option<S::Value>,
+    map: &mut A,
+    seed: S,
+    name: &'static str,
+) -> Result<(), A::Error> {
+    if slot.is_some() {
+        return Err(block_dup(name));
+    }
+    *slot = Some(map.next_value_seed(crate::kind_read::Strict(seed))?);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn read_checked_ignored<'de, A: de::MapAccess<'de>>(map: &mut A) -> Result<(), A::Error> {
+    map.next_value_seed(crate::kind_read::Checked)
+}
+
+#[cold]
+#[inline(never)]
+fn finish_sentinel_input_map<'de, A: de::MapAccess<'de>>(
+    first: String,
+    map: A,
+) -> Result<Value, A::Error> {
+    struct ReplayFirst<A>(Option<String>, A);
+    impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for ReplayFirst<A> {
+        type Error = A::Error;
+        fn next_key_seed<K: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            if let Some(k) = self.0.take() {
+                seed.deserialize(de::value::StringDeserializer::new(k))
+                    .map(Some)
+            } else {
+                self.1.next_key_seed(seed)
+            }
+        }
+        fn next_value_seed<V: de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.1.next_value_seed(seed)
+        }
+    }
+    Value::deserialize(de::value::MapAccessDeserializer::new(ReplayFirst(
+        Some(first),
+        map,
+    )))
+}
+
+#[cold]
+#[inline(never)]
+fn finish_large_input_map<'de, A: de::MapAccess<'de>>(
+    map: &mut A,
+    staged: [(String, Value); 3],
+    k3: String,
+) -> Result<Value, A::Error> {
+    let v3 = map.next_value_seed(InputValueSeed)?;
+    let next = map.next_key::<String>()?;
+    let mut fields = Map::with_capacity(if next.is_some() { 8 } else { 4 });
+    for (k, v) in staged {
+        fields.insert(k, v);
+    }
+    fields.insert(k3, v3);
+    let mut key = match next {
+        Some(k) => k,
+        None => return Ok(Value::Object(fields)),
+    };
+    loop {
+        let value = map.next_value_seed(InputValueSeed)?;
+        fields.insert(key, value);
+        match map.next_key::<String>()? {
+            Some(k) => key = k,
+            None => return Ok(Value::Object(fields)),
+        }
     }
 }
 
+#[cold]
+#[inline(never)]
+fn finish_input_seq<'de, A: SeqAccess<'de>>(
+    seq: &mut A,
+    v0: Value,
+    v1: Value,
+    v2: Value,
+) -> Result<Value, A::Error> {
+    let mut values = Vec::with_capacity(4);
+    values.extend([v0, v1, v2]);
+    while let Some(v) = seq.next_element_seed(InputValueSeed)? {
+        values.push(v);
+    }
+    Ok(Value::Array(values))
+}
+
+struct InputValueSeed;
+impl<'de> de::DeserializeSeed<'de> for InputValueSeed {
+    type Value = Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for InputValueSeed {
+    type Value = Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+    #[inline(always)]
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    #[inline(always)]
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    #[inline(always)]
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+    #[inline(always)]
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    #[inline(always)]
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    #[inline(always)]
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    #[inline(always)]
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    #[inline(always)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    #[inline(always)]
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let Some(v0) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        let Some(v1) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(vec![v0]));
+        };
+        let Some(v2) = seq.next_element_seed(InputValueSeed)? else {
+            return Ok(Value::Array(vec![v0, v1]));
+        };
+        finish_input_seq(&mut seq, v0, v1, v2)
+    }
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let Some(k0) = map.next_key::<String>()? else {
+            return Ok(Value::Object(Map::new()));
+        };
+        if k0.as_bytes().first() == Some(&b'$') {
+            return finish_sentinel_input_map(k0, map);
+        }
+        let v0 = map.next_value_seed(InputValueSeed)?;
+        let Some(k1) = map.next_key::<String>()? else {
+            let mut m = Map::with_capacity(1);
+            m.insert(k0, v0);
+            return Ok(Value::Object(m));
+        };
+        let v1 = map.next_value_seed(InputValueSeed)?;
+        let Some(k2) = map.next_key::<String>()? else {
+            let mut m = Map::with_capacity(2);
+            m.insert(k0, v0);
+            m.insert(k1, v1);
+            return Ok(Value::Object(m));
+        };
+        let v2 = map.next_value_seed(InputValueSeed)?;
+        if let Some(k3) = map.next_key::<String>()? {
+            return finish_large_input_map(&mut map, [(k0, v0), (k1, v1), (k2, v2)], k3);
+        }
+        let mut m = Map::with_capacity(3);
+        m.insert(k0, v0);
+        m.insert(k1, v1);
+        m.insert(k2, v2);
+        Ok(Value::Object(m))
+    }
+}
+
+struct OptToolResultContentSeed;
+impl<'de> de::DeserializeSeed<'de> for OptToolResultContentSeed {
+    type Value = Option<ToolResultContent>;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for OptToolResultContentSeed {
+    type Value = Option<ToolResultContent>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string or an array of tool result content blocks")
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s.to_owned())))
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, s: &'de str) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s.to_owned())))
+    }
+    #[inline(always)]
+    fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+        Ok(Some(ToolResultContent::String(s)))
+    }
+    #[inline(always)]
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    #[inline(always)]
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+        crate::kind_read::list_nested(crate::kind_read::Strict(SeqAccessDeserializer::new(seq)))
+            .map(|blocks| Some(ToolResultContent::Blocks(blocks)))
+    }
+}
+
+type InputBlocks = Vec<InputContentBlock>;
+type BlockKind = <InputContentBlock as crate::kind_read::ByKind>::Kind;
+type CowStr<'de> = std::borrow::Cow<'de, str>;
+
+#[inline(never)]
+fn alloc_blocks(out: &mut InputBlocks) {
+    std::mem::forget(std::mem::replace(out, Vec::with_capacity(4)));
+}
+
+#[inline(always)]
+fn ensure_blocks_cap(out: &mut InputBlocks) {
+    if out.capacity() == 0 {
+        alloc_blocks(out);
+    }
+}
+
+#[inline(never)]
+fn push_tool_use_val(out: &mut InputBlocks, block: ToolUseBlock) {
+    ensure_blocks_cap(out);
+    out.push(InputContentBlock::ToolUse(block));
+}
+
+#[inline(never)]
+fn push_tool_result_val(out: &mut InputBlocks, block: ToolResultBlock) {
+    ensure_blocks_cap(out);
+    out.push(InputContentBlock::ToolResult(block));
+}
+
+#[cold]
+#[inline(never)]
+fn push_cold_block<'de, A: de::MapAccess<'de>>(
+    out: &mut InputBlocks,
+    tag: &str,
+    map: A,
+) -> Result<(), A::Error> {
+    let kind: BlockKind = Deserialize::deserialize(de::value::StrDeserializer::new(tag))?;
+    ensure_blocks_cap(out);
+    crate::kind_read::push_fast_rest::<InputContentBlock, _, _>(kind, map, out)
+}
+
+#[derive(Clone, Copy)]
+enum HotBlockTag {
+    Text,
+    ToolUse,
+    ToolResult,
+    Other,
+}
+
+#[inline(always)]
+fn match_hot_tag(v: &str) -> HotBlockTag {
+    match v {
+        "text" => HotBlockTag::Text,
+        "tool_use" => HotBlockTag::ToolUse,
+        "tool_result" => HotBlockTag::ToolResult,
+        _ => HotBlockTag::Other,
+    }
+}
+
+struct BlockTagSeed<'a, 'de>(&'a mut Option<CowStr<'de>>);
+impl<'de> de::DeserializeSeed<'de> for BlockTagSeed<'_, 'de> {
+    type Value = HotBlockTag;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<HotBlockTag, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+impl<'de> Visitor<'de> for BlockTagSeed<'_, 'de> {
+    type Value = HotBlockTag;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a string key")
+    }
+    #[inline(always)]
+    fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Borrowed(v));
+        }
+        Ok(t)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Owned(v.to_owned()));
+        }
+        Ok(t)
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_string<E: de::Error>(self, v: String) -> Result<HotBlockTag, E> {
+        let t = match_hot_tag(&v);
+        if matches!(t, HotBlockTag::Other) {
+            *self.0 = Some(CowStr::Owned(v));
+        }
+        Ok(t)
+    }
+}
+
+struct TaggedKey<S>(S);
+impl<'de, S: Visitor<'de>> de::DeserializeSeed<'de> for TaggedKey<S> {
+    type Value = S::Value;
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<S::Value, D::Error> {
+        d.deserialize_identifier(self)
+    }
+}
+impl<'de, S: Visitor<'de>> Visitor<'de> for TaggedKey<S> {
+    type Value = S::Value;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.expecting(f)
+    }
+    #[inline(always)]
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<S::Value, E> {
+        if v == "type" {
+            return Err(block_dup("type"));
+        }
+        self.0.visit_str(v)
+    }
+    #[inline(always)]
+    fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<S::Value, E> {
+        if v == b"type" {
+            return Err(block_dup("type"));
+        }
+        self.0.visit_bytes(v)
+    }
+}
+
+struct PushInputBlock<'a, 'de>(
+    &'a mut InputBlocks,
+    &'a mut Option<crate::kind_read::Before<'de>>,
+);
+impl<'de> de::DeserializeSeed<'de> for PushInputBlock<'_, 'de> {
+    type Value = ();
+    #[inline(always)]
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("internally tagged enum InputContentBlock")
+    }
+    #[cold]
+    #[inline(never)]
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<(), A::Error> {
+        crate::kind_read::push_seq_item::<InputContentBlock, _, _>(seq, self.0)
+    }
+    #[inline]
+    fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<(), A::Error> {
+        use crate::kind_read::{Fitted, KEY};
+        let Some(first) = m.next_key_seed(KEY)? else {
+            return Err(block_missing("type"));
+        };
+        if first != "type" {
+            return crate::kind_read::push_late_tag::<InputContentBlock, _, _>(
+                first, self.1, self.0, m,
+            );
+        }
+        let mut cold_tag = None;
+        match m.next_value_seed(BlockTagSeed(&mut cold_tag))? {
+            HotBlockTag::Text => {
+                use TextField as Tf;
+                let (mut t, mut cc, mut cit) = (None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(TextKeySeed))? {
+                    match f {
+                        Tf::Text => read_field(&mut t, &mut m, "text")?,
+                        Tf::CacheControl => {
+                            read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
+                        }
+                        Tf::Citations => {
+                            read_strict_seed(&mut cit, &mut m, Fitted(PhantomData), "citations")?;
+                        }
+                        Tf::Ignore => read_checked_ignored(&mut m)?,
+                    }
+                }
+                let text = t.ok_or_else(|| block_missing("text"))?;
+                ensure_blocks_cap(self.0);
+                self.0.push(InputContentBlock::Text(TextBlock {
+                    text,
+                    cache_control: cc.flatten(),
+                    citations: cit.flatten(),
+                }));
+            }
+            HotBlockTag::ToolUse => {
+                use ToolUseField as Tu;
+                let (mut id, mut name, mut input, mut cc) = (None, None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(ToolUseKeySeed))? {
+                    match f {
+                        Tu::Id => read_field(&mut id, &mut m, "id")?,
+                        Tu::Name => read_field(&mut name, &mut m, "name")?,
+                        Tu::Input => {
+                            if input.is_some() {
+                                return Err(block_dup("input"));
+                            }
+                            input = Some(m.next_value_seed(InputValueSeed)?);
+                        }
+                        Tu::CacheControl => {
+                            read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
+                        }
+                        Tu::Ignore => read_checked_ignored(&mut m)?,
+                    }
+                }
+                push_tool_use_val(
+                    self.0,
+                    ToolUseBlock {
+                        id: id.ok_or_else(|| block_missing("id"))?,
+                        name: name.ok_or_else(|| block_missing("name"))?,
+                        input: input.ok_or_else(|| block_missing("input"))?,
+                        cache_control: cc.flatten(),
+                    },
+                );
+            }
+            HotBlockTag::ToolResult => {
+                use ToolResultField as Tr;
+                let (mut uid, mut c, mut err, mut cc) = (None, None, None, None);
+                while let Some(f) = m.next_key_seed(TaggedKey(ToolResultKeySeed))? {
+                    match f {
+                        Tr::ToolUseId => read_field(&mut uid, &mut m, "tool_use_id")?,
+                        Tr::Content => {
+                            if c.is_some() {
+                                return Err(block_dup("content"));
+                            }
+                            c = Some(m.next_value_seed(OptToolResultContentSeed)?);
+                        }
+                        Tr::IsError => read_field(&mut err, &mut m, "is_error")?,
+                        Tr::CacheControl => {
+                            read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
+                        }
+                        Tr::Ignore => read_checked_ignored(&mut m)?,
+                    }
+                }
+                push_tool_result_val(
+                    self.0,
+                    ToolResultBlock {
+                        tool_use_id: uid.ok_or_else(|| block_missing("tool_use_id"))?,
+                        content: c.flatten(),
+                        is_error: err.flatten(),
+                        cache_control: cc.flatten(),
+                    },
+                );
+            }
+            HotBlockTag::Other => {
+                let other = cold_tag.unwrap_or(CowStr::Borrowed(""));
+                return push_cold_block(self.0, &other, m);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[inline(never)]
+fn read_direct_input_blocks<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<InputBlocks, A::Error> {
+    let cap = crate::kind_read::cautious_capacity::<InputContentBlock>(seq.size_hint());
+    let mut b = Vec::with_capacity(cap);
+    let mut before: Option<crate::kind_read::Before<'de>> = None;
+    while seq
+        .next_element_seed(PushInputBlock(&mut b, &mut before))?
+        .is_some()
+    {}
+    Ok(b)
+}
+
+impl<'de> Deserialize<'de> for InputContent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = InputContent;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a string or an array of content blocks")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                Ok(InputContent::String(s.to_owned()))
+            }
+            fn visit_string<E: de::Error>(self, s: String) -> Result<Self::Value, E> {
+                Ok(InputContent::String(s))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if crate::kind_read::is_direct() {
+                    return read_direct_input_blocks(seq).map(InputContent::Blocks);
+                }
+                struct PushDerived<'a>(&'a mut InputBlocks);
+                impl<'de> de::DeserializeSeed<'de> for PushDerived<'_> {
+                    type Value = ();
+                    #[inline(always)]
+                    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                        self.0.push(InputContentBlock::deserialize(d)?);
+                        Ok(())
+                    }
+                }
+                let cap = crate::kind_read::cautious_capacity::<InputContentBlock>(seq.size_hint());
+                let mut b = Vec::with_capacity(cap);
+                while seq.next_element_seed(PushDerived(&mut b))?.is_some() {}
+                Ok(InputContent::Blocks(b))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+crate::kind_read::by_kind! {
 /// Input content block types
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputContentBlock {
     /// Text content
@@ -1286,6 +2257,7 @@ pub enum InputContentBlock {
     /// Container upload block: a file the request hands the code execution
     /// container
     ContainerUpload(ContainerUploadParam),
+}
 }
 
 /// The result of a server tool the public API ran (web fetch, code execution,
@@ -1348,10 +2320,11 @@ pub struct TextBlock {
 
 const _: fn(&TextBlock) = |b| {
     let TextBlock {
-        text: _,
+        text,
         cache_control: _,
         citations: _,
     } = b;
+    let _: &String = text;
 };
 
 macro_rules! block_key_seed {
@@ -1469,7 +2442,8 @@ impl<'de> Deserialize<'de> for TextBlock {
                                 return Err(block_dup("citations"));
                             }
                             seen |= 2;
-                            citations = map.next_value()?;
+                            citations =
+                                map.next_value_seed(crate::kind_read::Fitted(PhantomData))?;
                         }
                         TextField::Ignore => {
                             map.next_value::<de::IgnoredAny>()?;
@@ -1541,9 +2515,21 @@ pub struct DocumentBlock {
     pub citations: Option<CitationsConfig>,
 }
 
+macro_rules! none_seed {
+    ($name:ident -> $ty:ty, $unit:expr, { $($arms:tt)* }) => {
+        struct $name;
+        impl<'de> de::DeserializeSeed<'de> for $name { type Value = Option<$ty>; fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { d.deserialize_any(self) } }
+        impl<'de> Visitor<'de> for $name {
+            type Value = Option<$ty>; fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("a value") }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(None) } fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(None) } fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(None) } fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(None) } fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(None) } fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok($unit) }
+            $($arms)*
+        }
+    };
+}
+
 /// Document source (base64, text, URL, content blocks, or a file uploaded
 /// through the public API's Files API, by its id)
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DocumentSource {
     Base64 { media_type: String, data: String },
@@ -1552,6 +2538,24 @@ pub enum DocumentSource {
     Content { content: DocumentContent },
     File { file_id: String },
 }
+
+direct_de!(
+    "type", DocumentSource, "DocumentSource", "internally tagged enum DocumentSource",
+    #[serde(tag = "type", rename_all = "snake_case")] enum { Base64 { media_type: String, data: String }, Text { data: String }, Url { url: String }, Content { content: DocumentContent }, File { file_id: String }, },
+    {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> {
+            use DocumentSource as S; #[derive(Deserialize)] #[serde(variant_identifier, rename_all = "snake_case")] enum K { Base64, Text, Url, Content, File }
+            let out = match s.next_element::<K>()?.ok_or_else(|| de::Error::missing_field("type"))? { K::Base64 => S::Base64 { media_type: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?, data: s.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))? }, K::Text => S::Text { data: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::Url => S::Url { url: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::Content => S::Content { content: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::File => S::File { file_id: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? } };
+            if s.next_element_seed(crate::kind_read::Checked)?.is_some() { return Err(de::Error::custom("unexpected extra")); } Ok(out)
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            use crate::kind_read::Held; use DocumentSource as S; #[derive(Clone, Copy, PartialEq, Eq, Deserialize)] #[serde(variant_identifier, rename_all = "snake_case")] enum K { Base64, Text, Url, Content, File }
+            let (mut k, mut mt, mut d, mut u, mut c, mut ch, mut f) = (None, None, None, None, None, None, None);
+            while let Some(key) = m.next_key_seed(crate::kind_read::KEY)? { match key.as_ref() { "type" if k.is_none() => k = Some(m.next_value::<K>()?), "type" => return Err(de::Error::duplicate_field("type")), "media_type" if matches!(k, None | Some(K::Base64)) => direct_de!(@hold m, mt), "data" if matches!(k, None | Some(K::Base64 | K::Text)) => direct_de!(@hold m, d), "url" if matches!(k, None | Some(K::Url)) => direct_de!(@hold m, u), "file_id" if matches!(k, None | Some(K::File)) => direct_de!(@hold m, f), "content" if k == Some(K::Content) => { if c.is_some() || ch.is_some() { return Err(de::Error::duplicate_field("content")); } c = Some(m.next_value::<DocumentContent>()?); } "content" if k.is_none() => direct_de!(@hold m, ch), _ => { m.next_value::<de::IgnoredAny>()?; } } }
+            Ok(match k.ok_or_else(|| de::Error::missing_field("type"))? { K::Base64 => S::Base64 { media_type: direct_de!(@req_str mt, "media_type")?, data: direct_de!(@req_str d, "data")? }, K::Text => S::Text { data: direct_de!(@req_str d, "data")? }, K::Url => S::Url { url: direct_de!(@req_str u, "url")? }, K::File => S::File { file_id: direct_de!(@req_str f, "file_id")? }, K::Content => S::Content { content: match (c, ch) { (Some(v), None) => v, (None, Some(Some(Held::Str(s)))) => DocumentContent::String(s.into_owned()), (None, Some(Some(Held::Seq(v)))) => DocumentContent::Blocks(crate::kind_read::list_nested(de::IntoDeserializer::into_deserializer(Held::Seq(v)))?), (None, Some(None)) => return Err(de::Error::duplicate_field("content")), (None, Some(Some(_))) => return Err(de::Error::custom("expected string or block list")), _ => return Err(de::Error::missing_field("content")) } } })
+        }
+    }
+);
 
 /// A content source's content, as the public API takes it: a string, or an
 /// array of content blocks
@@ -1565,7 +2569,7 @@ pub enum DocumentContent {
 impl<'de> Deserialize<'de> for DocumentContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(
-            match string_or_blocks(deserializer, "a string or an array of content blocks")? {
+            match string_or_kind_nested(deserializer, "a string or an array of content blocks")? {
                 StringOrBlocks::String(text) => Self::String(text),
                 StringOrBlocks::Blocks(blocks) => Self::Blocks(blocks),
             },
@@ -1592,11 +2596,12 @@ pub struct ToolUseBlock {
 
 const _: fn(&ToolUseBlock) = |b| {
     let ToolUseBlock {
-        id: _,
-        name: _,
-        input: _,
+        id,
+        name,
+        input,
         cache_control: _,
     } = b;
+    let _: (&String, &String, &Value) = (id, name, input);
 };
 
 block_key_seed!(ToolUseKeySeed -> ToolUseField {
@@ -1715,11 +2720,12 @@ pub struct ToolResultBlock {
 
 const _: fn(&ToolResultBlock) = |b| {
     let ToolResultBlock {
-        tool_use_id: _,
+        tool_use_id,
         content: _,
-        is_error: _,
+        is_error,
         cache_control: _,
     } = b;
+    let _: (&String, &Option<bool>) = (tool_use_id, is_error);
 };
 
 block_key_seed!(ToolResultKeySeed -> ToolResultField {
@@ -1832,7 +2838,7 @@ pub enum ToolResultContent {
 impl<'de> Deserialize<'de> for ToolResultContent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(
-            match string_or_blocks(
+            match string_or_kind_nested(
                 deserializer,
                 "a string or an array of tool result content blocks",
             )? {
@@ -1843,8 +2849,9 @@ impl<'de> Deserialize<'de> for ToolResultContent {
     }
 }
 
+crate::kind_read::by_kind! {
 /// Content blocks allowed in tool results
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolResultContentBlock {
     Text(TextBlock),
@@ -1853,6 +2860,7 @@ pub enum ToolResultContentBlock {
     SearchResult(SearchResultBlock),
     /// A tool loaded by tool search (Claude Code's ToolSearch over deferred tools)
     ToolReference(ToolResultReferenceBlock),
+}
 }
 
 /// `tool_reference` inside a tool result: names a tool the search loaded
@@ -1938,6 +2946,7 @@ pub struct SearchResultBlock {
     pub title: String,
 
     /// Content of the search result
+    #[serde(deserialize_with = "crate::kind_read::fitted_vec")]
     pub content: Vec<SearchResultTextBlock>,
 
     /// Cache control for this block
@@ -1962,12 +2971,26 @@ pub struct WebSearchToolResultBlock {
 }
 
 /// Web search tool result content
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum WebSearchToolResultContent {
     Results(Vec<WebSearchResultBlock>),
     Error(WebSearchToolResultError),
 }
+
+direct_de!(
+    WebSearchToolResultContent, "WebSearchToolResultContent", "a list of web search results or a web search tool result error",
+    #[serde(untagged)] enum { Results(Vec<WebSearchResultBlock>), Error(WebSearchToolResultError), },
+    {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            enum First { B(WebSearchResultBlock), S(String) } struct Fv;
+            impl<'de> de::DeserializeSeed<'de> for Fv { type Value = First; fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<First, D::Error> { d.deserialize_any(self) } }
+            impl<'de> Visitor<'de> for Fv { type Value = First; fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("result block or error type") } fn visit_str<E: de::Error>(self, s: &str) -> Result<First, E> { Ok(First::S(s.to_owned())) } fn visit_map<A: de::MapAccess<'de>>(self, m: A) -> Result<First, A::Error> { WebSearchResultBlock::deserialize(de::value::MapAccessDeserializer::new(m)).map(First::B) } fn visit_seq<A: SeqAccess<'de>>(self, s: A) -> Result<First, A::Error> { WebSearchResultBlock::deserialize(SeqAccessDeserializer::new(s)).map(First::B) } }
+            match seq.next_element_seed(Fv)? { None => Ok(WebSearchToolResultContent::Results(Vec::new())), Some(First::S(error_type)) => { let h = seq.next_element_seed(crate::kind_read::Hold)?.ok_or_else(|| de::Error::invalid_length(1, &self))?; let error_code = direct_de!(@unit_enum WebSearchToolResultErrorCode, h)?; if seq.next_element_seed(crate::kind_read::Checked)?.is_some() { return Err(de::Error::invalid_length(3, &self)); } Ok(WebSearchToolResultContent::Error(WebSearchToolResultError { error_type, error_code })) } Some(First::B(b)) => { let mut items = Vec::with_capacity(seq.size_hint().map_or(1, |n| n.saturating_add(1).min(1024 * 1024 / size_of::<WebSearchResultBlock>().max(1)))); items.push(b); while let Some(item) = seq.next_element()? { items.push(item); } items.shrink_to_fit(); Ok(WebSearchToolResultContent::Results(items)) } }
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> { fn code<'de, D: Deserializer<'de>>(d: D) -> Result<WebSearchToolResultErrorCode, D::Error> { let h = de::DeserializeSeed::deserialize(crate::kind_read::Hold, d)?; direct_de!(@unit_enum WebSearchToolResultErrorCode, h) } #[derive(Deserialize)] struct ErrFields { #[serde(rename = "type")] error_type: String, #[serde(deserialize_with = "code")] error_code: WebSearchToolResultErrorCode } ErrFields::deserialize(de::value::MapAccessDeserializer::new(map)).map(|e| WebSearchToolResultContent::Error(WebSearchToolResultError { error_type: e.error_type, error_code: e.error_code })) }
+    }
+);
 
 /// Web search result block
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -2034,7 +3057,8 @@ pub struct CitationsConfig {
 }
 
 /// Citation types
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[expect(
     clippy::enum_variant_names,
@@ -2516,12 +3540,22 @@ impl<'de> Deserialize<'de> for ThinkingDisplay {
 // `SerializeStruct::serialize_field` site so LLVM inlines the field write and
 // folds `State::First`/`State::Rest` away without changing serialized output.
 #[repr(transparent)]
-struct SerSlot<const SLOT: u8, T>(T);
+struct SerSlot<const SLOT: u8, T, const B: u8 = 0>(T);
 
-impl<const SLOT: u8, T: Serialize> Serialize for SerSlot<SLOT, T> {
+impl<const SLOT: u8, T: Serialize, const B: u8> Serialize for SerSlot<SLOT, T, B> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.0.serialize(serializer)
+    }
+}
+
+#[repr(transparent)]
+struct SerSome<const SLOT: u8, T, const B: u8 = 0>(T);
+
+impl<const SLOT: u8, T: Serialize, const B: u8> Serialize for SerSome<SLOT, T, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_some(&self.0)
     }
 }
 
@@ -2534,16 +3568,163 @@ macro_rules! ser_obj {
 }
 
 #[repr(transparent)]
-struct SerContentSlice<'a>(&'a [ContentBlock]);
+struct SerContentSlice<'a, const B: u8 = 1>(&'a [ContentBlock]);
 
-impl Serialize for SerContentSlice<'_> {
+impl<const B: u8> Serialize for SerContentSlice<'_, B> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for block in self.0 {
-            seq.serialize_element(block)?;
+            seq.serialize_element(&SerFullBlock::<B>(block))?;
         }
         seq.end()
+    }
+}
+
+macro_rules! ser_ref {
+    ($name:ident < $t:ty > |$v:ident, $s:ident| $body:expr) => {
+        #[repr(transparent)]
+        struct $name<'a>(&'a $t);
+        impl Serialize for $name<'_> {
+            #[inline(always)]
+            fn serialize<S: serde::Serializer>(&self, $s: S) -> Result<S::Ok, S::Error> {
+                let $v = self.0;
+                $body
+            }
+        }
+    };
+}
+
+#[inline(always)]
+fn is_fast_block(b: &ContentBlock) -> bool {
+    matches!(
+        b,
+        ContentBlock::Text {
+            citations: None,
+            ..
+        } | ContentBlock::Thinking { .. }
+            | ContentBlock::ToolUse {
+                caller: ToolUseCaller::Direct,
+                ..
+            }
+    )
+}
+
+struct SerDirectCaller<const B: u8 = 0>;
+impl<const B: u8> Serialize for SerDirectCaller<B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ser_obj!(s, "ToolUseCaller"; "type" => &SerSlot::<50, _, B>("direct"))
+    }
+}
+
+#[repr(transparent)]
+struct SerFastBlock<'a, const B: u8 = 0>(&'a ContentBlock);
+impl<const B: u8> Serialize for SerFastBlock<'_, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use ContentBlock as Cb;
+        match self.0 {
+            Cb::Text { text, .. } => {
+                let mut st = s.serialize_struct("ContentBlock", 2)?;
+                st.serialize_field("type", &SerSlot::<51, _, B>("text"))?;
+                st.serialize_field("text", &SerSlot::<52, _, B>(text.as_str()))?;
+                st.skip_field("citations")?;
+                st.end()
+            }
+            Cb::Thinking {
+                thinking,
+                signature,
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<53, _, B>("thinking"), "thinking" => &SerSlot::<54, _, B>(thinking.as_str()), "signature" => &SerSlot::<55, _, B>(signature.as_str()))
+            }
+            Cb::ToolUse {
+                id, name, input, ..
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<56, _, B>("tool_use"), "id" => &SerSlot::<57, _, B>(id.as_str()), "name" => &SerSlot::<58, _, B>(name.as_str()), "input" => &SerSlot::<59, _, B>(input), "caller" => &SerSlot::<60, _, B>(SerDirectCaller::<B>))
+            }
+            _ => s.serialize_unit(),
+        }
+    }
+}
+
+#[repr(transparent)]
+struct SerFullBlock<'a, const B: u8 = 1>(&'a ContentBlock);
+impl<const B: u8> Serialize for SerFullBlock<'_, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use ContentBlock as Cb;
+        match self.0 {
+            b if is_fast_block(b) => SerFastBlock::<B>(b).serialize(s),
+            Cb::Text {
+                text,
+                citations: Some(c),
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<8, _, B>("text"), "text" => &SerSlot::<9, _, B>(text.as_str()), "citations" => &SerSome::<39, _, B>(c.as_slice()))
+            }
+            Cb::ToolUse {
+                id,
+                name,
+                input,
+                caller,
+            } => {
+                ser_obj!(s, "ContentBlock"; "type" => &SerSlot::<13, _, B>("tool_use"), "id" => &SerSlot::<14, _, B>(id.as_str()), "name" => &SerSlot::<15, _, B>(name.as_str()), "input" => &SerSlot::<31, _, B>(input), "caller" => &SerSlot::<32, _, B>(caller))
+            }
+            b => serialize_cold_content_block(b, s),
+        }
+    }
+}
+
+ser_ref!(SerFastContentSlice<[ContentBlock]> |slice, s| {
+    let mut seq = s.serialize_seq(Some(slice.len()))?;
+    for block in slice {
+        seq.serialize_element(&SerFastBlock::<0>(block))?;
+    }
+    seq.end()
+});
+
+#[repr(transparent)]
+struct SerUsage<'a, const B: u8>(&'a Usage);
+impl<const B: u8> Serialize for SerUsage<'_, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_with::<B, _>(s)
+    }
+}
+
+ser_ref!(SerFullMessage<Message> |m, s| m.serialize_fields::<2, _, _, _>(SerContentSlice::<3>(&m.content), &m.usage, s));
+
+macro_rules! ser_cit {
+    ($s:expr, $ty:ident ($c:ident) { $($f:ident),+ } => $name:literal; $($k:literal => $v:expr),+ $(; opt $ok:literal => $ov:expr, $slot:literal)?) => {{
+        let $ty { $($f: _),+ } = $c;
+        let len = 0usize $(+ { let _ = $k; 1 })+ $(+ usize::from($ov.is_some()))?;
+        let mut st = $s.serialize_struct($name, len)?;
+        $(st.serialize_field($k, $v)?;)+
+        $(if let Some(v) = $ov { st.serialize_field($ok, &SerSome::<$slot, _>(v))?; } else { st.skip_field($ok)?; })?
+        st.end()
+    }};
+}
+
+impl Serialize for Citation {
+    #[inline]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::CharLocation(c) => {
+                ser_cit!(s, CharLocationCitation(c) { cited_text, document_index, document_title, start_char_index, end_char_index, file_id } => "CharLocationCitation"; "type" => &SerSlot::<84, _>("char_location"), "cited_text" => &SerSlot::<85, _>(c.cited_text.as_str()), "document_index" => &SerSlot::<86, _>(c.document_index), "document_title" => &SerSlot::<87, _>(c.document_title.as_deref()), "start_char_index" => &SerSlot::<88, _>(c.start_char_index), "end_char_index" => &SerSlot::<89, _>(c.end_char_index); opt "file_id" => c.file_id.as_deref(), 90)
+            }
+            Self::PageLocation(c) => {
+                ser_cit!(s, PageLocationCitation(c) { cited_text, document_index, document_title, start_page_number, end_page_number } => "PageLocationCitation"; "type" => &SerSlot::<110, _>("page_location"), "cited_text" => &SerSlot::<111, _>(c.cited_text.as_str()), "document_index" => &SerSlot::<112, _>(c.document_index), "document_title" => &SerSlot::<113, _>(c.document_title.as_deref()), "start_page_number" => &SerSlot::<114, _>(c.start_page_number), "end_page_number" => &SerSlot::<115, _>(c.end_page_number))
+            }
+            Self::ContentBlockLocation(c) => {
+                ser_cit!(s, ContentBlockLocationCitation(c) { cited_text, document_index, document_title, start_block_index, end_block_index } => "ContentBlockLocationCitation"; "type" => &SerSlot::<116, _>("content_block_location"), "cited_text" => &SerSlot::<117, _>(c.cited_text.as_str()), "document_index" => &SerSlot::<118, _>(c.document_index), "document_title" => &SerSlot::<119, _>(c.document_title.as_deref()), "start_block_index" => &SerSlot::<120, _>(c.start_block_index), "end_block_index" => &SerSlot::<121, _>(c.end_block_index))
+            }
+            Self::WebSearchResultLocation(c) => {
+                ser_cit!(s, WebSearchResultLocationCitation(c) { cited_text, url, title, encrypted_index } => "WebSearchResultLocationCitation"; "type" => &SerSlot::<122, _>("web_search_result_location"), "cited_text" => &SerSlot::<123, _>(c.cited_text.as_str()), "url" => &SerSlot::<124, _>(c.url.as_str()), "title" => &SerSlot::<125, _>(c.title.as_deref()), "encrypted_index" => &SerSlot::<126, _>(c.encrypted_index.as_str()))
+            }
+            Self::SearchResultLocation(c) => {
+                ser_cit!(s, SearchResultLocationCitation(c) { cited_text, search_result_index, source, title, start_block_index, end_block_index } => "SearchResultLocationCitation"; "type" => &SerSlot::<127, _>("search_result_location"), "cited_text" => &SerSlot::<128, _>(c.cited_text.as_str()), "search_result_index" => &SerSlot::<129, _>(c.search_result_index), "source" => &SerSlot::<130, _>(c.source.as_str()), "title" => &SerSlot::<131, _>(c.title.as_deref()), "start_block_index" => &SerSlot::<132, _>(c.start_block_index), "end_block_index" => &SerSlot::<133, _>(c.end_block_index))
+            }
+        }
     }
 }
 
@@ -2585,33 +3766,58 @@ pub struct Message {
     pub container: Option<Value>,
 }
 
-impl Serialize for Message {
-    #[inline(never)]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+impl Message {
+    #[inline(always)]
+    fn serialize_fields<const B: u8, C: Serialize, U: Serialize, S: serde::Serializer>(
+        &self,
+        c: C,
+        u: U,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         let Self {
             id,
             message_type,
             role,
-            content,
+            content: _,
             model,
             stop_reason,
             stop_sequence,
             stop_details,
-            usage,
+            usage: _,
             container,
         } = self;
-        ser_obj!(serializer, "Message";
-            "id" => &SerSlot::<0, _>(id.as_str()),
-            "type" => &SerSlot::<1, _>(message_type.as_str()),
-            "role" => &SerSlot::<2, _>(role.as_str()),
-            "content" => &SerContentSlice(content),
-            "model" => &SerSlot::<3, _>(model.as_str()),
-            "stop_reason" => &SerSlot::<4, _>(stop_reason.as_ref()),
-            "stop_sequence" => &SerSlot::<5, _>(stop_sequence.as_deref()),
-            "stop_details" => &SerSlot::<6, _>(stop_details.as_ref()),
-            "usage" => &SerSlot::<34, _>(usage),
-            "container" => &SerSlot::<7, _>(container.as_ref()),
+        ser_obj!(s, "Message";
+            "id" => &SerSlot::<0, _, B>(id.as_str()),
+            "type" => &SerSlot::<1, _, B>(message_type.as_str()),
+            "role" => &SerSlot::<2, _, B>(role.as_str()),
+            "content" => &c,
+            "model" => &SerSlot::<3, _, B>(model.as_str()),
+            "stop_reason" => &SerSlot::<4, _, B>(stop_reason.as_ref()),
+            "stop_sequence" => &SerSlot::<5, _, B>(stop_sequence.as_deref()),
+            "stop_details" => &SerSlot::<6, _, B>(stop_details.as_ref()),
+            "usage" => &SerSlot::<34, _, B>(u),
+            "container" => &SerSlot::<7, _, B>(container.as_ref()),
         )
+    }
+}
+
+#[inline(never)]
+fn serialize_message_full<S: serde::Serializer>(msg: &Message, s: S) -> Result<S::Ok, S::Error> {
+    msg.serialize_fields::<1, _, _, _>(SerContentSlice::<1>(&msg.content), &msg.usage, s)
+}
+
+impl Serialize for Message {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.content.iter().all(is_fast_block) {
+            let (c, u) = (
+                SerFastContentSlice(&self.content),
+                SerUsage::<0>(&self.usage),
+            );
+            self.serialize_fields::<0, _, _, _>(c, u, s)
+        } else {
+            serialize_message_full(self, s)
+        }
     }
 }
 
@@ -2684,7 +3890,6 @@ pub enum ContentBlock {
     Other(Value),
 }
 
-#[cold]
 #[inline(never)]
 fn serialize_cold_content_block<S: serde::Serializer>(
     block: &ContentBlock,
@@ -2692,7 +3897,7 @@ fn serialize_cold_content_block<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match block {
         ContentBlock::RedactedThinking { data } => {
-            ser_obj!(serializer, "ContentBlock"; "type" => "redacted_thinking", "data" => data)
+            ser_obj!(serializer, "ContentBlock"; "type" => &SerSlot::<91, _>("redacted_thinking"), "data" => &SerSlot::<92, _>(data.as_str()))
         }
         ContentBlock::ServerToolUse { id, name, input } => {
             ser_obj!(serializer, "ContentBlock"; "type" => "server_tool_use", "id" => id, "name" => name, "input" => input)
@@ -2795,7 +4000,7 @@ fn deserialize_block_object<'de, D: Deserializer<'de>>(deserializer: D) -> Resul
 /// The caller of a `tool_use` block, as the public API reports it: the model
 /// itself (`{"type": "direct"}`) or a server tool that issued the call.
 // `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolUseCaller {
     /// The model issued the call.
@@ -2810,6 +4015,21 @@ pub enum ToolUseCaller {
     #[serde(untagged)]
     Other(Value),
 }
+
+direct_de!(
+    ToolUseCaller, "ToolUseCaller", "a tool use caller",
+    #[serde(tag = "type", rename_all = "snake_case")] enum { Direct, #[serde(rename = "code_execution_20250825")] CodeExecution20250825 { tool_id: String }, #[serde(untagged)] Other(Value), }, {
+        fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> { Ok(ToolUseCaller::Other(v.into())) } fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> { Ok(ToolUseCaller::Other(v.into())) } fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> { Ok(ToolUseCaller::Other(v.into())) } fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> { Ok(ToolUseCaller::Other(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))) } fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(ToolUseCaller::Other(Value::String(v.to_owned()))) } fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(ToolUseCaller::Other(Value::Null)) }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let Some(v0) = seq.next_element::<Value>()? else { return Ok(ToolUseCaller::Other(Value::Array(Vec::new()))); }; let v1 = seq.next_element::<Value>()?; if v1.is_none() && (v0.as_str() == Some("direct") || v0.as_u64() == Some(0)) { return Ok(ToolUseCaller::Direct); } let mut vals = Vec::with_capacity(seq.size_hint().unwrap_or(0).saturating_add(1 + usize::from(v1.is_some())).min(64)); vals.push(v0); if let Some(v1) = v1 { vals.push(v1); while let Some(v) = seq.next_element::<Value>()? { vals.push(v); } }
+            if vals.len() == 2 && (vals[0].as_str() == Some("code_execution_20250825") || vals[0].as_u64() == Some(1)) { if let Some(Value::String(tool_id)) = vals.get_mut(1) { return Ok(ToolUseCaller::CodeExecution20250825 { tool_id: std::mem::take(tool_id) }); } } Ok(ToolUseCaller::Other(Value::Array(vals)))
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            use de::IntoDeserializer; use crate::kind_read::{Held, Hold, KEY}; let (mut inline, mut spill, mut n, mut kind, mut dup_type, mut id_idx, mut dup_id) = ([None, None, None], Vec::new(), 0usize, None::<u8>, false, None::<usize>, false); while let Some(k) = m.next_key_seed(KEY)? { let v = m.next_value_seed(Hold)?; match k.as_ref() { "type" if kind.is_some() => dup_type = true, "type" => kind = Some(match &v { Held::U64(0) => 0, Held::U64(1) => 1, Held::Str(s) if s == "direct" => 0, Held::Str(s) if s == "code_execution_20250825" => 1, _ => 2 }), "tool_id" if id_idx.is_some() => dup_id = true, "tool_id" => id_idx = Some(n), _ => {} } if n < inline.len() { inline[n] = Some((k, v)); } else { if n == inline.len() { spill.extend(inline.iter_mut().filter_map(Option::take)); } spill.push((k, v)); } n += 1; } if !dup_type && kind == Some(0) { return Ok(ToolUseCaller::Direct); }
+            if !dup_type && kind == Some(1) && !dup_id { if let Some(Held::Str(s)) = id_idx.and_then(|i| if n > inline.len() { spill.get_mut(i) } else { inline[i].as_mut() }).map(|(_, v)| v) { return Ok(ToolUseCaller::CodeExecution20250825 { tool_id: std::mem::take(s).into_owned() }); } } let mut out = Map::new(); for (k, v) in inline.into_iter().flatten().chain(spill) { out.insert(k.into_owned(), Value::deserialize(v.into_deserializer())?); } Ok(ToolUseCaller::Other(Value::Object(out)))
+        }
+    }
+);
 
 #[cold]
 #[inline(never)]
@@ -2839,7 +4059,8 @@ impl Serialize for ToolUseCaller {
 }
 
 /// Stop reasons
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+// `Serialize` is hand-written below (kept out of `///` for OpenAPI schema).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StopReason {
     /// The model reached a natural stopping point
@@ -2858,6 +4079,22 @@ pub enum StopReason {
     /// `max_tokens`: the client treats it as truncated and does not retry
     /// with a larger budget
     ModelContextWindowExceeded,
+}
+
+impl Serialize for StopReason {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (idx, variant) = match self {
+            Self::EndTurn => (0, "end_turn"),
+            Self::MaxTokens => (1, "max_tokens"),
+            Self::StopSequence => (2, "stop_sequence"),
+            Self::ToolUse => (3, "tool_use"),
+            Self::PauseTurn => (4, "pause_turn"),
+            Self::Refusal => (5, "refusal"),
+            Self::ModelContextWindowExceeded => (6, "model_context_window_exceeded"),
+        };
+        serializer.serialize_unit_variant("StopReason", idx, variant)
+    }
 }
 
 /// Billing and rate-limit usage.
@@ -2907,9 +4144,9 @@ pub struct Usage {
 }
 
 #[repr(transparent)]
-struct SerCacheCreation<'a>(&'a CacheCreation);
+struct SerCacheCreation<'a, const B: u8>(&'a CacheCreation);
 
-impl Serialize for SerCacheCreation<'_> {
+impl<const B: u8> Serialize for SerCacheCreation<'_, B> {
     #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let CacheCreation {
@@ -2917,26 +4154,39 @@ impl Serialize for SerCacheCreation<'_> {
             ephemeral_1h_input_tokens,
         } = self.0;
         ser_obj!(serializer, "CacheCreation";
-            "ephemeral_5m_input_tokens" => &SerSlot::<21, _>(*ephemeral_5m_input_tokens),
-            "ephemeral_1h_input_tokens" => &SerSlot::<22, _>(*ephemeral_1h_input_tokens),
+            "ephemeral_5m_input_tokens" => &SerSlot::<21, _, B>(*ephemeral_5m_input_tokens),
+            "ephemeral_1h_input_tokens" => &SerSlot::<22, _, B>(*ephemeral_1h_input_tokens),
         )
     }
 }
 
 #[repr(transparent)]
-struct SerOutputTokensDetails<'a>(&'a OutputTokensDetails);
+struct SerServerToolUsage<'a, const B: u8>(&'a ServerToolUsage);
 
-impl Serialize for SerOutputTokensDetails<'_> {
+impl<const B: u8> Serialize for SerServerToolUsage<'_, B> {
     #[inline(always)]
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let OutputTokensDetails { thinking_tokens } = self.0;
-        ser_obj!(serializer, "OutputTokensDetails"; "thinking_tokens" => &SerSlot::<25, _>(*thinking_tokens))
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        ser_obj!(s, "ServerToolUsage"; "web_search_requests" => &SerSlot::<38, _, B>(self.0.web_search_requests))
     }
 }
 
-impl Serialize for Usage {
-    #[inline(never)]
+#[repr(transparent)]
+struct SerOutputTokensDetails<'a, const B: u8>(&'a OutputTokensDetails);
+
+impl<const B: u8> Serialize for SerOutputTokensDetails<'_, B> {
+    #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let OutputTokensDetails { thinking_tokens } = self.0;
+        ser_obj!(serializer, "OutputTokensDetails"; "thinking_tokens" => &SerSlot::<25, _, B>(*thinking_tokens))
+    }
+}
+
+impl Usage {
+    #[inline(always)]
+    fn serialize_with<const B: u8, S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         let Self {
             input_tokens,
             output_tokens,
@@ -2952,36 +4202,46 @@ impl Serialize for Usage {
             + usize::from(server_tool_use.is_some())
             + usize::from(output_tokens_details.is_some());
         let mut s = serializer.serialize_struct("Usage", len)?;
-        s.serialize_field("input_tokens", &SerSlot::<17, _>(*input_tokens))?;
-        s.serialize_field("output_tokens", &SerSlot::<18, _>(*output_tokens))?;
+        s.serialize_field("input_tokens", &SerSlot::<17, _, B>(*input_tokens))?;
+        s.serialize_field("output_tokens", &SerSlot::<18, _, B>(*output_tokens))?;
         s.serialize_field(
             "cache_creation_input_tokens",
-            &SerSlot::<19, _>(*cache_creation_input_tokens),
+            &SerSlot::<19, _, B>(*cache_creation_input_tokens),
         )?;
         s.serialize_field(
             "cache_read_input_tokens",
-            &SerSlot::<20, _>(*cache_read_input_tokens),
+            &SerSlot::<20, _, B>(*cache_read_input_tokens),
         )?;
         s.serialize_field(
             "cache_creation",
-            &SerSlot::<35, _>(cache_creation.as_ref().map(SerCacheCreation)),
+            &SerSlot::<35, _, B>(cache_creation.as_ref().map(SerCacheCreation::<B>)),
         )?;
-        if server_tool_use.is_some() {
-            s.serialize_field("server_tool_use", server_tool_use)?;
+        if let Some(stu) = server_tool_use {
+            let v = SerSome::<36, _, B>(SerServerToolUsage::<B>(stu));
+            s.serialize_field("server_tool_use", &v)?;
         } else {
             s.skip_field("server_tool_use")?;
         }
-        s.serialize_field("service_tier", &SerSlot::<23, _>(service_tier.as_deref()))?;
-        s.serialize_field("inference_geo", &SerSlot::<24, _>(inference_geo.as_deref()))?;
+        let tier = service_tier.as_deref();
+        s.serialize_field("service_tier", &SerSlot::<23, _, B>(tier))?;
+        let geo = inference_geo.as_deref();
+        s.serialize_field("inference_geo", &SerSlot::<24, _, B>(geo))?;
         if let Some(details) = output_tokens_details {
             s.serialize_field(
                 "output_tokens_details",
-                &Some(SerOutputTokensDetails(details)),
+                &SerSome::<37, _, B>(SerOutputTokensDetails::<B>(details)),
             )?;
         } else {
             s.skip_field("output_tokens_details")?;
         }
         s.end()
+    }
+}
+
+impl Serialize for Usage {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.serialize_with::<1, _>(serializer)
     }
 }
 
@@ -3088,35 +4348,96 @@ pub enum MessageStreamEvent {
     Error { error: ErrorResponse },
 }
 
+struct SerDeltaStr<'a, const A: u8, const B: u8>(&'static str, &'static str, &'a str);
+impl<const A: u8, const B: u8> Serialize for SerDeltaStr<'_, A, B> {
+    #[inline(always)]
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut st = s.serialize_struct("ContentBlockDelta", 2)?;
+        st.serialize_field("type", &SerSlot::<A, _>(self.0))?;
+        st.serialize_field(self.1, &SerSlot::<B, _>(self.2))?;
+        st.end()
+    }
+}
+
+ser_ref!(SerMessageDelta<MessageDelta> |d, s| {
+    ser_obj!(s, "MessageDelta"; "stop_reason" => &SerSlot::<93, _>(d.stop_reason.as_ref()), "stop_sequence" => &SerSlot::<94, _>(d.stop_sequence.as_deref()), "stop_details" => &SerSlot::<95, _>(d.stop_details.as_ref()), "container" => &SerSlot::<96, _>(d.container.as_ref()))
+});
+ser_ref!(SerCitationsDelta<Citation> |c, s| {
+    ser_obj!(s, "ContentBlockDelta"; "type" => &SerSlot::<82, _>("citations_delta"), "citation" => &SerSlot::<83, _>(c))
+});
+ser_ref!(SerErrorDetails<ErrorDetails> |d, s| ser_cit!(s, ErrorDetails(d) { error_code, unsupported } => "ErrorDetails"; "error_code" => &SerSlot::<134, _>(d.error_code.as_str()); opt "unsupported" => d.unsupported.as_deref(), 135));
+ser_ref!(SerDetailedError<ErrorResponse> |e, s| ser_cit!(s, ErrorResponse(e) { error_type, message, details } => "ErrorResponse"; "type" => &SerSlot::<136, _>(e.error_type.as_str()), "message" => &SerSlot::<137, _>(e.message.as_str()); opt "details" => e.details.as_ref().map(SerErrorDetails), 138));
+
+#[inline(never)]
+fn serialize_complex_stream_event<S: serde::Serializer>(
+    event: &MessageStreamEvent,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match event {
+        MessageStreamEvent::MessageStart { message } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<61, _>("message_start"), "message" => &SerSlot::<62, _>(SerFullMessage(message)))
+        }
+        MessageStreamEvent::MessageDelta { delta, usage } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<63, _>("message_delta"), "delta" => &SerSlot::<64, _>(SerMessageDelta(delta)), "usage" => &SerSlot::<65, _>(usage))
+        }
+        MessageStreamEvent::ContentBlockStart {
+            index,
+            content_block,
+        } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<67, _>("content_block_start"), "index" => &SerSlot::<68, _>(*index), "content_block" => &SerSlot::<69, _>(SerFullBlock::<2>(content_block)))
+        }
+        MessageStreamEvent::ContentBlockDelta {
+            index,
+            delta: ContentBlockDelta::CitationsDelta { citation },
+        } => {
+            ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<70, _>("content_block_delta"), "index" => &SerSlot::<71, _>(*index), "delta" => &SerSlot::<72, _>(SerCitationsDelta(citation)))
+        }
+        _ => serializer.serialize_unit(),
+    }
+}
+
 impl Serialize for MessageStreamEvent {
-    #[inline]
+    #[inline(always)]
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use ContentBlockDelta as D;
         match self {
-            Self::ContentBlockDelta { index, delta } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<26, _>("content_block_delta"), "index" => &SerSlot::<27, _>(*index), "delta" => &SerSlot::<33, _>(delta))
+            Self::ContentBlockDelta {
+                index,
+                delta: D::TextDelta { text },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<26, _>("content_block_delta"), "index" => &SerSlot::<27, _>(*index), "delta" => &SerSlot::<33, _>(SerDeltaStr::<43, 44>("text_delta", "text", text)))
             }
-            Self::MessageStart { message } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_start", "message" => message)
+            Self::ContentBlockDelta {
+                index,
+                delta: D::InputJsonDelta { partial_json },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<40, _>("content_block_delta"), "index" => &SerSlot::<41, _>(*index), "delta" => &SerSlot::<42, _>(SerDeltaStr::<45, 46>("input_json_delta", "partial_json", partial_json)))
             }
-            Self::MessageDelta { delta, usage } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_delta", "delta" => delta, "usage" => usage)
+            Self::ContentBlockDelta {
+                index,
+                delta: D::ThinkingDelta { thinking },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<79, _>("content_block_delta"), "index" => &SerSlot::<80, _>(*index), "delta" => &SerSlot::<81, _>(SerDeltaStr::<97, 98>("thinking_delta", "thinking", thinking)))
+            }
+            Self::ContentBlockDelta {
+                index,
+                delta: D::SignatureDelta { signature },
+            } => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<99, _>("content_block_delta"), "index" => &SerSlot::<100, _>(*index), "delta" => &SerSlot::<101, _>(SerDeltaStr::<102, 103>("signature_delta", "signature", signature)))
             }
             Self::MessageStop => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "message_stop")
-            }
-            Self::ContentBlockStart {
-                index,
-                content_block,
-            } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_start", "index" => index, "content_block" => content_block)
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<66, _>("message_stop"))
             }
             Self::ContentBlockStop { index } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "content_block_stop", "index" => index)
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<73, _>("content_block_stop"), "index" => &SerSlot::<74, _>(*index))
             }
-            Self::Ping => ser_obj!(serializer, "MessageStreamEvent"; "type" => "ping"),
+            Self::Ping => {
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<75, _>("ping"))
+            }
             Self::Error { error } => {
-                ser_obj!(serializer, "MessageStreamEvent"; "type" => "error", "error" => error)
+                ser_obj!(serializer, "MessageStreamEvent"; "type" => &SerSlot::<47, _>("error"), "error" => &SerSlot::<48, _>(SerDetailedError(error)))
             }
+            _ => serialize_complex_stream_event(self, serializer),
         }
     }
 }
@@ -4244,12 +5565,28 @@ pub struct ToolSearchResultContent {
 
 /// A tool search's result: the tool references it found, or the error it
 /// ended with, as the web search's result is
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ToolSearchToolResultContent {
     Results(ToolSearchResultContent),
     Error(ToolSearchToolResultError),
 }
+
+direct_de!(
+    ToolSearchToolResultContent, "ToolSearchToolResultContent", "a tool search result or error",
+    #[serde(untagged)] enum { Results(ToolSearchResultContent), Error(ToolSearchToolResultError), }, {
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> { Derive::deserialize(SeqAccessDeserializer::new(seq)) }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+            use crate::kind_read::{Checked, Held, Hold, KEY as Key}; use ToolSearchToolResultContent as C;
+            none_seed!(OptCc -> Option<CacheControl>, Some(None), { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let ok = match s.next_element_seed(Hold)? { Some(Held::U64(0)) => true, Some(Held::Str(st)) => st == "ephemeral", _ => false }; let extra = s.next_element_seed(Checked)?.is_some(); if extra { while s.next_element_seed(Checked)?.is_some() {} } Ok((ok && !extra).then_some(Some(CacheControl::Ephemeral))) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut ok, mut seen) = (false, false); while let Some(k) = m.next_key_seed(Key)? { if k == "type" { if seen { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen = true; let v = m.next_value_seed(Hold)?; ok = matches!(&v, Held::U64(0)) || matches!(&v, Held::Str(st) if st == "ephemeral"); } } else { m.next_value::<de::IgnoredAny>()?; } } Ok(ok.then_some(Some(CacheControl::Ephemeral))) } });
+            none_seed!(OptRef -> ToolReferenceBlock, None, { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let drain = |s: &mut A| -> Result<Option<ToolReferenceBlock>, A::Error> { while s.next_element_seed(Checked)?.is_some() {} Ok(None) }; let (Some(Held::Str(bt)), Some(Held::Str(tn))) = (s.next_element_seed(Hold)?, s.next_element_seed(Hold)?) else { return drain(&mut s); }; let description = match s.next_element_seed(Hold)? { Some(Held::Null) => None, Some(Held::Str(v)) => Some(v.into_owned()), _ => return drain(&mut s) }; let Some(Some(cache_control)) = s.next_element_seed(OptCc)? else { return drain(&mut s); }; if s.next_element_seed(Checked)?.is_some() { return drain(&mut s); } Ok(Some(ToolReferenceBlock { block_type: bt.into_owned(), tool_name: tn.into_owned(), description, cache_control })) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut bt, mut tn, mut desc, mut cc) = (None, None, None, None); while let Some(k) = m.next_key_seed(Key)? { match k.as_ref() { "type" => direct_de!(@hold m, bt), "tool_name" => direct_de!(@hold m, tn), "description" => direct_de!(@hold m, desc), "cache_control" => if cc.is_some() { m.next_value::<de::IgnoredAny>()?; cc = Some(None); } else { cc = Some(m.next_value_seed(OptCc)?); }, _ => { m.next_value::<de::IgnoredAny>()?; } } } let (Some(Some(Held::Str(bt))), Some(Some(Held::Str(tn)))) = (bt, tn) else { return Ok(None); }; let description = match desc { None | Some(Some(Held::Null)) => None, Some(Some(Held::Str(v))) => Some(v.into_owned()), _ => return Ok(None) }; let cache_control = match cc { None => None, Some(Some(v)) => v, Some(None) => return Ok(None) }; Ok(Some(ToolReferenceBlock { block_type: bt.into_owned(), tool_name: tn.into_owned(), description, cache_control })) } });
+            none_seed!(MaybeRefs -> Vec<ToolReferenceBlock>, None, { fn visit_map<A: de::MapAccess<'de>>(self, m: A) -> Result<Self::Value, A::Error> { Checked.visit_map(m).map(|()| None) } fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let mut items = Vec::with_capacity(s.size_hint().unwrap_or(0).min(1024 * 1024 / size_of::<ToolReferenceBlock>().max(1))); while let Some(item) = s.next_element_seed(OptRef)? { let Some(b) = item else { while s.next_element_seed(Checked)?.is_some() {} return Ok(None); }; if items.is_empty() { items.reserve_exact(1); } items.push(b); } items.shrink_to_fit(); Ok(Some(items)) } });
+            let (mut kind, mut refs, mut code, mut msg) = (None, None::<Option<Vec<ToolReferenceBlock>>>, None, None); while let Some(k) = m.next_key_seed(Key)? { match k.as_ref() { "type" if kind.is_none() => kind = Some(m.next_value()?), "type" => return Err(de::Error::duplicate_field("type")), "tool_references" => if refs.is_some() { m.next_value::<de::IgnoredAny>()?; refs = Some(None); } else { refs = Some(m.next_value_seed(MaybeRefs)?); }, "error_code" => direct_de!(@hold m, code), "error_message" => direct_de!(@hold m, msg), _ => { m.next_value::<de::IgnoredAny>()?; } } }
+            let kind = kind.ok_or_else(|| de::Error::missing_field("type"))?;
+            if let Some(Some(tool_references)) = refs { Ok(C::Results(ToolSearchResultContent { block_type: kind, tool_references })) } else if let Some(Some(h)) = code { let error_code = direct_de!(@unit_enum ToolSearchToolResultErrorCode, h)?; let error_message = match msg { None | Some(Some(Held::Null)) => None, Some(Some(Held::Str(s))) => Some(s.into_owned()), _ => return Err(de::Error::custom("invalid error_message")) }; Ok(C::Error(ToolSearchToolResultError { error_type: kind, error_code, error_message })) } else { Err(de::Error::custom("unmatched ToolSearchToolResultContent")) }
+        }
+    }
+);
 
 /// Tool search tool result error
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -7087,6 +8424,151 @@ mod tests {
         ] {
             let err = serde_json::from_str::<InputContentBlock>(bad).unwrap_err();
             assert!(err.is_syntax(), "{bad}: {err}");
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn direct_input_blocks_matches_derived_wire_and_error_parity() {
+        let wrap = |content: &str| {
+            format!(
+                r#"{{"model":"m","max_tokens":64,"messages":[{{"role":"user","content":{content}}}]}}"#
+            )
+        };
+        let depth_input = |depth: usize| {
+            let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+            wrap(&format!(
+                r#"[{{"type":"tool_use","id":"t1","name":"f","input":{open}{close}}}]"#
+            ))
+        };
+        let valid_cases = [
+            wrap(r#""plain string""#),
+            wrap(r#""escaped\n\"str\" \u0041""#),
+            wrap("[]"),
+            wrap(r#"[{"type":"text","text":"one"}]"#),
+            wrap(
+                r#"[{"type":"text","text":"cc","cache_control":{"type":"ephemeral"},"citations":[],"extra":1}]"#,
+            ),
+            wrap(r#"[{"\u0074ype":"\u0074ext","text":"esc tag"}]"#),
+            wrap(r#"[{"type":"\u0074hinking","thinking":"esc cold","signature":"s"}]"#),
+            wrap(r#"[{"text":"late tag","type":"text"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t0","name":"f","input":{}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t1","name":"f","input":{"a":1}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t2","name":"f","input":{"a":"x","b":true}}]"#),
+            wrap(r#"[{"type":"tool_use","id":"t3","name":"f","input":{"a":1,"b":-2,"c":3.5}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"t4","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":null}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"t5","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":[0,1,2,3,4]}}]"#,
+            ),
+            wrap(r#"[{"type":"tool_use","id":"td","name":"f","input":{"a":1,"b":2,"a":3}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"td5","name":"f","input":{"k0":0,"k1":1,"k2":2,"k3":3,"k1":99,"k4":4}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"te","name":"f","input":{"esc\u005fk":"v\n1","arr0":[],"arr1":[1],"arr2":[1,2]}}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_use","id":"tn","name":"f","input":null,"cache_control":null,"extra":[1,true]}]"#,
+            ),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"t1"}]"#),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":null,"is_error":null,"cache_control":null}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":"18 C and sunny","is_error":false}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":"line1\nline2","is_error":true}]"#,
+            ),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"nested","extra":1}]}]"#,
+            ),
+            wrap(
+                r#"[{"type":"text","text":"1"},{"type":"thinking","thinking":"hmm","signature":"s"},{"type":"tool_use","id":"u","name":"g","input":{"x":1}},{"type":"tool_result","tool_use_id":"u","content":"ok"},{"type":"redacted_thinking","data":"d"}]"#,
+            ),
+            depth_input(122),
+        ];
+        for body in &valid_cases {
+            let derived: CreateMessageRequest =
+                serde_json::from_str(body).expect("derived must accept");
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct: CreateMessageRequest =
+                serde_json::from_str(body).expect("direct must accept");
+            drop(guard);
+            assert_eq!(
+                serde_json::to_string(&direct).expect("serialize direct"),
+                serde_json::to_string(&derived).expect("serialize derived"),
+                "wire mismatch for {body}"
+            );
+        }
+
+        let invalid_cases = [
+            wrap("[{}]"),
+            wrap(r#"[{"type":123}]"#),
+            wrap(r#"[{"type":"unknown","text":"x"}]"#),
+            wrap(r#"[{"type":"text"}]"#),
+            wrap(r#"[{"type":"text","text":"a","text":"b"}]"#),
+            wrap(r#"[{"type":"text","text":"a","type":"text"}]"#),
+            wrap(r#"[{"type":"text","text":"a","cache_control":null,"cache_control":null}]"#),
+            wrap(r#"[{"type":"text","text":"a","citations":null,"citations":null}]"#),
+            wrap(r#"[{"type":"text","text":"a","extra":"\udc00"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"a","name":"f"}]"#),
+            wrap(r#"[{"type":"tool_use","id":"a","name":"f","input":{},"input":{}}]"#),
+            wrap(
+                r#"[{"type":"tool_use","id":"a","name":"f","input":{},"cache_control":null,"cache_control":null}]"#,
+            ),
+            wrap(r#"[{"type":"tool_result"}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":123}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":{}}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","content":null,"content":"x"}]"#),
+            wrap(r#"[{"type":"tool_result","tool_use_id":"a","is_error":null,"is_error":true}]"#),
+            wrap(
+                r#"[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"ok","extra":"\udc00"}]}]"#,
+            ),
+            depth_input(126),
+        ];
+        for body in &invalid_cases {
+            let derived = serde_json::from_str::<CreateMessageRequest>(body);
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct = serde_json::from_str::<CreateMessageRequest>(body);
+            drop(guard);
+            assert!(derived.is_err(), "derived should reject {body}");
+            assert!(direct.is_err(), "direct should reject {body}");
+        }
+
+        for input in [
+            r#"{"$serde_json::private::RawValue":"[]"}"#,
+            r#"{"$serde_json::private::RawValue":"not_json"}"#,
+            r#"{"$serde_json::private::RawValue":123}"#,
+            r#"{"$serde_json::private::RawValue":"[1,2]","extra":3}"#,
+            r#"{"a":{"$serde_json::private::RawValue":"[1,2]"}}"#,
+            r#"{"a":1,"$serde_json::private::RawValue":"[]"}"#,
+            r#"{"$serde_json::private::Number":"123"}"#,
+        ] {
+            let body = format!(
+                r#"{{"model":"m","max_tokens":64,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{input}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+            );
+            let derived = serde_json::from_str::<CreateMessageRequest>(&body);
+            let guard = crate::kind_read::enter_direct::<CreateMessageRequest>();
+            let direct = serde_json::from_str::<CreateMessageRequest>(&body);
+            drop(guard);
+            match (direct, derived) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(
+                        serde_json::to_string(&a).expect("serialize direct"),
+                        serde_json::to_string(&b).expect("serialize derived"),
+                        "sentinel wire mismatch for {input}"
+                    );
+                }
+                (Err(_), Err(_)) => {}
+                (a, b) => panic!(
+                    "sentinel outcome mismatch ({} vs {}) for {input}",
+                    a.is_ok(),
+                    b.is_ok()
+                ),
+            }
         }
     }
 }

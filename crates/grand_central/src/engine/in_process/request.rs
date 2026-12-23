@@ -206,6 +206,13 @@ pub trait PromptEntry {
     /// ids.
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>;
 
+    /// The lookup key of the prompt's token ids for the prefill side when it differs from
+    /// [`Self::token_key`]; `None` by default.
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        let _ = page;
+        None
+    }
+
     /// The lookup key of the prompt's text in a borrowed string tree; `None` by default.
     fn text_key(&self) -> Option<TextKey<'_>> {
         None
@@ -376,8 +383,8 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
-    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
-        if decode != first {
+    pub(super) fn note_decode(&self, first: LiftedVeto, encode_overload: bool, decode: LiftedVeto) {
+        if decode != first && !(encode_overload && decode == LiftedVeto::Overload) {
             self.note_lifted(decode);
         }
     }

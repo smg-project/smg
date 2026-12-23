@@ -14,7 +14,7 @@ use engine_zmq_client::{
     codec::{decode_msgpack, tensor::WireTensor, OpaqueValue},
     mock_engine::{
         connect_to_frontend, default_ready_response, hello, EngineInbound, MockEngineInput,
-        MockEngineOutput, MOCK_DEADLINE,
+        MockEngineOutput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -51,8 +51,8 @@ use super::*;
 use crate::{
     kv_events::{self, KvEventRelay},
     testing::{
-        assert_bucket_edges, assert_golden, bound_port, captured_logs, handshake_address, http_get,
-        next_batch, reported_alive, servicer_config, Bounded,
+        assert_bucket_edges, assert_golden, bound_port, captured_logs, grpc_channel,
+        handshake_address, http_get, next_batch, reported_alive, servicer_config, Bounded,
     },
     tokenizer_bundle, ServicerError,
 };
@@ -245,15 +245,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("condition not met within 10s");
-}
-
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
 }
 
 struct Harness {
@@ -634,15 +625,8 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
     let handshake = handshake_address(dir.path());
     let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
         .expect("servicer starts");
-    let address = format!("http://{}", server.address());
-    let mut client = VllmEngineClient::connect(address.clone()).await.unwrap();
-    let mut health = HealthClient::new(
-        Channel::from_shared(address)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap(),
-    );
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let mut health = HealthClient::new(grpc_channel(server.address()).await);
 
     let before = client
         .health_check(vllm::HealthCheckRequest::default())
@@ -3148,9 +3132,7 @@ async fn get_tokenizer_streams_a_bundle_the_router_loader_accepts() {
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(tokenizer_dir.to_string_lossy().into_owned());
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
 
     let mut stream = client
         .get_tokenizer(common::GetTokenizerRequest::default())
@@ -3217,9 +3199,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
         model_info(),
     ))
     .expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3237,9 +3217,7 @@ async fn get_tokenizer_without_a_tokenizer_dir_is_refused() {
     let mut config = config(dir.path(), &handshake_address(dir.path()), model_info());
     config.servicer.tokenizer_dir = Some(missing.to_string_lossy().into_owned());
     let server = VllmServicerServer::start(config).expect("servicer starts");
-    let mut client = VllmEngineClient::connect(format!("http://{}", server.address()))
-        .await
-        .unwrap();
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
     let status = client
         .get_tokenizer(common::GetTokenizerRequest::default())
         .await
@@ -3314,6 +3292,7 @@ async fn loads_only_streams_each_ranks_record_without_a_relay() {
             break;
         }
     }
+    drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -3381,6 +3360,7 @@ async fn loads_only_streams_records_when_the_kv_relay_has_latched_failed() {
         .expect("a batch");
     assert!(batch.events.is_empty());
     assert!(batch.load.as_ref().is_some_and(|load| load.load_only));
+    drop(stream);
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -3466,12 +3446,20 @@ async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
         let mut expected = common::EngineLoad::from(load);
         expected.waiting_uncached_tokens =
             Some(u32::try_from(load.num_waiting_uncached_tokens).unwrap_or(0));
-        assert_eq!(
-            state.rank_load(Some(load.dp_rank)),
-            Some(expected),
-            "rank {}",
-            load.dp_rank
-        );
+        let actual = state
+            .rank_load(Some(load.dp_rank))
+            .expect("relay rank record");
+        if load.is_placeholder {
+            assert_eq!(actual.age_ms, 0, "rank {}", load.dp_rank);
+        } else {
+            assert!(
+                actual.age_ms > 0,
+                "rank {} must report sample age",
+                load.dp_rank
+            );
+            expected.age_ms = actual.age_ms;
+        }
+        assert_eq!(actual, expected, "rank {}", load.dp_rank);
     }
     assert_eq!(state.rank_load(None), state.rank_load(Some(0)));
     assert!(state.rank_load(Some(2)).is_none());
@@ -3550,6 +3538,7 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
                 start_sequence_number: 0,
                 load_records_before_first_batch: false,
                 loads_only: false,
+                content_hashes_only: false,
             }),
     )
     .await
@@ -5926,6 +5915,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # HELP smg_servicer_metrics_dropped_total Observations the pressure sampler dropped, by family.
 # HELP smg_servicer_metrics_scrape_seconds How long the last scrape took to render.
 # HELP smg_servicer_metrics_scrapes_total Scrapes answered, by HTTP status code.
+# HELP smg_servicer_prompt_tokens_cached_by_source_total Prompt tokens found cached at admission, by the cache tier that supplied them, as vLLM's vllm:prompt_tokens_cached_by_source: device, host, disk, p2p or external_unspecified (no tier named, one this servicer does not know, or a vLLM before 0.32).
 # HELP smg_servicer_prompt_tokens_cached_total Prompt tokens the engine served from its prefix cache.
 # HELP smg_servicer_prompt_tokens_total Prompt tokens as the engine reported them at each request's first output.
 # HELP smg_servicer_request_errors_total Requests that failed with a gRPC status, by code.
@@ -5947,6 +5937,7 @@ const GOLDEN_SCRAPE: &str = r#"
 # TYPE smg_servicer_metrics_dropped_total counter
 # TYPE smg_servicer_metrics_scrape_seconds gauge
 # TYPE smg_servicer_metrics_scrapes_total counter
+# TYPE smg_servicer_prompt_tokens_cached_by_source_total counter
 # TYPE smg_servicer_prompt_tokens_cached_total counter
 # TYPE smg_servicer_prompt_tokens_total counter
 # TYPE smg_servicer_request_errors_total counter
@@ -5971,6 +5962,11 @@ smg_servicer_metrics_dropped_total{model="served",wire="vllm",family="inter_toke
 smg_servicer_metrics_scrape_seconds{model="served",wire="vllm"} <v>
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="200"} 0
 smg_servicer_metrics_scrapes_total{model="served",wire="vllm",code="500"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="device"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="host"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="p2p"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="disk"} 0
+smg_servicer_prompt_tokens_cached_by_source_total{model="served",wire="vllm",rank="0",source="external_unspecified"} 0
 smg_servicer_prompt_tokens_cached_total{model="served",wire="vllm",rank="0"} 1
 smg_servicer_prompt_tokens_total{model="served",wire="vllm",rank="0"} 15
 smg_servicer_request_errors_total{model="served",wire="vllm",code="unavailable"} 1
@@ -6156,6 +6152,70 @@ async fn the_scrape_pins_the_families_after_a_scripted_sequence() {
     let body = scrape(&h.server);
     assert_bucket_edges(&body, 4096);
     assert_golden(&body, GOLDEN_SCRAPE);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+/// vLLM 0.35.0's bytes for a stats-only step with a connector: `CONNECTOR_TIERS` of
+/// `engine_zmq_client`'s `protocol::cache_hits` tests.
+const VLLM_CONNECTOR_TIERS_STEP: &str = "990090de0014b06e756d5f72756e6e696e675f7265717303b06e756d5f77616974696e675f7265717300b86e756d5f736b69707065645f77616974696e675f7265717300b26e756d5f707265656d707465645f7265717300ba6e756d5f6b765f66657463685f726571735f62795f737461676580ac737465705f636f756e74657200ac63757272656e745f7761766500ae6b765f63616368655f7573616765cb3fd0000000000000b1697465726174696f6e5f7265636f72647390af7175657565645f776f726b6c6f6164c0b27072656669785f63616368655f737461747388a57265736574c2a8726571756573747301a771756572696573cd0200a468697473cd0100b2707265656d707465645f726571756573747300b1707265656d707465645f7175657269657300ae707265656d707465645f6869747300ae686974735f62795f736f7572636580bc636f6e6e6563746f725f7072656669785f63616368655f737461747388a57265736574c2a8726571756573747303a771756572696573cd0160a468697473cce0b2707265656d707465645f726571756573747301b1707265656d707465645f7175657269657340ae707265656d707465645f6869747340ae686974735f62795f736f7572636584a4686f7374cc80a46469736b20a370327030b465787465726e616c5f756e73706563696669656410b86b765f63616368655f6576696374696f6e5f6576656e747390b3737065635f6465636f64696e675f7374617473c0b26b765f636f6e6e6563746f725f7374617473c0b265635f636f6e6e6563746f725f7374617473c0b577616974696e675f6c6f72615f616461707465727380b572756e6e696e675f6c6f72615f616461707465727380af6375646167726170685f7374617473c0aa706572665f7374617473c0cb3ff8000000000000c0c0c0c0c0";
+
+#[tokio::test]
+async fn the_scrape_counts_cached_prompt_tokens_by_source() {
+    let mut h = metrics_harness(model_info(), None).await;
+    for _ in 0..2 {
+        h.engine_out
+            .send_frames(vec![Bytes::from(unhex(VLLM_CONNECTOR_TIERS_STEP))])
+            .await
+            .unwrap();
+    }
+    let family = "smg_servicer_prompt_tokens_cached_by_source_total";
+    wait_until(|| sample(&scrape(&h.server), family, "source=\"device\"") == 512.0).await;
+    for body in [scrape(&h.server), scrape(&h.server)] {
+        for (source, tokens) in [
+            ("device", 512.0),
+            ("host", 256.0),
+            ("p2p", 96.0),
+            ("disk", 64.0),
+            ("external_unspecified", 32.0),
+        ] {
+            assert_eq!(
+                sample(&body, family, &format!("rank=\"0\",source=\"{source}\"")),
+                tokens,
+                "{source}"
+            );
+        }
+    }
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_the_engines_statistics_there_is_no_cached_by_source_family() {
+    let mut model = model_info();
+    model.log_stats = Some(false);
+    let h = metrics_harness(model, None).await;
+    let body = scrape(&h.server);
+    assert!(body.contains("smg_servicer_prompt_tokens_cached_total"));
+    assert!(!body.contains("smg_servicer_prompt_tokens_cached_by_source_total"));
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn without_a_metrics_endpoint_the_cached_prompt_tokens_are_not_kept() {
+    let mut h = harness(model_info(), None).await;
+    h.engine_out
+        .send_frames(vec![Bytes::from(unhex(VLLM_CONNECTOR_TIERS_STEP))])
+        .await
+        .unwrap();
+    let client = h.server.state.shared.engine().expect("connected");
+    wait_until(|| {
+        client
+            .get_loads()
+            .loads
+            .iter()
+            .any(|load| load.num_running_reqs == 3)
+    })
+    .await;
+    assert!(client.take_cache_hits().is_empty());
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -6889,6 +6949,7 @@ async fn tcp_multi_rank_servicer_routes_pins_and_discovers_per_rank_kv_events() 
         "rank 1 must exclude off-topic frame (999) and deliver on-topic frame (201)"
     );
 
+    drop(kv_stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7244,6 +7305,7 @@ async fn loads_only_subscription_for_lone_nonzero_rank_streams_and_masks_that_ra
     assert_eq!(polled_ranks_after, [1]);
     assert_eq!(polled_after.dp_rank_count, 1);
     assert!(polled_after.dp_rank_count_verified);
+    drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7286,6 +7348,7 @@ async fn same_host_kv_subscription_emits_heartbeats_for_lone_nonzero_rank() {
     assert_eq!(batch.dp_rank, Some(1));
     let load = batch.load.expect("EngineLoad");
     assert_eq!(load.dp_rank_mask, Some(0b10));
+    drop(stream);
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -7468,4 +7531,267 @@ async fn mixed_indexed_and_opaque_vllm_ranks_credit_each_peers_queued_tokens() {
     drop(s1);
     drop(s2);
     server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info(), None).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let cold = kv_events::LoadSource::load(&source, Some(0)).expect("cold placeholder");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+
+    let mut wave1 = h
+        .client
+        .generate(generate_request("w1", true, Vec::new()))
+        .await
+        .expect("wave 1")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cold_pending = kv_events::LoadSource::load(&source, Some(0)).expect("cold pending");
+    assert_eq!(
+        (cold_pending.age_ms, cold_pending.dp_rank_count),
+        (0, Some(0))
+    );
+    assert!(cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0);
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![10],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let busy_stale = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert_eq!(busy_stale.running_requests, 1);
+    assert!(
+        busy_stale.age_ms >= 100,
+        "cached busy vLLM snapshot must age between batches: {busy_stale:?}"
+    );
+
+    let before_refresh = Instant::now();
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![11],
+            None,
+            Some(SchedulerStats {
+                num_running_reqs: 1,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    chunk_tokens(wave1.message().bounded().await.unwrap().unwrap());
+    let refreshed = kv_events::LoadSource::load(&source, Some(0)).expect("refreshed busy");
+    let refresh_ceiling = u32::try_from(before_refresh.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        refreshed.age_ms <= refresh_ceiling,
+        "fresh batch must reset age: got {} > {refresh_ceiling}",
+        refreshed.age_ms
+    );
+
+    h.engine_out
+        .send_outputs(&batch(
+            "w1",
+            vec![12],
+            Some(EngineCoreFinishReason::Stop),
+            Some(SchedulerStats {
+                num_running_reqs: 0,
+                num_waiting_reqs: 0,
+                kv_cache_usage: 0.25,
+                ..Default::default()
+            }),
+        ))
+        .await
+        .unwrap();
+    while wave1.message().bounded().await.unwrap().is_some() {}
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = kv_events::LoadSource::load(&source, Some(0)).expect("confirmed idle");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle vLLM rank must stay fresh: {idle:?}"
+    );
+
+    let _wave2 = h
+        .client
+        .generate(generate_request("w2", true, Vec::new()))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let post_idle = kv_events::LoadSource::load(&source, Some(0)).expect("wave 2 cached idle");
+    assert_eq!(post_idle.running_requests, 0);
+    assert!(
+        post_idle.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {post_idle:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn unindexed_engine_pushed_placeholder_stays_untouched_from_main() {
+    let dir = tempfile::tempdir().unwrap();
+    let handshake = handshake_address(dir.path());
+    let server = VllmServicerServer::start(config(dir.path(), &handshake, model_info()))
+        .expect("servicer starts");
+    let engine = connect_to_frontend(&handshake, EngineId::from(b"unindexed"), ready_response())
+        .await
+        .expect("unindexed mock engine handshake");
+    wait_until(|| server.engine_ready()).await;
+    let mut client = VllmEngineClient::new(grpc_channel(server.address()).await);
+    let (mut engine_in, _engine_out) = engine.split();
+    let source = kv_events::LoadFromState(Arc::downgrade(&server.state));
+
+    let _pending = client
+        .generate(generate_request("u1", true, Vec::new()))
+        .await
+        .expect("generate on unindexed engine")
+        .into_inner();
+    recv_add(&mut engine_in).await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let pushed = kv_events::LoadSource::load(&source, Some(0)).expect("unindexed placeholder");
+    assert_eq!(pushed.age_ms, 0);
+    assert_eq!(pushed.dp_rank_count, Some(0));
+    assert_eq!(pushed.waiting_uncached_tokens, Some(3));
+
+    server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn open_loads_only_stream_terminates_and_rank_load_clears_on_engine_death() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info(), None).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 2,
+                num_waiting_reqs: 1,
+                kv_cache_usage: 0.4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("send stats");
+    wait_until(|| {
+        h.server
+            .state
+            .rank_load(Some(0))
+            .is_some_and(|load| load.running_requests == 2)
+    })
+    .await;
+
+    let mut stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let initial = next_batch(&mut stream).await;
+    assert_eq!(initial.load.as_ref().map(|l| l.running_requests), Some(2));
+
+    h.engine_out
+        .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .expect("send dead sentinel");
+    wait_until(|| {
+        !h.server
+            .state
+            .shared
+            .engine()
+            .expect("engine set")
+            .is_alive()
+    })
+    .await;
+
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("vllm loads_only resolves after terminal disconnect");
+    match next {
+        Err(status) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(status.message(), "engine is not alive");
+        }
+        other => panic!("vllm loads_only must terminate with Unavailable, got {other:?}"),
+    }
+    assert!(h.server.state.rank_load_with_status(Some(0)).is_none());
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info(), None).await;
+    h.engine_out
+        .send_outputs(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            engine_index: 0,
+            scheduler_stats: Some(SchedulerStats {
+                num_running_reqs: 2,
+                num_waiting_reqs: 1,
+                kv_cache_usage: 0.4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect("send stats");
+    wait_until(|| {
+        h.server
+            .state
+            .rank_load(Some(0))
+            .is_some_and(|load| load.running_requests == 2)
+    })
+    .await;
+
+    let state = Arc::clone(&h.server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            h.engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| {
+                !h.server
+                    .state
+                    .shared
+                    .engine()
+                    .expect("engine set")
+                    .is_alive()
+            })
+            .await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

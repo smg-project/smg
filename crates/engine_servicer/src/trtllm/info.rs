@@ -4,7 +4,7 @@ use tonic::Status;
 
 use super::{State, HEALTHY};
 use crate::{
-    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures},
+    load_report::{rank_entries_verified, rank_entry_with_status, RankFigures, Sample},
     load_tracker::LoadEstimate,
 };
 
@@ -129,6 +129,9 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
             unreported_entry(state, dp_rank, max_running_requests, max_total_num_tokens)
         },
     );
+    if !client.is_alive() {
+        return Err(Status::unavailable("engine is not alive"));
+    }
     Ok(trt::GetLoadsResponse {
         timestamp: chrono::Utc::now().to_rfc3339(),
         version: state
@@ -145,18 +148,18 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<trt::GetLoads
 pub(super) fn rank_load_with_status(
     state: &State,
     dp_rank: Option<i32>,
-) -> Option<(trt::SchedulerLoad, bool)> {
-    let client = state.shared.engine().ok()?;
+) -> Option<(trt::SchedulerLoad, Sample)> {
+    let client = state.shared.live_engine().ok()?;
     let max_running_requests = state
         .shared
         .running_window(state.model.max_running_requests);
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
     rank_entry_with_status(
-        |index| client.rank_load(index),
+        |index| crate::load_report::client_sample(client, index),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
         dp_rank,
-        |load, figures| reported_entry(state, load, figures, max_running_requests),
+        |sample, figures| reported_entry(state, &sample.snapshot, figures, max_running_requests),
         |rank, max_total_num_tokens| {
             unreported_entry(state, rank, max_running_requests, max_total_num_tokens)
         },

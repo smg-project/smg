@@ -5,18 +5,24 @@
 //!
 //! Reference: <https://developers.openai.com/api/reference/resources/decisions/methods/create>
 
-use serde::{Deserialize, Deserializer, Serialize};
+use std::fmt;
+
+use serde::{de, ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 use crate::{
-    common::{invalid, validate_batch_len, GenerationRequest, MAX_BATCH_PROMPTS},
+    common::{
+        insert_other, invalid, read_direct, read_once, req_field, validate_batch_len, DirectSeq,
+        FastUnion, GenerationRequest, TaggedFields, MAX_BATCH_PROMPTS,
+    },
+    kind_read::KEY as Key,
     validated::Normalizable,
 };
 
 /// A non-streaming request to classify or score shared text/image evidence.
 #[serde_with::skip_serializing_none]
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct DecisionsRequest {
     pub model: String,
     pub input: DecisionInput,
@@ -24,6 +30,41 @@ pub struct DecisionsRequest {
     pub safety_identifier: Option<String>,
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for DecisionsRequest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = DecisionsRequest;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("struct DecisionsRequest")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
+                let (mut model, mut input, mut qs) = (None, None, None);
+                let (mut sid, mut other) = (None::<Option<String>>, Map::new());
+                while let Some(key) = m.next_key_seed(Key)? {
+                    let inp = FastUnion(DecisionInput::Text, DecisionInput::Messages, None);
+                    let qs_seed = DirectSeq::<QFields>::default();
+                    match key.as_ref() {
+                        "model" => read_once(&mut model, "model", &mut m)?,
+                        "input" => read_direct(&mut input, "input", &mut m, inp)?,
+                        "questions" => read_direct(&mut qs, "questions", &mut m, qs_seed)?,
+                        "safety_identifier" => read_once(&mut sid, "safety_identifier", &mut m)?,
+                        _ => insert_other(&mut other, key, &mut m)?,
+                    }
+                }
+                Ok(DecisionsRequest {
+                    model: req_field(model, "model")?,
+                    input: req_field(input, "input")?,
+                    questions: req_field(qs, "questions")?,
+                    safety_identifier: sid.flatten(),
+                    other,
+                })
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 impl Normalizable for DecisionsRequest {}
@@ -163,11 +204,21 @@ pub enum DecisionImageDetail {
 }
 
 /// Typed choice values: boolean `true` differs from the string `"true"`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum DecisionValue {
     String(String),
     Boolean(bool),
+}
+
+impl Serialize for DecisionValue {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::String(value) => serializer.serialize_str(value),
+            Self::Boolean(value) => serializer.serialize_bool(*value),
+        }
+    }
 }
 
 #[serde_with::skip_serializing_none]
@@ -200,6 +251,66 @@ pub enum DecisionQuestion {
         #[serde(flatten)]
         other: Map<String, Value>,
     },
+}
+
+#[derive(Default)]
+struct QFields {
+    instructions: Option<String>,
+    name: Option<String>,
+    choices: Option<Vec<DecisionChoice>>,
+    levels: Option<Vec<DecisionScoreLevel>>,
+    other: Map<String, Value>,
+}
+
+impl TaggedFields for QFields {
+    type Output = DecisionQuestion;
+    const VARIANTS: &'static [&'static str] = &["predicate", "choice", "score"];
+
+    fn should_defer(key: &str, d: bool) -> bool {
+        matches!(key, "choices" | "levels") || (d && !matches!(key, "instructions" | "name"))
+    }
+
+    fn apply<'de, A: de::MapAccess<'de>>(
+        &mut self,
+        kind: Option<usize>,
+        key: std::borrow::Cow<'de, str>,
+        map: &mut A,
+    ) -> Result<(), A::Error> {
+        match (kind, key.as_ref()) {
+            (_, "instructions") => read_once(&mut self.instructions, "instructions", map)?,
+            (_, "name") => read_once(&mut self.name, "name", map)?,
+            (Some(1), "choices") => read_once(&mut self.choices, "choices", map)?,
+            (Some(2), "levels") => read_once(&mut self.levels, "levels", map)?,
+            _ => insert_other(&mut self.other, key, map)?,
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn finish<E: de::Error>(self, kind: usize) -> Result<DecisionQuestion, E> {
+        use DecisionQuestion::{Choice, Predicate, Score};
+        let instructions = req_field(self.instructions, "instructions")?;
+        let (name, other) = (self.name, self.other);
+        Ok(match kind {
+            0 => Predicate {
+                instructions,
+                name,
+                other,
+            },
+            1 => Choice {
+                instructions,
+                name,
+                choices: req_field(self.choices, "choices")?,
+                other,
+            },
+            _ => Score {
+                instructions,
+                name,
+                levels: req_field(self.levels, "levels")?,
+                other,
+            },
+        })
+    }
 }
 
 impl DecisionQuestion {
@@ -448,7 +559,7 @@ fn validate_questions(questions: &[DecisionQuestion], errors: &mut Option<Valida
 }
 
 /// Ordered answers and usage returned by the Decisions endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionResponse {
     pub model: String,
     pub answers: Vec<DecisionAnswer>,
@@ -456,7 +567,7 @@ pub struct DecisionResponse {
 }
 
 /// An answer's name is always serialized, including `null` for unnamed questions.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DecisionAnswer {
     Predicate {
@@ -493,13 +604,13 @@ fn nullable_name_schema(generator: &mut schemars::SchemaGenerator) -> schemars::
     generator.subschema_for::<Option<String>>()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionChoiceProbability {
     pub value: DecisionValue,
     pub probability: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionScoreProbability {
     pub value: i64,
     pub label: String,
@@ -507,7 +618,7 @@ pub struct DecisionScoreProbability {
 }
 
 /// Decisions usage includes cache writes, unlike the Responses usage schema.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -516,13 +627,526 @@ pub struct DecisionUsage {
     pub output_tokens_details: DecisionOutputTokensDetails,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionInputTokensDetails {
     pub cached_tokens: u64,
     pub cache_write_tokens: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 pub struct DecisionOutputTokensDetails {
     pub reasoning_tokens: u64,
+}
+
+#[repr(transparent)]
+struct SerSlot<'a, const SLOT: u8, T: ?Sized>(&'a T);
+
+impl<const SLOT: u8, T: Serialize + ?Sized> Serialize for SerSlot<'_, SLOT, T> {
+    #[inline(always)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl Serialize for DecisionResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            model,
+            answers,
+            usage,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionResponse", 3)?;
+        state.serialize_field("model", &SerSlot::<0, str>(model.as_str()))?;
+        state.serialize_field(
+            "answers",
+            &SerSlot::<1, [DecisionAnswer]>(answers.as_slice()),
+        )?;
+        state.serialize_field("usage", &SerSlot::<2, _>(usage))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionAnswer {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Predicate { name, probability } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 3)?;
+                state.serialize_field("type", &SerSlot::<10, str>("predicate"))?;
+                state.serialize_field("name", &SerSlot::<11, _>(name))?;
+                state.serialize_field("probability", &SerSlot::<12, _>(probability))?;
+                state.end()
+            }
+            Self::Choice {
+                name,
+                choice,
+                confidence,
+                probabilities,
+            } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 5)?;
+                state.serialize_field("type", &SerSlot::<13, str>("choice"))?;
+                state.serialize_field("name", &SerSlot::<14, _>(name))?;
+                state.serialize_field("choice", &SerSlot::<15, _>(choice))?;
+                state.serialize_field("confidence", &SerSlot::<16, _>(confidence))?;
+                state.serialize_field(
+                    "probabilities",
+                    &SerSlot::<17, [DecisionChoiceProbability]>(probabilities.as_slice()),
+                )?;
+                state.end()
+            }
+            Self::Score {
+                name,
+                score,
+                confidence,
+                probabilities,
+            } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 5)?;
+                state.serialize_field("type", &SerSlot::<18, str>("score"))?;
+                state.serialize_field("name", &SerSlot::<19, _>(name))?;
+                state.serialize_field("score", &SerSlot::<20, _>(score))?;
+                state.serialize_field("confidence", &SerSlot::<21, _>(confidence))?;
+                state.serialize_field(
+                    "probabilities",
+                    &SerSlot::<22, [DecisionScoreProbability]>(probabilities.as_slice()),
+                )?;
+                state.end()
+            }
+            Self::Refusal { name } => {
+                let mut state = serializer.serialize_struct("DecisionAnswer", 2)?;
+                state.serialize_field("type", &SerSlot::<23, str>("refusal"))?;
+                state.serialize_field("name", &SerSlot::<24, _>(name))?;
+                state.end()
+            }
+        }
+    }
+}
+
+impl Serialize for DecisionChoiceProbability {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { value, probability } = self;
+        let mut state = serializer.serialize_struct("DecisionChoiceProbability", 2)?;
+        state.serialize_field("value", &SerSlot::<30, _>(value))?;
+        state.serialize_field("probability", &SerSlot::<31, _>(probability))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionScoreProbability {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            value,
+            label,
+            probability,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionScoreProbability", 3)?;
+        state.serialize_field("value", &SerSlot::<32, _>(value))?;
+        state.serialize_field("label", &SerSlot::<33, str>(label.as_str()))?;
+        state.serialize_field("probability", &SerSlot::<34, _>(probability))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionUsage {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            input_tokens,
+            output_tokens,
+            total_tokens,
+            input_tokens_details,
+            output_tokens_details,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionUsage", 5)?;
+        state.serialize_field("input_tokens", &SerSlot::<40, _>(input_tokens))?;
+        state.serialize_field("output_tokens", &SerSlot::<41, _>(output_tokens))?;
+        state.serialize_field("total_tokens", &SerSlot::<42, _>(total_tokens))?;
+        state.serialize_field(
+            "input_tokens_details",
+            &SerSlot::<43, _>(input_tokens_details),
+        )?;
+        state.serialize_field(
+            "output_tokens_details",
+            &SerSlot::<44, _>(output_tokens_details),
+        )?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionInputTokensDetails {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self {
+            cached_tokens,
+            cache_write_tokens,
+        } = self;
+        let mut state = serializer.serialize_struct("DecisionInputTokensDetails", 2)?;
+        state.serialize_field("cached_tokens", &SerSlot::<45, _>(cached_tokens))?;
+        state.serialize_field("cache_write_tokens", &SerSlot::<46, _>(cache_write_tokens))?;
+        state.end()
+    }
+}
+
+impl Serialize for DecisionOutputTokensDetails {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self { reasoning_tokens } = self;
+        let mut state = serializer.serialize_struct("DecisionOutputTokensDetails", 1)?;
+        state.serialize_field("reasoning_tokens", &SerSlot::<47, _>(reasoning_tokens))?;
+        state.end()
+    }
+}
+
+#[cfg(feature = "axum")]
+pub(crate) mod fast_json {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::{
+        common::TaggedValue,
+        rerank::fast_json::{read_key_slow, read_str},
+    };
+
+    pub(crate) trait FastJson: Sized {
+        fn wire_default() -> Self;
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<()>;
+    }
+
+    #[inline(always)]
+    pub(crate) fn mark(seen: &mut u8, bit: u8) -> Option<()> {
+        (*seen & bit == 0).then(|| *seen |= bit)
+    }
+
+    fn exceeds_depth(slice: &[u8], limit: usize) -> bool {
+        let (mut d, mut s, mut e) = (0usize, false, false);
+        slice.iter().filter(|&&b| (b | 0x20) == b'{').count() >= limit
+            && slice.iter().any(|&b| {
+                match (s, e, b) {
+                    (true, true, _) => e = false,
+                    (true, false, b'\\') => e = true,
+                    (true, false, b'"') => s = false,
+                    (false, _, b'"') => s = true,
+                    (false, _, b'{' | b'[') if d + 1 >= limit => return true,
+                    (false, _, b'{' | b'[') => d += 1,
+                    (false, _, b'}' | b']') => d = d.saturating_sub(1),
+                    _ => {}
+                }
+                false
+            })
+    }
+
+    fn next_special(b: &[u8]) -> Option<usize> {
+        b.iter().position(|&c| c == b'"' || c == b'\\' || c < 0x20)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ws_slow(s: &str) -> &str {
+        s.trim_start_matches([' ', '\t', '\n', '\r'])
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn swar_mask(w: u64) -> u64 {
+        let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+        let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+        ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C)
+    }
+
+    #[inline(never)]
+    fn scan_str_swar(bytes: &[u8]) -> Option<usize> {
+        let mut off = 0usize;
+        #[cfg(target_endian = "little")]
+        for &c in bytes.as_chunks::<8>().0 {
+            let m = swar_mask(u64::from_le_bytes(c));
+            if m != 0 {
+                off += (m.trailing_zeros() >> 3) as usize;
+                return (*bytes.get(off)? == b'"').then_some(off);
+            }
+            off += 8;
+        }
+        let p = next_special(bytes.get(off..)?)?;
+        (*bytes.get(off + p)? == b'"').then_some(off + p)
+    }
+
+    pub(crate) struct Cursor<'a>(pub(crate) &'a str);
+
+    impl<'a> Cursor<'a> {
+        #[inline(always)]
+        pub(crate) fn ws(&mut self) {
+            if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
+                self.0 = ws_slow(self.0);
+            }
+        }
+
+        #[inline(always)]
+        pub(crate) fn sep(&mut self, b: u8) -> Option<()> {
+            self.ws();
+            self.0 = self.0.strip_prefix(b as char)?;
+            self.ws();
+            Some(())
+        }
+
+        #[inline(always)]
+        pub(crate) fn open(&mut self, open: u8, close: u8) -> Option<bool> {
+            self.sep(open)?;
+            let r = self.0.strip_prefix(close as char);
+            self.0 = r.unwrap_or(self.0);
+            Some(r.is_none())
+        }
+
+        #[inline(always)]
+        pub(crate) fn more(&mut self, close: u8) -> Option<bool> {
+            self.ws();
+            if self.0.strip_prefix(',').map(|r| self.0 = r).is_some() {
+                self.ws();
+                return Some(true);
+            }
+            self.0 = self.0.strip_prefix(close as char)?;
+            Some(false)
+        }
+
+        #[inline(always)]
+        pub(crate) fn str_slice(&mut self) -> Option<&'a str> {
+            let rest = self.0.strip_prefix('"')?;
+            let b = rest.as_bytes();
+            let end = 'end: {
+                #[cfg(target_endian = "little")]
+                if let Some(&c) = b.first_chunk::<8>() {
+                    let m = swar_mask(u64::from_le_bytes(c));
+                    if m != 0 {
+                        let p = (m.trailing_zeros() >> 3) as usize;
+                        break 'end (*b.get(p)? == b'"').then_some(p)?;
+                    }
+                    break 'end 8 + scan_str_swar(b.get(8..)?)?;
+                }
+                scan_str_swar(b)?
+            };
+            let (v, tail) = rest.split_at_checked(end)?;
+            self.0 = tail.strip_prefix('"')?;
+            Some(v)
+        }
+
+        #[inline(always)]
+        pub(crate) fn key(&mut self) -> Option<Cow<'a, str>> {
+            if let Some(s) = self.str_slice() {
+                self.sep(b':')?;
+                return Some(Cow::Borrowed(s));
+            }
+            let (k, tail) = read_key_slow(self.0)?;
+            self.0 = tail;
+            Some(k)
+        }
+
+        #[inline(always)]
+        pub(crate) fn str_owned(&mut self) -> Option<String> {
+            if let Some(s) = self.str_slice() {
+                return Some(s.to_owned());
+            }
+            let mut out = String::new();
+            self.0 = read_str(self.0, &mut out)?;
+            Some(out)
+        }
+
+        #[inline(always)]
+        pub(crate) fn seen_str(&mut self, seen: &mut u8, bit: u8) -> Option<String> {
+            mark(seen, bit)?;
+            self.str_owned()
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn colon_slow(&mut self, a: &'a str) -> bool {
+            ws_slow(a)
+                .strip_prefix(':')
+                .map(|r| self.0 = ws_slow(r))
+                .is_some()
+        }
+
+        #[inline(always)]
+        pub(crate) fn field(&mut self, q: &str) -> bool {
+            self.0.strip_prefix(q).is_some_and(|a| {
+                a.strip_prefix(':')
+                    .map(|r| (self.0 = r, self.ws()))
+                    .is_some()
+                    || self.colon_slow(a)
+            })
+        }
+
+        #[inline(always)]
+        pub(crate) fn lit<R>(&mut self, p: &str, v: R) -> Option<R> {
+            self.0 = self.0.strip_prefix(p)?;
+            Some(v)
+        }
+
+        #[inline(always)]
+        pub(crate) fn opt<R>(
+            &mut self,
+            s: &mut u8,
+            b: u8,
+            f: impl FnOnce(&mut Self) -> Option<R>,
+        ) -> Option<Option<R>> {
+            mark(s, b)?;
+            self.lit("null", None).or_else(|| f(self).map(Some))
+        }
+
+        #[inline(never)]
+        pub(crate) fn value(&mut self, rem: usize) -> Option<Value> {
+            self.ws();
+            match *self.0.as_bytes().first()? {
+                b'"' => self.str_owned().map(Value::String),
+                b'{' => {
+                    let (r, mut m) = (rem.checked_sub(1)?, Map::new());
+                    let mut more = self.open(b'{', b'}')?;
+                    while more {
+                        let k = self.key()?;
+                        (!m.is_empty() || !k.starts_with("$serde_json::private::")).then_some(())?;
+                        m.insert(k.into_owned(), self.value(r)?);
+                        more = self.more(b'}')?;
+                    }
+                    Some(Value::Object(m))
+                }
+                b'[' => {
+                    let (r, mut v) = (rem.checked_sub(1)?, Vec::new());
+                    let mut more = self.open(b'[', b']')?;
+                    while more {
+                        v.push(self.value(r)?);
+                        more = self.more(b']')?;
+                    }
+                    Some(Value::Array(v))
+                }
+                b't' => self.lit("true", Value::Bool(true)),
+                b'f' => self.lit("false", Value::Bool(false)),
+                b'n' => self.lit("null", Value::Null),
+                b'0'..=b'9' => {
+                    let n = self.0.bytes().take_while(u8::is_ascii_digit).count();
+                    let (h, t) = self.0.split_at_checked(n)?;
+                    if n > 19 || (n > 1 && h.starts_with('0')) || t.starts_with(['.', 'e', 'E']) {
+                        return self.resume(0);
+                    }
+                    self.0 = t;
+                    Some(Value::Number(h.parse::<u64>().ok()?.into()))
+                }
+                b'-' => self.resume(0),
+                _ => None,
+            }
+        }
+
+        #[inline(never)]
+        pub(crate) fn resume<R: Deserialize<'a>>(&mut self, rem: usize) -> Option<R> {
+            let mut s = serde_json::Deserializer::from_str(self.0).into_iter::<R>();
+            let (val, off) = (s.next()?.ok()?, s.byte_offset());
+            let lim = rem + 1;
+            let over =
+                rem > 0 && off >= lim * 2 && exceeds_depth(self.0.as_bytes().get(..off)?, lim);
+            self.0 = (!over).then(|| self.0.get(off..))??;
+            Some(val)
+        }
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn rtag<F: TaggedFields>(&mut self, start: &'a str) -> Option<F::Output> {
+            self.0 = start;
+            self.resume::<TaggedValue<F>>(125).map(|v| v.0)
+        }
+    }
+
+    #[inline(always)]
+    fn plain_predicate(cur: &mut Cursor<'_>) -> Option<(String, Option<String>)> {
+        let (mut seen, mut instructions, mut name) = (0u8, String::new(), None);
+        let mut more = cur.open(b'{', b'}')?;
+        while more {
+            if cur.field(r#""type""#) {
+                mark(&mut seen, 1)?;
+                cur.0 = cur.0.strip_prefix(r#""predicate""#)?;
+            } else if cur.field(r#""instructions""#) {
+                instructions = cur.seen_str(&mut seen, 2)?;
+            } else if cur.field(r#""name""#) && cur.0.starts_with('"') {
+                name = Some(cur.seen_str(&mut seen, 4)?);
+            } else {
+                return None;
+            }
+            more = cur.more(b'}')?;
+        }
+        ((seen & 3) == 3).then_some((instructions, name))
+    }
+
+    #[inline(always)]
+    fn read_input(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut DecisionsRequest) -> Option<()> {
+        mark(seen, 2)?;
+        match &mut req.input {
+            DecisionInput::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_owned()?,
+            _ if cur.0.starts_with('[') => req.input = DecisionInput::Messages(cur.resume(126)?),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    fn read_qs(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut DecisionsRequest) -> Option<()> {
+        use DecisionQuestion::Predicate;
+        mark(seen, 4)?;
+        let mut qm = cur.open(b'[', b']')?;
+        req.questions = Vec::with_capacity(usize::from(qm) * 4);
+        while qm {
+            let start = cur.0;
+            if let Some((instructions, name)) = plain_predicate(cur) {
+                req.questions.push(Predicate {
+                    instructions,
+                    name,
+                    other: Map::new(),
+                });
+            } else {
+                req.questions.push(cur.rtag::<QFields>(start)?);
+            }
+            qm = cur.more(b']')?;
+        }
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn field_slow(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut DecisionsRequest) -> Option<()> {
+        let key = cur.key()?;
+        match key.as_ref() {
+            "model" => req.model = cur.seen_str(seen, 1)?,
+            "input" => read_input(cur, seen, req)?,
+            "questions" => read_qs(cur, seen, req)?,
+            "safety_identifier" => req.safety_identifier = cur.opt(seen, 8, |c| c.str_owned())?,
+            _ => drop(req.other.insert(key.into_owned(), cur.value(126)?)),
+        }
+        Some(())
+    }
+
+    impl FastJson for DecisionsRequest {
+        fn wire_default() -> Self {
+            Self {
+                model: String::new(),
+                input: DecisionInput::Text(String::new()),
+                questions: Vec::new(),
+                safety_identifier: None,
+                other: Map::new(),
+            }
+        }
+
+        #[inline(never)]
+        fn try_deserialize(text: &str, req: &mut Self) -> Option<()> {
+            let (mut cur, mut seen) = (Cursor(text), 0u8);
+            let mut more = cur.open(b'{', b'}')?.then_some(true)?;
+            while more {
+                if cur.field(r#""model""#) {
+                    req.model = cur.seen_str(&mut seen, 1)?;
+                } else if cur.field(r#""input""#) {
+                    read_input(&mut cur, &mut seen, req)?;
+                } else if cur.field(r#""questions""#) {
+                    read_qs(&mut cur, &mut seen, req)?;
+                } else {
+                    field_slow(&mut cur, &mut seen, req)?;
+                }
+                more = cur.more(b'}')?;
+            }
+            cur.ws();
+            (cur.0.is_empty() && (seen & 7) == 7).then_some(())
+        }
+    }
 }

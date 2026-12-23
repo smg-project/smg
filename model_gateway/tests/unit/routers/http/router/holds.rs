@@ -2326,6 +2326,82 @@ async fn igw_preserves_terminal_rate_limit_refusal_when_model_switches_to_grpc()
     assert_eq!(grpc_hits.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn a_handed_back_preemption_records_unavailable_overload_shed_on_http_and_igw() {
+    use std::num::NonZeroU16;
+
+    let http_url = "http://127.0.0.1:9";
+    let (registry, _ctx, http_router, gateway, grpc_hits) = igw_grpc_switch_setup(http_url).await;
+    holding_rpm_on(&http_router, 1).await;
+
+    let mut req_http = streamed_chat();
+    req_http
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:http-preempt")));
+    HandedBack::carry(
+        &mut req_http,
+        "m",
+        HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+    );
+    let caller_http = req_http
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let (answer_http, rows_http) = with_rows(
+        "smg_router_request_errors_total{",
+        http_router.route_chat(None, &caller_http, Arc::new(asking("hello", false)), "m"),
+    )
+    .await;
+    assert_eq!(answer_http.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&answer_http),
+        placement::PREEMPTED_CODE
+    );
+    assert_eq!(rows_http.len(), 1, "{rows_http:?}");
+    assert!(
+        rows_http[0].contains(r#"error_type="unavailable""#)
+            && rows_http[0].contains(r#"reason="overload_shed""#)
+            && rows_http[0].ends_with(" 1"),
+        "{rows_http:?}"
+    );
+
+    assert!(registry.remove_by_url(http_url).is_some());
+    registry.register_or_replace(Arc::new(grpc_worker_of("grpc://127.0.0.1:50058", "m")));
+    let mut req_igw = streamed_chat();
+    req_igw
+        .extensions_mut()
+        .insert(TenantRequestMeta::new(TenantKey::new("auth:igw-preempt")));
+    HandedBack::carry(
+        &mut req_igw,
+        "m",
+        HandedBackOutcome::PutOut(placement::preempted(Some(NonZeroU16::MIN))),
+    );
+    let caller_igw = req_igw
+        .extensions()
+        .get::<TenantRequestMeta>()
+        .cloned()
+        .expect("caller");
+    let (answer_igw, rows_igw) = with_rows(
+        "smg_router_request_errors_total{",
+        gateway.route_chat(None, &caller_igw, Arc::new(asking("hello", false)), "m"),
+    )
+    .await;
+    assert_eq!(answer_igw.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        extract_error_code_from_response(&answer_igw),
+        placement::PREEMPTED_CODE
+    );
+    assert_eq!(grpc_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(rows_igw.len(), 1, "{rows_igw:?}");
+    assert!(
+        rows_igw[0].contains(r#"error_type="unavailable""#)
+            && rows_igw[0].contains(r#"reason="overload_shed""#)
+            && rows_igw[0].ends_with(" 1"),
+        "{rows_igw:?}"
+    );
+}
+
 pub(super) fn worker_of(url: &str, model: &str) -> BasicWorker {
     let worker = BasicWorkerBuilder::new(url).worker_type(WorkerType::Regular);
     let worker = worker.health_config(no_health_check());
@@ -2491,6 +2567,172 @@ async fn a_line_of_the_tokens_left_counts_a_streamed_chat_less_its_held_part() {
     a_line_of_the_tokens_left_holds_a_chat_until_they_fall(true, Chats::held()).await;
 }
 
+fn asking_for(model: &str, content: &str) -> ChatCompletionRequest {
+    let written = json!({
+        "model": model,
+        "stream": false,
+        "messages": [{"role": "user", "content": content}],
+    });
+    serde_json::from_value(written).expect("a chat request")
+}
+
+async fn read_whole_for(router: &Router, model: &str, content: &str) {
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let request = Arc::new(asking_for(model, content));
+    let answer = router.route_chat(None, &tenant, request, model).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    let read = answer.into_body().collect().await;
+    read.expect("the answer to its end");
+}
+
+fn ordered_holding_spec(order: &str, enforce: bool) -> PolicySpec {
+    let mut queue = json!({ "priority": 0, "size": 10, "timeout_ms": 60_000, "order": order });
+    if order != "fifo" {
+        queue["starvation_threshold_ms"] = json!(50_000);
+    }
+    let mut scheduler = json!({
+        "retry_after_s": { "min": 1, "max": 2 },
+        "queues": [queue]
+    });
+    if enforce {
+        scheduler["mode"] = json!("enforce");
+    }
+    let written = json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": scheduler
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p", "admission": "batch" }]
+    });
+    serde_json::from_value(written).expect("a policy spec")
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn recording_holding_worker() -> (String, Arc<parking_lot::Mutex<Vec<String>>>, Arc<Notify>) {
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let let_go = Arc::new(Notify::new());
+    let (recorded, gate) = (Arc::clone(&seen), Arc::clone(&let_go));
+    let answer = move |body: Bytes| {
+        let (recorded, gate) = (Arc::clone(&recorded), Arc::clone(&gate));
+        async move {
+            let asked: Value = serde_json::from_slice(&body).expect("a chat request");
+            let content = asked["messages"][0]["content"]
+                .as_str()
+                .expect("user message text")
+                .to_owned();
+            if content != "probe" {
+                recorded.lock().push(content);
+                gate.notified().await;
+            }
+            let head = [(CONTENT_TYPE, "application/json")];
+            (head, r#"{"choices":[]}"#).into_response()
+        }
+    };
+    let answers = axum::Router::new().route("/v1/chat/completions", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let address = listener.local_addr().expect("the port's address");
+    tokio::spawn(async move {
+        let served = axum::serve(listener, answers).await;
+        served.expect("the stub serves");
+    });
+    (format!("http://{address}"), seen, let_go)
+}
+
+#[tokio::test]
+async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders_stream() {
+    let (url, _seen, _let_go) = recording_holding_worker().await;
+    for (order, enforce, buffers) in [
+        ("smallest-first", true, true),
+        ("smallest-first", false, false),
+        ("fifo", true, false),
+        ("tenant-fair", true, false),
+        ("first-fit", true, false),
+        ("best-fit", true, false),
+    ] {
+        let workers = vec![plain_worker(&url)];
+        let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+        router.retry_config.max_retries = 1;
+        let engine = engine_under(
+            &router.worker_registry,
+            &ordered_holding_spec(order, enforce),
+        );
+        router.policy_registry.set_engine(engine);
+        tokio::task::yield_now().await;
+
+        let probe = asking("probe", false);
+        let (result, rows) = with_rows(
+            "smg_router_request_body_path_total{",
+            router.route_streaming_request(streamed(&probe), "/v1/chat/completions", false),
+        )
+        .await;
+        assert_eq!(result.is_err(), buffers, "order={order} enforce={enforce}");
+        let expected = if buffers {
+            r#"smg_router_request_body_path_total{path="buffered",reason="policy_needs_text"} 1"#
+        } else {
+            r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#
+        };
+        assert_eq!(rows, [expected], "order={order} enforce={enforce}");
+    }
+}
+
+#[tokio::test]
+async fn a_smallest_first_queue_dispatches_a_smaller_plain_http_chat_first() {
+    let (url, seen, let_go) = recording_holding_worker().await;
+    let workers = vec![plain_worker(&url)];
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, workers);
+    router.retry_config.max_retries = 1;
+    let engine = engine_under(
+        &router.worker_registry,
+        &ordered_holding_spec("smallest-first", true),
+    );
+    router.policy_registry.set_engine(engine);
+    tokio::task::yield_now().await;
+
+    let at_worker = || seen.lock().len();
+    let large_prompt = "w".repeat(400);
+    let stage = Cell::new(0_u8);
+    let ahead = read_whole(&router, asking("ahead", false));
+    let large = async {
+        until("ahead at worker", || stage.get() >= 1).await;
+        read_whole(&router, asking(&large_prompt, false)).await;
+    };
+    let small = async {
+        until("large held", || stage.get() >= 2).await;
+        read_whole(&router, asking("small", false)).await;
+    };
+    let steps = async {
+        until("ahead at worker", || at_worker() == 1).await;
+        stage.set(1);
+        until("large held", || counted(&router) == (1, 1)).await;
+        stage.set(2);
+        until("small held", || counted(&router) == (1, 2)).await;
+        let_go.notify_one();
+        until("second chat at worker", || at_worker() == 2).await;
+        let_go.notify_one();
+        until("third chat at worker", || at_worker() == 3).await;
+        let_go.notify_one();
+    };
+    tokio::join!(ahead, large, small, steps);
+    until("all sends ended", || line(&router) == [(0.0, 1.0)]).await;
+    assert_eq!(
+        *seen.lock(),
+        vec!["ahead".to_owned(), "small".to_owned(), large_prompt]
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::net::SocketAddr;
@@ -2641,6 +2883,79 @@ mod under_controller {
     #[tokio::test]
     async fn a_chat_its_controller_holds_passes_where_the_stream_ahead_of_it_ends() {
         a_chat_its_controller_holds_passes_at_the_end_of_the_chat_ahead(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_smallest_first_queue_under_a_controller_buffers_and_dispatches_smaller_first() {
+        let spec = ordered_holding_spec("smallest-first", true);
+        let pushed = spec.digest().expect("the spec's digest");
+        let text = serde_json::to_string(&spec).expect("the spec's text");
+        let case = |served: Served| async move {
+            let (url, seen, let_go) = recording_holding_worker().await;
+            let row = tell(&served, &url, false);
+            let (app, mut router) = gateway(served.address, 1).await;
+            router.retry_config.max_retries = 1;
+            let engine = app.policy_registry.engine().expect("the engine runs");
+            let in_force = || {
+                engine.spec().digest() == Some(pushed)
+                    && app.policy_registry.any_policy_needs_request_body(None)
+            };
+            until("the controller's spec and body policy in force", in_force).await;
+
+            let probe = asking_for(MODEL, "probe");
+            let (streamed_out, rows) = with_rows(
+                "smg_router_request_body_path_total{",
+                router.route_streaming_request(streamed(&probe), "/v1/chat/completions", false),
+            )
+            .await;
+            assert!(
+                streamed_out.is_err(),
+                "smallest-first must hand back plain HTTP bodies to the buffered path"
+            );
+            assert_eq!(
+                rows,
+                [
+                    r#"smg_router_request_body_path_total{path="buffered",reason="policy_needs_text"} 1"#
+                ]
+            );
+
+            let page = Page::of(served.admin);
+            let at_worker = || seen.lock().len();
+            let large_prompt = "w".repeat(400);
+            let stage = Cell::new(0_u8);
+            let ahead = async {
+                read_whole_for(&router, MODEL, "ahead").await;
+            };
+            let large = async {
+                until("ahead fills controller limit", || stage.get() >= 1).await;
+                read_whole_for(&router, MODEL, &large_prompt).await;
+            };
+            let small = async {
+                until("large waits in controller queue", || stage.get() >= 2).await;
+                read_whole_for(&router, MODEL, "small").await;
+            };
+            let steps = async {
+                until("ahead at worker", || at_worker() == 1).await;
+                page.until_reads("ahead fills limit", (1.0, 0.0)).await;
+                stage.set(1);
+                page.until_reads("large held", (1.0, 1.0)).await;
+                stage.set(2);
+                page.until_reads("small held", (1.0, 2.0)).await;
+                let_go.notify_one();
+                until("second chat at worker", || at_worker() == 2).await;
+                let_go.notify_one();
+                until("third chat at worker", || at_worker() == 3).await;
+                let_go.notify_one();
+            };
+            tokio::join!(ahead, large, small, steps);
+            page.until_reads("all sends ended", (0.0, 0.0)).await;
+            until("leases cleared", || booked(&served, row) == 0).await;
+            assert_eq!(
+                *seen.lock(),
+                vec!["ahead".to_owned(), "small".to_owned(), large_prompt]
+            );
+        };
+        under_a_controller(&text, case).await;
     }
 
     const CANARIED: &str = "auth:canaried";

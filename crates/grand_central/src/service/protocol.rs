@@ -9,10 +9,12 @@ pub(crate) mod told_rows;
 use std::time::Duration;
 
 #[cfg(any(feature = "follower", feature = "controller"))]
-use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+use rustls::pki_types::CertificateDer;
+#[cfg(any(feature = "follower", feature = "controller"))]
+use smg_worker::{connection::backend_tls, health::circuit_breaker::CircuitBreakerConfig};
 
 #[cfg(any(feature = "follower", feature = "controller"))]
-use crate::{document::spec::Digest, engine::view, store::GatewayId};
+use crate::{document::spec::Digest, engine::view, store};
 
 /// Raise it only when a peer must know its controller reads a change: the floor follows it.
 pub const PROTOCOL_VERSION: u32 = 3;
@@ -26,6 +28,9 @@ pub const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// How often each side pings its peer: a channel a client dials, and each connection a controller's
 /// listener accepts.
 pub const KEEPALIVE: Duration = Duration::from_secs(5);
+
+/// Most worker URLs accepted in a single `FlushWorkerCache` call.
+pub const MAX_FLUSH_WORKERS: usize = 4_096;
 
 /// Per-stream HTTP/2 receive window: caps buffering per active stream while staying above BDP.
 #[cfg(any(feature = "follower", feature = "controller"))]
@@ -113,6 +118,10 @@ pub(crate) const SESSION_REPLACED: &str = "a newer session of this gateway took 
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const WATCH_LEAD_LOST: &str = "this replica no longer leads under the watch's term";
 
+/// Response header sent on a resumed `WatchWorkers` stream when the log holds the position with no pending tellable events.
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) const WATCH_CAUGHT_UP: &str = "x-smg-watch-caught-up";
+
 #[cfg(any(feature = "follower", feature = "controller"))]
 pub(crate) const PAGED_FROM: u32 = 3;
 
@@ -121,8 +130,15 @@ pub(crate) const PAGE_NAMED: &str = "HelloPage";
 
 /// The fingerprint is nonzero because embedded mode reserves zero.
 #[cfg(any(feature = "follower", feature = "controller"))]
-pub(crate) fn gateway_id(subject: &str) -> GatewayId {
-    GatewayId(view::fingerprint(subject.as_bytes()))
+pub(crate) fn gateway_id(subject: &str) -> store::GatewayId {
+    store::GatewayId(view::fingerprint(subject.as_bytes()))
+}
+
+#[cfg(any(feature = "follower", feature = "controller"))]
+pub(crate) fn certificate_subject(leaf: &CertificateDer<'_>) -> Option<String> {
+    backend_tls::certificate_subject(leaf)
+        .filter(|s| s.len() <= 253 && store::token(s))
+        .map(str::to_owned)
 }
 
 #[cfg(test)]

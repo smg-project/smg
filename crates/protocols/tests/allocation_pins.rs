@@ -480,7 +480,7 @@ fn reading_an_interactions_request_through_the_entry_check() {
 fn reading_a_decisions_request_through_the_entry_check() {
     entry_check_allocations::<DecisionsRequest>(
         "decisions",
-        6,
+        5,
         r#"{"model":"m","input":"The food was delicious and the waiter was friendly.","questions":[{"type":"predicate","instructions":"Is this review positive?"}]}"#,
     )
     .expect("the body is accepted");
@@ -491,7 +491,7 @@ fn reading_a_decisions_request_through_the_entry_check() {
 fn reading_a_system_one_request_through_the_entry_check() {
     entry_check_allocations::<openai_protocol::systemone::SystemOneRequest>(
         "systemone",
-        8,
+        7,
         r#"{"model":"m","state":"The connection failed again after the update.","questions":{"urgent":{"type":"noul","instructions":"Is it urgent?"}}}"#,
     )
     .expect("the body is accepted");
@@ -635,8 +635,8 @@ fn reading_structured_requests_through_the_entry_check() {
     ));
 
     assert_entry_check_pin("chat-structured", chat_calls, chat_bytes, 39);
-    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 30);
-    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 98);
+    assert_entry_check_pin("messages-structured", msg_calls, msg_bytes, 23);
+    assert_entry_check_pin("responses-structured", resp_calls, resp_bytes, 27);
 }
 
 /// Pins `ResponseContentPart`, `SummaryTextContent`, and
@@ -654,8 +654,8 @@ fn reading_responses_parts_and_reasoning_shapes_through_the_entry_check() {
 
     let mut results = Vec::new();
     for (family, body, pinned) in [
-        ("responses-parts-all-variants", LEADING_TYPE, 112),
-        ("responses-parts-sorted-keys", SORTED_KEYS, 122),
+        ("responses-parts-all-variants", LEADING_TYPE, 51),
+        ("responses-parts-sorted-keys", SORTED_KEYS, 52),
     ] {
         let (req, calls, bytes) = read_through_entry_check::<ResponsesRequest>(family, body)
             .expect("the responses parts shape is accepted");
@@ -719,10 +719,18 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         validated::ValidatedJson,
     };
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ExpectShape {
+        Refusal,
+        Message,
+        SimpleSlice,
+    }
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a runtime of one thread");
-    let run = |family: &str, body: Bytes, expect_ok: bool| -> (usize, usize) {
+    let run = |family: &str, body: Bytes, expected: ExpectShape| -> (usize, usize) {
+        let expect_ok = expected != ExpectShape::Refusal;
         let posted = || {
             Request::builder()
                 .method("POST")
@@ -743,14 +751,23 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         let (outcome, calls, bytes) = calls_and_bytes_during(|| read(request));
         match outcome {
             Ok(ValidatedJson(req)) => {
-                assert!(expect_ok, "{family} should refuse");
                 let ResponseInput::Items(items) = &req.input else {
                     panic!("expected ResponseInput::Items");
                 };
-                assert!(matches!(
-                    items.as_slice(),
-                    [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
-                ));
+                match expected {
+                    ExpectShape::Message => assert!(matches!(
+                        items.as_slice(),
+                        [ResponseInputOutputItem::Message { content, .. }] if content.len() == 128
+                    )),
+                    ExpectShape::SimpleSlice => assert!(matches!(
+                        items.as_slice(),
+                        [ResponseInputOutputItem::SimpleInputMessage {
+                            content: openai_protocol::responses::StringOrContentParts::Array(parts),
+                            ..
+                        }] if parts.len() == 128 && parts.capacity() == 128
+                    )),
+                    ExpectShape::Refusal => panic!("{family} should refuse"),
+                }
             }
             Err(resp) => {
                 assert!(!expect_ok, "{family} should accept");
@@ -768,6 +785,16 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
     let seq_body = Bytes::from(format!(
         r#"{{"model":"m","input":[{{"type":"message","id":"msg_1","role":"assistant","content":[{seq_parts}]}}]}}"#
     ));
+    let slice_parts: String = (0..128)
+        .map(|i| match i {
+            0 => r#"["input_text","part 0 payload text"]"#.to_string(),
+            _ => format!(r#"{{"type":"input_text","text":"part {i} payload text"}}"#),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let slice_body = Bytes::from(format!(
+        r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{slice_parts}]}}]}}"#
+    ));
     let refusal_tail: String = (0..127)
         .map(|i| format!(r#"{{"type":"input_text","text":"t{i}"}}"#))
         .collect::<Vec<_>>()
@@ -776,14 +803,24 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
         r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"unknown_part","text":"hi"}},{refusal_tail}]}}]}}"#
     ));
 
-    let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, true);
-    let (refusal_calls, refusal_bytes) = run("responses-parts-refusal-128", refusal_body, false);
-    assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 532);
+    let (seq_calls, seq_bytes) = run("responses-parts-seq-128", seq_body, ExpectShape::Message);
+    let (slice_calls, slice_bytes) = run(
+        "responses-parts-slice-128",
+        slice_body,
+        ExpectShape::SimpleSlice,
+    );
+    let (refusal_calls, refusal_bytes) = run(
+        "responses-parts-refusal-128",
+        refusal_body,
+        ExpectShape::Refusal,
+    );
+    assert_entry_check_pin("responses-parts-seq-128", seq_calls, seq_bytes, 525);
+    assert_entry_check_pin("responses-parts-slice-128", slice_calls, slice_bytes, 270);
     assert_entry_check_pin(
         "responses-parts-refusal-128",
         refusal_calls,
         refusal_bytes,
-        2155,
+        873,
     );
 
     let zeros = ",0".repeat(100_000);
@@ -793,8 +830,16 @@ fn reading_a_128_part_responses_message_preallocates_lazily_without_doubling() {
     let second_bad = Bytes::from(format!(
         r#"{{"model":"m","input":[{{"type":"message","role":"user","content":[{{"type":"input_text","text":"ok"}}{zeros}]}}]}}"#
     ));
-    let (_, first_bad_bytes) = run("responses-parts-first-refusal-100k", first_bad, false);
-    let (_, second_bad_bytes) = run("responses-parts-second-refusal-100k", second_bad, false);
+    let (_, first_bad_bytes) = run(
+        "responses-parts-first-refusal-100k",
+        first_bad,
+        ExpectShape::Refusal,
+    );
+    let (_, second_bad_bytes) = run(
+        "responses-parts-second-refusal-100k",
+        second_bad,
+        ExpectShape::Refusal,
+    );
     let extra = second_bad_bytes.saturating_sub(first_bad_bytes);
     assert!(
         extra <= 1024 * 1024 + 4096,
@@ -1207,5 +1252,368 @@ fn deserializing_media_arc_strings_skips_the_temporary_box() {
     assert_eq!(
         src_url_calls, 3,
         "tagged Content buffer + url + ArcInner, no temporary Box"
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn nested_tag_last_documents_and_tool_results_allocate_linearly() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use bytes::Bytes;
+    use openai_protocol::{messages::CountMessageTokensRequest, validated::ValidatedJson};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("a runtime of one thread");
+    let count_calls = |body: Bytes| -> usize {
+        let posted = || {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .expect("the request builds")
+        };
+        let read = |request: Request<Body>| {
+            runtime
+                .block_on(ValidatedJson::<CountMessageTokensRequest>::from_request(
+                    request,
+                    &(),
+                ))
+                .expect("nested count_tokens request parses")
+        };
+        let _ = read(posted());
+        let request = posted();
+        let (_, calls, _) = calls_and_bytes_during(|| read(request));
+        calls
+    };
+
+    let wrap_seq_doc = |depth: usize| -> Bytes {
+        let mut block = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..depth {
+            block = format!(r#"{{"source":["content",[{block}]],"type":"document"}}"#);
+        }
+        Bytes::from(format!(
+            r#"{{"model":"claude-3-5-sonnet","messages":[{{"role":"user","content":[{block}]}}]}}"#
+        ))
+    };
+    let (seq_4, seq_8, seq_16) = (
+        count_calls(wrap_seq_doc(4)),
+        count_calls(wrap_seq_doc(8)),
+        count_calls(wrap_seq_doc(16)),
+    );
+    eprintln!("nested sequence DocumentSource calls: d4={seq_4}, d8={seq_8}, d16={seq_16}");
+    assert!(
+        seq_16.saturating_sub(seq_8) <= 2 * seq_8.saturating_sub(seq_4) + 8,
+        "sequence DocumentSource buffering must grow linearly (d4={seq_4}, d8={seq_8}, d16={seq_16})"
+    );
+
+    let wrap_alt_tr_doc = |depth: usize| -> Bytes {
+        let mut block = r#"{"type":"text","text":"leaf"}"#.to_string();
+        for _ in 0..depth {
+            block = format!(
+                r#"{{"type":"tool_result","tool_use_id":"t","content":[{{"type":"document","source":{{"content":[{block}],"type":"content"}}}}]}}"#
+            );
+        }
+        Bytes::from(format!(
+            r#"{{"model":"claude-3-5-sonnet","messages":[{{"role":"user","content":[{block}]}}]}}"#
+        ))
+    };
+    let (alt_4, alt_8, alt_16) = (
+        count_calls(wrap_alt_tr_doc(4)),
+        count_calls(wrap_alt_tr_doc(8)),
+        count_calls(wrap_alt_tr_doc(16)),
+    );
+    eprintln!("alternating tool_result/document calls: d4={alt_4}, d8={alt_8}, d16={alt_16}");
+    assert!(
+        alt_16.saturating_sub(alt_8) <= 2 * alt_8.saturating_sub(alt_4) + 8,
+        "alternating tool_result/document buffering must grow linearly (d4={alt_4}, d8={alt_8}, d16={alt_16})"
+    );
+
+    let multi_turn_tag_first = Bytes::from_static(
+        br#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[{"type":"text","text":"t1"}]},{"role":"assistant","content":[{"type":"text","text":"t2"}]},{"role":"user","content":[{"type":"text","text":"t3"}]},{"role":"assistant","content":[{"type":"text","text":"t4"}]}]}"#,
+    );
+    let multi_turn_tag_last = Bytes::from_static(
+        br#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[{"text":"t1","type":"text"}]},{"role":"assistant","content":[{"text":"t2","type":"text"}]},{"role":"user","content":[{"text":"t3","type":"text"}]},{"role":"assistant","content":[{"text":"t4","type":"text"}]}]}"#,
+    );
+    let first_calls = count_calls(multi_turn_tag_first);
+    let last_calls = count_calls(multi_turn_tag_last);
+    eprintln!("multi-turn short Messages calls: tag_first={first_calls}, tag_last={last_calls}");
+    assert_eq!(
+        last_calls, first_calls,
+        "short type-last Messages blocks must stay in inline slots without heap scratch allocations"
+    );
+
+    let seq_doc_ignored = |zeros: usize| -> Bytes {
+        let mut s = String::from(
+            r#"{"model":"claude-3-5-sonnet","messages":[{"role":"user","content":[["document",{"type":"text","data":"ok","extra":["#,
+        );
+        for i in 0..zeros {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('0');
+        }
+        s.push_str("]},null,null,null,null]]}]}");
+        Bytes::from(s)
+    };
+    let peak_bytes = |body: Bytes| -> isize {
+        let posted = || {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(Body::from(body.clone()))
+                .expect("request builds")
+        };
+        let _ = runtime
+            .block_on(ValidatedJson::<CountMessageTokensRequest>::from_request(
+                posted(),
+                &(),
+            ))
+            .expect("warm sequence-form document block");
+        let (res, peak) = peak_held_during(|| {
+            runtime.block_on(ValidatedJson::<CountMessageTokensRequest>::from_request(
+                posted(),
+                &(),
+            ))
+        });
+        assert!(res.is_ok());
+        peak
+    };
+    let (seq_16_peak, seq_4096_peak) = (
+        peak_bytes(seq_doc_ignored(16)),
+        peak_bytes(seq_doc_ignored(4096)),
+    );
+    eprintln!(
+        "sequence-form DocumentSource ignored-array peak bytes: n16={seq_16_peak}, n4096={seq_4096_peak}"
+    );
+    assert!(
+        seq_4096_peak <= seq_16_peak + 1024,
+        "sequence-form ignored arrays must stream without buffering (n16={seq_16_peak}, n4096={seq_4096_peak})"
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn chat_large_array_fallback_returns_live_bytes_to_baseline() {
+    use axum::{body::Body, extract::FromRequest, http::Request};
+    use openai_protocol::validated::ValidatedJson;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("current-thread runtime");
+    let body: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"gpt\u002d4","messages":[{{"role":"user","content":"hi"}}],"ext":[{}0]}}"#,
+            "0,".repeat(1250)
+        )
+        .into_boxed_str(),
+    );
+    let posted = || {
+        Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .expect("request builds")
+    };
+    let warm = runtime
+        .block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            posted(),
+            &(),
+        ))
+        .expect("warm large array-ext fallback must succeed");
+    assert_eq!(warm.0.model, "gpt-4");
+    drop(warm);
+
+    let live_before = LIVE.with(Cell::get);
+    let parsed = runtime
+        .block_on(ValidatedJson::<ChatCompletionRequest>::from_request(
+            posted(),
+            &(),
+        ))
+        .expect("large array-ext fallback must succeed");
+    assert_eq!(parsed.0.messages.len(), 1);
+    drop(parsed);
+    let live_after = LIVE.with(Cell::get);
+    eprintln!(
+        "chat large array-ext fallback live delta: {}",
+        live_after - live_before
+    );
+    assert_eq!(
+        live_after,
+        live_before,
+        "large array-ext replay leaked {} bytes",
+        live_after - live_before
+    );
+}
+
+#[cfg(feature = "axum")]
+#[test]
+fn reading_multiturn_escaped_and_tool_round_chat_requests() {
+    let esc_turn = format!(
+        r#"{{"role":"user","content":"{}"}}"#,
+        "line of conversation text with a newline\\n".repeat(12)
+    );
+    let plain_turn = format!(
+        r#"{{"role":"user","content":"{}"}}"#,
+        "line of conversation text with a newline  ".repeat(12)
+    );
+    let esc_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            vec![esc_turn; 10].join(",")
+        )
+        .into_boxed_str(),
+    );
+    let plain_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            vec![plain_turn; 10].join(",")
+        )
+        .into_boxed_str(),
+    );
+
+    let mut tool_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "Follow all instructions carefully and cite sources.\\n".repeat(30)
+        ),
+        r#"{"role":"user","content":"Inspect all ten services and summarize status."}"#.to_string(),
+    ];
+    for i in 0..10 {
+        tool_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_{i}","type":"function","function":{{"name":"lookup_{i}","arguments":"{{\"key\":\"svc-{i}\",\"fields\":[\"a\",\"b\",\"c\"],\"limit\":10}}"}}}}]}}"#
+        ));
+        tool_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_{i}","content":"{{\"key\":\"svc-{i}\",\"status\":\"ok\",\"notes\":\"shard healthy for svc-{i}\",\"metrics\":[1,2,3]}}"}}"#
+        ));
+    }
+    let tool_rounds_10: &'static str = Box::leak(
+        format!(r#"{{"model":"m","messages":[{}]}}"#, tool_msgs.join(",")).into_boxed_str(),
+    );
+
+    let mut stress_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "alpha beta gamma delta ".repeat(10)
+        ),
+        r#"{"role":"user","content":"Run lookup tools for this tenant."}"#.to_string(),
+    ];
+    for t in 0..2 {
+        stress_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"tool_calls":[{{"id":"call_0_{t}","type":"function","function":{{"name":"lookup_{t}","arguments":"{{\"fields\":[\"a\",\"b\",\"c\"],\"key\":\"k0-{t}\",\"limit\":10}}"}}}}]}}"#
+        ));
+        stress_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_0_{t}","content":"{{\"a\":\"one two three four five six\",\"b\":{t},\"c\":[1,2,3],\"key\":\"k0-{t}\"}}"}}"#
+        ));
+        stress_msgs.push(format!(
+            r#"{{"role":"user","content":"Follow up on turn {t} results."}}"#
+        ));
+    }
+    let mut stress_tools = Vec::new();
+    for t in 0..4 {
+        stress_tools.push(format!(
+            r#"{{"type":"function","function":{{"name":"lookup_{t}","description":"Lookup records for key","parameters":{{"type":"object","properties":{{"key":{{"type":"string"}},"fields":{{"type":"array","items":{{"type":"string"}}}},"limit":{{"type":"integer"}}}},"required":["key"]}}}}}}"#
+        ));
+    }
+    let stress_body: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}],"tools":[{}],"tool_choice":"auto","max_tokens":16,"stream":false}}"#,
+            stress_msgs.join(","),
+            stress_tools.join(",")
+        )
+        .into_boxed_str(),
+    );
+
+    let (r_esc, esc_calls, esc_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-multiturn-escaped", esc_10)
+            .expect("escaped 10-turn accepted");
+    let (r_plain, plain_calls, plain_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-multiturn-plain", plain_10)
+            .expect("plain 10-turn accepted");
+    let (r_tools, tool_calls, tool_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-tool-rounds-10", tool_rounds_10)
+            .expect("10-round tool conversation accepted");
+    let (r_stress, stress_calls, stress_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-stress-tools", stress_body)
+            .expect("stress tools body accepted");
+
+    assert_eq!(r_esc.messages.len(), 10);
+    assert_eq!(r_plain.messages.len(), 10);
+    assert_eq!(r_tools.messages.len(), 22);
+    assert_eq!(r_stress.messages.len(), 8);
+    assert_eq!(
+        esc_calls, plain_calls,
+        "escaped plain turns must not allocate extra scratch buffers (esc={esc_calls}/{esc_bytes}B vs plain={plain_calls}/{plain_bytes}B)"
+    );
+    assert_entry_check_pin("chat-multiturn-escaped", esc_calls, esc_bytes, 15);
+    assert_entry_check_pin("chat-tool-rounds-10", tool_calls, tool_bytes, 78);
+    assert_entry_check_pin("chat-stress-tools", stress_calls, stress_bytes, 156);
+
+    // 10 rounds of reasoning_content (~400 B w/ \n) + tool_calls + plain tool turn.
+    let mut reasoning_msgs = vec![
+        format!(
+            r#"{{"role":"system","content":"{}"}}"#,
+            "Follow all instructions carefully and cite sources.\\n".repeat(30)
+        ),
+        r#"{"role":"user","content":"Inspect all ten services and summarize status."}"#.to_string(),
+    ];
+    let reason_body = "Step by step analysis of the service metrics and logs.\\n".repeat(7);
+    for i in 0..10 {
+        reasoning_msgs.push(format!(
+            r#"{{"role":"assistant","content":null,"reasoning_content":"{reason_body}","tool_calls":[{{"id":"call_{i}","type":"function","function":{{"name":"lookup_{i}","arguments":"{{\"key\":\"svc-{i}\",\"fields\":[\"a\",\"b\",\"c\"],\"limit\":10}}"}}}}]}}"#
+        ));
+        reasoning_msgs.push(format!(
+            r#"{{"role":"tool","tool_call_id":"call_{i}","content":"{{\"key\":\"svc-{i}\",\"status\":\"ok\",\"notes\":\"shard healthy for svc-{i}\",\"metrics\":[1,2,3]}}"}}"#
+        ));
+    }
+    let reasoning_rounds_10: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            reasoning_msgs.join(",")
+        )
+        .into_boxed_str(),
+    );
+    let (r_reason, reason_calls, reason_bytes) = read_through_entry_check::<ChatCompletionRequest>(
+        "chat-reasoning-tool-rounds-10",
+        reasoning_rounds_10,
+    )
+    .expect("10-round reasoning+tool conversation accepted");
+    assert_eq!(r_reason.messages.len(), 22);
+    assert_entry_check_pin(
+        "chat-reasoning-tool-rounds-10",
+        reason_calls,
+        reason_bytes,
+        88,
+    );
+
+    // 11-turn history with vs without a trailing `name`: only the `name` field allocates.
+    let plain_11: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            [r#"{"role":"user","content":"plain conversation turn text"}"#; 11].join(",")
+        )
+        .into_boxed_str(),
+    );
+    let mut late_name_turns =
+        vec![r#"{"role":"user","content":"plain conversation turn text"}"#; 10];
+    late_name_turns
+        .push(r#"{"role":"user","content":"plain conversation turn text","name":"alice"}"#);
+    let late_name_11: &'static str = Box::leak(
+        format!(
+            r#"{{"model":"m","messages":[{}]}}"#,
+            late_name_turns.join(",")
+        )
+        .into_boxed_str(),
+    );
+    let (_, p11_calls, p11_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-plain-11", plain_11)
+            .expect("11-turn plain accepted");
+    let (_, ln11_calls, ln11_bytes) =
+        read_through_entry_check::<ChatCompletionRequest>("chat-plain-10-late-name", late_name_11)
+            .expect("10-plain + late name accepted");
+    assert_eq!(
+        ln11_calls,
+        p11_calls + 1,
+        "only the trailing name field should add an allocation (plain={p11_calls}/{p11_bytes}B vs late_name={ln11_calls}/{ln11_bytes}B)"
     );
 }

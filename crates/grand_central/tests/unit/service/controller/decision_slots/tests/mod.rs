@@ -127,6 +127,7 @@ mod busy;
 mod canary_holders;
 mod each_worker;
 pub(crate) mod encode;
+mod ended;
 #[path = "deciders/faults.rs"]
 mod faults;
 mod fence;
@@ -140,6 +141,7 @@ mod pair;
 mod records;
 mod reports;
 mod ring;
+mod selection_metrics;
 mod sessions;
 mod trees;
 #[path = "deciders/watches.rs"]

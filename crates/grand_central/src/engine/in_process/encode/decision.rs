@@ -16,14 +16,14 @@ use crate::engine::{
         hold::Step,
         made::AskFlags,
         overlap,
+        overlap::Column,
         pair::{
             count_sides, issued, not_decided, undecided, NoStep, PairStep, Room, SidesSaid, StepBy,
         },
         single, Loaded, PoolMembers,
     },
     records::with_shadow::Lends,
-    view::{AffinityFacts, Constraints, RequestFacts, SessionCountedUnder},
-    TokenKey,
+    view::{Constraints, RequestFacts, SessionCountedUnder},
 };
 
 #[inline]
@@ -39,7 +39,7 @@ pub(super) fn decide<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
@@ -215,6 +215,38 @@ pub(super) fn asked_sizing<'m>(
     asked_or_sized(own, lists, request, asked, loads, late, None, now, room)
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn sized_unleased<'m>(
+    own: Loaded<'_, '_>,
+    lists: &EncodeLists<'m>,
+    (request, items): (&Request<'_>, &EncodeItems<'_>),
+    loads: Option<&Arc<LoadSnapshot>>,
+    now: Instant,
+) -> Option<SizedRoad<'m>> {
+    let pair = lists.asked(own);
+    if left_to_its_pair(&request.constraints) || declined_ahead(own, lists, pair, request, items) {
+        return None;
+    }
+    let gated = own.document.load_limits_encoders && pair.0.may_gate_encoders();
+    let item = !items.keys.is_empty();
+    let encoders = gated.then_some(lists.encoders);
+    let third = item && encoders.is_some_and(|e| own.members_kept(e).is_none_or(|m| m.may_size(2)));
+    if !(pair.0.may_size(0) || pair.1.may_size(1) || third) {
+        return None;
+    }
+    let sides = [pair.0, pair.1];
+    let booked_on = FIRST | DECODES | if gated && item { ENCODERS } else { 0 };
+    sized_over(
+        own,
+        &request.facts,
+        ((&sides[..], encoders), booked_on),
+        None,
+        loads,
+        now,
+    )
+}
+
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -231,6 +263,8 @@ fn asked_or_sized<'m>(
     now: Instant,
     sized: Option<&mut Option<SizedRoad<'m>>>,
 ) -> Step<'m> {
+    use super::super::admitted;
+
     let cx = &request.constraints;
     if !super::super::made::first_ask(late) {
         return Step::Go;
@@ -238,11 +272,6 @@ fn asked_or_sized<'m>(
     let facts = &request.facts;
     let load_limited = own.document.load_limits_encoders;
     if left_to_its_pair(cx) {
-        if load_limited && own.members_of(lists.pair.prefill).may_gate_encoders() {
-            let encoders = own.members_of(lists.encoders);
-            let place = (facts.model, facts.phase);
-            super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
-        }
         return Step::Go;
     }
     let (prefill, decode) = lists.asked(own);
@@ -250,24 +279,34 @@ fn asked_or_sized<'m>(
         return Step::Go;
     }
     let (pair, entry) = ([prefill, decode], (late, asker, by));
+    let gated = load_limited && prefill.may_gate_encoders();
+    let item = !items.keys.is_empty();
+    let encoders = gated.then_some(lists.encoders);
+    let booked_on = FIRST | DECODES | if gated && item { ENCODERS } else { 0 };
+    let pools = ((&pair[..], encoders), booked_on);
     if let Some(found) = sized {
         if own.document.sizes_encode {
-            let gated = load_limited && prefill.may_gate_encoders();
-            let item = !items.keys.is_empty();
-            let third = gated && item && own.members_of(lists.encoders).may_size(2);
+            let third =
+                item && encoders.is_some_and(|e| own.members_kept(e).is_none_or(|m| m.may_size(2)));
             if prefill.may_size(0) || decode.may_size(1) || third {
-                *found = sized_over(own, lists, request, (pair, gated, item), late, loads, now);
+                if by != Entry::Settling {
+                    if let Some(r) = admitted::charged_first(own, facts, late, None, now) {
+                        return Step::Answer(r);
+                    }
+                }
+                *found = sized_over(own, facts, pools, late, loads, now);
                 if found.is_some() {
                     return Step::Go;
                 }
+                if by == Entry::Lists {
+                    let _ = admitted::unleased(own, facts, pools, (late, true), None, loads, now);
+                    return Step::Go;
+                }
+                return admitted::leased_charged(own, facts, pools, late, None, loads, now);
             }
         }
     }
-    if load_limited && prefill.may_gate_encoders() {
-        let item = !items.keys.is_empty();
-        return asked_with_encoders(own, lists, facts, (&pair, item), loads, entry, now);
-    }
-    asked_over(own, facts, &pair, entry, loads, now)
+    asked_over(own, facts, pools, entry, loads, now)
 }
 
 #[inline]
@@ -282,35 +321,11 @@ pub(super) fn asks_its_admission(
     }
 }
 
-#[inline(never)]
-fn asked_with_encoders<'m>(
-    own: Loaded<'_, '_>,
-    lists: &EncodeLists<'m>,
-    facts: &RequestFacts<'_>,
-    (pair, item): (&[&'m PoolMembers; 2], bool),
-    loads: Option<&Arc<LoadSnapshot>>,
-    entry: (
-        Option<&super::super::made::Made<'_, '_>>,
-        Option<&super::super::hold::Asker>,
-        Entry,
-    ),
-    now: Instant,
-) -> Step<'m> {
-    let encoders = own.members_of(lists.encoders);
-    if item {
-        let three = [pair[0], pair[1], encoders];
-        return asked_over(own, facts, &three, entry, loads, now);
-    }
-    let place = (facts.model, facts.phase);
-    super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
-    asked_over(own, facts, pair, entry, loads, now)
-}
-
 #[inline(always)]
-fn asked_over<'m, const N: usize>(
+fn asked_over<'m>(
     own: Loaded<'_, '_>,
     facts: &RequestFacts<'_>,
-    pools: &[&'m PoolMembers; N],
+    pools: (super::super::admitted::Pools<'m, '_>, u8),
     (late, asker, by): (
         Option<&super::super::made::Made<'_, '_>>,
         Option<&super::super::hold::Asker>,
@@ -330,37 +345,21 @@ fn asked_over<'m, const N: usize>(
         return super::super::admitted::leased_charged(own, facts, pools, late, None, loads, now);
     }
     if asker.is_some() {
-        let charged = by == Entry::SettlingBeside;
-        return asked_beside(own, facts, pools, (late, asker), charged, loads, now);
+        debug_assert!(
+            matches!(by, Entry::Unleased | Entry::SettlingBeside),
+            "only controller unleased entries pass an asker"
+        );
+        return super::super::admitted::leased_charged(own, facts, pools, late, asker, loads, now);
     }
     debug_assert!(
         by != Entry::SettlingBeside,
         "a controller's entry that charged its request hands an asker's word"
     );
-    match super::super::admitted::unleased(own, facts, pools, late, None, loads, now) {
+    let charged = by == Entry::Unleased;
+    match super::super::admitted::unleased(own, facts, pools, (late, charged), None, loads, now) {
         Some(refused) => Step::Answer(refused),
         None => Step::Go,
     }
-}
-
-#[cold]
-#[inline(never)]
-fn asked_beside<'m, const N: usize>(
-    own: Loaded<'_, '_>,
-    facts: &RequestFacts<'_>,
-    pools: &[&'m PoolMembers; N],
-    (late, asker): (
-        Option<&super::super::made::Made<'_, '_>>,
-        Option<&super::super::hold::Asker>,
-    ),
-    charged: bool,
-    loads: Option<&Arc<LoadSnapshot>>,
-    now: Instant,
-) -> Step<'m> {
-    if charged {
-        return super::super::admitted::leased_charged(own, facts, pools, late, asker, loads, now);
-    }
-    super::super::admitted::leased(own, facts, pools, late, asker, loads, now)
 }
 
 pub(super) type SizedRoad<'m> = (&'m Arc<LoadLimits>, u8);
@@ -369,32 +368,18 @@ pub(super) type SizedRoad<'m> = (&'m Arc<LoadLimits>, u8);
 #[inline(never)]
 fn sized_over<'m>(
     own: Loaded<'_, '_>,
-    lists: &EncodeLists<'m>,
-    request: &Request<'_>,
-    (pair, gated, item): ([&'m PoolMembers; 2], bool, bool),
+    facts: &RequestFacts<'_>,
+    (pools, booked_on): (super::super::admitted::Pools<'m, '_>, u8),
     late: Option<&super::super::made::Made<'_, '_>>,
     loads: Option<&Arc<LoadSnapshot>>,
     now: Instant,
 ) -> Option<SizedRoad<'m>> {
-    let facts = &request.facts;
-    let sized = if gated && item {
-        let three = [pair[0], pair[1], own.members_of(lists.encoders)];
-        let held = super::super::hold::pair_inside(own, facts, three, late, loads, now)?;
-        (held, FIRST | DECODES | ENCODERS)
-    } else {
-        let held = super::super::hold::pair_inside(own, facts, pair, late, loads, now)?;
-        (held, FIRST | DECODES)
-    };
+    let held = super::super::hold::pair_inside(own, facts, pools, late, loads, now)?;
     // The hold is for a request that its decision can place.
     if !own.document.spec.engine().binds_epd(facts) {
         return None;
     }
-    if gated && !item {
-        let place = (facts.model, facts.phase);
-        let encoders = own.members_of(lists.encoders);
-        super::super::admitted::encoders_asked_over(own, encoders, place, loads, now);
-    }
-    Some(sized)
+    Some((held, booked_on))
 }
 
 /// Taken at every ask, not the first alone.
@@ -435,22 +420,20 @@ fn charged_keeping(
     clippy::result_large_err,
     reason = "matched where it is returned: the refusal is the request's decision, and a boxed one would allocate at each refused request"
 )]
-fn charged_beside(
+pub(super) fn charge_unleased(
     own: Loaded<'_, '_>,
     lists: &EncodeLists<'_>,
     request: &Request<'_>,
     items: &EncodeItems<'_>,
-    asker: &super::super::hold::Asker,
+    asker: Option<&super::super::hold::Asker>,
     now: Instant,
-) -> Result<Charged, Decision> {
+) -> Result<Option<Charged>, Decision> {
     if left_to_its_pair(&request.constraints)
         || declined_ahead(own, lists, lists.asked(own), request, items)
     {
-        return Ok(Charged::NONE);
+        return Ok(None);
     }
-    let (facts, stated) = (&request.facts, asker.body_tokens);
-    let pools = FIRST | DECODES;
-    super::super::admitted::charge_keeping(own, facts, stated, pools, None, Some(asker), now)
+    super::super::admitted::charge_unleased(own, &request.facts, true, asker, now)
 }
 
 #[cold]
@@ -469,7 +452,7 @@ pub(super) fn decided_unfiled<'p>(
         Option<Room<'_, '_>>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -517,21 +500,14 @@ pub(super) fn decided_keeping<'p>(
         Option<Room<'_, '_>>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
     ),
-    asker: &super::super::hold::Asker,
+    (asker, word): (&super::super::hold::Asker, Charged),
 ) -> Decision {
     let copy = items;
-    let word = match charged_beside(own, lists, request, &copy, asker, now) {
-        Ok(word) => word,
-        Err(refused) => {
-            placed.clear();
-            return refused;
-        }
-    };
     let asked = (&copy, Entry::SettlingBeside);
     let step = asked_of_its_admission(own, lists, request, asked, loads, None, Some(asker), now);
     let booking = match step {
@@ -587,7 +563,7 @@ fn decided_booked<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -645,7 +621,7 @@ fn decided_settling<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -722,7 +698,7 @@ fn decided_sizing<'p>(
         Lends<'_>,
     ),
     (token_key, sends_to, sends_to_encoder, counted): (
-        impl FnOnce(usize) -> Option<TokenKey<'p>>,
+        impl overlap::SideKeys<'p>,
         impl Fn(&Target) -> bool,
         impl Fn(u32) -> bool,
         impl FnOnce() -> SessionCountedUnder,
@@ -734,19 +710,7 @@ fn decided_sizing<'p>(
         &mut DecideOutcome,
     ),
 ) {
-    let charged = charged.or_else(|| own.document.settles.then_some(Charged::NONE));
-    let word = match charged {
-        Some(word) => word,
-        None => match super::super::admitted::charged_first(own, &request.facts, late, None, now) {
-            None => Charged::NONE,
-            Some(refused) => {
-                placed.clear();
-                answer.decision = refused;
-                issued(own, request, answer, None, now, false);
-                return;
-            }
-        },
-    };
+    let word = charged.unwrap_or(Charged::NONE);
     let own = match super::super::hold::prepare_ticket(
         own,
         load_limits,
@@ -770,9 +734,9 @@ fn decided_sizing<'p>(
     let counted = move || counted();
     let mut taken = None;
     let stepped = StepBy(
-        |facts: &RequestFacts<'_>, prefills: &[AffinityFacts], cx: &Constraints<'_>| {
+        |facts: &RequestFacts<'_>, prefills: &Column, _: &Constraints<'_>| {
             super::super::hold::once(&mut taken, || {
-                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills, cx);
+                let left = super::super::hold::pair_estimate(own, load_limits, facts, prefills);
                 super::super::hold::sized_step(own, load_limits, facts, road, late, now, left)
             })
         },
@@ -835,7 +799,7 @@ pub(in crate::engine::in_process) fn decided<'p>(
     loads: Option<&Arc<LoadSnapshot>>,
     placed: &mut EncodePlaced,
     now: Instant,
-    token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
+    token_key: impl overlap::SideKeys<'p>,
     sends_to: impl Fn(&Target) -> bool,
     sends_to_encoder: impl Fn(u32) -> bool,
     counted: impl FnOnce() -> SessionCountedUnder,
