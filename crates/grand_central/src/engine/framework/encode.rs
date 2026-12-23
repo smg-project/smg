@@ -5,9 +5,7 @@ use std::{any::Any, ops::Range};
 
 use super::{
     carries_a_column, column_fits, debug_assert_cells, debug_assert_indexed,
-    encode_classes::{
-        number, DecodeClasses, EncodeClasses, EncoderClasses, EncoderFacts, EncoderOpen,
-    },
+    encode_classes::{number, DecodeClasses, EncoderClasses, EncoderFacts, EncoderOpen},
     reason_of, run_profile, shed, undecided, written, AllVetoed, Buffers, Engine, Filter as _,
     PairPools, PairSide, Plan, Planned, Scratch, Set, ShedOver, UNWRITTEN_ROOM,
 };
@@ -50,8 +48,6 @@ pub struct EncodePool<'a> {
     /// What each encoder states for hard demands, in order; empty: none states any. Another length
     /// declines a request with items whose demand names a runtime or references (`encode-column`).
     pub demands: &'a [DemandFacts],
-    /// When set, must be the derivation that produced [`Self::facts`] and [`Self::prefill_classes`].
-    pub classes: Option<&'a EncodeClasses>,
     /// `u32::MAX`: none stated; `None` limits none.
     pub(crate) limit: Option<&'a dyn Fn(usize) -> u32>,
 }
@@ -729,9 +725,6 @@ impl Engine {
         if needs
             && (encode.facts.len() != encode.encoders.len()
                 || encode.prefill_classes.len() != pools.prefills.len()
-                || encode.classes.is_some_and(|c| {
-                    c.classes() > 0 && c.encoders().len() != encode.encoders.len()
-                })
                 || !column_fits(encode.affinity, encode.encoders)
                 || (reads_entries(encode_cx.demands)
                     && !column_fits(encode.demands, encode.encoders)))
@@ -1115,7 +1108,7 @@ impl Engine {
                         || (side.encoders.has_deferred()
                             && side.encoders.admits_matched_deferred(
                                 encode.encoders,
-                                encode.classes,
+                                profile.hard_filters().all(|f| f.row_wise()),
                                 open_tail,
                             ));
                     if admits {

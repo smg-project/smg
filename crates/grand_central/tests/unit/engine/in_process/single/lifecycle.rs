@@ -292,7 +292,6 @@ fn a_decision_without_a_lease_over_no_list_names_no_worker() {
             ..EncoderFacts::default()
         }],
         prefill_classes: &[1],
-        classes: None,
         prepared_input: false,
     };
     let stating = |phase, members| {

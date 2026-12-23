@@ -2458,7 +2458,6 @@ fn an_epd_deferred_encoder_decision_allocates_nothing_when_widening_is_impossibl
     encode.encoders = &encoders;
     encode.facts = &enc_facts;
     encode.prefill_classes = &prefill_classes;
-    encode.classes = Some(&derived);
 
     let keys = [Identity::hashed(11)];
     let mut items = EncodeItems::default();

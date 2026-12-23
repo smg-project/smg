@@ -1007,7 +1007,6 @@ fn a_handle_of_an_encode_pair_holds_the_pairs_two_sides() {
         encoders_held: &[],
         facts: &facts,
         prefill_classes: &[1],
-        classes: None,
         prepared_input: false,
     });
     let door = Door::new(&host.engine, lists);

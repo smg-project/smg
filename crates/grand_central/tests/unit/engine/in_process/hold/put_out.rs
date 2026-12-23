@@ -3273,7 +3273,6 @@ async fn an_epd_request_stays_preemptible_during_decode_after_prefill_completes(
             encoders_held: &[],
             facts: &facts,
             prefill_classes: &[1, 1],
-            classes: None,
             prepared_input: false,
         };
         let ask = PlaceRequest {

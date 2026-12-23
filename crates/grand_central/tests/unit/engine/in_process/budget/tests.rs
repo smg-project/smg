@@ -292,7 +292,6 @@ fn the_calls_over_a_hosts_lists_show_a_stage_the_widest_with_no_engine_above() {
         encoders_held: &[],
         facts: &hands,
         prefill_classes: &[1, 1],
-        classes: None,
         prepared_input: false,
     };
     let item = [Identity::plain("item")];

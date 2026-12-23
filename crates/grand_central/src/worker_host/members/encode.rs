@@ -1,15 +1,11 @@
 use super::Cut;
-use crate::{
-    engine::{EncodeClasses, EncoderFacts},
-    store::EncodeHandoff,
-};
+use crate::{engine::EncoderFacts, store::EncodeHandoff};
 
 /// Each column holds one entry per worker of its list, in its order as lent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EncodeColumns {
     facts: Box<[EncoderFacts]>,
     prefill_classes: Box<[u32]>,
-    classes: EncodeClasses,
     prepared_input: bool,
 }
 
@@ -17,7 +13,6 @@ impl EncodeColumns {
     pub(in crate::worker_host) fn new(
         facts: Box<[EncoderFacts]>,
         prefill_classes: Box<[u32]>,
-        classes: EncodeClasses,
     ) -> Self {
         let prepared_input = facts
             .iter()
@@ -25,7 +20,6 @@ impl EncodeColumns {
         Self {
             facts,
             prefill_classes,
-            classes,
             prepared_input,
         }
     }
@@ -41,12 +35,6 @@ impl EncodeColumns {
     #[must_use]
     pub fn prefill_classes(&self) -> &[u32] {
         &self.prefill_classes
-    }
-
-    /// The generation's encode class derivation, holding the ascending encoder list per class.
-    #[must_use]
-    pub fn classes(&self) -> &EncodeClasses {
-        &self.classes
     }
 
     /// Whether any encoder of the list states [`EncodeHandoff::PreparedInput`]

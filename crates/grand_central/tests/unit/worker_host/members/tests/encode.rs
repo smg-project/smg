@@ -308,7 +308,6 @@ fn item_decided(
         encoders_held: &[],
         facts: columns.facts(),
         prefill_classes: columns.prefill_classes(),
-        classes: Some(columns.classes()),
         prepared_input: columns.prepared_input(),
     };
     let mut request = Request {

@@ -188,7 +188,6 @@ impl Three {
             encoders_held: &[],
             facts: said.0,
             prefill_classes: said.1,
-            classes: None,
             prepared_input: said
                 .0
                 .iter()

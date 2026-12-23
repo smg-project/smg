@@ -235,7 +235,6 @@ fn three_of(pair: PairLists<'_>) -> WorkerLists<'_> {
         encoders_held: &[],
         facts: &[],
         prefill_classes: &[],
-        classes: None,
         prepared_input: false,
     })
 }
