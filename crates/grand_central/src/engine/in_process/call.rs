@@ -45,9 +45,8 @@ pub(super) struct Call<'l> {
     pub(super) unkeyed: bool,
     pub(super) named: Named,
     pub(super) past_encoder: bool,
-    pub(super) named_decode: Option<u32>,
+    pub(super) named_decode: NamedDecode,
     pub(super) began: Option<Instant>,
-    pub(super) uncharged: Cell<bool>,
 }
 
 impl Call<'_> {
@@ -106,5 +105,36 @@ impl Call<'_> {
         } else {
             Err(Unplaced::NoWorkers)
         }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct NamedDecode(Cell<(u32, u32)>);
+
+impl NamedDecode {
+    const SET: u32 = 1 << 0;
+    const UNCHARGED: u32 = 1 << 1;
+
+    #[inline(always)]
+    pub(super) fn get(&self) -> Option<u32> {
+        let (flags, value) = self.0.get();
+        (flags & Self::SET != 0).then_some(value)
+    }
+
+    #[inline(always)]
+    pub(super) fn set(&self, value: u32) {
+        let (flags, _) = self.0.get();
+        self.0.set((flags | Self::SET, value));
+    }
+
+    #[inline(always)]
+    pub(super) fn uncharged(&self) -> bool {
+        self.0.get().0 & Self::UNCHARGED != 0
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_uncharged(&self) {
+        let (flags, value) = self.0.get();
+        self.0.set((flags | Self::UNCHARGED, value));
     }
 }

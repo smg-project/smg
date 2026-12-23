@@ -2235,8 +2235,6 @@ impl Admission {
     }
 }
 
-pub(crate) type KeptLimits<'a> = (&'a [Limit], bool, Option<usize>, &'a Arc<str>);
-
 #[derive(Debug)]
 struct Limited {
     name: Arc<str>,
@@ -2425,14 +2423,15 @@ impl Admitted {
     }
 
     pub(crate) fn limited_of(&self, at: u32) -> Option<(&[Limit], bool, &str)> {
-        let (limits, enforces, name) = self.limited_named_of(at)?;
-        Some((limits, enforces, name))
-    }
-
-    pub(crate) fn limited_named_of(&self, at: u32) -> Option<(&[Limit], bool, &Arc<str>)> {
         let limited = self.limited_of_binding.get(at as usize).copied();
         let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
         Some((&limited.limits, limited.enforces, &limited.name))
+    }
+
+    pub(crate) fn limited_name_of(&self, at: u32) -> Option<&Arc<str>> {
+        let limited = self.limited_of_binding.get(at as usize).copied();
+        let limited = limited.flatten().and_then(|at| self.limited.get(at))?;
+        Some(&limited.name)
     }
 
     pub(crate) fn limits_of(&self, at: u32) -> &[Limit] {
@@ -2450,11 +2449,11 @@ impl Admitted {
         }
     }
 
-    pub(crate) fn kept_of(&self, at: u32) -> Option<KeptLimits<'_>> {
+    pub(crate) fn kept_of(&self, at: u32) -> Option<(&[Limit], bool, Option<usize>)> {
         let place = self.limited_place_of(at)?;
         let limited = self.limited.get(place)?;
         let kept = limited.trues.then_some(place);
-        Some((&limited.limits, limited.enforces, kept, &limited.name))
+        Some((&limited.limits, limited.enforces, kept))
     }
 
     pub(crate) const fn trues_up(&self) -> bool {

@@ -440,15 +440,20 @@ fn requested<'m, 'a>(late: Option<&'m Made<'_, 'a>>) -> Option<&'m PlaceRequest<
 }
 
 #[inline(always)]
-fn already_paid(request: Option<&PlaceRequest<'_>>, named: &Arc<str>) -> bool {
-    request
-        .and_then(|req| req.paid_admission)
-        .is_some_and(|cell| already_paid_cell(cell, named))
+fn already_paid(request: Option<&PlaceRequest<'_>>, admitted: &Admitted, at: u32) -> bool {
+    let Some(cell) = request.and_then(|req| req.paid_admission) else {
+        return false;
+    };
+    std::hint::cold_path();
+    already_paid_cell(cell, admitted, at)
 }
 
 #[cold]
 #[inline(never)]
-fn already_paid_cell(cell: &Cell<Option<Arc<str>>>, named: &Arc<str>) -> bool {
+fn already_paid_cell(cell: &Cell<Option<Arc<str>>>, admitted: &Admitted, at: u32) -> bool {
+    let Some(named) = admitted.limited_name_of(at) else {
+        return false;
+    };
     let paid = cell.take();
     let matched = paid.as_deref().is_some_and(|paid| str_eq(paid, named));
     cell.set(paid);
@@ -456,16 +461,25 @@ fn already_paid_cell(cell: &Cell<Option<Arc<str>>>, named: &Arc<str>) -> bool {
 }
 
 #[inline(always)]
-fn record_paid(request: Option<&PlaceRequest<'_>>, named: &Arc<str>) {
+fn record_paid(request: Option<&PlaceRequest<'_>>, own: Loaded<'_, '_>, at: u32) {
     if let Some(cell) = request.and_then(|req| req.paid_admission) {
-        record_paid_cell(cell, named);
+        std::hint::cold_path();
+        record_paid_cell(cell, own, at);
     }
 }
 
 #[cold]
 #[inline(never)]
-fn record_paid_cell(cell: &Cell<Option<Arc<str>>>, named: &Arc<str>) {
-    cell.set(Some(Arc::clone(named)));
+fn record_paid_cell(cell: &Cell<Option<Arc<str>>>, own: Loaded<'_, '_>, at: u32) {
+    if let Some(named) = own
+        .document
+        .spec
+        .engine()
+        .admitted()
+        .and_then(|admitted| admitted.limited_name_of(at))
+    {
+        cell.set(Some(Arc::clone(named)));
+    }
 }
 
 #[cold]
@@ -500,9 +514,9 @@ fn charge_telling(
     let engine = own.document.spec.engine();
     let admitted = engine.admitted()?;
     let at = engine.binding_position_of(facts, facts.phase)?;
-    let (list, enforces, named) = admitted.limited_named_of(at)?;
+    let (list, enforces, named) = admitted.limited_of(at)?;
     let request = unmade.or_else(|| requested(late));
-    if already_paid(request, named) {
+    if already_paid(request, admitted, at) {
         return None;
     }
     let (tickets, model) = (&own.tickets, facts.model);
@@ -523,7 +537,7 @@ fn charge_telling(
     if let Some(no_room) = limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
         return Some(limited_at(own, facts, no_room, late, at));
     }
-    record_paid(request, named);
+    record_paid(request, own, at);
     None
 }
 
@@ -544,8 +558,8 @@ pub(super) fn charge_keeping(
     let engine = own.document.spec.engine();
     let listed = engine.admitted().and_then(|admitted| {
         let at = engine.binding_position_of(facts, facts.phase)?;
-        let (list, enforces, place, named) = admitted.kept_of(at)?;
-        Some((admitted, at, list, enforces, place, named))
+        let (list, enforces, place) = admitted.kept_of(at)?;
+        Some((admitted, at, list, enforces, place))
     });
     let Some(listed) = listed else {
         return Ok(Charged::NONE);
@@ -553,14 +567,7 @@ pub(super) fn charge_keeping(
     charge_at(own, listed, facts, body_tokens, pools, late, asker, now)
 }
 
-type Listed<'d> = (
-    &'d Arc<Admitted>,
-    u32,
-    &'d [Limit],
-    bool,
-    Option<usize>,
-    &'d Arc<str>,
-);
+type Listed<'d> = (&'d Arc<Admitted>, u32, &'d [Limit], bool, Option<usize>);
 
 #[inline(always)]
 #[expect(
@@ -573,7 +580,7 @@ type Listed<'d> = (
 )]
 fn charge_at(
     own: Loaded<'_, '_>,
-    (admitted, at, list, enforces, place, named): Listed<'_>,
+    (admitted, at, list, enforces, place): Listed<'_>,
     facts: &RequestFacts<'_>,
     body_tokens: u32,
     pools: u8,
@@ -617,7 +624,7 @@ fn charge_at(
         return Ok(turned(under, Rooms::number(own.document), again));
     }
     let request = requested(late);
-    if already_paid(request, named) {
+    if already_paid(request, admitted, at) {
         if let Some(made) = late {
             made.mark_uncharged();
         }
@@ -629,14 +636,14 @@ fn charge_at(
     let no_room = match place {
         Some(place) => match limits::judge_marking(list, tenant, body_tokens, now_micros, told) {
             Ok(charged) => {
-                record_paid(request, named);
+                record_paid(request, own, at);
                 return Ok(Charged::first(list, place, charged, tenant, body_tokens));
             }
             Err(no_room) => no_room,
         },
         None => match limits::judge(list, enforces, tenant, body_tokens, now_micros, told) {
             None => {
-                record_paid(request, named);
+                record_paid(request, own, at);
                 return Ok(Charged::NONE);
             }
             Some(no_room) => no_room,
@@ -664,7 +671,6 @@ pub(super) struct Owed<'d> {
     at: u32,
     list: &'d [Limit],
     place: usize,
-    named: &'d Arc<str>,
     tenant: u64,
     body_tokens: u32,
     now_micros: u64,
@@ -693,13 +699,13 @@ pub(super) fn charge_looking<'d>(
     let engine = own.document.spec.engine();
     let listed = engine.admitted().and_then(|admitted| {
         let at = engine.binding_position_of(facts, facts.phase)?;
-        let (list, enforces, place, named) = admitted.kept_of(at)?;
-        Some((admitted, at, list, enforces, place, named))
+        let (list, enforces, place) = admitted.kept_of(at)?;
+        Some((admitted, at, list, enforces, place))
     });
     let Some(listed) = listed else {
         return Ok(Looked::Kept(Charged::NONE));
     };
-    let (admitted, at, list, enforces, place, named) = listed;
+    let (admitted, at, list, enforces, place) = listed;
     let estimated = place.filter(|&place| admitted.estimates_at(place));
     let reads = || engine.profile_reads_affinity(facts.model, facts.phase);
     let first = || facts.attempt == 0 && first_ask(late);
@@ -722,7 +728,8 @@ pub(super) fn charge_looking<'d>(
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));
     }
-    let Some(place) = sized.filter(|_| reads() && first() && !already_paid(requested(late), named))
+    let Some(place) =
+        sized.filter(|_| reads() && first() && !already_paid(requested(late), admitted, at))
     else {
         let word = charge_at(own, listed, facts, body_tokens, pools, late, None, now);
         return word.map(Looked::Kept);
@@ -737,7 +744,6 @@ pub(super) fn charge_looking<'d>(
         at,
         list,
         place,
-        named,
         tenant,
         body_tokens,
         now_micros,
@@ -762,7 +768,7 @@ pub(super) fn charge_owed(
     let told = |amount| would_refuse(request, None, amount);
     match limits::judge_estimated(owed.list, owed.tenant, held, owed.now_micros, told) {
         Ok(charged) => {
-            record_paid(request, owed.named);
+            record_paid(request, own, owed.at);
             let (list, tokens) = (owed.list, owed.body_tokens);
             let word = Charged::first(list, owed.place, charged, owed.tenant, tokens);
             Ok(word.holding(held.cached()))

@@ -154,7 +154,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
 ) -> Result<Option<Placement<'a>>, Unplaced> {
     let mut made = Made {
         lists: lent,
-        named_decode: call.named_decode,
+        named_decode: call.named_decode.get(),
         budget_micros: call.left(request)?,
         side_trees: side_trees(engine, lists),
         turnless: turnless_for::<TURNLESS>(engine, request),
