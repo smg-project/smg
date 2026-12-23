@@ -473,10 +473,10 @@ A pick carries a **lease** that books its worker.
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
   A dispatch said in that time files it again.
 
-- A pair is filed again by its prefill's dispatch.
+- A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: a parallel dispatch reports the decode first.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 
-- Each side that waited then books its worker again, and the request is counted until its end.
+- Each side that waited then books its worker again, a chosen decode books its worker at its dispatch, and the request is counted until its end.
 
 - A pair with a side in flight stays on file and is remembered too: a decode a call issued, or a prefill whose decode was sent first.
   A dispatch of the side given up, said in that time, takes that side up again on file.
@@ -702,8 +702,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Its sides are two entries under one id, joined whatever their pages and their order.
   The lease returns a side at a time, and whole or not at all: a side on a worker the controller does not list restores neither.
 
-- A prefill the page says was dispatched files the pair, and the decode's dispatch follows where its entry states one.
-  A pair both sides of which wait is filed by its prefill's own `Dispatched` frame.
+- A side the page says was dispatched files the pair, prefill ahead of decode when both are stated dispatched.
+  A pair both sides of which wait is filed by its own `Dispatched` frame: its prefill's, or its decode's where a parallel dispatch says that first.
 
 - A decode side stated chosen is restored chosen.
   It books nothing until its own `Dispatched` frame.
@@ -716,7 +716,6 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Each stage of the controller's own hears the issue.
 
 - A prefill listed with no decode is read and not restored.
-  Neither is a pair whose decode is stated dispatched beside a prefill that waits.
 
 - A pair the controller holds takes the dispatch its page states for a side that waits and for a decode that stands chosen.
   So does a side the dispatch deadline ended while the pair's other side was in flight, while its file remembers the lease.

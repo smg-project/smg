@@ -2256,15 +2256,18 @@ impl Leases {
             self.remembered.forget(key);
             return None;
         }
-        let side = match found.decode {
-            Some(_) if found.record.state.is_issued() => Side::Prefill,
-            Some(_) => Side::Decode,
-            None => dispatch.side,
+        let matches = match found.decode {
+            Some(decode) => match dispatch.side {
+                Side::Prefill => found.record.state.is_issued(),
+                Side::Decode => decode.state.is_issued() || decode.state.is_chosen(),
+                Side::Single | Side::Encode => false,
+            },
+            None => true,
         };
-        if dispatch.side != side {
+        if !matches {
             return None;
         }
-        found.target_of(side, dispatch.target_index)?;
+        found.target_of(dispatch.side, dispatch.target_index)?;
         #[cfg(feature = "controller")]
         let offer = self.remembered.take_offer(key);
         let kept = self.remembered.take(key)?;
@@ -2285,7 +2288,8 @@ impl Leases {
         self.dispatched(counts, key, dispatch, at)?;
         #[cfg(feature = "controller")]
         if let (Some(offer), Some((store, one))) = (offer, store) {
-            let ended = found.decode.and_then(|decode| match side {
+            let ended = found.decode.and_then(|decode| match dispatch.side {
+                // Expiry unbooked prefill; replay recounts only decode until prefill dispatches.
                 Side::Decode => Some(Side::Prefill),
                 _ => (!(decode.state.is_issued() && !decode.untold)).then_some(Side::Decode),
             });
@@ -3323,9 +3327,18 @@ impl MemoryStore {
                 .settle(&key, Side::Prefill, page.record.state);
         }
         if sent_own || sent_decode {
+            let own_side = if page.decode.is_some() {
+                Side::Prefill
+            } else {
+                Side::Single
+            };
+            let own = own.filter(|_| sent_own && takes_dispatch(&found, own_side));
+            let decode = decode.filter(|_| sent_decode && takes_dispatch(&found, Side::Decode));
+            if own.is_none() && decode.is_none() {
+                return Listed::Refused;
+            }
             leases.remembered.hold(key, found, keyed, said, now);
-            let owed = [own.filter(|_| sent_own), decode.filter(|_| sent_decode)];
-            return Listed::Sent(owed);
+            return Listed::Sent([own, decode]);
         }
         if known.is_none() && leases.remembered.keep(key, found, true, UNSAID, now) {
             leases.next_due.ask();
