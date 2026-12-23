@@ -972,6 +972,7 @@ async fn an_ask_hands_where_an_encode_requests_items_go() {
     let placed = EncodePlaced {
         encoders: vec![encoder(9), encoder(4)],
         one: false,
+        overload_lifted: true,
     };
     let pair = [Side::Prefill, Side::Decode];
     let mut asked = Box::pin(peer.link.ask(request(1), WAIT));
@@ -1726,10 +1727,17 @@ async fn a_hashing_push_takes_the_place_of_the_block_sizes_its_welcome_told() {
 
 thread_local! {
     static AT_THE_MAKING: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_CLOSE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_at_the_making() {
     if let Some(step) = AT_THE_MAKING.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn run_at_the_close() {
+    if let Some(step) = AT_THE_CLOSE.with(RefCell::take) {
         step();
     }
 }

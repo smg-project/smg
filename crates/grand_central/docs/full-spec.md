@@ -210,9 +210,9 @@ admissions:                        # at most 16
           timeout_ms:              # required; the longest that a request waits in the queue
           limit_percent: 100       # the queue's own ceiling: its requests pass while a worker is under this percent of each load limit;
                                    # a whole number, 1 to 100; not above that of the queue over it
-          starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities; unset = it never does
+          starvation_threshold_ms: # the age at which the queue's first request goes ahead of higher priorities (and starts 1:3 interleaving under smallest-first); unset = it never does
           order: fifo              # fifo | first-fit | best-fit | smallest-first | tenant-fair: which waiting request goes next;
-                                   # a request that waited half of timeout_ms is passed no more;
+                                   # past half of timeout_ms a request is passed no more; smallest-first instead lets up to 3 smaller go per arrival-order turn, from that age or from starvation_threshold_ms;
                                    # first-fit and best-fit go as fifo where no load limit names a request. metric
           can_preempt: false       # true: its request that would wait may evict a request of a lower queue;
                                    # true is refused where no queue under it writes preemptible: before_first_byte or always

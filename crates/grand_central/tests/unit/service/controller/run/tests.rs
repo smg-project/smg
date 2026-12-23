@@ -10,28 +10,33 @@ use std::{
 use clap::{error::ErrorKind, Parser};
 use tokio::{runtime::Handle, sync::oneshot};
 
-use super::{bind, color_for, set, truthy, Cli, OverloadThresholds, SpecSource};
+use super::{bind, color_for, set, truthy, Cli, OverloadThresholds};
 use crate::{
     document::{spec::SpecError, PolicySpec},
     engine::{Candidate, Constraints, Filter, RequestFacts},
     service::{
         controller::{
-            spec_store::SpecStore, workers::membership::tests::Logged, Config, ConfigError,
-            Controller, ElectionConfig, Error, LeasePlace, Scope, SpecRejected, StoreRefused,
+            spec_store::SpecStore, Config, ConfigError, Controller, ElectionConfig, Error,
+            LeasePlace, Scope, SpecRejected, StoreRefused,
         },
         elector::ElectionSettings,
     },
     stages::registry::StageRegistry,
 };
 
-const SOURCE: [&str; 2] = ["--spec-store", "/var/lib/smg/spec"];
+const SOURCE: [&str; 2] = ["--spec-file", "/etc/smg/policy/policy.yaml"];
+const PLAIN_YAML: &str =
+    "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+
+fn plain_file(dir: &Path) -> PathBuf {
+    let path = dir.join("policy.yaml");
+    std::fs::write(&path, PLAIN_YAML).expect("the file");
+    path
+}
 
 fn parse(args: &[&str]) -> Cli {
     let mut argv = vec!["smg-grand-central", "--controller-id", "controller-0"];
-    if !args
-        .iter()
-        .any(|arg| ["--spec-file", "--spec-store"].contains(arg))
-    {
+    if !args.contains(&"--spec-file") {
         argv.extend(SOURCE);
     }
     argv.extend_from_slice(args);
@@ -229,12 +234,21 @@ fn the_discovery_flags_reach_the_configuration() {
     other_file[3] = "/run/other.json";
     assert_ne!(configured, config(&other_file).expect("another manifest"));
     assert_ne!(flags(&args), flags(&other_file));
-    let disaggregated = [&args[..], &["--prefill-selector", "role=prefill"]].concat();
+    let disaggregated = [&args[..], &["--pd-disaggregation"]].concat();
     assert_ne!(flags(&args), flags(&disaggregated));
     assert_ne!(
         configured,
         config(&disaggregated).expect("another set of roles")
     );
+    let epd = [&args[..], &["--epd-disaggregation"]].concat();
+    assert_ne!(flags(&disaggregated), flags(&epd));
+    assert!(matches!(
+        config(&[&args[..], &["--prefill-selector", "role=prefill"]].concat()),
+        Err(ConfigError::DiscoveryFlag {
+            flag: "--prefill-selector",
+            ..
+        })
+    ));
     for (flag, default) in [
         ("--worker-startup-timeout-secs", "1800"),
         ("--worker-startup-delay", "0"),
@@ -334,6 +348,8 @@ fn a_build_without_discovery_refuses_its_flags() {
         &["--service-discovery"][..],
         &["--discovery-provider", "file"],
         &["--discovery-file", "workers.json"],
+        &["--pd-disaggregation"],
+        &["--epd-disaggregation"],
         &["--api-key", "worker-key"],
         &["--api-key-file", "worker-key.txt"],
     ] {
@@ -808,8 +824,7 @@ async fn the_bound_controller_holds_the_stages_the_run_is_handed() {
     let mut stages = StageRegistry::builtin();
     stages.filter("any", || Box::new(Any)).expect("a free name");
     let dir = tempfile::tempdir().expect("a temp dir");
-    let source = SpecSource::Store(dir.path().to_owned());
-    let controller = bind(config, stages, None, &[], source)
+    let controller = bind(config, stages, None, &[], plain_file(dir.path()))
         .await
         .expect("binds");
     assert!(controller
@@ -828,16 +843,28 @@ async fn the_bound_controller_dials_through_the_connector_the_run_is_handed() {
     let handed: Arc<dyn EngineConnector> = Arc::new(GrpcConnector);
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let dir = tempfile::tempdir().expect("a temp dir");
-    let source = SpecSource::Store(dir.path().to_owned());
     let dials = Some(Arc::clone(&handed));
-    let bound = bind(config, StageRegistry::builtin(), dials, &[], source).await;
+    let bound = bind(
+        config,
+        StageRegistry::builtin(),
+        dials,
+        &[],
+        plain_file(dir.path()),
+    )
+    .await;
     let held = bound.expect("binds").workers();
     assert!(Arc::ptr_eq(&held.registration_connector(), &handed));
 
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let dir = tempfile::tempdir().expect("a temp dir");
-    let source = SpecSource::Store(dir.path().to_owned());
-    let bound = bind(config, StageRegistry::builtin(), None, &[], source).await;
+    let bound = bind(
+        config,
+        StageRegistry::builtin(),
+        None,
+        &[],
+        plain_file(dir.path()),
+    )
+    .await;
     let held = bound.expect("binds").workers();
     let connector = held.registration_connector();
     assert!(!Arc::ptr_eq(&connector, &handed));
@@ -854,7 +881,7 @@ async fn a_spec_file_names_the_stages_the_run_is_handed() {
     std::fs::write(&path, document).expect("the file");
     let start = |stages: StageRegistry| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, stages, None, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], path.clone())
     };
 
     let mut stages = StageRegistry::builtin();
@@ -910,7 +937,7 @@ async fn a_spec_file_that_names_a_stage_in_need_of_the_lifecycle_starts() {
         stages
             .scorer("level", move || Box::new(Level(needs)))
             .expect("a free name");
-        bind(config, stages, None, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], path.clone())
     };
     let profile = |score: &str| {
         format!("apiVersion: smg.policy/v1\nprofiles:\n  default:\n    score: [{score}]\n    pick: best\n")
@@ -947,7 +974,7 @@ async fn a_spec_file_that_binds_a_sessions_rule_under_a_pair_starts() {
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
         let stages = StageRegistry::builtin();
-        bind(config, stages, None, &[], SpecSource::File(path.clone()))
+        bind(config, stages, None, &[], path.clone())
     };
     for document in [
         pair.to_string(),
@@ -970,13 +997,7 @@ async fn a_spec_file_starts_under_each_source_of_prefix_affinity() {
         );
         std::fs::write(&path, document).expect("the file");
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(
-            config,
-            StageRegistry::builtin(),
-            None,
-            &[],
-            SpecSource::File(path.clone()),
-        )
+        bind(config, StageRegistry::builtin(), None, &[], path.clone())
     };
     for (affinity, sent) in [
         ("{source: index}", false),
@@ -993,10 +1014,11 @@ async fn a_spec_file_starts_under_each_source_of_prefix_affinity() {
 #[tokio::test]
 async fn a_listener_named_as_told_is_one_the_flags_mount() {
     let dir = tempfile::tempdir().expect("a directory");
-    let store = dir.path().to_str().expect("a path in UTF-8");
+    let file = plain_file(dir.path());
+    let spec_file = file.to_str().expect("a path in UTF-8");
     let start = |flags: &[&str]| {
         let mut args = EPHEMERAL.to_vec();
-        args.extend_from_slice(&["--spec-store", store]);
+        args.extend_from_slice(&["--spec-file", spec_file]);
         args.extend_from_slice(flags);
         let cli = parse(&args);
         let config = cli.config().expect("the flags are in order");
@@ -1006,7 +1028,7 @@ async fn a_listener_named_as_told_is_one_the_flags_mount() {
                 StageRegistry::builtin(),
                 None,
                 &cli.identity_as_told,
-                cli.spec_source().expect("the flags name a store"),
+                cli.spec_file,
             )
             .await
             .map(drop)
@@ -1228,92 +1250,23 @@ fn the_spec_files_help_says_how_yaml_reads() {
 }
 
 #[test]
-fn the_spec_stores_help_says_a_start_runs_the_newest_file_that_runs() {
-    let help = <Cli as clap::CommandFactory>::command()
-        .render_long_help()
-        .to_string();
-    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
-    let rule = "The newest generation on file that runs is applied at the start";
-    assert!(words.contains(rule), "{help}");
-    assert!(
-        !words.contains("one that does not run refuses the start"),
-        "{help}"
-    );
-}
-
-#[test]
-fn the_spec_file_is_a_flag_with_no_default() {
-    assert_eq!(parse(&with_identity(&[])).spec_file, None);
+fn the_spec_file_is_a_required_flag() {
     assert_eq!(
         parse(&with_identity(&[
             "--spec-file",
             "/etc/smg/policy/policy.yaml"
         ]))
         .spec_file,
-        Some(PathBuf::from("/etc/smg/policy/policy.yaml"))
-    );
-}
-
-#[test]
-fn a_start_names_one_spec_source_and_the_parser_refuses_none_and_both() {
-    use clap::error::ErrorKind;
-
-    let dir = PathBuf::from("/var/lib/smg/spec");
-    let stored = parse(&with_identity(&["--spec-store", "/var/lib/smg/spec"]));
-    assert_eq!(stored.spec_source(), Some(SpecSource::Store(dir)));
-    let file = PathBuf::from("/etc/smg/policy/policy.yaml");
-    let filed = parse(&with_identity(&[
-        "--spec-file",
-        "/etc/smg/policy/policy.yaml",
-    ]));
-    assert_eq!(filed.spec_source(), Some(SpecSource::File(file)));
-
-    let mut argv = vec!["smg-grand-central", "--controller-id", "controller-0"];
-    argv.extend(with_identity(&[]));
-    let neither = Cli::try_parse_from(argv.clone()).expect_err("a source is named");
-    argv.extend(["--spec-file", "/a.yaml", "--spec-store", "/b"]);
-    let both = Cli::try_parse_from(argv).expect_err("one source");
-    for (refused, kind) in [
-        (neither, ErrorKind::MissingRequiredArgument),
-        (both, ErrorKind::ArgumentConflict),
-    ] {
-        assert_eq!(refused.kind(), kind);
-        let told = refused.to_string();
-        assert!(
-            told.contains("--spec-file") && told.contains("--spec-store"),
-            "{told}"
-        );
-    }
-}
-
-#[test]
-fn a_command_line_past_the_parser_with_no_spec_source_is_refused() {
-    let mut cli = parse(&[]);
-    cli.spec_store = None;
-    assert_eq!(cli.spec_source(), None);
-    let lines = Logged::default();
-    let writer = lines.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let code = tracing::subscriber::with_default(subscriber, || {
-        super::run_with(cli, StageRegistry::builtin(), None)
-    });
-    assert_eq!(code, ExitCode::FAILURE);
-    let said = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
-    assert!(
-        said.contains("start refused")
-            && said.contains("no spec source is named: a start takes --spec-file or --spec-store"),
-        "{said}"
+        PathBuf::from("/etc/smg/policy/policy.yaml")
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_spec_store_call_that_binds_later_leaves_its_series() {
     let dir = tempfile::tempdir().expect("a directory");
+    let document =
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+    std::fs::write(dir.path().join("00000000000000000001.yaml"), document).expect("the file");
     let holder = SpecStore::open(dir.path().to_owned()).expect("the holder");
     let config = parse(&EPHEMERAL).config().expect("the flags are in order");
     let mut controller = Controller::bind_with(config, StageRegistry::builtin())
@@ -1351,15 +1304,11 @@ async fn a_spec_store_starts_on_its_newest_generation() {
     for name in ["00000000000000000003.yaml", "00000000000000000004.yaml"] {
         std::fs::write(store.join(name), document).expect("the file");
     }
-    let start = |path: PathBuf| {
+    let start = |path: PathBuf| async move {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(
-            config,
-            StageRegistry::builtin(),
-            None,
-            &[],
-            SpecSource::Store(path),
-        )
+        let mut controller = Controller::bind_with(config, StageRegistry::builtin()).await?;
+        controller.spec_store(path).await?;
+        Ok::<_, Error>(controller)
     };
 
     let mut controller = start(store.clone()).await.expect("the store starts");
@@ -1411,12 +1360,18 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
     std::fs::write(store.join("00000000000000000004.yaml"), &differs).expect("the file");
     let file = dir.path().join("spec.yaml");
     std::fs::write(&file, &differs).expect("the file");
-    let start = |source: SpecSource| {
+    let start_store = |path: PathBuf| async move {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, StageRegistry::builtin(), None, &[], source)
+        let mut controller = Controller::bind_with(config, StageRegistry::builtin()).await?;
+        controller.spec_store(path).await?;
+        Ok::<_, Error>(controller)
+    };
+    let start_file = |path: PathBuf| {
+        let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+        bind(config, StageRegistry::builtin(), None, &[], path)
     };
 
-    match start(SpecSource::Store(store.clone())).await {
+    match start_store(store.clone()).await {
         Err(
             refused @ Error::SpecStore {
                 source: StoreRefused::Rejected { generation: 4, .. },
@@ -1429,7 +1384,7 @@ async fn a_document_whose_bindings_differ_on_the_overload_switch_ends_the_start(
         Err(other) => panic!("the store was refused as {other}"),
         Ok(_) => panic!("the store's newest generation does not run"),
     }
-    match start(SpecSource::File(file.clone())).await {
+    match start_file(file.clone()).await {
         Err(
             refused @ Error::SpecFile {
                 source: SpecRejected::Invalid(_),
@@ -1455,16 +1410,11 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let pair = "plan: pd-pair\n    profile:\n      prefill: p\n      decode: q\n";
     let epd = "plan: epd\n    profile:\n      encode: r\n      prefill: p\n      decode: q\n";
     let paired = format!("{head}{long}    {pair}  - {pair}");
-    let start = |source: SpecSource| {
+    let start = |path: PathBuf| {
         let config = parse(&EPHEMERAL).config().expect("the flags are in order");
-        bind(config, StageRegistry::builtin(), None, &[], source)
+        bind(config, StageRegistry::builtin(), None, &[], path)
     };
 
-    let store = dir.path().join("store");
-    std::fs::create_dir(&store).expect("the directory");
-    std::fs::write(store.join("00000000000000000004.yaml"), &paired).expect("the file");
-    let started = start(SpecSource::Store(store)).await;
-    assert!(started.is_ok(), "the store: {:?}", started.err());
     let file = dir.path().join("spec.yaml");
     let rule = "sessions:\n  sticky:\n    inflight_cap: 65535\n";
     let (tenant, band) = (
@@ -1495,7 +1445,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
         format!("{head}{long}    profile: p\n  - profile: q\n"),
     ] {
         std::fs::write(&file, &served).expect("the file");
-        let started = start(SpecSource::File(file.clone())).await;
+        let started = start(file.clone()).await;
         assert!(started.is_ok(), "{served}: {:?}", started.err());
     }
 
@@ -1505,7 +1455,7 @@ async fn a_start_takes_a_plan_of_several_sides_beside_a_match_on_the_request() {
     let unmatched = "  - match:\n      uncached_tokens:\n        max: 1\n    profile: ring\n";
     let refused = format!("{}{unmatched}", keyed.replace("profiles:\n", ring));
     std::fs::write(&file, &refused).expect("the file");
-    match start(SpecSource::File(file.clone())).await {
+    match start(file.clone()).await {
         Err(
             ended @ Error::SpecFile {
                 source: SpecRejected::Invalid(SpecError::NotInBuild { .. }),
@@ -1535,8 +1485,10 @@ async fn a_spec_store_refuses_the_start_beside_a_lease_another_replica_can_take(
     let config = parse(&args).config().expect("the flags are in order");
     assert!(matches!(config.election.lease, LeasePlace::File(_)));
 
-    let source = SpecSource::Store(store.clone());
-    match bind(config, StageRegistry::builtin(), None, &[], source).await {
+    let mut controller = Controller::bind_with(config, StageRegistry::builtin())
+        .await
+        .expect("binds");
+    match controller.spec_store(store.clone()).await {
         Err(refused @ Error::SpecStore {
             source: StoreRefused::BesideASharedLease,
             ..
@@ -1548,7 +1500,7 @@ async fn a_spec_store_refuses_the_start_beside_a_lease_another_replica_can_take(
             )
         ),
         Err(other) => panic!("refused as {other}"),
-        Ok(_) => panic!("a shared lease takes no spec store"),
+        Ok(()) => panic!("a shared lease takes no spec store"),
     }
 }
 
@@ -1565,13 +1517,7 @@ async fn a_spec_file_is_applied_at_the_start_under_a_lease_in_the_process_alone(
         let mut args = EPHEMERAL.to_vec();
         args.extend_from_slice(flags);
         let config = parse(&args).config().expect("the flags are in order");
-        bind(
-            config,
-            StageRegistry::builtin(),
-            None,
-            &[],
-            SpecSource::File(file.clone()),
-        )
+        bind(config, StageRegistry::builtin(), None, &[], file.clone())
     };
 
     let alone = start(&[]).await.expect("the file starts");
@@ -1598,4 +1544,74 @@ async fn a_spec_file_is_applied_at_the_start_under_a_lease_in_the_process_alone(
         Err(other) => panic!("refused as {other}"),
         Ok(_) => panic!("a document that does not run refuses the start"),
     }
+}
+
+#[test]
+fn a_start_with_spec_store_is_refused() {
+    use clap::error::ErrorKind;
+
+    let refused = Cli::try_parse_from([
+        "smg-grand-central",
+        "--controller-id",
+        "controller-0",
+        "--spec-store",
+        "/var/lib/smg/spec",
+    ])
+    .expect_err("--spec-store must be refused");
+    assert_eq!(refused.kind(), ErrorKind::UnknownArgument, "{refused}");
+    assert!(refused.to_string().contains("--spec-store"), "{refused}");
+
+    let missing = Cli::try_parse_from(["smg-grand-central", "--controller-id", "controller-0"])
+        .expect_err("--spec-file is required");
+    assert_eq!(
+        missing.kind(),
+        ErrorKind::MissingRequiredArgument,
+        "{missing}"
+    );
+    let told = missing.to_string();
+    assert!(
+        told.contains("--spec-file") && !told.contains("--spec-store"),
+        "{told}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_spec_store_is_refused_at_bind_with_guidance() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let config = parse(&EPHEMERAL).config().expect("the flags are in order");
+    let mut controller = Controller::bind_with(config, StageRegistry::builtin())
+        .await
+        .expect("the controller binds");
+    for setup in [false, true] {
+        if setup {
+            std::fs::write(dir.path().join("notes.txt"), "not a generation").expect("notes");
+        }
+        match controller.spec_store(dir.path().to_owned()).await {
+            Err(
+                refused @ Error::SpecStore {
+                    source: StoreRefused::Empty,
+                    ..
+                },
+            ) => {
+                let told = refused.to_string();
+                assert!(
+                    told.contains("preload") && told.contains("spec_file"),
+                    "{told}"
+                );
+            }
+            other => panic!("an empty store must be refused with Empty: {other:?}"),
+        }
+        assert!(!controller.shared.generations.bound());
+        assert!(!controller.metrics.spec_bound());
+    }
+    let file = dir.path().join("policy.yaml");
+    std::fs::write(
+        &file,
+        "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    pick: random\n",
+    )
+    .expect("the spec file");
+    controller
+        .spec_file(file)
+        .await
+        .expect("controller remains usable with spec_file after empty store refusal");
 }

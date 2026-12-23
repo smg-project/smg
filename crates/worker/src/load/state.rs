@@ -98,7 +98,9 @@ impl LoadOutcome {
         load: Arc<WorkerLoadResponse>,
         placeholder_observe: &[(i32, Instant)],
     ) -> Self {
-        let sampled_at = load.sampled_at.unwrap_or_else(Instant::now);
+        let sampled_at = load
+            .sampled_at
+            .unwrap_or_else(|| tokio::time::Instant::now().into_std());
         Self::Report(
             Reading::with_observe(load, sampled_at, SampleState::Live, placeholder_observe),
             ReadBaselines::default(),
@@ -130,7 +132,7 @@ impl LoadOutcome {
     pub(super) fn retired(mut self) -> Self {
         if let Self::Report(sample, _) = &mut self {
             sample.replayed = false;
-            sample.retain(Some(Instant::now()));
+            sample.retain(Some(tokio::time::Instant::now().into_std()));
         }
         self
     }
@@ -1002,6 +1004,14 @@ pub struct LoadCursor {
     sequence: u64,
 }
 
+impl LoadCursor {
+    /// Whether `self` is strictly later than `other` on the same non-zero publisher stream.
+    #[inline]
+    pub fn is_after(self, other: Self) -> bool {
+        self.stream != 0 && self.stream == other.stream && self.sequence > other.sequence
+    }
+}
+
 #[derive(Clone, Default)]
 enum ChangedKeys {
     #[default]
@@ -1434,6 +1444,15 @@ impl LoadSnapshot {
             .map(LoadEntry::update)
     }
 
+    /// The latest publication number for `worker`'s registration filed at `url`, withdrawals
+    /// included; `None` when the snapshot holds nothing from that registration at `url`.
+    pub fn publication_at(&self, url: &str, worker: &dyn Worker) -> Option<u64> {
+        self.entries
+            .get(url)
+            .filter(|entry| entry.matches_worker(worker))
+            .map(|entry| entry.publication)
+    }
+
     #[cfg(test)]
     pub(crate) fn contains(&self, url: &str) -> bool {
         self.get(url).is_some()
@@ -1542,7 +1561,7 @@ impl LoadSnapshot {
         loads: Vec<(String, WorkerLoadResponse)>,
         source: impl Fn(&str) -> Option<Arc<dyn Worker>>,
     ) -> Arc<Self> {
-        let published_at = Instant::now();
+        let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
@@ -1615,7 +1634,7 @@ impl TestFeed {
     /// Publish `loads` as the current snapshot; a report without a sample instant is sampled now.
     pub fn publish(&self, loads: &HashMap<String, WorkerLoadResponse>) {
         let previous = self.0.borrow().clone();
-        let published_at = Instant::now();
+        let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
@@ -1653,7 +1672,7 @@ impl TestFeed {
         joined: &[&str],
     ) {
         let previous = self.0.borrow().clone();
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let idle = Arc::new(WorkerLoadResponse {
             dp_rank_count: 1,
@@ -1713,7 +1732,7 @@ impl TestFeed {
             .inspect(|w| w.enable_load_timeline())
             .map(|w| (w.url(), w))
             .collect();
-        let published_at = Instant::now();
+        let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut placeholder_waiting = 0usize;
         let mut counts = DecodeCounts::default();
@@ -1896,7 +1915,7 @@ impl<G: Generation> LoadState<G> {
         touched: &mut Vec<Arc<str>>,
         changed: &mut ChangedBuilder,
     ) -> usize {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut skipped = 0;
         for (worker, outcome) in outcomes {
@@ -5951,6 +5970,92 @@ mod tests {
     }
 
     #[test]
+    fn publication_at_tracks_registration_and_withdrawals_without_reading_url() {
+        use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+        use crate::test_support::{panicking_reads, PANIC_URL};
+
+        let url = "http://pub-at-w0:8080";
+        let (registry, state) = setup();
+        let mask = Arc::new(AtomicU8::new(0));
+        let first = panicking_reads(ready_worker(url, "m"), Arc::clone(&mask));
+        let id = registry.register(Arc::clone(&first)).expect("registered");
+
+        start_idle(&state, &first);
+        let snap_start = state.snapshot();
+        state.publish(vec![(Arc::clone(&first), load(7))]);
+        let snap_report = state.snapshot();
+        state.publish(vec![(Arc::clone(&first), Failed)]);
+        let snap_failed = state.snapshot();
+        state.publish(vec![(Arc::clone(&first), Empty)]);
+        let snap_withdrawn = state.snapshot();
+
+        mask.store(PANIC_URL, SeqCst);
+        let p_start = snap_start
+            .publication_at(url, first.as_ref())
+            .expect("starting publication");
+        let p_report = snap_report
+            .publication_at(url, first.as_ref())
+            .expect("report publication");
+        let p_failed = snap_failed
+            .publication_at(url, first.as_ref())
+            .expect("retained publication");
+        let p_withdrawn = snap_withdrawn
+            .publication_at(url, first.as_ref())
+            .expect("withdrawal publication");
+        assert!(p_start < p_report);
+        assert_eq!(p_failed, p_report);
+        assert!(p_report < p_withdrawn);
+        assert_eq!(
+            snap_report.publication_at("http://other:8080", first.as_ref()),
+            None
+        );
+
+        mask.store(0, SeqCst);
+        let next = ready_worker(url, "m");
+        assert!(registry.replace(&id, Arc::clone(&next)));
+        state.enqueue_eviction(Arc::clone(&first));
+        state.publish(vec![(Arc::clone(&next), load(2))]);
+        let snap_next = state.snapshot();
+
+        mask.store(PANIC_URL, SeqCst);
+        assert_eq!(snap_next.publication_at(url, first.as_ref()), None);
+        let p_next = snap_next
+            .publication_at(url, next.as_ref())
+            .expect("successor publication");
+        assert!(p_withdrawn < p_next);
+    }
+
+    #[test]
+    fn load_cursor_is_after_orders_same_nonzero_stream_only() {
+        let a1 = LoadCursor {
+            stream: 1,
+            sequence: 1,
+        };
+        let a2 = LoadCursor {
+            stream: 1,
+            sequence: 2,
+        };
+        let b3 = LoadCursor {
+            stream: 2,
+            sequence: 3,
+        };
+        let zero1 = LoadCursor {
+            stream: 0,
+            sequence: 1,
+        };
+        let zero2 = LoadCursor {
+            stream: 0,
+            sequence: 2,
+        };
+        assert!(a2.is_after(a1));
+        assert!(!a1.is_after(a2));
+        assert!(!a1.is_after(a1));
+        assert!(!b3.is_after(a2));
+        assert!(!zero2.is_after(zero1));
+    }
+
+    #[test]
     fn retained_state_uses_receipt_freshness_when_burst_anchor_exceeds_kept_life() {
         let now = Instant::now();
         let old_anchor = now
@@ -6237,5 +6342,93 @@ mod tests {
             Some([Some(t_burst_fresh)].as_slice()),
             "same-burst follow-up must publish the second report's freshness"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kept_report_expires_under_paused_clock() {
+        let (registry, state) = setup();
+        let worker = ready_worker("http://w1:8080", "m");
+        registry.register(Arc::clone(&worker)).expect("registered");
+        time::advance(std::time::Duration::from_secs(10)).await;
+        let expected_sampled = time::Instant::now().into_std();
+        let mut busy = one_rank_load_reqs_only(1, 0.5, 10.0);
+        busy.loads[0].num_running_reqs = 1;
+        state.publish(vec![(
+            Arc::clone(&worker),
+            LoadOutcome::report(Arc::new(busy)),
+        )]);
+        assert_eq!(
+            state.snapshot().report_for(&worker).expect("live").1,
+            expected_sampled
+        );
+        time::advance(KEPT_REPORT_LIFE).await;
+        state.publish(vec![(Arc::clone(&worker), Failed)]);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
+
+        let mut retired = one_rank_load_reqs_only(1, 0.5, 10.0);
+        retired.loads[0].num_running_reqs = 1;
+        retired.sampled_at = Some(time::Instant::now().into_std());
+        time::advance(KEPT_REPORT_LIFE).await;
+        let outcome = LoadOutcome::report(Arc::new(retired)).retired();
+        state.publish(vec![(Arc::clone(&worker), outcome)]);
+        assert!(state.snapshot().scored_for(worker.as_ref()).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_feed_and_test_snapshots_follow_paused_tokio_clock() {
+        let mut rx = None;
+        let feed = TestFeed::attached_to(|attached| rx = attached);
+        let rx = rx.expect("attached receiver");
+
+        let w1 = ready_worker("http://w1:8080", "m");
+        let w2 = ready_worker("http://w2:8080", "m");
+        adjust_load(&w1, 3);
+        time::advance(std::time::Duration::from_secs(10)).await;
+        let t1 = time::Instant::now().into_std();
+
+        let mut busy = one_rank_load_reqs_only(1, 0.5, 10.0);
+        busy.loads[0].num_running_reqs = 3;
+        let mut loads = HashMap::new();
+        loads.insert(w1.url().to_string(), busy.clone());
+
+        feed.publish_with_workers(&[Arc::clone(&w1)], &loads);
+        let snap = rx.borrow().clone();
+        let (_, sampled_at, local_at_sample) =
+            snap.report_for_worker(&w1).expect("live report for w1");
+        assert_eq!(local_at_sample, Some(3));
+        assert_eq!(sampled_at, t1);
+
+        time::advance(std::time::Duration::from_secs(5)).await;
+        let t2 = time::Instant::now().into_std();
+        feed.publish_with_starting(&loads, &[w1.url(), w2.url()]);
+        let snap = rx.borrow().clone();
+        let s1 = snap.sample_for(&w1).expect("reported w1");
+        assert!(!s1.starting);
+        assert_eq!(s1.sampled_at, t2);
+        assert_eq!(s1.load.loads[0].num_running_reqs, 3);
+        let s2 = snap.sample_for(&w2).expect("starting w2");
+        assert!(s2.starting);
+        assert_eq!(s2.sampled_at, t2);
+
+        time::advance(std::time::Duration::from_secs(5)).await;
+        let t3 = time::Instant::now().into_std();
+        let with_sources = LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (w1.url().to_string(), busy.clone()),
+                (w2.url().to_string(), busy.clone()),
+                ("http://w3:8080".to_string(), busy),
+            ],
+            |url| (url == w1.url()).then(|| Arc::clone(&w1)),
+        );
+        assert_eq!(with_sources.report_for(&w1).expect("w1").1, t3);
+        assert_eq!(with_sources.report(w2.url()).expect("w2").1, t3);
+        assert_eq!(with_sources.counts.unmeasured, 2);
+
+        time::advance(std::time::Duration::from_secs(5)).await;
+        let t4 = time::Instant::now().into_std();
+        feed.publish(&loads);
+        let snap = rx.borrow().clone();
+        assert_eq!(snap.report(w1.url()).expect("published w1").1, t4);
+        assert_eq!(snap.counts.unmeasured, 1);
     }
 }

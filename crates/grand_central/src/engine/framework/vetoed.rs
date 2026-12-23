@@ -354,7 +354,8 @@ pub(super) fn emptied(
         places::rows(candidates, cx)
             .any(|row| doubted_alone(row.health) && !held.contains(row.position))
     };
-    if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
+    if set.vetoed != AllVetoed::Unasked && (veto_ran(profile, Healthy.name(), ended) || set.healthy)
+    {
         let own = own();
         // Every held row must be a row of the mask; a host that fills the constraints owes it.
         debug_assert!(
@@ -582,6 +583,7 @@ pub(super) struct Half<'a> {
     rows: &'a [Candidate],
     cx: &'a Constraints<'a>,
     placed: bool,
+    healthy: bool,
     limit_aside: bool,
 }
 
@@ -600,6 +602,7 @@ impl<'a> Half<'a> {
             rows,
             cx,
             placed: false,
+            healthy: false,
             limit_aside: false,
         }
     }
@@ -608,8 +611,19 @@ impl<'a> Half<'a> {
         Self { placed, ..self }
     }
 
+    pub(super) const fn with_healthy(self, healthy: bool) -> Self {
+        Self { healthy, ..self }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keeps_healthy(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
+        Healthy.keep(self.facts, row, cx)
+    }
+
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        self.hard().all(|f| f.keep(self.facts, row, cx))
+        (!self.healthy || self.keeps_healthy(row, cx))
+            && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> + '_ {
@@ -679,7 +693,11 @@ impl<'a> Half<'a> {
         };
         let pass = lifted_cx(self.cx, true, false);
         let judged = self.limit_aside();
-        let refused = |row| judged.hard().find(|f| !f.keep(self.facts, row, &pass));
+        let refused = |row| {
+            (self.healthy && !Healthy.keep(self.facts, row, &pass))
+                .then_some(&Healthy as &dyn Filter)
+                .or_else(|| judged.hard().find(|f| !f.keep(self.facts, row, &pass)))
+        };
         row.and_then(refused)
             .map_or(PARTNERED, |stage| stage.name())
     }
@@ -691,6 +709,12 @@ impl<'a> Half<'a> {
         buf.open(self.rows.len(), self.cx);
         if buf.is_empty() {
             return None;
+        }
+        if self.healthy {
+            buf.retain_by(&Healthy, self.facts, self.rows, self.cx);
+            if buf.is_empty() {
+                return Some(Healthy.name());
+            }
         }
         let aside = self.limit_aside();
         for hard in aside.hard() {
