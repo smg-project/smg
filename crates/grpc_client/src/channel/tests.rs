@@ -5384,6 +5384,664 @@ async fn stale_sibling_mismatch_while_live_slot_empty_cannot_cache_shared() {
     accept_task.abort();
 }
 
+#[tokio::test]
+async fn concurrent_primary_probes_serialize_and_cannot_let_older_identity_abort_newer_sibling() {
+    use std::sync::PoisonError;
+
+    use tokio::sync::{oneshot, Notify};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let primary_probes = Arc::new(AtomicUsize::new(0));
+    let (probe1_arrived_tx, probe1_arrived_rx) = oneshot::channel::<()>();
+    let (probe1_release_tx, probe1_release_rx) = oneshot::channel::<()>();
+    let (probe2_arrived_tx, probe2_arrived_rx) = oneshot::channel::<()>();
+    let probe2_notify = Arc::new(Notify::new());
+    let p1_gate = Arc::new(Mutex::new(Some((probe1_arrived_tx, probe1_release_rx))));
+    let p2_tx = Arc::new(Mutex::new(Some(probe2_arrived_tx)));
+
+    let probes_srv = Arc::clone(&primary_probes);
+    let p1_gate_srv = Arc::clone(&p1_gate);
+    let p2_tx_srv = Arc::clone(&p2_tx);
+    let p2_notify_srv = Arc::clone(&probe2_notify);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server for concurrent primary probes on unprobed primary"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let probes = Arc::clone(&probes_srv);
+            let p1 = Arc::clone(&p1_gate_srv);
+            let p2 = Arc::clone(&p2_tx_srv);
+            let p2n = Arc::clone(&p2_notify_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    let path = req.uri().path();
+                    if conn_idx == 1 && path == "/grpc.health.v1.Health/Check" {
+                        let n = probes.fetch_add(1, Ordering::AcqRel) + 1;
+                        if n == 1 {
+                            if let Some((arrived_tx, release_rx)) =
+                                p1.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                let _ = arrived_tx.send(());
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "hold first primary probe until released"
+                                )]
+                                tokio::spawn(async move {
+                                    let _ = release_rx.await;
+                                    let reply = http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                                        .header("grpc-status", "0")
+                                        .body(())
+                                        .expect("response");
+                                    let _ = respond.send_response(reply, true);
+                                });
+                                continue;
+                            }
+                        }
+                        if n == 2 {
+                            p2n.notify_waiters();
+                            if let Some(tx) =
+                                p2.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                let _ = tx.send(());
+                            }
+                        }
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header(super::INSTANCE_ID_METADATA_KEY, "pod-b")
+                            .header("grpc-status", "0")
+                            .body(())
+                            .expect("response");
+                        let _ = respond.send_response(reply, true);
+                        continue;
+                    }
+                    if conn_idx == 1 {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "0")
+                            .body(())
+                            .expect("response");
+                        let _ = respond.send_response(reply, true);
+                        continue;
+                    }
+                    let notified = p2n.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let seen = probes.load(Ordering::Acquire);
+                    let id = if seen < 2 {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                        "pod-a"
+                    } else if conn_idx == 3 && seen == 2 {
+                        "pod-a"
+                    } else {
+                        "pod-b"
+                    };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects unprobed on conn 1");
+    assert!(primary.shared.peer().id == super::PeerId::Unprobed);
+
+    let ch_a = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test loads-only primary probe")]
+    let task_a = tokio::spawn(async move { ch_a.kv_channel(Some(false), None).await });
+    tokio::time::timeout(Duration::from_secs(5), probe1_arrived_rx)
+        .await
+        .expect("probe 1 arrives")
+        .expect("probe 1 signal");
+
+    let ch_b = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test concurrent prepare probe")]
+    let task_b = tokio::spawn(async move { ch_b.prepare_sibling().await });
+    let probe2_overlapped = tokio::time::timeout(Duration::from_millis(150), probe2_arrived_rx)
+        .await
+        .is_ok();
+    let pod_b_sib_end = if probe2_overlapped {
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while primary.shared.peer().mode != super::SiblingMode::Verified {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        primary
+            .shared
+            .peer()
+            .sibling
+            .as_ref()
+            .and_then(|s| s.live())
+            .map(|c| c.end)
+    } else {
+        None
+    };
+
+    let _ = probe1_release_tx.send(());
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(task_a, task_b)
+    })
+    .await
+    .expect("both tasks finish");
+    let res_a = res_a.expect("task_a joins");
+    let res_b = res_b.expect("task_b joins");
+
+    if let Some(end) = pod_b_sib_end {
+        assert!(
+            !end.closed.load(Ordering::Acquire),
+            "older pod-a primary probe must not abort newer pod-b verified sibling"
+        );
+    }
+    assert!(
+        primary.shared.peer().id == super::PeerId::Known(http::HeaderValue::from_static("pod-b")),
+        "older pod-a primary probe must not overwrite newer pod-b identity"
+    );
+    assert!(
+        res_a.is_err(),
+        "loads-only caller with older pod-a probe must not verify pod-a over newer pod-b"
+    );
+    assert!(
+        !probe2_overlapped,
+        "concurrent primary probes on the same connection must serialize through identity commit"
+    );
+    assert_eq!(
+        res_b
+            .expect_err("newer pod-b probe after pod-a commit must report OutOfRange")
+            .code(),
+        tonic::Code::OutOfRange
+    );
+
+    let prep = primary
+        .prepare_sibling()
+        .await
+        .expect("subsequent prepare verifies pod-b sibling");
+    assert!(prep.is_isolated());
+    {
+        let g = primary.shared.peer();
+        assert!(g.mode == super::SiblingMode::Verified);
+        assert!(g.id == super::PeerId::Known(http::HeaderValue::from_static("pod-b")));
+    }
+
+    accept_task.abort();
+}
+
+async fn assert_transient_primary_health_fault_preserves_draining_siblings(
+    faults: &[(u8, tonic::Code)],
+) {
+    use std::{
+        sync::{atomic::AtomicU8, PoisonError},
+        task::Waker,
+    };
+
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let primary_fault = Arc::new(AtomicU8::new(0));
+    let (s1_next_tx, s1_next_rx) = oneshot::channel::<()>();
+    let (s1_hold_tx, s1_hold_rx) = oneshot::channel::<()>();
+    let (s2_next_tx, s2_next_rx) = oneshot::channel::<()>();
+    let (s2_hold_tx, s2_hold_rx) = oneshot::channel::<()>();
+    let s1_gates = Arc::new(Mutex::new(Some((s1_next_rx, s1_hold_rx))));
+    let s2_gates = Arc::new(Mutex::new(Some((s2_next_rx, s2_hold_rx))));
+
+    let fault_srv = Arc::clone(&primary_fault);
+    let s1_srv = Arc::clone(&s1_gates);
+    let s2_srv = Arc::clone(&s2_gates);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server injecting transient primary health failures after sibling GOAWAY"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let fault = Arc::clone(&fault_srv);
+            let s1 = Arc::clone(&s1_srv);
+            let s2 = Arc::clone(&s2_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    let path = req.uri().path();
+                    if conn_idx == 2 && path == "/s/SubscribeKvEvents" {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("stream1 headers");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(b"pod-a-batch-1"), false);
+                            h2.graceful_shutdown();
+                            if let Some((next_rx, hold_rx)) =
+                                s1.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "hold draining conn 2 KV stream open"
+                                )]
+                                tokio::spawn(async move {
+                                    if next_rx.await.is_ok() {
+                                        let _ = send
+                                            .send_data(Bytes::from_static(b"pod-a-batch-2"), false);
+                                    }
+                                    let _ = hold_rx.await;
+                                    drop(send);
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    if conn_idx == 3 && path == "/s/SubscribeLoads" {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("stream2 headers");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(b"pod-a-loads-1"), false);
+                            h2.graceful_shutdown();
+                            if let Some((next_rx, hold_rx)) =
+                                s2.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "hold draining conn 3 loads stream open"
+                                )]
+                                tokio::spawn(async move {
+                                    if next_rx.await.is_ok() {
+                                        let _ = send
+                                            .send_data(Bytes::from_static(b"pod-a-loads-2"), false);
+                                    }
+                                    let _ = hold_rx.await;
+                                    drop(send);
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    if conn_idx == 1 && path == "/grpc.health.v1.Health/Check" {
+                        match fault.load(Ordering::Acquire) {
+                            1 => {
+                                let reply = http::Response::builder()
+                                    .status(503)
+                                    .body(())
+                                    .expect("503 response");
+                                let _ = respond.send_response(reply, true);
+                                continue;
+                            }
+                            2 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "14")
+                                    .body(())
+                                    .expect("unavailable response");
+                                let _ = respond.send_response(reply, true);
+                                continue;
+                            }
+                            3 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(())
+                                    .expect("headers response");
+                                if let Ok(mut send) = respond.send_response(reply, false) {
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers.insert(
+                                        "grpc-status",
+                                        http::HeaderValue::from_static("14"),
+                                    );
+                                    let _ = send.send_trailers(trailers);
+                                }
+                                continue;
+                            }
+                            4 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "4")
+                                    .body(())
+                                    .expect("deadline response");
+                                let _ = respond.send_response(reply, true);
+                                continue;
+                            }
+                            5 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "13")
+                                    .body(())
+                                    .expect("internal response");
+                                let _ = respond.send_response(reply, true);
+                                continue;
+                            }
+                            6 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "8")
+                                    .body(())
+                                    .expect("exhausted response");
+                                let _ = respond.send_response(reply, true);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+                let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects on conn 1");
+
+    let prep1 = primary
+        .prepare_sibling()
+        .await
+        .expect("prepare isolated sibling conn 2");
+    assert!(prep1.is_isolated());
+    let (mut sib1_ch, _) = primary
+        .kv_channel(Some(true), Some(prep1))
+        .await
+        .expect("select verified sibling conn 2");
+    let conn2_end = sib1_ch.shared.live().expect("conn 2 live").end;
+    let resp1 = call(
+        &mut sib1_ch,
+        request("/s/SubscribeKvEvents", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("KV stream opens on conn 2");
+    let mut body1 = resp1.into_body();
+    let frame1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("frame 1 arrives")
+    .expect("frame 1 present")
+    .expect("frame 1 ok");
+    assert_eq!(
+        frame1.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-batch-1"))
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dead = sib1_ch.shared.live().is_some_and(|mut c| {
+                let mut cx = Context::from_waker(Waker::noop());
+                matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))
+            });
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed GOAWAY on conn 2");
+
+    let (mut sib2_ch, _) = primary
+        .kv_channel(Some(false), None)
+        .await
+        .expect("loads-only reprobe parks conn 2 in draining and verifies conn 3");
+    let conn3_end = sib2_ch.shared.live().expect("conn 3 live").end;
+    assert_eq!(primary.shared.peer().draining.len(), 1);
+    let resp2 = call(
+        &mut sib2_ch,
+        request("/s/SubscribeLoads", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("loads stream opens on conn 3");
+    let mut body2 = resp2.into_body();
+    let loads1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body2).poll_frame(cx)),
+    )
+    .await
+    .expect("loads frame 1 arrives")
+    .expect("loads frame 1 present")
+    .expect("loads frame 1 ok");
+    assert_eq!(
+        loads1.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-loads-1"))
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dead = sib2_ch.shared.live().is_some_and(|mut c| {
+                let mut cx = Context::from_waker(Waker::noop());
+                matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))
+            });
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed GOAWAY on conn 3");
+
+    let gen_before = primary.shared.peer().gen;
+    for &(fault_mode, expected_code) in faults {
+        primary_fault.store(fault_mode, Ordering::Release);
+        let loads_err = primary.kv_channel(Some(false), None).await.err().expect(
+            "transient primary health failure must propagate Err instead of PeerId::Missing",
+        );
+        assert_eq!(loads_err.code(), expected_code);
+        let prep_err = primary
+            .prepare_sibling()
+            .await
+            .expect_err("transient primary health failure must propagate Err from prepare_sibling");
+        assert_eq!(prep_err.code(), expected_code);
+        {
+            let g = primary.shared.peer();
+            assert!(
+                g.id == super::PeerId::Known(http::HeaderValue::from_static("pod-a")),
+                "transient fault {fault_mode} must not overwrite known primary identity"
+            );
+            assert_eq!(g.gen, gen_before);
+            assert_eq!(
+                g.moved, 0,
+                "transient fault {fault_mode} must not arm resync"
+            );
+            assert_eq!(g.draining.len(), 1);
+            assert!(g.mode == super::SiblingMode::Verified);
+        }
+        assert!(
+            !conn2_end.closed.load(Ordering::Acquire),
+            "transient fault {fault_mode} must not abort draining conn 2"
+        );
+        assert!(
+            !conn3_end.closed.load(Ordering::Acquire),
+            "transient fault {fault_mode} must not abort GOAWAY conn 3"
+        );
+    }
+
+    primary_fault.store(0, Ordering::Release);
+    let recovered = primary
+        .prepare_sibling()
+        .await
+        .expect("healthy primary after transient fault must isolate without false OutOfRange");
+    assert!(recovered.is_isolated());
+
+    let _ = s1_next_tx.send(());
+    let frame2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("draining conn 2 frame 2 arrives")
+    .expect("frame 2 present")
+    .expect("frame 2 ok");
+    assert_eq!(
+        frame2.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-batch-2"))
+    );
+
+    let _ = s2_next_tx.send(());
+    let loads2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body2).poll_frame(cx)),
+    )
+    .await
+    .expect("draining conn 3 frame 2 arrives")
+    .expect("loads frame 2 present")
+    .expect("loads frame 2 ok");
+    assert_eq!(
+        loads2.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-loads-2"))
+    );
+
+    drop((s1_hold_tx, s2_hold_tx));
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn transient_primary_http_503_preserves_draining_siblings_and_identity() {
+    assert_transient_primary_health_fault_preserves_draining_siblings(&[(
+        1,
+        tonic::Code::Unavailable,
+    )])
+    .await;
+}
+
+#[tokio::test]
+async fn transient_primary_grpc_unavailable_preserves_draining_siblings_and_identity() {
+    assert_transient_primary_health_fault_preserves_draining_siblings(&[
+        (2, tonic::Code::Unavailable),
+        (3, tonic::Code::Unavailable),
+        (4, tonic::Code::DeadlineExceeded),
+        (5, tonic::Code::Internal),
+        (6, tonic::Code::ResourceExhausted),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn idless_ok_and_unimplemented_health_probe_preserve_shared_fallback() {
+    for mode in [0u8, 1, 2] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test server for ID-less OK and UNIMPLEMENTED health fallback"
+        )]
+        let accept_task = tokio::spawn(async move {
+            while let Ok((io, _)) = listener.accept().await {
+                #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+                tokio::spawn(async move {
+                    let Ok(mut h2) = h2::server::handshake(io).await else {
+                        return;
+                    };
+                    while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                        match mode {
+                            0 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "0")
+                                    .body(())
+                                    .expect("ok trailers-only");
+                                let _ = respond.send_response(reply, true);
+                            }
+                            1 => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .body(())
+                                    .expect("ok unary headers");
+                                if let Ok(mut send) = respond.send_response(reply, false) {
+                                    let _ =
+                                        send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false);
+                                    let mut trailers = http::HeaderMap::new();
+                                    trailers
+                                        .insert("grpc-status", http::HeaderValue::from_static("0"));
+                                    let _ = send.send_trailers(trailers);
+                                }
+                            }
+                            _ => {
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "12")
+                                    .body(())
+                                    .expect("unimplemented");
+                                let _ = respond.send_response(reply, true);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+        let primary =
+            Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+                .expect("channel");
+        let prep = primary
+            .prepare_sibling()
+            .await
+            .expect("ID-less OK / UNIMPLEMENTED probe must fall back cleanly to shared primary");
+        assert!(
+            !prep.is_isolated(),
+            "mode {mode} must stay on shared primary"
+        );
+        assert!(
+            !prep.use_sibling(),
+            "mode {mode} must stay on shared primary"
+        );
+        {
+            let g = primary.shared.peer();
+            assert!(g.mode == super::SiblingMode::Shared);
+            assert!(g.id == super::PeerId::Missing);
+        }
+        accept_task.abort();
+    }
+}
+
 struct StalledWriteIo {
     dropped: Arc<AtomicBool>,
 }

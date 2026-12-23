@@ -66,7 +66,7 @@ use tonic::{
         http::{
             header::{HeaderName, HeaderValue, AUTHORIZATION, USER_AGENT},
             uri::{Authority, Uri},
-            HeaderMap, Request, Response, Version,
+            HeaderMap, Request, Response, StatusCode, Version,
         },
         Body as _, Bytes, Service,
     },
@@ -678,6 +678,7 @@ impl Channel {
         peer_of(&self.shared.origin)
     }
     async fn probe_id(&self) -> (Result<Option<HeaderValue>, tonic::Status>, Option<Arc<End>>) {
+        const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
         let b = tonic::body::Body::new(http_body_util::Full::new(Bytes::from_static(&[0; 5])));
         let req = match Request::post("/grpc.health.v1.Health/Check")
             .header("content-type", "application/grpc")
@@ -688,26 +689,68 @@ impl Channel {
         };
         PROBE_END
             .scope(Mutex::new(None), async {
-                let res = tokio::time::timeout(self.shared.connect_timeout, self.clone().call(req))
-                    .await
-                    .map_err(|_| tonic::Status::deadline_exceeded("identity probe timed out"))
-                    .and_then(|r| r.map_err(tonic::Status::from_error))
-                    .map(|r| {
-                        r.headers()
-                            .get(INSTANCE_ID_METADATA_KEY)
-                            .filter(|v| !v.is_empty())
-                            .cloned()
-                    });
+                let res = tokio::time::timeout(self.shared.connect_timeout, async {
+                    let resp = self
+                        .clone()
+                        .call(req)
+                        .await
+                        .map_err(tonic::Status::from_error)?;
+                    if resp.status() != StatusCode::OK {
+                        return Err(http_probe_status(resp.status()));
+                    }
+                    let id = resp
+                        .headers()
+                        .get(INSTANCE_ID_METADATA_KEY)
+                        .filter(|v| !v.is_empty())
+                        .cloned();
+                    let code = if let Some(v) = resp.headers().get(&GRPC_STATUS) {
+                        Some(Code::from_bytes(v.as_bytes()))
+                    } else if resp.body().is_end_stream() {
+                        None
+                    } else {
+                        let mut body = resp.into_body();
+                        let mut code = None;
+                        let mut data_bytes = 0usize;
+                        while let Some(frame) =
+                            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
+                        {
+                            let frame = frame.map_err(tonic::Status::from_error)?;
+                            if let Some(data) = frame.data_ref() {
+                                data_bytes = data_bytes.saturating_add(data.len());
+                                if data_bytes > MAX_PROBE_BODY_BYTES {
+                                    return Err(tonic::Status::internal(
+                                        "identity probe response body too large",
+                                    ));
+                                }
+                            } else if let Some(trailers) = frame.trailers_ref() {
+                                if let Some(v) = trailers.get(&GRPC_STATUS) {
+                                    code = Some(Code::from_bytes(v.as_bytes()));
+                                }
+                            }
+                        }
+                        code
+                    };
+                    match code {
+                        Some(Code::Ok) => Ok(id),
+                        Some(Code::Unimplemented | Code::NotFound) => Ok(None),
+                        Some(c) => Err(grpc_probe_status(c)),
+                        None => Err(tonic::Status::unknown("identity probe missing grpc-status")),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Err(tonic::Status::deadline_exceeded("identity probe timed out"))
+                });
                 let used =
                     PROBE_END.with(|s| s.lock().unwrap_or_else(PoisonError::into_inner).take());
                 (res, used)
             })
             .await
     }
-    /// Probes `smg-instance-id` -> `Verified`/`Shared` until primary redials; transient sibling
-    /// probe errors fall back to primary while keeping `Unverified` retryable. `prep` binds a
-    /// caller's preparation verdict and probed primary generation; `moved` emits one-shot
-    /// `OutOfRange` per caller bit (`RESYNC_PREPARE` / `RESYNC_EVENTS`).
+    /// Probes `smg-instance-id` -> `Verified`/`Shared` until the primary redials or its instance
+    /// id changes; transient sibling probe errors fall back to primary while keeping `Unverified`
+    /// retryable. `prep` binds a caller's preparation verdict and probed primary generation;
+    /// `moved` emits one-shot `OutOfRange` per caller bit (`RESYNC_PREPARE` / `RESYNC_EVENTS`).
     pub(crate) async fn kv_channel(
         &self,
         ev_sub: Option<bool>,
@@ -755,24 +798,50 @@ impl Channel {
             if s.take_moved(bit) {
                 return Err(tonic::Status::out_of_range("KV peer changed"));
             }
-            let (id_res, prim_end) = self.probe_id().await;
-            let id_p = id_res?;
-            ok =
-                s.is_same_live(&p.end) && prim_end.as_ref().is_some_and(|e| Arc::ptr_eq(e, &p.end));
-            if ok {
-                let pid = id_p.clone().map_or(PeerId::Missing, PeerId::Known);
-                if let Some(next_gen) = s.note_peer(peer, pid, gen) {
-                    gen = next_gen;
-                } else {
-                    ok = false;
+            let _probe_guard = p.end.probe_lock.lock().await;
+            let skip_probe = {
+                let mut g = s.peer();
+                if g.moved & bit != 0 {
+                    g.moved &= !bit;
+                    return Err(tonic::Status::out_of_range("KV peer changed"));
                 }
-            }
-            if s.take_moved(bit) {
-                return Err(tonic::Status::out_of_range("KV peer changed"));
-            }
-            if ok && !want_shared {
-                if let Some(verified) = self.verify_sibling(&p.end, gen, peer, id_p).await {
-                    shared = verified;
+                if !s.is_same_live(&p.end) || g.gen != gen {
+                    return Err(tonic::Status::unavailable(
+                        "KV primary changed; re-verifying",
+                    ));
+                }
+                if let (Verified, true, Some(sib)) = (
+                    g.mode,
+                    !want_shared && (!want_sib || prep_same_gen),
+                    g.sibling.clone().filter(|x| sib_live(x)),
+                ) {
+                    shared = sib;
+                    true
+                } else {
+                    g.mode == ModeShared || (want_shared && (prep_same_gen || g.mode == Verified))
+                }
+            };
+            if !skip_probe {
+                let (id_res, prim_end) = self.probe_id().await;
+                let id_p = id_res?;
+                ok = s.is_same_live(&p.end)
+                    && prim_end.as_ref().is_some_and(|e| Arc::ptr_eq(e, &p.end));
+                if ok {
+                    let pid = id_p.clone().map_or(PeerId::Missing, PeerId::Known);
+                    if let Some(next_gen) = s.note_peer(peer, pid, gen) {
+                        gen = next_gen;
+                    } else {
+                        ok = false;
+                    }
+                }
+                drop(_probe_guard);
+                if s.take_moved(bit) {
+                    return Err(tonic::Status::out_of_range("KV peer changed"));
+                }
+                if ok && !want_shared {
+                    if let Some(verified) = self.verify_sibling(&p.end, gen, peer, id_p).await {
+                        shared = verified;
+                    }
                 }
             }
         }
@@ -854,6 +923,26 @@ impl Channel {
         let isolated = self.shared.transport_hook.is_some() && use_sibling;
         Ok(KvChannelPrep::for_transport(isolated, use_sibling, gen))
     }
+}
+
+fn http_probe_status(status: StatusCode) -> tonic::Status {
+    let code = match status.as_u16() {
+        400 => Code::Internal,
+        401 => Code::Unauthenticated,
+        403 => Code::PermissionDenied,
+        429 | 502 | 503 | 504 => Code::Unavailable,
+        _ => Code::Unknown,
+    };
+    tonic::Status::new(code, format!("identity probe HTTP {}", status.as_u16()))
+}
+
+fn grpc_probe_status(code: Code) -> tonic::Status {
+    let code = if code == Code::OutOfRange {
+        Code::Unavailable
+    } else {
+        code
+    };
+    tonic::Status::new(code, format!("identity probe gRPC status {code:?}"))
 }
 
 /// `endpoint` as the origin of a channel's calls: an `http://` or `https://` URI with

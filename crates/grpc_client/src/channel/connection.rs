@@ -103,6 +103,7 @@ pub(super) struct End {
     pub(super) failed_reported: AtomicBool,
     pub(super) peer_addr: std::sync::OnceLock<std::net::SocketAddr>,
     driver: std::sync::OnceLock<tokio::task::AbortHandle>,
+    pub(super) probe_lock: tokio::sync::Mutex<()>,
 }
 
 impl End {
