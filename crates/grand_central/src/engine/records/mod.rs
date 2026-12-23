@@ -1747,12 +1747,23 @@ impl PoolRecords {
         if let Some(loads) = live.loads {
             return self.read_with_loads(fixed, worker, live, loads);
         }
-        let mut row = *fixed;
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
         if live.rest {
-            live.object_as::<true>(None, worker.as_ref(), &mut row);
-        } else {
-            live.object_as::<false>(None, worker.as_ref(), &mut row);
+            let mut row = *fixed;
+            row.health = Health {
+                healthy: true,
+                ..Health::default()
+            };
+            return Some(row);
         }
+        let (health, in_flight) = object_stated(worker.as_ref());
+        if live.verdicts.is_some() || live.counts_sessions() {
+            return read_extra_fields(fixed, worker, live, health, in_flight);
+        }
+        let mut row = *fixed;
+        row.health = health;
+        row.in_flight = in_flight;
         Some(row)
     }
 
@@ -1860,6 +1871,41 @@ impl PoolRecords {
         self.write_cells(workers, loads, live.clock, &mut own);
         Some(HeldCells(Cells::Own(own)))
     }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches PoolRecords::read sret layout for a tail call"
+)]
+fn read_extra_fields(
+    fixed: &Candidate,
+    worker: &Arc<dyn Worker>,
+    live: &Live<'_>,
+    mut health: Health,
+    in_flight: u32,
+) -> Option<Candidate> {
+    if let Some(overloaded) = live
+        .verdicts
+        .and_then(|v| v.overloaded(live.role, (fixed.id, fixed.dp_rank)))
+    {
+        health.overloaded = overloaded;
+    }
+    let session_in_flight = match live.counted_key {
+        Some(key) => u16::try_from(worker.routing_key_inflight(key)).unwrap_or(u16::MAX),
+        None => fixed.session_in_flight,
+    };
+    let active_sessions = if live.row.sessions() {
+        u16::try_from(worker.routing_key_load()).unwrap_or(u16::MAX)
+    } else {
+        fixed.active_sessions
+    };
+    let mut row = *fixed;
+    row.health = health;
+    row.in_flight = in_flight;
+    row.session_in_flight = session_in_flight;
+    row.active_sessions = active_sessions;
+    Some(row)
 }
 
 /// A pushed report counts only the rows it holds, so its own count cannot say a rank is still to
