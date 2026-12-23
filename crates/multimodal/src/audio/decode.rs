@@ -3193,4 +3193,162 @@ mod tests {
         decode_pcm16_stereo_chunk(&stereo_half, &mut stereo_half_out);
         assert_slice_bits(&stereo_half_out, &stereo_all, "stereo half frame");
     }
+
+    fn assert_f32_bits_eq(got: &[f32], want: &[f32], label: &str) {
+        assert_eq!(got.len(), want.len(), "{label}: sample count mismatch");
+        for (idx, (g, w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{label}: sample {idx} got {g:?} vs want {w:?}"
+            );
+        }
+    }
+
+    fn pcm16_stereo_scalar_ref(data: &[u8]) -> Vec<f32> {
+        const STEREO_SCALE: f32 = 1.0 / 65536.0;
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|quad| {
+                let l = i16::from_le_bytes([quad[0], quad[1]]);
+                let r = i16::from_le_bytes([quad[2], quad[3]]);
+                (i32::from(l) + i32::from(r)) as f32 * STEREO_SCALE
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pcm16_stereo_chunk_matches_scalar_across_boundaries_extremes_and_truncation() {
+        let mut state = 0x51a9_c3e7_u32;
+        let mut next_i16 = || -> i16 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as i16
+        };
+        let pack_pairs = |pairs: &[(i16, i16)]| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(pairs.len() * 4);
+            for &(l, r) in pairs {
+                raw.extend_from_slice(&l.to_le_bytes());
+                raw.extend_from_slice(&r.to_le_bytes());
+            }
+            raw
+        };
+
+        // Extremes (same and opposite signs, zero, +/-1) across both vector and tail positions.
+        let extremes = [
+            (i16::MIN, i16::MIN),
+            (i16::MAX, i16::MAX),
+            (i16::MIN, i16::MAX),
+            (i16::MAX, i16::MIN),
+            (0, 0),
+            (-1, 0),
+            (1, 0),
+            (-1, 1),
+            (i16::MIN, 0),
+            (0, i16::MAX),
+            (12_345, -23_456),
+        ];
+        let ext_raw = pack_pairs(&extremes);
+        let mut ext_out = Vec::with_capacity(extremes.len());
+        decode_pcm16_stereo_chunk(&ext_raw, &mut ext_out);
+        assert_f32_bits_eq(&ext_out, &pcm16_stereo_scalar_ref(&ext_raw), "extremes");
+
+        // Block-boundary lengths (0, vector 7/8/9, 32-frame stage 31/32/33/63/64/65, 255..513)
+        // plus truncated trailing byte counts (1, 2, 3).
+        for frames in [
+            0_usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 255, 256, 257, 264, 511, 512,
+            513,
+        ] {
+            let pairs: Vec<(i16, i16)> = (0..frames)
+                .map(|i| {
+                    if i < extremes.len() {
+                        extremes[i]
+                    } else {
+                        (next_i16(), next_i16())
+                    }
+                })
+                .collect();
+            let base_raw = pack_pairs(&pairs);
+            let expected = pcm16_stereo_scalar_ref(&base_raw);
+            for extra_bytes in 0..=3_usize {
+                let mut raw = base_raw.clone();
+                raw.extend_from_slice(&[0xab, 0xcd, 0xef][..extra_bytes]);
+                let mut out = Vec::with_capacity(frames);
+                decode_pcm16_stereo_chunk(&raw, &mut out);
+                assert_f32_bits_eq(
+                    &out,
+                    &expected,
+                    &format!("frames={frames} extra={extra_bytes}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pcm16_stereo_chunk_reuses_output_vec_and_dispatches_expected_road() {
+        let make_raw = |frames: usize, seed: i16| -> Vec<u8> {
+            let mut raw = Vec::with_capacity(frames * 4);
+            for i in 0..frames {
+                let l = seed.wrapping_add((i as i16).wrapping_mul(113));
+                let r = (!seed).wrapping_sub((i as i16).wrapping_mul(71));
+                raw.extend_from_slice(&l.to_le_bytes());
+                raw.extend_from_slice(&r.to_le_bytes());
+            }
+            raw
+        };
+
+        let expect_avx2 = {
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+            {
+                std::arch::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+            {
+                false
+            }
+        };
+
+        // Long clip (513 frames: sixteen 32-frame stages + 1 tail) then short clips into the
+        // same cleared output Vec, verifying both in-place Vec reuse and dispatch road count.
+        let long_raw = make_raw(513, 1_234);
+        let mut reused_out = Vec::with_capacity(513);
+        let ptr_before = reused_out.as_ptr();
+        let cap_before = reused_out.capacity();
+
+        let c0 = PCM16_STEREO_AVX2_CALLS.with(std::cell::Cell::get);
+        decode_pcm16_stereo_chunk(&long_raw, &mut reused_out);
+        assert_f32_bits_eq(
+            &reused_out,
+            &pcm16_stereo_scalar_ref(&long_raw),
+            "reused long 513",
+        );
+
+        let mut calls = 1_usize;
+        for (frames, seed) in [(259_usize, -4_321_i16), (264, 9_876), (7, -11), (1, 30_000)] {
+            reused_out.clear();
+            let raw = make_raw(frames, seed);
+            decode_pcm16_stereo_chunk(&raw, &mut reused_out);
+            calls += 1;
+            assert_eq!(reused_out.len(), frames, "reused len frames={frames}");
+            assert_eq!(
+                reused_out.as_ptr(),
+                ptr_before,
+                "reused Vec must not reallocate for frames={frames}"
+            );
+            assert_eq!(reused_out.capacity(), cap_before);
+            assert_f32_bits_eq(
+                &reused_out,
+                &pcm16_stereo_scalar_ref(&raw),
+                &format!("reused short {frames}"),
+            );
+        }
+        let c1 = PCM16_STEREO_AVX2_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            c1 - c0,
+            if expect_avx2 { calls } else { 0 },
+            "AVX2 road dispatch count mismatch"
+        );
+    }
 }
