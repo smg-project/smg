@@ -374,8 +374,25 @@ pub(crate) fn pushed_against(
     Ok((checked.next, read))
 }
 
+#[cfg(feature = "controller")]
+struct DrainKeepers<'a>(&'a MemoryStore);
+
+#[cfg(feature = "controller")]
+impl Drop for DrainKeepers<'_> {
+    fn drop(&mut self) {
+        self.0.drain_keepers();
+    }
+}
+
 fn publish_local(store: &MemoryStore, spec: AppliedSpec) -> Result<bool, StaleGeneration> {
-    store.apply(spec).map(|()| true)
+    #[cfg(feature = "controller")]
+    {
+        store.apply_deferred(spec).map(|()| true)
+    }
+    #[cfg(not(feature = "controller"))]
+    {
+        store.apply(spec).map(|()| true)
+    }
 }
 
 fn no_spec_store() -> SpecRejected {
@@ -564,6 +581,8 @@ impl DocumentManager {
         let (standing, previous) = self.standing();
         #[cfg(feature = "controller")]
         let needs = next.needs();
+        #[cfg(feature = "controller")]
+        let drain = DrainKeepers(&self.store);
         let mut run = Some(|| {
             let mut held = self.held.lock();
             if !publish(&self.store, next)? {
@@ -584,6 +603,8 @@ impl DocumentManager {
         if !published {
             return Ok(false);
         }
+        #[cfg(feature = "controller")]
+        drop(drain);
         self.after_entry(
             #[cfg(feature = "controller")]
             previous,
@@ -1291,11 +1312,17 @@ impl FollowerTurn<'_> {
         on_standing: impl FnOnce(u64, Digest),
     ) -> Result<(), StaleGeneration> {
         let publish = |store: &MemoryStore, spec| {
-            match at {
+            #[cfg(feature = "controller")]
+            let applied = match at {
+                Some(at) => store.follow_generation_deferred(at, spec),
+                None => store.apply_deferred(spec),
+            };
+            #[cfg(not(feature = "controller"))]
+            let applied = match at {
                 Some(at) => store.follow_generation(at, spec),
                 None => store.apply(spec),
-            }
-            .map(|()| true)
+            };
+            applied.map(|()| true)
         };
         self.door.enter(next, kept, publish, on_standing).map(drop)
     }
