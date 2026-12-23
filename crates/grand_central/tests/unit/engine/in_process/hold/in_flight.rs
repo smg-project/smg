@@ -10034,3 +10034,132 @@ async fn candidate_in_flight_synchronous_waker_reenters_on_give_up_close_sweep_a
         }),
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn deferred_recheck_panic_on_unbound_running_window_wakes_fifo_waiter() {
+    for (reactivate, with_finite) in [(false, false), (true, false), (false, true)] {
+        let load_limits = if with_finite {
+            json!({
+                "single": [
+                    { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] },
+                    { "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }
+                ]
+            })
+        } else {
+            json!({
+                "single": [
+                    { "limit": "load.max_running", "metrics": [{ "name": "candidate.in_flight" }] }
+                ]
+            })
+        };
+        let panic_call = if with_finite { 3 } else { 1 };
+        let engine = counting_hosted(&random_spec(1, load_limits, 4));
+        let windowed: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new("http://fifo-windowed:8000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .label("max_running_requests", "1")
+                .build(),
+        );
+        windowed.set_status(WorkerStatus::Ready);
+        let unbound: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::new("http://fifo-unbound:8000")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Http)
+                .model(ModelCard::new(MODEL))
+                .health_config(no_health_check())
+                .build(),
+        );
+        unbound.set_status(WorkerStatus::Ready);
+
+        let repub_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&unbound)]);
+        let kept_repub = reactivate.then(|| {
+            let first_pub = PublishedList::new(Arc::clone(&repub_list));
+            let booked = engine
+                .place(&request(
+                    -100,
+                    0,
+                    None,
+                    WorkerLists::Single(first_pub.lent()),
+                ))
+                .expect("staffs unbound before retirement")
+                .kept();
+            let next_pub = PublishedList::new(Arc::clone(&repub_list));
+            drop(first_pub);
+            engine.sweep(tokio::time::Instant::now().into_std());
+            (booked, next_pub)
+        });
+
+        let w0_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&windowed)]);
+        let w0_pub = PublishedList::new(Arc::clone(&w0_list));
+        let g0 = placed_guard(
+            engine
+                .place(&request(-100, 0, None, WorkerLists::Single(w0_pub.lent())))
+                .expect("fills windowed worker"),
+        );
+        let Err(Unplaced::Held(ticket)) =
+            engine.place(&request(-100, 0, None, WorkerLists::Single(w0_pub.lent())))
+        else {
+            panic!("second arrival must queue behind saturated windowed worker");
+        };
+        let mut turn = pin!(engine.turn(ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        let fresh_pub = (!reactivate).then(|| {
+            let both: Arc<[Arc<dyn Worker>]> =
+                Arc::from([Arc::clone(&windowed), Arc::clone(&unbound)]);
+            PublishedList::new(both)
+        });
+        let join_pub = kept_repub
+            .as_ref()
+            .map(|(_, next_pub)| next_pub)
+            .or(fresh_pub.as_ref())
+            .expect("join list");
+
+        let drop_guard = RefCell::new(Some(Placed::from(Arc::clone(&unbound)).guard(None)));
+        let armed = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicU32::new(0));
+        let armed_cb = Arc::clone(&armed);
+        let calls_cb = Arc::clone(&calls);
+        let target_url = unbound.url().to_owned();
+        let _hook = on_worker_load(move |worker| {
+            if worker.url() == target_url && armed_cb.load(Ordering::SeqCst) {
+                let n = calls_cb.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    drop(drop_guard.borrow_mut().take());
+                } else if n == panic_call {
+                    panic_any("unbound running-window rule panics in deferred recheck");
+                }
+            }
+        });
+
+        let above_band = engine
+            .place(&request(0, 0, None, WorkerLists::Single(join_pub.lent())))
+            .expect("above-band arrival staffs join_pub")
+            .kept();
+        assert_eq!(calls.load(Ordering::SeqCst), panic_call + 1);
+        if with_finite {
+            assert!(
+                !woke.0.load(Ordering::SeqCst),
+                "finite candidate.in_flight rule closed room; FIFO ticket must not wake"
+            );
+            assert!(turn.as_mut().poll(&mut cx).is_pending());
+            armed.store(false, Ordering::SeqCst);
+            engine.sweep(tokio::time::Instant::now().into_std());
+            assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        } else {
+            assert!(
+                woke.0.load(Ordering::SeqCst),
+                "unbound RunningWindow member must wake waiting FIFO ticket immediately \
+                 (reactivate={reactivate})"
+            );
+            assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        }
+        engine.give_up(ticket, ReleaseReason::ClientGone);
+        drop((above_band, g0, kept_repub));
+    }
+}

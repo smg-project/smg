@@ -26,7 +26,7 @@ use self::{
     best_fit::BestFit,
     charged_here::{ChargedHere, Paid},
     first_fit::FirstFit,
-    order::{Asks, Chooses, Key, Look, Move, Order, Starved},
+    order::{Asks, Chooses, Key, Look, Move, Order, Starved, REACH},
     smallest_first::SmallestFirst,
     spare_waiters::SpareWaiters,
     tenant_fair::TenantFair,
@@ -1330,9 +1330,20 @@ impl File {
     fn starved<const TURN: bool>(
         tickets: &mut FxHashMap<u64, Ticket>,
         turned: &mut Told,
-        (order, waiting): (&mut Order, &mut u32),
+        waiting: (&mut Order, &mut u32),
         room: &dyn Room,
         now: Instant,
+    ) -> bool {
+        Self::starved_for::<TURN>((tickets, turned), waiting, (room, now), None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn starved_for<const TURN: bool>(
+        (tickets, turned): (&mut FxHashMap<u64, Ticket>, &mut Told),
+        (order, waiting): (&mut Order, &mut u32),
+        (room, now): (&dyn Room, Instant),
+        arrival_band: Option<i32>,
     ) -> bool {
         let entries = room.entries();
         if TURN && entries.walks() {
@@ -1350,15 +1361,46 @@ impl File {
                     }
                     first => first.filter(|&(Reverse(band), _)| band >= lowest),
                 };
+                let sf = entry.queue_order == QueueOrder::SmallestFirst;
                 let Some((band, id)) = first else {
+                    if let Some(bs) = order.by_size_mut().filter(|_| sf) {
+                        bs.set_interleave(highest, 0);
+                    }
                     return false;
                 };
-                let Some(ticket) = tickets.get_mut(&id) else {
+                let Some(ticket) = tickets.get(&id) else {
                     return false;
                 };
                 let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
-                let starved = Starved::of((band.0, now, threshold)).at(ticket.issued);
-                if !starved || !room.book(ticket.part, ticket.pools, None) {
+                let starved = Starved::of((band.0, now, threshold));
+                if !starved.at(ticket.issued) {
+                    let until = Duration::from_millis(entry.passed_until_ms().into());
+                    if sf && now.saturating_duration_since(ticket.ordered) < until {
+                        if let Some(bs) = order.by_size_mut() {
+                            bs.set_interleave(band.0, 0);
+                        }
+                    }
+                    return false;
+                }
+                let by_size_head = sf
+                    && !put_back(id)
+                    && order
+                        .by_size()
+                        .is_some_and(|bs| bs.holds(band, ticket.part, id));
+                if by_size_head {
+                    let higher = order.first().is_some_and(|&(Reverse(top), _)| top > band.0)
+                        || arrival_band.is_some_and(|ab| ab > band.0);
+                    let head = (band, smallest_first::size(ticket.part));
+                    let pair = (&mut *order, &mut *waiting);
+                    let aged = higher.then_some(starved);
+                    if Self::interleave_smallest((tickets, turned), pair, (room, now), head, aged) {
+                        return true;
+                    }
+                }
+                let Some(ticket) = tickets.get_mut(&id) else {
+                    return false;
+                };
+                if !room.book(ticket.part, ticket.pools, None) {
                     return false;
                 }
                 ticket.counts = Counts::Aged;
@@ -1367,6 +1409,11 @@ impl File {
                 Self::tell(turned, ticket, id);
                 order.leave(&(band, id), ticket);
                 *waiting = waiting.saturating_sub(1);
+                if by_size_head {
+                    if let Some(bs) = order.by_size_mut() {
+                        bs.credit_interleave(band.0);
+                    }
+                }
                 true
             });
         }
@@ -1380,11 +1427,71 @@ impl File {
 
     #[cold]
     #[inline(never)]
+    fn interleave_smallest(
+        (tickets, turned): (&mut FxHashMap<u64, Ticket>, &mut Told),
+        (order, waiting): (&mut Order, &mut u32),
+        (room, now): (&dyn Room, Instant),
+        (band, head_size): (Reverse<i32>, u32),
+        aged_only: Option<Starved>,
+    ) -> bool {
+        let Some(bs) = order.by_size().filter(|bs| bs.interleave_left(band.0) > 0) else {
+            return false;
+        };
+        let mut reach = [0_u64; REACH];
+        let held = bs.read_smaller(band.0, head_size, &mut reach);
+        let mut too_large: Option<(Part, u8)> = None;
+        let mut refused: Option<u8> = None;
+        for &id in reach.iter().take(held) {
+            let Some(ticket) = tickets.get_mut(&id) else {
+                continue;
+            };
+            if aged_only.is_some_and(|starved| !starved.at(ticket.issued)) {
+                continue;
+            }
+            if aged_only.is_none() {
+                let stated = Some((ticket.part, ticket.pools));
+                if stated == too_large {
+                    continue;
+                }
+                if !room.candidate(ticket.part, ticket.pools, band.0) {
+                    too_large = stated;
+                    continue;
+                }
+            } else if refused == Some(ticket.pools) {
+                continue;
+            }
+            let book_band = aged_only.is_none().then_some(band.0);
+            if !room.book(ticket.part, ticket.pools, book_band) {
+                if aged_only.is_some() {
+                    refused = Some(ticket.pools);
+                }
+                continue;
+            }
+            let booking = if aged_only.is_some() {
+                (ticket.counts, ticket.starved) = (Counts::Aged, true);
+                TurnBooking::Aged(room.number())
+            } else {
+                TurnBooking::Room(room.number())
+            };
+            ticket.turn(now, booking);
+            Self::tell(turned, ticket, id);
+            order.leave(&(band, id), ticket);
+            *waiting = waiting.saturating_sub(1);
+            if let Some(bs) = order.by_size_mut() {
+                bs.spend_interleave(band.0);
+            }
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
     fn starved_ahead(
         &mut self,
         asked: &Asked<'_>,
         room: &dyn Room,
-        (lent, cap): (u64, u16),
+        (lent, cap, band): (u64, u16, i32),
         now: Instant,
         own: Option<&BandTerms>,
     ) -> (OfEntry, bool, Option<(Reverse<i32>, u64)>) {
@@ -1396,8 +1503,9 @@ impl File {
         if let Some(order) = held.orders.get_mut(asked.model) {
             if lent == self.under {
                 let before = held.waiting;
+                let files = (&mut self.tickets, &mut self.turned);
                 let waiting = (&mut *order, &mut held.waiting);
-                Self::starved::<false>(&mut self.tickets, &mut self.turned, waiting, room, now);
+                Self::starved_for::<false>(files, waiting, (room, now), Some(band));
                 if held.waiting != before && !order.is_empty() {
                     self.turned.defer_order(order, &self.tickets);
                 }
@@ -1638,7 +1746,7 @@ impl File {
             if only.is_some_and(|of| of != band) {
                 return;
             }
-            let by = entries.order_of(band).0;
+            let (by, until) = entries.order_of(band);
             let every = BandTerms::every_turn(by);
             if every && passed != Some(band) && held_back != Some(id) && !put_back(id) {
                 if order.len() > 1 {
@@ -1650,6 +1758,21 @@ impl File {
                     }
                     // The pass may have given the first ticket its turn.
                     continue;
+                }
+                if by == QueueOrder::SmallestFirst
+                    && order
+                        .by_size()
+                        .is_some_and(|bs| bs.interleave_left(band) > 0)
+                {
+                    let asks = (band, now, Duration::from_millis(until.into()));
+                    if tickets
+                        .get(&id)
+                        .is_some_and(|t| !Self::sf_head_aged(t, entries, asks))
+                    {
+                        if let Some(bs) = order.by_size_mut() {
+                            bs.set_interleave(band, 0);
+                        }
+                    }
                 }
                 passed = Some(band);
             }
@@ -1664,10 +1787,21 @@ impl File {
                 }
                 break;
             }
+            let credit_sf = by == QueueOrder::SmallestFirst
+                && held_back == Some(id)
+                && !put_back(id)
+                && order
+                    .by_size()
+                    .is_some_and(|bs| bs.holds(Reverse(band), ticket.part, id));
             ticket.turn(now, TurnBooking::Room(room.number()));
             Self::tell(turned, ticket, id);
             order.leave_first(Some(ticket));
             *waiting = waiting.saturating_sub(1);
+            if credit_sf {
+                if let Some(bs) = order.by_size_mut() {
+                    bs.credit_interleave(band);
+                }
+            }
         }
         if order.len() > 1
             && only.is_none_or(|of| order.first().is_some_and(|at| at.0 == Reverse(of)))
@@ -1704,6 +1838,22 @@ impl File {
         }
     }
 
+    fn sf_head_aged(ticket: &Ticket, entries: &BandEntries, (band, now, until): Asks) -> bool {
+        if now.saturating_duration_since(ticket.ordered) >= until {
+            return true;
+        }
+        entries.ages()
+            && entries.of_band(band).is_some_and(|e| {
+                e.starvation_threshold_ms != 0
+                    && Starved::of((
+                        band,
+                        now,
+                        Duration::from_millis(e.starvation_threshold_ms.into()),
+                    ))
+                    .at(ticket.issued)
+            })
+    }
+
     #[inline(never)]
     fn pass_by_size(
         tickets: &mut FxHashMap<u64, Ticket>,
@@ -1712,6 +1862,29 @@ impl File {
         room: &dyn Room,
         asks: Asks,
     ) -> bool {
+        let (band, now, _) = asks;
+        let head = waiting.0.first().copied().and_then(|(hb, id)| {
+            let t = tickets.get(&id)?;
+            let aged = hb == Reverse(band) && Self::sf_head_aged(t, room.entries(), asks);
+            aged.then_some((hb, id, t.part))
+        });
+        if let Some((hb, id, part)) = head {
+            let sized = waiting.0.by_size().is_some_and(|bs| bs.holds(hb, part, id));
+            let key = (hb, smallest_first::size(part));
+            while sized
+                && Self::interleave_smallest(
+                    (tickets, turned),
+                    (&mut *waiting.0, &mut *waiting.1),
+                    (room, now),
+                    key,
+                    None,
+                )
+            {}
+            return false;
+        }
+        if let Some(bs) = waiting.0.by_size_mut() {
+            bs.set_interleave(band, 0);
+        }
         Self::pass::<SmallestFirst>(tickets, turned, waiting, room, asks)
     }
 
@@ -2503,7 +2676,7 @@ impl Tickets {
                             (Arc::clone(admission), Arc::clone(model))
                         });
                     (on_file, order_on_file) = (None, None);
-                    let lent = (rooms.number(), terms.queue_size);
+                    let lent = (rooms.number(), terms.queue_size, band);
                     let (of_entry, filled, heads) = file.starved_ahead(asked, room, lent, now, own);
                     (full, first) = (filled, heads);
                     of_entry
@@ -3875,6 +4048,7 @@ impl InProcess {
     pub(crate) fn lead_taken(&self, led: u64) {
         let now = Instant::now();
         until_taken(|| self.tickets.lead_taken(&*self.in_force(), led, now));
+        self.affinity.keep(&[]);
     }
 
     /// Drops held tickets on leadership loss while keeping charges and blocking late
