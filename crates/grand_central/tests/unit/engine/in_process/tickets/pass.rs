@@ -48,8 +48,8 @@ impl Chooses for Latest {
 fn every_turn() -> Spec {
     let entry = BandTerms {
         bands: (BAND, BAND),
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
         limit_percent: 100,

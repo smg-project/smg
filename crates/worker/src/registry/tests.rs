@@ -6280,6 +6280,426 @@ fn release_reservation_if_id_drops_only_matching_unused_id() {
     assert!(registry.is_current_handle(&live));
 }
 
+fn assert_reimport_survived_teardown(
+    registry: &WorkerRegistry,
+    id: &WorkerId,
+    url: &str,
+    events: &mut broadcast::Receiver<WorkerEvent>,
+) {
+    let current = registry
+        .get(id)
+        .expect("re-imported worker stays registered under the reused id");
+    assert_eq!(registry.get_id_by_url(url), Some(id.clone()));
+    assert_eq!(registry.origin_of(id), Some(WorkerOrigin::Mesh));
+    assert!(
+        registry
+            .get_by_type(WorkerType::Regular)
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in type_workers"
+    );
+    assert!(
+        registry
+            .get_by_connection(ConnectionMode::Http)
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in connection_workers"
+    );
+    assert!(
+        registry
+            .get_by_model("llama-3")
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in model_index"
+    );
+    assert!(
+        registry
+            .get_canonical_by_model("llama-3")
+            .iter()
+            .any(|w| Arc::ptr_eq(w, &current)),
+        "re-imported worker must remain in canonical model_index"
+    );
+
+    match events.try_recv().expect("first event is Removed") {
+        WorkerEvent::Removed { worker_id, .. } => assert_eq!(worker_id, *id),
+        other => panic!("expected Removed before Registered, got {other:?}"),
+    }
+    match events.try_recv().expect("second event is Registered") {
+        WorkerEvent::Registered { worker_id, worker } => {
+            assert_eq!(worker_id, *id);
+            assert!(Arc::ptr_eq(&worker, &current));
+        }
+        other => panic!("expected Registered after Removed, got {other:?}"),
+    }
+
+    assert!(registry.remove(id).is_some());
+    assert!(
+        registry.worker_mutation_locks.is_empty(),
+        "removing the re-imported worker leaves no mutation lock residue"
+    );
+}
+
+#[test]
+fn mesh_reimport_during_removal_teardown_keeps_secondary_indexes_and_event_order() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let registry = WorkerRegistry::new();
+    let url = "http://mesh-reimport-secondary:8080";
+    let worker_id_str = "peer-reimport-secondary";
+    let initial = remote_state(worker_id_str, url, true, vec![]);
+    registry.on_remote_worker_state(&initial);
+    let id = WorkerId::from_string(worker_id_str.to_string());
+    assert_eq!(registry.get_id_by_url(url), Some(id.clone()));
+
+    let mut events = registry.subscribe_events();
+    let (reached_rx, resume_tx) = registry.arm_before_secondary_deindex_pause();
+    let mut reimport = remote_state(worker_id_str, url, true, vec![]);
+    reimport.version = 2;
+    let (done_tx, done_rx) = mpsc::channel();
+
+    std::thread::scope(|scope| {
+        let remove_handle = scope.spawn(|| registry.remove_remote(&id));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses before secondary index cleanup");
+
+        let reimport_handle = scope.spawn(|| {
+            registry.on_remote_worker_state(&reimport);
+            let _ = done_tx.send(());
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.mutation_lock_strong_count(&id) < 3 && done_rx.try_recv().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "mesh re-import neither waited on the removal lock nor finished"
+            );
+            std::thread::yield_now();
+        }
+
+        resume_tx
+            .send(())
+            .expect("resume remove_inner through secondary index cleanup");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        reimport_handle.join().expect("mesh re-import finishes");
+    });
+
+    assert_reimport_survived_teardown(&registry, &id, url, &mut events);
+}
+
+#[test]
+fn mesh_reimport_at_before_model_deindex_waits_for_removal_lock_and_keeps_all_indexes() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let registry = WorkerRegistry::new();
+    let url = "http://mesh-reimport-model-deindex:8080";
+    let worker_id_str = "peer-reimport-model";
+    let initial = remote_state(worker_id_str, url, true, vec![]);
+    registry.on_remote_worker_state(&initial);
+    let id = WorkerId::from_string(worker_id_str.to_string());
+    assert_eq!(registry.get_id_by_url(url), Some(id.clone()));
+    let original_lock_ptr = Arc::as_ptr(
+        registry
+            .worker_mutation_locks
+            .get(&id)
+            .expect("initial worker holds a mutation lock")
+            .value(),
+    ) as usize;
+    let current_lock_ptr = || {
+        registry
+            .worker_mutation_locks
+            .get(&id)
+            .map(|entry| Arc::as_ptr(entry.value()) as usize)
+    };
+
+    let mut events = registry.subscribe_events();
+    let (deindex_reached_rx, deindex_resume_tx) = registry.arm_before_model_deindex_pause();
+    let (secondary_reached_rx, secondary_resume_tx) = registry.arm_before_secondary_deindex_pause();
+    let mut reimport = remote_state(worker_id_str, url, true, vec![]);
+    reimport.version = 2;
+    let (done_tx, done_rx) = mpsc::channel();
+
+    let serialized_at_deindex = std::thread::scope(|scope| {
+        let remove_handle = scope.spawn(|| registry.remove_remote(&id));
+        deindex_reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses before model deindex");
+
+        let reimport_handle = scope.spawn(|| {
+            registry.on_remote_worker_state(&reimport);
+            let _ = done_tx.send(());
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.mutation_lock_strong_count(&id) < 3
+            && !(current_lock_ptr().is_some_and(|ptr| ptr != original_lock_ptr)
+                && registry.mutation_lock_strong_count(&id) == 2)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "mesh re-import did not reach the worker mutation lock"
+            );
+            std::thread::yield_now();
+        }
+        let serialized_at_deindex = registry.mutation_lock_strong_count(&id) >= 3;
+
+        deindex_resume_tx
+            .send(())
+            .expect("resume remove_inner through model deindex");
+        secondary_reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses before secondary index cleanup");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.mutation_lock_strong_count(&id) < 3 && done_rx.try_recv().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "mesh re-import neither stayed blocked on the removal lock nor finished"
+            );
+            std::thread::yield_now();
+        }
+
+        secondary_resume_tx
+            .send(())
+            .expect("resume remove_inner through secondary index cleanup");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        reimport_handle.join().expect("mesh re-import finishes");
+        serialized_at_deindex
+    });
+
+    assert!(
+        serialized_at_deindex,
+        "mesh re-import arriving before model deindex must wait on remove_inner's mutation lock"
+    );
+    assert_reimport_survived_teardown(&registry, &id, url, &mut events);
+}
+
+#[test]
+fn remove_inner_reaps_mutation_lock_even_when_waiter_blocks_during_teardown() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    let registry = WorkerRegistry::new();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://reap-lock-waiter:8080")
+            .model(ModelCard::new("llama-3"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id = registry.register(worker).expect("worker registers");
+
+    let (reached_rx, resume_tx) = registry.arm_before_secondary_deindex_pause();
+    let (done_tx, done_rx) = mpsc::channel();
+    let (waited_on_lock, transition) = std::thread::scope(|scope| {
+        let remove_handle = scope.spawn(|| registry.remove(&id));
+        reached_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("remove_inner pauses before secondary index cleanup");
+
+        let waiter_handle = scope.spawn(|| {
+            let outcome = registry.transition_status(&id, WorkerStatus::NotReady);
+            let _ = done_tx.send(());
+            outcome
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while registry.mutation_lock_strong_count(&id) < 3 && done_rx.try_recv().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "concurrent transition neither blocked on the removal lock nor finished"
+            );
+            std::thread::yield_now();
+        }
+        let waited_on_lock = registry.mutation_lock_strong_count(&id) >= 3;
+
+        resume_tx.send(()).expect("resume remove_inner");
+        assert!(remove_handle.join().expect("removal finishes").is_some());
+        let transition = waiter_handle.join().expect("waiter finishes");
+        (waited_on_lock, transition)
+    });
+
+    assert!(
+        waited_on_lock,
+        "concurrent transition must wait on remove_inner's mutation lock through teardown"
+    );
+    assert_eq!(transition, None);
+    assert!(
+        registry.worker_mutation_locks.is_empty(),
+        "mutation lock must be reaped once removal and blocked callers finish"
+    );
+}
+
+#[test]
+fn readiness_observer_removing_worker_during_status_transition_reaps_mutation_lock() {
+    use crate::runtime::WorkerReadinessObserver;
+
+    #[derive(Debug)]
+    struct RemovingObserver {
+        registry: Arc<WorkerRegistry>,
+        worker_id: WorkerId,
+        removed: AtomicBool,
+    }
+
+    impl WorkerReadinessObserver for RemovingObserver {
+        fn on_readiness_changed(&self) {
+            if self.registry.remove(&self.worker_id).is_some() {
+                self.removed.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://observer-removes-on-transition:8080")
+            .model(ModelCard::new("llama-3"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let id = registry
+        .register(Arc::clone(&worker))
+        .expect("worker registers");
+    let observer = Arc::new(RemovingObserver {
+        registry: Arc::clone(&registry),
+        worker_id: id.clone(),
+        removed: AtomicBool::new(false),
+    });
+    let runtime = worker.runtime_state().expect("basic worker runtime");
+    let _obs_guard = runtime
+        .register_readiness_observer(Arc::clone(&observer) as Arc<dyn WorkerReadinessObserver>);
+
+    assert_eq!(
+        registry.transition_status(&id, WorkerStatus::NotReady),
+        Some((WorkerStatus::Ready, WorkerStatus::NotReady))
+    );
+    assert!(
+        observer.removed.load(Ordering::SeqCst),
+        "readiness observer must remove the worker during the status transition"
+    );
+    assert!(registry.get(&id).is_none());
+    assert!(
+        registry.worker_mutation_locks.is_empty(),
+        "mutation lock must be reaped when a readiness observer removes its worker on transition"
+    );
+}
+
+#[test]
+fn release_reservation_removes_idle_mutation_lock_and_preserves_held_or_live_locks() {
+    let registry = WorkerRegistry::new();
+
+    let url_a = "http://seeded-release:8080";
+    let id_a = registry.reserve_id_for_url(url_a);
+    registry
+        .worker_mutation_locks
+        .insert(id_a.clone(), Arc::new(parking_lot::Mutex::new(())));
+    registry.release_reservation(url_a);
+    assert!(
+        registry.get_id_by_url_or_reservation(url_a).is_none(),
+        "release_reservation drops the unused reservation"
+    );
+    assert!(
+        registry.worker_mutation_locks.get(&id_a).is_none(),
+        "release_reservation removes the idle mutation lock entry"
+    );
+
+    let url_b = "http://seeded-release-if-id:8080";
+    let id_b = registry.reserve_id_for_url(url_b);
+    registry
+        .worker_mutation_locks
+        .insert(id_b.clone(), Arc::new(parking_lot::Mutex::new(())));
+    let other_id = WorkerId::new();
+    registry.release_reservation_if_id(url_b, &other_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url_b),
+        Some(id_b.clone()),
+        "a mismatched id leaves the reservation untouched"
+    );
+    assert!(
+        registry.worker_mutation_locks.get(&id_b).is_some(),
+        "a mismatched id leaves the mutation lock untouched"
+    );
+    registry.release_reservation_if_id(url_b, &id_b);
+    assert!(
+        registry.get_id_by_url_or_reservation(url_b).is_none(),
+        "a matching id drops the unused reservation"
+    );
+    assert!(
+        registry.worker_mutation_locks.get(&id_b).is_none(),
+        "a matching id removes the idle mutation lock entry"
+    );
+
+    let url_c = "http://held-lock-release:8080";
+    let id_c = registry.reserve_id_for_url(url_c);
+    let held_ptr = {
+        let lock = Arc::new(parking_lot::Mutex::new(()));
+        let ptr = Arc::as_ptr(&lock);
+        registry.worker_mutation_locks.insert(id_c.clone(), lock);
+        ptr
+    };
+    let transition = registry.with_another_write_before_the_lock(
+        |reg| reg.transition_status_if_revision(&id_c, 0, WorkerStatus::NotReady),
+        |reg| {
+            assert_eq!(
+                reg.mutation_lock_strong_count(&id_c),
+                2,
+                "the paused transition holds a second Arc reference to the lock"
+            );
+            reg.release_reservation(url_c);
+            assert!(
+                reg.get_id_by_url_or_reservation(url_c).is_none(),
+                "release_reservation still drops the unused URL reservation"
+            );
+            let current = reg
+                .worker_mutation_locks
+                .get(&id_c)
+                .expect("release_reservation keeps a mutation lock while another caller holds it");
+            assert_eq!(
+                Arc::as_ptr(current.value()),
+                held_ptr,
+                "the concurrent caller's lock instance stays in the map"
+            );
+        },
+    );
+    assert_eq!(transition, None);
+    assert!(
+        registry.worker_mutation_locks.get(&id_c).is_none(),
+        "the departing caller reaps the mutation lock once it finishes"
+    );
+
+    let url_d = "http://live-worker-release:8080";
+    let live: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url_d)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    let live_id = registry
+        .register(Arc::clone(&live))
+        .expect("live worker registers");
+    let live_ptr = Arc::as_ptr(
+        registry
+            .worker_mutation_locks
+            .get(&live_id)
+            .expect("live worker holds a mutation lock")
+            .value(),
+    );
+    registry.release_reservation(url_d);
+    registry.release_reservation_if_id(url_d, &live_id);
+    assert_eq!(registry.get_id_by_url(url_d), Some(live_id.clone()));
+    let standing = registry
+        .worker_mutation_locks
+        .get(&live_id)
+        .expect("live worker keeps its mutation lock across release_reservation");
+    assert_eq!(Arc::as_ptr(standing.value()), live_ptr);
+}
+
 impl<G: Generation> super::WorkerRegistry<G> {
     pub(crate) fn arm_after_model_index_write_pause(
         &self,
@@ -6296,6 +6716,15 @@ impl<G: Generation> super::WorkerRegistry<G> {
         let (reached_tx, reached_rx) = test_mpsc::channel();
         let (resume_tx, resume_rx) = test_mpsc::channel();
         self.transition_test_hooks.lock().before_model_deindex = Some((reached_tx, resume_rx));
+        (reached_rx, resume_tx)
+    }
+
+    pub(crate) fn arm_before_secondary_deindex_pause(
+        &self,
+    ) -> (test_mpsc::Receiver<()>, test_mpsc::Sender<()>) {
+        let (reached_tx, reached_rx) = test_mpsc::channel();
+        let (resume_tx, resume_rx) = test_mpsc::channel();
+        self.transition_test_hooks.lock().before_secondary_deindex = Some((reached_tx, resume_rx));
         (reached_rx, resume_tx)
     }
 
@@ -6351,4 +6780,83 @@ impl<G: Generation> super::WorkerRegistry<G> {
             .get(id)
             .map_or(0, |lock| Arc::strong_count(lock.value()))
     }
+}
+
+#[test]
+fn ranked_dp_bases_track_register_replace_and_remove() {
+    let registry = WorkerRegistry::new();
+    let base = "http://dp-index:8000";
+    assert!(!registry.has_ranked_dp_base(base));
+
+    let plain_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        ))
+        .unwrap();
+    assert!(!registry.has_ranked_dp_base(base));
+    assert!(registry.ranked_dp_bases.is_empty());
+
+    let rank0_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(0, 2)
+                .build(),
+        ))
+        .unwrap();
+    let rank1_id = registry
+        .register(Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ))
+        .unwrap();
+    assert!(registry.has_ranked_dp_base(base));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(2));
+
+    assert!(registry.replace(
+        &rank0_id,
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(0, 2)
+                .build(),
+        ),
+    ));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(2));
+
+    assert!(registry.remove(&rank0_id).is_some());
+    assert!(registry.has_ranked_dp_base(base));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(1));
+
+    assert!(registry.replace(
+        &rank1_id,
+        Arc::new(
+            BasicWorkerBuilder::new("http://dp-index:8000@1")
+                .connection_mode(ConnectionMode::Http)
+                .build(),
+        ),
+    ));
+    assert!(!registry.has_ranked_dp_base(base));
+    assert!(registry.ranked_dp_bases.is_empty());
+
+    assert!(registry.replace(
+        &rank1_id,
+        Arc::new(
+            BasicWorkerBuilder::new(base)
+                .connection_mode(ConnectionMode::Http)
+                .dp_config(1, 2)
+                .build(),
+        ),
+    ));
+    assert!(registry.has_ranked_dp_base(base));
+    assert_eq!(registry.ranked_dp_bases.get(base).map(|c| *c), Some(1));
+
+    assert!(registry.remove(&rank1_id).is_some());
+    assert!(!registry.has_ranked_dp_base(base));
+    assert!(registry.ranked_dp_bases.is_empty());
+    assert!(registry.remove(&plain_id).is_some());
 }

@@ -803,13 +803,17 @@ pub(crate) mod fast_json {
     use std::borrow::Cow;
 
     use super::*;
-    use crate::common::TaggedValue;
+    use crate::{
+        common::TaggedValue,
+        rerank::fast_json::{read_key_slow, unescape_json_str},
+    };
 
     pub(crate) trait FastJson: Sized {
         fn wire_default() -> Self;
         fn try_deserialize(text: &str, req: &mut Self) -> Option<()>;
     }
 
+    #[inline(always)]
     pub(crate) fn mark(seen: &mut u8, bit: u8) -> Option<()> {
         (*seen & bit == 0).then(|| *seen |= bit)
     }
@@ -836,13 +840,43 @@ pub(crate) mod fast_json {
         b.iter().position(|&c| c == b'"' || c == b'\\' || c < 0x20)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn ws_slow(s: &str) -> &str {
+        s.trim_start_matches([' ', '\t', '\n', '\r'])
+    }
+
+    #[cfg(target_endian = "little")]
+    #[inline(always)]
+    fn swar_mask(w: u64) -> u64 {
+        let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
+        let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
+        ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C)
+    }
+
+    #[inline(never)]
+    fn scan_str_swar(bytes: &[u8]) -> Option<usize> {
+        let mut off = 0usize;
+        #[cfg(target_endian = "little")]
+        for &c in bytes.as_chunks::<8>().0 {
+            let m = swar_mask(u64::from_le_bytes(c));
+            if m != 0 {
+                off += (m.trailing_zeros() >> 3) as usize;
+                return (*bytes.get(off)? == b'"').then_some(off);
+            }
+            off += 8;
+        }
+        let p = next_special(bytes.get(off..)?)?;
+        (*bytes.get(off + p)? == b'"').then_some(off + p)
+    }
+
     pub(crate) struct Cursor<'a>(pub(crate) &'a str);
 
     impl<'a> Cursor<'a> {
         #[inline(always)]
         pub(crate) fn ws(&mut self) {
             if self.0.as_bytes().first().is_some_and(|&b| b <= b' ') {
-                self.0 = self.0.trim_start_matches([' ', '\t', '\n', '\r']);
+                self.0 = ws_slow(self.0);
             }
         }
 
@@ -876,92 +910,77 @@ pub(crate) mod fast_json {
         #[inline(always)]
         pub(crate) fn str_slice(&mut self) -> Option<&'a str> {
             let rest = self.0.strip_prefix('"')?;
-            let (bytes, mut off) = (rest.as_bytes(), 0usize);
-            #[cfg(target_endian = "little")]
-            for &c in bytes.as_chunks::<8>().0 {
-                let w = u64::from_le_bytes(c);
-                let z = |v: u64| v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080;
-                let ctrl = w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080;
-                let m = ctrl | z(w ^ 0x2222_2222_2222_2222) | z(w ^ 0x5C5C_5C5C_5C5C_5C5C);
-                if m != 0 {
-                    off += (m.trailing_zeros() >> 3) as usize;
-                    break;
-                }
-                off += 8;
-            }
-            let p = next_special(bytes.get(off..)?)?;
-            (*bytes.get(off + p)? == b'"').then_some(())?;
-            self.0 = rest.get(off + p + 1..)?;
-            rest.get(..off + p)
-        }
-
-        #[cold]
-        #[inline(never)]
-        fn unescape_str(&mut self) -> Option<String> {
-            let rest = self.0.strip_prefix('"')?;
-            let (bytes, mut i, mut end) = (rest.as_bytes(), 0usize, 0usize);
-            loop {
-                end += next_special(bytes.get(end..)?)?;
-                if *bytes.get(end)? == b'"' {
-                    break;
-                }
-                (*bytes.get(end)? == b'\\').then_some(())?;
-                end += 2;
-            }
-            let mut out = String::with_capacity(end);
-            loop {
-                let p = next_special(bytes.get(i..)?)?;
-                out.push_str(rest.get(i..i + p)?);
-                i += p;
-                if *bytes.get(i)? == b'"' {
-                    self.0 = rest.get(i + 1..)?;
-                    return Some(out);
-                }
-                (*bytes.get(i)? == b'\\').then_some(())?;
-                out.push(match *bytes.get(i + 1)? {
-                    b'u' => {
-                        let hex = rest.get(i + 2..i + 6).filter(|s| !s.starts_with('+'))?;
-                        let h = u32::from_str_radix(hex, 16).ok()?;
-                        if (0xD800..=0xDFFF).contains(&h) {
-                            return self.resume(0);
-                        }
-                        i += 4;
-                        char::from_u32(h)?
+            let b = rest.as_bytes();
+            let end = 'end: {
+                #[cfg(target_endian = "little")]
+                if let Some(&c) = b.first_chunk::<8>() {
+                    let m = swar_mask(u64::from_le_bytes(c));
+                    if m != 0 {
+                        let p = (m.trailing_zeros() >> 3) as usize;
+                        break 'end (*b.get(p)? == b'"').then_some(p)?;
                     }
-                    e => *b"\"\\/\x08\x0c\n\r\t".get(b"\"\\/bfnrt".iter().position(|&c| c == e)?)?
-                        as char,
-                });
-                i += 2;
-            }
+                    break 'end 8 + scan_str_swar(b.get(8..)?)?;
+                }
+                scan_str_swar(b)?
+            };
+            let (v, tail) = rest.split_at_checked(end)?;
+            self.0 = tail.strip_prefix('"')?;
+            Some(v)
         }
 
         #[inline(always)]
         pub(crate) fn key(&mut self) -> Option<Cow<'a, str>> {
-            let k = match self.str_slice() {
-                Some(s) => Cow::Borrowed(s),
-                None => Cow::Owned(self.unescape_str()?),
-            };
-            self.sep(b':')?;
+            if let Some(s) = self.str_slice() {
+                self.sep(b':')?;
+                return Some(Cow::Borrowed(s));
+            }
+            let (k, tail) = read_key_slow(self.0)?;
+            self.0 = tail;
             Some(k)
         }
 
         #[inline(always)]
         pub(crate) fn str_owned(&mut self) -> Option<String> {
-            self.str_slice()
-                .map(str::to_owned)
-                .or_else(|| self.unescape_str())
+            if let Some(s) = self.str_slice() {
+                return Some(s.to_owned());
+            }
+            let (out, rest) = unescape_json_str(self.0)?;
+            self.0 = rest;
+            Some(out)
         }
 
+        #[inline(always)]
         pub(crate) fn seen_str(&mut self, seen: &mut u8, bit: u8) -> Option<String> {
             mark(seen, bit)?;
             self.str_owned()
         }
 
+        #[cold]
+        #[inline(never)]
+        fn colon_slow(&mut self, a: &'a str) -> bool {
+            ws_slow(a)
+                .strip_prefix(':')
+                .map(|r| self.0 = ws_slow(r))
+                .is_some()
+        }
+
+        #[inline(always)]
+        pub(crate) fn field(&mut self, q: &str) -> bool {
+            self.0.strip_prefix(q).is_some_and(|a| {
+                a.strip_prefix(':')
+                    .map(|r| (self.0 = r, self.ws()))
+                    .is_some()
+                    || self.colon_slow(a)
+            })
+        }
+
+        #[inline(always)]
         pub(crate) fn lit<R>(&mut self, p: &str, v: R) -> Option<R> {
             self.0 = self.0.strip_prefix(p)?;
             Some(v)
         }
 
+        #[inline(always)]
         pub(crate) fn opt<R>(
             &mut self,
             s: &mut u8,
@@ -978,24 +997,53 @@ pub(crate) mod fast_json {
             match *self.0.as_bytes().first()? {
                 b'"' => self.str_owned().map(Value::String),
                 b'{' => {
-                    let (r, mut m) = (rem.checked_sub(1)?, Map::new());
-                    let mut more = self.open(b'{', b'}')?;
+                    let r = rem.checked_sub(1)?;
+                    let (mut more, mut n, mut s) = (self.open(b'{', b'}')?, 0, [const { None }; 4]);
+                    while more && n < 4 {
+                        let k = self.key()?;
+                        (n > 0 || !k.starts_with("$serde_json::private::")).then_some(())?;
+                        s[n] = Some((k.into_owned(), self.value(r)?));
+                        n += 1;
+                        more = self.more(b'}')?;
+                    }
+                    let Some(e0) = s[0].take() else {
+                        return Some(Value::Object(Map::new()));
+                    };
+                    let mut m = if let Some(e3) = s[3].take() {
+                        let mut m = Map::with_capacity(if more { 8 } else { 4 });
+                        m.extend([e0, s[1].take()?, s[2].take()?, e3]);
+                        m
+                    } else {
+                        crate::strict_value::build_small_map(e0, s[1].take(), s[2].take())
+                    };
                     while more {
                         let k = self.key()?;
-                        (!m.is_empty() || !k.starts_with("$serde_json::private::")).then_some(())?;
                         m.insert(k.into_owned(), self.value(r)?);
                         more = self.more(b'}')?;
                     }
                     Some(Value::Object(m))
                 }
                 b'[' => {
-                    let (r, mut v) = (rem.checked_sub(1)?, Vec::new());
-                    let mut more = self.open(b'[', b']')?;
-                    while more {
-                        v.push(self.value(r)?);
-                        more = self.more(b']')?;
+                    let r = rem.checked_sub(1)?;
+                    if !self.open(b'[', b']')? {
+                        return Some(Value::Array(Vec::new()));
                     }
-                    Some(Value::Array(v))
+                    let v0 = self.value(r)?;
+                    if !self.more(b']')? {
+                        return Some(Value::Array(vec![v0]));
+                    }
+                    let v1 = self.value(r)?;
+                    if !self.more(b']')? {
+                        return Some(Value::Array(vec![v0, v1]));
+                    }
+                    let mut v = Vec::with_capacity(4);
+                    v.extend([v0, v1]);
+                    loop {
+                        v.push(self.value(r)?);
+                        if !self.more(b']')? {
+                            return Some(Value::Array(v));
+                        }
+                    }
                 }
                 b't' => self.lit("true", Value::Bool(true)),
                 b'f' => self.lit("false", Value::Bool(false)),
@@ -1004,12 +1052,12 @@ pub(crate) mod fast_json {
                     let n = self.0.bytes().take_while(u8::is_ascii_digit).count();
                     let (h, t) = self.0.split_at_checked(n)?;
                     if n > 19 || (n > 1 && h.starts_with('0')) || t.starts_with(['.', 'e', 'E']) {
-                        return self.resume(0);
+                        return self.resume::<serde_json::Number>(0).map(Value::Number);
                     }
                     self.0 = t;
                     Some(Value::Number(h.parse::<u64>().ok()?.into()))
                 }
-                b'-' => self.resume(0),
+                b'-' => self.resume::<serde_json::Number>(0).map(Value::Number),
                 _ => None,
             }
         }
@@ -1024,37 +1072,79 @@ pub(crate) mod fast_json {
             self.0 = (!over).then(|| self.0.get(off..))??;
             Some(val)
         }
-
-        pub(crate) fn tagged<F: TaggedFields>(
-            &mut self,
-            p: impl FnOnce(&mut Self) -> Option<F::Output>,
-        ) -> Option<F::Output> {
-            let start = self.0;
-            p(self).or_else(|| {
-                self.0 = start;
-                self.resume::<TaggedValue<F>>(125).map(|v| v.0)
-            })
+        #[cold]
+        #[inline(never)]
+        pub(crate) fn rtag<F: TaggedFields>(&mut self, start: &'a str) -> Option<F::Output> {
+            self.0 = start;
+            self.resume::<TaggedValue<F>>(125).map(|v| v.0)
         }
     }
 
     #[inline(always)]
-    fn plain_question(cur: &mut Cursor<'_>) -> Option<DecisionQuestion> {
-        let (mut seen, mut instructions, mut name) = (0u8, None, None);
+    fn plain_predicate(cur: &mut Cursor<'_>) -> Option<(String, Option<String>)> {
+        let (mut seen, mut instructions, mut name) = (0u8, String::new(), None);
         let mut more = cur.open(b'{', b'}')?;
         while more {
-            match cur.key()?.as_ref() {
-                "type" => mark(&mut seen, 1).filter(|()| cur.str_slice() == Some("predicate"))?,
-                "instructions" => instructions = Some(cur.seen_str(&mut seen, 2)?),
-                "name" if cur.0.starts_with('"') => name = Some(cur.seen_str(&mut seen, 4)?),
-                _ => return None,
+            if cur.field(r#""type""#) {
+                mark(&mut seen, 1)?;
+                cur.0 = cur.0.strip_prefix(r#""predicate""#)?;
+            } else if cur.field(r#""instructions""#) {
+                instructions = cur.seen_str(&mut seen, 2)?;
+            } else if cur.field(r#""name""#) && cur.0.starts_with('"') {
+                name = Some(cur.seen_str(&mut seen, 4)?);
+            } else {
+                return None;
             }
             more = cur.more(b'}')?;
         }
-        ((seen & 3) == 3).then(|| DecisionQuestion::Predicate {
-            instructions: instructions.unwrap_or_default(),
-            name,
-            other: Map::new(),
-        })
+        ((seen & 3) == 3).then_some((instructions, name))
+    }
+
+    #[inline(always)]
+    fn read_input(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut DecisionsRequest) -> Option<()> {
+        mark(seen, 2)?;
+        match &mut req.input {
+            DecisionInput::Text(slot) if cur.0.starts_with('"') => *slot = cur.str_owned()?,
+            _ if cur.0.starts_with('[') => req.input = DecisionInput::Messages(cur.resume(126)?),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    fn read_qs(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut DecisionsRequest) -> Option<()> {
+        use DecisionQuestion::Predicate;
+        mark(seen, 4)?;
+        let mut qm = cur.open(b'[', b']')?;
+        req.questions = Vec::with_capacity(usize::from(qm) * 4);
+        while qm {
+            let start = cur.0;
+            if let Some((instructions, name)) = plain_predicate(cur) {
+                req.questions.push(Predicate {
+                    instructions,
+                    name,
+                    other: Map::new(),
+                });
+            } else {
+                req.questions.push(cur.rtag::<QFields>(start)?);
+            }
+            qm = cur.more(b']')?;
+        }
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn field_slow(cur: &mut Cursor<'_>, seen: &mut u8, req: &mut DecisionsRequest) -> Option<()> {
+        let key = cur.key()?;
+        match key.as_ref() {
+            "model" => req.model = cur.seen_str(seen, 1)?,
+            "input" => read_input(cur, seen, req)?,
+            "questions" => read_qs(cur, seen, req)?,
+            "safety_identifier" => req.safety_identifier = cur.opt(seen, 8, |c| c.str_owned())?,
+            _ => drop(req.other.insert(key.into_owned(), cur.value(126)?)),
+        }
+        Some(())
     }
 
     impl FastJson for DecisionsRequest {
@@ -1073,30 +1163,14 @@ pub(crate) mod fast_json {
             let (mut cur, mut seen) = (Cursor(text), 0u8);
             let mut more = cur.open(b'{', b'}')?.then_some(true)?;
             while more {
-                let key = cur.key()?;
-                match key.as_ref() {
-                    "model" => req.model = cur.seen_str(&mut seen, 1)?,
-                    "input" => {
-                        mark(&mut seen, 2)?;
-                        req.input = match cur.0.as_bytes().first() {
-                            Some(b'"') => DecisionInput::Text(cur.str_owned()?),
-                            Some(b'[') => DecisionInput::Messages(cur.resume(126)?),
-                            _ => return None,
-                        };
-                    }
-                    "questions" => {
-                        mark(&mut seen, 4)?;
-                        let mut qm = cur.open(b'[', b']')?;
-                        req.questions = Vec::with_capacity(usize::from(qm) * 4);
-                        while qm {
-                            req.questions.push(cur.tagged::<QFields>(plain_question)?);
-                            qm = cur.more(b']')?;
-                        }
-                    }
-                    "safety_identifier" => {
-                        req.safety_identifier = cur.opt(&mut seen, 8, |c| c.str_owned())?;
-                    }
-                    _ => drop(req.other.insert(key.into_owned(), cur.value(126)?)),
+                if cur.field(r#""model""#) {
+                    req.model = cur.seen_str(&mut seen, 1)?;
+                } else if cur.field(r#""input""#) {
+                    read_input(&mut cur, &mut seen, req)?;
+                } else if cur.field(r#""questions""#) {
+                    read_qs(&mut cur, &mut seen, req)?;
+                } else {
+                    field_slow(&mut cur, &mut seen, req)?;
                 }
                 more = cur.more(b'}')?;
             }

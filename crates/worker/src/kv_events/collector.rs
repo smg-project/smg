@@ -151,7 +151,7 @@ pub trait KvEventHost: Send + Sync + 'static {
 /// an events subscription feeds is the host's.
 pub struct KvEventCollector<H: KvEventHost> {
     host: Arc<H>,
-    /// The subscription slots by [`Self::slot_key`]: the live subscription, or
+    /// The subscription slots by [`slot_key`]: the live subscription, or
     /// the reservation a removal leaves until the old task has cleaned up.
     /// A slot holds its members too, the worker objects its stream is for.
     /// One mutex over the map, so a slot is read and replaced on one turn;
@@ -209,7 +209,7 @@ pub(super) trait WorkerLookup: Send + Sync {
     }
 
     fn if_not_superseded(&self, worker: &Arc<dyn Worker>, f: &mut dyn FnMut()) -> bool {
-        if liveness::is_superseded(worker) || self.is_superseded_handle(worker) {
+        if liveness::is_retired(worker) || self.is_superseded_handle(worker) {
             return false;
         }
         f();

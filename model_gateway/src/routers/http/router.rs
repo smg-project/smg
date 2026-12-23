@@ -104,7 +104,9 @@ use crate::{
                 is_request_timeout, is_retryable_response, is_retryable_status, mark_non_retryable,
                 request_timeout_response, RetryExecutor,
             },
-            snapshot::{BodyFacts, RoutingPool, WorkerRegistry, WorkerRegistryExt},
+            snapshot::{
+                BodyFacts, ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt,
+            },
             stream::GuardedStream,
             worker_selection::{SelectWorkerRequest, WorkerSelector},
         },
@@ -128,6 +130,7 @@ use crate::{
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantCharge, TenantEstimate, TenantReservation},
             usage::{self, InterruptedUsage, StreamUsageObserver, TenantUsageTarget},
+            ResolvedModel,
         },
         inference_pool::{
             pool_route_unsupported, pool_unavailable, scope_of_extensions, scope_of_meta,
@@ -608,7 +611,29 @@ impl Router {
         )
     }
 
-    /// Route a typed request to a worker serving `model_id`, retried as the
+    pub(crate) fn route_typed_request_of<'a, T>(
+        &'a self,
+        headers: Option<&'a HeaderMap>,
+        tenant_meta: Option<&'a TenantRequestMeta>,
+        caller: Option<&'a TenantRequestMeta>,
+        typed_req: T,
+        route: &'static str,
+        model_id: &'a str,
+    ) -> impl Future<Output = Response> + Send + 'a
+    where
+        T: TenantCharge + serde::Serialize + Send + 'a,
+    {
+        self.route_resolved_request(
+            headers,
+            tenant_meta,
+            caller,
+            typed_req,
+            route,
+            ResolvedModel::new(&self.worker_registry, model_id),
+        )
+    }
+
+    /// Route a typed request to a worker serving `model`, retried as the
     /// model's retry config allows. With `tenant_meta` (the routes that take a
     /// tenant reservation) and the tenant rate limiter on, the request
     /// reserves its estimate once, before any dispatch, and the one answer the
@@ -627,14 +652,14 @@ impl Router {
     /// route charges: a route that takes no reservation still holds one.
     /// It is stated to Grand Central under a spec that reads a
     /// caller ([`Self::select_worker_for_attempt`]).
-    pub(crate) fn route_typed_request_of<'a, T>(
+    fn route_resolved_request<'a, T>(
         &'a self,
         headers: Option<&'a HeaderMap>,
         tenant_meta: Option<&'a TenantRequestMeta>,
         caller: Option<&'a TenantRequestMeta>,
         typed_req: T,
         route: &'static str,
-        model_id: &'a str,
+        model: ResolvedModel<'a>,
     ) -> impl Future<Output = Response> + Send + 'a
     where
         T: TenantCharge + serde::Serialize + Send + 'a,
@@ -643,11 +668,10 @@ impl Router {
         let is_stream = typed_req.is_stream();
         let samples = typed_req.samples_per_prompt();
         let routing = self.routing_derivatives(headers, &typed_req);
-        // Resolve once, here, so every registry, policy and metrics lookup
-        // below is keyed by the canonical model ID. Only `get_by_model`
-        // understands aliases; retry configs, hash rings and policies do not,
-        // and an alias would silently fall back to router defaults.
-        let canonical_model = self.worker_registry.resolve_model_alias(model_id);
+        let ResolvedModel {
+            requested: model_id,
+            canonical: canonical_model,
+        } = model;
         let estimate = tenant_rate_limit::estimate(
             self.rate_limit_manager.as_deref(),
             tenant_meta,
@@ -1151,7 +1175,8 @@ impl Router {
             _ => miss,
         };
         let shedding = self.worker_registry.overload_shed_enabled();
-        let failure = match placement::classify_miss(miss, pool.as_slice(), named, shedding) {
+        let (slice, sum) = (pool.as_slice(), pool.summary());
+        let failure = match placement::classify_miss(miss, slice, sum, named, shedding) {
             MissVerdict::AllOverloaded(block) => return SelectionRefusal::AllOverloaded(block),
             MissVerdict::Other(failure) => failure,
         };
@@ -1800,7 +1825,7 @@ impl Router {
         if inputs.hold.is_some_and(placement::RequestHold::waits) {
             return Err(placement::decision_failed(model_id));
         }
-        placed.map_err(|miss| self.transcription_refusal(model_id, all_workers, scope, miss))
+        placed.map_err(|miss| self.transcription_refusal(model_id, &snapshot, pool, scope, miss))
     }
 
     async fn ask_transcription_worker(
@@ -1861,7 +1886,7 @@ impl Router {
             return Err(placement::decision_failed(model_id));
         }
         placed.map_err(|miss| {
-            self.transcription_refusal(model_id, snapshot.pool(pool), attempt.scope, miss)
+            self.transcription_refusal(model_id, &snapshot, pool, attempt.scope, miss)
         })
     }
 
@@ -1900,10 +1925,12 @@ impl Router {
     fn transcription_refusal(
         &self,
         model_id: &str,
-        all_workers: &[Arc<dyn Worker>],
+        snapshot: &ModelWorkerSnapshot,
+        pool: RoutingPool,
         scope: Option<&InferencePoolScope>,
         miss: placement::SingleMiss,
     ) -> Response {
+        let all_workers = snapshot.pool(pool);
         let scoped_workers: Option<Vec<Arc<dyn Worker>>> = if let Some(pool) = scope {
             let filtered: Vec<Arc<dyn Worker>> = all_workers
                 .iter()
@@ -1924,8 +1951,12 @@ impl Router {
             None
         };
         let candidates = scoped_workers.as_deref().unwrap_or(all_workers);
+        let summary = scoped_workers
+            .is_none()
+            .then(|| snapshot.routing().pool_summary(pool).map(Arc::as_ref))
+            .flatten();
         let unavailable = || {
-            if candidates.iter().any(|w| w.is_available()) {
+            if overload::any_available_with(candidates, summary) {
                 "Policy returned no eligible worker"
             } else {
                 "All workers are unavailable (circuit breaker open or unhealthy)"
@@ -1934,6 +1965,7 @@ impl Router {
         let resp = match placement::miss_failure(
             miss,
             candidates,
+            summary,
             model_id,
             self.worker_registry.overload_shed_enabled(),
         ) {
@@ -2932,7 +2964,7 @@ fn relay_transcription_stream(
         clippy::disallowed_methods,
         reason = "fire-and-forget stream relay; gateway shutdown need not wait for individual stream forwarding"
     )]
-    tokio::spawn(async move {
+    tokio::spawn(placement::scope_relay_outcome(async move {
         let mut stream = stream;
         let mut stream_failed = false;
         let mut client_disconnected = false;
@@ -2982,7 +3014,7 @@ fn relay_transcription_stream(
             return;
         }
         outcome.answered(effective_status, start);
-    });
+    }));
     // The load guard rides in the body's own stream: released when
     // the body is dropped, at its end or when the client leaves.
     let body = Body::from_stream(GuardedStream::new(ReceiverStream::new(rx), load_guard));
@@ -3052,14 +3084,21 @@ async fn untraced<F: Future>(future: F) -> F::Output {
 pub(crate) async fn send_with_stale_conn_retry(
     builder: reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, reqwest::Error> {
+    send_with_stale_conn_retry_if(builder, || true).await
+}
+
+pub(crate) async fn send_with_stale_conn_retry_if(
+    builder: reqwest::RequestBuilder,
+    should_retry: impl FnOnce() -> bool,
+) -> Result<reqwest::Response, reqwest::Error> {
     let retry = builder.try_clone();
     match untraced(builder.send()).await {
         Err(e) if is_pre_response_transport_error(&e) => match retry {
-            Some(retry) => {
+            Some(retry) if should_retry() => {
                 Metrics::record_upstream_send_retry(metrics_labels::ROUTER_HTTP);
                 untraced(retry.send()).await
             }
-            None => Err(e),
+            _ => Err(e),
         },
         other => other,
     }
@@ -3575,7 +3614,7 @@ async fn watch_handed_back<W: Future<Output = Response>>(
         return work.await;
     };
     let mut work = std::pin::pin!(work);
-    std::future::poll_fn(|cx| {
+    let (response, wait) = std::future::poll_fn(|cx| {
         let polled = work.as_mut().poll(cx);
         let wait = state.lock().preemptible.take();
         let put_out = wait
@@ -3593,22 +3632,22 @@ async fn watch_handed_back<W: Future<Output = Response>>(
                     let outcome = guard.outcome.take();
                     drop(guard);
                     drop((outcome, wait));
-                    Poll::Ready(answer)
+                    Poll::Ready((answer, None))
                 }
             }
             (Some(answer), Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
                 let provisional = matches!(outcome, Some(HandedBackOutcome::Placed(_)));
                 drop((outcome, wait));
-                Poll::Ready(if provisional { response } else { answer })
+                Poll::Ready((if provisional { response } else { answer }, None))
             }
-            (None, Poll::Ready(mut response)) => {
+            (None, Poll::Ready(response)) => {
                 let outcome = state.lock().outcome.take();
-                match (outcome, wait) {
-                    (None, Some(wait)) => placement::attach_preemptible(&mut response, wait),
-                    other => drop(other),
-                }
-                Poll::Ready(response)
+                let wait = match (outcome, wait) {
+                    (None, Some(wait)) => Some(wait),
+                    _ => None,
+                };
+                Poll::Ready((response, wait))
             }
             (None, Poll::Pending) => {
                 if let Some(wait) = wait {
@@ -3618,7 +3657,11 @@ async fn watch_handed_back<W: Future<Output = Response>>(
             }
         }
     })
-    .await
+    .await;
+    match wait {
+        Some(wait) => placement::await_first_frame(response, wait).await,
+        None => response,
+    }
 }
 
 async fn route_request<S>(mut route: S, req: Request<Body>) -> Response
@@ -3669,12 +3712,32 @@ impl RouterTrait for Router {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        self.route_typed_request(
+        let model = ResolvedModel::new(&self.worker_registry, model_id);
+        let mut body = Arc::unwrap_or_clone(body);
+        if let Err(validation) = model.prepare_chat(&mut body) {
+            // A valid buffered request must reach carried_handback, even if its pool emptied.
+            let served = model.id();
+            let scope = scope_of_meta(Some(tenant_meta));
+            let response = if self.has_selection_candidates(served, scope) {
+                validation
+            } else {
+                self.report_refusal(
+                    "Router::route_typed_request",
+                    served,
+                    placement_response(served, scope, PlacementFailure::NoCandidates),
+                )
+            };
+            self.begin_route("/v1/chat/completions", served, body.stream)
+                .answered_typed(&response, Instant::now());
+            return response;
+        }
+        self.route_resolved_request(
             headers,
             Some(tenant_meta),
-            super::chat_for_upstream(Arc::unwrap_or_clone(body)),
+            Some(tenant_meta),
+            body,
             "/v1/chat/completions",
-            model_id,
+            model,
         )
         .await
     }
@@ -8569,14 +8632,14 @@ mod tests {
             errors: Arc::clone(&errors),
             refusal_lines: Arc::clone(&refusal_lines),
         });
+        let clock = placement::tests::refusal_log_clock();
         let router = create_test_regular_router();
         for worker in router.worker_registry.get_all() {
             worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
         }
         let allowance = usize::try_from(placement::REFUSAL_LINES_PER_SECOND).unwrap();
         let refusals = 5 * allowance;
-
-        for (model, status, code) in [
+        let cases = [
             (
                 UNKNOWN_MODEL_ID,
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -8587,8 +8650,10 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 placement::MODEL_NOT_FOUND_CODE,
             ),
-        ] {
-            for _ in 0..refusals {
+        ];
+        let send = |model: &'static str, status: StatusCode, code: &'static str| {
+            let router = &router;
+            async move {
                 let response = router
                     .route_typed_request(
                         None,
@@ -8608,15 +8673,40 @@ mod tests {
                     "the {code} refusal is marked as reported, so the access log keeps quiet"
                 );
             }
+        };
+
+        for (i, &(model, status, code)) in cases.iter().enumerate() {
+            for _ in 0..refusals {
+                send(model, status, code).await;
+            }
+            assert_eq!(
+                refusal_lines.load(AtomicOrdering::Relaxed),
+                (i + 1) * allowance,
+                "{refusals} refusals of {code} inside one second write {allowance} lines"
+            );
         }
+        clock.advance(placement::REFUSAL_LOG_WINDOW - Duration::from_millis(1));
+        for (model, status, code) in cases {
+            send(model, status, code).await;
+        }
+        assert_eq!(
+            refusal_lines.load(AtomicOrdering::Relaxed),
+            2 * allowance,
+            "the allowance stays spent until the second ends"
+        );
+        clock.advance(Duration::from_millis(1));
+        for (model, status, code) in cases {
+            send(model, status, code).await;
+        }
+        assert_eq!(
+            refusal_lines.load(AtomicOrdering::Relaxed),
+            2 * allowance + 2,
+            "a new second opens a fresh allowance for each kind"
+        );
         assert_eq!(
             errors.load(AtomicOrdering::Relaxed),
             0,
             "a refusal is not an error of the gateway"
-        );
-        assert!(
-            refusal_lines.load(AtomicOrdering::Relaxed) <= 2 * allowance,
-            "{refusals} refusals of each kind inside one second write at most {allowance} lines each"
         );
     }
 
