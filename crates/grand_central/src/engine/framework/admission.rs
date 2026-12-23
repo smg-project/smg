@@ -3189,7 +3189,7 @@ pub(crate) struct Admitted {
     turning: Mutex<()>,
     owes: Arc<(AtomicBool, AtomicI32)>,
     in_flight_wake: OnceLock<InFlightWake>,
-    stale: Arc<StaleQueue>,
+    stale: OnceLock<Arc<StaleQueue>>,
 }
 
 impl Drop for Admitted {
@@ -3233,7 +3233,7 @@ impl Admitted {
             turning: Mutex::default(),
             owes: Arc::default(),
             in_flight_wake: OnceLock::new(),
-            stale: Arc::default(),
+            stale: OnceLock::new(),
         }
     }
 
@@ -3257,10 +3257,14 @@ impl Admitted {
         let _ = self.in_flight_wake.set(InFlightWake { id, wake });
     }
     pub(crate) fn share_stale_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        let _ = self.stale.wake.set(InFlightWake { id: 0, wake });
+        let _ = self.stale_queue().wake.set(InFlightWake { id: 0, wake });
     }
+    fn stale_queue(&self) -> &Arc<StaleQueue> {
+        self.stale.get_or_init(Arc::default)
+    }
+    #[cfg(test)]
     pub(crate) fn has_stale_rooms(&self) -> bool {
-        self.stale.has.load(SeqCst)
+        self.stale.get().is_some_and(|s| s.has.load(SeqCst))
     }
 
     pub(crate) const fn sized(&self) -> bool {
@@ -3598,7 +3602,7 @@ impl Admitted {
                     &self.owes,
                     self.first.get_or_init(FirstPass::default),
                 ),
-                (model, own, &self.stale),
+                (model, own, self.stale_queue()),
             )
         };
         let load_limits = Arc::new_cyclic(made);
@@ -3818,15 +3822,16 @@ impl Admitted {
         self.recheck_stale(limits, STALE_PLACEMENT_BUDGET, false).2
     }
     pub(crate) fn schedule_stale_room(&self, limits: &LoadLimits) {
-        self.stale.queue(limits);
-        self.stale.wake();
+        let queue = self.stale_queue();
+        queue.queue(limits);
+        queue.wake();
     }
     pub(crate) fn reconcile_pending_stale(&self) -> bool {
-        if !self.has_stale_rooms() {
+        let Some(stale) = self.stale.get().filter(|s| s.has.load(SeqCst)) else {
             return false;
-        }
-        let mut rooms = self.stale.rooms.lock();
-        self.stale.has.store(false, SeqCst);
+        };
+        let mut rooms = stale.rooms.lock();
+        stale.has.store(false, SeqCst);
         let queued = std::mem::take(&mut *rooms);
         drop(rooms);
         let mut reopened = false;

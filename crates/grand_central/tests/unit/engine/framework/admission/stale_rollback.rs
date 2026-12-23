@@ -867,7 +867,7 @@ fn stale_rollback_reconcile_pending_stale_releases_stale_rooms_lock_before_reche
     let adm_cb = Arc::clone(&admitted);
     let _hook = on_worker_load(move |_| {
         saw_cb.store(true, SeqCst);
-        if adm_cb.stale.rooms.is_locked() {
+        if adm_cb.stale.get().is_some_and(|s| s.rooms.is_locked()) {
             locked_cb.store(true, SeqCst);
         }
     });
