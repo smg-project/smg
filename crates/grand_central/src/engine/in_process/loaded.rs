@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "controller"))]
+use std::cell::Cell;
 #[cfg(feature = "controller")]
 use std::sync::atomic::Ordering;
 use std::{
@@ -191,6 +193,8 @@ impl InProcess {
         lent: LentList<'_>,
         live: Option<&OnceLock<Arc<()>>>,
     ) -> PoolMembers {
+        #[cfg(all(test, feature = "controller"))]
+        MADE_OF_CALLS.with(|calls| calls.set(calls.get() + 1));
         assert!(
             lent.facts
                 .is_none_or(|facts| facts.len() == lent.workers.len()),
@@ -259,4 +263,14 @@ impl InProcess {
         let document = self.in_force();
         self.under(&document).members_of(lent)
     }
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static MADE_OF_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_made_of_calls() -> usize {
+    MADE_OF_CALLS.with(|calls| calls.replace(0))
 }
