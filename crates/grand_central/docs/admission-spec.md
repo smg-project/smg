@@ -15,7 +15,6 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 | [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states; no-tenant requests and tenants past 65,536 each share one default-sized fallback budget. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` and their `mode` are main's. |
 
-Both the `refusal` block (including under the standalone controller) and a queue's `preemptible` are now on main.
 Each queue below reads the request's [priority after its tenant's cap](policy-spec.md#tenants).
 
 ## The spec
@@ -68,7 +67,7 @@ It also refuses these:
 | `admissions.NAME.scheduler.queues` | No queue, or more than eight queues. |
 | `admissions.NAME.scheduler.queues[N].priority` | A priority that an earlier queue states, or no priority beside another queue. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
-| `admissions.NAME.scheduler.refusal` | A written `refusal` block in an active admission on a host that does not declare `answering_refusal_blocks`. |
+| `admissions.NAME.rate_limits[N].refusal`, `admissions.NAME.scheduler.refusal` | A `refusal` block in an active admission on a host that does not declare `answering_refusal_blocks`. A rate limit's block is named before the scheduler's. |
 | The six words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them, and a seventh of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |
