@@ -376,6 +376,7 @@ pub(crate) struct OverlapCap {
     pub cap: u64,
     pub reqs: u32,
     pub ph: bool,
+    pub depth: bool,
 }
 type OverlapScratch = (Vec<OverlapCap>, Vec<(u64, u64)>);
 thread_local! {
@@ -401,12 +402,13 @@ pub(crate) fn with_overlap_caps<R>(
             let d = at.saturating_duration_since(view.origin).as_micros();
             let cutoff = released_through(u64::try_from(d).unwrap_or(u64::MAX), delay, ttl);
             max_c = max_c.max(cutoff);
-            let reqs = r.waiting_reqs;
+            let (reqs, depth) = (r.waiting_reqs, r.waiting_tokens == 0);
             caps.push(OverlapCap {
                 cutoff,
                 cap,
                 reqs,
                 ph,
+                depth,
             });
         }
     }

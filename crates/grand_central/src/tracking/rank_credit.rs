@@ -633,38 +633,43 @@ impl RankCredit {
     ) -> OverlapRead {
         let from = caps.partition_point(|c| c.cutoff <= rel);
         let win = from < caps.len();
+        let read_ended = || {
+            ec.map_or(0, |(p, d)| {
+                let td = self.told_delay();
+                let ok = td.load(Ordering::Acquire) >= d;
+                let dn = self.done.load(Ordering::Acquire);
+                let ok = ok && dn >> DONE_BITS == p && td.load(Ordering::Acquire) >= d;
+                u32::from(ok) * (dn & DONE_MASK) as u32
+            })
+        };
+        let mut out = OverlapRead::default();
         let (mut lanes, mut empty) = (None, false);
         if win && !self.reaches(rel) && self.held_word().0 == 0 {
-            empty = true;
-        } else if win {
-            buckets.clear();
-            buckets.resize(caps.len() - from, (0, 0));
-            let mut l = self.lock_lanes();
-            if self.release_from.load(Ordering::Acquire) <= rel {
-                self.released_through().fetch_max(rel, Ordering::SeqCst);
-                self.release_held(&mut l, rel);
-            }
-            lanes = Some(l);
-        } else if self.reaches(rel) {
-            self.release_through(rel);
-        }
-        #[cfg(test)]
-        tests::pause_after_overlap_fast_check();
-        let mut out = OverlapRead::default();
-        if let Some((p, d)) = ec {
-            let td = self.told_delay();
-            let ok = td.load(Ordering::Acquire) >= d;
-            let dn = self.done.load(Ordering::Acquire);
-            let ok = ok && dn >> DONE_BITS == p && td.load(Ordering::Acquire) >= d;
-            out.ended = u32::from(ok) * (dn & DONE_MASK) as u32;
+            #[cfg(test)]
+            tests::pause_after_overlap_fast_check();
+            out.ended = read_ended();
+            empty = self.held_word().0 == 0 && !self.reaches(rel);
         }
         if !empty {
+            if win {
+                buckets.clear();
+                buckets.resize(caps.len() - from, (0, 0));
+                let mut l = self.lock_lanes();
+                if self.release_from.load(Ordering::Acquire) <= rel {
+                    self.released_through().fetch_max(rel, Ordering::SeqCst);
+                    self.release_held(&mut l, rel);
+                }
+                lanes = Some(l);
+            } else if self.reaches(rel) {
+                self.release_through(rel);
+            }
+            out.ended = read_ended();
             let h = self.held_word();
             (out.sent, out.est) = (self.sent_behind(&h), self.estimated_behind(&h));
         }
-        let mut m_req = 0u64;
+        let (mut m_req, mut ph_freed) = (0u64, 0u64);
         if let Some(lanes) = lanes.filter(|_| out.sent.requests > 0) {
-            let active = &caps[from..];
+            let active = &mut caps[from..];
             let hi = active[active.len() - 1].cutoff;
             let mut add = |at, w, n| {
                 let b = &mut buckets[active.partition_point(|c| c.cutoff < at)];
@@ -684,9 +689,38 @@ impl RankCredit {
                 let u = mean.filter(|_| sz.is_unsized());
                 add(at, u64::from(u.unwrap_or_else(|| sz.read())), 1);
             }
-            let mut sr = 0u64;
-            for (&(_, br), c) in buckets.iter().zip(active) {
-                (sr, m_req) = (sr + br, (sr + br).min(m_req + u64::from(c.reqs)));
+            drop(lanes);
+            let (mut st, mut sr, mut ph_spill) = (0u64, 0u64, 0u64);
+            for (&(bt, br), c) in buckets.iter().zip(active.iter_mut()) {
+                (st, sr) = (st + bt, sr + br);
+                let (r, cap) = if c.reqs == 0 {
+                    (0, c.cap)
+                } else {
+                    let r = sr.min(u64::from(c.reqs));
+                    let cap = if c.depth {
+                        c.cap.min(r.saturating_mul(u64::from(mean.unwrap_or(0))))
+                    } else {
+                        c.cap
+                    };
+                    (r, cap)
+                };
+                let t = st.min(cap);
+                c.cap -= t;
+                m_req += r;
+                out.matched += t;
+                (st, sr) = (st - t, sr - r);
+                if c.ph {
+                    ph_spill += t;
+                } else if r > 0 && sr == 0 && ph_spill > 0 {
+                    let shift = ph_spill.min(cap - t);
+                    (ph_spill, ph_freed) = (ph_spill - shift, ph_freed + shift);
+                }
+                if sr == 0 {
+                    (st, ph_spill) = (0, 0);
+                }
+                if st == 0 {
+                    (sr, ph_spill) = (0, 0);
+                }
             }
         }
         out.matched_reqs = m_req as u32;
@@ -694,16 +728,13 @@ impl RankCredit {
             let d = (k + u64::from(out.sent.requests)).saturating_sub(m_req);
             u64::from(inf).saturating_sub(d) * u64::from(m)
         });
-        for c in caps.iter_mut().filter(|c| c.ph) {
-            let t = out.rem.min(c.cap);
-            (c.cap, out.rem) = (c.cap - t, out.rem - t);
-        }
-        if win && out.sent.requests > 0 {
-            let mut s = 0u64;
-            for (&(bt, _), c) in buckets.iter().zip(&caps[from..]) {
-                (s, out.matched) = (s + bt, (s + bt).min(out.matched + c.cap));
-            }
-        }
+        let ph_left = caps
+            .iter()
+            .filter(|c| c.ph)
+            .map(|c| c.cap)
+            .sum::<u64>()
+            .saturating_add(ph_freed);
+        out.rem = out.rem.saturating_sub(ph_left);
         out
     }
 

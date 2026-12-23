@@ -1446,18 +1446,21 @@ fn read_overlap_is_coherent_across_unsized_sends_post_window_sends_and_unaccount
             cap: 1_500,
             reqs: 0,
             ph: true,
+            depth: false,
         },
         OverlapCap {
             cutoff: 200,
             cap: 2_000,
             reqs: 0,
             ph: true,
+            depth: false,
         },
         OverlapCap {
             cutoff: 300,
             cap: 2_500,
             reqs: 1,
             ph: false,
+            depth: false,
         },
     ];
     let mut buckets = Vec::new();
@@ -1473,8 +1476,9 @@ fn read_overlap_is_coherent_across_unsized_sends_post_window_sends_and_unaccount
     assert_eq!(rd.sent.unsized_requests, 1);
     assert_eq!(rd.est, 600);
     assert_eq!(rd.matched_reqs, 1);
-    assert_eq!(rd.rem, 0);
-    assert_eq!(rd.matched, 3_000);
+    assert_eq!(rd.rem, 500);
+    assert_eq!(rd.matched, 3_500);
+    assert_eq!(rd.matched - rd.rem, 3_000);
 
     let mut caps_running = vec![
         OverlapCap {
@@ -1482,18 +1486,21 @@ fn read_overlap_is_coherent_across_unsized_sends_post_window_sends_and_unaccount
             cap: 1_500,
             reqs: 0,
             ph: true,
+            depth: false,
         },
         OverlapCap {
             cutoff: 200,
             cap: 2_000,
             reqs: 0,
             ph: true,
+            depth: false,
         },
         OverlapCap {
             cutoff: 300,
             cap: 2_500,
             reqs: 0,
             ph: false,
+            depth: false,
         },
     ];
     let rd_running = row.read_overlap(
@@ -1514,6 +1521,7 @@ fn read_overlap_is_coherent_across_unsized_sends_post_window_sends_and_unaccount
         cap: 1_000,
         reqs: 0,
         ph: true,
+        depth: false,
     }];
     let rd2 = row2.read_overlap((100, None), (&mut caps2, &mut buckets), None, None);
     assert_eq!(rd2.sent.requests, 2);
@@ -2867,10 +2875,12 @@ async fn empty_credit_fast_path_does_not_double_count_concurrent_in_window_dispa
 async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use kv_index::{record_in, PlacementMap};
+
     use crate::{
         engine::{
-            framework::Filter, view::Candidate, Decides, InProcess, LendsLists, PublishedList,
-            Request, RequestMaker, WorkerLists,
+            framework::Filter, view::Candidate, CacheIndex, CacheIndexes, Decides, DecisionEngine,
+            InProcess, LendsLists, PublishedList, Request, RequestMaker, TokenKey, WorkerLists,
         },
         stages::StageRegistry,
         store::GatewayId,
@@ -2878,10 +2888,24 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
 
     const NONE_POS: u32 = u32::MAX;
 
+    struct MapHost(Arc<PlacementMap>);
+    impl CacheIndexes for MapHost {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+        fn block_size(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn placement_map(&self, _: &str, _: Phase) -> Option<Arc<PlacementMap>> {
+            Some(Arc::clone(&self.0))
+        }
+    }
+
     struct NestedAsk<'a> {
         list: &'a PublishedList,
         loads: &'a Arc<LoadSnapshot>,
         facts: RequestFacts<'a>,
+        ids: &'a [u32],
     }
     impl RequestMaker for NestedAsk<'_> {
         fn model(&self) -> &str {
@@ -2893,6 +2917,9 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
                 facts: self.facts,
                 constraints: Constraints::default(),
             }
+        }
+        fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+            Some(TokenKey::of(std::borrow::Cow::Borrowed(self.ids), 0))
         }
         fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
             Some(self.loads)
@@ -2912,11 +2939,13 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         workers: Arc<[Arc<dyn Worker>]>,
         snap_a: Arc<LoadSnapshot>,
         snap_b: Arc<LoadSnapshot>,
+        snap_inner: Arc<LoadSnapshot>,
         snap_c: Arc<LoadSnapshot>,
         outer_clock: Arc<DecisionClock>,
         inner_clock: Arc<DecisionClock>,
         clock_spec: Arc<AppliedSpec>,
         clock_pool: Arc<PoolRecords>,
+        ids: Arc<[u32]>,
         now: Instant,
         arm1_pick: Arc<AtomicU32>,
         arm2_pick: Arc<AtomicU32>,
@@ -2949,7 +2978,7 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
                 "outer decision must bind overlap before filter runs"
             );
 
-            // Macro arm 1 (`records::decide`): inner snapshot B reuses worker `a`'s slot (1000 -> 8000).
+            // Macro arm 1 (`records::decide`): inner snapshot B reuses worker `a`'s slot (4000 -> 8000).
             let live_b = Live::at(
                 self.inner_spec.engine(),
                 &self.outer_clock,
@@ -2973,19 +3002,20 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
                 Ordering::Relaxed,
             );
 
-            // Macro arm 2 (`in_process/single.rs::by_facts`): inner host copies `facts` against snapshot B.
+            // Macro arm 2 (`in_process/single.rs::by_facts`): affinity holder `has-room` check in `looked_up`.
             let d2 = self
                 .inner_host
                 .decide_under(
                     GatewayId::LOCAL,
                     &NestedAsk {
                         list: &self.inner_list,
-                        loads: &self.snap_b,
+                        loads: &self.snap_inner,
                         facts: *facts,
+                        ids: &self.ids,
                     },
                     self.now,
                 )
-                .expect("nested InProcess decision")
+                .expect("nested InProcess affinity decision")
                 .whole()
                 .expect("whole")
                 .0
@@ -3059,8 +3089,46 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         false,
     ));
 
-    let t_ph = Instant::now() + Duration::from_secs(5);
+    let inner_host_spec = spec_from_json(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "boundaries": [16, 48] },
+        "index": { "*": { "kind": "hash" } },
+        "profiles": {
+            "p": {
+                "filter": [
+                    "healthy",
+                    {
+                        "has-room": {
+                            "used": {
+                                "load.waiting_uncached_tokens": 1.0,
+                                "sent.tokens": 1.0
+                            },
+                            "capacity_per_worker": 5_000.0
+                        }
+                    }
+                ],
+                "score": [
+                    { "prefix-affinity": { "weight": 3.0, "threshold": 0.0 } },
+                    { "least-requests": { "weight": 1.0 } }
+                ],
+                "pick": "best"
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "p" }]
+    }));
+    let map = Arc::new(PlacementMap::new());
+    let inner_host = Arc::new(InProcess::new(inner_host_spec));
+    inner_host
+        .affinity()
+        .set_indexes(Arc::new(MapHost(Arc::clone(&map))));
+    let inner_list = Arc::new(PublishedList::new(Arc::clone(&workers)));
+
+    let t_ph = Instant::now() + Duration::from_secs(10);
     let t_send = t_ph - Duration::from_millis(5);
+    let t_send_inner = t_ph + Duration::from_millis(5);
+    let t_ph_b = t_ph + Duration::from_millis(10);
+    let t_ph_inner = t_ph + Duration::from_millis(15);
     let now = t_ph + Duration::from_millis(25);
     let outer_clock = Arc::new(DecisionClock::from_origin(
         t_ph - Duration::from_millis(200),
@@ -3069,6 +3137,32 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         t_ph - Duration::from_millis(500),
     ));
 
+    let ids: Arc<[u32]> = (1..=48).collect();
+    let ttl = Duration::from_secs(60);
+    record_in(
+        &map,
+        None::<[u32; 2]>,
+        &ids,
+        &[48],
+        a.url(),
+        t_send_inner,
+        ttl,
+    );
+    record_in(
+        &map,
+        None::<[u32; 2]>,
+        &ids,
+        &[16],
+        b.url(),
+        t_send_inner,
+        ttl,
+    );
+
+    let idle = EngineLoad {
+        dp_rank_count: Some(1),
+        age_ms: 0,
+        ..Default::default()
+    };
     let peer_5k = EngineLoad {
         waiting_requests: 1,
         waiting_uncached_tokens: Some(5_000),
@@ -3096,6 +3190,40 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         ..Default::default()
     };
 
+    monitor.apply_pushed_load(&a, 0, &idle, t_ph - Duration::from_millis(50));
+    monitor.apply_pushed_load(&b, 0, &idle, t_ph - Duration::from_millis(50));
+    monitor.flush_pushed_for_test();
+    let snap_seed = monitor.load_snapshot();
+    let seed = inner_host
+        .decide_under(
+            GatewayId::LOCAL,
+            &NestedAsk {
+                list: &inner_list,
+                loads: &snap_seed,
+                facts: RequestFacts {
+                    model: "m",
+                    phase: Phase::Single,
+                    prompt_tokens: 4_000,
+                    seed: 1,
+                    ..RequestFacts::default()
+                },
+                ids: &ids,
+            },
+            t_send_inner,
+        )
+        .expect("seed nested affinity host")
+        .whole()
+        .expect("whole")
+        .0;
+    let t0 = *seed
+        .decision
+        .pick()
+        .and_then(|p| p.targets.first())
+        .expect("seed target");
+    assert_eq!(t0.position, 0);
+    let lease = seed.lease.expect("lease").lease;
+    inner_host.with_spec(|s| s.engine().on_dispatched(&lease, &t0, Side::Single, 0));
+
     monitor.apply_pushed_load(&a, 0, &ph_4k, t_ph);
     monitor.apply_pushed_load(&b, 0, &peer_5k, t_ph);
     monitor.flush_pushed_for_test();
@@ -3105,8 +3233,8 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         .and_then(|s| s.overlap_slot)
         .expect("worker a gets overlap slot in snap_a");
 
-    monitor.apply_pushed_load(&a, 0, &ph_8k, t_ph + Duration::from_millis(10));
-    monitor.apply_pushed_load(&b, 0, &peer_5k, t_ph + Duration::from_millis(10));
+    monitor.apply_pushed_load(&a, 0, &ph_8k, t_ph_b);
+    monitor.apply_pushed_load(&b, 0, &peer_5k, t_ph_b);
     monitor.flush_pushed_for_test();
     let snap_b = monitor.load_snapshot();
     assert_eq!(
@@ -3117,6 +3245,18 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         "snap_b must reuse worker a's overlap slot"
     );
 
+    monitor.apply_pushed_load(&a, 0, &ph_4k, t_ph_inner);
+    monitor.apply_pushed_load(&b, 0, &idle, t_ph_inner);
+    monitor.flush_pushed_for_test();
+    let snap_inner = monitor.load_snapshot();
+    assert_eq!(
+        snap_inner
+            .scored_with_baseline_for(a.as_ref())
+            .and_then(|s| s.overlap_slot),
+        Some(slot_a),
+        "snap_inner must reuse worker a's overlap slot"
+    );
+
     monitor.apply_pushed_load(&a, 0, &rep_8k, t_ph + Duration::from_millis(20));
     monitor.apply_pushed_load(&b, 0, &peer_5k, t_ph + Duration::from_millis(20));
     monitor.flush_pushed_for_test();
@@ -3125,8 +3265,6 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
 
     let inner_spec = Arc::new(least_load_spec(None));
     let inner_pool = Arc::new(PoolRecords::new(&workers, &inner_spec, &outer_clock));
-    let inner_host = Arc::new(InProcess::new(least_load_spec(None)));
-    let inner_list = Arc::new(PublishedList::new(Arc::clone(&workers)));
 
     let clock_spec = Arc::new(least_load_spec(None));
     send_to_worker(&clock_spec, &a, 0, inner_clock.micros(t_send), 4_000);
@@ -3144,7 +3282,7 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         Arc::clone(&clock_pick),
         Arc::clone(&clear_pick),
     );
-    let (is, ip, ih, il, ws, sa, sb, sc, oc, ic, cs, cpool) = (
+    let (is, ip, ih, il, ws, sa, sb, si, sc, oc, ic, cs, cpool, id_ref) = (
         Arc::clone(&inner_spec),
         Arc::clone(&inner_pool),
         Arc::clone(&inner_host),
@@ -3152,11 +3290,13 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
         Arc::clone(&workers),
         Arc::clone(&snap_a),
         Arc::clone(&snap_b),
+        Arc::clone(&snap_inner),
         Arc::clone(&snap_c),
         Arc::clone(&outer_clock),
         Arc::clone(&inner_clock),
         Arc::clone(&clock_spec),
         Arc::clone(&clock_pool),
+        Arc::clone(&ids),
     );
     stage_reg
         .filter("reentrant-overlap", move || {
@@ -3168,11 +3308,13 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
                 workers: Arc::clone(&ws),
                 snap_a: Arc::clone(&sa),
                 snap_b: Arc::clone(&sb),
+                snap_inner: Arc::clone(&si),
                 snap_c: Arc::clone(&sc),
                 outer_clock: Arc::clone(&oc),
                 inner_clock: Arc::clone(&ic),
                 clock_spec: Arc::clone(&cs),
                 clock_pool: Arc::clone(&cpool),
+                ids: Arc::clone(&id_ref),
                 now,
                 arm1_pick: Arc::clone(&a1),
                 arm2_pick: Arc::clone(&a2),
@@ -3201,6 +3343,9 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
     let outer_live = Live::at(outer_spec.engine(), &outer_clock, now, Some(&snap_a), None);
     let mut outer_facts = RequestFacts {
         model: "m",
+        phase: Phase::Single,
+        prompt_tokens: 1_000,
+        seed: 2,
         ..RequestFacts::default()
     };
     let outer_dec = decide_pool(
@@ -3219,8 +3364,8 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
     );
     assert_eq!(
         arm2_pick.load(Ordering::Relaxed),
-        1,
-        "nested InProcess::decide_under (arm 2) must rebind overlap to snap_b (8000 > 5000 peer)"
+        0,
+        "nested InProcess affinity preselection (arm 2) must rebind overlap to snap_inner so depth-48 holder fits 5000 has-room cap"
     );
     assert_eq!(
         clock_pick.load(Ordering::Relaxed),
@@ -3239,5 +3384,320 @@ async fn nested_decision_rebinds_overlap_for_inner_snapshot_and_clock() {
             .map(|t| t.position),
         Some(0),
         "outer decision must keep snap_a overlap (4000 < 5000 peer)"
+    );
+}
+
+#[tokio::test]
+async fn token_only_placeholder_does_not_mismatch_small_send_onto_sibling_waiter() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let grouped = make_grpc_worker(&registry, "grpc://ph-small-sib-a.invalid:50051");
+    let peer = make_grpc_worker(&registry, "grpc://ph-small-sib-b.invalid:50051");
+    let workers = [Arc::clone(&grouped), Arc::clone(&peer)];
+    let clock = DecisionClock::new();
+    let t0 = Instant::now() + Duration::from_secs(5);
+    let t_rel = t0 + Duration::from_millis(80);
+    let t_send_old = t0 + Duration::from_millis(70);
+    let t_send_small = t0 + Duration::from_millis(95);
+    let t_ph = t0 + Duration::from_millis(100);
+    let t_sib = t0 + Duration::from_millis(105);
+    let now = t0 + Duration::from_millis(110);
+
+    let grouped_load = |ph_tokens: i32| WorkerLoadResponse {
+        dp_rank_count: 3,
+        dp_rank_count_unverified: true,
+        sampled_at: Some(t_rel),
+        loads: vec![
+            SchedulerLoadSnapshot {
+                dp_rank: 0,
+                sampled_at: Some(t_rel),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 1,
+                is_placeholder: true,
+                num_waiting_reqs: 0,
+                num_waiting_uncached_tokens: ph_tokens,
+                sampled_at: Some(t_ph),
+                ..Default::default()
+            },
+            SchedulerLoadSnapshot {
+                dp_rank: 2,
+                num_waiting_reqs: 1,
+                num_waiting_uncached_tokens: 4_000,
+                sampled_at: Some(t_sib),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let snap = |ph_tokens: i32, peer_tok: i32| {
+        LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (grouped.url().to_owned(), grouped_load(ph_tokens)),
+                (peer.url().to_owned(), reported_load(1, peer_tok, t_sib)),
+            ],
+            |url| registry.get_by_url(url),
+        )
+    };
+
+    grouped.increment_load();
+    grouped.increment_load();
+    let spec = least_load_spec(None);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_send_old), 4_000);
+    send_to_worker(&spec, &grouped, 0, clock.micros(t_send_small), 100);
+    let facts = RequestFacts::default();
+
+    assert_eq!(
+        pick_position(&spec, &workers, &snap(100, 4_500), &clock, now, &facts),
+        Some(0),
+        "100-token send at 95ms matches 100-token placeholder at 100ms, not sibling waiter -> priced 4100 < 4500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap(100, 4_000), &clock, now, &facts),
+        Some(1),
+        "4100 grouped price must still lose to 4000 peer"
+    );
+
+    let spec_split = least_load_spec(None);
+    send_to_worker(&spec_split, &grouped, 0, clock.micros(t_send_small), 4_000);
+    assert_eq!(
+        pick_position(&spec_split, &workers, &snap(100, 5_050), &clock, now, &facts),
+        Some(0),
+        "4000-token send with 100-token placeholder and 4000-token sibling must price 5024 < 5050 peer"
+    );
+    assert_eq!(
+        pick_position(&spec_split, &workers, &snap(3_999, 8_050), &clock, now, &facts),
+        Some(0),
+        "4000-token send with 3999-token placeholder and 4000-token sibling must price 7999 < 8050 peer"
+    );
+}
+
+#[tokio::test]
+async fn depth_only_queue_price_stays_monotonic_as_depth_grows_above_matched_sends() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let w_ph = make_grpc_worker(&registry, "grpc://depth-mono-a.invalid:50051");
+    let w_peer = make_grpc_worker(&registry, "grpc://depth-mono-b.invalid:50051");
+    let workers = [Arc::clone(&w_ph), Arc::clone(&w_peer)];
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+    let clock = DecisionClock::new();
+    let t_send = Instant::now() + Duration::from_secs(5);
+    let t_ph = t_send + Duration::from_millis(5);
+    let now = t_ph + Duration::from_millis(5);
+
+    let snap_for = |depth: u32, peer_tok: u32| {
+        let ph = EngineLoad {
+            waiting_requests: depth,
+            waiting_uncached_tokens: None,
+            dp_rank_count: Some(0),
+            age_ms: 0,
+            ..Default::default()
+        };
+        let peer_load = EngineLoad {
+            waiting_requests: 1,
+            waiting_uncached_tokens: Some(peer_tok),
+            dp_rank_count: Some(1),
+            age_ms: 0,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&w_ph, 0, &ph, t_ph);
+        monitor.apply_pushed_load(&w_peer, 0, &peer_load, t_ph);
+        monitor.flush_pushed_for_test();
+        monitor.load_snapshot()
+    };
+
+    w_ph.increment_load();
+    w_ph.increment_load();
+    let spec = least_load_spec(None);
+    send_to_worker(&spec, &w_ph, 0, clock.micros(t_send), 4_000);
+    let facts = RequestFacts::default();
+
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(1, 4_500), &clock, now, &facts),
+        Some(1),
+        "2 in-flight, 1 eligible 4000-token send, depth 1 -> 5024 > 4500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(1, 5_500), &clock, now, &facts),
+        Some(0),
+        "depth 1 -> 5024 < 5500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(2, 4_500), &clock, now, &facts),
+        Some(1),
+        "depth 2 must not drop from 5024 to 4000: only 1 matched share deducted -> 5024 > 4500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(2, 5_500), &clock, now, &facts),
+        Some(0),
+        "depth 2 -> 5024 < 5500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(3, 5_500), &clock, now, &facts),
+        Some(1),
+        "depth 3 -> 6048 > 5500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(3, 6_500), &clock, now, &facts),
+        Some(0),
+        "depth 3 -> 6048 < 6500 peer"
+    );
+
+    w_ph.decrement_load();
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(1, 4_500), &clock, now, &facts),
+        Some(0),
+        "1 in-flight, depth 1 -> 4000 < 4500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(2, 4_500), &clock, now, &facts),
+        Some(1),
+        "1 in-flight, depth 2 -> 5024 > 4500 peer"
+    );
+    assert_eq!(
+        pick_position(&spec, &workers, &snap_for(3, 5_500), &clock, now, &facts),
+        Some(1),
+        "1 in-flight, depth 3 -> 6048 > 5500 peer"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[tokio::test]
+async fn empty_credit_fast_path_revalidates_after_reading_done_for_post_window_booking_and_completion(
+) {
+    use smg_worker::worker::WorkerType;
+
+    use crate::{
+        engine::view::{LoadRow, OverlapView, Role},
+        stages::scorers::tests::{candidate, kept, report},
+        tracking::rank_credit::tests::on_next_overlap_fast_check_pause,
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let dec_w: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://empty-done-dec.invalid:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Vllm)
+            .worker_type(WorkerType::Decode)
+            .build(),
+    );
+    dec_w.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&dec_w)).expect("register");
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        1,
+        false,
+        false,
+    ));
+
+    let t_ph = Instant::now() + Duration::from_secs(5);
+    let origin = t_ph - Duration::from_millis(100);
+    let clock = DecisionClock::from_origin(origin);
+    let ph_depth = EngineLoad {
+        waiting_requests: 2,
+        waiting_uncached_tokens: None,
+        dp_rank_count: Some(0),
+        age_ms: 0,
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&dec_w, 0, &ph_depth, t_ph);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    let sample = snap
+        .scored_with_baseline_for(dec_w.as_ref())
+        .expect("decode placeholder sample");
+    let slot = sample.overlap_slot.expect("overlap slot");
+    let rel = clock.micros(sample.sample.sampled_at);
+    let t_ph_us = clock.micros(t_ph);
+    let pub_num = sample.sample.publication;
+
+    let mut dec = candidate(0, 1);
+    dec.role = Role::Decode;
+    dec.load = Some(LoadRow {
+        queued: 2,
+        queue_complete: false,
+        ..report(0, 0)
+    });
+    dec.load_sampled_at_micros = rel;
+    dec.load_publication = pub_num;
+    dec.overlap_slot = Some(slot);
+
+    let peer_with = |tokens: u32| {
+        let mut p = candidate(1, 1);
+        p.role = Role::Decode;
+        p.load = Some(LoadRow {
+            queued: 1,
+            waiting_uncached_tokens: tokens,
+            queue_complete: true,
+            ..report(0, 0)
+        });
+        p.load_sampled_at_micros = rel;
+        p.load_publication = pub_num;
+        p
+    };
+
+    let ll = super::LeastLoad::new(0.15, 1_024, 2_000.0);
+    let view = OverlapView {
+        pages: snap.overlap_pages(),
+        origin,
+    };
+    let facts = RequestFacts {
+        now_micros: clock.micros(t_ph + Duration::from_millis(20)),
+        overlap: Some(&view),
+        ..RequestFacts::default()
+    };
+    let score_pair = |peer_tok: u32| {
+        let mut out = [0.0f32; 2];
+        super::Scorer::score(&ll, &facts, &[dec, peer_with(peer_tok)], &kept(2), &mut out);
+        out
+    };
+
+    let t_old = rel - 10_000;
+    super::send_to(&ll, &dec, t_old, 100);
+    let warmup = score_pair(1_500);
+    assert!(
+        warmup[0] < warmup[1],
+        "before booking or completion, 2 depth-only waiters must price 2048 > 1500 peer: {warmup:?}"
+    );
+
+    let tally = ll.sent.credits().tally.load_full();
+    let key = (dec.id, dec.dp_rank);
+    let since = tally.get(&key).expect("decode rank credit");
+    since.count_behind(pub_num, || rel, (1, 0), t_ph_us + 100);
+
+    let before = score_pair(2_500);
+    assert!(
+        before[0] > before[1],
+        "before either event, 2 depth-only waiters must price 2048 < 2500 peer: {before:?}"
+    );
+
+    let tally_hook = Arc::clone(&tally);
+    let t_post = t_ph_us + 5_000;
+    on_next_overlap_fast_check_pause(move || {
+        let row = tally_hook.get(&key).expect("decode rank credit");
+        row.record(t_post, SendSize::stated(4_000));
+        row.completed(t_old, t_ph_us + 200);
+    });
+
+    let raced = score_pair(1_500);
+    assert!(
+        raced[0] < raced[1],
+        "post-window 4000-token booking + completion on empty fast path must price 5024 > 1500 peer, not 1024: {raced:?}"
+    );
+    let after_low = score_pair(4_000);
+    assert!(
+        after_low[0] < after_low[1],
+        "settled post-window booking + completion must price 5024 > 4000 peer: {after_low:?}"
+    );
+    let after_high = score_pair(5_500);
+    assert!(
+        after_high[0] > after_high[1],
+        "settled post-window booking + completion must price 5024 < 5500 peer: {after_high:?}"
     );
 }
