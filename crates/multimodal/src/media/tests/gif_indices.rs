@@ -6,6 +6,10 @@ fn rgb_4px_chunks() -> usize {
     RGB_4PX_CHUNKS.with(std::cell::Cell::get)
 }
 
+fn rgb_pack_tables() -> usize {
+    RGB_PACK_TABLES.with(std::cell::Cell::get)
+}
+
 const POLICIES: [TransparencyPolicy; 3] = [
     TransparencyPolicy::KeepAlpha,
     TransparencyPolicy::DropAlpha,
@@ -783,16 +787,17 @@ fn rgb_pack_threshold_and_compose_offset_match_scalar_at_511_and_512_pixels() {
         assert_eq!(chunks, want_chunks, "in-place 4-px chunks count={count}");
     }
 
-    for (screen_w, screen_h, left, top, w, rows, want_chunks) in [
+    for (screen_w, screen_h, left, top, w, rows, want_tables, want_chunks) in [
         (
-            80_usize, 20_usize, 1_usize, 1_usize, 73_usize, 7_usize, 0_usize,
+            80_usize, 20_usize, 1_usize, 1_usize, 73_usize, 7_usize, 0_usize, 0_usize,
         ),
-        (10, 180, 2, 3, 3, 171, 0),
-        (10, 140, 2, 3, 4, 128, 128),
-        (12, 40, 7, 2, 17, 32, 32),
-        (10, 20, 15, 2, 32, 16, 0),
-        (40, 10, 2, 5, 32, 16, 40),
-        (0, 10, 0, 0, 32, 16, 0),
+        (10, 180, 2, 3, 3, 171, 0, 0),
+        (10, 40, 7, 2, 17, 32, 0, 0),
+        (10, 140, 2, 3, 4, 128, 1, 128),
+        (12, 40, 7, 2, 17, 32, 1, 32),
+        (10, 20, 15, 2, 32, 16, 0, 0),
+        (40, 10, 2, 5, 32, 16, 1, 40),
+        (0, 10, 0, 0, 32, 16, 0, 0),
     ] {
         let idxs: Vec<u8> = (0..w * rows).map(|i| ((i * 31 + 5) & 0xff) as u8).collect();
         let place = FramePlace {
@@ -803,13 +808,19 @@ fn rgb_pack_threshold_and_compose_offset_match_scalar_at_511_and_512_pixels() {
         };
         let mut fast = vec![0xA5_u8; screen_w * screen_h * 3];
         let mut slow = vec![0xA5_u8; screen_w * screen_h * 3];
+        let tables_before = rgb_pack_tables();
         let before = rgb_4px_chunks();
         compose_indices_rgb(&table, &idxs, &mut fast, screen_w, place);
+        let tables = rgb_pack_tables() - tables_before;
         let chunks = rgb_4px_chunks() - before;
         compose_indices::<3>(&table, &idxs, &mut slow, screen_w, place);
         assert_eq!(
             fast, slow,
             "compose {screen_w}x{screen_h} frame {w}x{rows}@({left},{top})"
+        );
+        assert_eq!(
+            tables, want_tables,
+            "compose packed table build count for {screen_w}x{screen_h} frame {w}x{rows}@({left},{top})"
         );
         assert_eq!(
             chunks, want_chunks,
