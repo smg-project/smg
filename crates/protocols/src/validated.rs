@@ -2148,6 +2148,7 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
         };
         let mut out: PollRes<T> = std::task::Poll::Pending;
         let any = &mut out as &mut dyn std::any::Any;
+        let mut skip_check = false;
         let ok = if let Some(s) = any.downcast_mut::<PollRes<crate::rerank::RerankRequest>>() {
             use crate::rerank::fast_json::{rerank_wire_default, try_deserialize_rerank};
             try_fill_fast_str(text, s, rerank_wire_default, try_deserialize_rerank)
@@ -2161,19 +2162,21 @@ fn typed_poll_direct<T: DeserializeOwned + Validate + Normalizable + 'static>(
             use crate::embedding::fast_json::{try_deserialize, FastReq};
             try_fill_fast_str(text, s, FastReq::wire_default, try_deserialize)
         } else if let Some(s) = any.downcast_mut::<PollRes<crate::decisions::DecisionsRequest>>() {
-            use crate::decisions::{fast_json::FastJson, DecisionsRequest as Dr};
-            try_fill_fast_str(text, s, Dr::wire_default, Dr::try_deserialize)
+            use crate::decisions::fast_json::try_parse_poll;
+            try_parse_poll(text, s, &mut skip_check)
         } else if let Some(s) = any.downcast_mut::<PollRes<crate::systemone::SystemOneRequest>>() {
-            use crate::{decisions::fast_json::FastJson, systemone::SystemOneRequest as Sr};
-            try_fill_fast_str(text, s, Sr::wire_default, Sr::try_deserialize)
+            use crate::decisions::fast_json::try_parse_poll;
+            try_parse_poll(text, s, &mut skip_check)
         } else {
             false
         };
         if ok {
             drop(bytes);
-            if let std::task::Poll::Ready(Ok(ValidatedJson(data))) = &mut out {
-                if let Err(err) = check(data) {
-                    return std::task::Poll::Ready(Err(err));
+            if !skip_check {
+                if let std::task::Poll::Ready(Ok(ValidatedJson(data))) = &mut out {
+                    if let Err(err) = check(data) {
+                        return std::task::Poll::Ready(Err(err));
+                    }
                 }
             }
             return out;
@@ -8192,8 +8195,89 @@ mod pool_tests {
         }
 
         check_typed_ok::<DecisionsRequest>(br#"{"model":"m","input":"hi","questions":[]}"#);
+        check_typed_ok::<DecisionsRequest>(
+            br#"{"model":"","input":"","questions":[{"type":"predicate","instructions":""}]}"#,
+        );
+        check_typed_ok::<SystemOneRequest>(
+            br#"{"model":"","state":"","questions":{"":{"type":"noul","instructions":""}}}"#,
+        );
+        let sid_128_mb = format!(
+            r#"{{"model":"m","input":"hi","questions":[],"safety_identifier":"{}"}}"#,
+            "é".repeat(128)
+        );
+        let sid_129_mb = format!(
+            r#"{{"model":"m","input":"hi","questions":[],"safety_identifier":"{}"}}"#,
+            "é".repeat(129)
+        );
+        check_typed_ok::<DecisionsRequest>(sid_128_mb.as_bytes());
+        check_typed_err::<DecisionsRequest>(sid_129_mb.as_bytes(), 0).await;
+        check_typed_err::<DecisionsRequest>(
+            br#"{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}],"questions":[{"type":"predicate","instructions":"ok?"}]}"#,
+            0,
+        )
+        .await;
         check_typed_err::<SystemOneRequest>(br#"{"model":"m","state":"s","questions":{}}"#, 0)
             .await;
+        check_typed_err::<SystemOneRequest>(
+            br#"{"model":"m","state":"s","questions":{"sev":{"type":"score","instructions":"r","criteria":[]}}}"#,
+            0,
+        )
+        .await;
+        check_typed_ok::<SystemOneRequest>(
+            br#"{"model":"m","state":"s","questions":{"sev":{"type":"score","instructions":"r","criteria":[]},"sev":{"type":"noul"}}}"#,
+        );
+        check_typed_ok::<DecisionsRequest>(
+            br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"},{"type":"choice","instructions":"pick","choices":[{"value":"a"},{"value":"b"}]}],"extra":1}"#,
+        );
+        check_typed_ok::<SystemOneRequest>(
+            br#"{"model":"m","state":"s","questions":{"a":{"type":"noul","instructions":"ok?"},"b":{"type":"score","instructions":"r","criteria":["hi"]}},"extra":1}"#,
+        );
+        for (dec, body) in [
+            (
+                true,
+                br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?"}],"x":{"$serde_json::private::RawValue":"1"}}"#.as_slice(),
+            ),
+            (
+                false,
+                br#"{"model":"m","state":"s","questions":{"a":{"type":"noul","instructions":"ok?"}},"x":{"$serde_json::private::RawValue":"1"}}"#.as_slice(),
+            ),
+        ] {
+            let b = Bytes::copy_from_slice(body);
+            if dec {
+                assert_eq!(
+                    typed::<DecisionsRequest>(b.clone())
+                        .ok()
+                        .and_then(|v| serde_json::to_value(v.0).ok()),
+                    stock::<DecisionsRequest>(b)
+                        .ok()
+                        .and_then(|v| serde_json::to_value(v.0).ok()),
+                );
+            } else {
+                assert_eq!(
+                    typed::<SystemOneRequest>(b.clone())
+                        .ok()
+                        .and_then(|v| serde_json::to_value(v.0).ok()),
+                    stock::<SystemOneRequest>(b)
+                        .ok()
+                        .and_then(|v| serde_json::to_value(v.0).ok()),
+                );
+            }
+        }
+        for n in 0..=24 {
+            let p = "a".repeat(n);
+            let ok = format!(
+                r#"{{"model":"{p}","input":"{p}","questions":[{{"type":"predicate","instructions":"{p}","name":"{p}"}}]}}"#
+            );
+            check_typed_ok::<DecisionsRequest>(ok.as_bytes());
+            let esc = format!(
+                r#"{{"model":"m","state":"{p}\n","questions":{{"{p}":{{"type":"noul","instructions":"{p}\""}}}}}}"#
+            );
+            check_typed_ok::<SystemOneRequest>(esc.as_bytes());
+            let ctrl = format!(
+                "{{\"model\":\"m\",\"input\":\"{p}\x01\",\"questions\":[{{\"type\":\"predicate\",\"instructions\":\"ok?\"}}]}}"
+            );
+            check_typed_err::<DecisionsRequest>(ctrl.as_bytes(), 1).await;
+        }
 
         for body in [
             br#"{"model":"m","input":"hi","questions":[{"type":"predicate","instructions":"ok?","name":null}]}"#.as_slice(),
