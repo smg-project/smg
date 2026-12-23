@@ -2165,7 +2165,7 @@ impl Held {
             if !ready {
                 member.parts.fill(None);
             }
-            let (mut cleared, mut gained) = since.restated(was, is);
+            let (mut cleared, mut gained, sync) = since.restated(was, is);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
@@ -2190,6 +2190,8 @@ impl Held {
                     .zip(&member.parts)
                     .any(|((rule, _), part)| finite_in_flight(rule, part));
             }
+            // A bitmap writer is waited for only once no recheck of this turn is owed.
+            drop(sync);
             if sized_pool && !reads_full && freed_sized_room {
                 let over = load.over.load(SeqCst) & load_limits.queue_rules;
                 freed_sized_room = (0..entries.levels()).any(|level| has_room(over, level));
@@ -2254,8 +2256,7 @@ impl Held {
         new: Self,
         key: Key,
         wake: Option<&InFlightWake>,
-        skip_sync: Option<&Arc<LoadLimits>>,
-        to_sync: &mut Vec<Arc<Since>>,
+        pending_sync: &mut PendingSync,
     ) -> (Arc<dyn Worker>, Box<str>, bool) {
         let reads_if = self
             .of
@@ -2275,6 +2276,7 @@ impl Held {
                 .then(|| member.since.live_refused())
                 .filter(|links| !links.is_empty());
             reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
+            pending_sync.remove(&(Arc::as_ptr(&member.since) as usize));
             member.since.gone();
             let _ = self.join(
                 &member.load_limits,
@@ -2287,9 +2289,7 @@ impl Held {
             if let Some(links) = links {
                 if let Some(since) = self.single_member(&member.load_limits) {
                     since.set_refused(links);
-                    if !skip_sync.is_some_and(|skip| Arc::ptr_eq(skip, &member.load_limits)) {
-                        to_sync.push(Arc::clone(since));
-                    }
+                    pending_sync.insert(Arc::as_ptr(since) as usize, Arc::clone(since));
                 }
             }
         }
@@ -2461,7 +2461,11 @@ impl Held {
     fn single_member(&self, load_limits: &Arc<LoadLimits>) -> Option<&Arc<Since>> {
         self.of
             .iter()
-            .find(|m| m.since.stands_in(load_limits, 0))
+            .find(|m| {
+                #[cfg(test)]
+                tests::count_member_probe();
+                m.since.stands_in(load_limits, 0)
+            })
             .map(|m| &m.since)
     }
 
@@ -2531,6 +2535,7 @@ impl ParkedSince {
 
 type ParkedMap = FxHashMap<ParkedKey, ParkedSince>;
 type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
+type PendingSync = FxHashMap<usize, Arc<Since>>;
 
 fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
     let slot = retry.entry(key).or_insert(None);
@@ -2580,6 +2585,9 @@ struct Kept {
     /// Keys whose senders entries the next whole pass republishes, with the widest rank span each
     /// stood for; kept across an unwind so that pass catches up.
     dirty: FxHashMap<Key, u16>,
+    /// Members whose bitmap links changed, by address: the whole pass that next publishes
+    /// senders forces their sync, so an unwind before it keeps them.
+    pending_sync: PendingSync,
     /// Bound keys grouped by each binding's `filed` address; kept in lockstep with `workers`.
     by_url: FxHashMap<Box<str>, FxHashSet<Key>>,
     /// Pool-0 `Since::unobservable` members keyed by `LoadLimits::number`; kept in lockstep with `workers`.
@@ -2726,7 +2734,7 @@ fn rebind_held(
     worker: &Arc<dyn Worker>,
     key: Key,
     wake: Option<&InFlightWake>,
-    (skip_sync, to_sync): (Option<&Arc<LoadLimits>>, &mut Vec<Arc<Since>>),
+    pending_sync: &mut PendingSync,
     by_url: &mut FxHashMap<Box<str>, FxHashSet<Key>>,
     expiries: &mut BTreeSet<(u64, Key)>,
 ) -> (Arc<dyn Worker>, bool) {
@@ -2736,7 +2744,7 @@ fn rebind_held(
     tests::run_the_rebind_step(worker);
     let mut incoming = Held::of(worker);
     incoming.valid_through = 0;
-    let (old_worker, old_filed, reopened) = held.stand_as(incoming, key, wake, skip_sync, to_sync);
+    let (old_worker, old_filed, reopened) = held.stand_as(incoming, key, wake, pending_sync);
     if old_filed != held.filed {
         unindex_url(by_url, &old_filed, key);
         index_url(by_url, &held.filed, key);
@@ -2841,7 +2849,6 @@ pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
 enum Update<'a> {
     Join(
         Option<&'a Arc<LoadSnapshot>>,
-        Vec<Arc<Since>>,
         &'a mut Option<Box<dyn Any + Send>>,
     ),
     Publication,
@@ -2850,11 +2857,11 @@ enum Update<'a> {
     Sweep,
 }
 
-struct DrainSync(Vec<Arc<Since>>);
+struct DrainSync(PendingSync);
 
 impl Drop for DrainSync {
     fn drop(&mut self) {
-        for since in self.0.drain(..) {
+        for (_, since) in self.0.drain() {
             since.sync_refused(true);
         }
     }
@@ -3503,7 +3510,6 @@ impl Admitted {
         };
         let mut joined = 0_u8;
         let mut join_panic = None;
-        let mut to_sync = Vec::new();
         let mut list_refused = None;
         for &(pool, list) in pools.iter().flatten() {
             if !should_join(pool) {
@@ -3518,7 +3524,6 @@ impl Admitted {
                     list,
                     (workers, reopened),
                     keep_refused,
-                    &mut to_sync,
                 )
             };
             match catch_unwind(AssertUnwindSafe(step)) {
@@ -3538,7 +3543,7 @@ impl Admitted {
         }
         let mut restate_panic = None;
         let woke = if joined != 0 {
-            let update = Update::Join(loads, to_sync, &mut restate_panic);
+            let update = Update::Join(loads, &mut restate_panic);
             let woke = self.restated(
                 &mut kept,
                 update,
@@ -3587,12 +3592,12 @@ impl Admitted {
         (workers, live, ids, cut, labels): JoinList<'_>,
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
         keep_refused: bool,
-        to_sync: &mut Vec<Arc<Since>>,
     ) -> Option<Arc<ListRefused>> {
         let Kept {
             known,
             workers: held,
             dirty,
+            pending_sync,
             by_url,
             unobservable,
             expiries,
@@ -3638,7 +3643,6 @@ impl Admitted {
                     load_limits.hold.entries.levels(),
                 ))
             });
-        let skip_sync = list_refused.as_ref().map(|_| load_limits);
         let mut resumed_parked = Vec::new();
         for (key, worker, first, extra) in order {
             let held = match held.entry(key) {
@@ -3649,15 +3653,8 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
-                        let (old, woke) = rebind_held(
-                            held,
-                            worker,
-                            key,
-                            wake,
-                            (skip_sync, to_sync),
-                            by_url,
-                            expiries,
-                        );
+                        let (old, woke) =
+                            rebind_held(held, worker, key, wake, pending_sync, by_url, expiries);
                         retry.remove(&key);
                         if woke {
                             *reopened = true;
@@ -3683,7 +3680,7 @@ impl Admitted {
             }
             if let Some((r, s)) = list_refused.as_ref().zip(held.single_member(load_limits)) {
                 s.add_refused(Arc::downgrade(r), std::iter::once(first).chain(extra));
-                to_sync.push(Arc::clone(s));
+                pending_sync.insert(Arc::as_ptr(s) as usize, Arc::clone(s));
             }
             if held.of.last().is_some_and(|m| m.unobservable) {
                 sync_unobservable(unobservable, key, held);
@@ -3927,6 +3924,7 @@ impl Admitted {
             known_by_number,
             workers,
             dirty,
+            pending_sync,
             by_url,
             unobservable,
             expiries,
@@ -3938,18 +3936,19 @@ impl Admitted {
         let refresh = matches!(update, Update::Refresh);
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep));
-        let (given, published, is_sweep, mut to_sync, mut first_panic) = match update {
-            Update::Join(loads, to_sync, panic) => (loads, latest, false, to_sync, Some(panic)),
-            Update::Publication => (None, latest, false, Vec::new(), None),
-            Update::Refresh => (None, None, false, Vec::new(), None),
-            Update::Sweep => (None, None, true, Vec::new(), None),
+        let (given, published, is_sweep, mut first_panic) = match update {
+            Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
+            Update::Publication => (None, latest, false, None),
+            Update::Refresh => (None, None, false, None),
+            Update::Sweep => (None, None, true, None),
         };
+        let mut sync = DrainSync(PendingSync::default());
         if let Some((deferred_workers, deferred_reopened)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
             let mut expired_lists: FxHashMap<(u64, usize, Key), Vec<WeakWorkers>> =
                 FxHashMap::default();
             let mut dropped_refused: FxHashSet<*const ListRefused> = FxHashSet::default();
-            let mut prune_members: FxHashSet<(usize, Key)> = FxHashSet::default();
+            let mut prune_members: FxHashSet<(u64, Key)> = FxHashSet::default();
             for (at, known) in known.iter_mut().enumerate() {
                 // A ticket can survive a reload onto limits no request has used.
                 let mut every = known.lists.iter().flatten();
@@ -3973,7 +3972,7 @@ impl Admitted {
                             if weak.strong_count() != 0 {
                                 dropped_refused.insert(weak.as_ptr());
                             }
-                            prune_members.extend(entry.3.iter().map(|&(_, key)| (at, key)));
+                            prune_members.extend(entry.3.iter().map(|&(_, key)| (number, key)));
                         }
                         false
                     });
@@ -3987,12 +3986,15 @@ impl Admitted {
                     **deferred_reopened = true;
                 }
             }
-            for (at, key) in prune_members {
-                if let Some(since) = workers
-                    .get(&key)
-                    .and_then(|h| h.single_member(&known[at].load_limits))
-                {
-                    since.prune_refused(&dropped_refused);
+            let prune_keys: FxHashSet<Key> = prune_members.iter().map(|&(_, key)| key).collect();
+            for key in prune_keys {
+                for member in workers.get(&key).into_iter().flat_map(|held| &held.of) {
+                    #[cfg(test)]
+                    tests::count_member_probe();
+                    let lost = (member.load_limits.number(), key);
+                    if member.pool == 0 && prune_members.contains(&lost) {
+                        member.since.prune_refused(&dropped_refused);
+                    }
                 }
             }
             let at_of = |l: &Arc<LoadLimits>| known_by_number.get(&l.number()).copied();
@@ -4019,6 +4021,7 @@ impl Admitted {
                     if member.unobservable {
                         unindex_unobservable(unobservable, number, *key);
                     }
+                    pending_sync.remove(&(Arc::as_ptr(&member.since) as usize));
                     member.since.gone();
                     if let Some(lists) = expired_lists.get(&(number, member.pool, *key)) {
                         for list in lists {
@@ -4046,7 +4049,7 @@ impl Admitted {
                             stands,
                             *key,
                             self.in_flight_wake.get(),
-                            (None, &mut to_sync),
+                            pending_sync,
                             by_url,
                             expiries,
                         );
@@ -4079,11 +4082,11 @@ impl Admitted {
                 sync_senders(workers, &self.senders, dirty);
                 dirty.clear();
             }
+            sync.0 = std::mem::take(pending_sync);
             if !parked.is_empty() {
                 parked.retain(|_, entry| entry.live());
             }
         }
-        let sync = DrainSync(to_sync);
         let no_report = self.hears_no_report.load(Relaxed);
         let (given, published) = if no_report {
             (None, None)

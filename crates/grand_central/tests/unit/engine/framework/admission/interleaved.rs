@@ -1587,3 +1587,450 @@ fn overload_crossing_without_refused_links_skips_refused_state_lock() {
         0
     );
 }
+
+#[test]
+fn idle_same_url_replacement_wakes_fifo_ticket_filed_during_retirement() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use crate::engine::{
+        in_process::{lists::PublishedList, InProcess, WorkerLists},
+        PlaceRequest, Turn, Unplaced,
+    };
+
+    let applied = super::enforcing_spec(1);
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let url = "http://127.0.0.1:19991";
+    let list_old: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let members_old = PublishedList::new(Arc::clone(&list_old));
+    let req_old = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_old.lent()))
+    };
+    drop(engine.place(&req_old).expect("prime old list"));
+
+    let spec = engine.spec();
+    let admitted = spec.engine().admitted().expect("admitted");
+    let limits = admitted.load_limits(0, MODEL).expect("model limits");
+    let old_member = admitted
+        .member_of(&limits, 0, (worker_id(&*list_old[0]), 0))
+        .expect("old pool-0 member");
+    let old_ptr = Arc::as_ptr(&old_member) as usize;
+    let guard = old_member.refused_state.lock();
+
+    let list_new: Arc<[Arc<dyn Worker>]> = Arc::from([ready_worker(url, MODEL)]);
+    let members_new = PublishedList::new(Arc::clone(&list_new));
+    let (at_lock_tx, at_lock_rx) = mpsc::channel();
+    let thread_new = thread::spawn(move || {
+        let mut fired = false;
+        on_refused_sync(move |point, member| {
+            if point == RefusedSyncPoint::BeforeLock && member == old_ptr && !fired {
+                fired = true;
+                let _ = at_lock_tx.send(());
+            }
+        });
+        let req_new = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members_new.lent()))
+        };
+        let _ = engine.place(&req_new);
+        clear_refused_sync();
+    });
+
+    at_lock_rx
+        .recv()
+        .expect("gone() reached old member's refused_state lock");
+    assert!(
+        !limits.open(),
+        "gone() must close the latch while retiring the last worker"
+    );
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_old) else {
+        panic!("cached arrival during retirement must file a FIFO ticket");
+    };
+
+    drop(guard);
+    thread_new.join().expect("replacement join finishes");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("tokio runtime");
+    let _enter = runtime.enter();
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(
+        pin!(engine.turn(ticket)).poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "idle same-URL replacement must wake a FIFO ticket filed during retirement"
+    );
+}
+
+#[test]
+fn restate_dispatch_resize_does_not_expose_capacity_during_refused_sync() {
+    use super::{Lease, Side};
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tokens = load_limit(&[(CostTerm::SentTokens, 1.0)], 10.0, Some(&tally));
+    let queued = LoadLimitRule {
+        index: 1,
+        ..load_limit(&[(QUEUED, 1.0)], 12.0, None)
+    };
+    let room = Arc::new(room(vec![tokens, queued], 1));
+    let start = Instant::now();
+    let loads = room.loads(&[(0, 0)], start);
+    let (_, list_refused) = room.admitted.staffed_with_refused(
+        &room.load_limits,
+        0,
+        (&room.workers, &*room.ids, None),
+        Some(&loads),
+        &room.clock,
+        start,
+    );
+    let list_refused = list_refused.expect("pool-0 list refused");
+    assert!(room.pick(
+        1,
+        0,
+        Part {
+            tokens: 2,
+            ..Part::default()
+        }
+    ));
+    room.send(&tally, 0, 8, start);
+    assert!(!room.load_limits.open());
+    assert_eq!(
+        list_refused.level_set(0).expect("level 0").refused_count(),
+        1
+    );
+    room.end(&tally, 0, 8, start);
+
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("pool-0 member");
+    let guard = member.refused_state.lock();
+
+    let later = start + Duration::from_secs(1);
+    let (at_lock_tx, at_lock_rx) = mpsc::channel();
+    let room_s = Arc::clone(&room);
+    let thread_s = thread::spawn(move || {
+        let mut fired = false;
+        on_refused_sync(move |point, _| {
+            if point == RefusedSyncPoint::BeforeLock && !fired {
+                fired = true;
+                let _ = at_lock_tx.send(());
+            }
+        });
+        room_s.admitted.swept(&room_s.clock, later);
+        clear_refused_sync();
+    });
+
+    at_lock_rx
+        .recv()
+        .expect("restate reached refused_state lock");
+    let (resize_tx, resize_rx) = mpsc::channel();
+    let room_r = Arc::clone(&room);
+    let tally_r = Arc::clone(&tally);
+    let thread_r = thread::spawn(move || {
+        let mut sent = false;
+        let tx_hook = resize_tx.clone();
+        on_refused_sync(move |point, _| {
+            if point == RefusedSyncPoint::BeforeLock && !sent {
+                sent = true;
+                let _ = tx_hook.send(());
+            }
+        });
+        let lease = Lease {
+            issued_micros: room_r.clock.micros(later),
+            tokens: 10,
+            ..Lease::default()
+        };
+        let target = Target {
+            id: room_r.ids[0],
+            ..Target::default()
+        };
+        tally_r.dispatched(&lease, &target, Side::Single, 0, || true);
+        let moved = room_r.admitted.sent_booked(
+            (0, Key::Seed(1)),
+            FIRST,
+            (room_r.ids[0], 0),
+            (
+                Part {
+                    tokens: 10,
+                    ..Part::default()
+                },
+                None,
+            ),
+        );
+        assert!(moved);
+        let _ = resize_tx.send(());
+        clear_refused_sync();
+    });
+
+    resize_rx
+        .recv()
+        .expect("dispatch resize either deferred or reached refused_state lock");
+    let saw_capacity_after_resize = room.load_limits.candidate(Part::default());
+    drop(guard);
+    thread_r.join().expect("resize thread finishes");
+    thread_s.join().expect("restate thread finishes");
+
+    assert!(
+        !saw_capacity_after_resize,
+        "dispatch resize during refused sync must not defer and leave capacity exposed"
+    );
+    assert!(!room.load_limits.open());
+    assert_eq!(
+        list_refused.level_set(0).expect("level 0").refused_count(),
+        1
+    );
+}
+
+#[test]
+fn interrupted_join_preserves_forced_refused_sync_across_retry() {
+    use std::sync::atomic::AtomicU8;
+
+    use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "live",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        Hold::NONE,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("live");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let a2_mask = Arc::new(AtomicU8::new(0));
+    let a2 = panicking_reads(
+        ready_worker("http://sync-join-a:8000", MODEL),
+        Arc::clone(&a2_mask),
+    );
+    let id_a = worker_id(&*a2);
+    let l_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2)]);
+    let (_, list_a2) =
+        admitted.staffed_with_refused(&lim, 0, (&l_a2, &[id_a], None), None, &clock, now);
+    let list_a2 = list_a2.expect("surviving pool-0 list refused");
+
+    let a1 = ready_worker("http://sync-join-a:8000", MODEL);
+    let l_a1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a1)]);
+    let _ = admitted.staffed_with_refused(&lim, 0, (&l_a1, &[id_a], None), None, &clock, now);
+
+    let b = ready_worker("http://sync-join-b:8000", MODEL);
+    let id_b = worker_id(&*b);
+    let l_ab: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2), Arc::clone(&b)]);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(|worker| {
+            assert_ne!(
+                worker.url(),
+                "http://sync-join-b:8000",
+                "simulated runtime_state panic on B"
+            );
+        });
+        let _ =
+            admitted.staffed_with_refused(&lim, 0, (&l_ab, &[id_a, id_b], None), None, &clock, now);
+    }));
+    assert!(unwound.is_err(), "worker B runtime_state panic must unwind");
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        None,
+        "interrupted join must not publish A2 before retry"
+    );
+    assert_eq!(list_a2.level_set(0).expect("level 0").refused_count(), 0);
+
+    a2_mask.store(PANIC_ROUTING_STATE, SeqCst);
+    admitted.swept(&clock, now + Duration::from_secs(1));
+
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(true),
+        "published replacement stays UNCOUNTED and refused by Verdicts after caught readiness panic"
+    );
+    assert_eq!(
+        list_a2.level_set(0).expect("level 0").refused_count(),
+        1,
+        "surviving list refused bitmap must match Verdicts after interrupted join and retry readiness failure"
+    );
+
+    a2_mask.store(0, SeqCst);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (id_a, 0)),
+        Some(false)
+    );
+    assert_eq!(list_a2.level_set(0).expect("level 0").refused_count(), 0);
+}
+
+#[test]
+fn interrupted_sweep_rebind_preserves_forced_refused_sync_across_retry() {
+    use std::sync::atomic::AtomicU8;
+
+    use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
+
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "live",
+        (i32::MIN, -1),
+        vec![load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None)],
+        Hold::NONE,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("live");
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+
+    let url_a = "http://sync-sweep-a:8000";
+    let url_b = "http://sync-sweep-b:8000";
+    let mask_a = Arc::new(AtomicU8::new(0));
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let a_orig = panicking_reads(ready_worker(url_a, MODEL), Arc::clone(&mask_a));
+    let b_orig = panicking_reads(ready_worker(url_b, MODEL), Arc::clone(&mask_b));
+    let id_a = worker_id(&*a_orig);
+    let id_b = worker_id(&*b_orig);
+    let l_orig: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a_orig), Arc::clone(&b_orig)]);
+    let (_, list_orig) =
+        admitted.staffed_with_refused(&lim, 0, (&l_orig, &[id_a, id_b], None), None, &clock, now);
+    let list_orig = list_orig.expect("surviving pool-0 list refused");
+
+    let l_rep: Arc<[Arc<dyn Worker>]> =
+        Arc::from([ready_worker(url_a, MODEL), ready_worker(url_b, MODEL)]);
+    let _ =
+        admitted.staffed_with_refused(&lim, 0, (&l_rep, &[id_a, id_b], None), None, &clock, now);
+    drop(l_rep);
+
+    let first_seen = Arc::new(AtomicUsize::new(0));
+    let first_seen_hook = Arc::clone(&first_seen);
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _hook = on_join_runtime_state(move |worker| {
+            let tag = if worker.url() == url_a { 1 } else { 2 };
+            if first_seen_hook
+                .compare_exchange(0, tag, SeqCst, SeqCst)
+                .is_err()
+            {
+                panic!("simulated runtime_state panic on second sweep rebind");
+            }
+        });
+        admitted.swept(&clock, now + Duration::from_secs(1));
+    }));
+    assert_injected_panic(
+        unwound,
+        "simulated runtime_state panic on second sweep rebind",
+    );
+
+    let (first_id, first_mask) = match first_seen.load(SeqCst) {
+        1 => (id_a, Arc::clone(&mask_a)),
+        2 => (id_b, Arc::clone(&mask_b)),
+        other => panic!("expected first rebind tag 1 or 2, got {other}"),
+    };
+
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (first_id, 0)),
+        None,
+        "interrupted sweep must not publish first rebound worker before retry"
+    );
+    assert_eq!(list_orig.level_set(0).expect("level 0").refused_count(), 0);
+
+    first_mask.store(PANIC_ROUTING_STATE, SeqCst);
+    admitted.swept(&clock, now + Duration::from_secs(2));
+
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (first_id, 0)),
+        Some(true),
+        "published replacement stays UNCOUNTED and refused by Verdicts after caught readiness panic"
+    );
+    assert_eq!(
+        list_orig.level_set(0).expect("level 0").refused_count(),
+        1,
+        "surviving list refused bitmap must match Verdicts after interrupted sweep rebind and retry readiness failure"
+    );
+
+    first_mask.store(0, SeqCst);
+    admitted.swept(&clock, now + Duration::from_secs(3));
+    assert_eq!(
+        admitted
+            .verdicts(&lim, Some(-100))
+            .overloaded(Role::Single, (first_id, 0)),
+        Some(false)
+    );
+    assert_eq!(list_orig.level_set(0).expect("level 0").refused_count(), 0);
+}
+
+#[test]
+fn bulk_model_expiry_prunes_refused_links_in_linear_member_probes() {
+    const MODELS: usize = 64;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], Hold::NONE, [0]);
+    let clock = DecisionClock::new();
+    let now = Instant::now();
+    let worker = ready_worker("http://bulk-prune:8000", MODEL);
+    let id = worker_id(&*worker);
+
+    let mut limits = Vec::with_capacity(MODELS);
+    let mut doomed_lists = Vec::with_capacity(MODELS);
+    let mut doomed_refused = Vec::with_capacity(MODELS);
+    for m in 0..MODELS {
+        let lim = admitted
+            .load_limits(0, &format!("bulk-model-{m}"))
+            .expect("model limits");
+        let list_drop: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let (_, refused_drop) =
+            admitted.staffed_with_refused(&lim, 0, (&list_drop, &[id], None), None, &clock, now);
+        limits.push(lim);
+        doomed_lists.push(list_drop);
+        doomed_refused.push(refused_drop.expect("doomed list refused"));
+    }
+
+    let list_keep: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let (_, refused_keep) =
+        admitted.staffed_with_refused(&limits[0], 0, (&list_keep, &[id], None), None, &clock, now);
+    let refused_keep = refused_keep.expect("surviving list refused");
+
+    drop(doomed_lists);
+    let probes = super::member_probes(|| {
+        admitted.swept(&clock, now + Duration::from_secs(1));
+    });
+    assert!(
+        probes <= 2 * MODELS,
+        "bulk expiry of {MODELS} model memberships must traverse Held::of linearly, got {probes} probes"
+    );
+
+    let target = Target {
+        id,
+        ..Target::default()
+    };
+    assert!(admitted.record(Key::Seed(901), &limits[0], Part::default(), FIRST, &target));
+    assert_eq!(
+        refused_keep.level_set(0).expect("level 0").refused_count(),
+        1
+    );
+    for (m, refused) in doomed_refused.iter().enumerate() {
+        assert_eq!(
+            refused.level_set(0).expect("level 0").refused_count(),
+            0,
+            "dropped list for bulk-model-{m} must be pruned"
+        );
+    }
+    admitted.unbook(Key::Seed(901), FIRST);
+    assert_eq!(
+        refused_keep.level_set(0).expect("level 0").refused_count(),
+        0
+    );
+}

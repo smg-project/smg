@@ -1282,7 +1282,8 @@ impl Since {
     /// Keep marks set or cleared since this restate began, then check any mark
     /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
     /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
-    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
+    /// The caller drops the bitmap sync once its turn has ended and its rechecks have run.
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool, SyncRefused<'_>) {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1291,7 +1292,7 @@ impl Since {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
-                    let _sync = SyncRefused((was != next).then_some(self));
+                    let sync = SyncRefused((was != next).then_some(self));
                     let mut pending = PendingFree::new(&self.load_limits, self.pool);
                     if was != next {
                         let mid = was | next;
@@ -1319,8 +1320,7 @@ impl Since {
                         cleared |= self.stabilize_with_pending(true, &mut pending);
                     }
                     let gained = pending.flush_gained();
-                    drop(_sync);
-                    return (cleared, gained);
+                    return (cleared, gained, sync);
                 }
                 Err(now) => was = now,
             }
@@ -1360,6 +1360,9 @@ impl Since {
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        if self.load_limits.enforced_queue_pools() & (1 << self.pool) != 0 {
+            self.load_limits.close(self.pool);
+        }
         if self.pool == 0 {
             self.sync_refused_slow(false, true);
         }
@@ -1367,7 +1370,7 @@ impl Since {
     }
 }
 
-struct SyncRefused<'a>(Option<&'a Since>);
+pub(super) struct SyncRefused<'a>(Option<&'a Since>);
 
 impl Drop for SyncRefused<'_> {
     fn drop(&mut self) {

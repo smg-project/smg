@@ -3696,6 +3696,7 @@ type JoinStep = Box<dyn Fn(&dyn Worker)>;
 thread_local! {
     static AT_THE_JOIN: RefCell<Option<JoinStep>> = const { RefCell::new(None) };
     static SENDER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
@@ -3710,6 +3711,10 @@ pub(super) fn run_the_join_step(reads_if: bool, worker: &dyn Worker) {
 
 pub(super) fn count_sender_probe() {
     SENDER_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+pub(super) fn count_member_probe() {
+    MEMBER_PROBES.with(|count| count.set(count.get() + 1));
 }
 
 struct JoinHookGuard;
@@ -3729,6 +3734,12 @@ fn sender_probes(f: impl FnOnce()) -> usize {
     SENDER_PROBES.with(|count| count.set(0));
     f();
     SENDER_PROBES.with(std::cell::Cell::get)
+}
+
+fn member_probes(f: impl FnOnce()) -> usize {
+    MEMBER_PROBES.with(|count| count.set(0));
+    f();
+    MEMBER_PROBES.with(std::cell::Cell::get)
 }
 
 #[test]
