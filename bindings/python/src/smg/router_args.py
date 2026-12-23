@@ -858,7 +858,7 @@ class RouterArgs:
     zmq_engine_count: int | None = dataclasses.field(default=None, repr=False)
     # Seconds any one stage of a ZMQ engine's startup handshake may stay silent;
     # it alone covers the engine's init between its HELLO and its READY
-    zmq_startup_timeout_secs: int = 3600
+    zmq_startup_timeout_secs: int | None = None
 
     @staticmethod
     def add_cli_args(
@@ -1135,7 +1135,8 @@ class RouterArgs:
                 " an admission of the policy spec holds waits on a ticket where no answer"
                 " comes, and the gateway asks again."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
-                " refused beside worker URLs, a discovery provider or a mesh."
+                " refused beside worker URLs, ZMQ settings, a discovery provider"
+                " or a mesh."
             ),
         )
         routing_group.add_argument(
@@ -3104,7 +3105,7 @@ class RouterArgs:
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",
             type=int,
-            default=RouterArgs.zmq_startup_timeout_secs,
+            default=argparse.SUPPRESS,
             help=(
                 "Seconds any one stage of a ZMQ engine's startup handshake (its HELLO, "
                 "its READY, its input registration) may stay silent before the router "
@@ -3112,7 +3113,8 @@ class RouterArgs:
                 "engine and sees nothing from it beside the wire, so this alone must "
                 "cover the engine's whole init between its HELLO and its READY; an "
                 "engine says HELLO once and READY once, so a bound shorter than its "
-                "init strands it (default: 3600)"
+                "init strands it (default: 3600). "
+                f"Refused beside --{prefix}grand-central-address."
             ),
         )
         backend_group.add_argument(

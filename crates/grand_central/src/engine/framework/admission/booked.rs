@@ -24,8 +24,8 @@ use super::{
     limits::{self, Charged},
     member_among, reaches,
     worker::one,
-    Admitted, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders, Since, WorkerLoad,
-    BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Admitted, DeferredPayloads, Engine, Hold, LoadDefer, LoadLimitRule, LoadLimits, Part, Senders,
+    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -818,6 +818,10 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
     })
 }
 
+#[cfg(feature = "controller")]
+#[derive(Debug)]
+pub(crate) struct KeptOffer(Weak<LoadLimits>, Part, u8, i32);
+
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
@@ -967,6 +971,39 @@ impl Admitted {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn kept_offer(&self, lease: u64) -> Option<KeptOffer> {
+        let s = self.bookings.of(Key::Lease(lease)).lock();
+        let OfLease::Offered {
+            room,
+            part,
+            pools,
+            band,
+            ..
+        } = s.outs.get(&lease)?
+        else {
+            return None;
+        };
+        Some(KeptOffer(Arc::downgrade(room), *part, *pools, *band))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn restore_offer(&self, lease: u64, offer: KeptOffer, ended: Option<Side>) {
+        let KeptOffer(room, part, pools, band) = offer;
+        if let Some(room) = room.upgrade() {
+            self.keep_out(
+                lease,
+                OfLease::Offered {
+                    room,
+                    part,
+                    pools,
+                    band,
+                    ended,
+                },
+            );
+        }
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn take_out(&self, lease: u64) -> Option<OfLease> {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
         if standing.outs.is_empty() {
@@ -978,10 +1015,24 @@ impl Admitted {
     #[cfg(feature = "controller")]
     pub(crate) fn ended_side(&self, lease: u64, side: Side) {
         let mut standing = self.bookings.of(Key::Lease(lease)).lock();
-        match standing.outs.get_mut(&lease) {
-            Some(OfLease::Listed { room, listed }) => room.sent_listed(listed, side, None),
-            Some(OfLease::Offered { ended, .. }) => *ended = Some(side),
-            None => {}
+        if standing.outs.is_empty() {
+            return;
+        }
+        let Entry::Occupied(mut entry) = standing.outs.entry(lease) else {
+            return;
+        };
+        match entry.get_mut() {
+            OfLease::Listed { room, listed } => {
+                room.sent_listed(listed, side, None);
+            }
+            OfLease::Offered { ended, .. } if matches!(side, Side::Prefill | Side::Decode) => {
+                if ended.is_some_and(|first| first != side) {
+                    entry.remove();
+                } else {
+                    *ended = Some(side);
+                }
+            }
+            OfLease::Offered { .. } => {}
         }
     }
 
@@ -1018,6 +1069,26 @@ impl Admitted {
         pools: u8,
         picked: &Target,
     ) -> bool {
+        if self.reads_in_flight {
+            return self.record_deferred(key, load_limits, part, pools, picked);
+        }
+        let mut standing = self.bookings.of(key).lock();
+        standing.record(key, || self.put_on(load_limits, part, pools, picked))
+    }
+
+    /// Only admissions with `candidate.in_flight` rules can invoke `Worker::load()` inside `put_on`.
+    #[cold]
+    #[inline(never)]
+    fn record_deferred(
+        &self,
+        key: Key,
+        load_limits: &Arc<LoadLimits>,
+        part: Part,
+        pools: u8,
+        picked: &Target,
+    ) -> bool {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut standing = self.bookings.of(key).lock();
         standing.record(key, || self.put_on(load_limits, part, pools, picked))
     }
@@ -1288,6 +1359,32 @@ impl Admitted {
 
     /// Returns `(booked, charged_stored)`.
     pub(crate) fn record_charged(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
+        if self.reads_in_flight {
+            return self.record_charged_deferred(key, (load_limits, part, pools, picked), charged);
+        }
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_charged_deferred(
+        &self,
+        key: Key,
+        (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
+        charged: Charged,
+    ) -> (bool, bool) {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        self.record_charged_locked(key, (load_limits, part, pools, picked), charged)
+    }
+
+    #[inline(always)]
+    fn record_charged_locked(
         &self,
         key: Key,
         (load_limits, part, pools, picked): (&Arc<LoadLimits>, Part, u8, &Target),
