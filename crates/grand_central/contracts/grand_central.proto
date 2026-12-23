@@ -1080,6 +1080,11 @@ message EncodePlaced {
   // The one key was placed in the items' stead. The answer says it: the
   // list's length does not, since one item reads the same either way.
   bool one = 2;
+  // Every compatible encoder stood over its overload thresholds and the
+  // binding steered, so the encoders were picked with the overload veto
+  // lifted. Kept beside `Decision.trace.lifted` so a pair placed via the
+  // liveness lift still reports an encoder overload fallback.
+  bool overload_lifted = 3;
 }
 
 // Credit added to this Decide stream, a delta as HTTP/2's WINDOW_UPDATE:
@@ -1905,12 +1910,8 @@ message LeaseRow {
 enum ApplyMode {
   APPLY_MODE_UNSPECIFIED = 0;
   APPLY_MODE_ENFORCE = 1;
-  // The document serves no request: its profiles run as shadows beside the
-  // bindings of the standing generation, in a new generation its controller
-  // composes of the two. Served under a spec store, as an enforce is, and
-  // under `source: file`, where the generation is written nowhere: the
-  // file's next document ends it, and so does a start of every replica. No
-  // dry run of an audit is served.
+  // Unimplemented on the controller (`ENFORCE` and `AUDIT` return
+  // UNIMPLEMENTED); kept on the wire for compatibility.
   APPLY_MODE_AUDIT = 2;
   // Validate and report the needs diff; nothing persisted.
   APPLY_MODE_DRY_RUN = 3;
@@ -2075,12 +2076,9 @@ message ApplyRequest {
   string expected_digest = 4;
 }
 
-// Persisted first, then applied; under `source: file` every answer is
-// read_only: an enforce and a rollback carry the standing number and digest
-// and take nothing. An audit is taken under either source: its number and
-// digest are those of the generation its controller composed. Under
-// `source: file` that generation runs and is persisted nowhere. No mode sets
-// `audit_id`. A dry run answers OK whatever its verdict: accepted, with the
+// Returned by APPLY_MODE_DRY_RUN with `read_only: true` and empty `audit_id`
+// (`ENFORCE`, `AUDIT`, and RollbackPolicySpec return UNIMPLEMENTED).
+// A dry run answers OK whatever its verdict: accepted, with the
 // number the document would run under, which is not reserved, and its
 // digest; or not accepted, with the standing number and digest and one
 // issue. `needs` is the feed before and after a document that would run.
@@ -2418,8 +2416,7 @@ message RateLimitCopy {
 message TermStart {}
 
 // A generation as the leader applied it (the status, the document the
-// gateways receive), so a standby serves GetPolicySpec and RollbackPolicySpec
-// and runs it after promotion; a rollback replicates the restored one alike.
+// gateways receive), so a standby serves GetPolicySpec and runs it after promotion.
 // The log keeps the number alone. A superseded generation carries no
 // document. For a standby without rate_limit_copies, a copy's position
 // also carries its nonzero generation without a document. The standby

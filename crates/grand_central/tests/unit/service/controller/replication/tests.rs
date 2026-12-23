@@ -575,6 +575,7 @@ impl Leader {
             room: None,
             entries: Vec::new(),
             rate_limit_copies: false,
+            rate_limit_fallbacks: false,
             copying: None,
             source: self.replication(),
             standby: STANDBY.to_owned(),

@@ -32,7 +32,8 @@ use smg_grand_central::{
         Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
         IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
         PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, ShedReason, Ticket, Turn, Unplaced, WorkerLists,
+        RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
+        Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -59,14 +60,16 @@ use crate::{
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
-        metrics::{metrics_labels, Metrics},
+        metrics::{intern_model_label, metrics_labels, Metrics},
     },
     policies::{
         as_consistent_hashing,
         hash_ring::{HashRing, Unfilled},
         policy_filters_unavailable_workers, policy_misses_only_on_availability,
-        policy_reads_hash_ring, CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry,
-        PrefillImagePrefix, SelectWorkerInfo, UnderController, WorkerRole,
+        policy_reads_hash_ring,
+        selection_tag::{self, PickClass},
+        CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry, PrefillImagePrefix,
+        SelectWorkerInfo, UnderController, WorkerRole,
     },
     routers::{
         common::{
@@ -81,6 +84,7 @@ use crate::{
             },
         },
         error,
+        grpc::utils::{error_reason_for_response, error_type_for_response},
     },
 };
 
@@ -605,6 +609,17 @@ fn observe_match_ratio(blocks: u16, of: u16) {
     }
 }
 
+#[inline(never)]
+fn observe_selection(worker: &Arc<dyn Worker>, class: SelectionClass) {
+    let pick = PickClass {
+        selection: BY_ENGINE,
+        outcome: class.outcome.as_str(),
+    };
+    Metrics::record_worker_cache_aware_policy_branch(BY_ENGINE, class.branch.as_str());
+    Metrics::record_selection_decision(pick);
+    selection_tag::note(worker, pick);
+}
+
 #[inline]
 fn count_key_read(read: KeyRead) {
     if read != KeyRead::NONE {
@@ -654,14 +669,23 @@ fn placed_by_engine<'k, const COUNTED: bool>(
             let wait = ask_wait(held.as_ref());
             let evidence = held.as_ref().map(|a| AskEvidence::of(a, asked_had));
             let request = &*request;
-            placed_of::<COUNTED>(
-                policies,
-                model_id,
-                cache_trace::observe(snapshot.pool(pool)),
+            let seen = cache_trace::observe(snapshot.pool(pool));
+            let place = move || {
                 consenting(engine, move || match held {
                     Some(_) => engine.place_by(request, held).0,
                     None => place_named(engine, request, inputs.headers),
-                }),
+                })
+            };
+            let (answer, selection) = if COUNTED {
+                InProcess::with_selection(place)
+            } else {
+                (place(), None)
+            };
+            placed_of::<COUNTED>(
+                policies,
+                model_id,
+                seen,
+                answer,
                 |miss| {
                     let empty = drawn_list(snapshot, pool, wire).is_empty();
                     let details = keep_miss(
@@ -677,7 +701,12 @@ fn placed_by_engine<'k, const COUNTED: bool>(
                     SingleMiss::from_held_call(miss, details, lost)
                 },
             )
-            .inspect(|_| count_fallback(request.lifted_veto()))
+            .inspect(|placed| {
+                count_fallback(request.lifted_veto());
+                if let Some(class) = selection {
+                    observe_selection(placed.worker(), class);
+                }
+            })
         }
     };
     let says = |placed: Result<Placed, SingleMiss>, issued: &IssuedSession<'_>| {
@@ -1771,8 +1800,110 @@ fn refusal_answer(refusal: EngineRefusal, details: Option<&RefusalDetails>) -> O
     }
 }
 
+enum DeferredOutcome {
+    Duration(Duration),
+    Error(&'static str, &'static str),
+}
+
+struct WatchedRoute {
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model: Arc<str>,
+    endpoint: &'static str,
+    deferred: Option<DeferredOutcome>,
+}
+
 tokio::task_local! {
     static PUT_OUT: (std::cell::Cell<bool>, std::cell::Cell<Option<Preemptible>>);
+    static WATCHED_ROUTE: std::cell::Cell<Option<WatchedRoute>>;
+}
+
+/// Notes the labels of the request this task routes, so the preemption watch can count a put-out
+/// once. Called by `Metrics::record_router_request`; outside a watch it does nothing.
+pub(crate) fn note_router_request(
+    router_type: &'static str,
+    backend_type: &'static str,
+    connection_mode: &'static str,
+    model_id: &str,
+    endpoint: &'static str,
+) {
+    let _ = WATCHED_ROUTE.try_with(|route| {
+        route.set(Some(WatchedRoute {
+            router_type,
+            backend_type,
+            connection_mode,
+            model: intern_model_label(model_id),
+            endpoint,
+            deferred: None,
+        }));
+    });
+}
+
+/// Holds a terminal duration until the watch picks the answer. `true`: held, caller must not
+/// record it; `false`: no watched route, caller records it.
+pub(crate) fn defer_router_duration(duration: Duration) -> bool {
+    defer_outcome(DeferredOutcome::Duration(duration))
+}
+
+/// Holds a terminal error until the watch picks the answer. `true`: held, caller must not record
+/// it; `false`: no watched route, caller records it.
+pub(crate) fn defer_router_error(error_type: &'static str, reason: &'static str) -> bool {
+    defer_outcome(DeferredOutcome::Error(error_type, reason))
+}
+
+fn defer_outcome(outcome: DeferredOutcome) -> bool {
+    WATCHED_ROUTE
+        .try_with(|route| {
+            let Some(mut r) = route.take() else {
+                return false;
+            };
+            r.deferred = Some(outcome);
+            route.set(Some(r));
+            true
+        })
+        .unwrap_or(false)
+}
+
+impl WatchedRoute {
+    fn emit(self, outcome: DeferredOutcome) {
+        match outcome {
+            DeferredOutcome::Duration(d) => Metrics::record_router_duration(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                d,
+            ),
+            DeferredOutcome::Error(kind, reason) => Metrics::record_router_error(
+                self.router_type,
+                self.backend_type,
+                self.connection_mode,
+                &self.model,
+                self.endpoint,
+                kind,
+                reason,
+            ),
+        }
+    }
+}
+
+fn emit_deferred_outcome() {
+    if let Ok(Some(mut route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        if let Some(outcome) = route.deferred.take() {
+            route.emit(outcome);
+        }
+    }
+}
+
+fn record_preempted_error(answer: &Response) {
+    if let Ok(Some(route)) = WATCHED_ROUTE.try_with(std::cell::Cell::take) {
+        route.emit(DeferredOutcome::Error(
+            error_type_for_response(answer),
+            error_reason_for_response(answer),
+        ));
+    }
 }
 
 #[inline(always)]
@@ -1869,12 +2000,15 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
             };
             match (put_out, polled) {
                 (Poll::Ready(put_out), _) => {
-                    Poll::Ready(Watched::from_answer(preemption_answer(put_out)))
+                    let answer = preemption_answer(put_out);
+                    record_preempted_error(&answer);
+                    Poll::Ready(Watched::from_answer(answer))
                 }
                 (Poll::Pending, Poll::Ready(mut ended)) => {
                     if let (Some(wait), Some(answer)) = (wait, ended.answer_mut()) {
                         attach_preemptible(answer, wait);
                     }
+                    emit_deferred_outcome();
                     Poll::Ready(ended)
                 }
                 (Poll::Pending, Poll::Pending) => {
@@ -1887,7 +2021,10 @@ fn watch<W: Future<Output: Watched>>(work: W) -> impl Future<Output = W::Output>
         }
     }
 
-    PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work })
+    WATCHED_ROUTE.scope(
+        Cell::new(None),
+        PUT_OUT.scope((Cell::new(false), Cell::new(None)), Watch { work }),
+    )
 }
 
 pub(crate) fn preemption_answer(put_out: Unplaced) -> Response {
@@ -2694,20 +2831,44 @@ pub(crate) fn select_pair(
     Ok(accept_pair(picked, prefill_capacity))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiftedVetoes {
+    pair: LiftedVeto,
+    encode_overload: bool,
+}
+
+impl LiftedVetoes {
+    const NONE: Self = Self {
+        pair: LiftedVeto::None,
+        encode_overload: false,
+    };
+}
+
 fn count_fallback(lifted: LiftedVeto) {
-    if lifted == LiftedVeto::Overload {
+    match lifted {
+        LiftedVeto::Overload => Metrics::record_worker_overload_fallback(STAGE_SELECTION),
+        LiftedVeto::Liveness => Metrics::record_worker_liveness_fallback(STAGE_SELECTION),
+        _ => {}
+    }
+}
+
+fn count_pair_fallback(lifted: LiftedVetoes) {
+    if lifted.pair == LiftedVeto::Overload || lifted.encode_overload {
         Metrics::record_worker_overload_fallback(STAGE_SELECTION);
+    }
+    if lifted.pair == LiftedVeto::Liveness {
+        Metrics::record_worker_liveness_fallback(STAGE_SELECTION);
     }
 }
 
 /// Counted only when the admission takes the prefill: a refused pick is picked again, and counting
 /// each would count one request many times.
 pub(crate) fn accept_pair(
-    (pair, lifted): (PlacedPair, LiftedVeto),
+    (pair, lifted): (PlacedPair, LiftedVetoes),
     prefill_capacity: Option<&PrefillSelectionContext<'_>>,
 ) -> PlacedPair {
     if prefill_capacity.is_none_or(|capacity| capacity.has_capacity(pair.prefill.worker())) {
-        count_fallback(lifted);
+        count_pair_fallback(lifted);
     }
     pair
 }
@@ -2724,7 +2885,7 @@ pub(crate) fn select_pair_with_veto(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: Option<AskedPair<'_>>,
-) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVetoes), Box<PairFailure>> {
     if let Some(engine) = policies.engine() {
         return match answer {
             None => pair_by_engine(
@@ -2766,7 +2927,7 @@ pub(crate) fn select_pair_with_veto(
         prefill_capacity,
         inputs,
     )
-    .map(|pair| (PlacedPair::from(pair), LiftedVeto::None))
+    .map(|pair| (PlacedPair::from(pair), LiftedVetoes::NONE))
 }
 
 pub(crate) type AskPair<'k> = Pin<Box<dyn Future<Output = AskedPair<'k>> + Send + 'k>>;
@@ -3150,7 +3311,7 @@ fn pair_by_engine<'k>(
     inputs: PlacementInputs<'_>,
     stated: impl FnOnce() -> Stated,
     answer: impl FnOnce() -> Option<AskedPair<'k>>,
-) -> Result<(PlacedPair, LiftedVeto), Box<PairFailure>> {
+) -> Result<(PlacedPair, LiftedVetoes), Box<PairFailure>> {
     pair_and_encoders_by_engine(
         engine,
         registry,
@@ -3186,7 +3347,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
     encode: Option<impl Into<EncodeAsk<'e>> + Copy>,
     read: impl FnOnce(&Placement<'_>),
     answer: Option<AskedPair<'_>>,
-) -> Result<(PlacedPair, LiftedVeto), EngineMiss> {
+) -> Result<(PlacedPair, LiftedVetoes), EngineMiss> {
     let fail = |role, verdict| EngineMiss::Pair(Box::new(PairFailure { role, verdict }));
     if encode.is_some() && !pairs.can_pair() {
         return Err(fail(WorkerRole::Decode, PlacementFailure::Unavailable));
@@ -3213,7 +3374,7 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
         .and_then(|_| cache_trace::observe(&pairs.decode_pool));
     let headers = inputs.headers;
     let mut details = None;
-    let mut lifted = LiftedVeto::None;
+    let mut lifted = LiftedVetoes::NONE;
     let wait = ask_wait(answer.as_ref().map(|a| &*a.0));
     let own = encode.is_none() && answer.as_ref().is_none_or(AskedPair::unanswered);
     let local = OnceLock::new();
@@ -3254,7 +3415,10 @@ pub(crate) fn pair_and_encoders_by_engine<'e>(
                 details = keep_miss(request, inputs.hold, engine, miss, (wait, true));
             });
             let placement = answered?;
-            lifted = request.lifted_veto();
+            lifted = LiftedVetoes {
+                pair: request.lifted_veto(),
+                encode_overload: encode.is_some() && placement.encoders.overload_lifted(),
+            };
             Ok({
                 let labels = (
                     placement.profile,

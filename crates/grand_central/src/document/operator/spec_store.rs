@@ -72,6 +72,11 @@ pub enum StoreRefused {
     )]
     #[cfg(feature = "controller")]
     BesideASharedLease,
+    #[error(
+        "the directory holds no spec generation, and controller write calls return UNIMPLEMENTED: preload a generation file or use spec_file"
+    )]
+    #[cfg(feature = "controller")]
+    Empty,
     #[error("the controller has a spec source already")]
     SecondSource,
 }
@@ -373,6 +378,11 @@ impl SpecStore {
 
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kept.is_empty()
     }
 
     pub(super) fn newest_first(

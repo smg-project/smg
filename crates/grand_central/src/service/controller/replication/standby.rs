@@ -17,7 +17,7 @@ use tokio::{
 };
 use tokio_stream::{once, wrappers::WatchStream, Stream, StreamExt as _};
 use tonic::{
-    metadata::MetadataMap,
+    metadata::{AsciiMetadataValue, MetadataMap},
     transport::{Channel, ClientTlsConfig, Endpoint, Error as DialError},
     Code, Request, Status,
 };
@@ -32,7 +32,7 @@ use super::{
     },
     election::{identity, ElectionObservation, Leader},
     rate_limits::{Incoming, Progress},
-    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_THROUGH, TAKE_VERIFIED,
+    stream_now, BEAT, RATE_LIMIT_COPIES, RATE_LIMIT_FALLBACKS, RATE_LIMIT_THROUGH, TAKE_VERIFIED,
 };
 use crate::{
     document::spec::AppliedSpec,
@@ -135,6 +135,7 @@ impl Follower {
     }
 
     pub(super) fn report_spending(&self, place: Position, headers: &mut MetadataMap) {
+        headers.insert(RATE_LIMIT_FALLBACKS, AsciiMetadataValue::from_static("1"));
         let spending = self.spending.lock();
         if let Some(installed) = spending
             .as_ref()

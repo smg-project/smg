@@ -483,3 +483,155 @@ async fn a_restores_end_leaves_a_caught_up_stream_asleep() {
     drop(held);
     assert_eq!(stream.woken(), 0, "a restore's end woke a caught-up stream");
 }
+
+#[tokio::test]
+async fn a_leader_negotiates_fallback_rows_with_old_and_new_standbys() {
+    use super::rate_limits::{passes, source, standby};
+    use crate::{engine::framework::limits::TENANTS, service::proto::rate_limit_copy::By};
+
+    for snapshot in [false, true] {
+        let leader = Leader::leading();
+        let source = source(&leader);
+        assert!(passes(&leader.store, 0, 5, leader.at));
+        assert!(!passes(&leader.store, 0, 0, leader.at));
+        let place = if snapshot {
+            past_the_head(&leader)
+        } else {
+            START
+        };
+
+        // Older copy-capable standby omits `x-smg-rate-limit-fallbacks`.
+        let mut old_stream = Driven::open(&leader, &source, place, true).await;
+        let mut tenant_copies = 0usize;
+        let mut admission_copies = 0usize;
+        let check_old_copy = |copy: &proto::RateLimitCopy| -> (usize, usize) {
+            let width = copy.amount_mask.count_ones() as usize;
+            match copy.by() {
+                By::Tenant => {
+                    assert_eq!(
+                        copy.spent.len(),
+                        copy.tenant_fingerprints.len() * width,
+                        "old standby requires exact keys * width (snapshot {snapshot})"
+                    );
+                    (1, 0)
+                }
+                By::Admission => {
+                    assert_eq!(
+                        copy.spent.len(),
+                        width,
+                        "admission row must not be stripped (snapshot {snapshot})"
+                    );
+                    (0, 1)
+                }
+                By::Unspecified => panic!("unexpected grouping"),
+            }
+        };
+        if snapshot {
+            let first = match old_stream.poll() {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                other => panic!("expected resync_required, got {other:?}"),
+            };
+            assert!(first.resync_required);
+            let (_, old_follower) = standby();
+            let mut staged = old_follower.staging();
+            let (cut, told, spending) = loop {
+                let batch = match old_stream.poll() {
+                    Poll::Ready(Some(Ok(batch))) => batch,
+                    other => panic!("expected snapshot part, got {other:?}"),
+                };
+                if let Some(copy) = batch
+                    .snapshot
+                    .as_ref()
+                    .and_then(|part| part.rate_limits.as_deref())
+                {
+                    let (t, a) = check_old_copy(copy);
+                    tenant_copies += t;
+                    admission_copies += a;
+                }
+                if let Some(done) = staged.take(&batch, leader.at).expect("snapshot part") {
+                    break done;
+                }
+            };
+            assert!(old_follower
+                .restore(cut, told.as_ref(), spending)
+                .expect("old standby restores"));
+        } else {
+            let live = match old_stream.poll() {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                other => panic!("expected live batch, got {other:?}"),
+            };
+            for event in &live.events {
+                if let Some(Sent::RateLimits(copy)) = &event.event {
+                    let (t, a) = check_old_copy(copy);
+                    tenant_copies += t;
+                    admission_copies += a;
+                }
+            }
+            let (_, old_follower) = standby();
+            old_follower
+                .apply(&live, leader.at)
+                .expect("old standby applies");
+        }
+        assert_eq!((tenant_copies, admission_copies), (1, 1));
+
+        // Fill tracked tenants + overflow on leader, then replicate to new standby sending header.
+        for n in 1..=TENANTS as u64 {
+            assert!(passes(
+                &leader.store,
+                n.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                0,
+                leader.at
+            ));
+        }
+        let overflow_a = (TENANTS as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let overflow_b = (TENANTS as u64 + 2).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        assert!(passes(&leader.store, overflow_a, 0, leader.at));
+        assert!(!passes(&leader.store, overflow_b, 0, leader.at));
+
+        let (new_store, new_follower) = standby();
+        let new_place = if snapshot {
+            past_the_head(&leader)
+        } else {
+            START
+        };
+        let mut new_stream =
+            Driven::dial(&leader, &source, new_place, true, Some(&new_follower)).await;
+        if snapshot {
+            let first = match new_stream.poll() {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                other => panic!("expected resync_required, got {other:?}"),
+            };
+            assert!(first.resync_required);
+            let mut staged = new_follower.staging();
+            let (cut, told, spending) = loop {
+                let batch = match new_stream.poll() {
+                    Poll::Ready(Some(Ok(batch))) => batch,
+                    other => panic!("expected snapshot part, got {other:?}"),
+                };
+                if let Some(done) = staged.take(&batch, leader.at).expect("snapshot part") {
+                    break done;
+                }
+            };
+            assert!(new_follower
+                .restore(cut, told.as_ref(), spending)
+                .expect("new standby restores"));
+        } else {
+            let live = match new_stream.poll() {
+                Poll::Ready(Some(Ok(batch))) => batch,
+                other => panic!("expected live batch, got {other:?}"),
+            };
+            new_follower
+                .apply(&live, leader.at)
+                .expect("new standby applies");
+        }
+        assert!(election::taken(&new_store, leader.term + 1, true));
+        assert!(
+            !passes(&new_store, 0, 0, leader.at),
+            "new standby enforces no-tenant fallback (snapshot {snapshot})"
+        );
+        assert!(
+            !passes(&new_store, overflow_b, 0, leader.at),
+            "new standby enforces overflow fallback (snapshot {snapshot})"
+        );
+    }
+}

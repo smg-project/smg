@@ -1196,7 +1196,43 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
             .identity_as_told(name)
             .expect("a listener of the configuration");
     }
-    controller.spec_store(dir.path()).await.expect("spec store");
+    let spec_file = dir.path().join("policy.json");
+    let spec = r#"{
+        "apiVersion": "smg.policy/v1",
+        "profiles": {
+            "p1": {
+                "filter": ["healthy"],
+                "score": ["least-load"],
+                "pick": "best",
+                "sent_report_delay_ms": 100
+            },
+            "p2": { "filter": ["healthy"], "pick": "random" }
+        },
+        "admissions": {
+            "adm": {
+                "load_limits": {
+                    "single": [{
+                        "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
+                        "limit": 2.0
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 5 },
+                    "queues": [{ "size": 4, "timeout_ms": 100 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "plan": "single",
+            "profile": "p1",
+            "admission": "adm",
+            "override": "allowed"
+        }]
+    }"#;
+    std::fs::write(&spec_file, spec).expect("write spec file");
+    controller.spec_file(&spec_file).await.expect("spec file");
     let addresses = controller.addresses();
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
@@ -1219,63 +1255,12 @@ async fn a_served_decide_accepts_a_named_profile_when_the_binding_profile_sets_s
     });
     let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        let ctrl_addr = addresses
-            .of(Scope::Control)
-            .expect("control scope is mounted");
         let gw_addr = addresses
             .of(Scope::Gateway)
             .expect("gateway scope is mounted");
-        let mut control = GrandCentralClient::connect(format!("http://{ctrl_addr}"))
-            .await
-            .expect("control listener accepts");
         let mut gateway = GrandCentralClient::connect(format!("http://{gw_addr}"))
             .await
             .expect("gateway listener accepts");
-
-        let spec = r#"{
-            "apiVersion": "smg.policy/v1",
-            "profiles": {
-                "p1": {
-                    "filter": ["healthy"],
-                    "score": ["least-load"],
-                    "pick": "best",
-                    "sent_report_delay_ms": 100
-                },
-                "p2": { "filter": ["healthy"], "pick": "random" }
-            },
-            "admissions": {
-                "adm": {
-                    "load_limits": {
-                        "single": [{
-                            "metrics": [{ "name": "sent.requests", "multiplier": 1.0 }],
-                            "limit": 2.0
-                        }]
-                    },
-                    "scheduler": {
-                        "mode": "enforce",
-                        "retry_after_s": { "min": 1, "max": 5 },
-                        "queues": [{ "size": 4, "timeout_ms": 100 }]
-                    }
-                }
-            },
-            "bindings": [{
-                "match": { "model": "*" },
-                "plan": "single",
-                "profile": "p1",
-                "admission": "adm",
-                "override": "allowed"
-            }]
-        }"#;
-        let mut apply_req = proto::ApplyRequest::default();
-        apply_req.document = spec.as_bytes().to_vec();
-        "json".clone_into(&mut apply_req.format);
-        apply_req.mode = proto::ApplyMode::Enforce.into();
-        let applied = control
-            .apply_policy_spec(stating(Some("admin"), apply_req))
-            .await
-            .expect("apply RPC succeeds")
-            .into_inner();
-        assert!(applied.accepted, "spec accepted: {applied:?}");
 
         let (frames, sent) = mpsc::channel(4);
         let mut session = gateway

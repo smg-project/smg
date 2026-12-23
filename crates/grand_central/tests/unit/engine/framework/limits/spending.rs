@@ -409,3 +409,38 @@ fn refilled_to_checks_each_tenant_against_its_own_budget() {
     assert!(!limit.refilled_to(&[], &[20.0], SECOND, &[10.0]));
     assert!(limit.refilled_to(&[], &[], SECOND, &[]));
 }
+
+#[test]
+fn fallback_buckets_sample_refill_and_install_under_the_parent_default_budget() {
+    let make = || {
+        Limit::new(RateLimitBy::Tenant, Some(60), None, 1.0)
+            .naming([(7, [Some(600), None, None, None, None, None])], 1.0)
+            .enforcing(true)
+    };
+    let leader = make();
+    for _ in 0..10 {
+        assert_eq!(leader.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
+    }
+    let (keys, spent, blocked, _) = sample(&leader, SECOND).expect("fallback alone");
+    assert!(keys.is_empty());
+    assert_eq!(blocked, 0);
+    assert_eq!(spent, [9.0, 0.0]);
+    assert!(leader.refilled_to(&[], &[10.0, 0.0], SECOND, &[9.0, 0.0]));
+    assert!(!leader.refilled_to(&[], &[10.0, 0.0], SECOND, &[0.0, 0.0]));
+    assert!(sample(&leader, 10 * SECOND)
+        .expect("refilled fallback drops tail")
+        .1
+        .is_empty());
+
+    let standby = make();
+    assert!(Replacement::prepare(&standby, &[], &[60.0, 60.0], 0, 0, 0)
+        .expect("both fallbacks full")
+        .install(&standby, 0));
+    assert_eq!(standby.charge(NOBODY, 0, 0, |_| ()), Answer::WouldRefuse);
+    assert_eq!(standby.charge(8, 0, 0, |_| ()), Answer::Passed);
+    assert!(Replacement::prepare(&standby, &[], &[1.0], 0, 0, 0).is_none());
+    assert!(Replacement::prepare(&standby, &[], &[], 0, 0, 0)
+        .expect("empty copy clears fallbacks")
+        .install(&standby, 0));
+    assert_eq!(standby.charge(NOBODY, 0, 0, |_| ()), Answer::NoTenant);
+}
