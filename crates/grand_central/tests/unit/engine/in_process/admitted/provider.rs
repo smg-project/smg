@@ -18,8 +18,9 @@ use smg_worker::{
         basic::{Worker, WorkerLoadGuard},
         builder::BasicWorkerBuilder,
     },
+    load::state::{one_rank_load_reqs_only, LoadSnapshot},
     test_support::{count_worker_reads, without_runtime_state},
-    worker::{RuntimeType, WorkerStatus},
+    worker::{NamedValue, RuntimeType, WorkerStatus},
 };
 
 use crate::{
@@ -837,7 +838,9 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
     let large_workers_thread = Arc::clone(&large_workers);
     let large_list_thread = Arc::clone(&large_list);
     let (done_tx, done_rx) = mpsc::channel();
+    let rt = tokio::runtime::Handle::current();
     let admit_thread = thread::spawn(move || {
+        let _enter = rt.enter();
         let _reset_pools = ResetBetweenPools;
         let _reset_recheck = ResetUnobservableRecheck;
         same_seeds_each_run(1);
@@ -886,6 +889,7 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
             .map(|w| WorkerLoadGuard::with_key(Arc::clone(w), None))
             .collect();
         let mut max_busy_workers_touched = 0usize;
+        let mut cx_thread = Context::from_waker(Waker::noop());
         for _ in 0..DRAW_FROM {
             reset_large();
             let busy_guard = engine
@@ -893,11 +897,44 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
                 .expect("cached observable admit with 1 free slot out of 32 must succeed");
             let touched = touched_large();
             assert!(
-                (1..=DRAW_FROM).contains(&touched),
-                "successful cached admit on {LARGE_FLEET}-worker list must touch 1..={DRAW_FROM} workers, got {touched}"
+                (1..=DRAW_FROM + 1).contains(&touched),
+                "successful cached admit on {LARGE_FLEET}-worker list must touch 1..={} workers (probe window + booked worker), got {touched}",
+                DRAW_FROM + 1
             );
             max_busy_workers_touched = max_busy_workers_touched.max(touched);
+            reset_large();
+            let busy_ticket = match engine.admit(&large_req()) {
+                Err(Unplaced::Held(ticket)) => ticket,
+                Ok(_) => panic!(
+                    "admit while the sole free worker out of {LARGE_FLEET} is booked must hold, got Ok(AdmissionGuard)"
+                ),
+                Err(other) => panic!(
+                    "admit while the sole free worker out of {LARGE_FLEET} is booked must hold, got Err({other:?})"
+                ),
+            };
+            assert_eq!(
+                touched_large(),
+                0,
+                "held admit while all {LARGE_FLEET} workers are full must touch 0 workers"
+            );
+            let mut busy_wait = pin!(engine.turn(busy_ticket));
+            assert!(
+                busy_wait.as_mut().poll(&mut cx_thread).is_pending(),
+                "held ticket on {LARGE_FLEET}-worker list must wait while sole free slot is booked"
+            );
             drop(busy_guard);
+            assert_eq!(
+                busy_wait.as_mut().poll(&mut cx_thread),
+                Poll::Ready(Turn::Now),
+                "releasing sole free worker on {LARGE_FLEET}-worker list must wake held ticket"
+            );
+            let mut claim = large_req();
+            claim.ticket = Some(busy_ticket);
+            drop(
+                engine
+                    .admit(&claim)
+                    .expect("woken ticket on 32-worker list admits cleanly"),
+            );
         }
         drop(busy_loads);
         let _ = done_tx.send((
@@ -947,8 +984,10 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
         "successful cached observable admit on unloaded {LARGE_FLEET}-worker list must touch 1 worker"
     );
     assert_eq!(
-        max_busy_workers_touched, DRAW_FROM,
-        "successful cached observable admit on {LARGE_FLEET}-worker list must cap probe at DRAW_FROM ({DRAW_FROM}) workers"
+        max_busy_workers_touched,
+        DRAW_FROM + 1,
+        "successful cached observable admit on {LARGE_FLEET}-worker list must cap touches at DRAW_FROM + 1 ({}) workers (probe window + booked free worker)",
+        DRAW_FROM + 1
     );
     let mut held_wait = pin!(engine.turn(held));
     let mut cx = Context::from_waker(Waker::noop());
@@ -1000,5 +1039,257 @@ async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
         engine
             .admit(&woken2)
             .expect("woken ticket admits after observer wake"),
+    );
+
+    let not_ready_reads: Vec<Arc<AtomicUsize>> = (0..LARGE_FLEET)
+        .map(|_| Arc::new(AtomicUsize::new(0)))
+        .collect();
+    let not_ready_workers: Arc<[Arc<dyn Worker>]> = not_ready_reads
+        .iter()
+        .enumerate()
+        .map(|(i, counter)| {
+            let base =
+                BasicWorkerBuilder::<NoConnector>::new(format!("https://provider-nr-{i}.example"))
+                    .runtime_type(RuntimeType::External)
+                    .build();
+            base.set_status(if i == 25 {
+                WorkerStatus::NotReady
+            } else {
+                WorkerStatus::Ready
+            });
+            count_worker_reads(Arc::new(base) as Arc<dyn Worker>, Arc::clone(counter))
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let nr_list = PublishedList::new(Arc::clone(&not_ready_workers));
+    let nr_req = || PlaceRequest::of("gpt-4o-nr-fleet", WorkerLists::Single(nr_list.lent()));
+    drop(
+        engine
+            .admit(&nr_req())
+            .expect("staffs 32-worker list with one NotReady"),
+    );
+    let nr_loads: Vec<_> = not_ready_workers[1..]
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx + 1 != 25)
+        .map(|(_, w)| WorkerLoadGuard::with_key(Arc::clone(w), None))
+        .collect();
+    same_seeds_each_run(1);
+    for _ in 0..3 {
+        let _ = crate::fresh_seed();
+    }
+    for c in &not_ready_reads {
+        c.store(0, Ordering::SeqCst);
+    }
+    let nr_guard = engine
+        .admit(&nr_req())
+        .expect("cold verdict pass must skip NotReady worker and book sole free ready worker");
+    let nr_touched = not_ready_reads
+        .iter()
+        .filter(|c| c.load(Ordering::SeqCst) > 0)
+        .count();
+    assert_eq!(
+        not_ready_reads[25].load(Ordering::SeqCst),
+        0,
+        "NotReady worker outside probe window must be skipped via verdict with 0 worker reads"
+    );
+    assert_eq!(
+        nr_touched,
+        DRAW_FROM + 1,
+        "cold verdict pass skipping NotReady worker must touch DRAW_FROM + 1 ({}) workers (probe window + booked free worker)",
+        DRAW_FROM + 1
+    );
+    assert!(
+        matches!(engine.admit(&nr_req()), Err(Unplaced::Held(_))),
+        "next admit while sole ready free worker is booked must hold even with NotReady worker outside window"
+    );
+    drop(nr_guard);
+    drop(nr_loads);
+}
+
+#[test]
+fn unrelated_model_expired_signal_does_not_lock_cached_provider_admit() {
+    let _reset = ResetBetweenPools;
+    let engine = engine_from(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "signals": { "held": { "unit": "tokens", "max_age_ms": 50 } },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "provider_hold": {
+                "share": 1.0,
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 5000 }]
+                }
+            },
+            "signal_hold": {
+                "share": 1.0,
+                "load_limits": {
+                    "single": [{
+                        "limit": 100,
+                        "metrics": [{ "name": "sent.requests" }, { "name": "signal.held" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 8, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "gpt-4o" }, "profile": "p", "admission": "provider_hold" },
+            { "match": { "model": "*" }, "profile": "p", "admission": "signal_hold" }
+        ]
+    }));
+
+    let signal_snapshot = |url: &str, value: f64, sampled_at: Instant| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(sampled_at);
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(vec![(url.to_owned(), report)])
+    };
+
+    let provider_list = Arc::new(external_list(&["https://provider-no-sig.example"]));
+    let wild_list = Arc::new(external_list(&["https://provider-wild-sig.example"]));
+    let local_url = "http://local-sig:8000";
+    let local_base = BasicWorkerBuilder::<NoConnector>::new(local_url).build();
+    local_base.set_status(WorkerStatus::Ready);
+    let local_list = PublishedList::new(Arc::from([Arc::new(local_base) as Arc<dyn Worker>]));
+
+    let provider_req = || PlaceRequest::of("gpt-4o", WorkerLists::Single(provider_list.lent()));
+    let wild_req = || PlaceRequest::of("wild-provider", WorkerLists::Single(wild_list.lent()));
+    let local_req = || PlaceRequest::of("local-sig", WorkerLists::Single(local_list.lent()));
+
+    drop(engine.admit(&provider_req()).expect("staffs provider list"));
+    assert!(matches!(engine.admit(&wild_req()), Err(Unplaced::Held(_))));
+    assert!(matches!(engine.place(&local_req()), Err(Unplaced::Held(_))));
+
+    let t_past = Instant::now()
+        .checked_sub(Duration::from_millis(200))
+        .expect("monotonic clock past 200ms");
+    engine.reported(&signal_snapshot(local_url, 10.0, t_past), t_past);
+
+    let mut local_counted = 0;
+    let mut wild_counted = 0;
+    engine.admission_load_limits(|u| {
+        if u.model == "local-sig" {
+            local_counted = u.workers;
+        } else if u.model == "wild-provider" {
+            wild_counted = u.workers;
+        }
+    });
+    assert_eq!(
+        local_counted, 1,
+        "unrelated local model must hold a live signal with finite expiry"
+    );
+    assert_eq!(
+        wild_counted, 0,
+        "wildcard provider model without signal reports must have 0 counted workers"
+    );
+
+    let (in_kept_tx, in_kept_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_thread = thread::spawn(move || {
+        let _reset = ResetBetweenPools;
+        let lock_list = external_list(&["https://provider-sig-lock.example"]);
+        on_between_pools(move |_| {
+            let _ = in_kept_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let req = PlaceRequest::of("lock-holder", WorkerLists::Single(lock_list.lent()));
+        let _ = engine.admit(&req);
+    });
+    in_kept_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("lock holder enters admitted.kept");
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("engine has admitted");
+    assert!(
+        admitted.kept_locked(),
+        "admitted.kept must be held locked while cached provider admit runs"
+    );
+
+    let provider_list_t = Arc::clone(&provider_list);
+    let wild_list_t = Arc::clone(&wild_list);
+    let (done_tx, done_rx) = mpsc::channel();
+    let admit_thread = thread::spawn(move || {
+        let p_req = || PlaceRequest::of("gpt-4o", WorkerLists::Single(provider_list_t.lent()));
+        let w_req = || PlaceRequest::of("wild-provider", WorkerLists::Single(wild_list_t.lent()));
+        let guard = engine
+            .admit(&p_req())
+            .expect("cached provider admit must not lock admitted.kept on unrelated signal expiry");
+        assert!(
+            matches!(engine.admit(&p_req()), Err(Unplaced::Held(_))),
+            "second concurrent provider admit must still hold at limit 1"
+        );
+        drop(guard);
+        assert!(
+            matches!(engine.admit(&w_req()), Err(Unplaced::Held(_))),
+            "wildcard provider admit with 0 counted signal workers must not lock admitted.kept"
+        );
+        let _ = done_tx.send(());
+    });
+
+    let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+    let still_locked = admitted.kept_locked();
+    let _ = release_tx.send(());
+    lock_thread.join().expect("lock thread joins");
+    let admit_join = admit_thread.join();
+
+    outcome.expect("cached provider admit must complete without waiting on admitted.kept lock");
+    admit_join.expect("admit thread joins");
+    assert!(still_locked, "admitted.kept stayed locked throughout admit");
+    assert!(
+        matches!(engine.place(&local_req()), Err(Unplaced::Held(_))),
+        "unrelated local model must still hold once its signal expires"
+    );
+
+    let own_sig_url = "https://provider-own-sig.example";
+    let own_sig_list = external_list(&[own_sig_url]);
+    let mut staff_own =
+        PlaceRequest::of("own-sig-provider", WorkerLists::Single(own_sig_list.lent()));
+    staff_own.priority = 100;
+    drop(
+        engine
+            .admit(&staff_own)
+            .expect("high-priority admit staffs without queueing"),
+    );
+    engine.reported(&signal_snapshot(own_sig_url, 10.0, t_past), t_past);
+    let mut own_before = 0;
+    engine.admission_load_limits(|u| {
+        if u.model == "own-sig-provider" {
+            own_before = u.workers;
+        }
+    });
+    assert_eq!(
+        own_before, 1,
+        "own-signal provider starts with 1 counted worker"
+    );
+    let own_req = PlaceRequest::of("own-sig-provider", WorkerLists::Single(own_sig_list.lent()));
+    assert!(
+        matches!(engine.admit(&own_req), Err(Unplaced::Held(_))),
+        "provider admission with its own live expiring signal must still refresh and hold on expiry"
+    );
+    let mut own_after = 1;
+    engine.admission_load_limits(|u| {
+        if u.model == "own-sig-provider" {
+            own_after = u.workers;
+        }
+    });
+    assert_eq!(
+        own_after, 0,
+        "expired own signal must drop counted workers to 0"
     );
 }

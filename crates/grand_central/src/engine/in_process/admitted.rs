@@ -112,18 +112,14 @@ impl PoolMembers {
         let (first, more) = &self.provider_staffed;
         first.load(Acquire) == n || more.load().as_deref().is_some_and(|s| s.contains(&n))
     }
-
     #[cold]
     fn mark_provider_staffed(&self, n: u64) {
         let (first, more) = &self.provider_staffed;
         if matches!(first.compare_exchange(0, n, Release, Acquire), Err(v) if v != n) {
-            more.rcu(|cur| match cur.as_deref() {
-                Some(s) if s.contains(&n) => cur.as_ref().map(Arc::clone),
-                s => {
-                    let mut next = s.cloned().unwrap_or_default();
-                    next.insert(n);
-                    Some(Arc::new(next))
-                }
+            more.rcu(|cur| {
+                let mut next = cur.as_deref().cloned().unwrap_or_default();
+                next.insert(n);
+                Some(Arc::new(next))
             });
         }
     }
@@ -1121,15 +1117,13 @@ impl InProcess {
     pub fn has_admissions(&self) -> bool {
         self.in_force().spec.engine().admitted().is_some()
     }
-
     /// Runs spec admission (rate limits and load-limit holds) without worker selection.
     pub fn admit(&'static self, req: &PlaceRequest<'_>) -> Result<AdmissionGuard, Unplaced> {
         use super::{call::Call, place::picked_own, task::LoadsRead, WorkerLists::Single};
-        use crate::engine::{decision, framework, records, view};
+        use crate::engine::{decision, framework, view::Role};
         let (doc, ok) = (self.in_force(), || Ok(AdmissionGuard::default()));
-        let engine = doc.spec.engine();
-        let a = engine.admitted();
-        let Some(admitted) = a else { return ok() };
+        let (engine, a) = (doc.spec.engine(), doc.spec.engine().admitted());
+        let Some(adm) = a else { return ok() };
         let (own, now) = (self.under(&doc).for_request(req), Instant::now());
         let (_band, call) = (own.band_made(req, true), Call::default());
         let made = Made::asked(own, req, &call);
@@ -1137,7 +1131,7 @@ impl InProcess {
         (facts.streaming, facts.max_output_tokens, facts.seed) =
             (req.streaming, req.max_output_tokens, crate::fresh_seed());
         let at = engine.binding_position_of(&facts, Phase::Single);
-        let at = at.filter(|&a| admitted.named_at(a));
+        let at = at.filter(|&a| adm.named_at(a));
         let Some(at) = at else { return ok() };
         let unplaced = |d: Decision| {
             let u = picked_own(&d).err().unwrap_or(Unplaced::NoWorkers);
@@ -1158,10 +1152,10 @@ impl InProcess {
                 })
             })))
         };
-        let done = || finish(false, admitted.charged(key, word));
+        let done = || finish(false, adm.charged(key, word));
         let Single(ws) = req.lists else { return done() };
-        let a = admitted.of_binding(at).filter(|_| !ws.workers.is_empty());
-        let l = a.and_then(|a| admitted.load_limits(a, facts.model));
+        let a = adm.of_binding(at).filter(|_| !ws.workers.is_empty());
+        let l = a.and_then(|a| adm.load_limits(a, facts.model));
         let Some(l) = l else { return done() };
         let (m, n) = (own.members_of(ws), l.number());
         if !m.provider_staffed(n) {
@@ -1170,30 +1164,27 @@ impl InProcess {
             let joins = [Some((0, (&m.workers, Some(m.live()), r.ids(), None, 0)))];
             let mut wake = StaffWake(own, now, admission::DeferredDrops::default());
             let cbs = (|_| !m.provider_staffed(n), |_| m.mark_provider_staffed(n));
-            admitted.staffed_into_pools(&l, &joins, read.snapshot(), at, &mut wake.2, cbs);
+            adm.staffed_into_pools(&l, &joins, read.snapshot(), at, &mut wake.2, cbs);
         }
-        let (reopened, faults) = admitted.refresh(&own.clock, now);
+        let (reopened, faults) = adm.refresh_for(&l, (&own.clock, now));
         own.note_upkeep(faults);
-        if reopened
-            | (l.needs_unobservable_recheck()
-                && (admitted.recheck_unobservable_in_flight(&l) | admitted.takes_owed()))
-        {
+        let recheck = l.needs_unobservable_recheck()
+            && (adm.recheck_unobservable_in_flight(&l) | adm.takes_owed());
+        if reopened | recheck {
             self.word_caught(|| self.tickets.reported(own.document, now));
         }
         let on = || {
-            let ids = m.records(&doc.spec, &own.clock).ids();
-            let len = ids.len().min(m.workers.len());
-            let v = admitted.verdicts(&l, Some(facts.priority));
-            let start = (facts.seed as usize) % len;
-            let k = |p: usize| (ids[p], records::worker_rank(m.workers[p].as_ref()));
-            let p = (0..len.min(framework::DRAW_FROM))
-                .map(|i| (start + i) % len)
-                .find(|&p| {
-                    m.workers[p].routing_state().eligible()
-                        && records::WorkerVerdict::overloaded(&v, view::Role::Single, k(p))
-                            != Some(true)
-                })
-                .unwrap_or(start);
+            let rows = m.records(&doc.spec, &own.clock).fixed();
+            let len = rows.len().min(m.workers.len());
+            let v = adm.verdicts(&l, Some(facts.priority));
+            let (s, w) = ((facts.seed as usize) % len, len.min(framework::DRAW_FROM));
+            let k = |p: usize| (rows[p].id, rows[p].dp_rank);
+            let (open, at) = (|p| v.open_ready(Role::Single, k(p)), |i| (s + i) % len);
+            let p = (0..w)
+                .map(at)
+                .find(|&p| m.workers[p].routing_state().eligible() && open(p))
+                .or_else(|| (w..len).map(at).find(|&p| open(p)))
+                .unwrap_or(s);
             let mut t = decision::Target::default();
             ((t.id, t.dp_rank), t.position) = (k(p), u32::try_from(p).unwrap_or(u32::MAX));
             t
@@ -1213,9 +1204,8 @@ impl InProcess {
             };
         }
         if l.hold().keeps() && l.prices_sends() {
-            let part = admission::Part::of(&facts);
-            let (b, c) = admitted.record_charged(key, (&l, part, FIRST, &on()), word);
-            return finish(b, c);
+            let r = adm.record_charged(key, (&l, admission::Part::of(&facts), FIRST, &on()), word);
+            return finish(r.0, r.1);
         }
         done()
     }
@@ -1248,7 +1238,6 @@ impl AdmissionGuard {
     pub fn succeeded(mut self, i: u64, o: u64, c: u64) {
         self.finish(Some((i, o, c)));
     }
-
     fn finish(&mut self, counts: Option<(u64, u64, u64)>) {
         use crate::tracking::lease::{Outcome, TransportClass};
         let Some(h) = self.0.take() else { return };
