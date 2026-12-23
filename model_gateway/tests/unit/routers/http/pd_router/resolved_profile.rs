@@ -51,6 +51,24 @@ async fn http_workers(live: &str, alias: &str) -> (Router, PDRouter, Vec<Recorde
     (single, pair, recorded)
 }
 
+fn assert_chat_refusal(rendered: &str, model: &str, backend: &str) {
+    for name in [
+        "smg_router_requests_total",
+        "smg_router_request_errors_total",
+    ] {
+        smg_worker::test_support::assert_metric(
+            rendered,
+            name,
+            &[
+                &format!("model=\"{model}\""),
+                r#"endpoint="chat""#,
+                &format!("backend_type=\"{backend}\""),
+            ],
+            "1",
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_grpc_only_card_cannot_supply_an_http_validation_error() {
     use openai_protocol::model_card::ModelCard;
@@ -83,7 +101,20 @@ async fn a_grpc_only_card_cannot_supply_an_http_validation_error() {
     ];
     for (router, status, code) in routes {
         for fields in [json!({}), json!({"top_p":0.8})] {
+            let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+            let _guard = metrics::set_default_local_recorder(&recorder);
             let response = send(router, &tenant, FAST, fields).await;
+            if status == StatusCode::SERVICE_UNAVAILABLE {
+                assert!(response
+                    .extensions()
+                    .get::<crate::middleware::ReportedRefusal>()
+                    .is_some());
+                assert_chat_refusal(
+                    &recorder.handle().render(),
+                    "http-other-family/kimi-k3",
+                    "pd",
+                );
+            }
             assert_eq!(response.status(), status, "{code}");
             assert_eq!(error::extract_error_code_from_response(&response), code);
         }
@@ -95,8 +126,10 @@ async fn both_http_routes_reject_orphan_tool_results_for_a_deepseek_card() {
     const FAST: &str = "http-pairing/fast";
     let (regular, pair, recorded) = http_workers("http-pairing/deepseek-v4-pro", FAST).await;
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
-    let routes: [&dyn RouterTrait; 2] = [&regular, &pair];
-    for router in routes {
+    let routes: [(&dyn RouterTrait, &str); 2] = [(&regular, "regular"), (&pair, "pd")];
+    for (router, backend) in routes {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let body = json!({"messages":[{"role":"user", "content":"hi"},
             {"role":"tool", "tool_call_id":"missing", "content":"ok"}]});
         let response = send(router, &tenant, FAST, body).await;
@@ -106,6 +139,11 @@ async fn both_http_routes_reject_orphan_tool_results_for_a_deepseek_card() {
             .expect("body");
         let error: Value = serde_json::from_slice(&bytes).expect("json error");
         assert_eq!(error["error"]["code"], "tool_message_without_tool_calls");
+        assert_chat_refusal(
+            &recorder.handle().render(),
+            "http-pairing/deepseek-v4-pro",
+            backend,
+        );
     }
     assert!(recorded
         .iter()
@@ -208,31 +246,20 @@ async fn an_out_of_pool_alias_cannot_replace_a_scope_refusal_with_a_k3_error() {
     let scope = InferencePoolScope::new(InferencePoolKey::new("ml", "empty").expect("pool"), None);
     let tenant =
         TenantRequestMeta::new(TenantKey::new("test-tenant")).with_extension(Arc::new(scope));
-    let routes: [(&dyn RouterTrait, &str); 2] = [
-        (&single, "inference_pool_unavailable"),
-        (&pair, "inference_pool_unsupported_mode"),
+    let routes: [(&dyn RouterTrait, &str, &str); 2] = [
+        (&single, "regular", "inference_pool_unavailable"),
+        (&pair, "pd", "inference_pool_unsupported_mode"),
     ];
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let _guard = metrics::set_default_local_recorder(&recorder);
-    for (router, code) in routes {
+    for (router, backend, code) in routes {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         let response = send(router, &tenant, CARD, json!({"top_p":0.8})).await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(extract_error_code_from_response(&response), code);
-    }
-    let rendered = recorder.handle().render();
-    for name in [
-        "smg_router_requests_total",
-        "smg_router_request_errors_total",
-    ] {
-        smg_worker::test_support::assert_metric(
-            &rendered,
-            name,
-            &[
-                r#"model="scope-before-effort/kimi-k3""#,
-                r#"endpoint="chat""#,
-                r#"backend_type="regular""#,
-            ],
-            "1",
+        assert_chat_refusal(
+            &recorder.handle().render(),
+            "scope-before-effort/kimi-k3",
+            backend,
         );
     }
     assert!(recorded

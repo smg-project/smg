@@ -515,7 +515,10 @@ impl ProviderProfile {
         // Only a live target can impose K3 rules on a K2 name or GLM-5.3 rules on a GLM-5.2
         // name. A K3.1 alias cannot give K3 a fourth effort level, nor can an alias grant Flash.
         let family = match self {
-            Self::Kimi => kimi::is_versioned_kimi_name,
+            // A literal K2 rules out K3. For an opaque target, only a set of K3 names
+            // can decide the K3 minor version: mixed K2/K3 names settle neither check.
+            Self::Kimi if canonical.is_some_and(kimi::is_k2_name) => return false,
+            Self::Kimi => kimi::is_k3_name,
             Self::Zai => zai::is_versioned_glm_name,
             _ => return false,
         };

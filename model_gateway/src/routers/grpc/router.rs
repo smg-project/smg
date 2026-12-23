@@ -289,12 +289,13 @@ impl GrpcRouter {
         });
         let provider = ProviderProfile::for_resolved_model(model_id, target);
         let validation = provider.prepare_resolved_chat(Arc::make_mut(&mut body), model_id, target);
-        let result = self
-            .check_scope_at_admission(tenant_meta, served, validation.is_err())
-            .and_then(|()| {
-                validation
-                    .map_err(|err| openai_protocol::validated::validation_error_response(&err))
-            });
+        let result = match validation {
+            Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
+            Err(err) => self
+                .pipeline
+                .check_chat_validation_scope(Some(tenant_meta), served, &body)
+                .and_then(|()| Err(openai_protocol::validated::validation_error_response(&err))),
+        };
         if let Err(refusal) = result {
             const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
             let label = self.worker_registry.metric_model_label(served);

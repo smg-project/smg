@@ -697,6 +697,36 @@ impl PDRouter {
             .map(ToOwned::to_owned)
     }
 
+    fn record_request(model_label: &str, endpoint: &'static str, stream: bool) {
+        Metrics::record_router_request(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_PD,
+            metrics_labels::CONNECTION_HTTP,
+            model_label,
+            endpoint,
+            bool_to_static_str(stream),
+        );
+    }
+
+    fn record_error(model_label: &str, endpoint: &'static str, response: &Response) {
+        Metrics::record_router_error(
+            metrics_labels::ROUTER_HTTP,
+            metrics_labels::BACKEND_PD,
+            metrics_labels::CONNECTION_HTTP,
+            model_label,
+            endpoint,
+            error_type_for_response(response),
+            error_reason_for_response(response),
+        );
+    }
+
+    fn early_chat_refusal(&self, model_id: &str, stream: bool, response: Response) -> Response {
+        let label = self.worker_registry.metric_model_label(model_id);
+        Self::record_request(label, metrics_labels::ENDPOINT_CHAT, stream);
+        Self::record_error(label, metrics_labels::ENDPOINT_CHAT, &response);
+        self.report_refusal("PDRouter::route_chat", model_id, response)
+    }
+
     fn unsupported_pool(caller: &TenantRequestMeta) -> Option<Response> {
         scope_of_meta(Some(caller)).map(|scope| {
             pool_unsupported_mode(format!(
@@ -769,14 +799,7 @@ impl PDRouter {
         let model_label = self.worker_registry.metric_model_label(model);
         let endpoint = route_to_endpoint(route);
 
-        Metrics::record_router_request(
-            metrics_labels::ROUTER_HTTP,
-            metrics_labels::BACKEND_PD,
-            metrics_labels::CONNECTION_HTTP,
-            model_label,
-            endpoint,
-            bool_to_static_str(context.is_stream),
-        );
+        Self::record_request(model_label, endpoint, is_stream);
 
         let per_model_retry_config = self.worker_registry.get_retry_config(model);
         let retry_config = per_model_retry_config
@@ -872,15 +895,7 @@ impl PDRouter {
                 duration,
             );
         } else {
-            Metrics::record_router_error(
-                metrics_labels::ROUTER_HTTP,
-                metrics_labels::BACKEND_PD,
-                metrics_labels::CONNECTION_HTTP,
-                model_label,
-                endpoint,
-                error_type_for_response(&response),
-                error_reason_for_response(&response),
-            );
+            Self::record_error(model_label, endpoint, &response);
         }
 
         response
@@ -3537,12 +3552,12 @@ impl RouterTrait for PDRouter {
         body: Arc<ChatCompletionRequest>,
         model_id: &str,
     ) -> Response {
-        if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
-            return refusal;
-        }
         let model = ResolvedModel::new(&self.worker_registry, model_id);
+        if let Some(refusal) = Self::unsupported_pool(tenant_meta) {
+            return self.early_chat_refusal(model.id(), body.stream, refusal);
+        }
         let mut body = Arc::unwrap_or_clone(body);
-        if let Err(refusal) = model.prepare_chat(&mut body) {
+        if let Err(mut refusal) = model.prepare_chat(&mut body) {
             let snapshot = self
                 .worker_registry
                 .get_canonical_routing_snapshot(model.id());
@@ -3551,13 +3566,15 @@ impl RouterTrait for PDRouter {
                 (RoutingPool::HttpDecode, WorkerRole::Decode),
             ] {
                 if snapshot.pool(pool).is_empty() {
-                    return Self::handle_server_selection_error(Self::pair_failure(PairFailure {
-                        role,
-                        verdict: PlacementFailure::NoCandidates,
-                    }));
+                    refusal =
+                        Self::handle_server_selection_error(Self::pair_failure(PairFailure {
+                            role,
+                            verdict: PlacementFailure::NoCandidates,
+                        }));
+                    break;
                 }
             }
-            return refusal;
+            return self.early_chat_refusal(model.id(), body.stream, refusal);
         }
         self.route_pd(headers, Some(tenant_meta), tenant_meta, body, &model)
             .await

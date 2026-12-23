@@ -16,6 +16,10 @@ const MAX_ID: u32 = 204;
 type Seen = Arc<std::sync::Mutex<Option<ts::GenerateRequest>>>;
 
 async fn serve(ctx: &AppContext, seen: &Seen, card: ModelCard) {
+    serve_role(ctx, seen, card, WorkerType::Regular).await;
+}
+
+async fn serve_role(ctx: &AppContext, seen: &Seen, card: ModelCard, role: WorkerType) {
     let tokenizer: Arc<dyn llm_tokenizer::traits::Tokenizer> = Arc::new(
         llm_tokenizer::mock::MockTokenizer::new()
             .with_chat_template("effort {{ reasoning_effort }}")
@@ -37,7 +41,7 @@ async fn serve(ctx: &AppContext, seen: &Seen, card: ModelCard) {
         .expect("register the tokenizer");
     let port = spawn_recording_engine(Arc::clone(seen), None).await;
     let url = format!("grpc://127.0.0.1:{port}");
-    register_worker(ctx, &url, WorkerType::Regular, card);
+    register_worker(ctx, &url, role, card);
 }
 
 async fn validated<T>(body: serde_json::Value) -> T
@@ -959,6 +963,131 @@ async fn a_live_k2_does_not_inherit_a_k3_alias_after_deepseek_ingress() {
             assert_eq!(response.status(), StatusCode::OK, "{target}");
             assert!(prompt_sent(&seen).is_some());
         }
+    }
+}
+
+#[tokio::test]
+async fn a_k31_card_keeps_medium_when_the_registered_k2_and_k3_names_disagree() {
+    for (k2, k3, target, card, reversed) in [
+        (
+            "mixed-a/kimi-k2",
+            "mixed-a/kimi-k3",
+            "mixed-a/prod",
+            "mixed-a/kimi-k3.1-pro",
+            false,
+        ),
+        (
+            "mixed-b/kimi-k2",
+            "mixed-b/kimi-k3",
+            "mixed-b/prod",
+            "mixed-b/kimi-k3.1-pro",
+            true,
+        ),
+    ] {
+        let mut mappings = [(k2, target), (k3, target)];
+        if reversed {
+            mappings.reverse();
+        }
+        ProviderProfile::register_model_aliases(mappings);
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        let seen = Seen::default();
+        for name in [k2, k3] {
+            serve(&ctx, &seen, ModelCard::new(name)).await;
+        }
+        serve(&ctx, &seen, ModelCard::new(target).with_alias(card)).await;
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("router");
+        let response =
+            chat_under_alias(&router, card, json!({"thinking":{"effort":"medium"}})).await;
+        assert_eq!(response.status(), StatusCode::OK, "{card}");
+        assert!(prompt_sent(&seen).is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_chat_validation_error_cannot_hide_a_missing_grpc_role() {
+    use crate::middleware::ReportedRefusal;
+
+    const FAST: &str = "partial-grpc/fast";
+    const LIVE: &str = "partial-grpc/deepseek-v4-pro";
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    for (mode, role, missing) in [
+        (Mode::Regular, WorkerType::Prefill, None),
+        (Mode::PrefillDecode, WorkerType::Prefill, Some("decode")),
+        (Mode::PrefillDecode, WorkerType::Decode, Some("prefill")),
+        (
+            Mode::EncodePrefillDecode,
+            WorkerType::Prefill,
+            Some("decode"),
+        ),
+        (
+            Mode::EncodePrefillDecode,
+            WorkerType::Decode,
+            Some("prefill"),
+        ),
+    ] {
+        let ctx = grpc_ctx(routing_mode(mode)).await;
+        let seen = Seen::default();
+        serve_role(&ctx, &seen, ModelCard::new(LIVE).with_alias(FAST), role).await;
+        let router = GrpcRouter::new(&ctx, mode).expect("router");
+        let orphan = || {
+            validated::<ChatCompletionRequest>(json!({"model":FAST,"messages":[
+                {"role":"user","content":"hi"},{"role":"tool","tool_call_id":"missing","content":"ok"}
+            ]}))
+        };
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let response = router
+            .route_chat(None, &tenant, Arc::new(orphan().await), FAST)
+            .await;
+        assert_early_refusal(&recorder.handle().render(), LIVE, "chat");
+        if let Some(missing) = missing {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                error::extract_error_code_from_response(&response),
+                "no_available_workers"
+            );
+            assert!(response.headers().contains_key(RETRY_AFTER));
+            assert!(response.extensions().get::<ReportedRefusal>().is_some());
+            assert!(placement::refusal_reason(&response)
+                .expect("reason")
+                .contains(missing));
+            let partner = if role == WorkerType::Prefill {
+                WorkerType::Decode
+            } else {
+                WorkerType::Prefill
+            };
+            register_worker(
+                &ctx,
+                "grpc://127.0.0.1:9177",
+                partner,
+                ModelCard::new(LIVE).with_alias(FAST),
+            );
+            let response = router
+                .route_chat(None, &tenant, Arc::new(orphan().await), FAST)
+                .await;
+            assert_refused_before_dispatch(response, &seen, "tool_message_without_tool_calls")
+                .await;
+            if mode == Mode::EncodePrefillDecode {
+                let image = validated::<ChatCompletionRequest>(json!({"model":FAST,"messages":[
+                    {"role":"user","content":[{"type":"image_url", "image_url":{"url":"https://example.com/img.png"}}]},
+                    {"role":"tool","tool_call_id":"missing","content":"ok"}
+                ]})).await;
+                let response = router
+                    .route_chat(None, &tenant, Arc::new(image), FAST)
+                    .await;
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(placement::refusal_reason(&response)
+                    .expect("reason")
+                    .contains("encode"));
+            }
+        } else {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                error::extract_error_code_from_response(&response),
+                "model_not_found"
+            );
+        }
+        assert!(prompt_sent(&seen).is_none());
     }
 }
 
