@@ -970,10 +970,9 @@ fn write_f32_planes_loop<const UNIT_SCALE: bool>(
     offset: [f32; 3],
     divisor: [f32; 3],
 ) {
-    use core::arch::x86_64::{
-        __m128i, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm256_div_ps, _mm256_mul_ps,
-        _mm256_set1_ps, _mm256_sub_ps, _mm_srli_si128,
-    };
+    use core::arch::x86_64::_mm256_set1_ps;
+
+    use crate::pixel_convert::avx2::f32_words;
 
     let pixels = rgb.len() / 3;
     let plane_bytes = pixels * 4;
@@ -986,7 +985,7 @@ fn write_f32_planes_loop<const UNIT_SCALE: bool>(
     }
     let (r_dst, rest) = dst.split_at_mut(plane_bytes);
     let (g_dst, b_dst) = rest.split_at_mut(plane_bytes);
-    let sc = _mm256_set1_ps(scale);
+    let sc = _mm256_set1_ps(if UNIT_SCALE { 1.0 } else { scale });
     let off = offset.map(|v| _mm256_set1_ps(v));
     let div = divisor.map(|v| _mm256_set1_ps(v));
 
@@ -1003,26 +1002,10 @@ fn write_f32_planes_loop<const UNIT_SCALE: bool>(
         .zip(g_chunks.iter_mut())
         .zip(b_chunks.iter_mut())
     {
-        let lanes = deinterleave16(*chunk);
-        let outs = [ro, go, bo];
-        for c in 0..3 {
-            let raw: __m128i = bytemuck::must_cast(lanes[c]);
-            let lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw));
-            let hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(raw)));
-            // Must keep pixel_convert's f32_words `(v * scale - offset) / divisor` order that the gate verifies.
-            let (lo, hi) = if UNIT_SCALE {
-                (
-                    _mm256_div_ps(_mm256_sub_ps(lo, off[c]), div[c]),
-                    _mm256_div_ps(_mm256_sub_ps(hi, off[c]), div[c]),
-                )
-            } else {
-                (
-                    _mm256_div_ps(_mm256_sub_ps(_mm256_mul_ps(lo, sc), off[c]), div[c]),
-                    _mm256_div_ps(_mm256_sub_ps(_mm256_mul_ps(hi, sc), off[c]), div[c]),
-                )
-            };
-            *outs[c] = bytemuck::must_cast([lo, hi]);
-        }
+        let [r, g, b] = deinterleave16(*chunk);
+        *ro = f32_words(r, sc, off[0], div[0]);
+        *go = f32_words(g, sc, off[1], div[1]);
+        *bo = f32_words(b, sc, off[2], div[2]);
     }
     if !rgb_tail.is_empty() {
         write_f32_planes_split(

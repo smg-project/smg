@@ -2539,7 +2539,7 @@ pub(crate) mod avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(super) fn f32_words(
+    pub(crate) fn f32_words(
         chunk: [u8; 16],
         scale: __m256,
         offset: __m256,
