@@ -701,6 +701,12 @@ fn sizing_share_round_trip_keeps_live_room_and_fit() {
     room.admitted.swept(&room.clock, send_at);
 
     room.admitted.turn(|| 2, &room.clock, send_at);
+    assert_eq!(
+        room.load_limits.measure(0).room,
+        0.0,
+        "tightened room stays closed until reconciled by a whole pass"
+    );
+    room.admitted.swept(&room.clock, send_at);
     assert!(
         !room.load_limits.fits(of(101), FIRST),
         "101 tokens must not fit after 2->1->2 share round trip with 30 tokens sent"

@@ -2,13 +2,14 @@
 //! leaking a zero deadline onto unrelated models sharing `Admitted::valid_through`.
 
 use std::{
+    cell::Cell,
     future::Future,
     num::NonZeroU32,
     panic::{catch_unwind, panic_any, AssertUnwindSafe},
     pin::pin,
     sync::{
         atomic::{
-            AtomicBool,
+            AtomicBool, AtomicU8,
             Ordering::{Relaxed, SeqCst},
         },
         mpsc, Arc, Mutex,
@@ -26,7 +27,10 @@ use smg_worker::{
         monitor::poll_group_once_for_test,
         state::{one_rank_load_reqs_only, LoadSnapshot, LoadUpdate},
     },
-    test_support::{panicking_readiness, ready_worker, LoadReaders, WorkerMonitor, WorkerRegistry},
+    test_support::{
+        panicking_readiness, panicking_reads, ready_worker, LoadReaders, WorkerMonitor,
+        WorkerRegistry, PANIC_METADATA, PANIC_URL,
+    },
     worker::{
         LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerGroupKey,
         WorkerLoadResponse, WorkerType,
@@ -45,6 +49,7 @@ use crate::{
     document::spec::{Admission, AppliedSpec, PolicySpec, QueueOrder},
     engine::{
         decision::{ShedReason, Target, Targets},
+        decision_engine::{Request, RequestMaker},
         framework::{
             admission::{
                 at_the_in_flight_read,
@@ -53,8 +58,8 @@ use crate::{
             },
             Picker, TieBand,
         },
-        in_process::{lists::PublishedList, InProcess, WorkerLists},
-        view::{Candidate, RequestFacts},
+        in_process::{lists::PublishedList, InProcess, LendsLists, WorkerLists},
+        view::{Candidate, Constraints, RequestFacts},
         DecisionEngine, PlaceRequest, Prompt, Ticket, Turn, Unplaced,
     },
     policies::random::Random,
@@ -3657,5 +3662,748 @@ async fn withdrawn_report_resets_request_room_on_readiness_panic_while_preservin
             ),
             "5-token prompt still rejected by independent rule after reconciliation"
         );
+    }
+}
+
+#[tokio::test]
+async fn deferred_observer_in_turn_does_not_grant_aged_ticket_against_previous_host_share() {
+    let worker_a = ready_worker("http://turn-obs-a:8000", MODEL);
+    let worker_b = ready_worker("http://turn-obs-b:8000", "model-b");
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": {
+            "p": {
+                "filter": ["healthy", "not-overloaded"],
+                "pick": "random",
+                "sent_ttl_ms": 5_000
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "adm_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "adm_b" }
+        ]
+    }))
+    .expect("two-model auto-share spec");
+    let adm_a: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
+                {
+                    "priority": 0,
+                    "size": 4,
+                    "timeout_ms": 60_000,
+                    "limit_percent": 50,
+                    "starvation_threshold_ms": 100
+                }
+            ]
+        }
+    }))
+    .expect("banded auto-share admission a");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{
+                "limit": 4,
+                "metrics": [
+                    { "name": "candidate.in_flight" },
+                    { "name": "request.prompt_tokens" }
+                ]
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("request-room auto-share admission b");
+    spec.admissions.insert("adm_a".to_owned(), adm_a);
+    spec.admissions.insert("adm_b".to_owned(), adm_b);
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load()
+        .stating_hosts();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+    let t0 = Instant::now();
+    engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+    engine.upkeep(t0);
+    assert!(!engine.awaits_hosts());
+
+    for _ in 0..5 {
+        let mut placement = engine
+            .place(&PlaceRequest {
+                priority: 100,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+            })
+            .expect("five picks fit within 1-host limit 10");
+        placement.sent(Side::Single);
+        drop(placement);
+    }
+    let Err(Unplaced::Held(aged_ticket_a)) = engine.place(&PlaceRequest {
+        priority: 0,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+    }) else {
+        panic!("50% band must hold when 5/10 active picks fill the 50% ceiling");
+    };
+    let mut turn_a = Box::pin(engine.turn(aged_ticket_a));
+    let (woke_a, waker_a) = recording_waker();
+    let mut cx_a = Context::from_waker(&waker_a);
+    assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+    assert!(!woke_a.0.load(SeqCst));
+
+    drop(
+        engine
+            .place(&PlaceRequest::of(
+                "model-b",
+                WorkerLists::Single(list_b.lent()),
+            ))
+            .expect("register worker_b under 1 host"),
+    );
+    let guards_b: Vec<_> = (0..4)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_b), None))
+        .collect();
+    assert_eq!(worker_b.load(), 4);
+    let Err(Unplaced::Held(ticket_b)) = engine.place(&PlaceRequest::of(
+        "model-b",
+        WorkerLists::Single(list_b.lent()),
+    )) else {
+        panic!("model-b must hold when 4/4 in-flight guards fill 1-host ceiling");
+    };
+    let mut turn_b = Box::pin(engine.turn(ticket_b));
+    let (woke_b, waker_b) = recording_waker();
+    let mut cx_b = Context::from_waker(&waker_b);
+    assert!(matches!(turn_b.as_mut().poll(&mut cx_b), Poll::Pending));
+    assert!(!woke_b.0.load(SeqCst));
+
+    // Wait past the 100ms starvation threshold so in_flight_wake's real clock sees aged_ticket_a as aged.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let guards_slot = Arc::new(Mutex::new(guards_b));
+    let drop_slot = Arc::clone(&guards_slot);
+    let url_b = worker_b.url().to_owned();
+    let t_turn = Instant::now();
+    engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+
+    let rt = tokio::runtime::Handle::current();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _entered = rt.enter();
+        let _hook = on_worker_load(move |w| {
+            if w.url() == url_b {
+                let guards = std::mem::take(&mut *drop_slot.lock().expect("guards slot"));
+                drop(guards);
+            }
+        });
+        engine.upkeep(t_turn);
+        let _ = tx.send(());
+    });
+    let finished = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    if !finished {
+        std::mem::forget(turn_a);
+        std::mem::forget(turn_b);
+        panic!("upkeep during share tightening with nested guard drop in turn() must not deadlock");
+    }
+    handle.join().expect("upkeep thread joins");
+    assert!(
+        guards_slot.lock().expect("guards slot").is_empty(),
+        "B's publish_request_room load read must have released B's guards"
+    );
+    assert_eq!(worker_b.load(), 0);
+    assert!(
+        !woke_a.0.load(SeqCst),
+        "deferred observer draining in turn() must not grant A's aged ticket against previous host share"
+    );
+    assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+    assert!(
+        woke_b.0.load(SeqCst),
+        "B's waiter must wake after sweep reconciles B's reopened room"
+    );
+    assert_eq!(turn_b.as_mut().poll(&mut cx_b), Poll::Ready(Turn::Now));
+    let placed_b = engine
+        .place(&PlaceRequest {
+            ticket: Some(ticket_b),
+            ..PlaceRequest::of("model-b", WorkerLists::Single(list_b.lent()))
+        })
+        .expect("woken B waiter places on worker_b");
+    assert_eq!(placed_b.worker.url(), worker_b.url());
+    drop(placed_b);
+
+    engine.upkeep(t_turn + Duration::from_secs(6));
+    assert!(
+        woke_a.0.load(SeqCst),
+        "A's aged ticket must wake once 5s TTL credits expire under 2-host share"
+    );
+    assert_eq!(turn_a.as_mut().poll(&mut cx_a), Poll::Ready(Turn::Now));
+    let placed_a = engine
+        .place(&PlaceRequest {
+            priority: 0,
+            ticket: Some(aged_ticket_a),
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+        })
+        .expect("woken aged ticket places on worker_a");
+    assert_eq!(placed_a.worker.url(), worker_a.url());
+    drop(placed_a);
+}
+
+#[tokio::test]
+async fn persistent_rebind_panic_during_share_tightening_does_not_block_unrelated_auto_share_queue()
+{
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "tenants": { "*": { "max_priority": 100 } },
+        "profiles": {
+            "p": {
+                "filter": ["healthy", "not-overloaded"],
+                "pick": "random",
+                "sent_ttl_ms": 5_000
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "adm_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "adm_b" }
+        ]
+    }))
+    .expect("two-model auto-share policy spec");
+    let adm_a: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [
+                { "priority": 100, "size": 4, "timeout_ms": 60_000, "limit_percent": 100 },
+                {
+                    "priority": 0,
+                    "size": 4,
+                    "timeout_ms": 60_000,
+                    "limit_percent": 50,
+                    "starvation_threshold_ms": 100
+                }
+            ]
+        }
+    }))
+    .expect("auto-share admission a");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }]
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("auto-share admission b");
+    spec.admissions.insert("adm_a".to_owned(), adm_a);
+    spec.admissions.insert("adm_b".to_owned(), adm_b);
+
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
+    for panic_bit in [PANIC_METADATA, PANIC_URL] {
+        let panic_mask = Arc::new(AtomicU8::new(0));
+        let url_a = "http://persist-rebind-a:8000";
+        let worker_a_old = ready_worker(url_a, MODEL);
+        let worker_a_new = panicking_reads(ready_worker(url_a, MODEL), Arc::clone(&panic_mask));
+        let worker_b = ready_worker("http://persist-rebind-b:8000", "model-b");
+
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list_a_new = PublishedList::new(Arc::from([Arc::clone(&worker_a_new)]));
+        let list_a_old = PublishedList::new(Arc::from([Arc::clone(&worker_a_old)]));
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+        let t0 = Instant::now();
+        engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+        engine.upkeep(t0);
+        assert!(!engine.awaits_hosts());
+
+        let s_b0 = queued_snapshot(&worker_b, 0, t0, false);
+        engine.reported(&s_b0, t0);
+        drop(
+            engine
+                .place(&PlaceRequest::of(
+                    "model-b",
+                    WorkerLists::Single(list_b.lent()),
+                ))
+                .expect("model-b joins under 1 host"),
+        );
+
+        drop(
+            engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a_new.lent()))
+                })
+                .expect("register surviving replacement list"),
+        );
+        for _ in 0..5 {
+            let mut placement = engine
+                .place(&PlaceRequest {
+                    priority: 100,
+                    ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a_old.lent()))
+                })
+                .expect("five picks fit within 1-host limit 10");
+            placement.sent(Side::Single);
+            drop(placement);
+        }
+        let Err(Unplaced::Held(aged_a)) = engine.place(&PlaceRequest {
+            priority: 0,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a_old.lent()))
+        }) else {
+            panic!("50% band must hold when 5/10 active picks fill the 50% ceiling");
+        };
+        let mut turn_a = pin!(engine.turn(aged_a));
+        let (woke_a, waker_a) = recording_waker();
+        let mut cx_a = Context::from_waker(&waker_a);
+        assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+        assert!(!woke_a.0.load(SeqCst));
+
+        drop(list_a_old);
+        engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+        panic_mask.store(panic_bit, SeqCst);
+
+        let t_aged = Instant::now() + Duration::from_secs(1);
+        engine.upkeep(t_aged);
+        assert_eq!(engine.upkeep_faults(), 1);
+        assert!(
+            !woke_a.0.load(SeqCst),
+            "failed rebind must keep model-a aged ticket waiting"
+        );
+        assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+
+        // Unrelated auto-share model-b reports zero load and must keep admitting.
+        let s_b1 = queued_snapshot(&worker_b, 0, t_aged + Duration::from_millis(100), false);
+        engine.reported(&s_b1, t_aged + Duration::from_millis(100));
+        let placed_b = engine
+            .place(&PlaceRequest::of(
+                "model-b",
+                WorkerLists::Single(list_b.lent()),
+            ))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "unrelated auto-share model-b must not stay blocked by persistent rebind panic on model-a: {err:?}"
+                )
+            });
+        assert_eq!(placed_b.worker.url(), worker_b.url());
+        drop(placed_b);
+
+        // Publication on model-a's URL must not restate departed worker_a_old or lift isolation.
+        let s_a = queued_snapshot(&worker_a_old, 0, t_aged + Duration::from_millis(200), false);
+        engine.reported(&s_a, t_aged + Duration::from_millis(200));
+        assert!(!woke_a.0.load(SeqCst));
+        assert!(matches!(turn_a.as_mut().poll(&mut cx_a), Poll::Pending));
+
+        // A second sweep while rebind still panics keeps model-a isolated and model-b admitting.
+        engine.upkeep(t_aged + Duration::from_secs(1));
+        assert_eq!(engine.upkeep_faults(), 2);
+        assert!(!woke_a.0.load(SeqCst));
+        let Err(Unplaced::Held(blocked_a)) = engine.place(&PlaceRequest {
+            priority: 100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a_new.lent()))
+        }) else {
+            panic!("model-a must remain isolated while replacement rebind keeps panicking");
+        };
+        engine.give_up(blocked_a, ReleaseReason::ClientGone);
+        drop(
+            engine
+                .place(&PlaceRequest::of(
+                    "model-b",
+                    WorkerLists::Single(list_b.lent()),
+                ))
+                .expect("model-b continues admitting across repeated rebind panics"),
+        );
+
+        // Once replacement metadata/url stops panicking, rebind succeeds and TTL expiry wakes aged_a.
+        panic_mask.store(0, SeqCst);
+        engine.upkeep(t_aged + Duration::from_secs(2));
+        assert_eq!(engine.upkeep_faults(), 2);
+        assert!(!woke_a.0.load(SeqCst));
+
+        engine.upkeep(t_aged + Duration::from_secs(7));
+        assert!(
+            woke_a.0.load(SeqCst),
+            "aged_a must wake once rebind succeeds and 5s TTL credits expire"
+        );
+        assert_eq!(turn_a.as_mut().poll(&mut cx_a), Poll::Ready(Turn::Now));
+        let placed_a = engine
+            .place(&PlaceRequest {
+                priority: 0,
+                ticket: Some(aged_a),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a_new.lent()))
+            })
+            .expect("woken aged_a places on recovered worker_a_new");
+        assert!(Arc::ptr_eq(&placed_a.worker, &worker_a_new));
+        drop(placed_a);
+    }
+}
+
+#[tokio::test]
+async fn transient_in_flight_ceiling_crossing_inside_usage_callback_preserves_hysteresis() {
+    let worker_a = ready_worker("http://usage-hysteresis-a:8000", MODEL);
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("usage hysteresis spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 5,
+                "reopen_at_percent": 50,
+                "metrics": [{ "name": "candidate.in_flight" }]
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("in-flight hysteresis admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+
+    drop(
+        engine
+            .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+            .expect("register worker_a observer"),
+    );
+    let mut guards: Vec<_> = (0..3)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_a), None))
+        .collect();
+    assert_eq!(worker_a.load(), 3);
+    drop(
+        engine
+            .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+            .expect("worker must be open at 3+1=4/5 without crossing ceiling"),
+    );
+    guards.push(WorkerLoadGuard::with_key(Arc::clone(&worker_a), None));
+    assert_eq!(worker_a.load(), 4);
+
+    let ran = Cell::new(false);
+    engine.admission_load_limits(|_| {
+        if !ran.replace(true) {
+            let fifth = WorkerLoadGuard::with_key(Arc::clone(&worker_a), None);
+            assert_eq!(worker_a.load(), 5);
+            drop(fifth);
+            assert_eq!(worker_a.load(), 4);
+        }
+    });
+    assert!(ran.get(), "usage callback must have run");
+    assert_eq!(worker_a.load(), 4);
+
+    let at_four = engine.place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())));
+    let Err(Unplaced::Held(ticket)) = at_four else {
+        panic!(
+            "worker must stay closed at 4/5 via 50% reopen hysteresis after transient 5th guard in usage callback: {at_four:?}"
+        );
+    };
+    let mut turn = pin!(engine.turn(ticket));
+    let (woke, waker) = recording_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(!woke.0.load(SeqCst));
+
+    // Dropping from 4 to 3 remains above 50% of 5 (2.5); dropping to 2 reopens and wakes ticket.
+    guards.pop();
+    assert_eq!(worker_a.load(), 3);
+    assert!(!woke.0.load(SeqCst));
+    assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+
+    guards.pop();
+    assert_eq!(worker_a.load(), 2);
+    assert!(
+        woke.0.load(SeqCst),
+        "dropping to 2/5 must reopen and wake waiter"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop(
+        engine
+            .place(&PlaceRequest {
+                ticket: Some(ticket),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+            })
+            .expect("woken waiter places after crossing reopen mark"),
+    );
+    drop(guards);
+
+    // Dropping guards inside the usage callback with a waiter must still defer wakes and not deadlock.
+    let full_guards: Vec<_> = (0..5)
+        .map(|_| WorkerLoadGuard::with_key(Arc::clone(&worker_a), None))
+        .collect();
+    let Err(Unplaced::Held(waiter2)) =
+        engine.place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+    else {
+        panic!("worker at 5/5 must hold waiter2");
+    };
+    let mut turn2 = Box::pin(engine.turn(waiter2));
+    let (woke2, waker2) = recording_waker();
+    let mut cx2 = Context::from_waker(&waker2);
+    assert!(matches!(turn2.as_mut().poll(&mut cx2), Poll::Pending));
+    assert!(!woke2.0.load(SeqCst));
+
+    let slot = Arc::new(Mutex::new(full_guards));
+    let drop_slot = Arc::clone(&slot);
+    let rt = tokio::runtime::Handle::current();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let _entered = rt.enter();
+        engine.admission_load_limits(|_| {
+            let held = std::mem::take(&mut *drop_slot.lock().expect("guard slot"));
+            drop(held);
+        });
+        let _ = tx.send(());
+    });
+    let finished = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    if !finished {
+        std::mem::forget(turn2);
+        panic!("dropping guards inside admission_load_limits with a waiter must not deadlock");
+    }
+    handle.join().expect("usage callback thread joins");
+    assert!(
+        woke2.0.load(SeqCst),
+        "deferred wake after admission_load_limits unlocks must wake waiter2"
+    );
+    assert_eq!(turn2.as_mut().poll(&mut cx2), Poll::Ready(Turn::Now));
+    drop(
+        engine
+            .place(&PlaceRequest {
+                ticket: Some(waiter2),
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+            })
+            .expect("woken waiter2 places on worker_a"),
+    );
+}
+
+#[tokio::test]
+async fn widening_withdrawn_request_room_on_join_readiness_panic_wakes_sized_ticket() {
+    struct JoinWithLoads<'a> {
+        model: &'a str,
+        list: &'a PublishedList,
+        loads: Arc<LoadSnapshot>,
+    }
+
+    impl RequestMaker for JoinWithLoads<'_> {
+        fn model(&self) -> &str {
+            self.model
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            Request {
+                id: b"join-with-loads",
+                facts: RequestFacts {
+                    model: self.model,
+                    ..RequestFacts::default()
+                },
+                constraints: Constraints::default(),
+            }
+        }
+
+        fn loads(&self) -> Option<&Arc<LoadSnapshot>> {
+            Some(&self.loads)
+        }
+    }
+
+    impl LendsLists for JoinWithLoads<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Single(self.list.lent())
+        }
+    }
+
+    let (url_a, serve_empty_a, mut server) = start_loads_server(9).await;
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker(&url_a, "poll-sized-a"),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let worker_b = ready_worker("http://join-sized-wake-b:8000", "model-b");
+
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker_a)).is_some());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let group_a = WorkerGroupKey {
+        model_id: "poll-sized-a".into(),
+        worker_type: WorkerType::Regular,
+        connection_mode: ConnectionMode::Http,
+    };
+    let interval = Duration::from_secs(15);
+    let poll_at = Instant::now();
+
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at + interval).await;
+    let s_nine = monitor.load_snapshot();
+    assert!(s_nine
+        .report_for(&worker_a)
+        .is_some_and(|(r, _)| r.total_waiting_reqs() == 9));
+
+    serve_empty_a.store(true, SeqCst);
+    poll_group_once_for_test(&monitor, &group_a, interval, poll_at + 2 * interval).await;
+    let s_withdrawn = monitor.load_snapshot();
+    assert!(matches!(
+        s_withdrawn.update_for(&worker_a),
+        Some(LoadUpdate::Withdrawn(_))
+    ));
+    server.abort_all();
+
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "adm_a" },
+            { "match": { "model": "model-b" }, "profile": "p", "admission": "adm_b" }
+        ]
+    }))
+    .expect("two-model sized withdrawal spec");
+    let adm_a: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [
+                { "limit": 1, "metrics": [{ "name": "sent.requests" }] },
+                {
+                    "limit": 10,
+                    "metrics": [
+                        { "name": "load.queued" },
+                        { "name": "request.prompt_tokens" }
+                    ]
+                }
+            ]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "priority": 0,
+                "size": 4,
+                "timeout_ms": 60_000,
+                "order": "first-fit"
+            }]
+        }
+    }))
+    .expect("first-fit admission a");
+    let adm_b: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }]
+        }
+    }))
+    .expect("admission b");
+    spec.admissions.insert("adm_a".to_owned(), adm_a);
+    spec.admissions.insert("adm_b".to_owned(), adm_b);
+
+    let two: &[u32] = &[1; 2];
+    let catalog = StageRegistry::builtin().holding_requests();
+
+    for panic_flag in [&panic_rs, &panic_st] {
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list_a = PublishedList::new(Arc::from([Arc::clone(&worker_a)]));
+        let list_b = PublishedList::new(Arc::from([Arc::clone(&worker_b)]));
+        let t0 = Instant::now();
+
+        engine.reported(&s_nine, t0);
+        let holder = engine
+            .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent())))
+            .expect("0-token request fills independent sent.requests limit 1");
+
+        let Err(Unplaced::Held(sized_ticket)) = engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(two),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+        }) else {
+            panic!("2-token first-fit request must hold while sent.requests gate is full");
+        };
+        let mut turn = pin!(engine.turn(sized_ticket));
+        let (woke, waker) = recording_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(!woke.0.load(SeqCst));
+
+        // Release independent sent.requests gate; 2-token ticket must still wait on queued=9/10 room.
+        drop(holder);
+        assert!(
+            !woke.0.load(SeqCst),
+            "2-token ticket must remain waiting while load.queued=9 leaves only 1 token of room"
+        );
+        assert!(matches!(turn.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Another model's join supplies the withdrawal while worker_a's readiness panics.
+        panic_flag.store(true, SeqCst);
+        let join_req = JoinWithLoads {
+            model: "model-b",
+            list: &list_b,
+            loads: Arc::clone(&s_withdrawn),
+        };
+        assert!(
+            engine
+                .decide_at(&join_req, || t0 + Duration::from_secs(1))
+                .is_ok(),
+            "model-b join with withdrawal snapshot must succeed"
+        );
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        assert!(
+            woke.0.load(SeqCst),
+            "widening withdrawn request room on join readiness panic must wake sized first-fit ticket"
+        );
+        assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+        panic_flag.store(false, SeqCst);
+        let placed = engine
+            .place(&PlaceRequest {
+                ticket: Some(sized_ticket),
+                prompt: Prompt {
+                    tokens: Some(two),
+                    ..Prompt::NONE
+                },
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()))
+            })
+            .expect("woken 2-token ticket places on worker_a");
+        assert_eq!(placed.worker.url(), worker_a.url());
+        drop(placed);
+
+        engine.upkeep(t0 + Duration::from_secs(2));
+        assert_eq!(engine.upkeep_faults(), 1);
     }
 }

@@ -727,6 +727,15 @@ impl Since {
         self.judged_with(true, None)
     }
 
+    /// Runs only the lock-free ceiling check so an increment inside `room_lock` latches
+    /// hysteresis marks before revalidation is deferred until `room_lock` drops.
+    pub(super) fn cross_only(&self) -> u64 {
+        if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
+            return self.crossed();
+        }
+        0
+    }
+
     #[inline(always)]
     fn judged_with(&self, publish: bool, owed: Option<&mut bool>) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
@@ -766,6 +775,7 @@ impl Since {
             return false;
         };
         let mut deferred = DeferredPanics::default();
+        let _room_defer = super::defer_room_lock_observers();
         let guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
@@ -810,14 +820,17 @@ impl Since {
             }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
                 drop(guard);
+                drop(_room_defer);
                 return self.stabilize(false, None);
             }
             let raised = self.store_rooms(&rooms);
             self.mark_sizing_dirty();
-            return raised
+            let woke = raised
                 && !reads_full
                 && over & (NOT_READY | SHARE_ISOLATED | RETIRED) == 0
                 && limits.resized(self.pool);
+            drop(guard);
+            return woke;
         }
     }
 
@@ -950,6 +963,7 @@ impl Since {
             }
         }
         let flushed = pending.apply();
+        // An isolated member has no room, so clearing a mark owes no relatch or wake.
         if flushed || (net_cleared != 0 && self.load.over.load(SeqCst) & SHARE_ISOLATED == 0) {
             self.load_limits.latched();
             pending.owe();
@@ -969,6 +983,11 @@ impl Since {
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
+            let _room_defer = self
+                .load
+                .room_lock
+                .is_some()
+                .then(super::defer_room_lock_observers);
             let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
@@ -1150,7 +1169,8 @@ impl Since {
 
     /// Mark report-reading rules unreported and uncounted before readiness is read,
     /// keeping pool capacity counts, cap reads, and the latch consistent if restate unwinds.
-    pub(super) fn report_forgotten(&self, parts: &mut [Option<(f64, f64, f64)>]) {
+    /// Returns whether a widened request room owes a sizing wake to waiting tickets.
+    pub(super) fn report_forgotten(&self, parts: &mut [Option<(f64, f64, f64)>]) -> bool {
         let load_limits = &*self.load_limits;
         let mut marks = 0;
         for (at, rule) in load_limits.rules.iter().enumerate() {
@@ -1162,7 +1182,7 @@ impl Since {
             }
         }
         if marks == 0 {
-            return;
+            return false;
         }
         let was = self.load.over.fetch_or(marks, SeqCst);
         let is = was | marks;
@@ -1173,13 +1193,24 @@ impl Since {
         #[cfg(test)]
         super::tests::run_the_forget_step(self.worker.0);
         let mut reset_room = false;
+        let mut grew_usable = false;
+        let entries = &load_limits.hold.entries;
         let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        let over = self.load.over.load(SeqCst);
         for ((rule, stated), part) in load_limits.readings(&self.load).zip(parts) {
             if rule.pool == self.pool && rule.reads_report() {
                 stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
                 if let Some(slots) = stated.room.as_deref() {
-                    for slot in slots {
+                    for (level, slot) in slots.iter().enumerate() {
+                        let prev = f64::from_bits(slot.load(Relaxed));
                         slot.store(f64::INFINITY.to_bits(), Release);
+                        if level < entries.levels()
+                            && f64::INFINITY > prev
+                            && over & RETIRED == 0
+                            && has_room(over & load_limits.queue_rules, level)
+                        {
+                            grew_usable = true;
+                        }
                     }
                     reset_room = true;
                 }
@@ -1190,6 +1221,7 @@ impl Since {
         if reset_room {
             self.mark_sizing_dirty();
         }
+        grew_usable && load_limits.sized_pool(self.pool) && load_limits.has_waiters()
     }
 }
 
