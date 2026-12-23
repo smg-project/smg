@@ -1065,18 +1065,23 @@ impl Tree {
             input_char_count,
         );
 
-        let Some(tenant) = select(&result) else {
+        if !remaining.is_empty() {
             Self::maybe_touch_match(match_curr, &matched_key);
+        }
+
+        let Some(tenant) = select(&result) else {
+            if remaining.is_empty() {
+                Self::maybe_touch_match(match_curr, &matched_key);
+            }
             return result;
         };
         let _mutation = self.enter_mutation();
         let tenant_id = if matched_key.as_ref() == tenant {
-            if !remaining.is_empty() {
-                Self::maybe_touch_match(match_curr, &matched_key);
-            }
             matched_key
         } else {
-            Self::maybe_touch_match(match_curr, &matched_key);
+            if remaining.is_empty() {
+                Self::maybe_touch_match(match_curr, &matched_key);
+            }
             intern_tenant(tenant)
         };
 

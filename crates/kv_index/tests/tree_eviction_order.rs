@@ -576,6 +576,8 @@ fn string_tree_fresh_threads_sample_and_promote_older_leaf_past_eviction() {
     let one_leaf = tree.total_char_size();
     tree.insert_text("bravo", "w1");
     let bravo_ts = string_leaf_epoch(&tree, "bravo", "w1").expect("bravo");
+    // STRING_EPOCH_LOCK gives these threads consecutive sampler seeds, and any 15 consecutive
+    // seeds include one that samples its first match.
     thread::scope(|scope| {
         for _ in 0..32 {
             scope.spawn(|| {

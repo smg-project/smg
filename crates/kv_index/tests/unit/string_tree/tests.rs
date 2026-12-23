@@ -5870,6 +5870,20 @@ fn maybe_touch_match_samples_one_in_eight_and_never_reinserts_missing_tenant() {
     let other_tree = Tree::new();
     other_tree.insert_text("bravo", "w1");
     let bravo = path_nodes(&other_tree, "bravo").pop().expect("leaf");
+    let before_skip = *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp");
+    let mut skip_updated = false;
+    for _ in 0..256 {
+        other_tree.match_and_insert_with("bravo", |_| None);
+        if *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp") > before_skip {
+            skip_updated = true;
+            break;
+        }
+    }
+    assert!(
+        skip_updated,
+        "full-match None selector must still sample-touch the matched tenant"
+    );
+
     let before_other = *bravo.tenant_last_access_time.get(&w1).expect("w1 stamp");
     let mut other_updated = false;
     for _ in 0..256 {
@@ -6168,6 +6182,50 @@ fn full_match_restarts_when_ancestor_is_evicted_and_split_during_select() {
         hash_tree.tenant_char_size(&w1),
         reachable_chars(&hash_tree, "w1")
     );
+}
+
+#[test]
+fn nonempty_remainder_samples_before_select_so_split_parent_inherits_epoch() {
+    let w1 = intern_tenant("w1");
+    for selected in [Some("w1"), Some("w2"), None] {
+        let mut sampled = false;
+        for _ in 0..256 {
+            let tree = Tree::new();
+            tree.insert_text("ab", "w1");
+            tree.insert_text("z", "w1");
+            let ab = path_nodes(&tree, "ab").pop().expect("ab");
+            let z = path_nodes(&tree, "z").pop().expect("z");
+            let z_ts = *z.tenant_last_access_time.get(&w1).expect("z");
+
+            tree.match_and_insert_with("ac", |_| {
+                tree.insert_text("a", "w2");
+                selected
+            });
+
+            let a = path_nodes(&tree, "a").pop().expect("a");
+            let a_ts = *a.tenant_last_access_time.get(&w1).expect("a");
+            let b_ts = *ab.tenant_last_access_time.get(&w1).expect("b");
+            assert_eq!(
+                a_ts, b_ts,
+                "split parent `a` must match `b`'s epoch for selected={selected:?}"
+            );
+            if a_ts > z_ts && !sampled {
+                let (keep_nodes, expected) = if selected == Some("w1") {
+                    (3, "ac")
+                } else {
+                    (2, "ab")
+                };
+                tree.evict_by_tenant(&w1, keep_nodes * (1 + NODE_WEIGHT));
+                assert_eq!(tree.prefix_match_tenant(expected, "w1"), expected);
+                assert_eq!(tree.prefix_match_tenant("z", "w1"), "");
+                sampled = true;
+            }
+        }
+        assert!(
+            sampled,
+            "nonempty remainder must sample before select for selected={selected:?}"
+        );
+    }
 }
 
 #[path = "internal_invariants.rs"]

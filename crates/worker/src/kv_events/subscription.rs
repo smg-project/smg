@@ -163,10 +163,16 @@ struct SnapshotProgress {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SnapshotMismatch {
-    expected: Option<SnapshotProgress>,
-    index: u32,
-    count: u32,
+enum SnapshotMismatch {
+    Chunk {
+        expected: Option<SnapshotProgress>,
+        index: u32,
+        count: u32,
+    },
+    NonSnapshotBatch {
+        expected: SnapshotProgress,
+        sequence: u64,
+    },
 }
 
 fn error_class(code: tonic::Code) -> &'static str {
@@ -1046,19 +1052,32 @@ impl Rounds {
                 // ahead again the gap is settled instead of retried.
                 Round::Again
             }
-            StreamResult::MalformedSnapshot(SnapshotMismatch {
-                expected,
-                index,
-                count,
-            }) => {
-                warn!(
-                    worker_url = %Endpoint::redacted_str(worker_url),
-                    expected_index = ?expected.map(|progress| progress.next_index),
-                    expected_count = ?expected.map(|progress| progress.count),
-                    received_index = index,
-                    received_count = count,
-                    "KV event stream sent a malformed relay snapshot; abandoning it, the next subscription starts over from zero"
-                );
+            StreamResult::MalformedSnapshot(mismatch) => {
+                match mismatch {
+                    SnapshotMismatch::Chunk {
+                        expected,
+                        index,
+                        count,
+                    } => {
+                        warn!(
+                            worker_url = %Endpoint::redacted_str(worker_url),
+                            expected_index = ?expected.map(|progress| progress.next_index),
+                            expected_count = ?expected.map(|progress| progress.count),
+                            received_index = index,
+                            received_count = count,
+                            "KV event stream sent a malformed relay snapshot; abandoning it, the next subscription starts over from zero"
+                        );
+                    }
+                    SnapshotMismatch::NonSnapshotBatch { expected, sequence } => {
+                        warn!(
+                            worker_url = %Endpoint::redacted_str(worker_url),
+                            expected_index = expected.next_index,
+                            expected_count = expected.count,
+                            received_sequence = sequence,
+                            "KV event stream sent a non-snapshot batch during an open relay snapshot; abandoning it, the next subscription starts over from zero"
+                        );
+                    }
+                }
                 if let Role::Index { sink, id } = sub.role {
                     sink.resync(id, None, ResyncReason::SnapshotAbandoned);
                     if let Some(state) = sub.worker.runtime_state() {
@@ -1239,6 +1258,12 @@ impl Rounds {
                         return StreamResult::MalformedSnapshot(mismatch);
                     }
                 }
+            } else if let Some(expected) = *snapshot {
+                *snapshot = None;
+                return StreamResult::MalformedSnapshot(SnapshotMismatch::NonSnapshotBatch {
+                    expected,
+                    sequence: batch.sequence_number,
+                });
             }
             match admit_batch(sink, id, rank, &batch) {
                 BatchOutcome::Applied => {
@@ -1364,7 +1389,7 @@ fn count_snapshot_chunk(
             });
             Ok(false)
         }
-        expected => Err(SnapshotMismatch {
+        expected => Err(SnapshotMismatch::Chunk {
             expected,
             index: chunk.index,
             count: chunk.count,
@@ -2417,6 +2442,344 @@ mod tests {
         assert_eq!(backoff.delay_ms(), grown_delay);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_non_snapshot_batch_during_an_open_snapshot_abandons_and_reconnects_from_zero() {
+        use super::super::stats::KV_RESYNC_REASONS;
+
+        #[derive(Default)]
+        struct CursorSink {
+            calls: Mutex<Vec<String>>,
+            applied: AtomicU64,
+        }
+
+        impl CursorSink {
+            fn calls(&self) -> Vec<String> {
+                self.calls.lock().unwrap().clone()
+            }
+        }
+
+        impl KvEventSink for CursorSink {
+            type Batch = KvEventBatch;
+            type Id = u8;
+
+            fn admit(
+                &self,
+                id: u8,
+                rank: u16,
+                facts: BatchFacts,
+                _: &KvEventBatch,
+            ) -> BatchOutcome {
+                let chunk = if facts.snapshot.is_some() {
+                    " chunk"
+                } else {
+                    ""
+                };
+                self.applied.store(facts.sequence, Ordering::Relaxed);
+                self.calls.lock().unwrap().push(format!(
+                    "admit {id} rank {rank} seq {}{chunk}",
+                    facts.sequence
+                ));
+                BatchOutcome::Applied
+            }
+
+            fn reconnected(&self, id: u8) {
+                self.calls.lock().unwrap().push(format!("reconnected {id}"));
+            }
+
+            fn resync(&self, id: u8, rank: Option<u16>, reason: ResyncReason) {
+                self.applied.store(0, Ordering::Relaxed);
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("resync {id} {rank:?} {}", reason.as_str()));
+            }
+
+            fn cursor(&self, id: u8, rank: u16) -> Option<KvCursor> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("cursor {id} rank {rank}"));
+                Some(KvCursor {
+                    applied: self.applied.load(Ordering::Relaxed),
+                    ..KvCursor::default()
+                })
+            }
+
+            fn removed(&self, id: u8) {
+                self.calls.lock().unwrap().push(format!("removed {id}"));
+            }
+
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let chunk = |sequence_number, index, count| KvEventBatch {
+            sequence_number,
+            snapshot: Some(KvSnapshotChunk {
+                index,
+                count,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let live = |sequence_number| KvEventBatch {
+            sequence_number,
+            ..stored_batch(&[(sequence_number as i64, 16)])
+        };
+        let script = Script::Sequence(vec![
+            Script::Stream(vec![Ok(chunk(6, 0, 2)), Ok(live(7)), Ok(live(8))]),
+            Script::Stream(vec![Ok(chunk(10, 0, 2)), Ok(chunk(11, 1, 2)), Ok(live(12))]),
+        ]);
+        let (worker, engine) = connected(script);
+        let sink = CursorSink::default();
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index { sink: &sink, id: 7 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+        };
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let mut backoff = Backoff::new();
+        backoff.grow();
+        let grown_step = backoff.step_ms();
+        let grown_delay = backoff.delay_ms();
+
+        let round1 = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        let said1: Vec<String> = sink
+            .calls()
+            .into_iter()
+            .filter(|call| !call.starts_with("cursor"))
+            .collect();
+        assert_eq!(
+            said1,
+            [
+                "reconnected 7",
+                "resync 7 None snapshot",
+                "admit 7 rank 0 seq 6 chunk",
+                "resync 7 None snapshot_abandoned",
+            ]
+        );
+        assert!(matches!(round1, Round::Backoff));
+        assert_eq!(backoff.step_ms(), grown_step);
+        assert_eq!(backoff.delay_ms(), grown_delay);
+        let abandoned_slot = KV_RESYNC_REASONS
+            .iter()
+            .position(|&r| r == ResyncReason::SnapshotAbandoned)
+            .expect("snapshot_abandoned slot");
+        assert_eq!(
+            worker
+                .runtime_state()
+                .unwrap()
+                .kv_event_totals()
+                .unwrap()
+                .resyncs[abandoned_slot],
+            1
+        );
+
+        let round2 = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        let calls = engine.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0.start_sequence_number, 0);
+        assert!(matches!(round2, Round::Backoff));
+        assert_eq!(backoff.step_ms(), INITIAL_RECONNECT_DELAY_MS);
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS)
+                .contains(&backoff.delay_ms()),
+            "reset wait {} out of initial bounds",
+            backoff.delay_ms()
+        );
+        let said2: Vec<String> = sink
+            .calls()
+            .into_iter()
+            .filter(|call| !call.starts_with("cursor"))
+            .collect();
+        assert_eq!(
+            said2,
+            [
+                "reconnected 7",
+                "resync 7 None snapshot",
+                "admit 7 rank 0 seq 6 chunk",
+                "resync 7 None snapshot_abandoned",
+                "reconnected 7",
+                "resync 7 None snapshot",
+                "admit 7 rank 0 seq 10 chunk",
+                "admit 7 rank 0 seq 11 chunk",
+                "admit 7 rank 0 seq 12",
+            ]
+        );
+        assert_eq!(
+            worker
+                .runtime_state()
+                .unwrap()
+                .kv_event_totals()
+                .unwrap()
+                .resyncs[abandoned_slot],
+            1
+        );
+
+        let (open_worker, _open_engine) =
+            connected(Script::StreamOpen(vec![Ok(chunk(6, 0, 2)), Ok(live(7))]));
+        let open_sink = CursorSink::default();
+        let open_avail = parking_lot::Mutex::new(());
+        let open_sub = WorkerSubscription {
+            worker: &open_worker,
+            worker_url: open_worker.url(),
+            roster: EngineRoster::single_cell(&open_worker),
+            role: Role::Index {
+                sink: &open_sink,
+                id: 7,
+            },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &open_avail,
+        };
+        let mut open_backoff = Backoff::new();
+        let open_round = tokio::select! {
+            biased;
+            round = Rounds::subscription_round(&open_sub, &mut open_backoff, &mut shutdown_rx) => round,
+            () = async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            } => panic!("mid-snapshot live batch must end an open stream immediately"),
+        };
+        assert!(matches!(open_round, Round::Backoff));
+        let open_said: Vec<String> = open_sink
+            .calls()
+            .into_iter()
+            .filter(|call| !call.starts_with("cursor"))
+            .collect();
+        assert_eq!(
+            open_said,
+            [
+                "reconnected 7",
+                "resync 7 None snapshot",
+                "admit 7 rank 0 seq 6 chunk",
+                "resync 7 None snapshot_abandoned",
+            ]
+        );
+        assert_eq!(
+            open_worker
+                .runtime_state()
+                .unwrap()
+                .kv_event_totals()
+                .unwrap()
+                .resyncs[abandoned_slot],
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_load_only_heartbeat_during_an_open_snapshot_does_not_abandon_it() {
+        use super::super::stats::KV_RESYNC_REASONS;
+
+        #[derive(Default)]
+        struct RecordedLoads(Mutex<Vec<(i32, u32)>>);
+
+        impl PushedLoadSink for RecordedLoads {
+            fn push_load(
+                self: Arc<Self>,
+                _: &Arc<dyn Worker>,
+                dp_rank: i32,
+                record: &EngineLoad,
+                _: Instant,
+            ) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((dp_rank, record.running_requests));
+            }
+
+            fn stream_connected(&self, _: &Arc<dyn Worker>) {}
+        }
+
+        let chunk = |sequence_number, index| KvEventBatch {
+            sequence_number,
+            snapshot: Some(KvSnapshotChunk {
+                index,
+                count: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let heartbeat = KvEventBatch {
+            sequence_number: 6,
+            dp_rank: Some(0),
+            load: Some(EngineLoad {
+                running_requests: 4,
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let live = KvEventBatch {
+            sequence_number: 8,
+            ..stored_batch(&[(1, 16)])
+        };
+        let script = vec![Ok(chunk(6, 0)), Ok(heartbeat), Ok(chunk(7, 1)), Ok(live)];
+        let (worker, _engine) = connected(Script::Stream(script));
+        let sink = Said::default();
+        let loads = Arc::new(RecordedLoads::default());
+        let weak_loads: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&loads) as Weak<dyn PushedLoadSink>;
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index { sink: &sink, id: 7 },
+            model_id: "m",
+            load_sink: Some(&weak_loads),
+            wake: None,
+            avail: &avail,
+        };
+        let (_keep, mut shutdown_rx) = oneshot::channel::<()>();
+        let mut backoff = Backoff::new();
+        backoff.grow();
+
+        let round = Rounds::subscription_round(&sub, &mut backoff, &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(backoff.step_ms(), INITIAL_RECONNECT_DELAY_MS);
+        assert!(
+            (INITIAL_RECONNECT_DELAY_MS / 2..=INITIAL_RECONNECT_DELAY_MS)
+                .contains(&backoff.delay_ms()),
+            "reset wait {} out of initial bounds",
+            backoff.delay_ms()
+        );
+        let said: Vec<String> = sink
+            .calls()
+            .into_iter()
+            .filter(|call| !call.starts_with("cursor"))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "reconnected 7",
+                "resync 7 None snapshot",
+                "admit 7 rank 0 seq 6 chunk",
+                "admit 7 rank 0 seq 7 chunk",
+                "admit 7 rank 0 seq 8",
+            ]
+        );
+        assert_eq!(*loads.0.lock().unwrap(), vec![(0, 4)]);
+        let totals = worker.runtime_state().unwrap().kv_event_totals().unwrap();
+        assert_eq!(totals.batches[KvBatchDisposition::LoadOnly as usize], 1);
+        let abandoned_slot = KV_RESYNC_REASONS
+            .iter()
+            .position(|&r| r == ResyncReason::SnapshotAbandoned)
+            .expect("snapshot_abandoned slot");
+        assert_eq!(totals.resyncs[abandoned_slot], 0);
+    }
+
     /// A subscribe call the engine refuses as out of range is an expired
     /// replay cursor: the collector says so to the sink, starts the backoff
     /// over and subscribes again at once.
@@ -2911,7 +3274,7 @@ mod tests {
             ..Default::default()
         };
         let progress = |count, next_index| SnapshotProgress { count, next_index };
-        let mismatch = |expected, index, count| SnapshotMismatch {
+        let mismatch = |expected, index, count| SnapshotMismatch::Chunk {
             expected,
             index,
             count,
