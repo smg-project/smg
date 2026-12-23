@@ -31,8 +31,8 @@ async fn a_refused_request_applies_what_a_full_ring_holds() {
     let (last, held, last_go) = hold();
     *bed.script.shown.lock() = hour;
     bed.script.steps.lock().extend([Step::At(hour), last]);
-    assert_eq!(bed.submit_at(frame(3, 1), GATEWAY, hour), None);
-    assert_eq!(bed.submit_at(frame(4, 1), GATEWAY, hour), None);
+    assert_eq!(bed.submit(frame(3, 1)), None);
+    assert_eq!(bed.submit(frame(4, 1)), None);
     go.send(()).expect("the decider holds the other end");
     held.recv_timeout(PATIENCE)
         .expect("the decider reads the clock for the last request");

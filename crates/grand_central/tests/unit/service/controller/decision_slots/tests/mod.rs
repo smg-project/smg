@@ -678,7 +678,8 @@ impl Bed {
     }
 
     fn submit(&self, frame: proto::DecideRequest) -> Option<Refused> {
-        self.submit_at(frame, GATEWAY, Duration::ZERO)
+        let at = *self.script.shown.lock();
+        self.submit_at(frame, GATEWAY, at)
     }
 
     async fn answer(&mut self) -> proto::DecideAnswer {
@@ -690,7 +691,7 @@ impl Bed {
     }
 
     async fn ask(&mut self, frame: proto::DecideRequest) -> proto::DecideAnswer {
-        assert_eq!(self.submit(frame), None);
+        assert_eq!(self.submit_at(frame, GATEWAY, Duration::ZERO), None);
         self.answer().await
     }
 

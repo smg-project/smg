@@ -437,7 +437,8 @@ pub(crate) const QUEUE_DEPTH: usize = 1_024;
 
 const BASE_QUEUE_DEPTH: usize = 128;
 
-const INITIAL_SERVICE_NS: u64 = 2_000;
+/// Assumed decision time until timed: caps a cold shard near `BASE_QUEUE_DEPTH` at 5 ms budget.
+const INITIAL_SERVICE_NS: u64 = 20_000;
 
 const ADMIT_HORIZON: Duration = Duration::from_millis(5);
 

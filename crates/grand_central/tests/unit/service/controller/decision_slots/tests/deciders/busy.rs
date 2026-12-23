@@ -496,6 +496,17 @@ async fn a_cold_shard_bounds_backlog_with_initial_estimate_and_releases_on_chann
     assert!(bed.workers.contains(&picked(&answer)));
 }
 
+#[test]
+fn a_cold_shard_caps_backlog_near_base_queue_depth_at_the_default_budget() {
+    let cold = ShardBacklog::default();
+    let five_ms = Duration::from_millis(5);
+    assert!(!cold.would_outlast(123, five_ms));
+    assert!(cold.would_outlast(124, five_ms));
+    let long = Duration::from_secs(5);
+    assert!(!cold.would_outlast(BASE_QUEUE_DEPTH - 1, long));
+    assert!(cold.would_outlast(BASE_QUEUE_DEPTH, long));
+}
+
 #[tokio::test]
 async fn a_dropped_decider_clears_backlog_so_subsequent_submits_report_gone() {
     let backlog = ShardBacklog::default();
@@ -629,25 +640,45 @@ async fn a_shard_subtracts_elapsed_pre_submit_time_from_the_admitted_budget() {
         .recv_timeout(PATIENCE)
         .expect("the decider took the second request");
     assert_eq!(
-        bed.submit(budgeted(frame(3, 3), Duration::from_millis(5))),
+        bed.submit_at(
+            budgeted(frame(3, 3), Duration::from_millis(5)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
         Some(Refused::Full)
     );
     assert_eq!(
-        bed.submit(budgeted(frame(4, 4), Duration::from_micros(500))),
+        bed.submit_at(
+            budgeted(frame(4, 4), Duration::from_micros(500)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
         Some(Refused::Full)
     );
     assert_eq!(
-        bed.submit(budgeted(frame(5, 5), Duration::from_micros(5_001))),
+        bed.submit_at(
+            budgeted(frame(5, 5), Duration::from_micros(5_001)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
         None
     );
 
     *bed.script.shown.lock() = Duration::from_millis(2);
     assert_eq!(
-        bed.submit(budgeted(frame(6, 6), Duration::from_millis(8))),
+        bed.submit_at(
+            budgeted(frame(6, 6), Duration::from_millis(8)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
         Some(Refused::Full)
     );
     assert_eq!(
-        bed.submit(budgeted(frame(7, 7), Duration::from_micros(8_001))),
+        bed.submit_at(
+            budgeted(frame(7, 7), Duration::from_micros(8_001)),
+            GATEWAY,
+            Duration::ZERO,
+        ),
         None
     );
 
