@@ -1290,7 +1290,6 @@ async fn panic_in_later_pool_rebind_still_flushes_earlier_pool_wake() {
         () = tokio::task::yield_now() => {}
     }
 
-    tokio::time::advance(Duration::from_millis(1)).await;
     let p2 = PublishedList::new(Arc::from([Arc::clone(&p1_w)]));
     let d2 = PublishedList::new(Arc::from([make_worker(d_url, WorkerType::Decode)]));
     let e2 = PublishedList::new(Arc::from([Arc::clone(&e_w)]));
@@ -1387,7 +1386,6 @@ async fn panic_in_restate_still_flushes_other_worker_reopen_wake() {
         () = tokio::task::yield_now() => {}
     }
 
-    tokio::time::advance(Duration::from_millis(1)).await;
     let p_list2 = PublishedList::new(Arc::from([Arc::clone(&p0), Arc::clone(&p1_w)]));
     let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
     let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
@@ -1489,7 +1487,6 @@ async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep
             () = tokio::task::yield_now() => {}
         }
 
-        tokio::time::advance(Duration::from_millis(1)).await;
         let p_list2 = PublishedList::new(Arc::from([Arc::clone(&prefills[other])]));
         let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
         let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));

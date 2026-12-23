@@ -53,7 +53,6 @@ fn a_controllers_catalog_accepts_a_written_refusal_block() {
           "admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": {
-              "mode": "enforce",
               "retry_after_s": { "min": 1, "max": 2 },
               "queues": [{ "priority": 0, "size": 4, "timeout_ms": 1000 }],
               "refusal": { "status": 503, "headers": { "x-busy": "queue" } }
@@ -128,7 +127,6 @@ fn a_controllers_catalog_rejects_gateway_reserved_refusal_headers() {
                       "admissions": {{ "batch": {{
                         "load_limits": {{ "single": [{{ "limit": 4, "metrics": [{{ "name": "sent.requests" }}] }}] }},
                         "scheduler": {{
-                          "mode": "enforce",
                           "retry_after_s": {{ "min": 1, "max": 2 }},
                           "queues": [{{ "priority": 0, "size": 4, "timeout_ms": 1000 }}],
                           "refusal": {{ "headers": {{ "{header}": "other" }} }}
@@ -397,7 +395,6 @@ fn refusing_spec(with_limit_and_sched: bool, with_cap: bool) -> AppliedSpec {
             }}],
             "load_limits": {{ "single": [{{ "limit": 1, "metrics": [{{ "name": "sent.requests" }}] }}] }},
             "scheduler": {{
-              "mode": "enforce",
               "retry_after_s": {{ "min": 60, "max": 60 }},
               "queues": [{{ "priority": -1, "size": 1, "timeout_ms": 60000 }}]{sched_refusal}
             }}
