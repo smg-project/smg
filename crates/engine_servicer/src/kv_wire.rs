@@ -1636,7 +1636,9 @@ impl RankState {
                     }
                 } else {
                     let tier = self.tiers.entry(key.1).or_default();
-                    omitted.drain_into(&mut tier.omitted, Some(&tier.copies), cap);
+                    let copies =
+                        (self.main_shown || self.window_signals.is_empty()).then_some(&tier.copies);
+                    omitted.drain_into(&mut tier.omitted, copies, cap);
                 }
             }
         }
@@ -2652,14 +2654,14 @@ impl Normalizer {
             && explicit_main != Some(true)
             && !state.main_seen()
             && state.groups.len() == 1
-            && state.tiers.values().all(|b| b.copies.is_empty())
         {
             let main_tier = state.tiers.get(&tier_key);
             if let Some(window_omitted) = state.window_omitted.get_mut(&tier_key) {
                 for hash in hashes {
-                    let main_suppressed =
-                        main_tier.is_some_and(|b| b.omitted.has_suppressed(hash.0));
-                    if !main_suppressed {
+                    let blocked = main_tier.is_some_and(|b| {
+                        b.copies.contains_key(&hash.0) || b.omitted.has_suppressed(hash.0)
+                    });
+                    if !blocked {
                         window_omitted.take_suppressed(hash.0);
                     }
                 }
@@ -3347,29 +3349,66 @@ impl Normalizer {
         let group = removed.tail.group_idx;
         let tier_key = tier as i32;
         if lane == Lane::Suppressed {
-            match (
-                group.filter(|_| removed.tail.kv_cache_spec_kind.is_none()),
-                self.tier_mut(rank, tier),
-            ) {
+            let mut suppressed_swallowed = false;
+            let kindless_group = group.filter(|_| removed.tail.kv_cache_spec_kind.is_none());
+            if let (Some(g), Some(state)) = (kindless_group, self.ranks.get_mut(&rank)) {
+                if !state.main_seen() && state.groups.len() == 1 {
+                    if let (Some(b), Some(omitted)) = (
+                        state.tiers.get(&tier_key),
+                        state.window_omitted.get_mut(&tier_key),
+                    ) {
+                        block_hashes.retain(|&h| {
+                            let live = b.copies.contains_key(&h)
+                                && b.kindless_copies
+                                    .get(&h)
+                                    .is_some_and(|e| e.has_kindless_group(g));
+                            if live && omitted.take_suppressed(h) {
+                                suppressed_swallowed = true;
+                                return false;
+                            }
+                            true
+                        });
+                        if omitted.is_empty() {
+                            state.window_omitted.remove(&tier_key);
+                        }
+                    }
+                }
+            }
+            let mut dropped = Vec::new();
+            match (kindless_group, self.tier_mut(rank, tier)) {
                 (Some(g), Some(b)) if b.has_migrated_target(g) => {
                     block_hashes.retain(|&h| b.take_migrated_target(g, h));
                     lane = Lane::Group;
                 }
-                (Some(g), Some(b)) => block_hashes.retain(|&h| b.take_kindless(g, h, false)),
-                _ => block_hashes.clear(),
+                (Some(g), Some(b)) => block_hashes.retain(|&h| {
+                    if b.take_kindless(g, h, false) {
+                        true
+                    } else {
+                        dropped.push(h);
+                        false
+                    }
+                }),
+                _ => dropped = std::mem::take(&mut block_hashes),
             }
-            if block_hashes.is_empty() {
+            if !dropped.is_empty() {
                 if let Some(state) = self.ranks.get_mut(&rank).filter(|s| !s.main_seen()) {
                     if let Some(omitted) = state.window_omitted.get_mut(&tier_key) {
-                        for hash in &removed.block_hashes {
-                            omitted.take_suppressed(hash.0);
+                        for hash in dropped {
+                            omitted.take_suppressed(hash);
                         }
                         if omitted.is_empty() {
                             state.window_omitted.remove(&tier_key);
                         }
                     }
                 }
-                return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
+            }
+            if block_hashes.is_empty() {
+                let reason = if suppressed_swallowed {
+                    DropReason::SuppressedCopy
+                } else {
+                    DropReason::NonMainAttentionGroup
+                };
+                return Err(self.drop(reason, event_id));
             }
         }
         let mut swallowed = false;

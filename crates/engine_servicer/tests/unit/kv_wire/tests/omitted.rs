@@ -2298,3 +2298,252 @@ fn clear_blocks_preserves_window_signal_for_main_discovery_cleanup() {
         "worker must keep the sole valid main copy of 1202"
     );
 }
+
+#[test]
+fn main_group_discovery_ignores_pending_window_copy_when_migrating_omission() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut live = LiveState::new();
+    let mut event_id = 0;
+
+    let window_h = with(
+        with(store(&[1300], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let child_h = store(&[1301], Some(1300), &[5, 6, 7, 8]);
+    let unrelated_root = store(&[1302], None, &[9, 10, 11, 12]);
+    let restore = store(&[1300, 1301], None, &[1, 2, 3, 4, 5, 6, 7, 8]);
+
+    let b0 = normalize(
+        &mut normalizer,
+        one(vec![window_h, wide_store(&[1300], None)]),
+        0,
+        &mut event_id,
+    );
+    let b1 = normalize(
+        &mut normalizer,
+        one(vec![child_h, unrelated_root]),
+        1,
+        &mut event_id,
+    );
+    let b2 = normalize(&mut normalizer, one(vec![restore]), 2, &mut event_id);
+    let b3 = normalize(
+        &mut normalizer,
+        one(vec![remove(&[1301])]),
+        3,
+        &mut event_id,
+    );
+    let b4 = normalize(
+        &mut normalizer,
+        one(vec![remove(&[1301])]),
+        4,
+        &mut event_id,
+    );
+
+    for batch in [&b0, &b1, &b2, &b3] {
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        live.apply(batch);
+    }
+
+    assert_eq!(
+        b1.events.len(),
+        1,
+        "child of omitted main parent must be dropped even when a later main root teaches group 0"
+    );
+    assert_eq!(wb.counters.parentless_stores, 0);
+    assert_eq!(normalizer.counts().dropped(DropReason::DroppedParent), 1);
+    assert!(
+        b3.events.is_empty(),
+        "first removal after restore must consume suppressed copy instead of evicting 1301"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 1);
+    assert!(wb.blocks.contains_key(SequenceHash::from(1301i64)));
+    assert_eq!(live.copies(Some(0), KvCacheTier::Device, 1301), 1);
+
+    apply_events(&b4.events, w1, &indexer, &mut wb);
+    live.apply(&b4);
+    assert_eq!(b4.events.len(), 1);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1301i64)));
+    assert_eq!(live.copies(Some(0), KvCacheTier::Device, 1301), 0);
+}
+
+#[test]
+fn mixed_suppressed_window_removal_consumes_local_suppression_for_dropped_hashes() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut live = LiveState::new();
+    let mut event_id = 0;
+
+    let kindless_a = with(
+        with(store(&[1310], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let malformed_b = with(
+        with(wide_store(&[1311], None), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let mixed_rem = with(remove(&[1310, 1311]), "group_idx", json!(1));
+    let restore_b = with(
+        with(store(&[1311], None, &[5, 6, 7, 8]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let rem_b = with(remove(&[1311]), "group_idx", json!(1));
+
+    let b0 = normalize(&mut normalizer, one(vec![kindless_a]), 0, &mut event_id);
+    let b1 = normalize(&mut normalizer, one(vec![malformed_b]), 1, &mut event_id);
+    let b2 = normalize(&mut normalizer, one(vec![mixed_rem]), 2, &mut event_id);
+    let b3 = normalize(&mut normalizer, one(vec![restore_b]), 3, &mut event_id);
+    let b4 = normalize(&mut normalizer, one(vec![rem_b]), 4, &mut event_id);
+
+    for batch in [&b0, &b1, &b2, &b3, &b4] {
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        live.apply(batch);
+    }
+
+    assert!(b1.events.is_empty());
+    assert_eq!(b2.events.len(), 1);
+    assert_eq!(removed(&b2.events[0]).block_hashes, vec![1310]);
+    assert_eq!(
+        b4.events.len(),
+        1,
+        "restored window hash must evict after mixed removal consumed its suppressed copy"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 0);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1310i64)));
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1311i64)));
+    assert_eq!(live.copies(Some(0), KvCacheTier::Device, 1310), 0);
+    assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 1, 1311), 0);
+
+    let mut same_norm = Normalizer::new();
+    let same_indexer = ChainIndexer::new();
+    let same_w1 = same_indexer.intern("http://w1");
+    let mut same_wb = WorkerIndexState::<HeldMap>::default();
+    let mut same_eid = 0;
+
+    let kindless_c = with(
+        with(
+            store(&[1312], None, &[9, 10, 11, 12]),
+            "group_idx",
+            json!(1),
+        ),
+        "kv_cache_spec_kind",
+        Value::Null,
+    );
+    let malformed_c = with(
+        with(wide_store(&[1312], None), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let rem_c = || with(remove(&[1312]), "group_idx", json!(1));
+
+    let s0 = normalize(&mut same_norm, one(vec![kindless_c]), 0, &mut same_eid);
+    let s1 = normalize(&mut same_norm, one(vec![malformed_c]), 1, &mut same_eid);
+    let s2 = normalize(&mut same_norm, one(vec![rem_c()]), 2, &mut same_eid);
+    let s3 = normalize(&mut same_norm, one(vec![rem_c()]), 3, &mut same_eid);
+
+    for batch in [&s0, &s1, &s2] {
+        apply_events(&batch.events, same_w1, &same_indexer, &mut same_wb);
+    }
+    assert!(
+        s2.events.is_empty(),
+        "first removal of kindless+suppressed hash must swallow window suppression before evicting"
+    );
+    assert_eq!(same_norm.counts().dropped(DropReason::SuppressedCopy), 1);
+    assert!(same_wb.blocks.contains_key(SequenceHash::from(1312i64)));
+
+    apply_events(&s3.events, same_w1, &same_indexer, &mut same_wb);
+    assert_eq!(s3.events.len(), 1);
+    assert!(!same_wb.blocks.contains_key(SequenceHash::from(1312i64)));
+}
+
+#[test]
+fn malformed_group_removal_reconciles_window_suppression_with_other_live_block() {
+    let mut normalizer = Normalizer::new();
+    let indexer = ChainIndexer::new();
+    let w1 = indexer.intern("http://w1");
+    let mut wb = WorkerIndexState::<HeldMap>::default();
+    let mut live = LiveState::new();
+    let mut event_id = 0;
+
+    let live_x = with(
+        with(store(&[1320], None, &[1, 2, 3, 4]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let malformed_h = with(
+        with(wide_store(&[1321], None), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let restore_h = with(
+        with(store(&[1321], None, &[5, 6, 7, 8]), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let invalid_rem_h = with(remove(&[1321]), "group_idx", json!(-1));
+    let valid_rem_h = with(remove(&[1321]), "group_idx", json!(1));
+
+    let b0 = normalize(&mut normalizer, one(vec![live_x]), 0, &mut event_id);
+    let b1 = normalize(&mut normalizer, one(vec![malformed_h]), 1, &mut event_id);
+    let b2 = normalize(&mut normalizer, one(vec![invalid_rem_h]), 2, &mut event_id);
+    let b3 = normalize(&mut normalizer, one(vec![restore_h]), 3, &mut event_id);
+    let b4 = normalize(&mut normalizer, one(vec![valid_rem_h]), 4, &mut event_id);
+
+    for batch in [&b0, &b1, &b2, &b3, &b4] {
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        live.apply(batch);
+    }
+
+    assert!(b1.events.is_empty());
+    assert!(b2.events.is_empty());
+    assert_eq!(
+        b4.events.len(),
+        1,
+        "invalid-index removal must consume suppressed-only window copy even when another block is live"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 0);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1321i64)));
+    assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 1, 1321), 0);
+    assert!(wb.blocks.contains_key(SequenceHash::from(1320i64)));
+    assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 1, 1320), 1);
+
+    let malformed_x = with(
+        with(wide_store(&[1320], None), "group_idx", json!(1)),
+        "kv_cache_spec_kind",
+        json!("sliding_window"),
+    );
+    let invalid_rem_x = with(remove(&[1320]), "group_idx", json!(-1));
+    let valid_rem_x = || with(remove(&[1320]), "group_idx", json!(1));
+
+    let b5 = normalize(&mut normalizer, one(vec![malformed_x]), 5, &mut event_id);
+    let b6 = normalize(&mut normalizer, one(vec![invalid_rem_x]), 6, &mut event_id);
+    let b7 = normalize(&mut normalizer, one(vec![valid_rem_x()]), 7, &mut event_id);
+    let b8 = normalize(&mut normalizer, one(vec![valid_rem_x()]), 8, &mut event_id);
+
+    for batch in [&b5, &b6, &b7] {
+        apply_events(&batch.events, w1, &indexer, &mut wb);
+        live.apply(batch);
+    }
+    assert!(b6.events.is_empty());
+    assert!(
+        b7.events.is_empty(),
+        "invalid-index removal must not consume suppression when the removed hash itself is live"
+    );
+    assert_eq!(normalizer.counts().dropped(DropReason::SuppressedCopy), 1);
+    assert!(wb.blocks.contains_key(SequenceHash::from(1320i64)));
+    assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 1, 1320), 1);
+
+    apply_events(&b8.events, w1, &indexer, &mut wb);
+    live.apply(&b8);
+    assert_eq!(b8.events.len(), 1);
+    assert!(!wb.blocks.contains_key(SequenceHash::from(1320i64)));
+    assert_eq!(live.group_copies(Some(0), KvCacheTier::Device, 1, 1320), 0);
+}
