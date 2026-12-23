@@ -554,7 +554,7 @@ gateway                                           controller (leader)
   A worker that a control call registered is gone until it is registered again.
   A synced standby that takes the lead holds the records and their statuses, and holds no watch.
 
-- A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
+- A controller that holds no document decides nothing: it has no source, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
   A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
@@ -633,7 +633,8 @@ The gateway can use its worker list to explain a refusal without deciding again.
 After a local decision finds no worker, the stage may ask the local engine again.
 
 The gateway pins requests for LoRA adapters or selected-token scores to the runtime that serves them.
-When a request with items names its worker, the gateway decides locally and keeps that worker.
+A request with items that names its worker states that number in its frame.
+A controller's `target-worker` shed is the answer: the number is not counted again as classic counts it.
 A retry selects just the pair, as a pair's retry does.
 With no items, the stage asks for the pair alone, even when the request names a worker.
 The gateway checks the pair against the route's rules.
@@ -789,8 +790,8 @@ It polls no worker's load, so `GET /loads` and its alias `GET /get_loads` answer
 Its `/readiness` is not ready before the follower has taken the controller's first list whole.
 From then readiness is the registry's answer, also while the controller is away.
 Under a pushed spec that follows the count of gateways it also waits for its controller's first count ([Under a controller](admission.md#under-a-controller)).
-A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does.
-The task on the registry's events submits the load, from the row's labels or the gateway's own tokenizer path.
+A gRPC worker of the list gets each advertised model's tokenizer as a mesh peer's worker does.
+The task on the registry's events submits each load from the row's labels, the gateway's own paths, or that model's ID.
 The gateway opens no cache-event stream to such a worker: a registration's steps open one, and the list does not.
 Under `cache_aware` the engine then reads only the prefixes this gateway sent it.
 
@@ -813,8 +814,9 @@ A followed HTTP worker is dialed with a client of the gateway's settings, as a w
 For its followed workers the gateway makes a second client cache, of those settings and with no client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`): each object that dials over HTTP takes its client there.
 One thing of that client is not built: the gateway presents no client certificate to a followed worker and gives it no key, since it did not write the list.
 Under `--upstream-http2` a followed worker on a clear-text URL is dialed over HTTP/2 where its record states that it answered HTTP/2.
-The controller's own registration probes for the version where the worker's address states `http://`, and the list tells it (`WorkerRow.http_version`).
-The gateway probes none, and a record that states no HTTP/2 is dialed over HTTP/1.1: a control call's, and one found by an address with no scheme.
+The controller's own registration probes for the version on every clear-text address, and the list tells it (`WorkerRow.http_version`).
+The gateway probes none and dials as the record states.
+A control call's record states no HTTP/2, since `WorkerSpec` carries no version, so it is dialed over HTTP/1.1.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then `Asked::place`).
 It stands in two halves around the wait, because a `PlaceRequest` is not `Send`: the gateway states its request once for each half.
@@ -836,7 +838,7 @@ Each item's encoder is read against the gateway's own word of its encoders the s
 Where that word or the classes of its prefills are of another length than their list, a request with items is not asked.
 The gateway's own engine declines it, as with no controller.
 An answer to one whose lists turned so across the wait is given up, whatever it says.
-No frame of an encode request states the number a request names its worker by: the gateway's own engine decides such a request.
+An encode request's frame states the number its request names its worker by, as a pair's frame does.
 The gateway reads why no answer came, ahead of the second half (`Asked::unavailable`): the link's own record of the cause.
 No series counts by it yet.
 Why an answer that picked was given up is said beside the second half's answer, to a host that asks (`Asked::place_saying`): its deadline passed, or no target of it held.

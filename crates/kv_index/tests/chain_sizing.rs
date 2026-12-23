@@ -1,8 +1,10 @@
 //! Slab, arena, and [`ChainBlockMap`] sizing invariants of [`ChainIndex`]: single-word coverage
 //! chunks for up to 64 workers, forwarding-table slot reuse across splits, power-of-two and
 //! double-headroom growth of partial-holder tables, exact 3/4-load batch capacity, hash-pair size
-//! classes, in-place append bounds, fit-span recycling, exact `arena_free_bytes` accounting, and
-//! suffix partial-table sizing.
+//! classes, in-place append bounds, fit-span recycling, exact `arena_free_bytes` and
+//! `arena_chunk_bytes` accounting, `partial_entries` tracking, and suffix partial-table sizing.
+
+use std::collections::BTreeMap;
 
 use kv_index::{
     compute_content_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndex,
@@ -14,6 +16,8 @@ const PARTIAL_HEADER_WORDS: usize = 2;
 const ARRAY_HEADER_WORDS: usize = 1;
 const TABLE_HEADER_WORDS: usize = 2;
 const WORD_BYTES: usize = size_of::<u64>();
+const ARENA_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+const HALF_CHUNK_BLOCKS: usize = 1 << 18;
 
 fn chain_blocks(stream: u32, len: usize) -> Vec<StoredBlock> {
     let contents: Vec<ContentHash> = (0..len)
@@ -590,4 +594,135 @@ fn mid_run_split_sizes_suffix_partial_table_with_exact_double_headroom() {
             assert_eq!(scores.get(&w), Some(&6));
         }
     }
+}
+
+fn synthetic_run(base_id: u64, len: usize) -> Vec<StoredBlock> {
+    (0..len)
+        .map(|offset| {
+            let id = base_id + offset as u64;
+            StoredBlock {
+                seq_hash: SequenceHash(id),
+                content_hash: ContentHash(id),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn arena_chunk_bytes_starts_at_zero_and_steps_by_whole_chunks() {
+    let index = ChainIndex::new();
+    assert_eq!(index.stats().arena_chunk_bytes, 0);
+
+    let worker = index.intern_worker("w0").expect("worker id");
+    let mut map = ChainBlockMap::default();
+    let single = chain_blocks(1, 1);
+    index
+        .apply_stored(worker, &single, None, &mut map)
+        .expect("single block store");
+    assert_eq!(index.stats().arena_chunk_bytes, ARENA_CHUNK_BYTES);
+
+    index.apply_cleared(worker, &mut map);
+    assert!(index.is_empty());
+    assert_eq!(index.stats().arena_chunk_bytes, ARENA_CHUNK_BYTES);
+
+    // Two runs of 2^18 blocks need at least 8 MiB combined for content and sequence hashes,
+    // crossing into a second retained chunk while the first run still fits in chunk 0.
+    let first_large = synthetic_run(1_000_000, HALF_CHUNK_BLOCKS);
+    index
+        .apply_stored(worker, &first_large, None, &mut map)
+        .expect("first large run");
+    assert_eq!(index.stats().arena_chunk_bytes, ARENA_CHUNK_BYTES);
+
+    let second_large = synthetic_run(2_000_000, HALF_CHUNK_BLOCKS);
+    index
+        .apply_stored(worker, &second_large, None, &mut map)
+        .expect("second large run");
+    assert_eq!(index.stats().arena_chunk_bytes, 2 * ARENA_CHUNK_BYTES);
+
+    index.apply_cleared(worker, &mut map);
+    assert!(index.is_empty());
+    assert_eq!(index.stats().arena_chunk_bytes, 2 * ARENA_CHUNK_BYTES);
+}
+
+#[test]
+fn partial_entries_tracks_strict_prefix_holders_across_extension_and_removal() {
+    let index = ChainIndex::new();
+    let empty = index.stats();
+    assert_eq!(empty.partial_entries, 0);
+    assert_eq!(empty.max_partials, 0);
+
+    let w0 = index.intern_worker("w0").expect("worker 0");
+    let w1 = index.intern_worker("w1").expect("worker 1");
+    let w2 = index.intern_worker("w2").expect("worker 2");
+    let (mut m0, mut m1, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+
+    let run_a = chain_blocks(10, 4);
+    let run_a_contents = query_hashes(&run_a);
+    index
+        .apply_stored(w0, &run_a, None, &mut m0)
+        .expect("full run store");
+    assert_eq!(index.stats().partial_entries, 0);
+    assert_eq!(index.stats().max_partials, 0);
+
+    index
+        .apply_stored(w1, &run_a[..2], None, &mut m1)
+        .expect("strict prefix store");
+    let one_partial = index.stats();
+    assert_eq!(one_partial.partial_entries, 1);
+    assert_eq!(one_partial.max_partials, 1);
+    assert_eq!(
+        BTreeMap::from_iter(index.find_matches(&run_a_contents, false).scores),
+        BTreeMap::from([(w0, 4), (w1, 2)])
+    );
+
+    index
+        .apply_stored(w1, &run_a[2..], Some(run_a[1].seq_hash), &mut m1)
+        .expect("prefix extended to full run");
+    let after_extend = index.stats();
+    assert_eq!(after_extend.partial_entries, 0);
+    assert_eq!(after_extend.max_partials, 0);
+    assert_eq!(
+        BTreeMap::from_iter(index.find_matches(&run_a_contents, false).scores),
+        BTreeMap::from([(w0, 4), (w1, 4)])
+    );
+
+    index
+        .apply_stored(w2, &run_a[..2], None, &mut m2)
+        .expect("second worker partial store");
+    assert_eq!(index.stats().partial_entries, 1);
+    assert_eq!(index.stats().max_partials, 1);
+
+    let removed: Vec<_> = run_a[..2].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(w2, &removed, &mut m2);
+    let after_remove = index.stats();
+    assert_eq!(after_remove.partial_entries, 0);
+    assert_eq!(after_remove.max_partials, 0);
+    assert_eq!(
+        BTreeMap::from_iter(index.find_matches(&run_a_contents, false).scores),
+        BTreeMap::from([(w0, 4), (w1, 4)])
+    );
+
+    let run_b = chain_blocks(11, 4);
+    index
+        .apply_stored(w0, &run_b, None, &mut m0)
+        .expect("second full run store");
+    index
+        .apply_stored(w2, &run_a[..2], None, &mut m2)
+        .expect("partial on first run");
+    assert_eq!(index.stats().max_partials, 1);
+    index
+        .apply_stored(w2, &run_b[..2], None, &mut m2)
+        .expect("partial on second run");
+    let across_runs = index.stats();
+    assert_eq!(across_runs.partial_entries, 2);
+    assert_eq!(across_runs.max_partials, 1);
+
+    index.apply_cleared(w2, &mut m2);
+    let after_clear = index.stats();
+    assert_eq!(after_clear.partial_entries, 0);
+    assert_eq!(after_clear.max_partials, 0);
 }

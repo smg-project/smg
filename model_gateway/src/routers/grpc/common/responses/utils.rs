@@ -454,6 +454,8 @@ impl NotStored {
     }
 }
 
+pub(crate) const PREVIOUS_RESPONSE_NOT_FOUND_CODE: &str = "previous_response_not_found";
+
 /// A chain ending in a record its client asked not to store, or with no record the `tenant` may
 /// see, answers `previous_response_not_found`.
 pub(crate) async fn previous_response_chain(
@@ -465,7 +467,7 @@ pub(crate) async fn previous_response_chain(
     match storage.get_response_chain_for(&prev_id, tenant).await {
         Ok(chain) if !chain.responses.is_empty() => Ok(chain.responses),
         Ok(_) | Err(ResponseStorageError::ResponseNotFound(_)) => Err(error::not_found(
-            "previous_response_not_found",
+            PREVIOUS_RESPONSE_NOT_FOUND_CODE,
             format!("Previous response with id '{prev_id_str}' not found."),
         )),
         Err(e) => {
