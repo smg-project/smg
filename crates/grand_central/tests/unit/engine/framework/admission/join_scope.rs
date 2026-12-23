@@ -63,6 +63,7 @@ thread_local! {
     static POOL_LIST_PROBES: Cell<usize> = const { Cell::new(0) };
     static STAGED_REVAL_PROBES: Cell<usize> = const { Cell::new(0) };
     static UNWIND_KNOWN_PROBES: Cell<usize> = const { Cell::new(0) };
+    static PARKED_LIVE_PROBES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(in crate::engine::framework::admission) fn count_provenance_probe() {
@@ -153,6 +154,16 @@ fn unwind_known_probes(f: impl FnOnce()) -> usize {
     UNWIND_KNOWN_PROBES.with(|count| count.set(0));
     f();
     UNWIND_KNOWN_PROBES.with(Cell::get)
+}
+
+pub(in crate::engine::framework::admission) fn count_parked_live_probe() {
+    PARKED_LIVE_PROBES.with(|count| count.set(count.get() + 1));
+}
+
+fn parked_live_probes(f: impl FnOnce()) -> usize {
+    PARKED_LIVE_PROBES.with(|count| count.set(0));
+    f();
+    PARKED_LIVE_PROBES.with(Cell::get)
 }
 
 struct HeldOfHookGuard;
@@ -8332,4 +8343,551 @@ fn recursive_unwind_cleanup_coalesces_shared_worker_and_queues_admissions_linear
     assert!(lims[CHAIN - 1].open());
     assert_kept_invariants(&admitted);
     drop((kept_lists, list_d_live, list_p0, list_p0_new));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn restored_survivor_restate_unwind_stays_pending_in_retry() {
+    for (queued, expect_over) in [(1, false), (6, true)] {
+        for mode in 0..3_u8 {
+            let registry = Arc::new(WorkerRegistry::new());
+            let cur1 = ready_worker("http://surv-unwind-p1:8000", MODEL);
+            let cur2 = ready_worker("http://surv-unwind-p2:8000", MODEL);
+            let del1 = ready_worker("http://surv-unwind-p1:8000", MODEL);
+            let del2 = ready_worker("http://surv-unwind-p2:8000", MODEL);
+            let other = ready_worker("http://surv-unwind-p3:8000", MODEL);
+            for w in [&cur1, &cur2, &other] {
+                assert!(registry.register(Arc::clone(w)).is_some());
+            }
+            let monitor = Arc::new(WorkerMonitor::with_sink(
+                registry,
+                Arc::new(IncrementalSink),
+                60,
+                false,
+                false,
+            ));
+            let clock = DecisionClock::new();
+            let t0 = Instant::now();
+            monitor.apply_pushed_load(&cur1, 0, &QueuedSample(queued), t0);
+            monitor.apply_pushed_load(&cur2, 0, &QueuedSample(queued), t0);
+            monitor.apply_pushed_load(&other, 0, &QueuedSample(1), t0);
+            monitor.flush_pushed_for_test();
+            let s0 = monitor.load_snapshot();
+
+            let mut admitted = Admitted::new(1);
+            admitted.admit(
+                "pool",
+                (i32::MIN, -1),
+                vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+                COUNT_ONLY,
+                [0],
+            );
+            let lim = admitted.load_limits(0, MODEL).expect("pool");
+            let (id1, id2, id3) = (worker_id(&*cur1), worker_id(&*cur2), worker_id(&*other));
+
+            let l_cur: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&cur1), Arc::clone(&cur2)]);
+            let l_other: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&other)]);
+            admitted.staffed(&lim, 0, (&l_cur, &[id1, id2], None), Some(&s0), &clock, t0);
+            admitted.staffed(&lim, 0, (&l_other, &[id3], None), Some(&s0), &clock, t0);
+            admitted.reported(&s0, &clock, t0);
+            let l_del: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&del1), Arc::clone(&del2)]);
+            admitted.staffed(&lim, 0, (&l_del, &[id1, id2], None), None, &clock, t0);
+            drop(l_del);
+
+            // Joining an empty list lands the one-shot restate panic directly on the first survivor.
+            let l_empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+            let failed = catch_unwind(AssertUnwindSafe(|| {
+                look::at_the_look(|| panic_any("simulated restate panic on restored survivor"));
+                admitted.staffed(&lim, 0, (&l_empty, &[], None), Some(&s0), &clock, t0);
+            }));
+            look::at_the_look(|| {});
+            assert!(failed.is_err());
+            assert_kept_invariants(&admitted);
+
+            let t1 = t0 + Duration::from_millis(10);
+            match mode {
+                0 => {
+                    admitted.staffed(&lim, 0, (&l_empty, &[], None), Some(&s0), &clock, t1);
+                    admitted.refresh(&clock, t1);
+                }
+                1 => {
+                    admitted.refresh(&clock, t1);
+                    monitor.apply_pushed_load(&other, 0, &QueuedSample(2), t1);
+                    monitor.flush_pushed_for_test();
+                    let s1 = monitor.load_snapshot();
+                    admitted.reported(&s1, &clock, t1);
+                }
+                _ => {
+                    let _ = admitted.swept(&clock, t0 + Duration::from_secs(1));
+                }
+            }
+
+            for id in [id1, id2] {
+                assert_eq!(
+                    admitted
+                        .verdicts(&lim, Some(-100))
+                        .overloaded(Role::Single, (id, 0)),
+                    Some(expect_over),
+                    "restored survivor {id:?} must finish pending restate after unwind \
+                     (queued={queued}, mode={mode})"
+                );
+            }
+            let mut counted_workers = 0_u32;
+            admitted.uses(|u| counted_workers += u.workers);
+            assert_eq!(
+                counted_workers, 3,
+                "both restored survivors and other must be stated after recovery \
+                 (queued={queued}, mode={mode})"
+            );
+            assert_kept_invariants(&admitted);
+            drop((l_cur, l_other, l_empty));
+        }
+    }
+}
+
+#[tokio::test]
+async fn withdrawn_report_on_fresh_join_retains_pending_restate_across_unwind() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let builder = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL));
+    let worker: Arc<dyn Worker> = Arc::new(builder.dp_config(1, 2).build());
+    let registry = Arc::new(WorkerRegistry::new());
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let readers = Arc::new(LoadReaders::Aware);
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        readers,
+        3600,
+        false,
+        false,
+    ));
+    let now = Instant::now();
+    let mut over_report = one_rank_load_reqs_only(6, 0.0, 0.0);
+    over_report.loads[0].dp_rank = 1;
+    over_report.sampled_at = Some(now);
+    let s_over = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker.url().to_owned(), over_report)],
+        |_| Some(Arc::clone(&worker)),
+    );
+    let over_pub = s_over
+        .update_for(&worker)
+        .expect("overload sample")
+        .publication();
+
+    let mut feed = monitor.subscribe();
+    monitor.start_event_loop();
+    let s_withdrawn = loop {
+        let snap = feed.borrow().clone();
+        if matches!(snap.update_for(&worker), Some(LoadUpdate::Withdrawn(p)) if p > over_pub) {
+            break snap;
+        }
+        tokio::time::timeout(Duration::from_secs(5), feed.changed())
+            .await
+            .expect("poll answer within timeout")
+            .expect("feed open");
+    };
+    monitor.stop().await;
+    server.abort_all();
+
+    let id = worker_id(&*worker);
+    for replay in [true, false] {
+        let mut admitted = Admitted::new(1);
+        admitted.admit(
+            "pool",
+            (i32::MIN, -1),
+            vec![load_limit(&[(QUEUED, 1.0)], 5.0, None)],
+            COUNT_ONLY,
+            [0],
+        );
+        let lim = admitted.load_limits(0, MODEL).expect("pool");
+        let clock = DecisionClock::new();
+        let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        admitted.staffed(&lim, 0, (&list1, &[id], None), Some(&s_over), &clock, now);
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Single, (id, 1)),
+            Some(true)
+        );
+        assert_eq!(admitted.valid_through.load(Relaxed), u64::MAX);
+
+        let list2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            look::at_the_look(|| panic_any("simulated restate panic on join withdrawal"));
+            admitted.staffed(
+                &lim,
+                0,
+                (&list2, &[id], None),
+                Some(&s_withdrawn),
+                &clock,
+                now,
+            );
+        }));
+        look::at_the_look(|| {});
+        assert!(failed.is_err());
+        assert_kept_invariants(&admitted);
+
+        if replay {
+            admitted.reported(&s_withdrawn, &clock, now);
+        } else {
+            let _ = admitted.swept(&clock, now + Duration::from_secs(1));
+        }
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Single, (id, 1)),
+            Some(false),
+            "join withdrawal must stay pending across restate unwind and clear overload veto (replay={replay})"
+        );
+        assert_kept_invariants(&admitted);
+        drop((list1, list2));
+    }
+}
+
+#[test]
+fn reconcile_keys_parks_expired_publication_member_for_reactivation() {
+    for shared in [true, false] {
+        let mut admitted = Admitted::new(2);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let rule_a = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        let rule_b = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        admitted.admit("batch-a", (i32::MIN, -1), vec![rule_a], enforce, [0]);
+        admitted.admit("batch-b", (i32::MIN, -1), vec![rule_b], enforce, [1]);
+        let limits_a = admitted.load_limits(0, MODEL).expect("batch-a");
+        let limits_b = admitted.load_limits(1, "model-b").expect("batch-b");
+        let (clock, now) = (DecisionClock::new(), Instant::now());
+
+        let worker = ready_worker("http://reconcile-park-p0:8000", MODEL);
+        let p_id = worker_id(&*worker);
+        let p_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let pub_a1 = Arc::new(());
+        let pub_b1 = shared.then(|| Arc::new(()));
+        admitted.staffed_published(
+            &limits_a,
+            0,
+            (&p_list, Some(&pub_a1), &[p_id], None, 0),
+            None,
+            &clock,
+            now,
+        );
+        if let Some(pub_b1) = &pub_b1 {
+            admitted.staffed_published(
+                &limits_b,
+                0,
+                (&p_list, Some(pub_b1), &[p_id], None, 0),
+                None,
+                &clock,
+                now,
+            );
+        }
+        let since_a = admitted.member_of(&limits_a, 0, (p_id, 0)).expect("a");
+        let part = Part {
+            tokens: 1,
+            uncached: 0,
+            output: 0,
+        };
+        let picked = Target {
+            id: p_id,
+            ..Target::default()
+        };
+        assert!(admitted.record(BookedKey::Seed(1), &limits_a, part, FIRST, &picked));
+        assert_eq!(since_a.load.on.read().0, 1);
+
+        // Drop A's publication token while p_list stays alive, then let B join a fresh list on K.
+        drop(pub_a1);
+        let p_list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let pub_b2 = Arc::new(());
+        admitted.staffed_published(
+            &limits_b,
+            0,
+            (&p_list_b, Some(&pub_b2), &[p_id], None, 0),
+            None,
+            &clock,
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(since_a.memberships((p_id, 0)), 0);
+        assert!(admitted.member_of(&limits_a, 0, (p_id, 0)).is_none());
+
+        // Republish A's same worker slice with a fresh token; A must reactivate since_a with on == 1.
+        let pub_a2 = Arc::new(());
+        admitted.staffed_published(
+            &limits_a,
+            0,
+            (&p_list, Some(&pub_a2), &[p_id], None, 0),
+            None,
+            &clock,
+            now + Duration::from_secs(2),
+        );
+        let rejoined_a = admitted
+            .member_of(&limits_a, 0, (p_id, 0))
+            .expect("a rejoined");
+        assert!(
+            Arc::ptr_eq(&rejoined_a, &since_a),
+            "reconcile_keys retirement must park A's Since for reactivation (shared={shared})"
+        );
+        assert_eq!(
+            rejoined_a.load.on.read().0,
+            1,
+            "reactivated Since must preserve A's outstanding booking (shared={shared})"
+        );
+        assert!(
+            !limits_a.book(part, FIRST),
+            "reactivated booking must block a second request past sent.requests <= 1 (shared={shared})"
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&limits_a, Some(-100))
+                .overloaded(Role::Single, (p_id, 0)),
+            Some(true)
+        );
+        assert_kept_invariants(&admitted);
+        drop((pub_b1, pub_b2, pub_a2, p_list_b, p_list));
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn decode_rejoin_with_idle_report_and_prefill_expiry_unwind_cannot_book_pd_turn() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let prefill1 = ready_worker("http://pd-exp-unwind-p1:8000", MODEL);
+    let prefill2 = ready_worker("http://pd-exp-unwind-p2:8000", MODEL);
+    let decode = ready_worker("http://pd-exp-unwind-d:8000", MODEL);
+    for w in [&prefill1, &prefill2, &decode] {
+        assert!(registry.register(Arc::clone(w)).is_some());
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    monitor.apply_pushed_load(&prefill1, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&prefill2, 0, &QueuedSample(1), t0);
+    monitor.apply_pushed_load(&decode, 0, &QueuedSample(6), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+
+    let held = SignalColumn::new("held", "tokens", 0, u32::try_from(MAX_AGE.as_millis()).ok());
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&held));
+    let prefill_rule = LoadLimitRule {
+        role: "prefill",
+        index: 0,
+        pool: 0,
+        signals: [(held, 1.0)].into_iter().collect(),
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 5.0, Some(&tally))
+    };
+    let decode_rule = LoadLimitRule {
+        role: "decode",
+        index: 1,
+        pool: 1,
+        ..load_limit(
+            &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+            5.0,
+            Some(&tally),
+        )
+    };
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    admitted.admit(
+        "pd",
+        (i32::MIN, -1),
+        vec![prefill_rule, decode_rule],
+        enforce,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("pd");
+    let (id_p1, id_p2, id_d) = (
+        worker_id(&*prefill1),
+        worker_id(&*prefill2),
+        worker_id(&*decode),
+    );
+
+    let list_p: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill1), Arc::clone(&prefill2)]);
+    let list_d1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+    admitted.staffed(
+        &lim,
+        0,
+        (&list_p, &[id_p1, id_p2], None),
+        Some(&s0),
+        &clock,
+        t0,
+    );
+    admitted.staffed(&lim, 1, (&list_d1, &[id_d], None), Some(&s0), &clock, t0);
+    admitted.reported(&s0, &clock, t0);
+    lim.waits(true);
+
+    let t_past = t0 + MAX_AGE + Duration::from_millis(10);
+    monitor.apply_pushed_load(&decode, 0, &QueuedSample(1), t_past);
+    monitor.flush_pushed_for_test();
+    let s_decode_idle = monitor.load_snapshot();
+
+    let list_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+    let failed = catch_unwind(AssertUnwindSafe(|| {
+        // First look restates decode (reopening decode); second look panics on the first expired prefill.
+        look::at_the_look(|| {
+            look::at_the_look(|| panic_any("simulated prefill expiry restate panic"));
+        });
+        admitted.staffed(
+            &lim,
+            1,
+            (&list_d2, &[id_d], None),
+            Some(&s_decode_idle),
+            &clock,
+            t_past,
+        );
+    }));
+    look::at_the_look(|| {});
+    assert!(failed.is_err());
+
+    let part = Part {
+        tokens: 0,
+        uncached: 0,
+        output: 0,
+    };
+    assert!(
+        !lim.open(),
+        "PD latch must close after prefill expiry unwind uncounts expired capacity"
+    );
+    assert!(
+        !lim.book(part, FIRST | DECODES),
+        "decode rejoin wake must not book a PD turn against expired prefill capacity after expiry unwind"
+    );
+    for id_p in [id_p1, id_p2] {
+        assert_eq!(
+            admitted
+                .verdicts(&lim, Some(-100))
+                .overloaded(Role::Prefill, (id_p, 0)),
+            Some(true),
+            "every expired prefill worker {id_p:?} must be uncounted before signaling any wake"
+        );
+    }
+    assert_kept_invariants(&admitted);
+
+    let t_next = t_past + Duration::from_millis(10);
+    monitor.apply_pushed_load(&decode, 0, &QueuedSample(0), t_next);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    admitted.reported(&s1, &clock, t_next);
+    assert!(!lim.book(part, FIRST | DECODES));
+    assert_kept_invariants(&admitted);
+    drop((list_p, list_d1, list_d2));
+}
+
+#[test]
+fn unrelated_joins_do_not_scan_parked_workers() {
+    const N: usize = 64;
+    let mut admitted = Admitted::new(2);
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule_a = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let rule_b = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    admitted.admit("adm-a", (i32::MIN, -1), vec![rule_a], COUNT_ONLY, [0]);
+    admitted.admit("adm-b", (i32::MIN, -1), vec![rule_b], COUNT_ONLY, [1]);
+    let lim_a = admitted.load_limits(0, MODEL).expect("adm-a");
+    let lim_b = admitted.load_limits(1, "model-b").expect("adm-b");
+    let (clock, now) = (DecisionClock::new(), Instant::now());
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+
+    let mut lists_a = Vec::with_capacity(N);
+    let mut ids_a = Vec::with_capacity(N);
+    let mut tokens_a = Vec::with_capacity(N);
+    let mut sinces_a = Vec::with_capacity(N);
+    for i in 0..N {
+        let w = ready_worker(&format!("http://park-scan-a-{i}:8000"), MODEL);
+        let id = worker_id(&*w);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([w]);
+        let tok = Arc::new(());
+        admitted.staffed_published(
+            &lim_a,
+            0,
+            (&list, Some(&tok), &[id], None, 0),
+            None,
+            &clock,
+            now,
+        );
+        let since = admitted.member_of(&lim_a, 0, (id, 0)).expect("a member");
+        let picked = Target {
+            id,
+            ..Target::default()
+        };
+        assert!(admitted.record(BookedKey::Seed(i as u64 + 1), &lim_a, part, FIRST, &picked));
+        lists_a.push(list);
+        ids_a.push(id);
+        tokens_a.push(tok);
+        sinces_a.push(since);
+    }
+    drop(tokens_a);
+    let _ = admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(admitted.kept.lock().parked.len(), N);
+
+    let mut lists_b = Vec::with_capacity(N);
+    let probes = parked_live_probes(|| {
+        for i in 0..N {
+            let w = ready_worker(&format!("http://park-scan-b-{i}:8000"), "model-b");
+            let id = worker_id(&*w);
+            let list: Arc<[Arc<dyn Worker>]> = Arc::from([w]);
+            admitted.staffed(
+                &lim_b,
+                0,
+                (&list, &[id], None),
+                None,
+                &clock,
+                now + Duration::from_secs(2),
+            );
+            lists_b.push(list);
+        }
+    });
+    assert_eq!(
+        probes, 0,
+        "unrelated joins must not scan kept.parked (got {probes} ParkedSince::live probes)"
+    );
+
+    // Republishing one parked list resumes it and removes its key without scanning the rest.
+    let tok_a0 = Arc::new(());
+    let resume_probes = parked_live_probes(|| {
+        admitted.staffed_published(
+            &lim_a,
+            0,
+            (&lists_a[0], Some(&tok_a0), &[ids_a[0]], None, 0),
+            None,
+            &clock,
+            now + Duration::from_secs(3),
+        );
+    });
+    assert_eq!(resume_probes, 0);
+    assert_eq!(admitted.kept.lock().parked.len(), N - 1);
+    let resumed = admitted
+        .member_of(&lim_a, 0, (ids_a[0], 0))
+        .expect("resumed");
+    assert!(Arc::ptr_eq(&resumed, &sinces_a[0]));
+    assert_eq!(resumed.load.on.read().0, 1);
+
+    // Dropping the remaining parked slices leaves dead entries for sweep to reclaim.
+    let first_list = lists_a.swap_remove(0);
+    drop(lists_a);
+    let _ = admitted.swept(&clock, now + Duration::from_secs(4));
+    assert!(
+        admitted.kept.lock().parked.is_empty(),
+        "sweep must reclaim dead parked entries"
+    );
+    assert_kept_invariants(&admitted);
+    drop((tok_a0, first_list, lists_b, sinces_a));
 }

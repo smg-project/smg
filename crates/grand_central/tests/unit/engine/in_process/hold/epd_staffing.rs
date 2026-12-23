@@ -475,7 +475,7 @@ async fn text_only_epd_registers_encoders_on_queue_full_and_skips_on_rate_limit(
 
     drop(db_pop);
 
-    let ea2 = PublishedList::new(Arc::from([Arc::clone(&ea)]));
+    let ea2 = PublishedList::new(Arc::from([Arc::clone(&ea), Arc::clone(&eb)]));
     let req_a_full = request(
         -100,
         0,
@@ -1470,6 +1470,17 @@ async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep
                 WorkerLists::Encode(epd_lists(&p_list1, &d_list1, &e_list1, &classes2)),
             ))
             .expect("registers initial lists");
+        let rep = make_worker(urls[panicker], WorkerType::Prefill);
+        let p_rep = PublishedList::new(Arc::from([Arc::clone(&rep), Arc::clone(&prefills[other])]));
+        let _rep = engine
+            .place(&request(
+                0,
+                0,
+                None,
+                WorkerLists::Encode(epd_lists(&p_rep, &d_list1, &e_list1, &classes2)),
+            ))
+            .expect("registers replacement list");
+        drop(p_rep);
         let Err(Unplaced::Held(ticket)) = engine.place(&request(
             -100,
             0,
@@ -1489,6 +1500,7 @@ async fn routing_state_panic_on_other_worker_during_fresh_epd_join_counts_upkeep
         let p_list2 = PublishedList::new(Arc::from([Arc::clone(&prefills[other])]));
         let d_list2 = PublishedList::new(Arc::from([Arc::clone(&d0)]));
         let e_list2 = PublishedList::new(Arc::from([Arc::clone(&e0)]));
+        tokio::time::advance(Duration::from_millis(1)).await;
         let idle = if other == 0 { snap(0, 9) } else { snap(9, 0) };
         let asks = EncodeAsks {
             model: MODEL,
@@ -3217,7 +3229,6 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
         let da = make_worker("http://url-retain-da:8000", WorkerType::Decode);
         let ea = make_worker(ea_url, WorkerType::Regular);
         let pb = make_worker(pb_url, WorkerType::Prefill);
-        let db = make_worker("http://url-retain-db:8000", WorkerType::Decode);
         let eb = make_worker(eb_url, WorkerType::Regular);
 
         let snap = |pa_queued: i32| {
@@ -3268,10 +3279,15 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
             () = tokio::task::yield_now() => {}
         }
 
+        tokio::time::advance(Duration::from_millis(1)).await;
         let idle = snap(0);
         let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
-        let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
+        let db_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
         let eb_list = PublishedList::new(Arc::from([Arc::clone(&eb)]));
+        pa_mask.store(PANIC_ROUTING_STATE, SeqCst);
+        engine.sweep(Instant::now());
+        let faults_before_join = engine.upkeep_faults();
+        assert_eq!(faults_before_join, 1, "seeding pa into retry faults once");
         let asks_b = EncodeAsks {
             model: "model-b",
             priority: 0,
@@ -3296,7 +3312,11 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
             later_b,
             now_b,
         ));
-        assert_eq!(engine.upkeep_faults(), 1, "one upkeep fault on join");
+        assert_eq!(
+            engine.upkeep_faults(),
+            faults_before_join + 1,
+            "one upkeep fault on join"
+        );
         assert_eq!(engine.faults(), 0, "no decision fault on join");
         assert!(pool_asked(engine, &pb_list, 0));
         assert!(pool_asked(engine, &db_list, 1));
@@ -3324,7 +3344,7 @@ async fn transient_url_panic_on_fresh_pair_retains_idle_request_snapshot_for_swe
         }
         assert_eq!(
             engine.upkeep_faults(),
-            2,
+            faults_before_join + 2,
             "one fault on join and one on panicking sweep (has_older_latest={has_older_latest})"
         );
         engine.give_up(ticket_a, ReleaseReason::ClientGone);
@@ -3367,7 +3387,6 @@ async fn two_failed_joins_keep_newer_publication_over_later_timestamp() {
         let da = make_worker("http://pub-order-da:8000", WorkerType::Decode);
         let ea = make_worker(ea_url, WorkerType::Regular);
         let pb = make_worker(pb_url, WorkerType::Prefill);
-        let db = make_worker("http://pub-order-db:8000", WorkerType::Decode);
         let eb = make_worker(eb_url, WorkerType::Regular);
 
         let snap_at = |pa_queued: i32, pa_at: Instant, pa_src: &Arc<dyn Worker>| {
@@ -3420,10 +3439,12 @@ async fn two_failed_joins_keep_newer_publication_over_later_timestamp() {
         let turn_a = engine.turn(ticket_a);
         tokio::pin!(turn_a);
 
+        pa_mask.store(PANIC_ROUTING_STATE, SeqCst);
+        engine.sweep(t0 + Duration::from_millis(55));
         pa_mask.store(PANIC_URL, SeqCst);
         for (idx, loads) in [idle_older, second_snap].into_iter().enumerate() {
             let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
-            let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
+            let db_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
             let eb_list = PublishedList::new(Arc::from([Arc::clone(&eb)]));
             let asks_b = EncodeAsks {
                 model: "model-b",
@@ -3515,7 +3536,6 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
     let da = make_worker("http://clear-retain-da:8000", WorkerType::Decode);
     let ea = make_worker(ea_url, WorkerType::Regular);
     let pb = make_worker(pb_url, WorkerType::Prefill);
-    let db = make_worker("http://clear-retain-db:8000", WorkerType::Decode);
     let eb = make_worker(eb_url, WorkerType::Regular);
 
     let snap = |pa_queued: i32| {
@@ -3556,11 +3576,16 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
     let turn_a = engine.turn(ticket_a);
     tokio::pin!(turn_a);
 
+    tokio::time::advance(Duration::from_millis(1)).await;
     let idle = snap(0);
     let idle_weak = Arc::downgrade(&idle);
     let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
-    let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
+    let db_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
     let eb_list = PublishedList::new(Arc::from([Arc::clone(&eb)]));
+    pa_mask.store(PANIC_ROUTING_STATE, SeqCst);
+    engine.sweep(Instant::now());
+    let faults_before_join = engine.upkeep_faults();
+    assert_eq!(faults_before_join, 1, "seeding pa into retry faults once");
     let asks_b = EncodeAsks {
         model: "model-b",
         priority: 0,
@@ -3595,7 +3620,7 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
         0,
         "consumed retry snapshot must be cleared once Held::read succeeds even if routing_state() panics"
     );
-    assert_eq!(engine.upkeep_faults(), 2);
+    assert_eq!(engine.upkeep_faults(), faults_before_join + 2);
     tokio::select! {
         biased;
         turn = &mut turn_a => panic!("ticket must not wake while routing_state() panics: {turn:?}"),

@@ -2657,6 +2657,8 @@ struct ParkedSince {
 
 impl ParkedSince {
     fn live(&self) -> bool {
+        #[cfg(test)]
+        tests::join_scope::count_parked_live_probe();
         self.list.strong_count() != 0
             && self.worker.strong_count() != 0
             && self
@@ -3184,6 +3186,23 @@ fn retire_empty(kept: &mut Kept, k: Key, def: &mut Vec<Arc<dyn Worker>>) {
     }
 }
 
+fn park_member(
+    parked: &mut ParkedMap,
+    k: Key,
+    worker: &Arc<dyn Worker>,
+    m: &Member,
+    list: &WeakWorkers,
+) {
+    parked.insert(
+        (m.load_limits.number(), m.pool, k, list_addr(list.as_ptr())),
+        ParkedSince {
+            list: Weak::clone(list),
+            worker: Arc::downgrade(worker),
+            since: Arc::downgrade(&m.since),
+        },
+    );
+}
+
 fn park_leaving(
     parked: &mut ParkedMap,
     expired_lists: &FxHashMap<(u64, usize, Key), Vec<WeakWorkers>>,
@@ -3197,14 +3216,23 @@ fn park_leaving(
     let number = m.load_limits.number();
     if let Some(lists) = expired_lists.get(&(number, m.pool, k)) {
         for list in lists {
-            parked.insert(
-                (number, m.pool, k, list_addr(list.as_ptr())),
-                ParkedSince {
-                    list: Weak::clone(list),
-                    worker: Arc::downgrade(worker),
-                    since: Arc::downgrade(&m.since),
-                },
-            );
+            park_member(parked, k, worker, m, list);
+        }
+    }
+}
+
+fn park_expired_refs(
+    parked: &mut ParkedMap,
+    expired: &FxHashMap<(usize, usize), Vec<WeakWorkers>>,
+    pair: (usize, usize),
+    (k, worker, m): (Key, &Arc<dyn Worker>, &Member),
+) {
+    if expired.is_empty() {
+        return;
+    }
+    if let Some(lists) = expired.get(&pair) {
+        for list in lists {
+            park_member(parked, k, worker, m, list);
         }
     }
 }
@@ -3247,6 +3275,17 @@ fn retire_all_members(scope: &mut PruneScope<'_>, k: Key, to_restaff: &mut Pairs
     let Some(h) = scope.kept.workers.get_mut(&k) else {
         return;
     };
+    let mut expired: FxHashMap<(usize, usize), Vec<WeakWorkers>> = FxHashMap::default();
+    if let Some(es) = scope.kept.key_lists.get(&k) {
+        for e in es.iter() {
+            if !e.3.is_live() && e.3.workers.strong_count() != 0 {
+                expired
+                    .entry((e.0, e.1))
+                    .or_default()
+                    .push(Weak::clone(&e.3.workers));
+            }
+        }
+    }
     let left = std::mem::take(&mut h.of);
     scope.kept.retry.sync_left(k, h, &left);
     for m in left {
@@ -3264,6 +3303,12 @@ fn retire_all_members(scope: &mut PruneScope<'_>, k: Key, to_restaff: &mut Pairs
             &m,
         );
         if let Some(&ki) = scope.kept.known_by_number.get(&m.load_limits.number()) {
+            park_expired_refs(
+                &mut scope.kept.parked,
+                &expired,
+                (ki, m.pool),
+                (k, &h.worker, &m),
+            );
             scope.kept.pending_latches.insert(ki);
             to_restaff.insert((ki, m.pool));
             scope.dead_pools.insert((ki, m.pool));
@@ -3389,6 +3434,7 @@ fn revalidate_staged(scope: &mut PruneScope<'_>, follow_up: &mut Vec<Key>) -> bo
 
 fn reconcile_staged_memberships(scope: &mut PruneScope<'_>) -> bool {
     let mut live_pairs = FxHashSet::default();
+    let mut expired: FxHashMap<(usize, usize), Vec<WeakWorkers>> = FxHashMap::default();
     let mut to_restaff = Pairs::None;
     let mut any_stale = false;
     let order = std::mem::take(&mut scope.staged_order);
@@ -3415,9 +3461,18 @@ fn reconcile_staged_memberships(scope: &mut PruneScope<'_>) -> bool {
             })
             .flatten();
         live_pairs.clear();
+        if !expired.is_empty() {
+            expired.clear();
+        }
         let mut single_live = false;
         for e in es.iter() {
             if scope.batch.dead_ids.contains(&e.2) || !e.3.is_live() {
+                if !e.3.is_live() && e.3.workers.strong_count() != 0 {
+                    expired
+                        .entry((e.0, e.1))
+                        .or_default()
+                        .push(Weak::clone(&e.3.workers));
+                }
                 continue;
             }
             if use_set {
@@ -3453,6 +3508,12 @@ fn reconcile_staged_memberships(scope: &mut PruneScope<'_>) -> bool {
                     &m,
                 );
                 if let Some(&a) = by.get(&m.load_limits.number()) {
+                    park_expired_refs(
+                        &mut scope.kept.parked,
+                        &expired,
+                        (a, m.pool),
+                        (k, &h.worker, &m),
+                    );
                     scope.kept.pending_latches.insert(a);
                     to_restaff.insert((a, m.pool));
                     scope.dead_pools.insert((a, m.pool));
@@ -3484,6 +3545,7 @@ fn reconcile_staged_memberships(scope: &mut PruneScope<'_>) -> bool {
 
 fn reconcile_keys(scope: &mut PruneScope<'_>, keys: &[Key], follow_up: &mut Vec<Key>) {
     let mut live_pairs = FxHashSet::default();
+    let mut expired: FxHashMap<(usize, usize), Vec<WeakWorkers>> = FxHashMap::default();
     let mut to_restaff = Pairs::None;
     let mut to_stage = Vec::new();
     for &k in keys {
@@ -3523,9 +3585,18 @@ fn reconcile_keys(scope: &mut PruneScope<'_>, keys: &[Key], follow_up: &mut Vec<
             })
             .flatten();
         live_pairs.clear();
+        if !expired.is_empty() {
+            expired.clear();
+        }
         let (mut named, mut first_ref, mut single_live) = (false, None, false);
         for (idx, e) in es.iter_rev_from(es.len()) {
             if scope.batch.dead_ids.contains(&e.2) || !e.3.is_live() {
+                if !e.3.is_live() && e.3.workers.strong_count() != 0 {
+                    expired
+                        .entry((e.0, e.1))
+                        .or_default()
+                        .push(Weak::clone(&e.3.workers));
+                }
                 continue;
             }
             if !retired && e.4.as_ptr().cast::<()>() == obj {
@@ -3561,6 +3632,16 @@ fn reconcile_keys(scope: &mut PruneScope<'_>, keys: &[Key], follow_up: &mut Vec<
                 })
         });
         let none = matches!(cand, Some(None));
+        if none {
+            if let Some((_, eki, ep, _, l, _)) = first_ref {
+                if !l.is_live() && l.workers.strong_count() != 0 {
+                    expired
+                        .entry((eki, ep))
+                        .or_default()
+                        .push(Weak::clone(&l.workers));
+                }
+            }
+        }
         let is_live = |m: &Member| {
             !none
                 && by.get(&m.load_limits.number()).is_some_and(|&a| {
@@ -3589,6 +3670,12 @@ fn reconcile_keys(scope: &mut PruneScope<'_>, keys: &[Key], follow_up: &mut Vec<
                     &m,
                 );
                 if let Some(&a) = by.get(&m.load_limits.number()) {
+                    park_expired_refs(
+                        &mut scope.kept.parked,
+                        &expired,
+                        (a, m.pool),
+                        (k, &h.worker, &m),
+                    );
                     scope.kept.pending_latches.insert(a);
                     to_restaff.insert((a, m.pool));
                 }
@@ -4010,6 +4097,17 @@ fn flush_departed_on_unwind(
                     if batch.pool_set.contains((eki, ep)) {
                         live_in_pruned.insert((eki, ep));
                     }
+                } else if !batch.dead_ids.contains(&lid)
+                    && !l.is_live()
+                    && l.workers.strong_count() != 0
+                    && batch.pool_set.contains((eki, ep))
+                {
+                    let number = kept.known[eki].load_limits.number();
+                    batch
+                        .expired_lists
+                        .entry((number, ep, k))
+                        .or_default()
+                        .push(Weak::clone(&l.workers));
                 }
             }
             if let Some(wit) = witness {
@@ -4080,6 +4178,17 @@ fn flush_departed_on_unwind(
                     if batch.pool_set.contains((eki, ep)) {
                         live_in_pruned.insert((eki, ep));
                     }
+                } else if !batch.dead_ids.contains(&lid)
+                    && !l.is_live()
+                    && l.workers.strong_count() != 0
+                    && batch.pool_set.contains((eki, ep))
+                {
+                    let number = kept.known[eki].load_limits.number();
+                    batch
+                        .expired_lists
+                        .entry((number, ep, k))
+                        .or_default()
+                        .push(Weak::clone(&l.workers));
                 }
             }
             apply_leaving_entry(
@@ -5585,13 +5694,12 @@ impl Admitted {
                                     } else {
                                         defer.sink().payloads.push(panic);
                                     }
-                                    if h.valid_through == 0 {
-                                        let restore =
-                                            if old_valid == 0 { u64::MAX } else { old_valid };
-                                        h.valid_through = restore;
-                                        update_expiry(&mut kept.expiries, key, 0, restore);
-                                        track_deadline(&mut kept.live_deadlines, 0, restore);
-                                    }
+                                    let cur = h.valid_through;
+                                    h.valid_through = old_valid;
+                                    let parked = park_due(h, now_micros);
+                                    update_expiry(&mut kept.expiries, key, cur, parked);
+                                    track_deadline(&mut kept.live_deadlines, cur, parked);
+                                    kept.retry.retain(key, h, given);
                                     kept.pending_latches.extend(h.of.iter().filter_map(by_num));
                                     continue;
                                 }
@@ -5600,6 +5708,9 @@ impl Admitted {
                             reopened_pass |= woke;
                             kept.pending_latches.extend(h.of.iter().filter_map(by_num));
                         }
+                    }
+                    for key in cleared {
+                        kept.retry.remove(key, kept.workers.get(&key));
                     }
                     let mut through = kept.live_deadlines.keys().next().map_or(u64::MAX, |&a| a);
                     let waits =
@@ -5615,17 +5726,14 @@ impl Admitted {
                             &mut kept.live_deadlines,
                             &mut kept.retry,
                         );
-                        let step = || self.restate_expired(w, e, l, r, now_micros, defer.sink());
-                        match catch_unwind(AssertUnwindSafe(step)) {
-                            Ok(woke) => reopened_pass |= woke,
-                            Err(panic) => {
-                                if restate_panic.is_none() {
-                                    restate_panic = Some(panic);
-                                } else {
-                                    defer.sink().payloads.push(panic);
-                                }
-                            }
-                        }
+                        reopened_pass |= self.restate_expired(
+                            w,
+                            (e, l),
+                            r,
+                            now_micros,
+                            defer.sink(),
+                            Some(&mut restate_panic),
+                        );
                         self.latched(&mut kept.known);
                         kept.pending_latches.clear();
                         through = kept.live_deadlines.keys().next().map_or(u64::MAX, |&a| a);
@@ -5645,12 +5753,6 @@ impl Admitted {
                         }
                     }
                     self.valid_through.store(through, Release);
-                    for key in cleared {
-                        kept.retry.remove(key, kept.workers.get(&key));
-                    }
-                    if !kept.parked.is_empty() {
-                        kept.parked.retain(|_, entry| entry.live());
-                    }
                     if restate_panic.is_none() {
                         for pool in 0..POOLS {
                             if joined & (1 << pool) != 0 {
@@ -6272,21 +6374,21 @@ impl Admitted {
             }
             reopened |= self.restate_expired(
                 workers,
-                expiries,
-                live_deadlines,
+                (expiries, live_deadlines),
                 retry,
                 now_micros,
                 payloads,
+                None,
             );
             next_live_expiry(workers, expiries)
         } else if !whole && !refresh && published.is_none() {
             reopened |= self.restate_expired(
                 workers,
-                expiries,
-                live_deadlines,
+                (expiries, live_deadlines),
                 retry,
                 now_micros,
                 payloads,
+                None,
             );
             next_live_expiry(workers, expiries)
         } else {
@@ -6358,11 +6460,11 @@ impl Admitted {
     fn restate_expired(
         &self,
         workers: &mut FxHashMap<Key, Held>,
-        expiries: &mut BTreeSet<(u64, Key)>,
-        live_deadlines: &mut BTreeMap<u64, u32>,
+        (expiries, live_deadlines): Deadlines<'_>,
         retry: &mut Retry,
         now_micros: u64,
         payloads: &mut DeferredPayloads,
+        mut panic_out: Option<&mut Option<Box<dyn Any + Send>>>,
     ) -> bool {
         struct KeepZero<'a>(&'a mut BTreeSet<(u64, Key)>, Vec<Key>);
         impl Drop for KeepZero<'_> {
@@ -6377,9 +6479,34 @@ impl Admitted {
             }
             if let Some(held) = workers.get_mut(&key) {
                 let old = held.valid_through;
-                let Some((until, woke)) =
-                    held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
-                else {
+                let refreshed = match panic_out.as_deref_mut() {
+                    Some(slot) => {
+                        let step = || {
+                            held.refresh_until(
+                                key,
+                                now_micros,
+                                &self.columns,
+                                (false, false),
+                                payloads,
+                            )
+                        };
+                        match catch_unwind(AssertUnwindSafe(step)) {
+                            Ok(res) => res,
+                            Err(panic) => {
+                                if slot.is_none() {
+                                    *slot = Some(panic);
+                                } else {
+                                    payloads.payloads.push(panic);
+                                }
+                                None
+                            }
+                        }
+                    }
+                    None => {
+                        held.refresh_until(key, now_micros, &self.columns, (false, false), payloads)
+                    }
+                };
+                let Some((until, woke)) = refreshed else {
                     zeros.0.pop_first();
                     let parked = park_due(held, now_micros);
                     track_deadline(live_deadlines, old, parked);
