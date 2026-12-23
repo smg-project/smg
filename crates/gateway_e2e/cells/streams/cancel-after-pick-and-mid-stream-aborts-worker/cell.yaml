@@ -1,0 +1,75 @@
+shows: Client disconnects after worker pick before the first byte and mid-stream both release the gateway's active booking, record 499, and deliver an abort to the worker.
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Phase 1: disconnect after worker pick while worker is stalled before the first byte.
+  - fault: { worker: a, stall_ms: 60000, count: 1 }
+  - send:
+      as: pre-byte
+      open: true
+      cancel: { after_ms: 400 }
+      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "499" }
+        is: 1
+  - until:
+      metric:
+        name: smg_worker_requests_active
+        labels: { worker: "${a}" }
+        is: 0
+      within_ms: 2000
+  - until:
+      aborts: { worker: a, count: 1 }
+      within_ms: 2000
+  # Phase 2: disconnect mid-stream after 4 events.
+  - send:
+      as: mid-stream
+      open: true
+      cancel: { after_events: 4 }
+      body: { model: mock-model, max_tokens: 40, stream: true, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "499" }
+        is: 2
+  - until:
+      metric:
+        name: smg_worker_requests_active
+        labels: { worker: "${a}" }
+        is: 0
+  - until:
+      aborts: { worker: a, count: 2 }
+  # Phase 3: healthy follow-up stream completes cleanly with no extra abort.
+  - send:
+      as: healthy
+      body: { model: mock-model, max_tokens: 2, stream: true, stream_options: { include_usage: true }, messages: [{ role: user, content: hello }] }
+  - until:
+      aborts: { worker: a, count: 2 }
+
+expect:
+  - answers:
+      of: healthy
+      status: 200
+      worker: { a: 1 }
+      attempts: 1
+      headers:
+        content-type: "text/event-stream"
+      stream:
+        events: { min: 3 }
+        usage: true
+        done: true
+        error: false
+  - received: { a: 3 }
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "499" }
+      is: 2
+  - metric:
+      name: smg_worker_requests_active
+      labels: { worker: "${a}" }
+      is: 0

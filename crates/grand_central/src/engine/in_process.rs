@@ -70,6 +70,8 @@ use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, runtime::Ro
 pub use self::document::SpecHandle;
 #[cfg(test)]
 use self::handed::Handed;
+#[cfg(all(test, feature = "controller"))]
+pub(crate) use self::loaded::take_made_of_calls;
 pub(crate) use self::loaded::Loaded;
 #[cfg(feature = "controller")]
 pub(crate) use self::place::target as named_worker;
@@ -834,25 +836,37 @@ impl InProcess {
         self.word_caught(tell);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn wake_owed_caught(&self, document: &InForce, key: Option<(WorkerId, u16)>) {
+        self.word_caught(|| self.wake_owed_on(document, key));
+    }
+
+    #[inline(always)]
+    fn tell_and_wake(&self, document: &InForce, key: Option<(WorkerId, u16)>, tell: impl FnOnce()) {
+        if self
+            .word_caught(|| {
+                tell();
+                if document.admits {
+                    self.wake_owed_on(document, key);
+                }
+            })
+            .is_none()
+            && document.admits
+        {
+            self.wake_owed_caught(document, key);
+        }
+    }
+
     /// `send` must keep the `ends` it is given for [`Self::sent_ended`]. Zero means no end.
     pub(crate) fn sent(&self, send: impl FnOnce(u32) -> RankSend) -> bool {
         let document = self.in_force();
         let sent = send(document.ends_unleased);
-        let mut reads_in_flight = false;
-        if self
-            .word_caught(|| {
-                let key = sent.counted().0;
-                lease_events::sent_of_host(document.spec.engine(), sent);
-                reads_in_flight = self.reads_in_flight.load(Ordering::Acquire);
-                if reads_in_flight {
-                    self.wake_owed_on(&document, Some(key));
-                }
-            })
-            .is_none()
-        {
-            return self.reads_in_flight.load(Ordering::Acquire);
-        }
-        reads_in_flight
+        let key = sent.counted().0;
+        self.tell_and_wake(&document, Some(key), || {
+            lease_events::sent_of_host(document.spec.engine(), sent);
+        });
+        self.reads_in_flight.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -867,7 +881,7 @@ impl InProcess {
         if unleased {
             self.word_caught(|| lease_events::sent_ended_of_host(document.spec.engine(), sent));
         }
-        let mut wake = unleased;
+        let mut wake = unleased && document.admits;
         if self.reads_in_flight.load(Ordering::Acquire) {
             if let Some(admitted) = document
                 .spec
@@ -880,7 +894,7 @@ impl InProcess {
             }
         }
         if wake {
-            self.word_caught(|| self.wake_owed_on(&document, Some((worker, rank))));
+            self.wake_owed_caught(&document, Some((worker, rank)));
         }
     }
 
@@ -1052,7 +1066,7 @@ impl InProcess {
     #[inline(always)]
     fn wake_released(&self, document: &InForce, held: &HeldDecision<'_>, said: Said) {
         self.rejudge_released_in_flight(document, held, said);
-        self.wake_owed_on(document, Self::releasing_key(held));
+        self.wake_owed_on_in_word(document, Self::releasing_key(held));
     }
 
     #[cold]

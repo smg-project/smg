@@ -1053,6 +1053,37 @@ impl InProcess {
             .then_some((held.target.id, held.target.dp_rank))
     }
 
+    /// [`Self::wake_owed_on`] for a word no `word_caught` encloses, such as a guard's drop: a
+    /// waker's panic counts toward [`Self::unheard`] instead of unwinding.
+    #[cfg(test)]
+    #[inline(always)]
+    pub(super) fn wake_owed_in_word(&self, document: &InForce) {
+        self.wake_owed_on_in_word(document, None);
+    }
+
+    #[inline(always)]
+    pub(super) fn wake_owed_on_in_word(&self, document: &InForce, key: Option<(WorkerId, u16)>) {
+        let admitted = document.spec.engine().admitted();
+        if admitted.is_some_and(|admitted| admitted.takes_owed()) {
+            self.woken_on_caught(document, key);
+        }
+        if admitted.is_some() && document.applied != self.applied.load(Acquire) {
+            self.wake_in_force_caught();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn woken_on_caught(&self, document: &InForce, key: Option<(WorkerId, u16)>) {
+        self.word_caught(|| self.woken_on(document, key));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wake_in_force_caught(&self) {
+        self.word_caught(|| self.wake_in_force());
+    }
+
     #[cold]
     #[inline(never)]
     fn wake_in_force(&self) {
@@ -1072,7 +1103,7 @@ impl InProcess {
             }
         };
         if self.rejudge_released_in_flight(document, held, said) || frees {
-            self.wake_owed_on(document, Self::releasing_key(held));
+            self.wake_owed_on_in_word(document, Self::releasing_key(held));
         }
     }
 
