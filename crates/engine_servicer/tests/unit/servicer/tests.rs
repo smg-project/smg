@@ -1,4 +1,7 @@
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicUsize, mpsc};
+
+use smg_grpc_client::common_proto::EngineLoad;
+use tokio::sync::watch;
 
 use super::*;
 use crate::{metrics::Identity, record_error};
@@ -162,10 +165,7 @@ impl RankLoads for TestState {
     fn rank_load_with_status(
         &self,
         _dp_rank: Option<i32>,
-    ) -> Option<(
-        smg_grpc_client::common_proto::EngineLoad,
-        crate::load_report::Sample,
-    )> {
+    ) -> Option<(EngineLoad, crate::load_report::Sample)> {
         None
     }
 
@@ -238,14 +238,43 @@ fn the_start_hands_the_connect_the_configurations_inputs_once_bound() {
         .expect("the server stops");
 }
 
+fn shared_with_relay(relay: Option<Arc<KvEventRelay>>) -> Shared {
+    let metrics = ServicerMetrics::new(
+        &Identity {
+            model: "m".to_string(),
+            wire: "test",
+            ranks: 1,
+            max_model_len: 8,
+            matches_string_stops: false,
+            processes_media: false,
+            reports_cache_hits: false,
+        },
+        false,
+    )
+    .expect("metrics without a listener");
+    Shared::new(relay, metrics, None, None)
+}
+
 #[test]
 fn store_kv_relay_replaces_previous_and_rejects_already_bound_relay() {
+    use crate::kv_events::LoadSample;
+
     struct StubLoadSource;
     impl LoadSource for StubLoadSource {
-        fn load(&self, _dp_rank: Option<i32>) -> Option<smg_grpc_client::common_proto::EngineLoad> {
+        fn load(&self, _dp_rank: Option<i32>) -> Option<EngineLoad> {
             None
         }
     }
+
+    let unmeasured = LoadSample::unmeasured(EngineLoad {
+        running_requests: 2,
+        dp_rank_count: Some(3),
+        ..Default::default()
+    });
+    assert_eq!(unmeasured.record.dp_rank_count, Some(0));
+    assert_eq!(unmeasured.record.running_requests, 2);
+    assert!(unmeasured.sampled_at.is_none());
+    assert!(unmeasured.measured_at.is_none());
 
     let state = shared();
     let cfg = || crate::kv_events::RelayConfig::for_publisher("ipc:///tmp/unused", None, "kv", 1);
@@ -297,58 +326,55 @@ fn store_kv_relay_replaces_previous_and_rejects_already_bound_relay() {
     assert!(other_shared.kv_relay().is_none());
 }
 
+struct CountingLoadSource {
+    loads: Arc<AtomicUsize>,
+    progress: Arc<AtomicUsize>,
+    closed: watch::Sender<bool>,
+}
+
+impl LoadSource for CountingLoadSource {
+    fn load(&self, _dp_rank: Option<i32>) -> Option<EngineLoad> {
+        self.loads.fetch_add(1, Ordering::AcqRel);
+        Some(EngineLoad {
+            running_requests: 3,
+            ..Default::default()
+        })
+    }
+
+    fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
+        Some(self.closed.subscribe())
+    }
+
+    fn note_engine_progress(&self) {
+        self.progress.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+fn kv_test_frame(seq: u64) -> zeromq::ZmqMessage {
+    let events = vec![serde_json::json!({
+        "type": "BlockStored",
+        "block_hashes": [i64::try_from(seq + 1).expect("hash")],
+        "parent_block_hash": null,
+        "token_ids": [1u32, 2, 3, 4],
+        "block_size": 4,
+        "lora_id": null,
+        "medium": "GPU",
+        "lora_name": null,
+        "group_idx": 0,
+        "kv_cache_spec_kind": "full_attention",
+    })];
+    let body =
+        rmp_serde::to_vec_named(&serde_json::json!([1_700_000_000.0, events, 0])).expect("encode");
+    let mut msg = zeromq::ZmqMessage::from(b"kv".to_vec());
+    msg.push_back(seq.to_be_bytes().to_vec().into());
+    msg.push_back(body.into());
+    msg
+}
+
 #[tokio::test]
 async fn store_kv_relay_revokes_replaced_relay_load_source_and_progress() {
-    use std::sync::atomic::AtomicUsize;
-
-    use serde_json::json;
-    use smg_grpc_client::common_proto::{EngineLoad, SubscribeKvEventsRequest};
-    use tokio::sync::watch;
-    use zeromq::{prelude::*, PubSocket, ZmqMessage};
-
-    struct CountingLoadSource {
-        loads: Arc<AtomicUsize>,
-        progress: Arc<AtomicUsize>,
-        closed: watch::Sender<bool>,
-    }
-
-    impl LoadSource for CountingLoadSource {
-        fn load(&self, _dp_rank: Option<i32>) -> Option<EngineLoad> {
-            self.loads.fetch_add(1, Ordering::AcqRel);
-            Some(EngineLoad {
-                running_requests: 3,
-                ..Default::default()
-            })
-        }
-
-        fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
-            Some(self.closed.subscribe())
-        }
-
-        fn note_engine_progress(&self) {
-            self.progress.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    let kv_frame = |seq: u64| {
-        let events = vec![json!({
-            "type": "BlockStored",
-            "block_hashes": [i64::try_from(seq + 1).expect("hash")],
-            "parent_block_hash": null,
-            "token_ids": [1u32, 2, 3, 4],
-            "block_size": 4,
-            "lora_id": null,
-            "medium": "GPU",
-            "lora_name": null,
-            "group_idx": 0,
-            "kv_cache_spec_kind": "full_attention",
-        })];
-        let body = rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, 0])).expect("encode");
-        let mut msg = ZmqMessage::from(b"kv".to_vec());
-        msg.push_back(seq.to_be_bytes().to_vec().into());
-        msg.push_back(body.into());
-        msg
-    };
+    use smg_grpc_client::common_proto::SubscribeKvEventsRequest;
+    use zeromq::{prelude::*, PubSocket};
 
     let dir = tempfile::tempdir().expect("tempdir");
     let old_endpoint = format!("ipc://{}", dir.path().join("old.ipc").display());
@@ -399,7 +425,7 @@ async fn store_kv_relay_revokes_replaced_relay_load_source_and_progress() {
         let mut attempt = 0u32;
         while old_relay.counts().relayed < 1 {
             if attempt.is_multiple_of(64) {
-                old_pub.send(kv_frame(0)).await.expect("publish seq 0");
+                old_pub.send(kv_test_frame(0)).await.expect("publish seq 0");
             }
             attempt = attempt.wrapping_add(1);
             tokio::task::yield_now().await;
@@ -442,7 +468,7 @@ async fn store_kv_relay_revokes_replaced_relay_load_source_and_progress() {
     assert!(old_relay.load_for_test(None).is_none());
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        old_pub.send(kv_frame(1)).await.expect("publish seq 1");
+        old_pub.send(kv_test_frame(1)).await.expect("publish seq 1");
         while old_relay.counts().relayed < 2 {
             tokio::task::yield_now().await;
         }
@@ -493,85 +519,140 @@ async fn store_kv_relay_revokes_replaced_relay_load_source_and_progress() {
 }
 
 #[tokio::test]
-async fn tcp_incoming_sets_nodelay_on_accepted_connections() {
-    let listener = TcpListener::bind("127.0.0.1:0")
+async fn disable_kv_relay_revokes_outgoing_relay_load_source_and_blocks_rebind() {
+    use smg_grpc_client::common_proto::SubscribeKvEventsRequest;
+    use zeromq::{prelude::*, PubSocket};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let endpoint = format!("ipc://{}", dir.path().join("boot.ipc").display());
+    let mut pub_socket = PubSocket::new();
+    tokio::time::timeout(Duration::from_secs(5), pub_socket.bind(&endpoint))
         .await
-        .expect("bind loopback");
-    let addr = listener.local_addr().expect("local addr");
-    let mut incoming = std::pin::pin!(tcp_incoming(listener));
-    let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), incoming.next());
-    let _client = client.expect("connect");
-    let stream = accepted
-        .expect("stream yielded")
-        .expect("accepted connection");
-    assert!(stream.nodelay().expect("read TCP_NODELAY"));
-}
+        .expect("bind timeout")
+        .expect("bind boot pub");
 
-#[tokio::test]
-async fn grpc_server_builder_advertises_16_mib_stream_window() {
-    use smg_grpc_client::h2;
-    use tokio::sync::{mpsc, oneshot};
-    use tokio_stream::wrappers::UnboundedReceiverStream;
-    use tonic::codegen::http;
+    let boot_relay = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+        &endpoint, None, "kv", 1,
+    ));
+    let loads = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(AtomicUsize::new(0));
+    let (closed_tx, _) = watch::channel(false);
+    let state = shared_with_relay(Some(Arc::clone(&boot_relay)));
+    state.set_kv_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::clone(&loads),
+        progress: Arc::clone(&progress),
+        closed: closed_tx.clone(),
+    }));
+    boot_relay.start();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !boot_relay.subscribed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("boot relay subscribed");
 
-    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    incoming_tx
-        .send(Ok::<_, std::io::Error>(server_io))
-        .expect("send io");
-    let health = HealthReporter::new(&[""], Arc::new(|| true));
-    #[expect(clippy::disallowed_methods, reason = "awaited at the end of the test")]
-    let server = tokio::spawn(
-        grpc_server_builder()
-            .add_service(HealthServer::new(health))
-            .serve_with_incoming_shutdown(UnboundedReceiverStream::new(incoming_rx), async move {
-                let _ = shutdown_rx.await;
-            }),
+    let mut sub = boot_relay
+        .subscribe(SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            ..Default::default()
+        })
+        .expect("subscribe boot relay");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut attempt = 0u32;
+        while boot_relay.counts().relayed < 1 {
+            if attempt.is_multiple_of(64) {
+                pub_socket
+                    .send(kv_test_frame(0))
+                    .await
+                    .expect("publish seq 0");
+            }
+            attempt = attempt.wrapping_add(1);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("seq 0 relayed");
+    let first = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("first batch timeout")
+        .expect("first batch item")
+        .expect("first batch ok");
+    assert_eq!(first.sequence_number, 0);
+    assert!(first.load.is_some());
+    assert_eq!(
+        boot_relay
+            .load_for_test(None)
+            .expect("load before disable")
+            .running_requests,
+        3
     );
+    assert!(progress.load(Ordering::Acquire) >= 1);
+    assert!(loads.load(Ordering::Acquire) >= 1);
 
-    let (send, conn) = h2::client::Builder::new()
-        .max_send_buffer_size(16_777_216)
-        .handshake::<_, bytes::Bytes>(client_io)
+    state.disable_kv_relay();
+    assert!(state.kv_relay().is_none());
+    assert!(state.kv_relay_subscribed());
+    assert!(boot_relay.load_for_test(None).is_none());
+
+    let progress_before = progress.load(Ordering::Acquire);
+    let loads_before = loads.load(Ordering::Acquire);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        pub_socket
+            .send(kv_test_frame(1))
+            .await
+            .expect("publish seq 1");
+        while boot_relay.counts().relayed < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("seq 1 relayed");
+    let second = tokio::time::timeout(Duration::from_secs(5), sub.next())
         .await
-        .expect("h2 handshake");
-    #[expect(clippy::disallowed_methods, reason = "aborted on client drop")]
-    let driver = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let mut ready = send.clone().ready().await.expect("h2 ready");
-    let probe = http::Request::builder()
-        .method(http::Method::POST)
-        .uri("http://inproc.test/probe")
-        .header("content-type", "application/grpc")
-        .body(())
-        .expect("probe request");
-    let (resp, _) = ready.send_request(probe, true).expect("send probe");
-    let _ = resp.await.expect("probe response");
+        .expect("second batch timeout")
+        .expect("second batch item")
+        .expect("second batch ok");
+    assert_eq!(second.sequence_number, 1);
+    assert!(second.load.is_none());
+    assert_eq!(progress.load(Ordering::Acquire), progress_before);
+    assert_eq!(loads.load(Ordering::Acquire), loads_before);
 
-    let mut ready = send.clone().ready().await.expect("h2 ready");
-    let check = http::Request::builder()
-        .method(http::Method::POST)
-        .uri("http://inproc.test/grpc.health.v1.Health/Check")
-        .header("content-type", "application/grpc")
-        .body(())
-        .expect("window request");
-    let (resp, mut body) = ready.send_request(check, false).expect("send check");
-    body.reserve_capacity(16_777_216);
-    let granted = std::future::poll_fn(|cx| body.poll_capacity(cx))
-        .await
-        .expect("stream open")
-        .expect("capacity");
-    assert_eq!(granted, 16_777_216);
+    closed_tx.send_replace(true);
+    assert!(boot_relay
+        .subscribe(SubscribeKvEventsRequest {
+            start_sequence_number: 0,
+            load_records_before_first_batch: false,
+            ..Default::default()
+        })
+        .is_ok());
 
-    drop(resp);
-    drop(body);
-    drop(send);
-    driver.abort();
-    let _ = driver.await;
-    drop(incoming_tx);
-    let _ = shutdown_tx.send(());
-    server.await.expect("server join").expect("clean exit");
+    let unbound_boot = KvEventRelay::new(crate::kv_events::RelayConfig::for_publisher(
+        "ipc:///tmp/unused",
+        None,
+        "kv",
+        1,
+    ));
+    let unbound_state = shared_with_relay(Some(Arc::clone(&unbound_boot)));
+    unbound_state.disable_kv_relay();
+    assert!(unbound_state.kv_relay().is_none());
+
+    let other = shared();
+    other.set_kv_load_source(Arc::new(CountingLoadSource {
+        loads: Arc::new(AtomicUsize::new(0)),
+        progress: Arc::new(AtomicUsize::new(0)),
+        closed: watch::channel(false).0,
+    }));
+    assert!(matches!(
+        other.store_kv_relay(Arc::clone(&boot_relay)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        other.store_kv_relay(Arc::clone(&unbound_boot)),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+    assert!(other.kv_relay().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -596,6 +677,16 @@ async fn await_handshake_release_waits_for_endpoint_removal_up_to_bound() {
     std::fs::write(&path, b"").expect("recreate persistent file");
     let started = tokio::time::Instant::now();
     assert!(!await_handshake_release(&path_str, Duration::from_millis(20)).await);
-    assert!(started.elapsed() >= Duration::from_millis(20));
+    assert_eq!(started.elapsed(), Duration::from_millis(20));
+
+    let started = tokio::time::Instant::now();
+    let released = tokio::time::timeout(
+        Duration::from_secs(1),
+        await_handshake_release(&path_str, Duration::from_millis(15)),
+    )
+    .await
+    .expect("must return once deadline passes");
+    assert!(!released);
+    assert!(started.elapsed() >= Duration::from_millis(15));
     assert!(std::fs::metadata(&path).is_ok());
 }

@@ -142,10 +142,8 @@ impl Drop for ActiveMediaTask {
     }
 }
 
-#[cfg(any(test, feature = "test-util"))]
 pub(super) struct MediaTasksWatch(watch::Receiver<usize>);
 
-#[cfg(any(test, feature = "test-util"))]
 impl MediaTasksWatch {
     pub(super) async fn wait_idle(&mut self) {
         let _ = self.0.wait_for(|&active| active == 0).await;
@@ -170,14 +168,12 @@ impl MediaGate {
         }
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     pub(super) fn cancel(&self) {
         self.cancelled
             .send_if_modified(|c| !std::mem::replace(c, true));
         self.inflight.close();
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     pub(super) fn tasks_watch(&self) -> MediaTasksWatch {
         MediaTasksWatch(self.active.subscribe())
     }

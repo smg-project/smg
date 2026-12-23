@@ -7796,73 +7796,87 @@ async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() 
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
+struct BlockingMediaGuard(Arc<AtomicBool>);
+
+impl Drop for BlockingMediaGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct BlockingMediaProcessor {
+    started: Arc<tokio::sync::Notify>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl MediaProcessor for BlockingMediaProcessor {
+    fn name(&self) -> &str {
+        "blocking"
+    }
+
+    fn schemes(&self) -> String {
+        "https".to_string()
+    }
+
+    fn source(&self) -> &str {
+        "test"
+    }
+
+    fn max_inflight(&self) -> usize {
+        1
+    }
+
+    fn modalities(&self) -> &'static [&'static str] {
+        PIXEL_MODALITIES
+    }
+
+    fn applies_item_hints(&self) -> bool {
+        false
+    }
+
+    fn probe(&self) -> BoxFuture<bool> {
+        Box::pin(async { true })
+    }
+
+    fn process(&self, _request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
+        let started = Arc::clone(&self.started);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            let _guard = BlockingMediaGuard(dropped);
+            started.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+fn media_state(processor: Arc<dyn MediaProcessor>) -> Arc<State> {
+    let model = model_info();
+    let metrics = ServicerMetrics::new(
+        &Identity {
+            model: model.served_model_name.clone(),
+            wire: WIRE,
+            ranks: 1,
+            max_model_len: model.max_context_length,
+            matches_string_stops: true,
+            processes_media: true,
+            reports_cache_hits: true,
+        },
+        false,
+    )
+    .expect("metrics");
+    Arc::new(State {
+        model,
+        shared: Shared::new(None, metrics, None, None),
+        tokenizer: TokenizerSlot::new(),
+        media: Some(MediaGate::new(processor)),
+    })
+}
+
 #[tokio::test]
 async fn media_gate_cancel_and_drop_cancel_in_flight_tasks() {
-    struct DropGuard(Arc<AtomicBool>);
-    impl Drop for DropGuard {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    struct BlockingProcessor {
-        started: Arc<tokio::sync::Notify>,
-        dropped: Arc<AtomicBool>,
-    }
-
-    impl MediaProcessor for BlockingProcessor {
-        fn name(&self) -> &str {
-            "blocking"
-        }
-
-        fn schemes(&self) -> String {
-            "https".to_string()
-        }
-
-        fn source(&self) -> &str {
-            "test"
-        }
-
-        fn max_inflight(&self) -> usize {
-            1
-        }
-
-        fn modalities(&self) -> &'static [&'static str] {
-            PIXEL_MODALITIES
-        }
-
-        fn applies_item_hints(&self) -> bool {
-            false
-        }
-
-        fn probe(&self) -> BoxFuture<bool> {
-            Box::pin(async { true })
-        }
-
-        fn process(&self, _request: MediaRequest) -> BoxFuture<Result<ProcessedMedia, MediaError>> {
-            let started = Arc::clone(&self.started);
-            let dropped = Arc::clone(&self.dropped);
-            Box::pin(async move {
-                let _guard = DropGuard(dropped);
-                started.notify_one();
-                std::future::pending().await
-            })
-        }
-    }
-
-    let make_state = |processor: Arc<dyn MediaProcessor>| {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let handshake = handshake_address(dir.path());
-        let mut cfg = config(dir.path(), &handshake, model_info());
-        cfg.media_processor = Some(processor);
-        let (state, _routes, _servicer) =
-            VllmServicerServer::build_parts(cfg, None).expect("build parts");
-        (dir, state)
-    };
-
     let started = Arc::new(tokio::sync::Notify::new());
     let dropped = Arc::new(AtomicBool::new(false));
-    let (_dir, state) = make_state(Arc::new(BlockingProcessor {
+    let state = media_state(Arc::new(BlockingMediaProcessor {
         started: Arc::clone(&started),
         dropped: Arc::clone(&dropped),
     }));
@@ -7894,7 +7908,7 @@ async fn media_gate_cancel_and_drop_cancel_in_flight_tasks() {
 
     let started2 = Arc::new(tokio::sync::Notify::new());
     let dropped2 = Arc::new(AtomicBool::new(false));
-    let (_dir2, state2) = make_state(Arc::new(BlockingProcessor {
+    let state2 = media_state(Arc::new(BlockingMediaProcessor {
         started: Arc::clone(&started2),
         dropped: Arc::clone(&dropped2),
     }));
@@ -7924,17 +7938,10 @@ async fn media_gate_second_request_does_not_wake_unrelated_cancel_watcher() {
         task::{Context, Poll},
     };
 
-    struct DropGuard(Arc<AtomicBool>);
-    impl Drop for DropGuard {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
     struct CountingPending {
         started: Option<Arc<tokio::sync::Notify>>,
         polls: Arc<AtomicUsize>,
-        _guard: DropGuard,
+        _guard: BlockingMediaGuard,
     }
 
     impl Future for CountingPending {
@@ -7989,7 +7996,7 @@ async fn media_gate_second_request_does_not_wake_unrelated_cancel_watcher() {
                 Box::pin(CountingPending {
                     started: Some(Arc::clone(&self.started)),
                     polls: Arc::clone(&self.polls),
-                    _guard: DropGuard(Arc::clone(&self.dropped)),
+                    _guard: BlockingMediaGuard(Arc::clone(&self.dropped)),
                 })
             } else {
                 Box::pin(async { Ok(processed_media()) })
@@ -8000,16 +8007,11 @@ async fn media_gate_second_request_does_not_wake_unrelated_cancel_watcher() {
     let started = Arc::new(tokio::sync::Notify::new());
     let polls = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicBool::new(false));
-    let dir = tempfile::tempdir().expect("tempdir");
-    let handshake = handshake_address(dir.path());
-    let mut cfg = config(dir.path(), &handshake, model_info());
-    cfg.media_processor = Some(Arc::new(SplitSignalProcessor {
+    let state = media_state(Arc::new(SplitSignalProcessor {
         started: Arc::clone(&started),
         polls: Arc::clone(&polls),
         dropped: Arc::clone(&dropped),
     }));
-    let (state, _routes, _servicer) =
-        VllmServicerServer::build_parts(cfg, None).expect("build parts");
     let gate = state.media.as_ref().expect("media gate");
     let mut tasks = gate.tasks_watch();
     let mut cancel_rx = gate.cancel_watch();
@@ -8104,12 +8106,7 @@ async fn media_gate_cancel_before_spawned_task_runs_never_invokes_processor() {
     }
 
     let invocations = Arc::new(AtomicUsize::new(0));
-    let dir = tempfile::tempdir().expect("tempdir");
-    let handshake = handshake_address(dir.path());
-    let mut cfg = config(dir.path(), &handshake, model_info());
-    cfg.media_processor = Some(Arc::new(CountingProcessor(Arc::clone(&invocations))));
-    let (state, _routes, _servicer) =
-        VllmServicerServer::build_parts(cfg, None).expect("build parts");
+    let state = media_state(Arc::new(CountingProcessor(Arc::clone(&invocations))));
     let gate = state.media.as_ref().expect("media gate");
     let mut watch = gate.tasks_watch();
 
@@ -8128,4 +8125,58 @@ async fn media_gate_cancel_before_spawned_task_runs_never_invokes_processor() {
     watch.wait_idle().bounded().await;
     assert_eq!(watch.active(), 0);
     assert_eq!(invocations.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn vllm_servicer_stop_and_drain_background_cancel_in_flight_media_tasks() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let state = media_state(Arc::new(BlockingMediaProcessor {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+    }));
+    let watch = state.media.as_ref().expect("media gate").tasks_watch();
+    let mut req = media_request("mc-drain-bg");
+    let call_state = Arc::clone(&state);
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let call = tokio::spawn(async move { media::process_media_refs(&call_state, &mut req).await });
+    started.notified().bounded().await;
+    assert_eq!(watch.active(), 1);
+
+    state.drain_background().bounded().await;
+    assert_eq!(watch.active(), 0);
+    assert!(dropped.load(Ordering::Acquire));
+    let err = call
+        .bounded()
+        .await
+        .expect("call join")
+        .expect_err("cancelled by drain_background");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(err.message().contains("shutting down"), "{err}");
+
+    let started2 = Arc::new(tokio::sync::Notify::new());
+    let dropped2 = Arc::new(AtomicBool::new(false));
+    let h = harness_with(
+        model_info(),
+        None,
+        Some(Arc::new(BlockingMediaProcessor {
+            started: Arc::clone(&started2),
+            dropped: Arc::clone(&dropped2),
+        })),
+    )
+    .await;
+    let mut client = h.client.clone();
+    #[expect(clippy::disallowed_methods, reason = "awaited below")]
+    let rpc = tokio::spawn(async move { client.generate(media_request("mc-stop")).await });
+    started2.notified().bounded().await;
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+    assert!(dropped2.load(Ordering::Acquire));
+    let err = rpc
+        .bounded()
+        .await
+        .expect("rpc join")
+        .expect_err("stop cancels media rpc");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert!(err.message().contains("shutting down"), "{err}");
 }

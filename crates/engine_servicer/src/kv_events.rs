@@ -1473,7 +1473,7 @@ impl LoadSourceSlot {
         let at = tokio::time::Instant::now();
         let ok = self.source.set((source, at)).is_ok();
         if ok {
-            let _ = self.installed.send(());
+            self.installed.send_replace(());
         }
         ok
     }
