@@ -48,24 +48,22 @@ struct Source {
     client: bool,
 }
 
-enum Found<'s, 'a> {
+enum Found<'a> {
     Rid,
-    Header(&'s str, &'a [u8]),
+    Header(&'a [u8]),
 }
 
 impl Source {
     /// A miss by parsed name is final. Retrying by text would look up an absent header twice.
     #[inline(always)]
-    fn find<'s, 'a>(&'s self, read: &impl SourceRead<'a>) -> Option<Found<'s, 'a>> {
+    fn find<'a>(&self, read: &impl SourceRead<'a>) -> Option<Found<'a>> {
         #[cfg(feature = "in-process")]
         if let Some(parsed) = &self.kept.parsed {
             debug_assert!(self.header.is_some(), "a kept form is a header's");
-            let value = read.by_parsed(parsed)?;
-            let name = self.header.as_deref().unwrap_or_default();
-            return Some(Found::Header(name, value));
+            return Some(Found::Header(read.by_parsed(parsed)?));
         }
         match self.header.as_deref() {
-            Some(name) => Some(Found::Header(name, read.by_name(name)?)),
+            Some(name) => Some(Found::Header(read.by_name(name)?)),
             None => Some(Found::Rid),
         }
     }
@@ -99,6 +97,7 @@ pub struct DerivedKeys<'a> {
     pub ring_position: Option<u64>,
 }
 
+#[inline(always)]
 fn keys_of<'a, K: Copy, S: Copy>(
     session: Option<(K, &'a str)>,
     source: impl FnOnce(K) -> S,
@@ -137,6 +136,7 @@ pub(crate) struct FoundKeys<'a> {
 
 #[cfg(feature = "in-process")]
 impl<'a> FoundKeys<'a> {
+    #[inline(always)]
     pub(crate) fn of(
         session: Option<(SessionKey<'a>, &'a str)>,
         client: impl FnOnce() -> Option<&'a str>,
@@ -350,20 +350,20 @@ impl KeySources {
         &'s self,
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
-    ) -> Option<(&'s Source, Identity<'a>, KeySource<'s>, &'a str)> {
+    ) -> Option<(Option<&'s Source>, Identity<'a>, &'a str)> {
         for source in self.sources.iter() {
             if source.client {
                 continue;
             }
             let (key, from) = match source.find(header) {
-                Some(Found::Header(name, value)) => {
+                Some(Found::Header(value)) => {
                     if value.is_empty() || value.len() > source.max_bytes {
                         continue;
                     }
                     let Ok(value) = std::str::from_utf8(value) else {
                         continue;
                     };
-                    (self.lineage(value), KeySource::Header(name))
+                    (self.lineage(value), Some(source))
                 }
                 Some(Found::Rid) => {
                     let Some(rid) = rid else {
@@ -373,7 +373,7 @@ impl KeySources {
                     if key.is_empty() || key.len() > source.max_bytes {
                         continue;
                     }
-                    (key, KeySource::Rid)
+                    (key, None)
                 }
                 None => continue,
             };
@@ -382,7 +382,7 @@ impl KeySources {
             } else {
                 Identity::hashed(fingerprint(key.as_bytes()))
             };
-            return Some((source, identity, from, key));
+            return Some((from, identity, key));
         }
         None
     }
@@ -393,7 +393,11 @@ impl KeySources {
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(DerivedKey<'a>, &'a str)> {
-        let (_, key, source, text) = self.find_session(header, rid)?;
+        let (found, key, text) = self.find_session(header, rid)?;
+        let source = match found {
+            Some(source) => KeySource::Header(source.header.as_deref().unwrap_or_default()),
+            None => KeySource::Rid,
+        };
         Some((DerivedKey { key, source }, text))
     }
 
@@ -404,10 +408,10 @@ impl KeySources {
         header: &impl SourceRead<'a>,
         rid: Option<&'a str>,
     ) -> Option<(SessionKey<'a>, &'a str)> {
-        let (found, key, from, text) = self.find_session(header, rid)?;
-        let source = match from {
-            KeySource::Header(_) => SessionSource::Header(found.view_header),
-            KeySource::Rid => SessionSource::Rid,
+        let (found, key, text) = self.find_session(header, rid)?;
+        let source = match found {
+            Some(source) => SessionSource::Header(source.view_header),
+            None => SessionSource::Rid,
         };
         Some((SessionKey { key, source }, text))
     }
@@ -433,7 +437,7 @@ impl KeySources {
             if !source.client {
                 continue;
             }
-            if let Some(Found::Header(_, value)) = source.find(header) {
+            if let Some(Found::Header(value)) = source.find(header) {
                 return text(value);
             }
         }

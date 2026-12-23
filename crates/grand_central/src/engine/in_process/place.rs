@@ -88,9 +88,14 @@ impl<'a> Made<'_, 'a> {
                 SessionSource::Header(Some(at)) => derived.key.plain.map(|text| (at, text)),
                 SessionSource::Header(None) | SessionSource::Rid => None,
             });
-            let made = self
-                .headers
-                .get_or_init(|| shown(spec, request.headers, own));
+            let made = match own {
+                None => self
+                    .headers
+                    .get_or_init(|| shown(spec, request.headers, None)),
+                Some(own) => self
+                    .headers
+                    .get_or_init(move || shown(spec, request.headers, Some(own))),
+            };
             made.as_slice()
         };
         let mut facts = RequestFacts {

@@ -132,7 +132,7 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
@@ -179,6 +179,7 @@ impl<'a> ShownHeaders<'a> {
 }
 
 impl<'a> FromIterator<Header<'a>> for ShownList<'a> {
+    #[inline(always)]
     fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
         let mut found = found.into_iter();
         let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
