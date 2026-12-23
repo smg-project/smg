@@ -8,7 +8,7 @@ use std::{
     future::Future,
     ops::{Deref, DerefMut},
     sync::{
-        atomic::{fence, AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{fence, AtomicBool, AtomicU32, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -551,19 +551,7 @@ impl Waiter {
     }
 
     /// Arms a timer on the runtime it is polled in.
-    #[cfg(test)]
     pub(crate) async fn ended(&self) -> Wait {
-        self.ended_driving(None, |_| {}).await
-    }
-
-    /// Arms a timer on the runtime it is polled in. When no engine task is running
-    /// (`drivers == 0`), local waiters also drive coalesced readiness notifications so
-    /// manually driven hosts wake before timeout without waiting for the next sweep.
-    pub(super) async fn ended_driving(
-        &self,
-        readiness: Option<(&Notify, &AtomicUsize)>,
-        mut drive_readiness: impl FnMut(Instant),
-    ) -> Wait {
         let late = tokio::time::sleep_until(tokio::time::Instant::from_std(self.deadline));
         tokio::pin!(late);
         loop {
@@ -571,21 +559,9 @@ impl Waiter {
             if let Some(end) = self.read() {
                 return end;
             }
-            if let Some((notify, _)) =
-                readiness.filter(|(_, drivers)| drivers.load(Ordering::Acquire) == 0)
-            {
-                let ready = notify.notified();
-                tokio::select! {
-                    biased;
-                    () = woken => {}
-                    () = ready => drive_readiness(tokio::time::Instant::now().into_std()),
-                    () = &mut late => return self.read().unwrap_or(Wait::Late),
-                }
-            } else {
-                tokio::select! {
-                    () = woken => {}
-                    () = &mut late => return self.read().unwrap_or(Wait::Late),
-                }
+            tokio::select! {
+                () = woken => {}
+                () = &mut late => return self.read().unwrap_or(Wait::Late),
             }
         }
     }
@@ -3966,12 +3942,12 @@ impl InProcess {
             let Some(waiter) = waiter else {
                 return Turn::Now;
             };
-            let ended = waiter
-                .ended_driving(
-                    drives_readiness.then_some((&*self.readiness_wake, &self.readiness_drivers)),
-                    |now| self.wake_readiness(now),
-                )
-                .await;
+            let ended = if let Some(end) = waiter.read() {
+                end
+            } else {
+                let _relay = drives_readiness.then(|| self.readiness_relay.enter_waiter(self));
+                waiter.ended().await
+            };
             wait.waits = false;
             #[cfg(feature = "follower")]
             if let Some(turn) = self.asked_turned(id, &waiter, ended) {

@@ -436,7 +436,7 @@ impl LoadLimits {
         }
         let on = |w: u64| i32::from(w & RETIRED == 0 && w & OVER_MASK != 0);
         if on(is) != on(was) {
-            self.owes.1.fetch_add(on(is) - on(was), SeqCst);
+            self.owes.ends.fetch_add(on(is) - on(was), SeqCst);
         }
     }
 
@@ -946,7 +946,7 @@ impl Since {
             drop(ready_lock);
             if pending {
                 let key = (self.worker.0, self.worker.1);
-                self.load_limits.owes.2.lock().insert(key);
+                self.load_limits.owes.restate.lock().insert(key);
             }
             return pending;
         }

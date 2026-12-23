@@ -364,21 +364,21 @@ fn sized_load_limits_owes_ends_across_lifecycle_and_drop() {
         "starts without waiting tickets"
     );
     assert_eq!(
-        owes.1.load(SeqCst),
+        owes.ends.load(SeqCst),
         1,
-        "sized LoadLimits with takes_ends must keep owes.1 > 0 even without waiters"
+        "sized LoadLimits with takes_ends must keep owes.ends > 0 even without waiters"
     );
     room.load_limits.waits(true);
     assert_eq!(
-        owes.1.load(SeqCst),
+        owes.ends.load(SeqCst),
         1,
-        "toggling WAITS must not double-count owes.1"
+        "toggling WAITS must not double-count owes.ends"
     );
     drop(room);
     assert_eq!(
-        owes.1.load(SeqCst),
+        owes.ends.load(SeqCst),
         0,
-        "dropping LoadLimits while WAITS is set must release owes.1 cleanly"
+        "dropping LoadLimits while WAITS is set must release owes.ends cleanly"
     );
 }
 

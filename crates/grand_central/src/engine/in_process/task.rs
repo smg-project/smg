@@ -6,7 +6,7 @@ use std::{
     future::pending,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -16,7 +16,9 @@ use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use smg_worker::load::state::{LoadReceiver, LoadSnapshot};
 use tokio::{
+    runtime::Handle,
     sync::Notify,
+    task::AbortHandle,
     time::{self, MissedTickBehavior},
 };
 
@@ -114,11 +116,157 @@ async fn published(feed: Option<&mut LoadReceiver>) -> bool {
     }
 }
 
-struct ReadinessDriver<'a>(&'a AtomicUsize);
+#[derive(Default)]
+struct RelayState {
+    drivers: usize,
+    waiters: usize,
+    next_gen: u64,
+    engine: Option<&'static InProcess>,
+    handle: Option<Handle>,
+    relay: Option<(u64, AbortHandle)>,
+}
+
+impl RelayState {
+    fn spawn_relay(&mut self) {
+        if self.drivers != 0 || self.waiters == 0 || self.relay.is_some() {
+            return;
+        }
+        let Some(engine) = self.engine else {
+            return;
+        };
+        let Some(handle) = Handle::try_current().ok().or_else(|| self.handle.clone()) else {
+            return;
+        };
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let generation = self.next_gen;
+        let abort = handle
+            .spawn(run_readiness_relay(engine, generation))
+            .abort_handle();
+        self.relay = Some((generation, abort));
+    }
+}
+
+/// Coordinates the single engine-owned readiness listener between `InProcess::run` and
+/// local ticket waiters on manually driven engines.
+#[derive(Default)]
+pub(super) struct ReadinessRelay {
+    state: Mutex<RelayState>,
+}
+
+impl fmt::Debug for ReadinessRelay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadinessRelay").finish_non_exhaustive()
+    }
+}
+
+pub(super) struct ReadinessWaiter(&'static InProcess);
+
+impl Drop for ReadinessWaiter {
+    fn drop(&mut self) {
+        self.0.readiness_relay.leave_waiter(&self.0.readiness_wake);
+    }
+}
+
+struct ReadinessDriver<'a>(&'a ReadinessRelay);
 
 impl Drop for ReadinessDriver<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
+        self.0.leave_driver();
+    }
+}
+
+impl ReadinessRelay {
+    pub(super) fn enter_waiter(&self, engine: &'static InProcess) -> ReadinessWaiter {
+        let mut state = self.state.lock();
+        state.waiters += 1;
+        state.engine = Some(engine);
+        if let Ok(handle) = Handle::try_current() {
+            state.handle = Some(handle);
+        }
+        state.spawn_relay();
+        ReadinessWaiter(engine)
+    }
+
+    fn leave_waiter(&self, readiness_wake: &Notify) {
+        let stop = {
+            let mut state = self.state.lock();
+            state.waiters = state.waiters.saturating_sub(1);
+            if state.waiters == 0 {
+                state.handle = None;
+                state.relay.take().map(|(_, abort)| abort)
+            } else {
+                None
+            }
+        };
+        if let Some(abort) = stop {
+            abort.abort();
+            readiness_wake.notify_waiters();
+        }
+    }
+
+    fn enter_driver(&self, readiness_wake: &Notify) -> ReadinessDriver<'_> {
+        let (was_zero, stop) = {
+            let mut state = self.state.lock();
+            let was_zero = state.drivers == 0;
+            state.drivers += 1;
+            (was_zero, state.relay.take().map(|(_, abort)| abort))
+        };
+        if let Some(abort) = stop {
+            abort.abort();
+        }
+        if was_zero {
+            readiness_wake.notify_waiters();
+        }
+        ReadinessDriver(self)
+    }
+
+    fn leave_driver(&self) {
+        let mut state = self.state.lock();
+        state.drivers = state.drivers.saturating_sub(1);
+        state.spawn_relay();
+    }
+
+    fn keep_running(&self, generation: u64) -> bool {
+        let state = self.state.lock();
+        state.drivers == 0
+            && state.waiters > 0
+            && state.relay.as_ref().is_some_and(|(g, _)| *g == generation)
+    }
+
+    fn clear_relay(&self, generation: u64) {
+        let mut state = self.state.lock();
+        if state.relay.as_ref().is_some_and(|(g, _)| *g == generation) {
+            state.relay = None;
+        }
+    }
+}
+
+async fn run_readiness_relay(engine: &'static InProcess, generation: u64) {
+    struct RelayGuard {
+        engine: &'static InProcess,
+        generation: u64,
+    }
+
+    impl Drop for RelayGuard {
+        fn drop(&mut self) {
+            self.engine.readiness_relay.clear_relay(self.generation);
+        }
+    }
+
+    let _guard = RelayGuard { engine, generation };
+    loop {
+        if !engine.readiness_relay.keep_running(generation) {
+            return;
+        }
+        let notified = engine.readiness_wake.notified();
+        tokio::pin!(notified);
+        if !notified.as_mut().enable() {
+            if !engine.readiness_relay.keep_running(generation) {
+                return;
+            }
+            notified.await;
+        }
+        engine.wake_readiness(time::Instant::now().into_std());
     }
 }
 
@@ -195,8 +343,7 @@ impl InProcess {
     }
 
     async fn run_with(&self, upkeep: impl Fn(Instant)) {
-        self.readiness_drivers.fetch_add(1, Ordering::Release);
-        let _driver = ReadinessDriver(&self.readiness_drivers);
+        let _driver = self.readiness_relay.enter_driver(&self.readiness_wake);
         // Run the first step directly. Even an immediately due tick can wait on the timer
         // and let a host decide first after yielding once.
         let mut tick = time::interval_at(time::Instant::now() + UPKEEP, UPKEEP);

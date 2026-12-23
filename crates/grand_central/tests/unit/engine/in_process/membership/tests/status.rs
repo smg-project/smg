@@ -1140,15 +1140,18 @@ async fn tickets_wake_orders_and_wake_one_defer_load_panic_payload_drops_until_f
         Err(Unplaced::Held(t)) => t,
         other => panic!("expected Held drop-orders ticket, got {other:?}"),
     };
+    let id_orders = ticket_drop_orders.id;
     let ticket_drop_one = match engine.place(&req_8) {
         Err(Unplaced::Held(t)) => t,
         other => panic!("expected Held drop-one ticket, got {other:?}"),
     };
+    let id_one = ticket_drop_one.id;
     drop(p2);
 
     let rt_handle = tokio::runtime::Handle::current();
 
     // 1. Tickets::wake_orders (via tickets.reported) must defer load panic payload drop past file unlock.
+    assert!(engine.tickets.waiter(id_orders).is_some());
     let pending_orders = Arc::new(Mutex::new(Some(Box::pin(engine.turn(ticket_drop_orders)))));
     let pending_orders_cb = Arc::clone(&pending_orders);
     let url_orders = w0.url().to_owned();
@@ -1176,11 +1179,16 @@ async fn tickets_wake_orders_and_wake_one_defer_load_panic_payload_drops_until_f
         pending_orders.lock().expect("lock").is_none(),
         "panic payload must have been triggered and dropped after file unlock"
     );
+    assert!(
+        engine.tickets.waiter(id_orders).is_none(),
+        "deferred wake_orders panic payload must be dropped so Leaving unfiles its ticket"
+    );
 
     // Clear the latched load_panicked flag before testing wake_one.
     engine.sweep(std::time::Instant::now());
 
     // 2. Tickets::wake_one must likewise defer load panic payload drop past file unlock.
+    assert!(engine.tickets.waiter(id_one).is_some());
     let rt_handle2 = tokio::runtime::Handle::current();
     let pending_one = Arc::new(Mutex::new(Some(Box::pin(engine.turn(ticket_drop_one)))));
     let pending_one_cb = Arc::clone(&pending_one);
@@ -1218,7 +1226,454 @@ async fn tickets_wake_orders_and_wake_one_defer_load_panic_payload_drops_until_f
         pending_one.lock().expect("lock").is_none(),
         "wake_one panic payload must have been triggered and dropped after file unlock"
     );
+    assert!(
+        engine.tickets.waiter(id_one).is_none(),
+        "deferred wake_one panic payload must be dropped so Leaving unfiles its ticket"
+    );
 
     engine.give_up(ticket_wait, ReleaseReason::ClientGone);
     drop(p1);
+}
+
+fn sent_engine_with_timeout(timeout_ms: u32) -> &'static InProcess {
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": 1,
+                "metrics": [{ "name": "sent.requests" }],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": timeout_ms }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    Box::leak(Box::new(InProcess::new(spec)))
+}
+
+#[tokio::test]
+async fn manual_turn_synchronous_waker_calling_admission_load_limits_does_not_deadlock_sweep() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        task::Wake,
+        time::Instant,
+    };
+
+    struct LimitWaker {
+        engine: &'static InProcess,
+        wakes: Arc<AtomicUsize>,
+    }
+
+    impl Wake for LimitWaker {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::SeqCst);
+            self.engine.admission_load_limits(|_| {});
+        }
+    }
+
+    let engine = enforced_engine("sent.requests");
+    let short_cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        success_threshold: 1,
+        timeout_duration: Duration::from_millis(15),
+        window_duration: Duration::from_secs(60),
+    };
+    let make_cb = |url: &str| -> Arc<dyn Worker> {
+        let w = <BasicWorkerBuilder>::new(url)
+            .model(ModelCard::new(MODEL))
+            .health_config(no_health_check())
+            .circuit_breaker_config(short_cb.clone())
+            .build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w)
+    };
+    let w0 = make_cb("http://sync-wake-0:8000");
+    let w1 = make_cb("http://sync-wake-1:8000");
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    let placed = engine.place(&req).expect("first worker is free");
+    let idle = if placed.worker.url() == w0.url() {
+        Arc::clone(&w1)
+    } else {
+        Arc::clone(&w0)
+    };
+    idle.record_circuit_breaker_outcome(false);
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held while breaker is open, got {other:?}"),
+    };
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::from(Arc::new(LimitWaker {
+        engine,
+        wakes: Arc::clone(&wakes),
+    }));
+    let mut cx = Context::from_waker(&waker);
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+
+    std::thread::sleep(Duration::from_millis(30));
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _enter = rt_handle.enter();
+        engine.sweep(Instant::now());
+        let _ = tx.send(());
+    });
+    if rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        std::mem::forget((placed, turn));
+        panic!("manual sweep deadlocked invoking synchronous turn waker while holding kept");
+    }
+    handle.join().expect("sweep thread must not unwind");
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "synchronous turn waker must run outside kept"
+    );
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Now));
+    drop(placed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_start_takes_over_readiness_notifications_from_prior_manual_turn() {
+    use crate::engine::in_process::task::tests::{settle, spawned};
+
+    let engine = enforced_engine("sent.requests");
+    let w0_a = ready_worker("http://handoff-start-a0:8000", MODEL);
+    let w1_a = ready_worker("http://handoff-start-a1:8000", MODEL);
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&w0_a), Arc::clone(&w1_a)]));
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.priority = -100;
+    let placed_a = engine.place(&req_a).expect("model-a first worker free");
+    let idle_a = if placed_a.worker.url() == w0_a.url() {
+        Arc::clone(&w1_a)
+    } else {
+        Arc::clone(&w0_a)
+    };
+    idle_a.set_status(WorkerStatus::Draining);
+    let ticket_a = match engine.place(&req_a) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-a, got {other:?}"),
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wait_a = pin!(engine.turn(ticket_a));
+    assert_eq!(wait_a.as_mut().poll(&mut cx), Poll::Pending);
+    settle().await;
+
+    let run_task = spawned(engine.run()).await;
+
+    let other_model = "model-b";
+    let w0_b = ready_worker("http://handoff-start-b0:8000", other_model);
+    let w1_b = ready_worker("http://handoff-start-b1:8000", other_model);
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w0_b), Arc::clone(&w1_b)]));
+    let mut req_b = PlaceRequest::of(other_model, WorkerLists::Single(list_b.lent()));
+    req_b.priority = -100;
+    let placed_b = engine.place(&req_b).expect("model-b first worker free");
+    let idle_b = if placed_b.worker.url() == w0_b.url() {
+        Arc::clone(&w1_b)
+    } else {
+        Arc::clone(&w0_b)
+    };
+    idle_b.set_status(WorkerStatus::Draining);
+    let ticket_b = match engine.place(&req_b) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-b, got {other:?}"),
+    };
+    let mut wait_b = pin!(engine.turn(ticket_b));
+    assert_eq!(wait_b.as_mut().poll(&mut cx), Poll::Pending);
+
+    // Recover model-b without ever polling wait_a again or advancing paused time to the 1s tick.
+    idle_b.set_status(WorkerStatus::Ready);
+    settle().await;
+    assert_eq!(
+        wait_b.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "starting engine.run() must take over readiness notifications from a prior manual turn"
+    );
+
+    drop(placed_a);
+    drop(placed_b);
+    run_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_stop_rearms_readiness_relay_for_already_parked_turns() {
+    use crate::engine::in_process::task::tests::{settle, spawned};
+
+    let engine = sent_engine_with_timeout(100);
+    let run_task = spawned(engine.run()).await;
+
+    let w0 = ready_worker("http://handoff-stop-0:8000", MODEL);
+    let w1 = ready_worker("http://handoff-stop-1:8000", MODEL);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    let placed = engine.place(&req).expect("first worker is free");
+    let idle = if placed.worker.url() == w0.url() {
+        Arc::clone(&w1)
+    } else {
+        Arc::clone(&w0)
+    };
+    idle.set_status(WorkerStatus::Draining);
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held while idle worker is draining, got {other:?}"),
+    };
+
+    let start = tokio::time::Instant::now();
+    #[expect(clippy::disallowed_methods, reason = "joined before test end")]
+    let turn_task = tokio::spawn(engine.turn(ticket));
+    settle().await;
+
+    run_task.abort();
+    let _ = run_task.await;
+
+    sleep(Duration::from_millis(10)).await;
+    idle.set_status(WorkerStatus::Ready);
+    let turn = turn_task.await.expect("turn task joins");
+    assert_eq!(
+        turn,
+        Turn::Now,
+        "stopping engine.run() must hand off readiness listening so already-parked turns still wake"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "turn must wake at 10ms recovery rather than timing out at 100ms (elapsed={:?})",
+        start.elapsed()
+    );
+    drop(placed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_manual_turn_returns_waited_even_when_readiness_recovers_before_poll() {
+    let engine = sent_engine_with_timeout(100);
+    let w0 = ready_worker("http://expired-manual-0:8000", MODEL);
+    let w1 = ready_worker("http://expired-manual-1:8000", MODEL);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    let placed = engine.place(&req).expect("first worker is free");
+    let idle = if placed.worker.url() == w0.url() {
+        Arc::clone(&w1)
+    } else {
+        Arc::clone(&w0)
+    };
+    idle.set_status(WorkerStatus::Draining);
+
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held ticket, got {other:?}"),
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+
+    tokio::time::advance(Duration::from_millis(150)).await;
+    idle.set_status(WorkerStatus::Ready);
+    assert!(
+        matches!(turn.as_mut().poll(&mut cx), Poll::Ready(Turn::Waited { .. })),
+        "expired ticket with no prior grant must return Turn::Waited instead of granting itself a turn"
+    );
+    drop(placed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn granted_manual_turn_preserves_turn_now_after_deadline_passes() {
+    use crate::engine::in_process::task::tests::settle;
+
+    let engine = sent_engine_with_timeout(100);
+    let w0 = ready_worker("http://granted-manual-0:8000", MODEL);
+    let w1 = ready_worker("http://granted-manual-1:8000", MODEL);
+    let list = PublishedList::new(Arc::from([Arc::clone(&w0), Arc::clone(&w1)]));
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+    req.priority = -100;
+    let placed = engine.place(&req).expect("first worker is free");
+    let idle = if placed.worker.url() == w0.url() {
+        Arc::clone(&w1)
+    } else {
+        Arc::clone(&w0)
+    };
+    idle.set_status(WorkerStatus::Draining);
+
+    let ticket = match engine.place(&req) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held ticket, got {other:?}"),
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut turn = pin!(engine.turn(ticket));
+    assert_eq!(turn.as_mut().poll(&mut cx), Poll::Pending);
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    idle.set_status(WorkerStatus::Ready);
+    settle().await;
+    tokio::time::advance(Duration::from_millis(150)).await;
+    assert_eq!(
+        turn.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "already-recorded grant must be preserved even after deadline passes"
+    );
+    drop(placed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_turn_poll_dispatches_readiness_off_request_path_without_inline_scan() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::{
+        engine::{
+            framework::admission::on_worker_load,
+            in_process::{request::Prompt, task::tests::settle, tickets::tests::at_the_file},
+        },
+        tracking::lease::ReleaseReason,
+    };
+
+    let mut document = PolicySpec::preset("round_robin").expect("a preset");
+    document.generation = 2;
+    let written = json!({
+        "load_limits": {
+            "single": [{
+                "limit": 10,
+                "metrics": [
+                    { "name": "candidate.in_flight" },
+                    { "name": "sent.tokens" }
+                ],
+                "reopen_at_percent": 100
+            }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{
+                "priority": -1,
+                "size": 8,
+                "timeout_ms": 60_000,
+                "order": "first-fit",
+                "starvation_threshold_ms": 59_000
+            }]
+        }
+    });
+    let admission: Admission = serde_json::from_value(written).expect("valid admission");
+    document.admissions.insert("batch".to_owned(), admission);
+    document.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("valid spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let ten = [1_u32; 10];
+    let eight = [1_u32; 8];
+    let five = [1_u32; 5];
+    let prompt_10 = Prompt {
+        tokens: Some(&ten),
+        ..Prompt::NONE
+    };
+    let prompt_8 = Prompt {
+        tokens: Some(&eight),
+        ..Prompt::NONE
+    };
+    let prompt_5 = Prompt {
+        tokens: Some(&five),
+        ..Prompt::NONE
+    };
+
+    let other_model = "model-b";
+    let w_b = ready_worker("http://manual-offpath-b0:8000", other_model);
+    let list_b = PublishedList::new(Arc::from([Arc::clone(&w_b)]));
+    let mut req_b = PlaceRequest::of(other_model, WorkerLists::Single(list_b.lent()));
+    req_b.priority = -100;
+    req_b.prompt = prompt_5;
+    let placed_b = engine.place(&req_b).expect("first half on model-b");
+    let placed_b2 = engine.place(&req_b).expect("saturates model-b");
+    let mut req_b_wait = PlaceRequest::of(other_model, WorkerLists::Single(list_b.lent()));
+    req_b_wait.priority = -100;
+    req_b_wait.prompt = prompt_8;
+    let ticket_b = match engine.place(&req_b_wait) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-b, got {other:?}"),
+    };
+    drop(placed_b2);
+
+    let w0_a = ready_worker("http://manual-offpath-a0:8000", MODEL);
+    let w1_a = ready_worker("http://manual-offpath-a1:8000", MODEL);
+    let list_a = PublishedList::new(Arc::from([Arc::clone(&w0_a), Arc::clone(&w1_a)]));
+    let mut req_a = PlaceRequest::of(MODEL, WorkerLists::Single(list_a.lent()));
+    req_a.priority = -100;
+    req_a.prompt = prompt_10;
+    let placed_a = engine.place(&req_a).expect("saturates one model-a worker");
+    let idle_a = if placed_a.worker.url() == w0_a.url() {
+        Arc::clone(&w1_a)
+    } else {
+        Arc::clone(&w0_a)
+    };
+    idle_a.set_status(WorkerStatus::Draining);
+    let ticket_a = match engine.place(&req_a) {
+        Err(Unplaced::Held(t)) => t,
+        other => panic!("expected Held on model-a, got {other:?}"),
+    };
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut wait_a = pin!(engine.turn(ticket_a));
+    assert_eq!(wait_a.as_mut().poll(&mut cx), Poll::Pending);
+
+    let touched_file = Arc::new(AtomicUsize::new(0));
+    let touched_file_cb = Arc::clone(&touched_file);
+    at_the_file(move || {
+        touched_file_cb.fetch_add(1, Ordering::SeqCst);
+    });
+    let other_loads = Arc::new(AtomicUsize::new(0));
+    let other_loads_cb = Arc::clone(&other_loads);
+    let b_url = w_b.url().to_owned();
+    let _load_hook = on_worker_load(move |w| {
+        if w.url() == b_url {
+            other_loads_cb.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    idle_a.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Pending,
+        "polling a manual turn must not run wake_readiness inline on the caller's poll"
+    );
+    assert_eq!(
+        (
+            touched_file.load(Ordering::SeqCst),
+            other_loads.load(Ordering::SeqCst)
+        ),
+        (0, 0),
+        "polling a manual turn must not lock Tickets::file or scan unrelated model-b loads inline"
+    );
+
+    drop(_load_hook);
+    settle().await;
+    assert_eq!(
+        wait_a.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "engine-owned readiness relay must wake the manual turn off the request path"
+    );
+
+    engine.give_up(ticket_b, ReleaseReason::ClientGone);
+    drop(placed_a);
+    drop(placed_b);
 }

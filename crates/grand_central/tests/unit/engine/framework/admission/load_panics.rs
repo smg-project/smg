@@ -1457,7 +1457,7 @@ fn a_later_unbound_running_window_panic_closes_earlier_request_in_flight_room() 
             drop(guard);
         }
         room.load_limits.waits(true);
-        room.admitted.owes.0.store(false, SeqCst);
+        room.admitted.owes.wake.store(false, SeqCst);
         let armed = Arc::new(AtomicBool::new(true));
         let calls = Arc::new(AtomicUsize::new(0));
         let armed_cb = Arc::clone(&armed);
@@ -1477,7 +1477,7 @@ fn a_later_unbound_running_window_panic_closes_earlier_request_in_flight_room() 
                 .restated_of_added(&target, &room.clock, start + Duration::from_secs(2));
         assert_eq!(calls.load(SeqCst), panic_call + 1);
         assert!(
-            !woke && !room.admitted.owes.0.load(SeqCst),
+            !woke && !room.admitted.owes.wake.load(SeqCst),
             "request-room rule must not spuriously wake waiters when a later unbound rule panics"
         );
         assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
@@ -1574,7 +1574,7 @@ fn publish_request_room_second_read_panic_closes_over_and_blocks_next_arrival() 
     assert!(room.load_limits.open());
 
     room.load_limits.waits(true);
-    room.admitted.owes.0.store(false, SeqCst);
+    room.admitted.owes.wake.store(false, SeqCst);
     let armed = Arc::new(AtomicBool::new(true));
     let calls = Arc::new(AtomicUsize::new(0));
     let armed_cb = Arc::clone(&armed);
@@ -1596,7 +1596,7 @@ fn publish_request_room_second_read_panic_closes_over_and_blocks_next_arrival() 
         "newly latched panic in publish_request_room must mark over"
     );
     assert!(room.overloaded(0));
-    assert!(!room.admitted.owes.0.load(SeqCst) && !room.admitted.takes_owed());
+    assert!(!room.admitted.owes.wake.load(SeqCst) && !room.admitted.takes_owed());
     room.load_limits.waits(false);
     assert!(
         !room.load_limits.open(),
@@ -1665,7 +1665,7 @@ fn publish_request_room_second_rule_panic_closes_earlier_room_and_over_without_o
     drop((g1, g2));
 
     room.load_limits.waits(true);
-    room.admitted.owes.0.store(false, SeqCst);
+    room.admitted.owes.wake.store(false, SeqCst);
     let armed = Arc::new(AtomicBool::new(true));
     let calls = Arc::new(AtomicUsize::new(0));
     let armed_cb = Arc::clone(&armed);
@@ -1683,7 +1683,7 @@ fn publish_request_room_second_rule_panic_closes_earlier_room_and_over_without_o
     assert_eq!(member.load.stated[0].room(0), f64::NEG_INFINITY);
     assert_eq!(member.load.stated[1].room(0), f64::NEG_INFINITY);
     assert!(
-        !room.admitted.owes.0.load(SeqCst) && !room.admitted.takes_owed(),
+        !room.admitted.owes.wake.load(SeqCst) && !room.admitted.takes_owed(),
         "second-rule panic in publish_request_room must not owe a wake from rule 0's raised room"
     );
     assert_ne!(member.load.over.load(SeqCst) & over_bit(0, 0), 0);
