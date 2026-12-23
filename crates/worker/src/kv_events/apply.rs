@@ -8,6 +8,7 @@ use kv_index::{
     salt::{content_hash_with_seed, namespace_seed},
     ApplyError, ContentHash, GroupKind, SequenceHash, StoredBlock, WorkerGroups,
 };
+use rustc_hash::FxHashSet;
 use tracing::warn;
 
 use crate::{
@@ -271,8 +272,23 @@ fn apply_stored<I: BlockIndex>(
     if worker_blocks.sub_block(worker_id, &stored.blocks) {
         return;
     }
+    if stored.blocks.is_empty() {
+        return;
+    }
     if stored.blocks.iter().any(|block| block.token_ids.is_empty()) {
         worker_blocks.counters.tokenless_stores += 1;
+        return;
+    }
+
+    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    if parent_seq_hash.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
+        worker_blocks.counters.parentless_stores += 1;
+        worker_blocks.counters.parentless_blocks += stored.blocks.len() as u64;
+        let hashes = stored
+            .blocks
+            .iter()
+            .map(|b| SequenceHash::from(b.block_hash));
+        worker_blocks.note_held_copies(hashes, tier);
         return;
     }
 
@@ -285,9 +301,14 @@ fn apply_stored<I: BlockIndex>(
             .iter()
             .map(|block| convert_kv_block(block, seed)),
     );
-    worker_blocks.note_stored(&blocks, tier);
-
-    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    let had_blocks = worker_blocks.blocks.len() > 0;
+    let mut indexed = std::mem::take(&mut worker_blocks.scratch_indexed);
+    indexed.clear();
+    indexed.extend(
+        blocks
+            .iter()
+            .map(|b| worker_blocks.blocks.contains_key(b.seq_hash)),
+    );
 
     let placed_after = match indexer.apply_stored(
         worker_id,
@@ -295,32 +316,39 @@ fn apply_stored<I: BlockIndex>(
         parent_seq_hash,
         &mut worker_blocks.blocks,
     ) {
-        Ok(()) => Some((parent_seq_hash, blocks.len())),
+        Ok(()) => {
+            worker_blocks.note_stored(
+                blocks.iter().map(|b| b.seq_hash),
+                &indexed,
+                blocks.len(),
+                tier,
+            );
+            Some((parent_seq_hash, blocks.len()))
+        }
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
-            // Cold start or parent evicted — retry without parent to start a new chain.
             worker_blocks.counters.parentless_stores += 1;
             worker_blocks.counters.parentless_blocks += blocks.len() as u64;
-            match indexer.apply_stored(worker_id, &blocks, None, &mut worker_blocks.blocks) {
-                Ok(()) => Some((None, blocks.len())),
-                Err(ApplyError::ArenaCapReached { placed }) => {
-                    note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-                    worker_blocks.note_declined(&blocks, placed, tier);
-                    Some((None, placed))
-                }
-                Err(e) => {
-                    warn!(
-                        worker_id = worker_id,
-                        error = %e,
-                        "Failed to apply stored event after fallback"
-                    );
-                    None
-                }
-            }
+            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), tier);
+            None
         }
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-            worker_blocks.note_declined(&blocks, placed, tier);
-            Some((parent_seq_hash, placed))
+            if had_blocks && worker_blocks.blocks.len() == 0 {
+                worker_blocks.copies.clear();
+                if let Some(view) = &worker_blocks.groups {
+                    view.restarted();
+                    worker_blocks.counters.group_dropped = view.dropped_blocks();
+                }
+                None
+            } else {
+                worker_blocks.note_stored(
+                    blocks.iter().map(|b| b.seq_hash),
+                    &indexed,
+                    placed,
+                    tier,
+                );
+                (placed > 0).then_some((parent_seq_hash, placed))
+            }
         }
     };
     if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
@@ -336,7 +364,12 @@ fn apply_stored<I: BlockIndex>(
         blocks.clear();
         blocks.shrink_to(SCRATCH_CAP);
     }
+    if indexed.capacity() > SCRATCH_CAP {
+        indexed.clear();
+        indexed.shrink_to(SCRATCH_CAP);
+    }
     worker_blocks.scratch_stored = blocks;
+    worker_blocks.scratch_indexed = indexed;
 }
 
 fn note_cap_refusal<H: HeldBlocks>(
@@ -703,15 +736,28 @@ impl Copies {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OverflowGroups {
+    non_main: FxHashSet<u32>,
+    main_signal: FxHashSet<u32>,
+}
+
+#[inline]
+fn shown_bit(group: u32) -> u64 {
+    1u64.checked_shl(group).unwrap_or(0)
+}
+
 /// What a worker's stream has shown about its cache groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupsShown {
     /// A removal never names its kind, so a kind-less event of a group here is the group's, never
     /// the main group's.
-    non_main_groups: Vec<u32>,
+    non_main_groups: u64,
     /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
-    main_signal_groups: Vec<u32>,
+    main_signal_groups: u64,
+    main_signal_first: u32,
+    overflow: Option<Box<OverflowGroups>>,
 }
 
 impl GroupsShown {
@@ -736,7 +782,7 @@ impl GroupsShown {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
                 self.main_shown = true;
                 if let Some(group) = group {
-                    self.non_main_groups.retain(|&known| known != group);
+                    self.unshow_group(group);
                 }
                 Admission::Main
             }
@@ -759,22 +805,71 @@ impl GroupsShown {
     }
 
     fn knows_group(&self, group: u32) -> bool {
-        self.non_main_groups.contains(&group)
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups & bit != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .is_some_and(|ov| ov.non_main.contains(&group))
+        }
     }
 
     fn show_group(&mut self, group: u32) {
-        if !self.non_main_groups.contains(&group) {
-            self.non_main_groups.push(group);
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups |= bit;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .non_main
+                .insert(group);
+        }
+    }
+
+    fn unshow_group(&mut self, group: u32) {
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups &= !bit;
+        } else if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.non_main.remove(&group);
+            if ov.non_main.is_empty() && ov.main_signal.is_empty() {
+                self.overflow = None;
+            }
         }
     }
 
     fn is_main_signal(&self, group: u32) -> bool {
-        self.main_signal_groups.contains(&group)
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.main_signal_groups & bit != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .is_some_and(|ov| ov.main_signal.contains(&group))
+        }
+    }
+
+    fn has_main_signal(&self) -> bool {
+        self.main_signal_groups != 0
+            || self
+                .overflow
+                .as_deref()
+                .is_some_and(|ov| !ov.main_signal.is_empty())
     }
 
     fn main_signal(&mut self, group: u32) {
-        if !self.main_signal_groups.contains(&group) {
-            self.main_signal_groups.push(group);
+        if !self.has_main_signal() {
+            self.main_signal_first = group;
+        }
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.main_signal_groups |= bit;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .main_signal
+                .insert(group);
         }
     }
 
@@ -791,19 +886,25 @@ impl GroupsShown {
         }
     }
 
-    /// `true` when this first main group restarts a worker whose main signal was a window group.
-    fn main_group_shown(&mut self) -> bool {
+    /// First signal group and count when this first main group restarts a window-only worker.
+    fn main_group_shown(&mut self) -> Option<(u32, usize)> {
         if self.main_shown {
-            return false;
+            return None;
         }
         self.main_shown = true;
-        if self.main_signal_groups.is_empty() {
-            return false;
+        let overflow_count = self
+            .overflow
+            .as_deref()
+            .map_or(0, |ov| ov.main_signal.len());
+        let count = self.main_signal_groups.count_ones() as usize + overflow_count;
+        if count == 0 {
+            return None;
         }
-        for group in std::mem::take(&mut self.main_signal_groups) {
-            self.show_group(group);
+        self.non_main_groups |= std::mem::take(&mut self.main_signal_groups);
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.non_main.extend(ov.main_signal.drain());
         }
-        true
+        Some((std::mem::take(&mut self.main_signal_first), count))
     }
 
     /// On restart, returns the first group and group count of the old main signal; the flag says
@@ -825,12 +926,8 @@ impl GroupsShown {
                     (None, Some(_)) => false,
                 };
                 if main && !self.main_shown {
-                    let signal_groups = &self.main_signal_groups;
-                    let signal = signal_groups
-                        .first()
-                        .map(|&group| (group, signal_groups.len()));
-                    if self.main_group_shown() {
-                        restarted = signal;
+                    if let Some(signal) = self.main_group_shown() {
+                        restarted = Some(signal);
                         hybrid = true;
                     }
                 }
@@ -876,6 +973,7 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     record_before_clear: i32,
     pub counters: WorkerIndexCounters,
     scratch_stored: Vec<StoredBlock>,
+    scratch_indexed: Vec<bool>,
     scratch_removed: Vec<SequenceHash>,
 }
 
@@ -1000,13 +1098,32 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         false
     }
 
-    fn note_stored(&mut self, blocks: &[StoredBlock], tier: IndexedTier) {
-        for block in blocks {
-            let indexed = self.blocks.contains_key(block.seq_hash);
-            if tier == IndexedTier::Device && !indexed && self.copies.is_empty() {
+    fn note_held_copies(&mut self, hashes: impl Iterator<Item = SequenceHash>, tier: IndexedTier) {
+        if self.blocks.len() == 0 {
+            return;
+        }
+        for seq_hash in hashes {
+            if self.blocks.contains_key(seq_hash) {
+                self.note_stored(std::iter::once(seq_hash), &[true], 0, tier);
+            }
+        }
+    }
+
+    fn note_stored(
+        &mut self,
+        hashes: impl Iterator<Item = SequenceHash>,
+        was_indexed: &[bool],
+        placed: usize,
+        tier: IndexedTier,
+    ) {
+        if tier == IndexedTier::Device && self.copies.is_empty() && !was_indexed.contains(&true) {
+            return;
+        }
+        for (idx, (seq_hash, &indexed)) in hashes.zip(was_indexed).enumerate() {
+            if idx >= placed && !indexed {
                 continue;
             }
-            let entry = match self.copies.entry(block.seq_hash) {
+            let entry = match self.copies.entry(seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
                     IndexedTier::Device if !indexed => continue,
@@ -1024,21 +1141,6 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 *count += 1;
             } else {
                 self.counters.capped_copies += 1;
-            }
-        }
-    }
-
-    fn note_declined(&mut self, blocks: &[StoredBlock], placed: usize, tier: IndexedTier) {
-        for block in blocks.iter().skip(placed) {
-            if self.blocks.contains_key(block.seq_hash) {
-                continue;
-            }
-            if let Entry::Occupied(mut entry) = self.copies.entry(block.seq_hash) {
-                let count = entry.get_mut().on(tier);
-                *count = count.saturating_sub(1);
-                if entry.get().none() {
-                    entry.remove();
-                }
             }
         }
     }

@@ -390,18 +390,25 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) {
+    /// Returns whether an enforced queue pool gained free room past its turns out.
+    pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
+        let mut gained = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
-            let free = self.pools[pool].free.iter().enumerate();
+            let room = &self.pools[pool];
+            let free = room.free.iter().enumerate();
             for (level, free) in free.take(self.hold.entries.levels()) {
                 let free_at = |word| has_room(word & self.queue_rules, level);
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
-                    free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
+                    if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                        gained = true;
+                    }
                 }
             }
         }
         self.moved_counted(pool, was, is);
+        gained
     }
 
     pub(super) fn moved_over(&self, was: u64, is: u64) {
@@ -681,9 +688,10 @@ impl Since {
 
     #[inline(always)]
     pub(super) fn mark_sizing_dirty(&self) {
-        if self.sizing_slot != super::sizing::NO_SLOT {
+        let slot = self.sizing_slot.load(Acquire);
+        if slot != super::sizing::NO_SLOT {
             if let Some(sizing) = self.load_limits.sizing(self.pool) {
-                sizing.mark_dirty(self.sizing_slot);
+                sizing.mark_dirty(slot);
             }
         }
     }
@@ -743,7 +751,7 @@ impl Since {
             return false;
         };
         let mut deferred = DeferredPanics::default();
-        let _guard = lock.lock();
+        let guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
             let turn = self.load.restating.load(SeqCst);
@@ -755,8 +763,10 @@ impl Since {
                 }
                 continue;
             }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
             let over = self.load.over.load(SeqCst);
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut reads_full = false;
             for (at, ((rule, stated), row)) in
                 limits.readings(&self.load).zip(&mut rooms).enumerate()
             {
@@ -773,15 +783,26 @@ impl Since {
                 } else {
                     (held, 0.0)
                 };
+                if live.1 == f64::INFINITY {
+                    reads_full = true;
+                }
                 for (lvl, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     *slot = limits.room_of(rule.marks(entries, lvl, cap).0, live.0, live.1);
                 }
             }
-            if self.load.restating.load(SeqCst) == turn {
-                let raised = self.store_rooms(&rooms);
-                self.mark_sizing_dirty();
-                return raised && over & (NOT_READY | RETIRED) == 0 && limits.resized(self.pool);
+            if self.load.restating.load(SeqCst) != turn {
+                continue;
             }
+            if !panicked_before && self.load.load_panicked.load(SeqCst) {
+                drop(guard);
+                return self.stabilize(false);
+            }
+            let raised = self.store_rooms(&rooms);
+            self.mark_sizing_dirty();
+            return raised
+                && !reads_full
+                && over & (NOT_READY | RETIRED) == 0
+                && limits.resized(self.pool);
         }
     }
 
@@ -816,6 +837,25 @@ impl Since {
             for level in 0..entries.levels() {
                 if load_limits.reaches(rule.marks(entries, level, cap).0, held, added) {
                     marks |= over_bit(at, level);
+                }
+            }
+        }
+        // Rules read before load_panicked latched saw live load, not full: mark every finite limit.
+        // Match read_in_flight on expired Weak (no stabilize spin) without dropping worker Arc.
+        if self.load.load_panicked.load(SeqCst)
+            && observe_liveness(
+                self.load
+                    .live_worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.strong_count() != 0),
+            )
+        {
+            for (at, (rule, stated)) in load_limits.readings(&self.load).enumerate() {
+                if rule.pool == self.pool
+                    && rule.terms.in_flight != 0.0
+                    && stated.read().1.is_finite()
+                {
+                    marks |= entries.every_level() * over_bit(at, 0);
                 }
             }
         }
@@ -882,7 +922,7 @@ impl Since {
     /// marks (revalidated on live `candidate.in_flight` members) stabilize.
     #[cold]
     #[inline(never)]
-    fn stabilize(&self, notify_resized: bool) -> bool {
+    pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
@@ -944,9 +984,11 @@ impl Since {
                 drop(room_guard);
                 continue;
             }
+            let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
+            let mut reads_full = false;
             let rules = load_limits.readings(&self.load);
             for (at, ((rule, stated), row)) in rules.zip(&mut rooms).enumerate() {
                 let counts = was & uncounted_bit(at) == 0;
@@ -966,6 +1008,9 @@ impl Since {
                 } else {
                     (held, 0.0)
                 };
+                if cap.is_finite() && added == f64::INFINITY {
+                    reads_full = true;
+                }
                 for (level, slot) in row[..entries.levels()].iter_mut().enumerate() {
                     let (over, back) = rule.marks(entries, level, cap);
                     if track && !cap.is_infinite() {
@@ -987,15 +1032,19 @@ impl Since {
                     }
                 }
             }
-            if self.load.restating.load(SeqCst) != turn {
-                // A restate began inside the reads: judge again.
+            if self.load.restating.load(SeqCst) != turn
+                || (!panicked_before && self.load.load_panicked.load(SeqCst))
+            {
+                // A restate began or load_panicked latched inside the reads: judge again.
                 drop(room_guard);
                 continue;
             }
             if let Some(_guard) = room_guard {
                 if self.store_rooms(&rooms) && was & (NOT_READY | RETIRED) == 0 {
                     self.mark_sizing_dirty();
-                    let _ = load_limits.resized(self.pool);
+                    if !reads_full {
+                        let _ = load_limits.resized(self.pool);
+                    }
                 }
             }
             if next == was {
@@ -1007,7 +1056,7 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized {
+                if notify_resized && !reads_full {
                     let _ = load_limits.resized(self.pool);
                 }
                 return RecheckStep {
@@ -1047,9 +1096,9 @@ impl Since {
     }
 
     /// Keep marks set or cleared since this restate began, then check any mark
-    /// we cleared. Answers whether this restate cleared an overload or
-    /// not-ready mark.
-    pub(super) fn restated(&self, read: u64, is: u64) -> bool {
+    /// we cleared. Answers `(cleared, gained)`: whether this restate cleared an
+    /// overload mark and whether it freed queue room past the turns out (`LoadLimits::moved`).
+    pub(super) fn restated(&self, read: u64, is: u64) -> (bool, bool) {
         let mut was = read;
         loop {
             let moved = was ^ read;
@@ -1058,8 +1107,9 @@ impl Since {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut gained = false;
                     if was != next {
-                        self.load_limits.moved(self.pool, was, next);
+                        gained = self.load_limits.moved(self.pool, was, next);
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
@@ -1069,18 +1119,42 @@ impl Since {
                         // The judgment read the tally before a pick or a clear that ran since.
                         cleared |= self.rejudged();
                     }
-                    return cleared;
+                    return (cleared, gained);
                 }
                 Err(now) => was = now,
             }
         }
     }
 
-    /// A booking can outlive the worker. A retired member never counts again.
+    pub(super) fn reactivate(&self) {
+        let _room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+        self.load.near.state((i64::MAX, i64::MAX, i64::MAX));
+        for stated in &self.load.stated {
+            stated.load.store(0.0_f64.to_bits(), SeqCst);
+            stated.sends.store(0.0_f64.to_bits(), SeqCst);
+            stated.reported.store(0.0_f64.to_bits(), SeqCst);
+            stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
+            if let Some(room) = stated.room.as_deref() {
+                for slot in room {
+                    slot.store(f64::INFINITY.to_bits(), Release);
+                }
+            }
+        }
+        self.load.report_at.store(0, SeqCst);
+        self.load.load_panicked.store(false, SeqCst);
+        self.last_unobservable_in_flight.store(0, SeqCst);
+        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        self.memberships.store(2, SeqCst);
+    }
+
+    /// A booking can outlive the worker. A retired member does not count unless reactivated.
     pub(super) fn gone(&self) {
         self.memberships.store(0, SeqCst);
-        if let Some(sizing) = self.load_limits.sizing(self.pool) {
-            sizing.unregister(self.sizing_slot, &self.load);
+        let slot = self.sizing_slot.swap(super::sizing::NO_SLOT, SeqCst);
+        if slot != super::sizing::NO_SLOT {
+            if let Some(sizing) = self.load_limits.sizing(self.pool) {
+                sizing.unregister(slot, &self.load);
+            }
         }
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
@@ -1172,6 +1246,14 @@ pub(super) fn usage_unread(worker: &dyn Worker, state: &AtomicU8, panic: Box<dyn
             );
         });
     }
+}
+
+/// Runs the step before the `&&` operand drops its temporaries, so a test sees any upgraded `Arc`.
+#[inline(always)]
+fn observe_liveness(live: bool) -> bool {
+    #[cfg(test)]
+    super::tests::load_panics::run_the_liveness_step();
+    live
 }
 
 #[cold]

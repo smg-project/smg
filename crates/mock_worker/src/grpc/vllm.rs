@@ -336,7 +336,7 @@ impl VllmEngine for MockScheduler {
             let mut info = vllm::GetModelInfoResponse::decode(recorded)
                 .map_err(|e| Status::internal(format!("the recorded model info: {e}")))?;
             if super::own_tokenizer(&self.cfg) {
-                info.tokenizer_path.clone_from(&self.cfg.tokenizer_path);
+                info.tokenizer_path = self.cfg.advertised_tokenizer_path().to_string();
             }
             return Ok(Response::new(info));
         }
@@ -352,7 +352,7 @@ impl VllmEngine for MockScheduler {
                 .info_bool("supports_vision")
                 .unwrap_or_else(|| self.cfg.role == Some(Role::Encode)),
             served_model_name: self.cfg.model_id.clone(),
-            tokenizer_path: self.cfg.tokenizer_path.clone(),
+            tokenizer_path: self.cfg.advertised_tokenizer_path().to_string(),
             model_type: "mock".to_string(),
             architectures: vec!["MockForCausalLM".to_string()],
             eos_token_ids: vec![2],
@@ -467,7 +467,7 @@ impl VllmEngine for MockScheduler {
         &self,
         _request: Request<common::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL).await? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
         }
@@ -1769,16 +1769,20 @@ mod tests {
         }
         let expected = [0, 64, 16, 64, 16, 16, 16, 16, 32, 64, 0, 64, 0, 64, 0].map(Some);
         assert_eq!(cached, expected);
-        let stored = loop {
-            let batch = events.next().await.expect("an item").expect("a batch");
-            let stored = batch.events.into_iter().find_map(|event| match event.data {
-                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
-                _ => None,
-            });
-            if let Some(stored) = stored {
-                break stored;
+        let stored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let batch = events.next().await.expect("an item").expect("a batch");
+                let stored = batch.events.into_iter().find_map(|event| match event.data {
+                    Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                    _ => None,
+                });
+                if let Some(stored) = stored {
+                    break stored;
+                }
             }
-        };
+        })
+        .await
+        .expect("a stored batch in time");
         assert_eq!(stored.blocks[1].token_ids, [9; 16]);
     }
 
