@@ -5182,3 +5182,6 @@ fn hot_read_and_root_fields_sit_on_separate_cache_lines() {
     assert_eq!(size_of::<CachePadded<AtomicU64>>(), pad);
     assert_eq!(align_of::<CachePadded<AtomicU64>>(), pad);
 }
+
+mod arena_and_slab_invariants;
+mod internal_invariants;
