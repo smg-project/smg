@@ -53,7 +53,9 @@ use crate::{
     routers::{
         common::{
             pair_index::PdWire,
-            prefill_admission::{PrefillAdmission, PrefillAdmissionAttempt},
+            prefill_admission::{
+                PrefillAdmission, PrefillAdmissionAttempt, PrefillAdmissionRejection,
+            },
             retry::is_retryable_response,
         },
         grpc::backend_client::BasicWorkerBuilder,
@@ -7484,7 +7486,7 @@ async fn a_traced_pair_of_the_engine_records_both_picks_each_under_its_sides_pol
     }
 }
 
-fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
+pub(crate) fn selections_by_side(rendered: &str) -> BTreeMap<(String, String), u64> {
     let mut counted = BTreeMap::new();
     for line in rendered.lines() {
         let Some(sample) = line.strip_prefix("smg_worker_selection_total{") else {
