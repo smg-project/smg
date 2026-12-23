@@ -121,7 +121,7 @@ async fn a_delta_streams_chunks_are_its_outputs_count() {
     assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 6"]);
 }
 
-/// `delta_tokens()` must return `Some` exactly when `chunk_semantics()` says `Delta`.
+/// `frame_counts()` marks a chunk `is_delta` exactly when `chunk_semantics()` says `Delta`.
 #[test]
 fn the_layer_counts_the_chunks_of_the_shapes_the_usage_accumulates() {
     let chunks = [
@@ -151,18 +151,24 @@ fn the_layer_counts_the_chunks_of_the_shapes_the_usage_accumulates() {
         })),
     ];
     for response in chunks {
-        let counted = response.delta_tokens().is_some();
+        let frame = response.frame_counts().expect("a chunk");
+        assert!(frame.chunk_reported.is_some());
         let ProtoResponseVariant::Chunk(chunk) = response.into_response() else {
             panic!("a chunk");
         };
-        assert_eq!(counted, chunk.chunk_semantics().is_delta());
+        assert_eq!(frame.is_delta, chunk.chunk_semantics().is_delta());
     }
 }
 
 #[tokio::test]
-async fn a_failed_stream_states_no_tokens() {
+async fn a_failed_stream_states_gathered_tokens_and_none_when_empty() {
     let (heard, guard, end) = heard_request();
     read_through(end, vec![frame(&completed(0, 7, 5))], "13").await;
+    drop(guard);
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 7 out 5"]);
+
+    let (heard, guard, end) = heard_request();
+    read_through(end, Vec::new(), "13").await;
     drop(guard);
     assert_eq!(ends(&heard), ["completed ServerError 500"]);
 }
@@ -215,8 +221,8 @@ async fn a_pair_states_its_tokens_on_its_decodes_end_alone() {
 async fn a_batchs_streams_each_add_their_part_through_the_end_they_share() {
     for (second_status, failure_first, end_heard) in [
         ("0", false, "completed Ok 200 in 13 out 9"),
-        ("13", true, "completed ServerError 500"),
-        ("13", false, "completed ServerError 500 in 6 out 5"),
+        ("13", true, "completed ServerError 500 in 13 out 9"),
+        ("13", false, "completed ServerError 500 in 13 out 9"),
     ] {
         let (heard, guard, end) = heard_request();
         let shared = SharedEnd::among(end);
@@ -294,7 +300,7 @@ async fn a_clean_end_states_the_cached_part_of_its_prompt() {
         (streamed, "0", "completed Ok 200 in 7 out 3 cached 4"),
         (none, "0", "completed Ok 200 in 7 out 5"),
         (over, "0", "completed Ok 200 in 3 out 5 cached 3"),
-        (whole, "13", "completed ServerError 500"),
+        (whole, "13", "completed ServerError 500 in 7 out 9 cached 4"),
     ] {
         let (heard, guard, end) = heard_request();
         read_through(end, frames, status).await;
@@ -347,7 +353,12 @@ async fn a_pair_states_its_prefills_cached_part_on_its_decodes_end() {
             "0",
             "completed Decode Ok 200 in 7 out 5",
         ),
-        (Some(4), answered, "13", "completed Decode ServerError 500"),
+        (
+            Some(4),
+            answered,
+            "13",
+            "completed Decode ServerError 500 in 7 out 5 cached 4",
+        ),
         (Some(4), Vec::new(), "0", "completed Decode Ok 200"),
     ] {
         let (heard, pair) = heard_pair();
@@ -541,7 +552,20 @@ async fn an_answer_over_its_stated_size_refuses_the_next_request() {
     let gateway = limited(8);
     let first = asked(&gateway, 4).expect("the budget has room for four");
     answered(first, (4, 6), "13").await;
-    assert!(asked(&gateway, 4).is_ok(), "a failed end takes no more");
+    assert!(
+        asked(&gateway, 1).is_err(),
+        "a failed end carrying counts charges them"
+    );
+
+    let gateway = limited(8);
+    let first = asked(&gateway, 4).expect("the budget has room for four");
+    let guard = first.guard(None);
+    read_through(RequestEnd::of(&guard), Vec::new(), "13").await;
+    drop(guard);
+    assert!(
+        asked(&gateway, 4).is_ok(),
+        "an empty failed end takes no more"
+    );
     assert!(asked(&gateway, 1).is_err(), "and keeps the four");
 }
 
@@ -1042,4 +1066,654 @@ async fn a_held_token_replayed_behind_a_held_batch_error_does_not_extend_duratio
 
 fn streaming(stream: ProtoStream, worker: Arc<dyn Worker>) -> ProtoStream {
     stream.tracked(worker, 0, true)
+}
+
+fn ahead_sequence(items: Vec<Result<ProtoGenerateResponse, tonic::Status>>) -> ProtoStream {
+    let mut stream = ProtoStream::Fanout(FanoutStream::new(Vec::new()));
+    let now = Instant::now();
+    for item in items.into_iter().rev() {
+        stream = ProtoStream::Ahead(Box::new(AheadStream {
+            inner: stream,
+            first: Some(item),
+            read_at: now,
+        }));
+    }
+    stream
+}
+
+fn vllm_chunk(
+    index: u32,
+    prompt_tokens: u32,
+    token_count: usize,
+    cached_tokens: u32,
+) -> ProtoGenerateResponse {
+    ProtoGenerateResponse::Vllm(Box::new(vllm::GenerateResponse {
+        response: Some(vllm::generate_response::Response::Chunk(
+            vllm::GenerateStreamChunk {
+                index,
+                prompt_tokens,
+                completion_tokens: token_count as u32,
+                cached_tokens,
+                token_ids: vec![1; token_count],
+                ..Default::default()
+            },
+        )),
+    }))
+}
+
+fn sglang_chunk(
+    index: u32,
+    prompt_tokens: u32,
+    token_count: usize,
+    completion_tokens: u32,
+    cached_tokens: u32,
+) -> ProtoGenerateResponse {
+    ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
+        response: Some(sglang::generate_response::Response::Chunk(
+            sglang::GenerateStreamChunk {
+                index,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                token_ids: vec![1; token_count],
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }))
+}
+
+fn sglang_complete(
+    index: u32,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cached_tokens: u32,
+) -> ProtoGenerateResponse {
+    ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
+        response: Some(sglang::generate_response::Response::Complete(
+            sglang::GenerateComplete {
+                index,
+                finish_reason: "stop".to_owned(),
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }))
+}
+
+#[tokio::test]
+async fn a_cancelled_grpc_stream_charges_gathered_output_tokens_for_delta_and_cumulative_wires() {
+    use tokio::sync::oneshot;
+
+    use crate::routers::{
+        common::sse::sse_channel, grpc::regular::streaming::tests::eof::gated_stream,
+    };
+
+    for (label, chunks) in [
+        (
+            "vllm delta",
+            vec![
+                Ok(vllm_chunk(0, 4, 3, 0)),
+                Ok(vllm_chunk(0, 4, 4, 0)),
+                Ok(vllm_chunk(0, 4, 2, 0)),
+            ],
+        ),
+        (
+            "sglang cumulative",
+            vec![
+                Ok(sglang_chunk(0, 4, 3, 3, 0)),
+                Ok(sglang_chunk(0, 4, 4, 7, 0)),
+                Ok(sglang_chunk(0, 4, 2, 9, 0)),
+            ],
+        ),
+        (
+            "sglang canned cumulative",
+            vec![
+                Ok(sglang_chunk(0, 4, 3, 1, 0)),
+                Ok(sglang_chunk(0, 4, 4, 1, 0)),
+                Ok(sglang_chunk(0, 4, 2, 1, 0)),
+            ],
+        ),
+    ] {
+        let gateway = limited_in("output_tokens_per_minute", 6);
+        let first = asked(&gateway, 4).expect("output budget starts full");
+        let guard = first.guard(None);
+        let mut stream = ahead_sequence(chunks);
+        stream.report_through(RequestEnd::of(&guard));
+        assert!(matches!(stream.next().await, Some(Ok(_))), "{label}");
+        assert!(matches!(stream.next().await, Some(Ok(_))), "{label}");
+        drop((stream, guard));
+        assert_eq!(refused_for(&gateway, 4).await, "output_tokens", "{label}");
+    }
+
+    let gateway = limited(10);
+    let first = asked(&gateway, 4).expect("room for 4");
+    let guard = first.guard(None);
+    let (_gate_tx, gate_rx) = oneshot::channel();
+    let (stream, _server) = gated_stream(
+        vec![
+            vllm::GenerateResponse {
+                response: Some(vllm::generate_response::Response::Chunk(
+                    vllm::GenerateStreamChunk {
+                        index: 0,
+                        prompt_tokens: 4,
+                        completion_tokens: 3,
+                        token_ids: vec![1, 2, 3],
+                        ..Default::default()
+                    },
+                )),
+            },
+            vllm::GenerateResponse {
+                response: Some(vllm::generate_response::Response::Chunk(
+                    vllm::GenerateStreamChunk {
+                        index: 0,
+                        prompt_tokens: 4,
+                        completion_tokens: 4,
+                        token_ids: vec![4, 5, 6, 7],
+                        ..Default::default()
+                    },
+                )),
+            },
+        ],
+        gate_rx,
+        vec![frame(&completed(0, 4, 1))],
+        "0",
+    )
+    .await;
+    let (client, rx) = sse_channel();
+    let mut stream = stream;
+    stream.report_through(RequestEnd::of(&guard));
+    let mut stream = stream.until_client_gone(&client, "req-cancel-charge");
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    drop(rx);
+    assert!(stream.next().await.is_none());
+    assert!(stream.client_left());
+    drop((stream, guard));
+    assert!(asked(&gateway, 1).is_err(), "4 input + 7 output = 11 > 10");
+}
+
+#[tokio::test]
+async fn a_mid_stream_grpc_error_charges_gathered_output_tokens_and_zero_token_failure_keeps_charge(
+) {
+    let gateway = limited_in("output_tokens_per_minute", 6);
+    let first = asked(&gateway, 4).expect("room");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 4, 3, 3, 0)),
+        Ok(sglang_chunk(0, 4, 4, 7, 0)),
+        Err(tonic::Status::internal("mid-stream backend failure")),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(refused_for(&gateway, 1).await, "output_tokens");
+
+    let gateway = limited(10);
+    let first = asked(&gateway, 6).expect("room for 6");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 2, 1, 1, 0)),
+        Err(tonic::Status::internal("shorter prompt then error")),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert!(
+        asked(&gateway, 3).is_ok(),
+        "6 admission + 1 output = 7 spent"
+    );
+    assert!(asked(&gateway, 1).is_err(), "10 of 10 spent");
+
+    let gateway = limited(8);
+    let first = asked(&gateway, 4).expect("room for 4");
+    let guard = first.guard(None);
+    read_through(RequestEnd::of(&guard), Vec::new(), "13").await;
+    drop(guard);
+    assert!(asked(&gateway, 4).is_ok(), "zero-token failure keeps 4");
+    assert!(asked(&gateway, 1).is_err(), "8 of 8 spent");
+}
+
+#[tokio::test]
+async fn a_normal_or_stopped_grpc_stream_never_double_charges_on_drop() {
+    let gateway = limited_in("output_tokens_per_minute", 10);
+    let first = asked(&gateway, 4).expect("room");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 4, 3, 3, 0)),
+        Ok(sglang_chunk(0, 4, 3, 6, 0)),
+        Ok(sglang_complete(0, 4, 6, 0)),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    while stream.next().await.is_some() {}
+    assert!(stream.next().await.is_none());
+    drop((stream, guard));
+    assert!(asked(&gateway, 4).is_ok(), "6 <= 10, not double-charged 12");
+
+    let gateway = limited_in("output_tokens_per_minute", 10);
+    let first = asked(&gateway, 4).expect("room");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 4, 3, 3, 0)),
+        Ok(sglang_chunk(0, 4, 3, 6, 0)),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    stream.abort_past_stop(|| (4, 6, 0));
+    drop(guard);
+    assert!(asked(&gateway, 4).is_ok(), "6 <= 10, not double-charged 12");
+
+    let gateway = limited_in("output_tokens_per_minute", 6);
+    let first = asked(&gateway, 4).expect("room");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 4, 3, 3, 0)),
+        Ok(sglang_complete(0, 4, 3, 0)),
+        Ok(sglang_chunk(1, 4, 4, 4, 0)),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    drop((stream, guard));
+    assert_eq!(refused_for(&gateway, 4).await, "output_tokens");
+
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let (mut prefill, _prefill) = scripted_stream(vec![frame(&hit(0, 7, 1, 4))], "0").await;
+    let mut decode = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 7, 3, 3, 7)),
+        Ok(sglang_chunk(0, 7, 2, 5, 7)),
+    ]);
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    assert!(matches!(prefill.next().await, Some(Ok(_))));
+    assert!(matches!(decode.next().await, Some(Ok(_))));
+    drop((prefill, decode, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode Cancelled in 7 out 3 cached 4"
+    );
+
+    let (heard, guard, end) = heard_request();
+    let shared = SharedEnd::among(end);
+    let (first_share, second_share) = (shared.reader(), shared.reader());
+    let mut first = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 6, 2, 2, 0)),
+        Ok(sglang_complete(0, 6, 2, 0)),
+    ]);
+    first.put_report_layer(RequestEnd::default(), Some(first_share));
+    let mut second = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 7, 3, 3, 0)),
+        Ok(sglang_chunk(0, 7, 4, 7, 0)),
+    ]);
+    second.put_report_layer(RequestEnd::default(), Some(second_share));
+    while first.next().await.is_some() {}
+    assert!(matches!(second.next().await, Some(Ok(_))));
+    drop((first, second, shared, guard));
+    assert_eq!(ends(&heard), ["completed Cancelled in 13 out 5"]);
+}
+
+#[tokio::test]
+async fn cached_tokens_tracks_latest_snapshot_per_choice_across_retraction() {
+    let (heard, guard, end) = heard_request();
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 1, 1, 2)),
+        Ok(sglang_chunk(0, 10, 1, 2, 2)),
+        Ok(sglang_complete(0, 10, 2, 1)),
+    ]);
+    stream.report_through(end);
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed Ok 200 in 10 out 2 cached 1"]);
+
+    let gateway = limited_in("uncached_tokens_per_minute", 10);
+    let first = asked(&gateway, 10).expect("room for 10");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 1, 1, 2)),
+        Ok(sglang_complete(0, 10, 1, 1)),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert_eq!(refused_for(&gateway, 2).await, "uncached_tokens");
+    assert!(asked(&gateway, 1).is_ok(), "9 of 10 uncached spent");
+
+    let (heard, guard, end) = heard_request();
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 1, 1, 4)),
+        Ok(sglang_chunk(1, 10, 1, 1, 2)),
+        Ok(sglang_complete(0, 10, 1, 1)),
+        Ok(sglang_complete(1, 10, 1, 3)),
+    ]);
+    stream.report_through(end);
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed Ok 200 in 10 out 2 cached 3"]);
+
+    let (heard, guard, end) = heard_request();
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 1, 1, 2)),
+        Ok(sglang_chunk(0, 10, 1, 2, 1)),
+        Ok(sglang_chunk(0, 10, 1, 3, 1)),
+    ]);
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed Cancelled in 10 out 2 cached 1"]);
+
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let mut prefill = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 0, 0, 4)),
+        Ok(sglang_complete(0, 10, 0, 1)),
+    ]);
+    let mut decode = ahead_sequence(vec![Ok(sglang_complete(0, 10, 2, 7))]);
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    while prefill.next().await.is_some() {}
+    while decode.next().await.is_some() {}
+    drop((prefill, decode, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode Ok 200 in 10 out 2 cached 1"
+    );
+}
+
+#[tokio::test]
+async fn an_engine_error_complete_charges_gathered_tokens_without_duplicating_delta_chunks() {
+    let vllm_error = |index: u32, prompt: u32, completion: u32| {
+        frame(&vllm::GenerateComplete {
+            finish_reason: "error".to_owned(),
+            ..completed(index, prompt, completion)
+        })
+    };
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) = scripted_stream(vec![vllm_error(0, 10, 5)], "0").await;
+    stream.report_through(end);
+    let Some(Err(err)) = stream.next().await else {
+        panic!("an error item");
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert_eq!(err.message(), super::ENGINE_ERROR_MESSAGE);
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    let gateway = limited_in("output_tokens_per_minute", 4);
+    let first = asked(&gateway, 10).expect("room");
+    let guard = first.guard(None);
+    let (mut stream, _server) = scripted_stream(vec![vllm_error(0, 10, 5)], "0").await;
+    stream.report_through(RequestEnd::of(&guard));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(refused_for(&gateway, 1).await, "output_tokens");
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) = scripted_stream(
+        vec![chunk(0, "abc"), chunk(0, "de"), vllm_error(0, 10, 5)],
+        "0",
+    )
+    .await;
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    let (heard, guard, end) = heard_request();
+    let sglang_error = ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
+        response: Some(sglang::generate_response::Response::Complete(
+            sglang::GenerateComplete {
+                index: 0,
+                finish_reason: "error".to_owned(),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }));
+    let mut stream = ahead_sequence(vec![Ok(sglang_error)]);
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    let (heard, guard, end) = heard_request();
+    let sglang_zero_error = ProtoGenerateResponse::Sglang(Box::new(sglang::GenerateResponse {
+        response: Some(sglang::generate_response::Response::Complete(
+            sglang::GenerateComplete {
+                index: 0,
+                finish_reason: "error".to_owned(),
+                prompt_tokens: 10,
+                completion_tokens: 0,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    }));
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 3, 3, 0)),
+        Ok(sglang_chunk(0, 10, 2, 5, 0)),
+        Ok(sglang_zero_error),
+    ]);
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    let (heard, guard, end) = heard_request();
+    let (stream, _server) = scripted_stream(vec![vllm_error(0, 10, 5)], "0").await;
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+    let mut stream = stream.tracked_decode_side(worker, None);
+    assert_eq!(stream.first_response().await, FirstItem::Failure);
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    let (heard, guard, end) = heard_request();
+    let (child, _server) = scripted_stream(vec![vllm_error(0, 10, 5)], "0").await;
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+    let mut stream = ProtoStream::Fanout(FanoutStream::new(vec![child.tracked(worker, 10, false)]));
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+}
+
+#[tokio::test]
+async fn complete_frames_past_the_choice_cap_still_accumulate_counts() {
+    let completes = [hit(4096, 7, 5, 3), hit(5000, 7, 4, 4)];
+    let frames = completes.iter().map(frame).collect();
+    let (heard, guard, end) = heard_request();
+    read_through(end, frames, "0").await;
+    drop(guard);
+    assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 9 cached 4"]);
+}
+
+#[tokio::test]
+async fn repeated_index_zero_finalized_completes_keep_max_cached_tokens_alongside_chunk_retraction()
+{
+    let (heard, guard, end) = heard_request();
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_complete(0, 10, 2, 4)),
+        Ok(sglang_complete(0, 10, 3, 1)),
+    ]);
+    stream.report_through(end);
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed Ok 200 in 10 out 5 cached 4"]);
+
+    let gateway = limited_in("uncached_tokens_per_minute", 10);
+    let first = asked(&gateway, 10).expect("room for 10");
+    let guard = first.guard(None);
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_complete(0, 10, 2, 4)),
+        Ok(sglang_complete(0, 10, 3, 1)),
+    ]);
+    stream.report_through(RequestEnd::of(&guard));
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert!(asked(&gateway, 4).is_ok(), "6 of 10 uncached spent");
+    assert_eq!(refused_for(&gateway, 1).await, "uncached_tokens");
+
+    let (heard, guard, end) = heard_request();
+    let mut stream = ahead_sequence(vec![
+        Ok(sglang_chunk(0, 10, 1, 1, 6)),
+        Ok(sglang_chunk(0, 10, 1, 2, 3)),
+        Ok(sglang_complete(0, 10, 2, 4)),
+        Ok(sglang_complete(0, 10, 3, 1)),
+    ]);
+    stream.report_through(end);
+    while stream.next().await.is_some() {}
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed Ok 200 in 10 out 5 cached 4"]);
+
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let mut prefill = ahead_sequence(vec![
+        Ok(sglang_complete(0, 10, 0, 4)),
+        Ok(sglang_complete(0, 10, 0, 1)),
+    ]);
+    let mut decode = ahead_sequence(vec![Ok(sglang_complete(0, 10, 2, 7))]);
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    while prefill.next().await.is_some() {}
+    while decode.next().await.is_some() {}
+    drop((prefill, decode, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode Ok 200 in 10 out 2 cached 4"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_delta_chunk_before_an_error_complete_charges_the_completes_tokens() {
+    let vllm_error = |index: u32, prompt: u32, completion: u32| {
+        frame(&vllm::GenerateComplete {
+            finish_reason: "error".to_owned(),
+            ..completed(index, prompt, completion)
+        })
+    };
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) =
+        scripted_stream(vec![chunk_of_ids(0, Vec::new()), vllm_error(0, 7, 3)], "0").await;
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 7 out 3"]);
+
+    let gateway = limited_in("output_tokens_per_minute", 2);
+    let first = asked(&gateway, 7).expect("room");
+    let guard = first.guard(None);
+    let (mut stream, _server) =
+        scripted_stream(vec![chunk_of_ids(0, Vec::new()), vllm_error(0, 7, 3)], "0").await;
+    stream.report_through(RequestEnd::of(&guard));
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(refused_for(&gateway, 1).await, "output_tokens");
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) =
+        scripted_stream(vec![chunk(0, "ab"), vllm_error(0, 10, 5)], "0").await;
+    stream.report_through(end);
+    assert!(matches!(stream.next().await, Some(Ok(_))));
+    assert!(matches!(stream.next().await, Some(Err(_))));
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    for complete_tokens in [1, 3, 99] {
+        let (heard, guard, end) = heard_request();
+        read_through(
+            end,
+            vec![
+                chunk(0, "ab"),
+                chunk(0, "c"),
+                frame(&completed(0, 7, complete_tokens)),
+            ],
+            "0",
+        )
+        .await;
+        drop(guard);
+        assert_eq!(
+            ends(&heard),
+            ["completed Ok 200 in 7 out 3"],
+            "complete_tokens={complete_tokens}"
+        );
+    }
+
+    let (heard, guard, end) = heard_request();
+    read_through(
+        end,
+        vec![chunk_of_ids(0, Vec::new()), frame(&completed(0, 7, 3))],
+        "0",
+    )
+    .await;
+    drop(guard);
+    assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 0"]);
+
+    let (heard, guard, end) = heard_request();
+    read_through(end, vec![frame(&completed(0, 7, 3))], "0").await;
+    drop(guard);
+    assert_eq!(ends(&heard), ["completed Ok 200 in 7 out 3"]);
+}
+
+#[tokio::test]
+async fn an_engine_error_complete_read_ahead_still_charges_gathered_tokens() {
+    let vllm_error = frame(&vllm::GenerateComplete {
+        finish_reason: "error".to_owned(),
+        ..completed(0, 10, 5)
+    });
+
+    let (heard, guard, end) = heard_request();
+    let (mut stream, _server) = scripted_stream(vec![vllm_error.clone()], "0").await;
+    assert!(
+        !matches!(stream.first_item_ahead().await, Some(Ok(r)) if r.is_output()),
+        "an engine error is not output handoff"
+    );
+    stream.report_through(end);
+    let Some(Err(err)) = stream.next().await else {
+        panic!("an error item");
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert_eq!(err.message(), super::ENGINE_ERROR_MESSAGE);
+    drop((stream, guard));
+    assert_eq!(ends(&heard), ["completed ServerError 500 in 10 out 5"]);
+
+    let (heard, pair) = heard_pair();
+    let guards = (pair.prefill.guard(None), pair.decode.guard(None));
+    let (mut prefill, _prefill) = scripted_stream(vec![frame(&hit(0, 10, 1, 4))], "0").await;
+    let (mut decode, _decode) = scripted_stream(vec![vllm_error.clone()], "0").await;
+    assert!(!matches!(decode.first_item_ahead().await, Some(Ok(r)) if r.is_output()));
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://d:30000").build());
+    let mut decode = decode.tracked_decode_side(worker, None);
+    ProtoStream::report_pair_through(&mut prefill, &mut decode, RequestEnd::of(&guards.1));
+    assert!(matches!(prefill.next().await, Some(Ok(_))));
+    assert!(matches!(decode.next().await, Some(Err(_))));
+    drop((prefill, decode, guards, pair));
+    assert_eq!(
+        decode_end(&heard),
+        "completed Decode ServerError 500 in 10 out 5 cached 4"
+    );
+
+    let (mut untracked, _server) = scripted_stream(vec![vllm_error], "0").await;
+    assert!(untracked.first_item_ahead().await.is_some());
+    let Some(Err(err)) = untracked.next().await else {
+        panic!("untracked ahead still rejects engine error");
+    };
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert_eq!(err.message(), super::ENGINE_ERROR_MESSAGE);
 }
