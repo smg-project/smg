@@ -1133,15 +1133,16 @@ impl Since {
 
     /// A booking can outlive the worker. A retired member does not count unless reactivated.
     pub(super) fn gone(&self) {
-        self.retire(false);
+        let _ = self.retire(false);
     }
 
-    /// Retires a surviving membership before a fallible rebind while keeping its placement veto.
-    pub(super) fn retire_for_rebind(&self) {
-        self.retire(true);
+    /// Retires a surviving membership before a fallible rebind while keeping its placement veto,
+    /// returning the pre-retirement `over` marks.
+    pub(super) fn retire_for_rebind(&self) -> u64 {
+        self.retire(true)
     }
 
-    fn retire(&self, keep_veto: bool) {
+    fn retire(&self, keep_veto: bool) -> u64 {
         if !keep_veto {
             self.memberships.store(0, SeqCst);
         }
@@ -1154,6 +1155,7 @@ impl Since {
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
+        was
     }
 }
 

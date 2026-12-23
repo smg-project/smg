@@ -3152,3 +3152,95 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
     });
     assert_eq!(uses, [(7.0, 2)]);
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn two_failed_restates_across_expiry_preserve_full_worker_veto() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let t_w1 = t0 + Duration::from_secs(5);
+    let t_before = t0 + MAX_AGE - Duration::from_secs(2);
+    let t_after = t0 + MAX_AGE + Duration::from_secs(1);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let masks = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+    let workers: Vec<Arc<dyn Worker>> = (0..2)
+        .map(|at| {
+            let w = panicking_reads(
+                ready_worker(&format!("http://two-fail-exp-{at}:8000"), MODEL),
+                Arc::clone(&masks[at]),
+            );
+            assert!(registry.register(Arc::clone(&w)).is_some());
+            w
+        })
+        .collect();
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut admitted = Admitted::new(1);
+    let rule = expiring_queued_and_sent(&mut admitted, 5.0);
+    admitted.admit("batch_inc", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("batch_inc");
+    let list: Arc<[Arc<dyn Worker>]> = workers.clone().into();
+    let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
+
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(10), t0);
+    monitor.flush_pushed_for_test();
+    let p0 = monitor.load_snapshot();
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert_eq!(admitted.reported(&p0, &clock, t0), 0);
+
+    monitor.apply_pushed_load(&workers[1], 0, &QueuedSample(10), t_w1);
+    monitor.flush_pushed_for_test();
+    assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t_w1), 0);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true)
+    );
+
+    // First failed restate before expiry with queued=8 (> 5) marks verdict_lagging.
+    monitor.apply_pushed_load(&workers[0], 0, &QueuedSample(8), t_before);
+    monitor.flush_pushed_for_test();
+    let p_before = monitor.load_snapshot();
+    masks[0].store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&p_before, &clock, t_before), 1);
+
+    // Second failed restate across expiry must uncount w0 without clearing its placement veto.
+    assert_eq!(admitted.refresh(&clock, t_after), (false, 1));
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true),
+        "two failed restates across expiry must preserve full worker's placement veto"
+    );
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(
+        uses,
+        [(10.0, 1)],
+        "w0 must be uncounted after failing across expiry while w1 stays counted"
+    );
+
+    // Recovery before t_before + MAX_AGE applies w0's queued=8 report.
+    masks[0].store(0, SeqCst);
+    let (deferred, faults) = admitted.swept(&clock, t_after + Duration::from_millis(100));
+    drop(deferred);
+    assert_eq!(faults, 0);
+    let mut recovered = Vec::new();
+    admitted.uses(|u| recovered.push((u.used, u.workers)));
+    assert_eq!(recovered, [(18.0, 2)]);
+    assert_eq!(
+        admitted
+            .verdicts(&limits, Some(-100))
+            .overloaded(Role::Single, (ids[0], 0)),
+        Some(true)
+    );
+    drop(list);
+}

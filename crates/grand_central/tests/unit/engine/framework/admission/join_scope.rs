@@ -27,14 +27,14 @@ use smg_worker::{
         counting_url_reads, panicking_reads, ready_worker, without_runtime_state, LoadReaders,
         WorkerMonitor, WorkerRegistry, PANIC_ROUTING_STATE,
     },
-    worker::WorkerStatus,
+    worker::{NamedValue, WorkerStatus},
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
 use super::{
     super::{
         at_the_in_flight_read, booked::Key as BookedKey, put_out::Carried, uncounted_bit,
-        BandTerms, DeferredDrops, Held, OVER_MASK,
+        BandTerms, DeferredDrops, Held, OVER_MASK, UNREPORTED,
     },
     at_the_rejudge, expiring_queued_rule,
     index::index_matches_bindings,
@@ -64,6 +64,7 @@ thread_local! {
     static STAGED_REVAL_PROBES: Cell<usize> = const { Cell::new(0) };
     static UNWIND_KNOWN_PROBES: Cell<usize> = const { Cell::new(0) };
     static PARKED_LIVE_PROBES: Cell<usize> = const { Cell::new(0) };
+    static PRE_READ_CLONES: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(in crate::engine::framework::admission) fn count_provenance_probe() {
@@ -164,6 +165,16 @@ fn parked_live_probes(f: impl FnOnce()) -> usize {
     PARKED_LIVE_PROBES.with(|count| count.set(0));
     f();
     PARKED_LIVE_PROBES.with(Cell::get)
+}
+
+pub(in crate::engine::framework::admission) fn count_pre_read_clone() {
+    PRE_READ_CLONES.with(|count| count.set(count.get() + 1));
+}
+
+fn pre_read_clones(f: impl FnOnce()) -> usize {
+    PRE_READ_CLONES.with(|count| count.set(0));
+    f();
+    PRE_READ_CLONES.with(Cell::get)
 }
 
 struct HeldOfHookGuard;
@@ -9375,4 +9386,625 @@ async fn direct_rejoin_rebind_panic_does_not_revive_dropped_unwind_retry() {
             list_a1_live_rebind,
         ));
     }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn lagging_expiry_restate_failure_keeps_overload_veto_and_loads_only_rule() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let mask = Arc::new(AtomicU8::new(0));
+    let worker = panicking_reads(
+        ready_worker("http://lag-veto-0:8000", MODEL),
+        Arc::clone(&mask),
+    );
+    assert!(registry.register(Arc::clone(&worker)).is_some());
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let mut admitted = Admitted::new(2);
+    let exp_rule = expiring_queued_rule(&mut admitted, 5.0);
+    let loads_rule = load_limit(&[(QUEUED, 1.0)], 5.0, None);
+    admitted.admit("expiring", (i32::MIN, -1), vec![exp_rule], COUNT_ONLY, [0]);
+    admitted.admit(
+        "loads-only",
+        (i32::MIN, -1),
+        vec![loads_rule],
+        COUNT_ONLY,
+        [1],
+    );
+    let lim_exp = admitted.load_limits(0, MODEL).expect("expiring");
+    let lim_loads = admitted.load_limits(1, "model-b").expect("loads-only");
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+    let id = worker_id(&*worker);
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(10), t0);
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+    admitted.staffed(&lim_exp, 0, (&list, &[id], None), Some(&s0), &clock, t0);
+    admitted.staffed(&lim_loads, 0, (&list, &[id], None), Some(&s0), &clock, t0);
+    assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+    assert_eq!(
+        admitted
+            .verdicts(&lim_exp, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true)
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_loads, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true)
+    );
+
+    let t1 = t0 + Duration::from_secs(2);
+    monitor.apply_pushed_load(&worker, 0, &QueuedSample(10), t1);
+    monitor.flush_pushed_for_test();
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&monitor.load_snapshot(), &clock, t1), 1);
+    assert!(admitted.kept.lock().workers[&(id, 0)].verdict_lagging);
+
+    let t_exp = t0 + MAX_AGE + Duration::from_millis(500);
+    assert_eq!(admitted.refresh(&clock, t_exp), (false, 1));
+    assert_eq!(
+        admitted
+            .verdicts(&lim_exp, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "lagging expiry failure on a reported worker must not set UNREPORTED or drop overload veto"
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&lim_loads, Some(-100))
+            .overloaded(Role::Single, (id, 0)),
+        Some(true),
+        "lagging expiry failure must preserve loads-only rule veto"
+    );
+    let over_exp = admitted
+        .member_of(&lim_exp, 0, (id, 0))
+        .expect("exp member")
+        .load
+        .over
+        .load(SeqCst);
+    assert_eq!(over_exp & UNREPORTED, 0);
+    assert_ne!(over_exp & uncounted_bit(0), 0);
+    let mut uses = Vec::new();
+    admitted.uses(|u| uses.push((u.used, u.workers)));
+    assert_eq!(
+        uses,
+        [(0.0, 0), (10.0, 1)],
+        "expiring signal rule must uncount while loads-only rule stays counted"
+    );
+
+    mask.store(0, SeqCst);
+    let (deferred, faults) = admitted.swept(&clock, t_exp + Duration::from_millis(1));
+    drop(deferred);
+    assert_eq!(faults, 0);
+    let mut recovered = Vec::new();
+    admitted.uses(|u| recovered.push((u.used, u.workers)));
+    assert_eq!(recovered, [(10.0, 1), (10.0, 1)]);
+    assert_kept_invariants(&admitted);
+    drop(list);
+
+    // Withdrawal converse: an actually withdrawn report still sets UNREPORTED after lagging expiry.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let rank_zero = get(|| async { Json(one_rank_load_reqs_only(2, 0.0, 0.0)) });
+    let routes = Router::new().route("/v1/loads", rank_zero);
+    let mut server = JoinSet::new();
+    server.spawn(async move { axum::serve(listener, routes).await });
+
+    let mask_wd = Arc::new(AtomicU8::new(0));
+    let builder = <BasicWorkerBuilder>::carrying(&ready_worker(&url, MODEL));
+    let worker_wd = panicking_reads(
+        Arc::new(builder.dp_config(1, 2).build()),
+        Arc::clone(&mask_wd),
+    );
+    let reg_wd = Arc::new(WorkerRegistry::new());
+    assert!(reg_wd.register(Arc::clone(&worker_wd)).is_some());
+    let mon_wd = Arc::new(WorkerMonitor::new(
+        Arc::clone(&reg_wd),
+        Arc::new(LoadReaders::Aware),
+        3600,
+        false,
+        false,
+    ));
+    let tw0 = Instant::now();
+    let mut over_report = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over_report.loads[0].dp_rank = 1;
+    over_report.loads[0].values = vec![NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    }];
+    over_report.sampled_at = Some(tw0);
+    let s_over = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![(worker_wd.url().to_owned(), over_report)],
+        |_| Some(Arc::clone(&worker_wd)),
+    );
+    let over_pub = s_over
+        .update_for(&worker_wd)
+        .expect("over sample")
+        .publication();
+    let mut feed = mon_wd.subscribe();
+    mon_wd.start_event_loop();
+    let s_withdrawn = loop {
+        let snap = feed.borrow().clone();
+        if matches!(snap.update_for(&worker_wd), Some(LoadUpdate::Withdrawn(p)) if p > over_pub) {
+            break snap;
+        }
+        tokio::time::timeout(Duration::from_secs(5), feed.changed())
+            .await
+            .expect("poll within timeout")
+            .expect("feed open");
+    };
+    mon_wd.stop().await;
+    server.abort_all();
+
+    let mut admitted_wd = Admitted::new(1);
+    let wd_rule = expiring_queued_rule(&mut admitted_wd, 5.0);
+    admitted_wd.admit("wd", (i32::MIN, -1), vec![wd_rule], COUNT_ONLY, [0]);
+    let lim_wd = admitted_wd.load_limits(0, MODEL).expect("wd");
+    let list_wd: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_wd)]);
+    let id_wd = worker_id(&*worker_wd);
+    let clock_wd = DecisionClock::new();
+    admitted_wd.staffed(
+        &lim_wd,
+        0,
+        (&list_wd, &[id_wd], None),
+        Some(&s_over),
+        &clock_wd,
+        tw0,
+    );
+    assert_eq!(
+        admitted_wd
+            .verdicts(&lim_wd, Some(-100))
+            .overloaded(Role::Single, (id_wd, 1)),
+        Some(true)
+    );
+    mask_wd.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(
+        admitted_wd.reported(&s_withdrawn, &clock_wd, tw0 + Duration::from_secs(1)),
+        1
+    );
+    assert!(admitted_wd.kept.lock().workers[&(id_wd, 1)].verdict_lagging);
+    assert_eq!(
+        admitted_wd.refresh(&clock_wd, tw0 + MAX_AGE + Duration::from_secs(1)),
+        (false, 1)
+    );
+    let over_wd = admitted_wd
+        .member_of(&lim_wd, 0, (id_wd, 1))
+        .expect("wd member")
+        .load
+        .over
+        .load(SeqCst);
+    assert_ne!(over_wd & UNREPORTED, 0);
+    assert_eq!(
+        admitted_wd
+            .verdicts(&lim_wd, Some(-100))
+            .overloaded(Role::Single, (id_wd, 1)),
+        Some(false)
+    );
+    drop(list_wd);
+}
+
+#[test]
+fn failed_direct_rebind_and_republish_preserves_outstanding_booking() {
+    for shared in [false, true] {
+        let mut admitted = Admitted::new(2);
+        let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+        let enforce = Hold {
+            enforce: true,
+            ..COUNT_ONLY
+        };
+        let rule_a = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        let rule_b = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+        admitted.admit("batch-a", (i32::MIN, -1), vec![rule_a], enforce, [0]);
+        admitted.admit("batch-b", (i32::MIN, -1), vec![rule_b], enforce, [1]);
+        let limits_a = admitted.load_limits(0, MODEL).expect("batch-a");
+        let limits_b = admitted.load_limits(1, "model-b").expect("batch-b");
+        let (clock, now) = (DecisionClock::new(), Instant::now());
+
+        let worker = ready_worker("http://direct-rebind-park-p0:8000", MODEL);
+        let p_id = worker_id(&*worker);
+        let p_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker)]);
+        let pub_a1 = Arc::new(());
+        let pub_b1 = shared.then(|| Arc::new(()));
+        admitted.staffed_published(
+            &limits_a,
+            0,
+            (&p_list, Some(&pub_a1), &[p_id], None, 0),
+            None,
+            &clock,
+            now,
+        );
+        if let Some(pub_b1) = &pub_b1 {
+            admitted.staffed_published(
+                &limits_b,
+                0,
+                (&p_list, Some(pub_b1), &[p_id], None, 0),
+                None,
+                &clock,
+                now,
+            );
+        }
+        let since_a = admitted.member_of(&limits_a, 0, (p_id, 0)).expect("a");
+        let since_b = shared.then(|| admitted.member_of(&limits_b, 0, (p_id, 0)).expect("b"));
+        let part = Part {
+            tokens: 1,
+            uncached: 0,
+            output: 0,
+        };
+        let picked = Target {
+            id: p_id,
+            ..Target::default()
+        };
+        assert!(admitted.record(BookedKey::Seed(1), &limits_a, part, FIRST, &picked));
+        assert_eq!(since_a.load.on.read().0, 1);
+        if shared {
+            assert!(admitted.record(BookedKey::Seed(2), &limits_b, part, FIRST, &picked));
+        }
+
+        drop(pub_a1);
+        drop(pub_b1);
+        let replacement = ready_worker("http://direct-rebind-park-p0:8000", MODEL);
+        let rep_ptr = Arc::as_ptr(&replacement).cast::<()>() as usize;
+        let p_list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&replacement)]);
+        let pub_b2 = Arc::new(());
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _hook = on_held_of(move |w| {
+                if std::ptr::from_ref(w).cast::<()>() as usize == rep_ptr {
+                    panic_any("simulated Held::of panic on direct replacement");
+                }
+            });
+            admitted.staffed_published(
+                &limits_b,
+                0,
+                (&p_list_b, Some(&pub_b2), &[p_id], None, 0),
+                None,
+                &clock,
+                now + Duration::from_secs(1),
+            );
+        }));
+        assert!(unwound.is_err());
+        assert!(admitted.kept.lock().workers[&(p_id, 0)].retired());
+
+        let pub_a2 = Arc::new(());
+        admitted.staffed_published(
+            &limits_a,
+            0,
+            (&p_list, Some(&pub_a2), &[p_id], None, 0),
+            None,
+            &clock,
+            now + Duration::from_secs(2),
+        );
+        let rejoined_a = admitted
+            .member_of(&limits_a, 0, (p_id, 0))
+            .expect("a rejoined");
+        assert!(
+            Arc::ptr_eq(&rejoined_a, &since_a),
+            "republishing after failed direct replacement must reactivate A's retired Since (shared={shared})"
+        );
+        assert_eq!(
+            rejoined_a.load.on.read().0,
+            1,
+            "reactivated Since must keep A's outstanding booking (shared={shared})"
+        );
+        assert!(
+            !limits_a.book(part, FIRST),
+            "reactivated booking must block a second request past limit 1 (shared={shared})"
+        );
+        assert_eq!(
+            admitted
+                .verdicts(&limits_a, Some(-100))
+                .overloaded(Role::Single, (p_id, 0)),
+            Some(true)
+        );
+        if let Some(since_b) = since_b {
+            let pub_b3 = Arc::new(());
+            admitted.staffed_published(
+                &limits_b,
+                0,
+                (&p_list, Some(&pub_b3), &[p_id], None, 0),
+                None,
+                &clock,
+                now + Duration::from_secs(3),
+            );
+            let rejoined_b = admitted
+                .member_of(&limits_b, 0, (p_id, 0))
+                .expect("b rejoined");
+            assert!(Arc::ptr_eq(&rejoined_b, &since_b));
+            assert_eq!(rejoined_b.load.on.read().0, 1);
+            assert!(!limits_b.book(part, FIRST));
+            drop(pub_b3);
+        }
+        assert_kept_invariants(&admitted);
+        drop((pub_b2, pub_a2, p_list_b, p_list));
+    }
+}
+
+#[test]
+fn repeated_key_direct_join_stays_linear_in_provenance_probes() {
+    const REGS: usize = 64;
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "linear-repeated-direct",
+        (i32::MIN, -1),
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            5.0,
+            Some(&tally),
+        )],
+        enforce,
+        [0],
+    );
+    let lim = admitted
+        .load_limits(0, MODEL)
+        .expect("linear-repeated-direct");
+    let (clock, t0) = (DecisionClock::new(), Instant::now());
+
+    let url = "http://direct-repeat-chain:8000";
+    let regs: Vec<Arc<dyn Worker>> = (0..REGS).map(|_| ready_worker(url, MODEL)).collect();
+    let id_k = worker_id(&*regs[0]);
+    let mut lists = Vec::with_capacity(REGS);
+    for w in &regs {
+        let l: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(w)]);
+        admitted.staffed(&lim, 0, (&l, &[id_k], None), None, &clock, t0);
+        lists.push(l);
+    }
+
+    let fresh: Vec<Arc<dyn Worker>> = (0..REGS).map(|_| ready_worker(url, MODEL)).collect();
+    let ids = vec![id_k; REGS];
+    let l_dup: Arc<[Arc<dyn Worker>]> = Arc::from(fresh.clone());
+    let probes = provenance_probes(|| {
+        admitted.staffed(
+            &lim,
+            0,
+            (&l_dup, &ids, None),
+            None,
+            &clock,
+            t0 + Duration::from_secs(1),
+        );
+    });
+    assert!(
+        admitted.kept.lock().workers[&(id_k, 0)].holds(&fresh[REGS - 1]),
+        "last fresh registration must win"
+    );
+    assert!(
+        probes <= 4 * REGS,
+        "repeated-key direct join over {REGS} live registrations must stay linear (<={}), got {probes} probes",
+        4 * REGS
+    );
+
+    // Repeating with the currently bound registration last must not rebind or lose bookings.
+    let since = admitted.member_of(&lim, 0, (id_k, 0)).expect("bound");
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let picked = Target {
+        id: id_k,
+        ..Target::default()
+    };
+    assert!(admitted.record(BookedKey::Seed(1), &lim, part, FIRST, &picked));
+    let other = ready_worker(url, MODEL);
+    let l_same_last: Arc<[Arc<dyn Worker>]> = Arc::from([other, Arc::clone(&fresh[REGS - 1])]);
+    admitted.staffed(
+        &lim,
+        0,
+        (&l_same_last, &[id_k, id_k], None),
+        None,
+        &clock,
+        t0 + Duration::from_secs(2),
+    );
+    let after = admitted.member_of(&lim, 0, (id_k, 0)).expect("still bound");
+    assert!(Arc::ptr_eq(&after, &since));
+    assert_eq!(after.load.on.read().0, 1);
+
+    assert_kept_invariants(&admitted);
+    drop((l_same_last, l_dup, lists));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn refresh_does_not_clone_pre_read_signals_for_due_workers() {
+    const FLEET: usize = 16;
+    const SIGNAL_AGE: Duration = Duration::from_secs(2);
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut fleet = Vec::with_capacity(FLEET);
+    for at in 0..FLEET {
+        let worker = ready_worker(&format!("http://pre-read-fleet-{at}:8000"), MODEL);
+        assert!(registry.register(Arc::clone(&worker)).is_some());
+        fleet.push(worker);
+    }
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        registry,
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let brief_col = SignalColumn::new("brief", "tokens", 0, Some(2_000));
+    let held_col = SignalColumn::new("held", "tokens", 1, u32::try_from(MAX_AGE.as_millis()).ok());
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(&[brief_col.clone(), held_col.clone()]);
+    let signal_rule = LoadLimitRule {
+        signals: [(brief_col, 1.0)].into_iter().collect(),
+        ..load_limit(&[], 10.0, None)
+    };
+    let queued_rule = LoadLimitRule {
+        signals: [(held_col, 1.0)].into_iter().collect(),
+        ..load_limit(&[(QUEUED, 1.0)], 10.0, None)
+    };
+    admitted.admit(
+        "mixed",
+        (i32::MIN, -1),
+        vec![queued_rule, signal_rule],
+        COUNT_ONLY,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("mixed");
+    let list: Arc<[Arc<dyn Worker>]> = fleet.clone().into();
+    let ids: Vec<_> = list.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    for worker in &fleet {
+        monitor.apply_pushed_load(worker, 0, &SignalSample(1, 2.0), t0);
+    }
+    monitor.flush_pushed_for_test();
+    let s0 = monitor.load_snapshot();
+    admitted.staffed(&lim, 0, (&list, &ids, None), Some(&s0), &clock, t0);
+    assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+
+    let t1 = t0 + SIGNAL_AGE + Duration::from_millis(1);
+    let refresh_clones = pre_read_clones(|| {
+        admitted.refresh(&clock, t1);
+    });
+    assert_eq!(
+        refresh_clones, 0,
+        "Update::Refresh supplies no snapshots and must not clone SignalCells for {FLEET} due workers"
+    );
+
+    // An actual new report for one due worker still captures PreRead once.
+    let t2 = t0 + MAX_AGE + Duration::from_millis(1);
+    monitor.apply_pushed_load(&fleet[0], 0, &SignalSample(1, 2.0), t2);
+    monitor.flush_pushed_for_test();
+    let s1 = monitor.load_snapshot();
+    let pub_clones = pre_read_clones(|| {
+        assert_eq!(admitted.reported(&s1, &clock, t2), 0);
+    });
+    assert_eq!(
+        pub_clones, 1,
+        "only the due worker whose report is replaced should clone PreRead cells"
+    );
+    assert_kept_invariants(&admitted);
+    drop(list);
+}
+
+#[test]
+fn replacing_unlisted_idle_worker_without_waiters_does_not_wake() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "idle-replace",
+        (i32::MIN, -1),
+        vec![load_limit(
+            &[(CostTerm::SentRequests, 1.0)],
+            1.0,
+            Some(&tally),
+        )],
+        enforce,
+        [0],
+    );
+    let lim = admitted.load_limits(0, MODEL).expect("idle-replace");
+    let (clock, t0) = (DecisionClock::new(), Instant::now());
+
+    let url = "http://idle-replace-0:8000";
+    let w1 = ready_worker(url, MODEL);
+    let id = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+    assert!(!admitted.staffed(&lim, 0, (&list1, &[id], None), None, &clock, t0));
+    assert_eq!(
+        admitted
+            .member_of(&lim, 0, (id, 0))
+            .expect("w1")
+            .load
+            .over
+            .load(SeqCst),
+        0
+    );
+
+    // Drop list1 so w1 is unlisted, then replace idle w1 with idle w2 with no waiters.
+    drop(list1);
+    let w2 = ready_worker(url, MODEL);
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w2)]);
+    let woke_idle = admitted.staffed(
+        &lim,
+        0,
+        (&list2, &[id], None),
+        None,
+        &clock,
+        t0 + Duration::from_secs(1),
+    );
+    assert!(
+        !woke_idle,
+        "replacing an unlisted idle worker without waiters must not trigger a global wake"
+    );
+
+    // Converse: replacing an unlisted overloaded worker still reports reopening.
+    let part = Part {
+        tokens: 1,
+        uncached: 0,
+        output: 0,
+    };
+    let picked = Target {
+        id,
+        ..Target::default()
+    };
+    assert!(admitted.record(BookedKey::Seed(1), &lim, part, FIRST, &picked));
+    assert_ne!(
+        admitted
+            .member_of(&lim, 0, (id, 0))
+            .expect("w2")
+            .load
+            .over
+            .load(SeqCst)
+            & OVER_MASK,
+        0
+    );
+    drop(list2);
+    let w3 = ready_worker(url, MODEL);
+    let list3: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w3)]);
+    let woke_over = admitted.staffed(
+        &lim,
+        0,
+        (&list3, &[id], None),
+        None,
+        &clock,
+        t0 + Duration::from_secs(2),
+    );
+    assert!(
+        woke_over,
+        "replacing an unlisted overloaded worker must still report reopening"
+    );
+
+    // Sweep path: replacing an unlisted idle worker with a surviving idle registration does not wake.
+    let w4 = ready_worker(url, MODEL);
+    let list4: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w4)]);
+    assert!(!admitted.staffed(
+        &lim,
+        0,
+        (&list4, &[id], None),
+        None,
+        &clock,
+        t0 + Duration::from_secs(3),
+    ));
+    drop(list4);
+    let (deferred, faults) = admitted.swept(&clock, t0 + Duration::from_secs(4));
+    assert_eq!(faults, 0);
+    assert!(
+        !deferred.reopened,
+        "sweeping an unlisted idle worker back onto a surviving idle registration must not wake"
+    );
+    drop(deferred);
+    assert_kept_invariants(&admitted);
+    drop(list3);
 }

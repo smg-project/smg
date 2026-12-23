@@ -1786,6 +1786,21 @@ fn worker_ready(worker: &dyn Worker, payloads: &mut DeferredPayloads) -> Option<
 type PreRead = (Option<(StatedReport, u64)>, SignalCells);
 type PanicSlot<'a> = &'a mut Option<Box<dyn Any + Send>>;
 
+fn clone_pre_read_cells(cells: &SignalCells) -> SignalCells {
+    if cells.row(0).is_some_and(|row| !row.is_empty()) {
+        #[cfg(test)]
+        tests::join_scope::count_pre_read_clone();
+        cells.clone()
+    } else {
+        SignalCells::default()
+    }
+}
+
+enum Reuse<'a> {
+    Parked(&'a Workers, &'a ParkedMap),
+    Retired(Arc<Since>),
+}
+
 pub(super) fn next_deadline(cells: &[SignalCell], columns: &[SignalColumn], now: u64) -> u64 {
     let signals = ReportSignals::new(cells);
     let ends = columns.iter().filter_map(|column| {
@@ -1806,7 +1821,8 @@ fn park_due(
 ) -> u64 {
     if held.valid_through == 0 || now_micros > held.valid_through {
         if held.verdict_lagging {
-            held.uncount_expired(now_micros, Some(&(None, SignalCells::default())));
+            let pre = (held.report, SignalCells::default());
+            held.uncount_expired(now_micros, Some(&pre));
             held.valid_through = u64::MAX;
             held.verdict_lagging = false;
         } else {
@@ -1855,6 +1871,9 @@ struct Held {
     samples: Vec<ReportSample>,
     cells: SignalCells,
     valid_through: u64,
+    /// Set by `step_update` when `read` replaces inputs while a finite deadline survives without a
+    /// completed `restate`; `cells` then cannot tell `park_due` which verdict inputs expired.
+    /// Cleared by a completed `restate`, `park_due` once uncounted, or `invalidate_outgoing`.
     verdict_lagging: bool,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
@@ -1895,6 +1914,7 @@ impl Held {
         snaps: [Option<&LoadSnapshot>; 3],
         clock: &DecisionClock,
         columns: &[SignalColumn],
+        pre_read: Option<&mut Option<PreRead>>,
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
         if snaps.iter().all(Option::is_none) {
@@ -1916,6 +1936,9 @@ impl Held {
         };
         self.publication = update.publication();
         let Some(sample) = update.sample() else {
+            if let Some(slot) = pre_read {
+                *slot = Some((self.report.take(), std::mem::take(&mut self.cells)));
+            }
             self.forget_report();
             return Some(true);
         };
@@ -1929,6 +1952,9 @@ impl Held {
             && same_window
         {
             return Some(false);
+        }
+        if let Some(slot) = pre_read {
+            *slot = Some((self.report, clone_pre_read_cells(&self.cells)));
         }
         let (mut row, at) = stated_report(report, sampled_at, self.role, clock);
         if sample.starting {
@@ -1981,11 +2007,13 @@ impl Held {
             return (old, u64::MAX, false, true);
         }
         let orig = self.valid_through;
-        let pre_read = (orig == 0 || now > orig).then(|| (self.report, self.cells.clone()));
+        let mut pre_read = None;
+        let capture = (orig == 0 || now > orig) && !self.verdict_lagging;
         let read = self.read(
             [given.map(Arc::as_ref), published, retained],
             clock,
             columns,
+            capture.then_some(&mut pre_read),
             payloads,
         );
         let read_ok = read.is_some();
@@ -2428,21 +2456,24 @@ impl Held {
         known_by_number: &FxHashMap<u64, usize>,
         pending_latches: &mut FxHashSet<usize>,
         (expiries, live): Deadlines<'_>,
-    ) {
+    ) -> bool {
         let old = std::mem::replace(&mut self.valid_through, u64::MAX);
         self.verdict_lagging = false;
         update_expiry(expiries, key, old, u64::MAX);
         track_deadline(live, old, u64::MAX);
+        let mut reopened = false;
         for m in &mut self.of {
             m.parts.fill(None);
             let turn = worker::Turn::begin(&m.since.load.restating);
-            m.since.retire_for_rebind();
+            let was = m.since.retire_for_rebind();
+            reopened |= was & (NOT_READY | OVER_MASK) != 0;
             drop(turn);
             m.load_limits.close(m.pool);
             if let Some(&a) = known_by_number.get(&m.load_limits.number()) {
                 pending_latches.insert(a);
             }
         }
+        reopened
     }
 
     fn retired(&self) -> bool {
@@ -2492,20 +2523,29 @@ impl Held {
         key: Key,
         wake: Option<&InFlightWake>,
     ) -> (Arc<dyn Worker>, bool) {
+        let same_worker = Arc::ptr_eq(&self.worker, &new.worker);
         let old = std::mem::replace(self, new);
         let mut reopened = false;
         for member in old.of {
-            reopened |= member.since.load.over.load(SeqCst) & (NOT_READY | OVER_MASK) != 0;
-            member.since.gone();
-            member.load_limits.close(member.pool);
-            let on = member.pool == 0 && member.load_limits.reads_in_flight();
+            let over = member.since.load.over.load(SeqCst);
+            reopened |= over & (NOT_READY | OVER_MASK) != 0;
+            let load_limits = Arc::clone(&member.load_limits);
+            let pool = member.pool;
+            let reuse = (same_worker && over & RETIRED != 0).then(|| Arc::clone(&member.since));
+            if reuse.is_none() {
+                member.since.gone();
+            }
+            load_limits.close(pool);
+            // Drop old member first so Member::drop cannot unregister the reactivated sizing slot.
+            drop(member);
+            let on = pool == 0 && load_limits.reads_in_flight();
             let _ = self.join(
-                &member.load_limits,
-                member.pool,
+                &load_limits,
+                pool,
                 key,
                 wake,
                 Some(rt.clone().filter(|_| on)),
-                None,
+                reuse.map(Reuse::Retired),
             );
         }
         (old.worker, reopened)
@@ -2517,9 +2557,8 @@ impl Held {
         pool: usize,
         key: Key,
         unobservable: bool,
-        rejoin: Option<(&Workers, &ParkedMap)>,
+        (workers, parked): (&Workers, &ParkedMap),
     ) -> Option<(Arc<Since>, ParkedKey)> {
-        let (workers, parked) = rejoin?;
         let pk = (
             load_limits.number(),
             pool,
@@ -2548,7 +2587,7 @@ impl Held {
         (id, first): Key,
         wake: Option<&InFlightWake>,
         pre: Option<Rt>,
-        rejoin: Option<(&Workers, &ParkedMap)>,
+        rejoin: Option<Reuse<'_>>,
     ) -> Option<Option<ParkedKey>> {
         let stands =
             |member: &Member| member.pool == pool && Arc::ptr_eq(&member.load_limits, load_limits);
@@ -2556,9 +2595,31 @@ impl Held {
             let reads_if = pool == 0 && load_limits.reads_in_flight();
             let runtime = pre.unwrap_or_else(|| self.resolve_runtime(reads_if));
             let unobservable = reads_if && runtime.is_none();
-            let resumed = self.resumed_parked(load_limits, pool, (id, first), unobservable, rejoin);
+            let resumed = match rejoin {
+                Some(Reuse::Parked(workers, parked)) => self
+                    .resumed_parked(
+                        load_limits,
+                        pool,
+                        (id, first),
+                        unobservable,
+                        (workers, parked),
+                    )
+                    .map(|(since, pk)| (since, Some(pk))),
+                Some(Reuse::Retired(since)) => {
+                    if since.unobservable == unobservable
+                        && since.load.over.load(SeqCst) & RETIRED != 0
+                    {
+                        Some((since, None))
+                    } else {
+                        since.gone();
+                        None
+                    }
+                }
+                None => None,
+            };
+            let reactivated = resumed.is_some();
             let (since, resumed_key) = match resumed {
-                Some((since, pk)) => (since, Some(pk)),
+                Some((since, pk)) => (since, pk),
                 None => {
                     let load = Arc::new(WorkerLoad {
                         on: Tally::default(),
@@ -2598,7 +2659,7 @@ impl Held {
                 });
                 runtime.register_load_observer(obs)
             });
-            if resumed_key.is_some() {
+            if reactivated {
                 since.reactivate();
             }
             if let Some(sizing) = load_limits.sizing(pool) {
@@ -5839,6 +5900,16 @@ impl Admitted {
             Some(c) => c.iter().filter_map(|&p| of(p as usize)).collect(),
             None => (0..n).filter_map(of).collect(),
         };
+        let mut ukeys = Vec::with_capacity(members.len());
+        let mut last_pos = FxHashMap::default();
+        let mut has_dups = false;
+        for (idx, &(key, _)) in members.iter().enumerate() {
+            if last_pos.insert(key, idx).is_none() {
+                ukeys.push(key);
+            } else {
+                has_dups = true;
+            }
+        }
         let Kept {
             last_cursor,
             known,
@@ -5861,7 +5932,10 @@ impl Admitted {
         let mut resumed_parked = Vec::new();
         let mut staged_retired: Staged<'_, StagedKey> = Staged(Vec::new(), out_workers);
         let mut staged_slots: FxHashMap<StagedKey, usize> = FxHashMap::default();
-        for &(key, worker) in &members {
+        for (idx, &(key, worker)) in members.iter().enumerate() {
+            if has_dups && last_pos[&key] != idx && held.get(&key).is_none_or(|h| !h.retired()) {
+                continue;
+            }
             restate_keys.push(key);
             let held = match held.entry(key) {
                 Entry::Occupied(entry) => {
@@ -5898,19 +5972,26 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         mark_dirty(dirty, key, held.ranks);
-                        if key_lists
+                        let pre_woke = if key_lists
                             .get(&key)
                             .is_none_or(|es| !is_named(es, held.object()))
                         {
                             retry.remove(key, Some(held));
                             let ds = (&mut *expiries, &mut *live_deadlines);
-                            held.invalidate_outgoing(key, known_by_number, pending_latches, ds);
-                        }
+                            Some(held.invalidate_outgoing(
+                                key,
+                                known_by_number,
+                                pending_latches,
+                                ds,
+                            ))
+                        } else {
+                            None
+                        };
                         let ds = (&mut *expiries, &mut *live_deadlines);
                         let (old, woke) = rebind_held(held, worker, key, wake, by_url, ds);
                         *last_cursor = LoadCursor::default();
                         retry.remove(key, Some(held));
-                        if woke {
+                        if pre_woke.unwrap_or(woke) {
                             *reopened = true;
                         }
                         sync_unobservable(unobservable, key, held);
@@ -5921,9 +6002,14 @@ impl Admitted {
                 }
                 Entry::Vacant(entry) => {
                     let mut incoming = Held::of(worker);
-                    if let Some(Some(pk)) =
-                        incoming.join(load_limits, pool, key, wake, None, Some((workers, parked)))
-                    {
+                    if let Some(Some(pk)) = incoming.join(
+                        load_limits,
+                        pool,
+                        key,
+                        wake,
+                        None,
+                        Some(Reuse::Parked(workers, parked)),
+                    ) {
                         resumed_parked.push(pk);
                     }
                     *last_cursor = LoadCursor::default();
@@ -5933,9 +6019,14 @@ impl Admitted {
                     entry.insert(incoming)
                 }
             };
-            if let Some(resumed) =
-                held.join(load_limits, pool, key, wake, None, Some((workers, parked)))
-            {
+            if let Some(resumed) = held.join(
+                load_limits,
+                pool,
+                key,
+                wake,
+                None,
+                Some(Reuse::Parked(workers, parked)),
+            ) {
                 mark_dirty(dirty, key, held.ranks);
                 retry.joined(key, load_limits.number());
                 if let Some(pk) = resumed {
@@ -5974,7 +6065,7 @@ impl Admitted {
                     key,
                     wake,
                     Some(join_rt),
-                    Some((workers, parked)),
+                    Some(Reuse::Parked(workers, parked)),
                 ) {
                     resumed_parked.push(pk);
                 }
@@ -5982,25 +6073,22 @@ impl Admitted {
                 *rebound = true;
             }
         }
+        let ukeys: Box<[_]> = ukeys.into_boxed_slice();
         // From the new generation on, placements whose lists include these IDs owe sends.
-        self.list(members.iter().map(|((id, _), _)| *id));
+        self.list(ukeys.iter().map(|&(id, _)| id));
         let listed = ListLive {
             workers: Arc::downgrade(workers),
             token: live.map(Arc::downgrade),
         };
         let standing = &mut known[known_idx].lists[pool];
-        let mut seen = FxHashSet::default();
-        let ukeys: Box<[_]> = members
-            .iter()
-            .filter_map(|&(k, _)| seen.insert(k).then_some(k))
-            .collect();
         let same = |(_, kept_live, kept_labels, ks): &Listed| {
             kept_live.same_pub(&listed) && *kept_labels == labels && *ks == ukeys
         };
         if !standing.iter().any(same) {
             let lid = *next_list_id;
             *next_list_id += 1;
-            for &(key, worker) in &members {
+            for &key in &ukeys {
+                let worker = members[last_pos[&key]].1;
                 let (es, w) = (key_lists.entry(key).or_default(), Arc::downgrade(worker));
                 es.record((known_idx, pool, lid, listed.clone(), w));
             }
@@ -6310,13 +6398,13 @@ impl Admitted {
                         deferred_workers.push(Arc::clone(&stands));
                         mark_dirty(dirty, *key, held.ranks);
                         retry.remove(*key, Some(held));
-                        held.invalidate_outgoing(
+                        let pre_woke = held.invalidate_outgoing(
                             *key,
                             known_by_number,
                             pending_latches,
                             (expiries, live_deadlines),
                         );
-                        let (old, woke) = rebind_held(
+                        let (old, _) = rebind_held(
                             held,
                             &stands,
                             *key,
@@ -6324,7 +6412,7 @@ impl Admitted {
                             by_url,
                             (expiries, live_deadlines),
                         );
-                        if woke {
+                        if pre_woke {
                             **deferred_reopened = true;
                         }
                         deferred_workers.push(old);
