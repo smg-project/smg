@@ -105,10 +105,12 @@ const UNCOUNTED: u64 =
 /// The engine holds no load record of the worker: the overload veto leaves
 /// out the load limits that read one ([`LoadLimits::report_rules`]).
 const UNREPORTED: u64 = uncounted_bit(put_out::RULES + 1);
+/// Set until [`Since::restated`] publishes an initial verdict for the current activation.
+const UNRESTATED: u64 = uncounted_bit(put_out::RULES + 2);
 const OVER_MASK: u64 = (1 << (put_out::RULES * BandEntries::LEVELS)) - 1;
 const RETIRED: u64 = 1 << 63;
 
-const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 1 < 63);
+const _: () = assert!(put_out::RULES * (BandEntries::LEVELS + 1) + 2 < 63);
 
 const fn has_room(word: u64, level: usize) -> bool {
     word & (UNCOUNTED | OVER << level) == 0
@@ -1625,6 +1627,8 @@ impl WorkerLoadObserver for InFlightMemberObserver {
             return;
         }
         if observer_deferred() {
+            // An open restate turn rejudges once it ends, as `rejudged_step` would hand it over,
+            // and its flush owes any room, so the decrement needs no queued event or wake.
             if let Some(since) = self.since.upgrade() {
                 let turn = since.load.restating.load(SeqCst);
                 if turn & 1 != 0 && since.load.leave_to_restate(turn) {
@@ -2233,7 +2237,9 @@ impl Held {
                 record_panicked(&mut member.last_in_flight);
                 let late_cleared = since.stabilize_with(false, false, Some(&mut pending));
                 cleared = late_cleared
-                    || (cleared && was & !load.over.load(SeqCst) & !(UNCOUNTED | UNREPORTED) != 0);
+                    || (cleared
+                        && was & !load.over.load(SeqCst) & !(UNCOUNTED | UNREPORTED | UNRESTATED)
+                            != 0);
                 reads_full = load_limits
                     .readings(load)
                     .zip(&member.parts)
@@ -2375,7 +2381,7 @@ impl Held {
                     let load = Arc::new(WorkerLoad {
                         on: Tally::default(),
                         sent: Tally::default(),
-                        over: AtomicU64::new(UNCOUNTED | UNREPORTED),
+                        over: AtomicU64::new(UNCOUNTED | UNREPORTED | UNRESTATED),
                         stated: load_limits.unstated(),
                         near: Tally::default(),
                         restating: AtomicU32::new(0),
@@ -3509,11 +3515,11 @@ impl Admitted {
         }
         let faults = defer.sink().faults - before;
         drop(kept);
-        drop(_obs_defer);
-        drop(defer);
         if let Some(panic) = join_panic {
             resume_unwind(panic);
         }
+        drop(_obs_defer);
+        drop(defer);
         (woke, faults)
     }
 

@@ -2240,11 +2240,16 @@ async fn uses_told_defers_readiness_observer_wakes_until_kept_unlocks() {
         let _entered = handle.enter();
         let mut flipped = false;
         admitted.uses_told(|_, _| {
+            assert!(
+                !admitted.kept_locked(),
+                "uses_told must release kept before invoking callback"
+            );
             if !flipped {
                 flipped = true;
                 w0_cb.set_status(WorkerStatus::Ready);
             }
         });
+        assert!(flipped, "uses_told must invoke callback at least once");
         let _ = tx.send(());
     });
     rx.recv_timeout(Duration::from_secs(5))

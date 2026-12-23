@@ -21,8 +21,8 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, RestateOutcome, Senders, Since, Stated, Tally,
-    Update, NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
-    USAGE_WARNED,
+    Update, NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, UNRESTATED,
+    USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -1095,13 +1095,13 @@ impl Since {
                 drop(room_guard);
                 continue;
             }
-            if check_readiness && turn == 0 {
-                return RecheckStep::DEFERRED;
-            }
             let panicked_before = self.load.load_panicked.load(SeqCst);
             let was = self.load.over.load(SeqCst);
             if was & RETIRED != 0 {
                 return RecheckStep::NONE;
+            }
+            if check_readiness && was & UNRESTATED != 0 {
+                return RecheckStep::DEFERRED;
             }
             let mut next = was;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
@@ -1252,7 +1252,7 @@ impl Since {
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
                     self.load_limits.moved_over(was, next);
-                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
+                    let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED | UNRESTATED) != 0;
                     if was != next {
                         if pending.moved(was, next) {
                             self.load_limits.close(self.pool);
@@ -1313,7 +1313,9 @@ impl Since {
         self.load.load_panicked.store(false, SeqCst);
         self.readiness_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
-        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        self.load
+            .over
+            .store(UNCOUNTED | UNREPORTED | UNRESTATED, SeqCst);
         self.memberships.store(2, SeqCst);
     }
 

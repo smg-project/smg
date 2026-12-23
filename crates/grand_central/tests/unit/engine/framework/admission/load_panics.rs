@@ -3492,3 +3492,351 @@ async fn follow_hosts_falling_share_defers_readiness_wake_past_kept_unlock() {
     );
     drop((placed_auto, busy_unobs));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn reactivated_worker_after_failed_initial_readiness_read_does_not_open_on_ready_event() {
+    use std::sync::atomic::AtomicU8;
+
+    use serde_json::json;
+    use smg_worker::{
+        load::state::one_rank_load,
+        test_support::{panicking_reads, PANIC_ROUTING_STATE},
+        worker::WorkerStatus,
+    };
+
+    use crate::{
+        document::spec::{Admission, AppliedSpec, PolicySpec},
+        engine::{
+            decision_engine::DecisionEngine,
+            framework::admission::NOT_READY,
+            in_process::{lists::PublishedList, InProcess, WorkerLists},
+            PlaceRequest, Ticket, Turn, Unplaced,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    fn req_for(list: &PublishedList, ticket: Option<Ticket>) -> PlaceRequest<'_> {
+        PlaceRequest {
+            priority: -100,
+            ticket,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        }
+    }
+
+    let mut doc = PolicySpec::preset("least_load").expect("least_load preset");
+    doc.bindings[0].overload = Some(
+        serde_json::from_value(json!({ "enabled": true, "shed_when_all_vetoed": false }))
+            .expect("overload"),
+    );
+    let admission: Admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{
+                "limit": 4,
+                "metrics": [{ "name": "load.running" }, { "name": "sent.requests" }],
+            }],
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 5 },
+            "queues": [{ "priority": -1, "size": 16, "timeout_ms": 60_000 }],
+        },
+    }))
+    .expect("admission");
+    doc.admissions.insert("batch".to_owned(), admission);
+    doc.bindings[0].admission = Some("batch".to_owned());
+
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("validated spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(
+        ready_worker("http://reactivate-full-w0:8000", MODEL),
+        Arc::clone(&mask),
+    );
+    let w1 = ready_worker("http://reactivate-full-w1:8000", MODEL);
+    let w0_id = worker_id(&*w0);
+    let snapshot = |rows: &[(&Arc<dyn Worker>, i32)], at: Instant| {
+        let entries = rows
+            .iter()
+            .map(|(w, running)| {
+                let mut load = one_rank_load(0, 0.0, 0.0);
+                load.loads[0].num_running_reqs = *running;
+                load.sampled_at = Some(at);
+                (w.url().to_owned(), load)
+            })
+            .collect();
+        LoadSnapshot::from_loads_for_test(entries)
+    };
+
+    let start = Instant::now();
+    engine.admitted_loads(&snapshot(&[(&w0, 3), (&w1, 4)], start), start);
+    let w0_slice: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let list_w0 = PublishedList::new(Arc::clone(&w0_slice));
+    let list_w1 = PublishedList::new(Arc::from([Arc::clone(&w1)]));
+
+    let p0 = engine
+        .place(&req_for(&list_w0, None))
+        .expect("w0 accepts 4th pick at 3/4")
+        .kept();
+    let (limits, since_w0) = engine.with_spec(|spec| {
+        let admitted = spec.engine().admitted().expect("admitted");
+        let limits = admitted.load_limits(0, MODEL).expect("model limits");
+        let since = admitted
+            .member_of(&limits, 0, (w0_id, 0))
+            .expect("w0 staffed");
+        (limits, since)
+    });
+    assert!(since_w0.load.restating.load(SeqCst) > 0);
+
+    let t1 = start + Duration::from_millis(50);
+    engine.admitted_loads(&snapshot(&[(&w0, 4), (&w1, 4)], t1), t1);
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_for(&list_w1, None)) else {
+        panic!("must hold while w1 is full");
+    };
+    let t2 = start + Duration::from_millis(100);
+    engine.admitted_loads(&snapshot(&[(&w0, 4), (&w1, 3)], t2), t2);
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+
+    // Park w0's Since (w0_slice and p0/since_w0 keep list and Since alive across list expiry).
+    drop(list_w0);
+    drop(list_w1);
+    let t3 = start + Duration::from_secs(1);
+    engine.sweep(t3);
+    assert_eq!(since_w0.memberships((w0_id, 0)), 0);
+    assert_eq!(limits.pools[0].open[0].load(SeqCst), 0);
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 0);
+
+    // Store a full report for w0, then reactivate it while the initial readiness read fails.
+    let t4 = t3 + Duration::from_millis(50);
+    engine.admitted_loads(&snapshot(&[(&w0, 4)], t4), t4);
+    let list_w0_rejoined = PublishedList::new(Arc::clone(&w0_slice));
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let Err(Unplaced::Held(arrival)) = engine.place(&req_for(&list_w0_rejoined, None)) else {
+        panic!("reactivated worker with failed initial readiness read must not admit arrival");
+    };
+    drop(engine.turn(arrival));
+    mask.store(0, SeqCst);
+
+    let reactivated = engine.with_spec(|spec| {
+        let admitted = spec.engine().admitted().expect("admitted");
+        admitted
+            .member_of(&limits, 0, (w0_id, 0))
+            .expect("w0 reactivated")
+    });
+    assert!(
+        Arc::ptr_eq(&reactivated, &since_w0),
+        "rejoining the same slice must reactivate the parked Since"
+    );
+    assert!(
+        reactivated.load.restating.load(SeqCst) > 0,
+        "reactivated Since keeps its nonzero restating counter"
+    );
+    assert_eq!(limits.pools[0].open[0].load(SeqCst), 0);
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 0);
+
+    // A Ready event before any restate verdict for this activation must not open capacity.
+    w0.set_status(WorkerStatus::Draining);
+    w0.set_status(WorkerStatus::Ready);
+    assert_eq!(
+        limits.pools[0].open[0].load(SeqCst),
+        0,
+        "Ready event before initial restate verdict must not add reactivated worker to open"
+    );
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 0);
+    assert_ne!(
+        reactivated.load.over.load(SeqCst) & NOT_READY,
+        0,
+        "NOT_READY must remain set until a successful restate runs"
+    );
+
+    let Err(Unplaced::Held(again)) = engine.place(&req_for(&list_w0_rejoined, Some(ticket))) else {
+        panic!("returning ticket must not admit onto full reactivated worker before restate");
+    };
+    assert_eq!(again.id, ticket.id);
+
+    // Once a successful restate evaluates the full report, the worker stays closed until load drops.
+    let t5 = t4 + Duration::from_millis(50);
+    engine.admitted_loads(&snapshot(&[(&w0, 4)], t5), t5);
+    assert_eq!(limits.pools[0].open[0].load(SeqCst), 0);
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 0);
+    assert_ne!(reactivated.load.over.load(SeqCst) & over_bit(0, 0), 0);
+
+    drop(p0);
+    let t6 = t5 + Duration::from_millis(50);
+    engine.admitted_loads(&snapshot(&[(&w0, 3)], t6), t6);
+    assert_eq!(limits.pools[0].open[0].load(SeqCst), 1);
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 1);
+    assert_eq!(engine.turn(again).await, Turn::Now);
+    let placed = engine
+        .place(&req_for(&list_w0_rejoined, Some(again)))
+        .expect("returning ticket admits once load drops below limit");
+    drop(placed);
+
+    // After the initial verdict, Ready recovery works normally without another restate.
+    w0.set_status(WorkerStatus::Draining);
+    assert_eq!(limits.pools[0].open[0].load(SeqCst), 0);
+    w0.set_status(WorkerStatus::Ready);
+    assert_eq!(limits.pools[0].open[0].load(SeqCst), 1);
+    assert_eq!(limits.pools[0].free[0].load(SeqCst), 1);
+}
+
+#[test]
+fn staffed_into_pools_preserves_join_panic_when_deferred_observer_wake_panics() {
+    use std::sync::atomic::AtomicU8;
+
+    use smg_worker::{
+        identity::builder::BasicWorkerBuilder,
+        test_support::{no_health_check, panicking_reads_with, PANIC_METADATA},
+        worker::{WorkerSpec, WorkerStatus, WorkerType},
+    };
+
+    use crate::engine::framework::admission::{DeferredDrops, NOT_READY};
+
+    let prefill_spec = || WorkerSpec {
+        worker_type: WorkerType::Prefill,
+        ..WorkerSpec::new("grpc://staff-join-panic-prefill:9000".to_owned())
+    };
+    let retired: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::from_spec(prefill_spec())
+            .health_config(no_health_check())
+            .build(),
+    );
+    retired.set_status(WorkerStatus::Ready);
+    let prefill: Arc<dyn Worker> = Arc::new(
+        <BasicWorkerBuilder>::from_spec(prefill_spec())
+            .health_config(no_health_check())
+            .build(),
+    );
+    assert!(prefill.inherit_shared_state_from(&*retired));
+    retired.abort_background_tasks();
+    let prefill_id = worker_id(&*prefill);
+    let prefill_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&prefill)]);
+
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+
+    let wake_ran = Arc::new(AtomicBool::new(false));
+    let wake_ran_cb = Arc::clone(&wake_ran);
+    let mut other = Admitted::new(1);
+    other.admit(
+        "other",
+        (i32::MIN, -1),
+        vec![live(0, 10.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    other.share_in_flight_wake(
+        1,
+        Arc::new(move || {
+            wake_ran_cb.store(true, SeqCst);
+            panic_any("deferred observer wake panic");
+        }),
+    );
+    let other_limits = other.load_limits(0, MODEL).expect("other limits");
+    let other_pub = Arc::new(());
+    other.staffed_published(
+        &other_limits,
+        0,
+        (&prefill_list, Some(&other_pub), &[prefill_id], None, 0),
+        None,
+        &clock,
+        start,
+    );
+    let other_member = other
+        .member_of(&other_limits, 0, (prefill_id, 0))
+        .expect("other member");
+    assert_eq!(other_member.load.over.load(SeqCst) & NOT_READY, 0);
+
+    // Mark `other` NOT_READY while leaving STALE_BIT set on `prefill` so `worker_ready` inside
+    // `staffed_into_pools`'s restate republishes readiness and queues `other`'s panicking wake.
+    {
+        let _mark = on_readiness_check(|_| panic_any("mark other not ready"));
+        retired.republish_state();
+    }
+    assert_ne!(other_member.load.over.load(SeqCst) & NOT_READY, 0);
+
+    let drop_count = Arc::new(AtomicUsize::new(0));
+    let dropped_while_unwinding = Arc::new(AtomicBool::new(false));
+    let drop_count_cb = Arc::clone(&drop_count);
+    let unwind_cb = Arc::clone(&dropped_while_unwinding);
+    let decode = panicking_reads_with(
+        ready_worker("http://staff-join-panic-decode:8000", MODEL),
+        Arc::new(AtomicU8::new(PANIC_METADATA)),
+        Arc::new(move || {
+            drop_count_cb.fetch_add(1, SeqCst);
+            if thread::panicking() {
+                unwind_cb.store(true, SeqCst);
+            }
+        }),
+    );
+    let decode_id = worker_id(&*decode);
+    let decode_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&decode)]);
+
+    let mut decode_rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None);
+    decode_rule.pool = 1;
+    decode_rule.role = "decode";
+    decode_rule.index = 1;
+    let mut admitted = Admitted::new(1);
+    admitted.admit(
+        "batch",
+        (i32::MIN, -1),
+        vec![
+            load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None),
+            decode_rule,
+        ],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("pair limits");
+    let p_pub = Arc::new(());
+    let d_pub = Arc::new(());
+    let mut deferred = DeferredDrops::default();
+    let pools = [
+        Some((0, (&prefill_list, Some(&p_pub), &[prefill_id][..], None, 0))),
+        Some((1, (&decode_list, Some(&d_pub), &[decode_id][..], None, 0))),
+    ];
+
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        admitted.staffed_into_pools(
+            &limits,
+            &pools,
+            None,
+            (&clock, start + Duration::from_millis(10)),
+            &mut deferred,
+            (|_| true, |_| {}),
+        )
+    }))
+    .expect_err("staffed_into_pools must propagate the pool-1 join panic");
+
+    assert!(
+        wake_ran.load(SeqCst),
+        "deferred observer wake must still drain during unwind"
+    );
+    assert!(
+        !admitted.kept.is_locked(),
+        "kept must be unlocked before draining observers or unwinding"
+    );
+    assert_eq!(
+        drop_count.load(SeqCst),
+        0,
+        "join_panic payload must propagate intact instead of dropping during observer drain"
+    );
+    assert!(
+        !dropped_while_unwinding.load(SeqCst),
+        "join_panic payload must never drop while unwinding"
+    );
+    assert_ne!(
+        caught.downcast_ref::<&str>().copied(),
+        Some("deferred observer wake panic"),
+        "secondary observer wake panic must not replace join_panic"
+    );
+    drop(caught);
+    assert_eq!(
+        drop_count.load(SeqCst),
+        1,
+        "caught panic payload must be the original pool-1 join_panic"
+    );
+}

@@ -763,4 +763,216 @@ mod deferred_wake_panics {
                 .expect("subsequent pair places once unissued decode clears"),
         );
     }
+
+    fn preemptible_single_spec() -> PolicySpec {
+        let written = json!({
+            "load_limits": {
+                "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }],
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [
+                    { "priority": -1, "size": 8, "timeout_ms": 1000, "can_preempt": true },
+                    { "priority": -11, "size": 8, "timeout_ms": 1000, "preemptible": "before_first_byte" },
+                ],
+            },
+        });
+        let admission: Admission = serde_json::from_value(written).expect("well-formed admission");
+        let mut document = PolicySpec::preset("round_robin").expect("preset");
+        document.generation = 1;
+        document.admissions.insert("batch".to_owned(), admission);
+        document.bindings[0].admission = Some("batch".to_owned());
+        document
+    }
+
+    fn shared_single(tag: &str) -> (Arc<dyn Worker>, Arc<dyn Worker>) {
+        let spec = || WorkerSpec::new(format!("http://{tag}:8000"));
+        let retired: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::from_spec(spec())
+                .health_config(no_health_check())
+                .build(),
+        );
+        retired.set_status(WorkerStatus::Ready);
+        let worker: Arc<dyn Worker> = Arc::new(
+            <BasicWorkerBuilder>::from_spec(spec())
+                .health_config(no_health_check())
+                .build(),
+        );
+        assert!(worker.inherit_shared_state_from(&*retired));
+        retired.abort_background_tasks();
+        (retired, worker)
+    }
+
+    fn install_single_panicking_observer(
+        worker: &Arc<dyn Worker>,
+        message: &'static str,
+    ) -> Arc<AtomicBool> {
+        // Use a `sent.requests` rule so `other` registers only a readiness observer (no load
+        // observer that would fire during `WorkerLoadGuard`'s `decrement_load` before `restated_of`).
+        let doc = holding_spec(
+            PolicySpec::preset("round_robin").expect("preset"),
+            1,
+            json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }] }),
+        );
+        let spec = validated(&doc);
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_cb = Arc::clone(&woke);
+        spec.engine()
+            .admitted()
+            .expect("other admitted")
+            .share_in_flight_wake(
+                1,
+                Arc::new(move || {
+                    woke_cb.store(true, SeqCst);
+                    panic_any(message);
+                }),
+            );
+        let other: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+        let list = PublishedList::new(Arc::from([Arc::clone(worker)]));
+        let req = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        };
+        drop(other.place(&req).expect("other staffs worker"));
+        woke
+    }
+
+    #[test]
+    fn listed_guard_drop_catches_deferred_readiness_wake_panic_as_unheard() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        use tokio::runtime::Builder;
+
+        use crate::{
+            engine::{Turn, Unplaced},
+            tracking::{Placed, Placement, RequestEnd},
+        };
+
+        let rt = Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("current-thread runtime");
+        let _entered = rt.enter();
+
+        let (retired, worker) = shared_single("listed-guard-drop");
+        let engine = hosted(&preemptible_single_spec());
+        let woke =
+            install_single_panicking_observer(&worker, "listed_guard_dropped deferred wake panic");
+
+        let list = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+        let low = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        };
+        let (placed, preemptible) = engine.preemptible(|| engine.place(&low).map(Placement::kept));
+        assert!(preemptible.is_some());
+        let placed = placed.expect("first listed request places at 1/1");
+        let guard = Placed::by_engine(
+            Arc::clone(&placed.worker),
+            Some(Box::new(placed.kept().sides().0)),
+            None,
+        )
+        .guard(None);
+        let _end = RequestEnd::of(&guard);
+
+        let Err(Unplaced::Held(ticket)) = engine.place(&low) else {
+            panic!("second request must wait at 1/1");
+        };
+        let noop = Waker::noop();
+        let mut cx = Context::from_waker(noop);
+        let mut turn = pin!(engine.turn(ticket));
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        // Mark memberships NOT_READY while keeping STALE_BIT set so `restated_of` inside
+        // `GuardHold::drop` republishes readiness and queues `other`'s panicking wake.
+        {
+            let _mark = on_readiness_check(|_| panic_any("mark not ready"));
+            retired.republish_state();
+        }
+
+        drop(guard);
+        assert!(woke.load(SeqCst), "panicking deferred wake must drain");
+        assert_eq!(engine.unheard(), 1, "word_caught must record wake panic");
+        assert_eq!(
+            turn.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "fallback wake must still notify waiting ticket"
+        );
+        drop((preemptible, _end));
+    }
+
+    #[test]
+    fn evicted_listed_guard_drop_catches_deferred_readiness_wake_panic_as_unheard() {
+        use std::{
+            future::Future,
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
+
+        use tokio::runtime::Builder;
+
+        use crate::{
+            engine::{Turn, Unplaced},
+            tracking::{Placed, Placement, RequestEnd},
+        };
+
+        let rt = Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("current-thread runtime");
+        let _entered = rt.enter();
+
+        let (retired, worker) = shared_single("evicted-guard-drop");
+        let engine = hosted(&preemptible_single_spec());
+        let woke =
+            install_single_panicking_observer(&worker, "hand_evicted_room deferred wake panic");
+
+        let list = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+        let low = PlaceRequest {
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        };
+        let high = PlaceRequest {
+            priority: -1,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()))
+        };
+        let (placed, preemptible) = engine.preemptible(|| engine.place(&low).map(Placement::kept));
+        assert!(preemptible.is_some());
+        let placed = placed.expect("listed low-priority request places at 1/1");
+        let guard = Placed::by_engine(
+            Arc::clone(&placed.worker),
+            Some(Box::new(placed.kept().sides().0)),
+            None,
+        )
+        .guard(None);
+        let _end = RequestEnd::of(&guard);
+
+        let Err(Unplaced::Held(ticket)) = engine.place(&high) else {
+            panic!("high-priority arrival must evict low-priority request and wait for its guard");
+        };
+        let noop = Waker::noop();
+        let mut cx = Context::from_waker(noop);
+        let mut turn = pin!(engine.turn(ticket));
+        assert!(turn.as_mut().poll(&mut cx).is_pending());
+
+        {
+            let _mark = on_readiness_check(|_| panic_any("mark not ready"));
+            retired.republish_state();
+        }
+
+        drop(guard);
+        assert!(woke.load(SeqCst), "panicking deferred wake must drain");
+        assert_eq!(engine.unheard(), 1, "word_caught must record wake panic");
+        assert_eq!(
+            turn.as_mut().poll(&mut cx),
+            Poll::Ready(Turn::Now),
+            "evicted handoff must still wake the preempting ticket"
+        );
+        drop((preemptible, _end));
+    }
 }
