@@ -92,7 +92,7 @@ pub use alone::{AloneProfile, InTheWay, NotAlone, Place};
 pub(crate) use canary::NumberHolds;
 pub(crate) use canary::{Canary, CanaryBy};
 use canary::{ASKED, OWN, TAKEN};
-#[cfg(feature = "in-process")]
+#[cfg(feature = "follower")]
 pub(crate) use encode::encode_classes_fit;
 pub use encode::{EncodeItems, EncodePlaced, EncodePool};
 pub use encode_classes::EncoderFacts;

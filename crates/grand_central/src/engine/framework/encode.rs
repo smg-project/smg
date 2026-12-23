@@ -855,11 +855,24 @@ impl Engine {
                 }
             })
         };
+        let scoped_pair = || {
+            cfg!(any(feature = "wasm", feature = "controller"))
+                && super::pair_sides(entry, facts)
+                    .0
+                    .into_iter()
+                    .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()))
+        };
+        let row_wise_deferred = needs
+            && record_over
+            && !built_in
+            && scoped_pair()
+            && profile.hard_filters().all(|f| f.row_wise());
         if needs {
             let any_member = side.encoders.read(
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
+                row_wise_deferred,
                 |at, row, of| wanted.takes(at, row, of),
                 classify,
             );
@@ -976,12 +989,7 @@ impl Engine {
         if !every_prefill {
             let whole = pools.prefills.len();
             let widens = lift && side.encoders.can_widen();
-            let track = widens
-                && cfg!(any(feature = "wasm", feature = "controller"))
-                && super::pair_sides(entry, facts)
-                    .0
-                    .into_iter()
-                    .any(|s| self.marks.get(usize::from(s)).is_some_and(|m| m.scoped()));
+            let track = widens && scoped_pair();
             let deferred = track && side.encoders.has_deferred();
             side.prefill_places.clear();
             let visit = |at: u32| {
@@ -1130,7 +1138,7 @@ impl Engine {
                             && side.encoders.admits_matched_deferred(
                                 encode.encoders,
                                 encode.classes,
-                                profile.hard_filters().all(|f| f.row_wise()),
+                                row_wise_deferred,
                                 open_tail,
                             ));
                     if admits {

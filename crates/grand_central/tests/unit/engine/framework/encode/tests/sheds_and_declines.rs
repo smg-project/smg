@@ -3763,6 +3763,28 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_writes(),
+        0,
+        "successful placement with classes=None must perform 0 deferred setup writes"
+    );
+
+    let same_tags: Vec<String> = (0..=OVER)
+        .map(|at| if at == 0 { "open" } else { "over" }.to_owned())
+        .collect();
+    let (same_derived, same_facts) = derive(&same_tags);
+    let mut same_class_derived = make_same_class();
+    same_class_derived.facts = same_facts;
+    same_class_derived.classes = Some(same_derived);
+    let decision = same_class_derived.decide_in(&scoped_row_wise, &mut scratch);
+    assert_eq!(pair_of(&decision), (0, 0));
+    let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(
+        enc_classes.deferred_setup_writes(),
+        0,
+        "successful placement with classes=Some must perform 0 deferred setup writes"
+    );
 
     let mut distinct_classes = make_same_class();
     distinct_classes.facts = (0..=OVER).map(|at| pushing(at + 1)).collect();
@@ -3770,6 +3792,7 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
 
     let mut sparse = make_same_class();
     sparse.facts = (0..=OVER)
@@ -3779,6 +3802,22 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 0);
+    for (label, eng) in [
+        ("scoped built-in", &scoped_built_in),
+        ("scoped non-row-wise", &scoped_non_row_wise),
+        ("unscoped row-wise", &unscoped_row_wise),
+    ] {
+        let mut fresh = Scratch::new();
+        let decision = sparse.decide_in(eng, &mut fresh);
+        assert_eq!(pair_of(&decision), (0, 0), "{label} sparse pick");
+        let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
+        assert_eq!(enc_classes.deferred_visits(), 0);
+        assert_eq!(
+            enc_classes.deferred_setup_writes(),
+            0,
+            "{label} must perform 0 sparse chain setup writes"
+        );
+    }
 
     let mut open_last = make_same_class();
     open_last.encoders = (0..=OVER)
@@ -3801,6 +3840,7 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert!(picked_prefill < OVER && picked_decode == 0);
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
 
     let mut open_last_same_class = make_same_class();
     open_last_same_class.encoders = open_last.encoders.clone();
@@ -3812,6 +3852,7 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert!(picked_prefill < OVER && picked_decode == 0);
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
 
     let mut partial_open = make_same_class();
     partial_open.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
@@ -3820,25 +3861,35 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     assert_eq!(pair_of(&decision), (0, 0));
     let enc_classes = &scratch.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 0);
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
 
     let mut needs_widen = make_same_class();
     needs_widen.prefill_classes = vec![2];
-    for (label, eng, built_in) in [
-        ("scoped row-wise", &scoped_row_wise, false),
-        ("scoped built-in", &scoped_built_in, true),
-        ("scoped non-row-wise", &scoped_non_row_wise, false),
-        ("unscoped row-wise", &unscoped_row_wise, false),
+    let mut needs_widen_derived = same_class_derived;
+    needs_widen_derived.prefill_classes = vec![2];
+    for (bed_label, bed) in [
+        ("classes=None", &needs_widen),
+        ("classes=Some", &needs_widen_derived),
     ] {
-        let mut fresh = Scratch::new();
-        let decision = needs_widen.decide_in(eng, &mut fresh);
-        assert_eq!(pair_of(&decision), (0, 0), "{label} still widens and picks");
-        let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
-        assert_eq!(enc_classes.deferred_visits(), 0);
-        if built_in {
+        for (label, eng) in [
+            ("scoped row-wise", &scoped_row_wise),
+            ("scoped built-in", &scoped_built_in),
+            ("scoped non-row-wise", &scoped_non_row_wise),
+            ("unscoped row-wise", &unscoped_row_wise),
+        ] {
+            let mut fresh = Scratch::new();
+            let decision = bed.decide_in(eng, &mut fresh);
             assert_eq!(
-                enc_classes.over_slots_capacity(),
+                pair_of(&decision),
+                (0, 0),
+                "{label} ({bed_label}) still widens and picks"
+            );
+            let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
+            assert_eq!(enc_classes.deferred_visits(), 0);
+            assert_eq!(
+                enc_classes.deferred_setup_writes(),
                 0,
-                "built-in profile must not allocate over_slots"
+                "{label} ({bed_label}) must perform 0 deferred setup writes"
             );
         }
     }
@@ -3872,6 +3923,7 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
         (ShedReason::NoEndpoints, "fails-closed")
     );
     let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
     assert_eq!(
         enc_classes.deferred_visits(),
         1,
@@ -3906,13 +3958,14 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
         (ShedReason::NoEndpoints, "fails-closed")
     );
     let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(enc_classes.deferred_setup_writes(), 0);
     assert_eq!(
         enc_classes.deferred_visits(),
         1,
         "multi-class diagnosis stops on the first matched encoder without scanning {OVER} unrelated classes"
     );
-    let warmed_slots_cap = enc_classes.over_slots_capacity();
-    assert!(warmed_slots_cap >= blocked_multi.encoders.len());
+    let warmed_classes_cap = enc_classes.over_classes_capacity();
+    assert!(warmed_classes_cap >= blocked_multi.encoders.len() - 1);
 
     let decision = blocked_multi.decide_in(&scoped_row_wise, &mut fresh);
     assert_eq!(
@@ -3922,9 +3975,9 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
     let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
     assert_eq!(enc_classes.deferred_visits(), 1);
     assert_eq!(
-        enc_classes.over_slots_capacity(),
-        warmed_slots_cap,
-        "warmed multi-class fail-closed diagnosis reuses over_slots without reallocating"
+        enc_classes.over_classes_capacity(),
+        warmed_classes_cap,
+        "warmed multi-class fail-closed diagnosis reuses over_classes without reallocating"
     );
 
     let mut rejecting = scoped_spec
@@ -3942,5 +3995,46 @@ fn deferred_diagnosis_reuses_generation_lists_without_per_class_indexing() {
         enc_classes.deferred_visits(),
         4,
         "exhausting both matched classes visits only their 4 positions, never all 68 overloaded encoders"
+    );
+
+    const SPARSE_CLASSES: u32 = 32;
+    let sparse_base = u32::MAX - SPARSE_CLASSES;
+    let mut sparse_rejecting = scoped_spec
+        .validate_in(&registry, &[])
+        .expect("valid sparse rejecting row-wise");
+    let enc = encode_profile(&sparse_rejecting).expect("encode profile") as usize;
+    own(&mut sparse_rejecting.profiles[enc])
+        .filters
+        .push(Box::new(RowWiseRejectRange(1, 2 * SPARSE_CLASSES)));
+    refold(&mut sparse_rejecting);
+    let mut interleaved_sparse = Bed::new();
+    interleaved_sparse.encoders = (0..=2 * SPARSE_CLASSES)
+        .map(|at| {
+            let base = row(at, Role::Encode, 0, 0);
+            if at == 0 {
+                base
+            } else {
+                overloaded(base)
+            }
+        })
+        .collect();
+    interleaved_sparse.facts = vec![pushing(1)];
+    for _ in 0..2 {
+        for i in 0..SPARSE_CLASSES {
+            interleaved_sparse.facts.push(pushing(sparse_base + i));
+        }
+    }
+    interleaved_sparse.prefills = (0..SPARSE_CLASSES)
+        .map(|at| row(at, Role::Prefill, 1, 0))
+        .collect();
+    interleaved_sparse.prefill_classes = (0..SPARSE_CLASSES).map(|i| sparse_base + i).collect();
+    interleaved_sparse.decodes = vec![row(0, Role::Decode, 1, 0)];
+    let decision = interleaved_sparse.decide_in(&sparse_rejecting, &mut fresh);
+    assert_eq!(shed_of(&decision), (ShedReason::NoEndpoints, NO_STAGE));
+    let enc_classes = &fresh.encode.as_ref().expect("encode scratch").encoders;
+    assert_eq!(
+        enc_classes.deferred_visits(),
+        (2 * SPARSE_CLASSES) as usize,
+        "interleaved sparse fail-closed diagnosis must visit only 2*N entries, never N*(N+1)"
     );
 }
