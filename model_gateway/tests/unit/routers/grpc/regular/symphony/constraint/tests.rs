@@ -2269,7 +2269,8 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
         );
         let bare = derived(AfterReasoning);
         assert_eq!(bare, built(symphony::GrammarStart::AfterReasoning));
-        assert_eq!(unknown, bare, "the tag's own free text holds the thought");
+        assert_eq!(unknown["format"]["type"], "triggered_tags", "{unknown}");
+        assert_ne!(unknown, bare, "a bare invoke in the thought is no call");
         let first = derived(FirstToken);
         assert_eq!(first, built(symphony::GrammarStart::FirstToken));
         assert_eq!(first["format"]["elements"][0]["end"], "</think>", "{first}");

@@ -799,10 +799,14 @@ impl Format {
             }
             // With no call owed this tag and a `Shaped` one take no prefix: an engine could end it
             // inside the call's terminal and write the rest as free text, a call no tag constrains.
-            CallSyntax::Attributed(tags) => (
-                attributed::calls(markers?, tags, &named, count)?,
-                options.at_least_one,
-            ),
+            CallSyntax::Attributed(tags) => {
+                let unknown = matches!(options.start, GrammarStart::Unknown | GrammarStart::Either);
+                let in_thought = options.reasoning_open && unknown;
+                (
+                    attributed::calls(markers?, tags, &named, count, in_thought)?,
+                    options.at_least_one,
+                )
+            }
             CallSyntax::Keyed(tags) => {
                 let markers = markers?;
                 let ways_in = self.ways_into_block(markers, options);

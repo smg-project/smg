@@ -185,7 +185,8 @@ V4.1's, and the registry reads each checkpoint with its own. Beyond that:
   content by the chat adapter where the engines drop it), and the model's end of output there
   closes nothing. The structural tag of a call the request owes is still written as the block: the
   grammar takes the block from a row into the invoke from the wrapping state alone. Where no call is
-  owed, the invoke's opener starts a call outside the block too, held to the same tools.
+  owed, the invoke's opener starts a call outside the block too, held to the same tools, except in a
+  tag the engine may start inside an open thought, where such an invoke is the thought's text.
 - **An invoke's arguments may be one JSON object** in place of the parameter tags
   (`Tags::DSML_V4.json_arguments`; `docs/assemblers.md`, the attributed assembler), as one serving
   engine's own parser for the family reads it: that parser takes the object as the call's

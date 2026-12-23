@@ -23,9 +23,10 @@ pub(super) fn calls(
     tags: &Tags,
     tools: &[&Tool],
     count: Count<'_>,
+    in_thought: bool,
 ) -> Option<Grammar> {
     if tags.typing == Typing::StringAttribute {
-        return string_attribute_calls(markers, tags, tools, count);
+        return string_attribute_calls(markers, tags, tools, count, in_thought);
     }
     let ends = Ends {
         parameter_close: tags.parameter_close,
@@ -97,6 +98,7 @@ fn string_attribute_calls(
     tags: &Tags,
     tools: &[&Tool],
     count: Count<'_>,
+    in_thought: bool,
 ) -> Option<Grammar> {
     let block = markers.block.as_ref()?;
     let text = || Grammar::AnyText {
@@ -155,13 +157,9 @@ fn string_attribute_calls(
             )
         })
         .collect();
-    Some(block_of_invokes(
-        tags,
-        block,
-        Some(markers.call_open),
-        invokes,
-        count,
-    ))
+    // Inside the thought an invoke outside a block is the thought's text.
+    let bare = (!in_thought).then_some(markers.call_open);
+    Some(block_of_invokes(tags, block, bare, invokes, count))
 }
 
 fn typed(string: bool, value: Grammar) -> Grammar {
@@ -323,23 +321,23 @@ mod tests {
                 };
                 let owed = &payload(true, false)["elements"];
                 let begin = owed[0]["value"].as_str().expect("the opener").trim_start();
-                let mut triggers = vec![begin.trim_end()];
-                let mut tags = Vec::new();
-                if let Some(bare) = bare {
-                    triggers.push(bare);
-                    tags.push(owed[1]["tags"][0].clone());
-                }
-                tags.push(value!({"type": "tag", "begin": begin, "content": owed[1], "end": owed[2]["value"]}));
-                let mut expected = value!({
-                    "type": "triggered_tags",
-                    "triggers": triggers,
-                    "tags": tags,
-                    "at_least_one": false,
-                });
-                if one_call {
-                    expected["stop_after_first"] = Value::Bool(true);
-                }
-                for reasoning_open in [false, true] {
+                for (reasoning_open, bare) in [(false, bare), (true, None)] {
+                    let mut triggers = vec![begin.trim_end()];
+                    let mut tags = Vec::new();
+                    if let Some(bare) = bare {
+                        triggers.push(bare);
+                        tags.push(owed[1]["tags"][0].clone());
+                    }
+                    tags.push(value!({"type": "tag", "begin": begin, "content": owed[1], "end": owed[2]["value"]}));
+                    let mut expected = value!({
+                        "type": "triggered_tags",
+                        "triggers": triggers,
+                        "tags": tags,
+                        "at_least_one": false,
+                    });
+                    if one_call {
+                        expected["stop_after_first"] = Value::Bool(true);
+                    }
                     let auto = payload(false, reasoning_open);
                     assert_eq!(auto, expected, "{}", format.name());
                 }
