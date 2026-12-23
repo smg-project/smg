@@ -66,15 +66,17 @@ pub(super) fn calls(
         );
     }
     let invokes = tools.iter().map(|tool| invoke(tool, "", "")).collect();
-    Some(block_of_invokes(tags, block, None, invokes, count))
+    Some(block_of_invokes(tags, block, None, false, invokes, count))
 }
 
 /// An owed call's block is written at once; any other opens from free text, as does an invoke the
-/// table reads outside a block (`bare`, its opener).
+/// table reads outside a block (`bare`, its opener). Text that may be the thought's (`in_thought`)
+/// cannot write that opener, thought text before the thought's close and a call after it.
 fn block_of_invokes(
     tags: &Tags,
     block: &Block<'_>,
     bare: Option<&str>,
+    in_thought: bool,
     invokes: Vec<Tag>,
     count: Count<'_>,
 ) -> Grammar {
@@ -85,6 +87,18 @@ fn block_of_invokes(
             count.separated(invokes),
             Grammar::ConstString(count.end(block.close)),
         ])
+    } else if let (Some(bare), true) = (bare, in_thought) {
+        let text = Grammar::AnyText {
+            excludes: vec![block.open.to_string(), bare.to_string()],
+        };
+        let calls = Tag::new(open, count.separated(invokes), count.end(block.close));
+        let calls = Grammar::Tag(calls);
+        let rest = if count.one {
+            Grammar::Optional(Box::new(calls))
+        } else {
+            Grammar::Star(Box::new(Grammar::Sequence(vec![calls, text.clone()])))
+        };
+        Grammar::Sequence(vec![text, rest])
     } else {
         let mut outside = bare.map_or_else(Vec::new, |_| invokes.clone());
         outside.push(Tag::new(open, count.separated(invokes), block.close));
@@ -157,9 +171,10 @@ fn string_attribute_calls(
             )
         })
         .collect();
-    // Inside the thought an invoke outside a block is the thought's text.
-    let bare = (!in_thought).then_some(markers.call_open);
-    Some(block_of_invokes(tags, block, bare, invokes, count))
+    let bare = Some(markers.call_open);
+    Some(block_of_invokes(
+        tags, block, bare, in_thought, invokes, count,
+    ))
 }
 
 fn typed(string: bool, value: Grammar) -> Grammar {
@@ -285,7 +300,15 @@ mod tests {
     use openai_protocol::common::Tool;
     use serde_json::{json as value, Value};
 
-    use crate::{format::Format, formats, grammar::Options, testing::tool};
+    use crate::{
+        format::Format,
+        formats,
+        grammar::{
+            GrammarStart::{AfterReasoning, Unknown},
+            Options,
+        },
+        testing::tool,
+    };
 
     fn strict_tool(name: &str, parameters: Value) -> Tool {
         let mut tool = tool(name, parameters);
@@ -309,38 +332,52 @@ mod tests {
             (formats::deepseek_v4_1(), Some("<｜DSML｜ invoke name=\"")),
         ] {
             for one_call in [false, true] {
-                let payload = |at_least_one, reasoning_open| {
+                let payload = |at_least_one, reasoning_open, start| {
                     let options = Options {
                         at_least_one,
                         reasoning_open,
                         one_call,
+                        start,
                         ..Options::default()
                     };
                     let grammar = format.grammar_for(&tools, options).expect("a grammar");
                     grammar.payload()["format"].take()
                 };
-                let owed = &payload(true, false)["elements"];
+                let owed = &payload(true, false, Unknown)["elements"];
                 let begin = owed[0]["value"].as_str().expect("the opener").trim_start();
-                for (reasoning_open, bare) in [(false, bare), (true, None)] {
-                    let mut triggers = vec![begin.trim_end()];
-                    let mut tags = Vec::new();
-                    if let Some(bare) = bare {
-                        triggers.push(bare);
-                        tags.push(owed[1]["tags"][0].clone());
-                    }
-                    tags.push(value!({"type": "tag", "begin": begin, "content": owed[1], "end": owed[2]["value"]}));
-                    let mut expected = value!({
-                        "type": "triggered_tags",
-                        "triggers": triggers,
-                        "tags": tags,
-                        "at_least_one": false,
-                    });
-                    if one_call {
-                        expected["stop_after_first"] = Value::Bool(true);
-                    }
-                    let auto = payload(false, reasoning_open);
-                    assert_eq!(auto, expected, "{}", format.name());
+                let block = value!({"type": "tag", "begin": begin, "content": owed[1], "end": owed[2]["value"]});
+                let mut triggers = vec![begin.trim_end()];
+                let mut tags = Vec::new();
+                if let Some(bare) = bare {
+                    triggers.push(bare);
+                    tags.push(owed[1]["tags"][0].clone());
                 }
+                tags.push(block.clone());
+                let mut expected = value!({
+                    "type": "triggered_tags",
+                    "triggers": triggers,
+                    "tags": tags,
+                    "at_least_one": false,
+                });
+                if one_call {
+                    expected["stop_after_first"] = Value::Bool(true);
+                }
+                for answer in [
+                    payload(false, false, Unknown),
+                    payload(false, true, AfterReasoning),
+                ] {
+                    assert_eq!(answer, expected, "{}", format.name());
+                }
+                if bare.is_some() {
+                    let text = value!({"type": "any_text", "excludes": triggers});
+                    let rest = if one_call {
+                        value!({"type": "optional", "content": block})
+                    } else {
+                        value!({"type": "star", "content": {"type": "sequence", "elements": [block, text]}})
+                    };
+                    expected = value!({"type": "sequence", "elements": [text, rest]});
+                }
+                assert_eq!(payload(false, true, Unknown), expected, "{}", format.name());
             }
         }
     }
