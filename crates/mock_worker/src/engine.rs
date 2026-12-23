@@ -10207,8 +10207,8 @@ mod tests {
             kv_cache_groups: vec![sw(4)],
             ..base_params(4, 20, 5, 4)
         };
-        let mamba_only = EngineParams {
-            kv_cache_groups: vec![mamba.clone()],
+        let win_mamba = EngineParams {
+            kv_cache_groups: vec![sw(8), mamba.clone()],
             ..base_params(4, 20, 5, 4)
         };
         let configs = [
@@ -10217,7 +10217,7 @@ mod tests {
             ("hybrid_bs16", hybrid(16, 64, 20, 8), (36, 12, 600)),
             ("window_only", win_only, (16, 8, 600)),
             ("window_only_1blk", win_only_1blk, (12, 8, 600)),
-            ("mamba_only", mamba_only, (12, 8, 600)),
+            ("window_mamba", win_mamba, (16, 8, 600)),
         ];
         let want = COV_REMOVED | COV_CACHED;
         for (name, p, shape) in &configs {
