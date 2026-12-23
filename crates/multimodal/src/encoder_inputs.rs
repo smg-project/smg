@@ -2132,6 +2132,107 @@ mod tests {
     }
 
     #[test]
+    fn bf16_avx2_64_float_threshold_and_lengths_0_to_200_match_scalar() {
+        // Covers every IEEE-754 special class (zeros, infs, qNaN/sNaN payloads, denormals,
+        // tie-to-even halfways, largest finite 0x7f7f_7fff, and overflow boundary 0x7f7f_8000).
+        let specials = [
+            f32::from_bits(0x0000_0000),
+            f32::from_bits(0x8000_0000),
+            f32::from_bits(0x0000_0001),
+            f32::from_bits(0x0000_8000),
+            f32::from_bits(0x0001_8000),
+            f32::from_bits(0x007f_ffff),
+            f32::from_bits(0x3f80_8000),
+            f32::from_bits(0x3f81_8000),
+            f32::from_bits(0xbf80_8000),
+            f32::from_bits(0xbf81_8000),
+            f32::from_bits(0x7f7f_7fff),
+            f32::from_bits(0x7f7f_8000),
+            f32::from_bits(0xff7f_8000),
+            f32::from_bits(0x7f80_0000),
+            f32::from_bits(0xff80_0000),
+            f32::from_bits(0x7fc0_0000),
+            f32::from_bits(0xffc0_0000),
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xffff_ffff),
+        ];
+        let mut src: Vec<f32> = (0..200u32)
+            .map(|i| f32::from_bits(0x3e80_0000 + i.wrapping_mul(0x0001_3579)))
+            .collect();
+        for (i, &v) in specials.iter().enumerate() {
+            src[i] = v;
+            src[63 + i] = v;
+            src[128 + i] = v;
+            src[180 + i] = v;
+        }
+        let want_all: Vec<u8> = src
+            .iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        let active = bf16_avx2_runs();
+        for len in 0..=200usize {
+            let mut dst = vec![0xA5_u8; len * 2];
+            let (_, v0) = bf16_avx2_stats();
+            let b0 = bf16_avx2_blocks64();
+            write_floats(&mut dst, &src[..len], EncoderDtype::BFloat16);
+            let (_, v1) = bf16_avx2_stats();
+            let b1 = bf16_avx2_blocks64();
+            let expect_b64 = if active && len >= BF16_WORDS_OUT_OF_LINE {
+                len / 64
+            } else {
+                0
+            };
+            let expect_vals = if active && len >= BF16_WORDS_OUT_OF_LINE {
+                len & !15
+            } else {
+                0
+            };
+            assert_eq!(b1 - b0, expect_b64, "64-float blocks at len={len}");
+            assert_eq!(v1 - v0, expect_vals, "avx2 values at len={len}");
+            assert_eq!(dst, want_all[..len * 2], "bf16 bytes at len={len}");
+        }
+    }
+
+    #[test]
+    fn write_floats_f32_and_u8_copy_and_convert_lengths_0_to_200_into_dirty_buffer() {
+        let specials = [
+            0.0_f32,
+            -0.0,
+            f32::from_bits(0x0000_0001),
+            127.5,
+            -3.2,
+            255.4,
+            256.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_1234),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xffff_ffff),
+        ];
+        let mut src: Vec<f32> = (0..200u32).map(|i| (i as f32) * 1.37 - 12.5).collect();
+        for (i, &v) in specials.iter().enumerate() {
+            src[i] = v;
+            src[64 + i] = v;
+            src[188 + i] = v;
+        }
+        let want_f32: Vec<u8> = src.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let want_u8: Vec<u8> = src
+            .iter()
+            .map(|v| v.round().clamp(0.0, 255.0) as u8)
+            .collect();
+        for len in 0..=200usize {
+            let mut dst_f32 = vec![0xA5_u8; len * 4];
+            write_floats(&mut dst_f32, &src[..len], EncoderDtype::Float32);
+            assert_eq!(dst_f32, want_f32[..len * 4], "f32 bytes at len={len}");
+
+            let mut dst_u8 = vec![0xA5_u8; len];
+            write_floats(&mut dst_u8, &src[..len], EncoderDtype::Uint8);
+            assert_eq!(dst_u8, want_u8[..len], "u8 bytes at len={len}");
+        }
+    }
+
+    #[test]
     fn bf16_strided_rows_match_scalar_bits_and_enter_avx2_road() {
         let active = bf16_avx2_runs();
         for tile in [32usize, 48, 50] {
