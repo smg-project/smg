@@ -551,26 +551,22 @@ fn fill_mag_cols_sub(
     n_fft: usize,
     fft_bins: usize,
 ) -> bool {
-    let sub_count = frames.len() / n_fft;
-    assert!(
-        fft_bins <= n_fft
-            && frames.len().is_multiple_of(n_fft)
-            && k_start
-                .checked_add(sub_count)
-                .is_some_and(|end| end <= FRAMES_PER_CHUNK),
-        "fill_mag_cols_sub shape mismatch"
-    );
+    assert!(n_fft > 0 && fft_bins <= n_fft);
     let mag_cols = &mut mag_cols[..fft_bins];
     let mut sub_finite = true;
-    for j in 0..sub_count {
-        let k = k_start + j;
-        let bins = &frames[j * n_fft..j * n_fft + fft_bins];
+    let mut off = 0;
+    let mut k = k_start;
+    while off < frames.len() {
+        assert!(k < FRAMES_PER_CHUNK);
+        let bins = &frames[off..off + n_fft][..fft_bins];
         for b in 0..fft_bins {
             let bin = bins[b];
             let m = bin.re.mul_add(bin.re, bin.im * bin.im).max(1e-10).sqrt();
             mag_cols[b].0[k] = m;
             sub_finite &= m.is_finite();
         }
+        off += n_fft;
+        k += 1;
     }
     sub_finite
 }
