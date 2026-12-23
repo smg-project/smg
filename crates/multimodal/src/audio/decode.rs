@@ -1343,6 +1343,28 @@ mod tests {
         assert_eq!(decoded.samples.capacity(), 3_000);
     }
 
+    pub(super) mod symphonia_planar_test {
+        use std::cell::Cell;
+
+        thread_local! {
+            static DIRECT: Cell<usize> = const { Cell::new(0) };
+            static FALLBACK: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub(in super::super) fn record_direct() {
+            DIRECT.set(DIRECT.get() + 1);
+        }
+
+        pub(in super::super) fn record_fallback() {
+            FALLBACK.set(FALLBACK.get() + 1);
+        }
+
+        /// Tracks synchronous in-thread calls only (not async `spawn_blocking` hops).
+        pub(super) fn take() -> (usize, usize) {
+            (DIRECT.replace(0), FALLBACK.replace(0))
+        }
+    }
+
     fn reference_symphonia_mono(
         buf: &GenericAudioBufferRef<'_>,
         channels: usize,
@@ -1406,7 +1428,7 @@ mod tests {
         let frames = planes[0].len();
         let mut buf = AudioBuffer::new(
             AudioSpec::new(16_000, Channels::Discrete(ch as u16)),
-            frames,
+            frames + 64,
         );
         if frames > 0 {
             buf.render_silence(Some(frames));
@@ -1441,7 +1463,7 @@ mod tests {
                 0,
                 true,
             );
-            let planes: Vec<Vec<i16>> = (0..ch)
+            let mut planes: Vec<Vec<i16>> = (0..ch)
                 .map(|c| {
                     edges
                         .iter()
@@ -1452,12 +1474,15 @@ mod tests {
                         .collect()
                 })
                 .collect();
+            for (c, plane) in planes.iter_mut().enumerate() {
+                plane.push(if c == 0 { 1 } else { 0 });
+            }
             let buf = make_planar_buf(&planes);
             assert_planar_matches_reference(
                 "s16",
                 &GenericAudioBufferRef::S16(&buf),
                 ch,
-                edges.len(),
+                edges.len() + 1,
                 true,
             );
         }
@@ -1509,7 +1534,7 @@ mod tests {
 
     #[test]
     fn symphonia_planar_f32_and_fallback_variants_match_interleaved_reference() {
-        use symphonia::core::audio::sample::i24;
+        use symphonia::core::audio::sample::{i24, u24};
         let edges = [
             -1.0_f32,
             1.0,
@@ -1530,7 +1555,7 @@ mod tests {
                 0,
                 true,
             );
-            let planes: Vec<Vec<f32>> = (0..ch)
+            let mut planes: Vec<Vec<f32>> = (0..ch)
                 .map(|c| {
                     edges
                         .iter()
@@ -1545,16 +1570,39 @@ mod tests {
                         .collect()
                 })
                 .collect();
+            if ch == 2 {
+                for (l, r) in [
+                    (f32::from_bits(1), f32::from_bits(1)),
+                    (f32::MAX, f32::MAX),
+                    (f32::from_bits(0x7fc0_0001), f32::from_bits(0x7fc0_0002)),
+                ] {
+                    planes[0].push(l);
+                    planes[1].push(r);
+                }
+            } else if ch >= 6 {
+                for (c, plane) in planes.iter_mut().enumerate() {
+                    plane.push(match c {
+                        0 => 1.0,
+                        1 => -1.0,
+                        2 => 1e-7,
+                        _ => 0.0,
+                    });
+                }
+            }
+            let n = planes[0].len();
             let buf = make_planar_buf(&planes);
-            assert_planar_matches_reference(
-                "f32",
-                &GenericAudioBufferRef::F32(&buf),
-                ch,
-                edges.len(),
-                true,
-            );
+            assert_planar_matches_reference("f32", &GenericAudioBufferRef::F32(&buf), ch, n, true);
         }
-        // Fallback road: channels > PLANAR_MIX_MAX_CHANNELS and non-direct sample variants.
+
+        let empty9 = make_planar_buf::<f32>(&vec![Vec::new(); 9]);
+        assert_planar_matches_reference(
+            "f32-9ch-empty",
+            &GenericAudioBufferRef::F32(&empty9),
+            9,
+            0,
+            false,
+        );
+
         let ch9: Vec<Vec<f32>> = (0..9)
             .map(|c| vec![(c as f32) * 0.1 - 0.4, -0.0_f32, 0.5 - (c as f32) * 0.05])
             .collect();
@@ -1563,6 +1611,21 @@ mod tests {
 
         let bu8 = make_planar_buf(&[vec![0_u8, 128, 255, 1, 254], vec![255, 128, 0, 64, 192]]);
         assert_planar_matches_reference("u8", &GenericAudioBufferRef::U8(&bu8), 2, 5, false);
+
+        let bu16 = make_planar_buf(&[vec![0_u16, 32_768, u16::MAX], vec![u16::MAX, 1, 16_384]]);
+        assert_planar_matches_reference("u16", &GenericAudioBufferRef::U16(&bu16), 2, 3, false);
+
+        let bu24 = make_planar_buf(&[
+            vec![u24::MIN, u24::MID, u24::MAX],
+            vec![u24::MAX, u24(1), u24::MID],
+        ]);
+        assert_planar_matches_reference("u24", &GenericAudioBufferRef::U24(&bu24), 2, 3, false);
+
+        let bu32 = make_planar_buf(&[vec![0_u32, 1 << 31, u32::MAX], vec![u32::MAX, 1, 1 << 30]]);
+        assert_planar_matches_reference("u32", &GenericAudioBufferRef::U32(&bu32), 2, 3, false);
+
+        let bs8 = make_planar_buf(&[vec![i8::MIN, 0, i8::MAX], vec![i8::MAX, -1, 64]]);
+        assert_planar_matches_reference("s8", &GenericAudioBufferRef::S8(&bs8), 2, 3, false);
 
         let bs24 = make_planar_buf(&[
             vec![i24::MIN, i24::MAX, i24(-1), i24(0), i24(1)],
@@ -1575,6 +1638,261 @@ mod tests {
             vec![0.5_f64, -0.0, -0.25, -2.0 / 7.0],
         ]);
         assert_planar_matches_reference("f64", &GenericAudioBufferRef::F64(&bf64), 2, 4, false);
+    }
+
+    #[test]
+    fn symphonia_planar_declines_mismatched_shapes_to_fallback() {
+        let s16_1 = make_planar_buf(&[vec![1_i16, 2, 3, 4, 5]]);
+        let s32_2 = make_planar_buf(&[vec![1_i32, 2, 3, 4, 5], vec![5, 4, 3, 2, 1]]);
+        let f32_2 = make_planar_buf(&[
+            vec![0.1_f32, 0.2, 0.3, 0.4, 0.5],
+            vec![0.5, 0.4, 0.3, 0.2, 0.1],
+        ]);
+
+        // Wrong frame count (including frames == 0 on a non-empty buffer) and wrong channel count
+        // must decline the direct road and panic inside fallback copy/mix just as on `main`.
+        for bad_frames in [0_usize, 3] {
+            assert!(!append_planar_with(
+                &s16_1,
+                1,
+                bad_frames,
+                &mut Vec::new(),
+                |s| f32::from(s) * S16_TO_F32_SCALE
+            ));
+            assert!(!append_planar_with(
+                &s32_2,
+                2,
+                bad_frames,
+                &mut Vec::new(),
+                |s| (s as f32) * S32_TO_F32_SCALE
+            ));
+            assert!(!append_planar_with(
+                &f32_2,
+                2,
+                bad_frames,
+                &mut Vec::new(),
+                |s| s
+            ));
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut mono = Vec::new();
+                    let mut inter = Vec::new();
+                    append_symphonia_mono(
+                        &GenericAudioBufferRef::S32(&s32_2),
+                        2,
+                        bad_frames,
+                        bad_frames * 2,
+                        &mut mono,
+                        &mut inter,
+                    );
+                })
+                .is_err(),
+                "S32 bad_frames={bad_frames} must panic in fallback"
+            );
+        }
+        assert!(!append_planar_with(
+            &s16_1,
+            2,
+            5,
+            &mut Vec::new(),
+            |s| f32::from(s) * S16_TO_F32_SCALE
+        ));
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut mono = Vec::new();
+                let mut inter = Vec::new();
+                append_symphonia_mono(
+                    &GenericAudioBufferRef::S16(&s16_1),
+                    2,
+                    5,
+                    10,
+                    &mut mono,
+                    &mut inter,
+                );
+            })
+            .is_err(),
+            "mismatched num_planes != channels must panic in fallback"
+        );
+        let zero_plane = AudioBuffer::<f32>::default();
+        assert!(!append_planar_with(
+            &zero_plane,
+            0,
+            4,
+            &mut Vec::new(),
+            |s| s
+        ));
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut mono = Vec::new();
+                let mut inter = Vec::new();
+                append_symphonia_mono(
+                    &GenericAudioBufferRef::F32(&zero_plane),
+                    0,
+                    4,
+                    0,
+                    &mut mono,
+                    &mut inter,
+                );
+            })
+            .is_err(),
+            "channels == 0 must panic in fallback"
+        );
+    }
+
+    fn wav_pcm_raw(
+        sample_rate: u32,
+        channels: u16,
+        format_tag: u16,
+        bits: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let block_align = channels * (bits / 8);
+        let mut out = Vec::with_capacity(44 + data.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&format_tag.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn flac_verbatim_i16_mono(frames_a: &[i16], frames_b: &[i16]) -> Vec<u8> {
+        fn crc8(data: &[u8]) -> u8 {
+            data.iter().fold(0_u8, |mut c, &b| {
+                c ^= b;
+                for _ in 0..8 {
+                    c = if c & 0x80 != 0 {
+                        (c << 1) ^ 0x07
+                    } else {
+                        c << 1
+                    };
+                }
+                c
+            })
+        }
+        fn crc16(data: &[u8]) -> u16 {
+            data.iter().fold(0_u16, |mut c, &b| {
+                c ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    c = if c & 0x8000 != 0 {
+                        (c << 1) ^ 0x8005
+                    } else {
+                        c << 1
+                    };
+                }
+                c
+            })
+        }
+        let total = (frames_a.len() + frames_b.len()) as u64;
+        let mut out = b"fLaC".to_vec();
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
+        let mut si = [0_u8; 34];
+        si[0..2].copy_from_slice(&16_u16.to_be_bytes());
+        si[2..4].copy_from_slice(&64_u16.to_be_bytes());
+        let packed: u64 = (16_000_u64 << 44) | (15_u64 << 36) | total;
+        si[10..18].copy_from_slice(&packed.to_be_bytes());
+        out.extend_from_slice(&si);
+        let mut sample_pos = 0_u8;
+        for chunk in [frames_a, frames_b] {
+            let mut frame = vec![0xFF, 0xF9, 0x65, 0x08, sample_pos, (chunk.len() - 1) as u8];
+            frame.push(crc8(&frame));
+            frame.push(0x02);
+            for &s in chunk {
+                frame.extend_from_slice(&s.to_be_bytes());
+            }
+            let c16 = crc16(&frame);
+            frame.extend_from_slice(&c16.to_be_bytes());
+            out.extend_from_slice(&frame);
+            sample_pos += chunk.len() as u8;
+        }
+        out
+    }
+
+    #[test]
+    fn symphonia_real_decode_uses_direct_and_fallback_roads_with_short_tail_packet() {
+        // Multi-packet WAVs (3,000 frames -> 1,152 + 1,152 + 696 short tail packet):
+        let _ = symphonia_planar_test::take();
+        let wav_s16 = wav_i16(16_000, 2, &vec![12_345_i16; 6_000]);
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(wav_s16)).unwrap();
+        assert_eq!(d.samples.len(), 3_000);
+        assert_eq!(symphonia_planar_test::take(), (3, 0), "S16 stereo WAV road");
+
+        let wav_f32_bytes = wav_f32(16_000, 2, &vec![0.25_f32; 6_000]);
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(wav_f32_bytes)).unwrap();
+        assert_eq!(d.samples.len(), 3_000);
+        assert_eq!(symphonia_planar_test::take(), (3, 0), "F32 stereo WAV road");
+
+        let s32_raw: Vec<u8> = (0..6_000_i32)
+            .flat_map(|i| (i * 100_000).to_le_bytes())
+            .collect();
+        let wav_s32 = wav_pcm_raw(16_000, 2, 1, 32, &s32_raw);
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(wav_s32)).unwrap();
+        assert_eq!(d.samples.len(), 3_000);
+        assert_eq!(symphonia_planar_test::take(), (3, 0), "S32 stereo WAV road");
+
+        // CAF S16 mono:
+        let d = decode_audio_mono_f32_symphonia(Bytes::from(caf_i16_mono(16, 16_384))).unwrap();
+        assert_eq!(d.samples.len(), 1);
+        assert_eq!(symphonia_planar_test::take(), (1, 0), "CAF S16 road");
+
+        // Real 2-frame verbatim FLAC (S32, capacity=64, 16-frame packet + 7-frame short tail):
+        let flac_a: Vec<i16> = (0..16).map(|i| i * 1_000 - 8_000).collect();
+        let flac_b: Vec<i16> = (0..7).map(|i| i * 2_000 - 6_000).collect();
+        let d =
+            decode_audio_mono_f32_symphonia(Bytes::from(flac_verbatim_i16_mono(&flac_a, &flac_b)))
+                .unwrap();
+        assert_eq!(d.samples.len(), 23);
+        assert_eq!(
+            symphonia_planar_test::take(),
+            (2, 0),
+            "FLAC S32 short-tail road"
+        );
+        for (got, &src) in d.samples.iter().zip(flac_a.iter().chain(&flac_b)) {
+            assert_eq!(got.to_bits(), (f32::from(src) * S16_TO_F32_SCALE).to_bits());
+        }
+
+        // Fallback WAV formats (U8, S24, F64) must take the fallback road:
+        let wav_u8 = wav_pcm_raw(16_000, 1, 1, 8, &[128_u8; 16]);
+        assert_eq!(
+            decode_audio_mono_f32_symphonia(Bytes::from(wav_u8))
+                .unwrap()
+                .samples
+                .len(),
+            16
+        );
+        assert_eq!(symphonia_planar_test::take(), (0, 1), "U8 WAV fallback");
+
+        let wav_s24 = wav_pcm_raw(16_000, 1, 1, 24, &[0_u8; 48]);
+        assert_eq!(
+            decode_audio_mono_f32_symphonia(Bytes::from(wav_s24))
+                .unwrap()
+                .samples
+                .len(),
+            16
+        );
+        assert_eq!(symphonia_planar_test::take(), (0, 1), "S24 WAV fallback");
+
+        let f64_raw: Vec<u8> = [0.25_f64; 16]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let wav_f64 = wav_pcm_raw(16_000, 1, 3, 64, &f64_raw);
+        assert_eq!(
+            decode_audio_mono_f32_symphonia(Bytes::from(wav_f64))
+                .unwrap()
+                .samples
+                .len(),
+            16
+        );
+        assert_eq!(symphonia_planar_test::take(), (0, 1), "F64 WAV fallback");
     }
 
     #[test]
