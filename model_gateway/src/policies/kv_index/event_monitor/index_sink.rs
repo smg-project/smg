@@ -666,6 +666,7 @@ impl KvEventSink for IndexSink {
         let cursor = state.ranks.get(&i32::from(rank))?;
         Some(KvCursor {
             applied: cursor.resume_from(),
+            publisher_incarnation: cursor.incarnation(),
             replay_pending: cursor.pending_gap() > 0,
             degraded: cursor.is_degraded(),
         })

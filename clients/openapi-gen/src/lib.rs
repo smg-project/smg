@@ -310,6 +310,14 @@ fn flush_cache_schema(status: &str, description: &str, extra: &[(&str, Value)]) 
             "total_workers".to_string(),
             serde_json::json!({"type": "integer", "minimum": 0, "description": "Total number of registered workers"}),
         ),
+        (
+            "controller_cache".to_string(),
+            serde_json::json!({
+                "type": "string",
+                "enum": ["unsupported"],
+                "description": "Present when a remote Grand Central controller did not implement FlushWorkerCache and controller prefix caches could not be cleared"
+            }),
+        ),
     ]);
     let mut required = vec![
         "status",

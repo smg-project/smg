@@ -26,16 +26,31 @@ pub(crate) fn pick_drawn(
         }
         let rows = &mut rows[..pool.len()];
         let singly = Singly::standing(pool, workers, live);
-        let target = engine.pick_drawn(
-            profile,
-            facts,
-            &pool.fixed,
-            rows,
-            |fixed, row| singly.write(fixed, row),
-            scratch,
-        );
-        pool.paid(&singly);
-        target
+        if let Some((table, origin)) = singly
+            .fast_regular_parts()
+            .filter(|_| !live.stamps() && singly.simple)
+        {
+            let singly = &singly;
+            engine.pick_drawn(
+                profile,
+                facts,
+                &pool.fixed,
+                rows,
+                move |fixed, row| {
+                    singly.write_fast_regular::<false, false, false>(table, origin, fixed, row);
+                },
+                scratch,
+            )
+        } else {
+            engine.pick_drawn(
+                profile,
+                facts,
+                &pool.fixed,
+                rows,
+                |fixed, row| singly.write(fixed, row),
+                scratch,
+            )
+        }
     })
 }
 
@@ -45,7 +60,7 @@ pub(crate) fn pick_drawn_ruled(
     profile: AloneProfile,
     workers: &[Arc<dyn Worker>],
     live: &Live<'_>,
-    facts: &RequestFacts<'_>,
+    facts: &mut RequestFacts<'_>,
     takes: &impl Fn(&dyn Worker) -> bool,
 ) -> Option<Target> {
     with_buffers(move |buffers: &mut Buffers| {
@@ -56,25 +71,37 @@ pub(crate) fn pick_drawn_ruled(
         }
         let rows = &mut rows[..pool.len()];
         let singly = Singly::new(pool, workers, live);
-        let mut write = |fixed: &Candidate, row: &mut Candidate| {
-            let worker = workers.get(fixed.position as usize);
-            let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
-            if taken {
-                singly.write(fixed, row);
-            }
-            taken
-        };
-        let target = engine.pick_drawn_admitted(
-            profile,
-            facts,
-            &unsaid,
-            &pool.fixed,
-            rows,
-            &mut write,
-            scratch,
-        );
-        pool.paid(&singly);
-        target
+        let singly_ref = &singly;
+        let mut write_fast;
+        let mut write_slow;
+        let write: &mut dyn FnMut(&Candidate, &mut Candidate) -> bool =
+            match singly.fast_regular_parts().filter(|_| !live.stamps()) {
+                Some((table, origin)) => {
+                    write_fast = move |fixed: &Candidate, row: &mut Candidate| {
+                        let worker = workers.get(fixed.position as usize);
+                        let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
+                        if taken {
+                            singly_ref.write_fast_regular::<false, false, true>(
+                                table, origin, fixed, row,
+                            );
+                        }
+                        taken
+                    };
+                    &mut write_fast
+                }
+                None => {
+                    write_slow = move |fixed: &Candidate, row: &mut Candidate| {
+                        let worker = workers.get(fixed.position as usize);
+                        let taken = worker.is_some_and(|worker| takes(worker.as_ref()));
+                        if taken {
+                            singly_ref.write(fixed, row);
+                        }
+                        taken
+                    };
+                    &mut write_slow
+                }
+            };
+        engine.pick_drawn_admitted(profile, facts, &unsaid, &pool.fixed, rows, write, scratch)
     })
 }
 
@@ -101,19 +128,79 @@ impl PoolRecords {
         }
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
-        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let decision = engine.decide_drawn::<AGAIN>(
+        let singly_ref = &singly;
+        let mut widen = move || {
+            if !singly_ref.has_reported.get() {
+                singly_ref.convert_whole();
+            }
+        };
+        let mut write_fast_simple;
+        let mut write_fast_stamped_simple;
+        let mut write_fast_full;
+        let mut write_fast_stamped_full;
+        let mut write_held_simple;
+        let mut write_held_object_simple;
+        let mut write_slow;
+        let write: &mut dyn FnMut(&Candidate, &mut Candidate) = if let Some((table, origin)) =
+            singly.fast_regular_parts()
+        {
+            match (live.stamps(), singly.simple) {
+                (false, true) => {
+                    write_fast_simple = move |fixed: &Candidate, row: &mut Candidate| {
+                        singly_ref
+                            .write_fast_regular::<true, false, false>(table, origin, fixed, row);
+                    };
+                    &mut write_fast_simple
+                }
+                (true, true) => {
+                    write_fast_stamped_simple = move |fixed: &Candidate, row: &mut Candidate| {
+                        singly_ref
+                            .write_fast_regular::<true, true, false>(table, origin, fixed, row);
+                    };
+                    &mut write_fast_stamped_simple
+                }
+                (false, false) => {
+                    write_fast_full = move |fixed: &Candidate, row: &mut Candidate| {
+                        singly_ref
+                            .write_fast_regular::<true, false, true>(table, origin, fixed, row);
+                    };
+                    &mut write_fast_full
+                }
+                (true, false) => {
+                    write_fast_stamped_full = move |fixed: &Candidate, row: &mut Candidate| {
+                        singly_ref
+                            .write_fast_regular::<true, true, true>(table, origin, fixed, row);
+                    };
+                    &mut write_fast_stamped_full
+                }
+            }
+        } else if let Some(reported) = singly.held_simple_rows() {
+            if singly.use_runtime {
+                write_held_simple = move |fixed: &Candidate, row: &mut Candidate| {
+                    singly_ref.write_held_simple(reported, fixed, row);
+                };
+                &mut write_held_simple
+            } else {
+                write_held_object_simple = move |fixed: &Candidate, row: &mut Candidate| {
+                    singly_ref.write_held_object_simple(reported, fixed, row);
+                };
+                &mut write_held_object_simple
+            }
+        } else {
+            write_slow = move |fixed: &Candidate, row: &mut Candidate| singly_ref.write(fixed, row);
+            &mut write_slow
+        };
+        engine.decide_drawn_with::<AGAIN>(
             drawn,
             facts,
             unsaid,
             &self.fixed,
             rows,
-            &mut write,
+            write,
+            &mut widen,
             cx,
             scratch,
-        );
-        self.paid(&singly);
-        decision
+        )
     }
 
     #[inline(never)]
@@ -133,7 +220,11 @@ impl PoolRecords {
         rows: &mut Vec<Candidate>,
         scratch: &mut Scratch,
     ) -> Option<Decision> {
-        if self.places.is_empty() {
+        if self.places.is_empty()
+            || cx.places.is_some()
+            || facts.attempt != 0
+            || !facts.tried.is_empty()
+        {
             return None;
         }
         if rows.len() < self.len() {
@@ -141,19 +232,41 @@ impl PoolRecords {
         }
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
-        let mut write = |fixed: &Candidate, row: &mut Candidate| singly.write(fixed, row);
-        let claimed = engine.decide_claimed(
+        let singly_ref = &singly;
+        let mut widen = move || {
+            if !singly_ref.has_reported.get() {
+                singly_ref.convert_whole();
+            }
+        };
+        let mut write_fast;
+        let mut write_slow;
+        let write: &mut dyn FnMut(&Candidate, &mut Candidate) = match singly
+            .fast_regular_parts()
+            .filter(|_| !live.stamps() && singly.simple)
+        {
+            Some((table, origin)) => {
+                write_fast = move |fixed: &Candidate, row: &mut Candidate| {
+                    singly_ref.write_fast_regular::<true, false, false>(table, origin, fixed, row);
+                };
+                &mut write_fast
+            }
+            None => {
+                write_slow =
+                    move |fixed: &Candidate, row: &mut Candidate| singly_ref.write(fixed, row);
+                &mut write_slow
+            }
+        };
+        engine.decide_claimed_with(
             drawn,
             facts,
             unsaid,
             &self.fixed,
             rows,
-            &mut write,
+            write,
+            &mut widen,
             cx,
             scratch,
-        );
-        self.paid(&singly);
-        claimed
+        )
     }
 
     #[inline(never)]
@@ -353,8 +466,8 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             return Decision::again();
         }
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
-            // A request held to places is asked no draw; `Engine::decide_drawn` asks no such test
-            // of its own.
+            // A request held to places is asked no draw; `Engine::decide_drawn_with` asks no such
+            // test of its own.
             if cx.places.is_none() {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
@@ -363,12 +476,14 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             if engine.folds(drawn) {
                 return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
             }
-        } else if let Some(decision) = drawn.and_then(|drawn| {
-            pool.claim(
-                engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-            )
-        }) {
-            return decision;
+        } else if cx.places.is_none() {
+            if let Some(decision) = drawn.and_then(|drawn| {
+                pool.claim(
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                )
+            }) {
+                return decision;
+            }
         }
         let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
@@ -433,26 +548,51 @@ fn by_canary_as<const VETOED: bool>(
                     if cx.places.is_none() {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
-                        let mut write = |fixed: &Candidate, row: &mut Candidate| {
-                            singly.write_once(fixed, row, written, mark);
+                        let singly_ref = &singly;
+                        let mut widen = move || {
+                            if !singly_ref.has_reported.get() {
+                                singly_ref.convert_whole();
+                            }
                         };
-                        let decision = engine.decide_drawn::<false>(
+                        let mut write_fast;
+                        let mut write_slow;
+                        let write: &mut dyn FnMut(&Candidate, &mut Candidate) = match singly
+                            .fast_regular_parts()
+                            .filter(|_| !live.stamps() && singly.simple)
+                        {
+                            Some((table, origin)) => {
+                                write_fast = move |fixed: &Candidate, row: &mut Candidate| {
+                                    singly_ref.write_fast_regular_once::<false>(
+                                        table, origin, fixed, row, written, mark,
+                                    );
+                                };
+                                &mut write_fast
+                            }
+                            None => {
+                                write_slow = move |fixed: &Candidate, row: &mut Candidate| {
+                                    singly_ref.write_once(fixed, row, written, mark);
+                                };
+                                &mut write_slow
+                            }
+                        };
+                        return engine.decide_drawn_with::<false>(
                             drawn,
                             facts,
                             &unsaid,
                             &pool.fixed,
                             rows,
-                            &mut write,
+                            write,
+                            &mut widen,
                             cx,
                             scratch,
                         );
-                        pool.paid(&singly);
+                    }
+                } else if cx.places.is_none() {
+                    if let Some(decision) = pool.claim(
+                        engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                    ) {
                         return decision;
                     }
-                } else if let Some(decision) = pool.claim(
-                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-                ) {
-                    return decision;
                 }
             }
         }

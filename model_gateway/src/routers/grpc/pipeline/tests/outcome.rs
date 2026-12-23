@@ -226,7 +226,7 @@ async fn the_engine_hears_a_failed_stream_by_the_status_the_breaker_samples() {
 
         assert_eq!(
             said_after(&heard, 3).await,
-            lease("completed ServerError 500"),
+            lease("completed ServerError 500 in 2 out 1"),
             "stream: {stream}"
         );
     }
@@ -285,7 +285,10 @@ async fn the_engine_hears_a_client_that_left_as_cancelled() {
     first_response_read(&worker).await;
     client.abort();
 
-    assert_eq!(said_after(&heard, 3).await, lease("completed Cancelled"));
+    assert_eq!(
+        said_after(&heard, 3).await,
+        lease("completed Cancelled in 2 out 1")
+    );
 }
 
 #[tokio::test]
@@ -322,7 +325,7 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
     let (pipeline, heard, components, _worker) = hearing(later, NO_DEADLINE).await;
     let response = complete(&pipeline, &components, batch(false), None).await;
     assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(said(&heard), lease("completed ServerError 500 in 2 out 1"));
+    assert_eq!(said(&heard), lease("completed ServerError 500 in 3 out 2"));
 
     let scheduler = GatedScheduler {
         fail_first: true,
