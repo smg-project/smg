@@ -26,6 +26,10 @@ use crate::routers::{
     },
 };
 
+/// Only the resolved profile refused the content. The canonical profile accepted it.
+#[derive(Clone, Copy)]
+pub(crate) struct ProfileContentRefusal;
+
 pub(crate) struct ChatPreparationStage {
     wire_pools: &'static [RoutingPool],
 }
@@ -90,8 +94,23 @@ pub(crate) async fn prepare_chat_like(
     } else {
         utils::MediaListing::AsRendered
     };
-    utils::validate_chat_template_content_parts(&body_ref, provider, media_listing)
-        .map_err(|e| error::bad_request("unsupported_content_part", e))?;
+    if let Err(message) =
+        utils::validate_chat_template_content_parts(&body_ref, provider, media_listing)
+    {
+        let mut response = error::bad_request("unsupported_content_part", message);
+        // A different profile alone does not make an invalid part retryable. Check the
+        // original contract only on failure, with its own visible tools and the same media order.
+        let canonical = ProviderProfile::for_model(&request.model);
+        if canonical != provider && canonical.supports_chat_tool_references(&request.model) {
+            let original = utils::request_as_rendered_for(request, canonical);
+            if utils::validate_chat_template_content_parts(&original, canonical, media_listing)
+                .is_ok()
+            {
+                response.extensions_mut().insert(ProfileContentRefusal);
+            }
+        }
+        return Err(response);
+    }
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer =

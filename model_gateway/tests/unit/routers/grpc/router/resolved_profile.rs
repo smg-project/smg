@@ -1463,6 +1463,19 @@ async fn a_changed_profile_keeps_the_missing_decode_refusal_during_content_valid
     .await;
     let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let invalid = validated::<ChatCompletionRequest>(json!({
+        "model": FAST,
+        "messages": [{"role":"user", "content":[{"type":"refusal", "refusal":"x"}]}],
+    }))
+    .await;
+    let mut undeclared = tool_reference_chat(FAST).await;
+    undeclared.tools = None;
+    for chat in [invalid, undeclared] {
+        let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
+        assert!(!response.headers().contains_key(RETRY_AFTER));
+        assert_refused_before_dispatch(response, &seen, "unsupported_content_part").await;
+    }
+
     let chat = tool_reference_chat(FAST).await;
     let response = router.route_chat(None, &tenant, Arc::new(chat), FAST).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

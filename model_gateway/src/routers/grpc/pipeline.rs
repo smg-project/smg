@@ -35,6 +35,7 @@ use super::{
     regular::{
         processor,
         stages::{
+            chat::ProfileContentRefusal,
             classify::ClassifyResponseProcessingStage,
             completion::{
                 CompletionPreparationStage, CompletionRequestBuildingStage,
@@ -491,9 +492,10 @@ impl RequestPipeline {
                 ctx.input.tenant_request_meta.as_ref(),
             ) {
                 if scope_of_meta(Some(tenant)).is_some()
-                    || ctx.state.provider.is_some_and(|profile| {
-                        profile != ProviderProfile::for_model(&request.model)
-                    })
+                    || response
+                        .extensions()
+                        .get::<ProfileContentRefusal>()
+                        .is_some()
                 {
                     self.check_chat_validation_scope(
                         tenant,
