@@ -18,8 +18,6 @@ use smg_worker::{
 };
 
 use super::{KvTables, ModelIndex, MODEL};
-#[cfg(feature = "controller")]
-use crate::engine::overlap::deepest_within_groups;
 use crate::{
     engine::view::WorkerId,
     store::{MemoryStore, Registrant, Signals, WorkerFacts},
@@ -270,6 +268,8 @@ impl Rig {
         let cap = view.cap(&prefixes, raw, BLOCK_SIZE);
         #[cfg(feature = "controller")]
         {
+            use crate::{engine::overlap, worker_host::kv_tables::WORDS_PER_SHARD};
+
             let lent = self.tables.lend(MODEL).expect("model index should be lent");
             let (chain, groups) = lent.chain();
             let worker = lent
@@ -279,9 +279,11 @@ impl Rig {
             let mut within = vec![0u64; word + 1];
             within[word] = 1u64 << (worker % 64);
             let mut kept = Vec::new();
-            deepest_within_groups(
-                chain,
+            overlap::deepest_sharded_within_groups(
+                &chain.index,
+                WORDS_PER_SHARD,
                 groups,
+                |s| chain.shard_gen(s),
                 hashes,
                 BLOCK_SIZE as u32,
                 &within,
@@ -1074,4 +1076,748 @@ fn single_dp_rank_restart_preserves_sibling_ranks_lora_and_salted_namespaces() {
     assert_eq!(rig.raw_overlaps(&h_b), BTreeMap::new());
     assert_eq!(rig.raw_overlaps(&h_c), BTreeMap::from([(r1, 4)]));
     assert_eq!(rig.raw_overlaps(&h_plain), BTreeMap::from([(r0, 1)]));
+}
+
+#[test]
+fn pick_shard_follows_band_and_least_loaded_order() {
+    use crate::worker_host::kv_tables::{pick_shard, INDEX_SHARDS, INDEX_WORKERS, WORDS_PER_SHARD};
+
+    let live_with = |counts: [usize; INDEX_SHARDS]| {
+        let mut live = [0u64; INDEX_WORKERS / 64];
+        let mask = |n: usize| if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        for (s, c) in counts.into_iter().enumerate() {
+            (live[s * WORDS_PER_SHARD], live[s * WORDS_PER_SHARD + 1]) =
+                (mask(c.min(64)), mask(c.saturating_sub(64)));
+        }
+        live
+    };
+    let cases = [
+        ([0; 8], Some(0)),
+        ([7, 0, 0, 0, 0, 0, 0, 0], Some(0)),
+        ([8, 0, 0, 0, 0, 0, 0, 0], Some(1)),
+        ([8, 8, 8, 7, 0, 0, 0, 0], Some(3)),
+        ([8; 8], Some(0)),
+        ([9, 8, 8, 8, 8, 8, 8, 8], Some(1)),
+        ([128, 128, 128, 128, 128, 127, 128, 128], Some(5)),
+        ([128; 8], None),
+    ];
+    for (counts, expected) in cases {
+        assert_eq!(pick_shard(&live_with(counts)), expected, "{counts:?}");
+    }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn dense_sharded_tracks_nonempty_and_shard_gens() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use kv_index::{ApplyError, ChainBlockMap, StoredBlock};
+
+    use crate::worker_host::kv_tables::{to_sharded, DenseSharded};
+
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    };
+    let sharded = DenseSharded::new_for_test();
+    let (w0, mut map) = (
+        sharded.intern_worker("w0").expect("w0"),
+        ChainBlockMap::new(),
+    );
+    let st = || (sharded.is_empty(), sharded.shard_gen(0));
+    let put_d = |w, hs: &[u64], m: &mut ChainBlockMap| {
+        let blks: Vec<_> = hs.iter().map(|&h| blk(h)).collect();
+        sharded.apply_stored(w, &blks, None, m).expect("store");
+    };
+    assert_eq!(st(), (true, (0, false)));
+    sharded.apply_removed(w0, &[SequenceHash(9)], &mut map);
+    sharded.apply_cleared(w0, &mut map);
+    put_d(w0, &[], &mut map);
+    assert_eq!(st(), (true, (0, false)));
+    put_d(w0, &[1], &mut map);
+    assert_eq!(st(), (false, (1, false)));
+    put_d(w0, &[2], &mut map);
+    sharded.apply_removed(w0, &[SequenceHash(999)], &mut map);
+    assert_eq!(sharded.shard_gen(0), (2, false));
+    sharded.apply_removed(w0, &[SequenceHash(2)], &mut map);
+    assert_eq!(st(), (false, (3, false)));
+    sharded.apply_removed(w0, &[SequenceHash(1)], &mut map);
+    assert!(
+        sharded.is_empty()
+            && map.is_empty()
+            && map.capacity() > 0
+            && sharded.shard_gen(0) == (4, false)
+    );
+    sharded.apply_cleared(w0, &mut map);
+    assert_eq!(
+        (st(), map.capacity(), sharded.shard_gen(1)),
+        ((true, (4, false)), 0, (0, false))
+    );
+
+    let refused = sharded.apply_stored(w0, &[blk(3)], Some(SequenceHash(7)), &mut map);
+    assert!(matches!(refused, Err(ApplyError::WorkerNotTracked)) && st() == (true, (4, false)));
+    let id0 = to_sharded(w0).expect("id0");
+    sharded.bump_gen(id0, || {
+        assert_eq!(st(), (true, (4, true)));
+        sharded
+            .index
+            .apply_stored(id0, &[blk(6)], None, &mut map)
+            .expect("store");
+        assert!(!sharded.is_empty());
+    });
+    assert_eq!(st(), (false, (5, false)));
+    sharded.apply_cleared(w0, &mut map);
+    assert_eq!((st(), map.capacity()), ((true, (6, false)), 0));
+
+    let w8 = (1..=8)
+        .map(|at| sharded.intern_worker(&format!("w{at}")).expect("w"))
+        .last()
+        .expect("w8");
+    assert!((128..256).contains(&w8));
+    let mut map8 = ChainBlockMap::new();
+    for h in [4, 5] {
+        put_d(w8, &[h], &mut map8);
+    }
+    let ((g0, b0), (g1, b1), id8) = (
+        sharded.shard_gen(0),
+        sharded.shard_gen(1),
+        to_sharded(w8).expect("id8"),
+    );
+    assert_eq!((b0, b1, g1), (false, false, 2));
+    sharded.bump_gen(id8, || {
+        assert_eq!(sharded.shard_gen(1), (g1, true));
+        sharded.bump_gen(id8, || assert_eq!(sharded.shard_gen(1), (g1, true)));
+        assert_eq!(sharded.shard_gen(1), (g1 + 1, true));
+    });
+    assert_eq!(sharded.shard_gen(1), (g1 + 2, false));
+    assert!(catch_unwind(AssertUnwindSafe(|| sharded.bump_gen(id8, || panic!("op")))).is_err());
+    assert_eq!(
+        (sharded.shard_gen(1), sharded.shard_gen(0)),
+        ((g1 + 3, false), (g0, false))
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn deepest_sharded_heap_avoids_rescan_on_ascending_depths() {
+    use kv_index::{ChainBlockMap, GroupKind, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    let hashes: Vec<u64> = (1..=1_024u64).collect();
+    let blks: Vec<StoredBlock> = hashes
+        .iter()
+        .map(|&h| StoredBlock {
+            seq_hash: SequenceHash(h),
+            content_hash: ContentHash(h),
+        })
+        .collect();
+    let (idx, groups, all) = (
+        ShardedChainIndex::new(8, 128),
+        GroupViews::new(),
+        [u64::MAX; 16],
+    );
+    let mut maps = Vec::with_capacity(1_024);
+    for s in 0..8usize {
+        for l in 0..128usize {
+            let dense = s * 128 + l;
+            let id = idx
+                .intern_worker_in(s, &format!("a-{dense}"))
+                .expect("intern");
+            let mut m = ChainBlockMap::new();
+            idx.apply_stored(id, &blks[..=dense], None, &mut m)
+                .expect("store");
+            maps.push(m);
+        }
+    }
+    let (mut asked, mut kept) = (Vec::new(), Vec::new());
+    overlap::deepest_sharded_within_groups(
+        &idx,
+        2,
+        &groups,
+        |_| (0, false),
+        &hashes,
+        4,
+        &all,
+        64,
+        &mut |n| {
+            asked.push(n);
+            0
+        },
+        &mut kept,
+    );
+    let stats = overlap::take_lookup_stats();
+    kept.sort_unstable();
+    let want: Vec<(u32, u32)> = (960..1_024u32).map(|w| (w, w + 1)).collect();
+    assert_eq!((asked, kept), (vec![], want));
+    assert!(
+        stats.peak_buffer <= 64
+            && stats.peak_heap <= 64
+            && stats.candidate_visits == 1_024
+            && stats.heap_steps > 0
+            && stats.heap_steps < 10_000,
+        "{stats:?}"
+    );
+
+    // State-capped ascending depths and cutoff ties across 8 shards.
+    let (cap_idx, cap_groups) = (ShardedChainIndex::new(8, 128), GroupViews::new());
+    let main_pairs: Vec<_> = hashes[..128]
+        .iter()
+        .map(|&h| (SequenceHash(h), ContentHash(h)))
+        .collect();
+    let mut cap_maps = Vec::with_capacity(128);
+    for s in 0..8usize {
+        for l in 0..16usize {
+            let dense = (s * 128 + l) as u32;
+            let id = cap_idx
+                .intern_worker_in(s, &format!("c-{dense}"))
+                .expect("intern");
+            let mut m = ChainBlockMap::new();
+            cap_idx
+                .apply_stored(id, &blks[..128], None, &mut m)
+                .expect("store");
+            cap_maps.push(m);
+            let rank = s * 16 + l;
+            let cap_len = if rank < 100 {
+                rank / 2 + 1
+            } else if rank < 120 {
+                55
+            } else {
+                60 + (rank - 120)
+            };
+            let view = cap_groups.get_or_create(dense);
+            view.learn(1, Some(GroupKind::State), 4);
+            view.main_stored(None, &main_pairs);
+            let kept_seqs: Vec<_> = hashes[..cap_len].iter().map(|&h| SequenceHash(h)).collect();
+            view.group_stored(1, &kept_seqs);
+        }
+    }
+    let mask16 = [
+        0xffffu64, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff, 0,
+    ];
+    let (mut asked, mut kept) = (Vec::new(), Vec::new());
+    overlap::deepest_sharded_within_groups(
+        &cap_idx,
+        2,
+        &cap_groups,
+        |_| (0, false),
+        &hashes[..128],
+        4,
+        &mask16,
+        12,
+        &mut |n| {
+            asked.push(n);
+            n - 1
+        },
+        &mut kept,
+    );
+    let stats = overlap::take_lookup_stats();
+    assert_eq!(asked, vec![20, 19, 18, 17]);
+    assert!(
+        stats.peak_buffer <= 12
+            && stats.peak_heap <= 12
+            && stats.candidate_visits == 128
+            && stats.heap_steps < 1_000,
+        "{stats:?}"
+    );
+    kept.sort_unstable();
+    let mut want_cap: Vec<(u32, u32)> = (0..8u32)
+        .map(|i| {
+            let rank = 120 + i as usize;
+            ((rank / 16 * 128 + rank % 16) as u32, 60 + i)
+        })
+        .collect();
+    for rank in 116..120usize {
+        want_cap.push(((rank / 16 * 128 + rank % 16) as u32, 55));
+    }
+    want_cap.sort_unstable();
+    assert_eq!(kept, want_cap);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn deepest_sharded_retries_busy_active_writers_with_equal_generations() {
+    use kv_index::{ChainBlockMap, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    let blk = |h: u64| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    };
+    let index = ShardedChainIndex::new(2, 128);
+    let (w0, w1) = (
+        index.intern_worker_in(0, "w0").expect("w0"),
+        index.intern_worker_in(1, "w1").expect("w1"),
+    );
+    let (mut m0, mut m1) = (ChainBlockMap::new(), ChainBlockMap::new());
+    let put = |w, h, parent: Option<u64>, m: &mut ChainBlockMap| {
+        index
+            .apply_stored(w, &[blk(h)], parent.map(SequenceHash), m)
+            .expect("store");
+    };
+    let (groups, both) = (GroupViews::new(), [1u64, 0, 1u64, 0]);
+    put(w0, 11, None, &mut m0);
+    put(w1, 11, None, &mut m1);
+
+    let ask = |gen_fn: &mut dyn FnMut(usize) -> (u64, bool), pick: &mut dyn FnMut(u32) -> u32| {
+        let (mut asked, mut kept) = (Vec::new(), Vec::new());
+        overlap::deepest_sharded_within_groups(
+            &index,
+            2,
+            &groups,
+            gen_fn,
+            &[11, 22],
+            4,
+            &both,
+            1,
+            &mut |n| {
+                asked.push(n);
+                pick(n)
+            },
+            &mut kept,
+        );
+        (asked, kept)
+    };
+
+    // Equal generations while writers remain active across both shards must still retry.
+    let mut calls = 0usize;
+    let (_, kept) = ask(
+        &mut |s| {
+            calls += 1;
+            if calls == 4 {
+                put(w0, 22, Some(11), &mut m0);
+            }
+            if calls <= 4 {
+                (0, true)
+            } else {
+                (u64::from(s == 0), false)
+            }
+        },
+        &mut |_| 0,
+    );
+    assert_eq!((kept, calls), (vec![(0, 2)], 8));
+
+    // Post-pass busy with an equal generation must retry until the writer finishes.
+    index.apply_removed(w0, &[SequenceHash(22)], &mut m0);
+    let mut pc = 0usize;
+    let (_, kept) = ask(
+        &mut |s| {
+            pc += 1;
+            if pc == 4 && s == 1 {
+                put(w1, 22, Some(11), &mut m1);
+            }
+            match pc {
+                1..=2 => (0, false),
+                3..=4 => (0, s == 1),
+                _ => (u64::from(s == 1), false),
+            }
+        },
+        &mut |_| 0,
+    );
+    assert_eq!((kept, pc), (vec![(128, 2)], 8));
+
+    // Persistent active writer exhausts at the 16-pass bound and draws RNG at most once.
+    put(w0, 22, Some(11), &mut m0);
+    let (mut ec, mut seq) = (0usize, [0u32, 1].into_iter());
+    let (asked, kept) = ask(
+        &mut |_| {
+            ec += 1;
+            (0, true)
+        },
+        &mut |n| {
+            assert_eq!(n, 2);
+            seq.next().expect("draw")
+        },
+    );
+    assert_eq!((ec, asked.len(), kept), (2 + 2 * 15, 1, vec![(0, 2)]));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn group_aware_tie_break_drops_read_guard_before_below() {
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    use kv_index::{ChainBlockMap, ChainIndex, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    fn run_with_scoped_remove(
+        groups: &GroupViews,
+        timeout: Duration,
+        lookup: impl FnOnce(&mut dyn FnMut(u32) -> u32),
+    ) {
+        let _ = groups.get_or_create(9);
+        std::thread::scope(|scope| {
+            let (go_tx, go_rx) = mpsc::sync_channel::<()>(0);
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            scope.spawn(move || {
+                if go_rx.recv().is_ok() {
+                    groups.remove(9);
+                    let _ = done_tx.send(());
+                }
+            });
+            let mut go_tx = Some(go_tx);
+            lookup(&mut |_| {
+                if let Some(tx) = go_tx.take() {
+                    tx.send(()).expect("signal writer");
+                    done_rx
+                        .recv_timeout(timeout)
+                        .expect("groups read guard must be dropped before below");
+                }
+                1
+            });
+        });
+    }
+
+    let blks = [11u64, 22].map(|h| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    });
+    let (plain, sharded, groups) = (
+        ChainIndex::with_max_workers(16),
+        ShardedChainIndex::new(2, 128),
+        GroupViews::new(),
+    );
+    for (i, name) in ["w0", "w1"].into_iter().enumerate() {
+        let wp = plain.intern_worker(name).expect(name);
+        plain
+            .apply_stored(wp, &blks, None, &mut ChainBlockMap::new())
+            .expect("plain");
+        let ws = sharded.intern_worker_in(i, name).expect(name);
+        sharded
+            .apply_stored(ws, &blks, None, &mut ChainBlockMap::new())
+            .expect("sharded");
+    }
+
+    let timeout = Duration::from_secs(5);
+    let (mut asked, mut kept) = (Vec::new(), Vec::new());
+    run_with_scoped_remove(&groups, timeout, |below| {
+        overlap::deepest_within_groups(
+            &plain,
+            &groups,
+            &[11, 22],
+            4,
+            &[0b11],
+            1,
+            &mut |n| {
+                asked.push(n);
+                below(n)
+            },
+            &mut kept,
+        );
+    });
+    assert_eq!(
+        (asked, kept, groups.is_empty()),
+        (vec![2], vec![(1, 2)], true)
+    );
+
+    let (mut s_asked, mut s_kept) = (Vec::new(), Vec::new());
+    run_with_scoped_remove(&groups, timeout, |below| {
+        overlap::deepest_sharded_within_groups(
+            &sharded,
+            2,
+            &groups,
+            |_| (0, false),
+            &[11, 22],
+            4,
+            &[1, 0, 1, 0],
+            1,
+            &mut |n| {
+                s_asked.push(n);
+                below(n)
+            },
+            &mut s_kept,
+        );
+    });
+    assert_eq!(
+        (s_asked, s_kept, groups.is_empty()),
+        (vec![2], vec![(128, 2)], true)
+    );
+
+    #[cfg(feature = "test-util")]
+    {
+        let (mut o_asked, mut o_kept) = (Vec::new(), Vec::new());
+        run_with_scoped_remove(&groups, timeout, |below| {
+            overlap::deepest_of_within_groups(
+                [(0, 2), (1, 2)],
+                &groups,
+                &[11, 22],
+                4,
+                &[0b11],
+                1,
+                &mut |n| {
+                    o_asked.push(n);
+                    below(n)
+                },
+                &mut o_kept,
+            );
+        });
+        let stats = overlap::take_lookup_stats();
+        assert_eq!(
+            (o_asked, o_kept, groups.is_empty()),
+            (vec![2], vec![(1, 2)], true)
+        );
+        assert_eq!(
+            (
+                stats.peak_buffer,
+                stats.peak_heap,
+                stats.candidate_visits,
+                stats.heap_steps,
+            ),
+            (2, 1, 4, 0)
+        );
+    }
+
+    let blocked = catch_unwind(AssertUnwindSafe(|| {
+        run_with_scoped_remove(&groups, Duration::from_millis(20), |below| {
+            let _held = groups.read();
+            let _ = below(2);
+        });
+    }));
+    assert!(blocked.is_err() && groups.is_empty());
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn lookups_at_or_under_cap_skip_top_and_bitset() {
+    use kv_index::{ChainBlockMap, ChainIndex, GroupViews, ShardedChainIndex, StoredBlock};
+
+    use crate::engine::overlap;
+
+    let blks = [11u64, 22, 33].map(|h| StoredBlock {
+        seq_hash: SequenceHash(h),
+        content_hash: ContentHash(h),
+    });
+    let (full, unsharded) = (
+        ShardedChainIndex::new(8, 128),
+        ChainIndex::with_max_workers(1_024),
+    );
+    let (empty_g, unrel_g, all) = (GroupViews::new(), GroupViews::new(), [u64::MAX; 16]);
+    let _ = unrel_g.get_or_create(999);
+    let mut s_maps = Vec::with_capacity(1_024);
+    for s in 0..8usize {
+        for l in 0..128usize {
+            let id = full
+                .intern_worker_in(s, &format!("s-{s}-{l}"))
+                .expect("sharded");
+            let mut sm = ChainBlockMap::new();
+            full.apply_stored(id, &blks[..2], None, &mut sm)
+                .expect("store");
+            s_maps.push((id, sm));
+            let uid = unsharded
+                .intern_worker(&format!("u-{s}-{l}"))
+                .expect("plain");
+            let mut um = ChainBlockMap::new();
+            unsharded
+                .apply_stored(uid, &blks[..2], None, &mut um)
+                .expect("store");
+        }
+    }
+
+    let all_ties: Vec<(u32, u32)> = (0..1_024u32).map(|w| (w, 2)).collect();
+    for g in [&empty_g, &unrel_g] {
+        let mut kept = Vec::new();
+        overlap::deepest_sharded_within_groups(
+            &full,
+            2,
+            g,
+            |_| (0, false),
+            &[11, 22],
+            4,
+            &all,
+            1_024,
+            &mut |_| panic!("all ties fit"),
+            &mut kept,
+        );
+        let s = overlap::take_lookup_stats();
+        assert_eq!(
+            (kept, s.word_probes, s.peak_buffer, s.heap_steps),
+            (all_ties.clone(), 0, 1_024, 0)
+        );
+    }
+    let mut u_kept = Vec::new();
+    overlap::deepest_within_groups(
+        &unsharded,
+        &unrel_g,
+        &[11, 22],
+        4,
+        &all,
+        1_024,
+        &mut |_| panic!("all ties fit"),
+        &mut u_kept,
+    );
+    let us = overlap::take_lookup_stats();
+    assert_eq!(
+        (u_kept, us.word_probes, us.peak_heap, us.candidate_visits),
+        (all_ties.clone(), 0, 0, 2_048)
+    );
+
+    let cap_g = GroupViews::new();
+    let v0 = cap_g.get_or_create(0);
+    v0.learn(1, Some(kv_index::GroupKind::State), 4);
+    v0.main_stored(None, &[(SequenceHash(99), ContentHash(99))]);
+    v0.group_stored(1, &[SequenceHash(99)]);
+    let mut capped = Vec::new();
+    overlap::deepest_within_groups(
+        &unsharded,
+        &cap_g,
+        &[11, 22],
+        4,
+        &[0b111],
+        3,
+        &mut |_| panic!("all ties fit"),
+        &mut capped,
+    );
+    let cs = overlap::take_lookup_stats();
+    assert_eq!(
+        (capped, cs.word_probes, cs.peak_heap, cs.candidate_visits),
+        (vec![(1, 2), (2, 2)], 0, 0, 6)
+    );
+    // Oversized group lookup caps worker 0 and pushes survivors into `Top` in one pass.
+    let (mut over, mut over_asked) = (Vec::new(), Vec::new());
+    overlap::deepest_within_groups(
+        &unsharded,
+        &cap_g,
+        &[11, 22],
+        4,
+        &[0b111],
+        1,
+        &mut |n| {
+            over_asked.push(n);
+            1
+        },
+        &mut over,
+    );
+    let os = overlap::take_lookup_stats();
+    assert_eq!(
+        (over_asked, over, os.peak_heap, os.candidate_visits),
+        (vec![2], vec![(2, 2)], 1, 6)
+    );
+
+    #[cfg(feature = "test-util")]
+    {
+        for g in [&empty_g, &unrel_g] {
+            let mut compacted = Vec::new();
+            overlap::deepest_of_within_groups(
+                [(0, 0), (1, 2), (2, 0)],
+                g,
+                &[11, 22],
+                4,
+                &[0b111],
+                3,
+                &mut |_| panic!("fits cap"),
+                &mut compacted,
+            );
+            let s = overlap::take_lookup_stats();
+            assert_eq!(
+                (compacted, s.word_probes, s.peak_heap, s.candidate_visits),
+                (vec![(1, 2)], 0, 0, 6)
+            );
+        }
+        // Duplicate IDs exist here only to exercise `Top::finish`'s nonempty fitting-ties loop.
+        let mut dup_kept = Vec::new();
+        overlap::deepest_of_within_groups(
+            all_ties.iter().copied().chain(std::iter::once((0, 2))),
+            &unrel_g,
+            &[11, 22],
+            4,
+            &all,
+            1_024,
+            &mut |_| panic!("all ties fit"),
+            &mut dup_kept,
+        );
+        assert_eq!(
+            (dup_kept, overlap::take_lookup_stats().word_probes),
+            (all_ties.clone(), 16)
+        );
+    }
+
+    for s in [0usize, 2, 4, 6] {
+        let (id, m) = &mut s_maps[s * 128];
+        full.apply_stored(*id, &blks[2..], Some(SequenceHash(22)), m)
+            .expect("ext");
+    }
+    let mixed_want: Vec<(u32, u32)> = (0..1_024u32)
+        .map(|w| {
+            (
+                w,
+                if matches!(w, 0 | 256 | 512 | 768) {
+                    3
+                } else {
+                    2
+                },
+            )
+        })
+        .collect();
+    for g in [&empty_g, &unrel_g] {
+        let mut kept = Vec::new();
+        overlap::deepest_sharded_within_groups(
+            &full,
+            2,
+            g,
+            |_| (0, false),
+            &[11, 22, 33],
+            4,
+            &all,
+            1_024,
+            &mut |_| panic!("all ties fit"),
+            &mut kept,
+        );
+        let probes = overlap::take_lookup_stats().word_probes;
+        kept.sort_unstable();
+        assert_eq!((kept, probes), (mixed_want.clone(), 0));
+    }
+
+    let wide = ShardedChainIndex::new(2, 16);
+    for s in [0usize, 1] {
+        for l in 0..2usize {
+            let id = wide
+                .intern_worker_in(s, &format!("w-{s}-{l}"))
+                .expect("wide");
+            wide.apply_stored(id, &blks[..2], None, &mut ChainBlockMap::new())
+                .expect("wide store");
+        }
+    }
+    let (mut wm, mut wk) = (vec![0u64; 34], Vec::new());
+    (wm[0], wm[17]) = (0b11, 0b11);
+    overlap::deepest_sharded_within_groups(
+        &wide,
+        17,
+        &empty_g,
+        |_| (0, false),
+        &[11, 22],
+        4,
+        &wm,
+        4,
+        &mut |_| panic!("all ties fit"),
+        &mut wk,
+    );
+    assert_eq!(
+        (wk, overlap::take_lookup_stats().word_probes),
+        (vec![(0, 2), (1, 2), (1088, 2), (1089, 2)], 0)
+    );
+    #[cfg(feature = "test-util")]
+    {
+        // Duplicate IDs here exercise the heap-backed path of `Top::finish`'s fitting-ties loop.
+        let mut w_dup = Vec::new();
+        overlap::deepest_of_within_groups(
+            [(0, 2), (1, 2), (1088, 2), (1089, 2), (0, 2)],
+            &empty_g,
+            &[11, 22],
+            4,
+            &wm,
+            4,
+            &mut |_| panic!("all ties fit"),
+            &mut w_dup,
+        );
+        assert_eq!(
+            (w_dup, overlap::take_lookup_stats().word_probes),
+            (vec![(0, 2), (1, 2), (1088, 2), (1089, 2)], 18)
+        );
+    }
 }

@@ -628,7 +628,7 @@ pub fn describe_series() {
     );
     describe_gauge!(
         "smg_kv_index_entries",
-        "Distinct entries in the KV index, by model: distinct blocks on a chain"
+        "Distinct entries in the KV index, by model: distinct blocks per shard, summed (content held on multiple shards counts once per shard)"
     );
     describe_gauge!(
         "smg_kv_index_runs_live",

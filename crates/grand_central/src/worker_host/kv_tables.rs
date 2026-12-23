@@ -1,5 +1,5 @@
-//! Lock order is holder, table, lane; production drops the table lock before locking a lane, and no
-//! path reverses that order.
+//! Lock order is holder, table, lane, live; production drops the table lock before locking a lane,
+//! and no path reverses that order.
 
 #[cfg(feature = "controller")]
 use std::sync::atomic::AtomicUsize;
@@ -14,8 +14,10 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+#[cfg(test)]
+use kv_index::ChainIndexStats;
 pub(super) use kv_index::{ApplyError, ChainBlockMap, SequenceHash, StoredBlock, WorkerGroups};
-use kv_index::{ChainIndex, GroupViews};
+use kv_index::{GroupViews, ShardedChainIndex, SHARD_SHIFT};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use smg_worker::kv_events::port::{BatchFacts, BatchOutcome, KvCursor, ResyncReason};
@@ -30,6 +32,153 @@ mod tests;
 /// Workers one model's index holds at once (the chain index's ceiling); a row stated past it holds
 /// no lane until a later statement of it finds a place.
 pub const INDEX_WORKERS: usize = 1_024;
+
+pub(super) const INDEX_SHARDS: usize = 8;
+const SHARD_WORKERS: usize = INDEX_WORKERS / INDEX_SHARDS;
+pub(super) const WORDS_PER_SHARD: usize = SHARD_WORKERS / 64;
+const SHARD_BAND: usize = 8;
+const ACTIVE_BITS: u32 = 20;
+const ACTIVE_MASK: u64 = (1 << ACTIVE_BITS) - 1;
+const _: () = assert!(WORDS_PER_SHARD == 2 && INDEX_WORKERS == INDEX_SHARDS * 128);
+
+pub(super) fn to_sharded(dense: u32) -> Option<u32> {
+    let shard = dense as usize / SHARD_WORKERS;
+    (shard < INDEX_SHARDS).then(|| ((shard as u32) << SHARD_SHIFT) | (dense % SHARD_WORKERS as u32))
+}
+
+fn from_sharded(id: u32) -> u32 {
+    ShardedChainIndex::shard_of(id) as u32 * SHARD_WORKERS as u32 + ShardedChainIndex::local_id(id)
+}
+
+pub(super) fn pick_shard(live: &[u64; INDEX_WORKERS / 64]) -> Option<usize> {
+    let n = |s: usize| (live[s * 2].count_ones() + live[s * 2 + 1].count_ones()) as usize;
+    let band = (0..INDEX_SHARDS).find(|&s| n(s) < SHARD_BAND);
+    let best = (0..INDEX_SHARDS).min_by_key(|&s| n(s));
+    band.or(best).filter(|&s| n(s) < SHARD_WORKERS)
+}
+
+#[repr(align(64))]
+struct ShardGen(AtomicU64);
+
+struct GenGuard<'a>(&'a AtomicU64);
+
+impl Drop for GenGuard<'_> {
+    fn drop(&mut self) {
+        // Active writers occupy bits 0..ACTIVE_BITS (>= 1), so adding ACTIVE_MASK decrements
+        // active by 1 and carries +1 into the generation bits above.
+        self.0.fetch_add(ACTIVE_MASK, Ordering::Release);
+    }
+}
+
+pub(super) struct DenseSharded {
+    pub(super) index: ShardedChainIndex,
+    live: Mutex<[u64; INDEX_WORKERS / 64]>,
+    gens: [ShardGen; INDEX_SHARDS],
+}
+
+impl DenseSharded {
+    pub(super) fn intern_worker(&self, name: &str) -> Option<u32> {
+        let mut live = self.live.lock();
+        if let Some(id) = self.index.worker_id(name) {
+            return Some(from_sharded(id));
+        }
+        let dense = from_sharded(self.index.intern_worker_in(pick_shard(&live)?, name).ok()?);
+        live[dense as usize / 64] |= 1u64 << (dense % 64);
+        Some(dense)
+    }
+
+    pub(super) fn bump_gen<R>(&self, id: u32, op: impl FnOnce() -> R) -> R {
+        use std::sync::atomic::fence;
+        let state = &self.gens[ShardedChainIndex::shard_of(id)].0;
+        state.fetch_add(1, Ordering::AcqRel);
+        fence(Ordering::Release);
+        let _guard = GenGuard(state);
+        op()
+    }
+
+    pub(super) fn apply_stored(
+        &self,
+        w: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+        map: &mut ChainBlockMap,
+    ) -> Result<(), ApplyError> {
+        let id = to_sharded(w)
+            .filter(|_| blocks.is_empty() || parent.is_none() || !map.is_empty())
+            .ok_or(ApplyError::WorkerNotTracked)?;
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        self.bump_gen(id, || self.index.apply_stored(id, blocks, parent, map))
+    }
+
+    pub(super) fn apply_removed(&self, w: u32, hashes: &[SequenceHash], map: &mut ChainBlockMap) {
+        let hit = |id| !map.is_empty() && hashes.iter().any(|&h| self.index.is_held(id, map, h));
+        if let Some(id) = to_sharded(w).filter(|&id| hit(id)) {
+            self.bump_gen(id, || self.index.apply_removed(id, hashes, map));
+        }
+    }
+
+    pub(super) fn apply_cleared(&self, worker: u32, map: &mut ChainBlockMap) {
+        if let Some(id) = to_sharded(worker).filter(|_| !map.is_empty()) {
+            self.bump_gen(id, || self.index.apply_cleared(id, map));
+        } else if map.is_empty() && map.capacity() != 0 {
+            *map = ChainBlockMap::new();
+        }
+    }
+
+    fn remove_worker(&self, worker: u32, mut map: ChainBlockMap) {
+        if let Some(id) = to_sharded(worker) {
+            // Cleared ahead of `live` so bulk block removal never holds the leaf lock.
+            self.apply_cleared(worker, &mut map);
+            let mut live = self.live.lock();
+            self.index.remove_worker(id, map);
+            live[worker as usize / 64] &= !(1u64 << (worker % 64));
+        }
+    }
+
+    fn worker_block_count(&self, worker: u32) -> usize {
+        to_sharded(worker).map_or(0, |id| self.index.worker_block_count(id))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn shard_gen(&self, shard: usize) -> (u64, bool) {
+        let raw = self.gens[shard].0.load(Ordering::Acquire);
+        (raw >> ACTIVE_BITS, raw & ACTIVE_MASK != 0)
+    }
+}
+
+#[cfg(test)]
+impl DenseSharded {
+    #[cfg(feature = "controller")]
+    pub(super) fn new_for_test() -> Self {
+        Index::new().chain
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    fn current_size(&self) -> usize {
+        self.index.current_size()
+    }
+
+    fn stats(&self) -> ChainIndexStats {
+        self.index.stats()
+    }
+
+    fn score_into<T>(
+        &self,
+        hashes: &[T],
+        hash_of: impl Fn(&T) -> u64,
+        early_exit: bool,
+        mut report: impl FnMut(u32, u32),
+    ) {
+        self.index.score_into(hashes, hash_of, early_exit, |id, b| {
+            report(from_sharded(id), b);
+        });
+    }
+}
 
 trait Blocks {
     fn cleared(&mut self);
@@ -244,14 +393,18 @@ struct Entry {
 }
 
 struct Index {
-    chain: ChainIndex,
+    chain: DenseSharded,
     groups: GroupViews,
 }
 
 impl Index {
     fn new() -> Self {
         Self {
-            chain: ChainIndex::with_max_workers(INDEX_WORKERS),
+            chain: DenseSharded {
+                index: ShardedChainIndex::new(INDEX_SHARDS, SHARD_WORKERS),
+                live: Mutex::new([0u64; INDEX_WORKERS / 64]),
+                gens: [const { ShardGen(AtomicU64::new(0)) }; INDEX_SHARDS],
+            },
             groups: GroupViews::new(),
         }
     }
@@ -273,7 +426,7 @@ pub(super) struct LentIndex {
 #[cfg(feature = "controller")]
 impl LentIndex {
     pub(super) fn is_empty(&self) -> bool {
-        self.index.chain.is_empty()
+        self.index.chain.index.is_empty()
     }
 
     pub(super) fn number_of(&self, row: WorkerId) -> Option<u32> {
@@ -283,14 +436,14 @@ impl LentIndex {
     }
 
     pub(super) fn ids_reused(&self) -> u64 {
-        self.index.chain.ids_reused()
+        (0..INDEX_SHARDS).fold(0, |n, s| n + self.index.chain.index.shard(s).ids_reused())
     }
 
     pub(super) fn blocks(&self, id: u32) -> usize {
         self.index.chain.worker_block_count(id)
     }
 
-    pub(super) fn chain(&self) -> (&ChainIndex, &GroupViews) {
+    pub(super) fn chain(&self) -> (&DenseSharded, &GroupViews) {
         (&self.index.chain, &self.index.groups)
     }
 }
@@ -390,7 +543,7 @@ impl KvTables {
             });
         // An index at its ceiling: the row holds no lane until one of its
         // own later statements finds a place.
-        let worker = held.index.chain.intern_worker(&name_of(row.id)).ok()?;
+        let worker = held.index.chain.intern_worker(&name_of(row.id))?;
         held.index.take(worker);
         held.lanes += 1;
         let index = Arc::clone(&held.index);
@@ -707,7 +860,7 @@ impl KvTables {
         };
         indexes
             .into_iter()
-            .map(|(model, index)| (model, index.chain.entry_count()))
+            .map(|(model, index)| (model, index.chain.index.entry_count()))
             .collect()
     }
 

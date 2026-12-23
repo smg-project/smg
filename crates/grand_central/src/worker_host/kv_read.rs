@@ -96,9 +96,11 @@ impl<G: Generation> CacheIndex for EventIndex<G> {
         kept: &mut Vec<(u32, u32)>,
     ) {
         let (chain, groups) = self.lent.chain();
-        overlap::deepest_within_groups(
-            chain,
+        overlap::deepest_sharded_within_groups(
+            &chain.index,
+            super::kv_tables::WORDS_PER_SHARD,
             groups,
+            |s| chain.shard_gen(s),
             block_hashes,
             block_size,
             within,

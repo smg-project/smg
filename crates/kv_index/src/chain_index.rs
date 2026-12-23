@@ -188,6 +188,12 @@ struct WorkerRegistry {
     free: Vec<u32>,
 }
 
+#[derive(Default)]
+pub(crate) struct SharedNonempty {
+    pub(crate) count: CachePadded<AtomicUsize>,
+    gate: CachePadded<Mutex<()>>,
+}
+
 /// Index of the KV cache blocks each worker holds, which scores a request by the leading blocks
 /// each worker has.
 pub struct ChainIndex {
@@ -213,6 +219,7 @@ pub struct ChainIndex {
     child_key_xor: u64,
     /// Bit `i` is updated only on root shard `i`'s empty/non-empty transitions, under its lock.
     root_nonempty: AtomicU64,
+    shared_nonempty: Option<Arc<SharedNonempty>>,
 }
 
 impl Default for ChainIndex {
@@ -393,6 +400,10 @@ impl ChainIndex {
 
     /// An index for up to `max_workers` interned workers (at most 1024).
     pub fn with_max_workers(max_workers: usize) -> Self {
+        Self::with_nonempty(max_workers, None)
+    }
+
+    pub(crate) fn with_nonempty(max_workers: usize, nonempty: Option<Arc<SharedNonempty>>) -> Self {
         let max_workers = max_workers.clamp(1, MAX_WORDS * 64);
         let words = max_workers.div_ceil(64);
         let slab = RunSlab::new(words);
@@ -441,6 +452,7 @@ impl ChainIndex {
             runs_died: AtomicUsize::new(0),
             child_key_xor: child_keys.hash_one(0u64),
             root_nonempty: AtomicU64::new(0),
+            shared_nonempty: nonempty,
         }
     }
 
@@ -563,16 +575,30 @@ impl ChainIndex {
         if blocks == 0 {
             return;
         }
-        self.worker_blocks[worker as usize].fetch_add(blocks, Ordering::Release);
+        let slot = &self.worker_blocks[worker as usize];
+        let s = self.shared_nonempty.as_deref();
+        let s = s.filter(|_| slot.load(Ordering::Relaxed) == 0);
+        let _g = s.map(|s| s.gate.lock());
+        slot.fetch_add(blocks, Ordering::Release);
+        if let Some(s) = s {
+            s.count.fetch_add(1, Ordering::Release);
+        }
     }
 
-    /// `Relaxed` is enough: every write of the count is an add or a take, so a load that reads
-    /// a take made behind a credit is ordered behind that credit as well.
+    /// Drops the shared nonempty count before zeroing the slot so readers never see `is_empty()`
+    /// false after every worker's block count already reached zero.
     fn debit(&self, worker: u32, blocks: usize) {
         if blocks == 0 {
             return;
         }
-        self.worker_blocks[worker as usize].fetch_sub(blocks, Ordering::Relaxed);
+        let slot = &self.worker_blocks[worker as usize];
+        let s = self.shared_nonempty.as_deref();
+        let s = s.filter(|_| slot.load(Ordering::Relaxed) == blocks);
+        let _g = s.map(|s| s.gate.lock());
+        if let Some(s) = s {
+            s.count.fetch_sub(1, Ordering::AcqRel);
+        }
+        slot.fetch_sub(blocks, Ordering::Release);
     }
 
     fn distinct_add(&self, worker: u32, blocks: usize) {

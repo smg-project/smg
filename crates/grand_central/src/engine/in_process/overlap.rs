@@ -154,6 +154,8 @@ pub fn deepest_within_groups(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
+    #[cfg(all(test, feature = "controller"))]
+    let _ = take_lookup_stats();
     if groups.is_empty() {
         index.deepest_into(block_hashes, |hash| *hash, within, cap, below, kept);
         return;
@@ -166,10 +168,292 @@ pub fn deepest_within_groups(
         |worker, depth| {
             if is_set(within, worker as usize) {
                 kept.push((worker, depth));
+                #[cfg(all(test, feature = "controller"))]
+                note_stats(|s| {
+                    s.candidate_visits += 1;
+                    s.peak_buffer = s.peak_buffer.max(kept.len());
+                });
             }
         },
     );
     keep_within_groups(Some(groups), block_hashes, block_size, cap, below, kept);
+}
+
+#[cfg(all(test, feature = "controller"))]
+type ProbeHook = Box<dyn FnOnce(usize)>;
+
+#[cfg(all(test, feature = "controller"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LookupStats {
+    pub(crate) scans: usize,
+    pub(crate) peak_buffer: usize,
+    pub(crate) peak_heap: usize,
+    pub(crate) candidate_visits: usize,
+    pub(crate) heap_steps: usize,
+    pub(crate) word_probes: usize,
+}
+
+#[cfg(all(test, feature = "controller"))]
+impl LookupStats {
+    const ZERO: Self = Self {
+        scans: 0,
+        peak_buffer: 0,
+        peak_heap: 0,
+        candidate_visits: 0,
+        heap_steps: 0,
+        word_probes: 0,
+    };
+}
+
+#[cfg(all(test, feature = "controller"))]
+thread_local! {
+    static SHARDED_SCAN_HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static SHARD_PROBE_HOOK: RefCell<Option<ProbeHook>> = const { RefCell::new(None) };
+    static LOOKUP_STATS: Cell<LookupStats> = const { Cell::new(LookupStats::ZERO) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn note_stats(update: impl FnOnce(&mut LookupStats)) {
+    LOOKUP_STATS.with(|stats| {
+        let mut s = stats.get();
+        update(&mut s);
+        stats.set(s);
+    });
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn on_sharded_scan(hook: impl FnOnce() + 'static) {
+    SHARDED_SCAN_HOOK.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn on_after_shard_probe(hook: impl FnOnce(usize) + 'static) {
+    SHARD_PROBE_HOOK.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
+}
+
+#[cfg(all(test, feature = "controller"))]
+pub(crate) fn take_lookup_stats() -> LookupStats {
+    LOOKUP_STATS.with(|stats| stats.replace(LookupStats::ZERO))
+}
+
+#[cfg(feature = "controller")]
+fn load_gens(gens: &mut [u64; 64], mut m: u64, f: &mut impl FnMut(usize) -> (u64, bool)) -> bool {
+    use std::sync::atomic::fence;
+    fence(Ordering::Acquire);
+    let mut retry = false;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let (g, active) = f(s);
+        retry |= mem::replace(&mut gens[s], g) != g || active;
+    }
+    retry
+}
+
+#[derive(Default)]
+struct Top {
+    stack: [u64; 16],
+    heap: Vec<u64>,
+    used: usize,
+    count: usize,
+    cut: u32,
+    len: usize,
+}
+
+impl Top {
+    fn words(&mut self) -> &mut [u64] {
+        if self.heap.is_empty() {
+            return &mut self.stack[..self.used];
+        }
+        &mut self.heap[..self.used]
+    }
+
+    fn clear_ties(&mut self, cut: u32, len: usize) {
+        self.words().fill(0);
+        (self.used, self.count, self.cut, self.len) = (0, 0, cut, len);
+    }
+
+    fn set_tie(&mut self, worker: u32) {
+        let (wi, bit) = (worker as usize / 64, 1u64 << (worker % 64));
+        if !self.heap.is_empty() || wi >= self.stack.len() {
+            if self.heap.is_empty() {
+                self.heap.extend_from_slice(&self.stack[..self.used]);
+            }
+            self.heap.resize(self.heap.len().max(wi + 1), 0);
+        }
+        self.used = self.used.max(wi + 1);
+        let w = &mut self.words()[wi];
+        self.count += usize::from(mem::replace(w, *w | bit) & bit == 0);
+    }
+
+    fn push(&mut self, above: &mut Vec<(u32, u32)>, cap: usize, w: u32, d: u32) {
+        #[cfg(all(test, feature = "controller"))]
+        note_stats(|s| {
+            s.candidate_visits += 1;
+            s.peak_buffer = s.peak_buffer.max(above.len());
+        });
+        if d == 0 || d < self.cut || (self.len == cap && d < above[0].1) {
+            return;
+        }
+        if self.len == cap {
+            self.clear_ties(above[0].1, self.len);
+            while self.len > 0 && above[0].1 == self.cut {
+                self.set_tie(above[0].0);
+                let (mut i, len) = (0, self.len - 1);
+                (self.len, above[0]) = (len, above[len]);
+                while 2 * i + 1 < len {
+                    #[cfg(all(test, feature = "controller"))]
+                    note_stats(|s| s.heap_steps += 1);
+                    let mut c = 2 * i + 1;
+                    c += usize::from(c + 1 < len && above[c + 1].1 < above[c].1);
+                    if above[i].1 <= above[c].1 {
+                        break;
+                    }
+                    above.swap(i, c);
+                    i = c;
+                }
+            }
+        }
+        if d == self.cut {
+            return self.set_tie(w);
+        }
+        let mut i = self.len;
+        match above.get_mut(i) {
+            Some(slot) => *slot = (w, d),
+            None => above.push((w, d)),
+        }
+        self.len = i + 1;
+        while i > 0 && above[(i - 1) / 2].1 > above[i].1 {
+            #[cfg(all(test, feature = "controller"))]
+            note_stats(|s| s.heap_steps += 1);
+            above.swap(i, (i - 1) / 2);
+            i = (i - 1) / 2;
+        }
+        #[cfg(all(test, feature = "controller"))]
+        note_stats(|s| {
+            s.peak_buffer = s.peak_buffer.max(above.len());
+            s.peak_heap = s.peak_heap.max(self.len);
+        });
+    }
+
+    fn finish(&mut self, cap: usize, below: &mut dyn FnMut(u32) -> u32, out: &mut Vec<(u32, u32)>) {
+        out.truncate(self.len);
+        let (count, depth, room, words) = (self.count, self.cut, cap - self.len, self.words());
+        if count <= room {
+            for (wi, mut w) in words.iter().copied().enumerate() {
+                #[cfg(all(test, feature = "controller"))]
+                note_stats(|s| s.word_probes += 1);
+                while w != 0 {
+                    out.push(((wi * 64) as u32 + w.trailing_zeros(), depth));
+                    w &= w - 1;
+                }
+            }
+            #[cfg(all(test, feature = "controller"))]
+            note_stats(|s| s.peak_buffer = s.peak_buffer.max(out.len()));
+            return;
+        }
+        for left in (count - room + 1..=count).rev() {
+            let mut r = below(left as u32).min(left as u32 - 1);
+            for (wi, word) in words.iter_mut().enumerate() {
+                #[cfg(all(test, feature = "controller"))]
+                note_stats(|s| s.word_probes += 1);
+                let ones = word.count_ones();
+                if r < ones {
+                    let bit = (0..r).fold(*word, |w, _| w & (w - 1)).trailing_zeros();
+                    *word &= !(1u64 << bit);
+                    out.push(((wi * 64) as u32 + bit, depth));
+                    break;
+                }
+                r -= ones;
+            }
+        }
+        #[cfg(all(test, feature = "controller"))]
+        note_stats(|s| s.peak_buffer = s.peak_buffer.max(out.len()));
+    }
+}
+
+/// [`deepest_within_groups`] over a sharded index whose caller numbers workers densely: worker
+/// `local` of shard `s` is `s * words_per_shard * 64 + local` in `within`, `groups` and `kept`
+/// (at most 64 shards).
+#[cfg(feature = "controller")]
+#[expect(clippy::too_many_arguments, reason = "sharded lookup args")]
+pub(crate) fn deepest_sharded_within_groups(
+    index: &kv_index::ShardedChainIndex,
+    words_per_shard: usize,
+    groups: &GroupViews,
+    mut shard_gen: impl FnMut(usize) -> (u64, bool),
+    hashes: &[u64],
+    block_size: u32,
+    within: &[u64],
+    cap: usize,
+    below: &mut dyn FnMut(u32) -> u32,
+    kept: &mut Vec<(u32, u32)>,
+) {
+    debug_assert!(words_per_shard > 0 && index.shards() <= 64);
+    #[cfg(test)]
+    let _ = take_lookup_stats();
+    let (mut within_mask, limit) = (0u64, index.shards().min(64));
+    for (s, c) in within.chunks(words_per_shard).take(limit).enumerate() {
+        within_mask |= u64::from(c.iter().any(|&w| w != 0)) << s;
+    }
+    if within_mask == 0 || cap == 0 || hashes.is_empty() {
+        return kept.clear();
+    }
+    let (multi, mut gens, mut attempt) = (!within_mask.is_power_of_two(), [0u64; 64], 0usize);
+    if multi {
+        load_gens(&mut gens, within_mask, &mut shard_gen);
+    }
+    let (mut top, mut use_groups) = (Top::default(), false);
+    let mut p = PREFIXES.try_with(Cell::take).unwrap_or_default();
+    p.clear();
+    loop {
+        #[cfg(test)]
+        note_stats(|s| s.scans += 1);
+        #[cfg(test)]
+        if let Some(hook) = SHARDED_SCAN_HOOK.with(|held| held.borrow_mut().take()) {
+            hook();
+        }
+        use_groups |= attempt == 15 || !groups.is_empty();
+        kept.clear();
+        top.clear_ties(0, 0);
+        let mut mask = within_mask;
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let (shard, base) = (index.shard(s), s * words_per_shard);
+            if !shard.is_empty() {
+                let slice = &within[base..(base + words_per_shard).min(within.len())];
+                let (base_id, table) = ((base * 64) as u32, use_groups.then(|| groups.read()));
+                let mut hit = |l, d: u32| {
+                    if is_set(slice, l as usize) {
+                        let w = base_id + l;
+                        let d = table.as_ref().and_then(|t| t.view(w)).map_or(d, |v| {
+                            let end = (d as usize).min(hashes.len());
+                            for &h in hashes.get(p.len()..end).unwrap_or_default() {
+                                let h = (SequenceHash(h), ContentHash(h));
+                                p.push(p.last().map_or(h.0, |&l| chain_prefix_hash(l, h.1)));
+                            }
+                            d.min(v.cap(&p, d, block_size as usize).depth)
+                        });
+                        top.push(kept, cap, w, d);
+                    }
+                };
+                shard.score_into(hashes, |h| *h, false, &mut hit);
+            }
+            #[cfg(test)]
+            if let Some(hook) = SHARD_PROBE_HOOK.with(|held| held.borrow_mut().take()) {
+                hook(s);
+            }
+        }
+        attempt += 1;
+        let rg = !use_groups && !groups.is_empty();
+        use_groups |= rg;
+        if attempt >= 16 || (!(multi && load_gens(&mut gens, within_mask, &mut shard_gen)) && !rg) {
+            break;
+        }
+    }
+    let _ = PREFIXES.try_with(|list| list.set(p));
+    top.finish(cap, below, kept);
 }
 
 /// [`deepest_within_groups`] over `holders` a host scored by an index of its own, each a worker's
@@ -190,9 +474,16 @@ pub fn deepest_of_within_groups(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
+    #[cfg(all(test, feature = "controller"))]
+    let _ = take_lookup_stats();
     kept.clear();
     let holders = holders.into_iter();
     kept.extend(holders.filter(|&(worker, _)| is_set(within, worker as usize)));
+    #[cfg(all(test, feature = "controller"))]
+    note_stats(|s| {
+        s.candidate_visits += kept.len();
+        s.peak_buffer = s.peak_buffer.max(kept.len());
+    });
     let groups = (!groups.is_empty()).then_some(groups);
     keep_within_groups(groups, block_hashes, block_size, cap, below, kept);
 }
@@ -209,13 +500,18 @@ fn keep_within_groups(
     below: &mut dyn FnMut(u32) -> u32,
     kept: &mut Vec<(u32, u32)>,
 ) {
-    if let Some(groups) = groups {
+    #[cfg(all(test, feature = "controller"))]
+    note_stats(|s| s.peak_buffer = s.peak_buffer.max(kept.len()));
+    if cap == 0 || kept.is_empty() {
+        return kept.clear();
+    }
+    let top = if let Some(groups) = groups {
         let table = groups.read();
         let mut prefixes = PREFIXES.try_with(Cell::take).unwrap_or_default();
         prefixes.clear();
-        kept.retain_mut(|(worker, depth)| {
+        let top = keep_deepest(kept, cap, |(worker, depth)| {
             let Some(view) = table.view(*worker) else {
-                return true;
+                return *depth > 0;
             };
             let until = (*depth as usize).min(block_hashes.len());
             for &hash in block_hashes.get(prefixes.len()..until).unwrap_or_default() {
@@ -228,31 +524,35 @@ fn keep_within_groups(
             *depth > 0
         });
         let _ = PREFIXES.try_with(|list| list.set(prefixes));
+        top
+    } else {
+        keep_deepest(kept, cap, |(_, depth)| *depth > 0)
+    };
+    if let Some(mut top) = top {
+        top.finish(cap, below, kept);
     }
-    keep_deepest(kept, cap, below);
 }
 
-fn keep_deepest(kept: &mut Vec<(u32, u32)>, cap: usize, below: &mut dyn FnMut(u32) -> u32) {
+fn keep_deepest(
+    kept: &mut Vec<(u32, u32)>,
+    cap: usize,
+    mut f: impl FnMut(&mut (u32, u32)) -> bool,
+) -> Option<Top> {
     if kept.len() <= cap {
-        return;
+        kept.retain_mut(|e| {
+            #[cfg(all(test, feature = "controller"))]
+            note_stats(|s| s.candidate_visits += 1);
+            f(e)
+        });
+        return None;
     }
-    kept.sort_unstable_by_key(|&(_, depth)| std::cmp::Reverse(depth));
-    let Some(&(_, cut)) = kept.get(cap) else {
-        return;
-    };
-    let from = kept.partition_point(|&(_, depth)| depth > cut);
-    let until = kept.partition_point(|&(_, depth)| depth >= cut);
-    let room = cap.saturating_sub(from);
-    for taken in 0..room {
-        let left = until - from - taken;
-        if left < 2 {
-            break;
-        }
-        let left = u32::try_from(left).unwrap_or(u32::MAX);
-        let drawn = below(left).min(left - 1) as usize;
-        kept.swap(from + taken, from + taken + drawn);
+    let mut top = Top::default();
+    for i in 0..kept.len() {
+        let mut e = kept[i];
+        f(&mut e);
+        top.push(kept, cap, e.0, e.1);
     }
-    kept.truncate(cap);
+    Some(top)
 }
 
 /// Where a host keeps its models' indexes of cache events, and its trees of the prompts it sent.

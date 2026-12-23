@@ -4,9 +4,9 @@
 //! Why: with lanes on both sockets, a single index has every run's version, length, coverage
 //! words and child table, the arena's bump pointer and free lists, and the run slab written from
 //! both sockets; the replay's duplicated corpus turns that into true sharing, and the lane CPU
-//! per event doubles to triples against one socket. One shard per socket, written only by that
-//! socket's lanes, removes every such line: no run state is shared between shards, and the
-//! lookup, which writes nothing, reads them all.
+//! per event doubles to triples against one socket. One shard per socket, written by its lanes,
+//! shares no run state except the non-empty-worker count (updated only when a worker empties or
+//! leaves empty); the lookup, which writes nothing, reads them all.
 //!
 //! Exactness does not depend on the assignment: a shard is exact for its own workers whatever
 //! the caller's affinity, and the shards' worker sets are disjoint, so the union of their
@@ -22,12 +22,15 @@
 
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use crate::{
     block::{ApplyError, ContentHash, OverlapScores, SequenceHash, StoredBlock, WorkerIdExhausted},
-    chain_index::{ChainIndex, ChainIndexStats},
+    chain_index::{ChainIndex, ChainIndexStats, SharedNonempty},
     lane_map::ChainBlockMap,
 };
 
@@ -39,6 +42,7 @@ const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
 /// A chain index per shard; see the module documentation.
 pub struct ShardedChainIndex {
     shards: Box<[ChainIndex]>,
+    nonempty_workers: Arc<SharedNonempty>,
     next_shard: AtomicUsize,
 }
 
@@ -51,21 +55,19 @@ impl ShardedChainIndex {
             "at most {} shards",
             1 << (32 - SHARD_SHIFT)
         );
+        let nonempty = Arc::new(SharedNonempty::default());
         Self {
             shards: (0..shards)
-                .map(|_| ChainIndex::with_max_workers(max_workers))
+                .map(|_| ChainIndex::with_nonempty(max_workers, Some(Arc::clone(&nonempty))))
                 .collect(),
+            nonempty_workers: nonempty,
             next_shard: AtomicUsize::new(0),
         }
     }
 
     /// `shards` chain indexes with the chain index's default worker slots.
     pub fn with_shards(shards: usize) -> Self {
-        let shards = shards.max(1);
-        Self {
-            shards: (0..shards).map(|_| ChainIndex::new()).collect(),
-            next_shard: AtomicUsize::new(0),
-        }
+        Self::new(shards, 256)
     }
 
     pub fn shards(&self) -> usize {
@@ -183,9 +185,9 @@ impl ShardedChainIndex {
             .worker_block_count(Self::local_id(worker))
     }
 
-    /// Whether no worker of any shard holds a block (O(shards), each under its root's version).
+    /// Whether no worker of any shard holds a block (O(1) shared nonempty-worker count).
     pub fn is_empty(&self) -> bool {
-        self.shards.iter().all(ChainIndex::is_empty)
+        self.nonempty_workers.count.load(Ordering::Acquire) == 0
     }
 
     /// Blocks held across all workers (a block two workers hold counts twice).
