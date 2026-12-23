@@ -1184,7 +1184,7 @@ Decisions 35, 36, 52, 53, 58 and 59 are this section's.
 | `fifo` | The earliest. No ticket passes it. | The order of arrival. | One look a turn. | None by size: a turn tests no size, so a large first ticket holds nobody back. | Built: it is the hold's order, and the default. |
 | `first-fit` | The earliest candidate: the earliest ticket whose part fits one worker's remaining capacity. | Each ticket's part, which a ticket keeps, and one worker's remaining capacity in each pool. | The queue's first 32 tickets. It looks at the first, then at each part that can fit on the measure. It reads the measure again behind each turn. | Small tickets pass a large one until it has waited half of `timeout_ms`. | Built. |
 | `best-fit` | The candidate that leaves the least remaining capacity on the measure. Behind its pass, the queue's earliest ticket where it fits. | The same parts, and the same worker's remaining capacity. | The same 32 tickets: one read of the measure a turn, then 32 looks at the most. | Large tickets go first: the wait at the head that `first-fit` ends. | Built. |
-| `smallest-first` | The smallest candidate. Behind its pass, the queue's earliest ticket where it fits. | Each ticket's part: its tokens left to prefill where a load limit reads them, and else its prompt's tokens. | The queue's 32 smallest tickets, one look each, from a second order by size. A filing adds two searches, one insert and one lookup. | Large prompts wait until they have waited half of `timeout_ms`. A prompt's size is not its work: nobody knows the output's. | Built. |
+| `smallest-first` | The smallest candidate. Behind its pass, the queue's earliest ticket where it fits. | Each ticket's part: its tokens left to prefill where a load limit reads them, and else its prompt's tokens. | The queue's 32 smallest tickets, one look each, from a second order by size. A filing adds two searches, one insert and one lookup. | Large prompts wait until `starvation_threshold_ms` or half of `timeout_ms`, and then advance at least one turn in four. A prompt's size is not its work: nobody knows the output's. | Built. |
 | `tenant-fair` | Tenants by turns: the next tenant whose earliest ticket is a candidate. Behind the pass, the queue's earliest ticket where it fits. | Each ticket's tenant, which its host must state, and that ticket's part. | A ring of the tenants that wait: one look at a tenant's earliest ticket, a pass's turns and 32 more at the most. | One tenant can still fill the queue, so it needs a size by tenant too. | Built. |
 
 **One criterion of fit serves every order.**
@@ -1195,7 +1195,7 @@ The same worker must have room under all limits that count sends.
 A look checks current worker loads, including the parts booked by picks awaiting dispatch.
 A part over a worker's whole ceiling fits where that worker stands at or under its `reopen_at_percent` mark.
 
-An order's reach is 32 tickets of one queue, and no ticket passes one that waited half of `timeout_ms`.
+An order's reach is 32 tickets of one queue; past half of `timeout_ms`, no ticket passes under `first-fit`, `best-fit` or `tenant-fair`, while `smallest-first` interleaves up to 3 smaller turns after each aged or half-timeout head turn.
 `fifo` asks the criterion of the first ticket alone, and `first-fit` takes the earliest candidate.
 `first-fit` and `best-fit` reach the queue's first 32 tickets, `smallest-first` its 32 smallest, and `tenant-fair` the earliest ticket of each of 32 tenants.
 
@@ -1299,8 +1299,13 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Where a ticket took its turn the pass runs again, over the 32 smallest that then wait.
 
 - A starved ticket is found in the order of arrival, as under every order.
-  While the queue's earliest ticket waited half of `timeout_ms` or is not filed by size, no pass by size runs, and it goes by arrival.
+  While the queue's earliest ticket is not filed by size, no pass by size runs, and it goes by arrival.
   Behind a first ticket filed by size, no ticket has waited longer.
+
+- After each starved or half-timeout turn at a `smallest-first` queue's head, up to 3 strictly smaller tickets may go before the next arrival-order turn.
+  Where no smaller ticket fits or the budget hits zero, the head goes next.
+  Where a higher band waits or arrives, only smaller tickets that are also starved may interleave ahead of it.
+  When the queue's earliest ticket is below both bounds, the interleave budget resets to zero.
 
 - Behind the turn by arrival of a ticket that held the pass back, the pass by size runs again in the same turn.
 
@@ -1313,7 +1318,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - A pass takes no look at a ticket that states the part of the one it last found too large, on the same pools.
   The same part gets the same answer, since a pass's turns only take room.
 
-- Large prompts wait: one goes once it has waited half of `timeout_ms`, or once nothing smaller waits.
+- Large prompts wait: one goes once it reaches `starvation_threshold_ms` or half of `timeout_ms` (and subsequent aged ones advance at least one turn in four), or once nothing smaller waits.
   A prompt's size is not its work: nobody knows the output's.
 
 **`tenant-fair`, as built.**
@@ -1367,8 +1372,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
 - Behind the turn by arrival of a ticket that held the ring back, the ring chooses again in the same turn.
 
 - **No order needs `starvation_threshold_ms`.**
-  The threshold keeps one job: promoting the queue's first ticket ahead of higher bands.
-  Inside a queue, no ticket passes one that waited half of `timeout_ms`, rounded up to a whole millisecond.
+  The threshold promotes the queue's first ticket ahead of higher bands, and under `smallest-first` also starts the 1:3 interleaving inside the queue.
+  Inside a queue, half of `timeout_ms`, rounded up to a whole millisecond, ends passing under `first-fit`, `best-fit` and `tenant-fair` and starts the 1:3 interleaving under `smallest-first`.
 
 - **An order changes who goes, and never how much room is handed out.**
   A ticket that passes takes its turn as any ticket does.
@@ -2541,7 +2546,7 @@ They cover the class, a load limit's number in a spec, missing reports, a gatewa
 36. The orders that are built.
     Recommended: all five, `fifo` and `first-fit` first, and every order but `fifo` with a reach of 32: tickets, or under `tenant-fair` tenants.
     Each of the five orders is built.
-    No order requires a threshold; half of `timeout_ms` bounds passing inside a queue.
+    No order requires a threshold; half of `timeout_ms` ends passing under `first-fit`, `best-fit` and `tenant-fair` and starts 1:3 interleaving under `smallest-first`.
 
 Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-for-the-gateways-flags).
 Each row's last cell is its recommendation.

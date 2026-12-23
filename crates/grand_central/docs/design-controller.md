@@ -139,7 +139,6 @@ The answers come in a pair's order, and a request with a key takes its encoders'
 A decode asked again names its lease and states no items.
 A frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan, are answered `Busy`.
 By the contract the gateway decides such a request locally (`crates/grand_central/contracts/grand_central.proto`) **[built]**: the gateway's two pair routes ask for a pair's later decode, and its gRPC encode stage for an encode request and for that request's later decode.
-No gateway asks for an encode request with an item that names its worker, yet.
 
 The crate's own client states the items.
 A handle asked over a link takes an encode request at the prefill phase, as the engine's entry takes it in process, with its items (`DecisionGuard::asked_encode`), and its frame states the encode phase.

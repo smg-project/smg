@@ -4,7 +4,7 @@ use std::{
 };
 
 #[cfg(feature = "follower")]
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use smg_worker::registry::PoolMemberIndex;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
     runtime::{DecodeMembers, PoolRoutingSummary},
@@ -12,6 +12,8 @@ use smg_worker::{
 use tracing::warn;
 
 use super::{InProcess, PoolMembers};
+#[cfg(feature = "follower")]
+use crate::engine::view::WorkerId;
 use crate::engine::view::{FixedFacts, Role};
 
 enum ListMeta {
@@ -21,14 +23,14 @@ enum ListMeta {
 }
 
 /// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
-/// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 maps worker addresses.
+/// ([`Self::with_summary`]); field 1 holds it, and with `follower` field 2 indexes its workers.
 #[derive(Default)]
 pub struct ListCell(
     /// Boxed: a value is aligned to cache lines of its own for the word a
     /// pick writes, which would otherwise pad every list's cell.
     OnceLock<Box<Made>>,
     Option<ListMeta>,
-    #[cfg(feature = "follower")] OnceLock<Box<Places>>,
+    #[cfg(feature = "follower")] OnceLock<Arc<PoolMemberIndex>>,
 );
 
 impl fmt::Debug for ListCell {
@@ -197,6 +199,20 @@ fn warn_chain_growth(older: usize) {
 
 #[cfg(feature = "follower")]
 impl ListCell {
+    /// Attaches a pre-built member index for this cell's list.
+    #[must_use]
+    pub fn with_member_index(mut self, index: Option<Arc<PoolMemberIndex>>) -> Self {
+        self.2 = index.map_or_else(OnceLock::new, OnceLock::from);
+        self
+    }
+
+    /// The member index attached to this cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn member_index(&self) -> Option<&Arc<PoolMemberIndex>> {
+        self.2.get()
+    }
+
     #[inline]
     pub(super) fn place_of(
         &self,
@@ -215,12 +231,29 @@ impl ListCell {
         workers: &Arc<[Arc<dyn Worker>]>,
         worker: &Arc<dyn Worker>,
     ) -> Option<usize> {
-        let places = self.2.get_or_init(|| Box::new(Places::of(workers)));
+        self.places(workers).position_of(workers, worker)
+    }
+
+    #[inline]
+    pub(super) fn worker_by_id<'a>(
+        &self,
+        workers: &'a Arc<[Arc<dyn Worker>]>,
+        id: WorkerId,
+    ) -> Option<&'a Arc<dyn Worker>> {
+        if workers.is_empty() {
+            return None;
+        }
+        self.places(workers)
+            .worker_by_url_fingerprint(workers, id.0)
+    }
+
+    fn places(&self, workers: &Arc<[Arc<dyn Worker>]>) -> &PoolMemberIndex {
+        let places = self.2.get_or_init(|| PoolMemberIndex::lazy(workers));
         debug_assert!(
-            places.are_of(workers),
+            places.covers(workers),
             "a cell is lent with the list it stands beside"
         );
-        places.place_of(workers, worker)
+        places
     }
 }
 
@@ -233,40 +266,6 @@ struct Made {
 
 #[cfg(feature = "follower")]
 pub(super) const WALKED: usize = 21;
-
-#[cfg(feature = "follower")]
-struct Places {
-    list: Arc<[Arc<dyn Worker>]>,
-    by_address: FxHashMap<usize, usize>,
-}
-
-#[cfg(feature = "follower")]
-impl Places {
-    fn of(workers: &Arc<[Arc<dyn Worker>]>) -> Self {
-        let mut by_address = FxHashMap::with_capacity_and_hasher(workers.len(), FxBuildHasher);
-        for (place, worker) in workers.iter().enumerate() {
-            by_address.entry(address(worker)).or_insert(place);
-        }
-        Self {
-            list: Arc::clone(workers),
-            by_address,
-        }
-    }
-
-    fn are_of(&self, workers: &Arc<[Arc<dyn Worker>]>) -> bool {
-        Arc::ptr_eq(&self.list, workers)
-    }
-
-    fn place_of(&self, workers: &[Arc<dyn Worker>], worker: &Arc<dyn Worker>) -> Option<usize> {
-        let &place = self.by_address.get(&address(worker))?;
-        Arc::ptr_eq(workers.get(place)?, worker).then_some(place)
-    }
-}
-
-#[cfg(feature = "follower")]
-fn address(worker: &Arc<dyn Worker>) -> usize {
-    Arc::as_ptr(worker).cast::<()>().addr()
-}
 
 /// A worker list lent with its cell and its facts. The list is a shared
 /// one the program's registry published, or one the program derived from
@@ -302,6 +301,14 @@ impl<'a> LentList<'a> {
     #[must_use]
     pub fn summary(&self) -> Option<&'a Arc<PoolRoutingSummary>> {
         self.cell.summary()
+    }
+
+    /// The member index carried by this list's cell, if any.
+    #[cfg(feature = "follower")]
+    #[inline]
+    #[must_use]
+    pub fn member_index(&self) -> Option<&'a Arc<PoolMemberIndex>> {
+        self.cell.member_index()
     }
 }
 
@@ -443,6 +450,28 @@ impl PublishedList {
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
         self.cell.summary()
+    }
+
+    /// Attaches a pre-built member index covering `self.workers()`.
+    #[cfg(feature = "follower")]
+    #[must_use]
+    pub fn with_member_index(mut self, index: Option<Arc<PoolMemberIndex>>) -> Self {
+        debug_assert!(
+            index
+                .as_ref()
+                .is_none_or(|index| index.covers(&self.workers)),
+            "a list's member index must cover its workers"
+        );
+        self.cell = self.cell.with_member_index(index);
+        self
+    }
+
+    /// The member index attached to this list, if any.
+    #[cfg(feature = "follower")]
+    #[inline]
+    #[must_use]
+    pub fn member_index(&self) -> Option<&Arc<PoolMemberIndex>> {
+        self.cell.member_index()
     }
 }
 
