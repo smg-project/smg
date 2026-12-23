@@ -389,6 +389,20 @@ struct Resolved {
     offset: u32,
 }
 
+enum RemovePolicy<'a> {
+    Direct,
+    Staged {
+        complete_only: bool,
+        balance: &'a mut Vec<(u32, u32)>,
+    },
+}
+
+enum RemoveStep {
+    Done(bool),
+    Forwarded,
+    Deferred,
+}
+
 impl ChainIndex {
     /// An index for up to 256 workers.
     pub fn new() -> Self {
@@ -1954,75 +1968,167 @@ impl ChainIndex {
         self.apply_resolved_removals(worker, resolved)
     }
 
-    fn apply_resolved_removals(&self, worker: u32, mut resolved: Vec<Resolved>) -> bool {
-        let mut changed = true;
-        while changed {
-            changed = false;
+    fn revalidate_resolved(&self, resolved: &mut Vec<Resolved>) -> usize {
+        let mut passes = 0;
+        let mut moved = true;
+        while moved {
+            passes += 1;
+            moved = false;
             resolved.retain_mut(|entry| {
                 if self.slab.run(entry.run).confirm(entry.version) {
                     return true;
                 }
-                changed = true;
-                match self.resolve_versioned(
-                    BlockRef {
-                        run: entry.run,
-                        offset: entry.offset,
-                    },
-                    Some(entry.generation),
-                ) {
+                let before = BlockRef {
+                    run: entry.run,
+                    offset: entry.offset,
+                };
+                match self.resolve_versioned(before, Some(entry.generation)) {
                     Some((target, generation, version)) => {
-                        *entry = Resolved {
-                            start: self.slab.run(target.run).start() as u32,
-                            run: target.run,
-                            generation,
-                            version,
-                            offset: target.offset,
-                        };
+                        if (target, generation) == (before, entry.generation) {
+                            entry.version = version;
+                        } else {
+                            moved = true;
+                            *entry = Resolved {
+                                start: self.slab.run(target.run).start() as u32,
+                                run: target.run,
+                                generation,
+                                version,
+                                offset: target.offset,
+                            };
+                        }
                         true
                     }
                     None => false,
                 }
             });
         }
+        passes
+    }
+
+    fn apply_resolved_removals(&self, worker: u32, mut resolved: Vec<Resolved>) -> bool {
+        self.revalidate_resolved(&mut resolved);
         resolved
             .sort_unstable_by_key(|entry| (entry.start, entry.run, entry.generation, entry.offset));
-        let mut offsets: Vec<u32> = Vec::with_capacity(resolved.len());
-        let mut work: Vec<Removal> = Vec::new();
-        let mut deferred: Vec<Removal> = Vec::new();
-        let mut freed = FreedRuns::Empty;
-        for group in resolved
-            .chunk_by(|a, b| a.run == b.run && a.generation == b.generation)
-            .rev()
-        {
+        let mut stack: Vec<Removal> = Vec::new();
+        for group in resolved.chunk_by(|a, b| a.run == b.run && a.generation == b.generation) {
             let first = group[0];
-            offsets.clear();
-            offsets.extend(group.iter().map(|entry| entry.offset));
-            let forgot = self.remove_from_run_with(
+            stack.push(Removal {
+                run: first.run,
+                generation: Some(first.generation),
+                offsets: group.iter().map(|entry| entry.offset).collect(),
+            });
+        }
+        let mut freed = FreedRuns::Empty;
+        let mut balance: Vec<(u32, u32)> = Vec::new();
+        let deferred = self.run_complete_pass(worker, stack, &mut freed, &mut balance);
+        let forgot = self.drain_deferred_removals(worker, deferred, &mut freed, &mut balance);
+        self.balance_prefix_holders(balance);
+        forgot
+    }
+
+    fn push_forwarded(
+        &self,
+        dest: &mut Vec<Removal>,
+        remaining: Removal,
+        mut forwarded: Vec<Removal>,
+    ) {
+        debug_assert!(!forwarded.is_empty());
+        if !remaining.offsets.is_empty() {
+            dest.push(remaining);
+        }
+        forwarded.sort_unstable_by_key(|item| (self.slab.run(item.run).start(), item.run));
+        dest.extend(forwarded);
+    }
+
+    fn run_complete_pass(
+        &self,
+        worker: u32,
+        mut stack: Vec<Removal>,
+        freed: &mut FreedRuns,
+        balance: &mut Vec<(u32, u32)>,
+    ) -> Vec<Removal> {
+        let mut deferred: Vec<Removal> = Vec::new();
+        let mut forwarded: Vec<Removal> = Vec::new();
+        while let Some(mut removal) = stack.pop() {
+            forwarded.clear();
+            match self.remove_from_run_with(
                 worker,
-                first.run,
-                Some(first.generation),
-                &mut offsets,
-                &mut work,
-                &mut freed,
-                Some(&mut deferred),
-            );
-            debug_assert!(!forgot);
-            self.recycle(&mut freed);
-            while let Some(mut removal) = work.pop() {
-                let forgot = self.remove_from_run_with(
-                    worker,
-                    removal.run,
-                    removal.generation,
-                    &mut removal.offsets,
-                    &mut work,
-                    &mut freed,
-                    Some(&mut deferred),
-                );
-                debug_assert!(!forgot);
-                self.recycle(&mut freed);
+                removal.run,
+                removal.generation,
+                &mut removal.offsets,
+                &mut forwarded,
+                freed,
+                RemovePolicy::Staged {
+                    complete_only: true,
+                    balance,
+                },
+            ) {
+                RemoveStep::Done(forgot) => {
+                    debug_assert!(!forgot);
+                    self.recycle(freed);
+                }
+                RemoveStep::Forwarded => {
+                    self.push_forwarded(&mut stack, removal, std::mem::take(&mut forwarded));
+                }
+                RemoveStep::Deferred => {
+                    deferred.push(removal);
+                }
             }
         }
-        self.drain_forwarded(worker, &mut deferred, &mut freed)
+        deferred
+    }
+
+    fn drain_deferred_removals(
+        &self,
+        worker: u32,
+        mut deferred: Vec<Removal>,
+        freed: &mut FreedRuns,
+        balance: &mut Vec<(u32, u32)>,
+    ) -> bool {
+        deferred.reverse();
+        let mut forgot = false;
+        let mut forwarded: Vec<Removal> = Vec::new();
+        while let Some(mut removal) = deferred.pop() {
+            forwarded.clear();
+            match self.remove_from_run_with(
+                worker,
+                removal.run,
+                removal.generation,
+                &mut removal.offsets,
+                &mut forwarded,
+                freed,
+                RemovePolicy::Staged {
+                    complete_only: false,
+                    balance,
+                },
+            ) {
+                RemoveStep::Done(step_forgot) => {
+                    forgot |= step_forgot;
+                    self.recycle(freed);
+                }
+                RemoveStep::Forwarded => {
+                    let mut recheck = Vec::new();
+                    self.push_forwarded(&mut recheck, removal, std::mem::take(&mut forwarded));
+                    let more = self.run_complete_pass(worker, recheck, freed, balance);
+                    deferred.extend(more.into_iter().rev());
+                }
+                RemoveStep::Deferred => {
+                    debug_assert!(false, "complete_only is false");
+                }
+            }
+        }
+        forgot
+    }
+
+    fn balance_prefix_holders(&self, balance: Vec<(u32, u32)>) {
+        for (run_id, generation) in balance {
+            let (run, writer) = self.slab.run_and_writer(run_id);
+            let mut meta = writer.meta.lock();
+            if !meta.dead && run.generation() == generation {
+                let partials = run.partials.load(Ordering::Relaxed);
+                self.cap_prefix_holders(run_id, run, &mut meta, partials);
+            }
+        }
     }
 
     #[cold]
@@ -2052,7 +2158,17 @@ impl ChainIndex {
         work: &mut Vec<Removal>,
         freed: &mut FreedRuns,
     ) -> bool {
-        self.remove_from_run_with(worker, run_id, generation, offsets, work, freed, None)
+        let step = self.remove_from_run_with(
+            worker,
+            run_id,
+            generation,
+            offsets,
+            work,
+            freed,
+            RemovePolicy::Direct,
+        );
+        debug_assert!(matches!(step, RemoveStep::Done(_)));
+        matches!(step, RemoveStep::Done(true))
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2064,50 +2180,40 @@ impl ChainIndex {
         offsets: &mut Vec<u32>,
         work: &mut Vec<Removal>,
         freed: &mut FreedRuns,
-        deferred: Option<&mut Vec<Removal>>,
-    ) -> bool {
+        policy: RemovePolicy<'_>,
+    ) -> RemoveStep {
         if run_id == GONE {
-            return false;
+            return RemoveStep::Done(false);
         }
         let (run, writer, coverage) = self.slab.run_writer_and_coverage(run_id);
         let mut meta = writer.meta.lock();
         if meta.dead || generation.is_some_and(|expected| expected != run.generation()) {
-            return false;
+            return RemoveStep::Done(false);
         }
         let forwards = writer.forwards.load(Ordering::Relaxed);
         if forwards != NONE {
             reforward(&self.arena, forwards, offsets, work);
+            if matches!(policy, RemovePolicy::Staged { .. }) && !work.is_empty() {
+                return RemoveStep::Forwarded;
+            }
         }
         if offsets.is_empty() {
-            return false;
+            return RemoveStep::Done(false);
         }
         let state = RunState::read(run, coverage);
         let current = self.holding_of(state, worker);
         if current.held(state.len) == 0 {
-            return false;
+            return RemoveStep::Done(false);
         }
-        let Some((forgot, has_holders)) = self.remove_ranges(
-            worker,
-            run_id,
-            state,
-            current,
-            &mut meta,
-            offsets,
-            deferred.is_some(),
-        ) else {
-            if let Some(deferred) = deferred {
-                deferred.push(Removal {
-                    run: run_id,
-                    generation,
-                    offsets: std::mem::take(offsets),
-                });
-            }
-            return false;
+        let Some((forgot, has_holders)) =
+            self.remove_ranges(worker, run_id, state, current, &mut meta, offsets, policy)
+        else {
+            return RemoveStep::Deferred;
         };
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, meta, freed);
         }
-        forgot
+        RemoveStep::Done(forgot)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2119,7 +2225,7 @@ impl ChainIndex {
         current: Holding,
         meta: &mut RunMeta,
         offsets: &mut [u32],
-        complete_only: bool,
+        policy: RemovePolicy<'_>,
     ) -> Option<(bool, bool)> {
         offsets.sort_unstable();
         let mut held = current.held(state.len);
@@ -2137,7 +2243,14 @@ impl ChainIndex {
                 _ => ranges.push((offset, offset)),
             }
         }
-        if complete_only && ranges.as_slice() != [(0, held - 1)] {
+        if matches!(
+            policy,
+            RemovePolicy::Staged {
+                complete_only: true,
+                ..
+            }
+        ) && ranges.as_slice() != [(0, held - 1)]
+        {
             return None;
         }
         let mut forgot = false;
@@ -2179,7 +2292,16 @@ impl ChainIndex {
                 break;
             }
         }
-        self.cap_prefix_holders(run_id, state.run, meta, live_partials);
+        match policy {
+            RemovePolicy::Direct => {
+                self.cap_prefix_holders(run_id, state.run, meta, live_partials);
+            }
+            RemovePolicy::Staged { balance, .. } => {
+                if live_partials != NONE {
+                    balance.push((run_id, state.run.generation()));
+                }
+            }
+        }
         Some((forgot, has_holders))
     }
 
