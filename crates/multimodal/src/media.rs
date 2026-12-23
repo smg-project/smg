@@ -5875,7 +5875,7 @@ fn gif_by_palette_indices(
         if channels == 4 {
             spread_indices_in_place::<4>(table, frame_rows, [above, below]);
         } else {
-            spread_indices_in_place::<3>(table, frame_rows, [above, below]);
+            spread_indices_in_place_rgb(table, frame_rows, [above, below]);
         }
     } else {
         let mut indices = buffer_pool::take(place.width * place.rows);
@@ -5887,7 +5887,7 @@ fn gif_by_palette_indices(
         if channels == 4 {
             compose_indices::<4>(table, &indices, &mut pixels, width as usize, place);
         } else {
-            compose_indices::<3>(table, &indices, &mut pixels, width as usize, place);
+            compose_indices_rgb(table, &indices, &mut pixels, width as usize, place);
         }
         buffer_pool::recycle(indices);
     }
@@ -5950,6 +5950,146 @@ impl std::fmt::Display for SharedGifError {
 impl std::error::Error for SharedGifError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.source()
+    }
+}
+
+const RGB_PACK_MIN_PIXELS: usize = 512;
+
+#[cfg(test)]
+thread_local! {
+    static RGB_4PX_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn pack_rgb_palette(colors: &[[u8; 3]; 257]) -> [u32; 256] {
+    std::array::from_fn(|i| {
+        let [r, g, b] = colors[i];
+        u32::from_le_bytes([r, g, b, 0])
+    })
+}
+
+/// Spread RGB palette indices in 4-pixel (12-byte) stores with a 1-pixel tail.
+/// Caller must pass `dst.len() == 3 * indices.len()`.
+fn write_rgb_run(dst: &mut [u8], indices: &[u8], colors: &[[u8; 3]; 257], packed: &[u32; 256]) {
+    assert_eq!(
+        dst.len(),
+        3 * indices.len(),
+        "RGB output buffer length {} must equal 3 * {} indices",
+        dst.len(),
+        indices.len()
+    );
+    let (dst12, dst_tail) = dst.as_chunks_mut::<12>();
+    let (idx4, idx_tail) = indices.as_chunks::<4>();
+    #[cfg(test)]
+    RGB_4PX_CHUNKS.with(|c| c.set(c.get() + idx4.len()));
+    for (out, &[i0, i1, i2, i3]) in dst12.iter_mut().zip(idx4) {
+        let p0 = packed[usize::from(i0)];
+        let p1 = packed[usize::from(i1)];
+        let p2 = packed[usize::from(i2)];
+        let p3 = packed[usize::from(i3)];
+        let w0 = p0 | (p1 << 24);
+        let w1 = (p1 >> 8) | (p2 << 16);
+        let w2 = (p2 >> 16) | (p3 << 8);
+        *out = bytemuck::must_cast([w0.to_le(), w1.to_le(), w2.to_le()]);
+    }
+    for (pixel, &index) in dst_tail.as_chunks_mut::<3>().0.iter_mut().zip(idx_tail) {
+        *pixel = colors[usize::from(index)];
+    }
+}
+
+fn spread_indices_in_place_rgb(table: &[u8], frame_rows: &mut [u8], outside: [&mut [u8]; 2]) {
+    const LAST: usize = 128;
+    let count = frame_rows.len() / 3;
+    if count < RGB_PACK_MIN_PIXELS {
+        spread_indices_in_place::<3>(table, frame_rows, outside);
+        return;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "the table holds a colour for each of the 256 indices and one behind them"
+    )]
+    let colors: &[[u8; 3]; 257] = table.as_chunks::<3>().0.first_chunk().expect("257 colours");
+    let packed = pack_rgb_palette(colors);
+    let tail = frame_rows.len() - count;
+    debug_assert_eq!(frame_rows.len(), 3 * count, "whole pixels of 3 bytes");
+    let mut next = 0;
+    while count - next > LAST {
+        let run = (tail + next - 3 * next) / 3;
+        if run < LAST {
+            break;
+        }
+        let (written, unread) = frame_rows.split_at_mut(tail + next);
+        write_rgb_run(
+            &mut written[3 * next..3 * (next + run)],
+            &unread[..run],
+            colors,
+            &packed,
+        );
+        next += run;
+    }
+    let mut last = [0_u8; 2 * LAST];
+    let left = count - next;
+    last[..left].copy_from_slice(&frame_rows[tail + next..]);
+    write_rgb_run(&mut frame_rows[3 * next..], &last[..left], colors, &packed);
+    for part in outside {
+        part.as_chunks_mut::<3>().0.fill(colors[256]);
+    }
+}
+
+fn compose_indices_rgb(
+    table: &[u8],
+    indices: &[u8],
+    pixels: &mut [u8],
+    screen_width: usize,
+    place: FramePlace,
+) {
+    if place.width.saturating_mul(place.rows) < RGB_PACK_MIN_PIXELS {
+        compose_indices::<3>(table, indices, pixels, screen_width, place);
+        return;
+    }
+    #[expect(
+        clippy::expect_used,
+        reason = "the table holds a colour for each of the 256 indices and one behind them"
+    )]
+    let colors: &[[u8; 3]; 257] = table.as_chunks::<3>().0.first_chunk().expect("257 colours");
+    let packed = pack_rgb_palette(colors);
+    let blank = colors[256];
+    debug_assert_eq!(
+        indices.len(),
+        place.width * place.rows,
+        "one index for each pixel of the frame: fewer shift every row behind \
+         the first short one"
+    );
+    if screen_width == 0 {
+        return;
+    }
+    let start = place.left.min(screen_width);
+    let end = (place.left + place.width).min(screen_width);
+    let mut frame_rows = indices.chunks_exact(place.width.max(1));
+    for (y, row) in pixels
+        .as_chunks_mut::<3>()
+        .0
+        .chunks_mut(screen_width)
+        .enumerate()
+    {
+        let frame_row = if y >= place.top {
+            frame_rows.next()
+        } else {
+            None
+        };
+        let Some(frame_row) = frame_row else {
+            row.fill(blank);
+            continue;
+        };
+        let (before, rest) = row.split_at_mut(start);
+        let (inside, after) = rest.split_at_mut(end - start);
+        before.fill(blank);
+        write_rgb_run(
+            bytemuck::cast_slice_mut(inside),
+            &frame_row[..end - start],
+            colors,
+            &packed,
+        );
+        after.fill(blank);
     }
 }
 
