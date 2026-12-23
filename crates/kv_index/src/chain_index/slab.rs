@@ -485,11 +485,7 @@ impl RunSlab {
                     + words * size_of::<AtomicU64>()
                     + size_of::<OnceLock<Box<[AtomicU64]>>>()
             })
-            .sum::<usize>()
-            + self.hot.get().map_or(0, |p| {
-                size_of::<HotPool>()
-                    + p.0.iter().filter(|s| s.get().is_some()).count() * size_of::<HotCoverage>()
-            })
+            .sum()
     }
 
     pub(super) fn hot_get(&self, v: u64) -> Option<&HotCoverage> {

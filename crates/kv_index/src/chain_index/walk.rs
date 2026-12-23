@@ -124,10 +124,11 @@ impl ChainIndex {
             let mut walked = 0usize;
             loop {
                 let (run, coverage) = self.slab.run_and_coverage(run_id);
-                let (window, (version, wraps)) = run.snapshot();
-                if (version >> 32) as u32 != expected {
+                let (window, version) = run.snapshot();
+                if (version.0 >> 32) as u32 != expected {
                     break;
                 }
+                let v = version.0;
                 let len = window.len as usize;
                 let available = len.min(content_hashes.len() - position);
                 let hashes = self.arena.words(window.block + window.base, available);
@@ -136,7 +137,7 @@ impl ChainIndex {
                 for (index, word) in held[..words].iter_mut().enumerate() {
                     *word = coverage.word(index);
                 }
-                (version & HOT_DIRECT != 0).then(|| self.or_hot(run_id, version, &mut held));
+                (v & HOT_DIRECT != 0).then(|| self.or_hot(run_id, v, &mut held));
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
                 // entry, so the coverage word is read again after the partial table and a bit seen
                 // either time counts.
@@ -159,7 +160,7 @@ impl ChainIndex {
                     for (index, word) in held[..words].iter_mut().enumerate() {
                         *word |= coverage.word(index);
                     }
-                    (version & HOT_DIRECT != 0).then(|| self.or_hot(run_id, version, &mut held));
+                    (v & HOT_DIRECT != 0).then(|| self.or_hot(run_id, v, &mut held));
                 }
                 let next = if position + matched < content_hashes.len() {
                     self.arena.table_find(
@@ -169,7 +170,7 @@ impl ChainIndex {
                 } else {
                     None
                 };
-                if !run.confirm((version, wraps)) {
+                if !run.confirm(version) {
                     continue;
                 }
                 walked += 1;

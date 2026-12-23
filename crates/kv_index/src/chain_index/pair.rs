@@ -14,6 +14,8 @@ impl WordArena {
         engines: impl ExactSizeIterator<Item = u64>,
         capacity: usize,
     ) -> Option<(u32, u32)> {
+        #[cfg(test)]
+        wait_alloc_pair_pause();
         let len = contents.len();
         debug_assert_eq!(len, engines.len(), "one engine hash a content hash");
         let wanted = array_class(capacity.max(len).max(8));
@@ -123,4 +125,34 @@ pub(super) fn unpack_array(header: u64) -> (u32, usize) {
         (header & ARRAY_USED_MASK) as u32,
         (header >> ARRAY_CLASS_SHIFT) as u8 as usize,
     )
+}
+
+#[cfg(test)]
+pub(super) type AllocPairHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+thread_local! {
+    static ALLOC_PAIR_PAUSE: std::cell::RefCell<Option<AllocPairHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn wait_alloc_pair_pause() {
+    let cb = ALLOC_PAIR_PAUSE.with(|slot| slot.borrow_mut().take());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_alloc_pair_pause_hook<T>(cb: AllocPairHook, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ALLOC_PAIR_PAUSE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    ALLOC_PAIR_PAUSE.with(|slot| *slot.borrow_mut() = Some(cb));
+    let _reset = Reset;
+    f()
 }

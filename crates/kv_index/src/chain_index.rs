@@ -1752,11 +1752,7 @@ impl ChainIndex {
             && !is_root(run_id)
             && children == NONE
             && writer.forwards.load(Ordering::Relaxed) == NONE
-            && match self.slab.hot_at(coverage) {
-                Some(h) => h.only(worker) && self.append(run_id, worker, remaining).is_ok(),
-                None if !covered_only_by(coverage, worker, self.coverage_words()) => false,
-                None => (self.append(run_id, worker, remaining)?, true).1,
-            };
+            && self.grow(RunState::read(run, coverage), worker, remaining)?;
         let (target, first) = if own_leaf {
             (run_id, len)
         } else {
@@ -1813,10 +1809,9 @@ impl ChainIndex {
         Ok(None)
     }
 
-    /// Callers hold `meta` with no version step open (even version); `hot_lock` closes any step it
-    /// opens or adopts on failure.
-    fn append(&self, id: u32, worker: u32, blocks: &[StoredBlock]) -> Result<(), AtCap> {
-        let (run, writer) = self.slab.run_and_writer(id);
+    /// Callers hold `meta`; `h` is `Some` when `grow` already opened the version step.
+    fn append(&self, i: u32, blocks: &[StoredBlock], h: Option<&HotCoverage>) -> Result<(), AtCap> {
+        let (run, writer) = self.slab.run_and_writer(i);
         let block = run.block.load(Ordering::Relaxed);
         let engine = writer.engine.load(Ordering::Relaxed);
         let base = run.base.load(Ordering::Relaxed) as usize;
@@ -1825,7 +1820,6 @@ impl ChainIndex {
         let (used, class) = unpack_array(header.load(Ordering::Acquire));
         let end = base + len;
         if used as usize == end && end + blocks.len() <= class_capacity(class) {
-            self.hot_lock(id, worker, run, true).ok_or(AtCap)?;
             // Only this locked trailing run ends at `used`; adding `blocks.len()` stays within
             // `ARRAY_USED_MASK` and commutes with concurrent `refs` updates in bits 28..64.
             header.fetch_add(blocks.len() as u64, Ordering::AcqRel);
@@ -1841,7 +1835,6 @@ impl ChainIndex {
             }
             run.len
                 .store((len + blocks.len()) as u32, Ordering::Release);
-            (run.version.load(Ordering::Relaxed) & 1 != 0).then(|| run.end_update());
             return Ok(());
         }
         if !self.arena.array_fits(capacity_for(len + blocks.len())) {
@@ -1864,9 +1857,7 @@ impl ChainIndex {
                 capacity_for(grown),
             )
             .ok_or(AtCap)?;
-        run.begin_update();
-        self.hot_lock(id, worker, run, false)
-            .ok_or_else(|| (self.arena.pair_release(new_block, new_engine), AtCap).1)?;
+        h.is_none().then(|| run.begin_update());
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
         writer.engine.store(new_engine, Ordering::Relaxed);
@@ -2232,7 +2223,7 @@ impl ChainIndex {
             arena_chunk_bytes: self.arena.chunk_bytes(),
             header_bytes: allocated
                 * (size_of::<Run>() + size_of::<RunWriter>() + size_of::<AtomicU64>()),
-            slab_bytes: self.slab.chunk_bytes(),
+            slab_bytes: self.slab.chunk_bytes() + self.slab.hot.get().map_or(0, |p| hot_bytes(p)),
             engine_conflicts: self.engine_conflicts.load(Ordering::Relaxed),
             cap_refusals: self.cap_refusals.load(Ordering::Relaxed),
             landing_mismatches: self.landing_mismatches.load(Ordering::Relaxed),
