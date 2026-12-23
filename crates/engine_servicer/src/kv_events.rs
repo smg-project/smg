@@ -701,9 +701,9 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
     }
 }
 
-/// Returns `Poll::Pending` once so tonic flushes the previous load-bearing frame before polling
-/// and stamping the next queued batch under HTTP/2 backpressure. Production servicers always
-/// install `LoadFromState`, so replay and snapshot bursts flush per batch rather than coalescing
+/// Returns `Poll::Pending` once so tonic flushes buffered bytes before polling or sampling the
+/// next load under HTTP/2 backpressure. Load-bearing batches flush after themselves and flush
+/// any buffered unstamped bytes before sampling, while consecutive unstamped batches coalesce
 /// up to tonic's 32 KiB threshold.
 pub(crate) async fn yield_for_flush() {
     let mut yielded = false;
@@ -1959,6 +1959,7 @@ impl KvEventRelay {
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
             yield_before_next: false,
+            has_unstamped_buffered: false,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -2210,6 +2211,7 @@ struct Subscriber {
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
     yield_before_next: bool,
+    has_unstamped_buffered: bool,
 }
 
 enum Waited {
@@ -2239,7 +2241,7 @@ impl Subscriber {
         )))
     }
 
-    fn stamped(&mut self, mut batch: common::KvEventBatch) -> Stamped {
+    async fn stamped(&mut self, mut batch: common::KvEventBatch) -> Stamped {
         if self.source.get().is_none() {
             return Stamped::Ready(batch);
         }
@@ -2253,9 +2255,14 @@ impl Subscriber {
                 return Stamped::Ready(batch);
             }
         }
+        if self.has_unstamped_buffered {
+            self.has_unstamped_buffered = false;
+            yield_for_flush().await;
+            return Stamped::Deferred(batch);
+        }
         let sample = self.current(rank);
         let stamped_at = tokio::time::Instant::now();
-        if self.queue_overdue_refreshes(rank) {
+        if self.queue_overdue_refreshes(rank).await {
             return Stamped::Deferred(batch);
         }
         if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
@@ -2278,7 +2285,7 @@ impl Subscriber {
         }
         batch.load = Some(record);
         add_queue_age(&mut batch, sample.measured_at);
-        self.yield_before_next = batch.load.is_some();
+        self.yield_before_next = true;
         Stamped::Ready(batch)
     }
 
@@ -2319,15 +2326,26 @@ impl Subscriber {
         record
     }
 
-    fn queue_overdue_refreshes(&mut self, exclude_rank: Option<i32>) -> bool {
+    async fn queue_overdue_refreshes(&mut self, exclude_rank: Option<i32>) -> bool {
+        let now = tokio::time::Instant::now();
         if self.source.get().is_none()
             || !self.clocks.iter().zip(&self.ranks).any(|(clock, &rank)| {
-                Some(rank) != exclude_rank && clock.trailing_refresh_at().is_some()
+                Some(rank) != exclude_rank
+                    && clock.trailing_refresh_at().is_some_and(|at| now >= at)
             })
         {
             return false;
         }
-        self.queue_due_records(tokio::time::Instant::now(), false, exclude_rank);
+        if self.has_unstamped_buffered {
+            self.has_unstamped_buffered = false;
+            yield_for_flush().await;
+        }
+        self.queue_due_records(
+            tokio::time::Instant::now(),
+            false,
+            exclude_rank.as_slice(),
+            None,
+        );
         !self.due.is_empty()
     }
 
@@ -2335,13 +2353,14 @@ impl Subscriber {
         &mut self,
         now: tokio::time::Instant,
         on_tick: bool,
-        exclude_rank: Option<i32>,
+        exclude: &[i32],
+        mut refreshed: Option<&mut Vec<i32>>,
     ) {
         for index in 0..self.clocks.len() {
             let Some(&rank) = self.ranks.get(index) else {
                 continue;
             };
-            if Some(rank) == exclude_rank {
+            if exclude.contains(&rank) {
                 continue;
             }
             let trailing_due = self
@@ -2358,6 +2377,9 @@ impl Subscriber {
                 None if self.records_before_first_batch => 0,
                 None => continue,
             };
+            if let Some(refreshed) = refreshed.as_deref_mut() {
+                refreshed.push(rank);
+            }
             let Some(sample) = self.current(Some(rank)) else {
                 if trailing_due {
                     if let Some(clock) = self.clocks.get_mut(index) {
@@ -2415,6 +2437,9 @@ impl Subscriber {
         if is_engine_dead(self.engine_closed.as_ref()) {
             return self.fail_engine_dead();
         }
+        if batch.load.is_none() {
+            self.has_unstamped_buffered = true;
+        }
         Ok(batch)
     }
 
@@ -2433,7 +2458,7 @@ impl Subscriber {
             }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
-                self.yield_before_next = batch.load.is_some();
+                self.yield_before_next = true;
                 return Some(Ok(batch));
             }
             match &self.snapshot {
@@ -2482,10 +2507,10 @@ impl Subscriber {
                 }
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
-                        if self.queue_overdue_refreshes(chunk.dp_rank) {
+                        if self.queue_overdue_refreshes(chunk.dp_rank).await {
                             continue;
                         }
-                        let Stamped::Ready(chunk) = self.stamped(chunk) else {
+                        let Stamped::Ready(chunk) = self.stamped(chunk).await else {
                             continue;
                         };
                         if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
@@ -2507,11 +2532,11 @@ impl Subscriber {
                 let Some(batch) = encoded.decode() else {
                     continue;
                 };
-                if self.queue_overdue_refreshes(batch.dp_rank) {
+                if self.queue_overdue_refreshes(batch.dp_rank).await {
                     self.replay.push_front(encoded);
                     continue;
                 }
-                let Stamped::Ready(batch) = self.stamped(batch) else {
+                let Stamped::Ready(batch) = self.stamped(batch).await else {
                     self.replay.push_front(encoded);
                     continue;
                 };
@@ -2520,11 +2545,11 @@ impl Subscriber {
                 return Some(self.emit(batch));
             }
             if let Some(batch) = self.pending_live.take() {
-                if self.queue_overdue_refreshes(batch.dp_rank) {
+                if self.queue_overdue_refreshes(batch.dp_rank).await {
                     self.pending_live = Some(batch);
                     continue;
                 }
-                match self.stamped(batch) {
+                match self.stamped(batch).await {
                     Stamped::Ready(batch) => {
                         self.sent.insert(batch.dp_rank, batch.sequence_number);
                         self.prefer_live = false;
@@ -2574,12 +2599,17 @@ impl Subscriber {
             let received = match waited {
                 Waited::EngineDead => return Some(self.fail_engine_dead()),
                 Waited::Tick(mut next_tick) => {
+                    if self.has_unstamped_buffered {
+                        self.has_unstamped_buffered = false;
+                        yield_for_flush().await;
+                    }
                     let now = tokio::time::Instant::now();
-                    self.queue_due_records(now, false, None);
+                    let mut refreshed = Vec::new();
+                    self.queue_due_records(now, false, &[], Some(&mut refreshed));
                     if now >= next_tick {
                         next_tick = now + self.load_tick;
                         self.next_tick = Some(next_tick);
-                        self.queue_due_records(now, true, None);
+                        self.queue_due_records(now, true, &refreshed, None);
                     }
                     let next_wake = self.next_wake(next_tick);
                     if let Some(sleep) = self.tick_sleep.as_mut() {
