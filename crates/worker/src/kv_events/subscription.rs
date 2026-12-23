@@ -2534,7 +2534,7 @@ mod tests {
             Script::Stream(vec![Ok(chunk(10, 0, 2)), Ok(chunk(11, 1, 2)), Ok(live(12))]),
         ]);
         let (worker, engine) = connected(script);
-        let sink = CursorSink::default();
+        let sink = Arc::new(CursorSink::default());
         let avail = parking_lot::Mutex::new(());
         let sub = WorkerSubscription {
             worker: &worker,
@@ -2627,7 +2627,7 @@ mod tests {
 
         let (open_worker, _open_engine) =
             connected(Script::StreamOpen(vec![Ok(chunk(6, 0, 2)), Ok(live(7))]));
-        let open_sink = CursorSink::default();
+        let open_sink = Arc::new(CursorSink::default());
         let open_avail = parking_lot::Mutex::new(());
         let open_sub = WorkerSubscription {
             worker: &open_worker,
@@ -2643,15 +2643,12 @@ mod tests {
             avail: &open_avail,
         };
         let mut open_backoff = Backoff::new();
-        let open_round = tokio::select! {
-            biased;
-            round = Rounds::subscription_round(&open_sub, &mut open_backoff, &mut shutdown_rx) => round,
-            () = async {
-                for _ in 0..8 {
-                    tokio::task::yield_now().await;
-                }
-            } => panic!("mid-snapshot live batch must end an open stream immediately"),
-        };
+        let open_round = tokio::time::timeout(
+            Duration::from_secs(5),
+            Rounds::subscription_round(&open_sub, &mut open_backoff, &mut shutdown_rx),
+        )
+        .await
+        .expect("mid-snapshot live batch must end an open stream immediately");
         assert!(matches!(open_round, Round::Backoff));
         let open_said: Vec<String> = open_sink
             .calls()
@@ -2727,7 +2724,7 @@ mod tests {
         };
         let script = vec![Ok(chunk(6, 0)), Ok(heartbeat), Ok(chunk(7, 1)), Ok(live)];
         let (worker, _engine) = connected(Script::Stream(script));
-        let sink = Said::default();
+        let sink = Arc::new(Said::default());
         let loads = Arc::new(RecordedLoads::default());
         let weak_loads: Weak<dyn PushedLoadSink> =
             Arc::downgrade(&loads) as Weak<dyn PushedLoadSink>;

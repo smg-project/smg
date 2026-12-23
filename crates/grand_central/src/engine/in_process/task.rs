@@ -207,7 +207,7 @@ impl InProcess {
         let _restated = self.held(|| self.admitted_loads(loads, now));
         let document = self.in_force();
         if document.counts_ended {
-            let _told = self.held(|| self.tell_ended(&document, None, loads));
+            let _told = self.held(|| self.tell_ended(&document, loads));
         }
     }
 

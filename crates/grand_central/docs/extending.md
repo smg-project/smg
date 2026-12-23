@@ -93,10 +93,9 @@ The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
 When deciding in its own process, it says `counting_worker_load`; under a controller address it clears that and says `asking_controller`.
 
-The standalone service says `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids` and `holding_requests` of itself, over every catalog it is bound over.
+The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
-The standalone controller does not declare `answering_refusal_blocks`.
-It rejects a `refusal` block in any admission named by a binding and sends no block to the gateway.
+For a custom `refusal` block on a rate limit, scheduler or `has-capacity` filter, the controller sends the block on `Decision.refusal`.
 It holds no worker load guards and clears `counting_worker_load` and `asking_controller`, so it refuses `candidate.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.

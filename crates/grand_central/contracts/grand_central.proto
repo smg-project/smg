@@ -2391,7 +2391,7 @@ message ReplicationEvent {
   }
 }
 
-// Replace one limit's spending only for the matching policy and limit layout.
+// Replace or patch one limit's spending only for the matching policy and limit layout.
 message RateLimitCopy {
   uint64 generation = 1;
   string digest = 2;
@@ -2420,10 +2420,15 @@ message RateLimitCopy {
   // rows and clears no spending. Sync requires the copy at that sequence.
   uint64 replacement_seq = 12;
   // Up to 65,536 distinct tenant fingerprints, one row each in that order,
-  // or one admission row without a key. A complete empty copy clears the
-  // limit. Spending is finite, nonnegative and includes debt above the burst.
+  // or one admission row without a key. A complete empty whole-table copy
+  // (`base_seq` zero) clears the limit. Spending is finite, nonnegative and
+  // includes debt above the burst.
   repeated fixed64 tenant_fingerprints = 13 [packed = true];
   repeated double spent = 14 [packed = true];
+  // Zero for a whole-table copy; nonzero only on a live BY_TENANT delta for
+  // that base_seq (< source_seq; all-zero deletes; unlisted keyed tenants keep
+  // spending; fallback rows repeat in full when nonzero, else reset to zero).
+  uint64 base_seq = 15;
 }
 
 // The start of the term its batch is written under.

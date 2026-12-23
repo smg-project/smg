@@ -18,7 +18,9 @@ use crate::{
     engine::{
         decision_engine::HeldDecision,
         lease_events,
-        records::{stated_rank, stated_ranks, stated_report, stated_signals, worker_id},
+        records::{
+            stated_rank, stated_ranks, stated_report, stated_role, stated_signals, worker_id,
+        },
         view::WorkerId,
     },
     load::{load_report::report_samples, ReportSignals, SignalCells},
@@ -51,55 +53,74 @@ impl InProcess {
         self.follow_so_far(members);
         let Some(follow) = members.as_mut() else {
             if counts {
-                let _told = self.held(|| self.tell_ended(&document, None, newest));
+                let _told = self.held(|| self.tell_ended(&document, newest));
             }
             return;
         };
+        let mut standing = None;
         let (cursor, generation) = (newest.cursor(), document.spec.generation());
         let full =
             follow.tell_all || (counts && follow.told_gen != generation) || follow.needs_index();
         if !full {
-            if let Some(changed) = newest.changed_since(follow.told_cursor) {
+            let delta = newest.changed_since(follow.told_cursor);
+            if let Some(urls) = delta.and_then(|c| self.delta_objects(follow, c)) {
                 let pending = mem::take(&mut follow.untold);
-                let items = pending
-                    .iter()
-                    .filter_map(|o| follow.joined_object(o))
-                    .chain(changed.flat_map(|u| follow.joined_at(u)));
-                for (id, worker, weak) in items {
-                    if counts {
-                        if let Some(w) = weak.upgrade() {
-                            let _ = self.held(|| self.tell_ended_one(&document, id, &*w, newest));
+                for object in pending.iter().chain(&urls) {
+                    if !follow.untold.contains(object) {
+                        if let Some((id, w)) =
+                            self.joined_object(follow, object, &mut standing, !counts)
+                        {
+                            if counts {
+                                let _ = self.held(|| {
+                                    self.tell_ended_one(
+                                        &document,
+                                        id,
+                                        w.0.as_ref(),
+                                        w.1.as_ref(),
+                                        newest,
+                                    );
+                                });
+                            }
+                            if keeps {
+                                self.tell_one(&document, id, w, newest, cells);
+                            }
                         }
                     }
-                    if keeps {
-                        self.tell_one(&document, id, worker, newest, cells);
-                    }
                 }
-                follow.told_cursor = cursor;
-                follow.told_gen = generation;
-                return;
+                if !follow.tell_all {
+                    follow.told_cursor = cursor;
+                    follow.told_gen = generation;
+                    return;
+                }
             }
         }
         follow.tell_all = false;
         follow.untold.clear();
-        if counts {
-            let _told = self.held(|| self.tell_ended(&document, Some(follow), newest));
-        }
+        self.for_each_joined(follow, &mut standing, !counts, |id, worker| {
+            if counts {
+                let _ = self.held(|| {
+                    self.tell_ended_one(
+                        &document,
+                        id,
+                        worker.0.as_ref(),
+                        worker.1.as_ref(),
+                        newest,
+                    );
+                });
+            }
+            if keeps {
+                self.tell_one(&document, id, worker, newest, cells);
+            }
+        });
         follow.told_cursor = cursor;
         follow.told_gen = generation;
-        if !keeps {
-            return;
-        }
-        for (id, worker) in follow.joined() {
-            self.tell_one(&document, id, worker, newest, cells);
-        }
     }
 
     fn tell_one(
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: &Joined,
+        worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &mut SignalCells,
     ) {
@@ -117,24 +138,28 @@ impl InProcess {
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: &Joined,
+        worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at, revision, rank_fresh_at) =
-            newest.report_with_revision(&worker.address)?;
-        if !report_samples(report, sampled_at, revision, &mut worker.told.borrow_mut()) {
+        let told = worker.2?;
+        let (report, sampled_at, revision, rank_fresh_at) = self.held(|| {
+            let (r, at, _, fresh) = newest.report_fresh_for_worker(&worker.1)?;
+            Some((r, at, newest.update_with_revision_for(&worker.1)?.1, fresh))
+        })??;
+        if !report_samples(report, sampled_at, revision, &mut told.borrow_mut()) {
             return None;
         }
         self.held(move || {
+            let spec = &worker.0.metadata().spec;
             let clock = &self.clock;
-            let (row, sampled_at_micros) = stated_report(report, sampled_at, worker.role, clock);
+            let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
                 stated_signals(
                     report,
                     (sampled_at, rank_fresh_at),
-                    worker.ranks,
+                    stated_ranks(spec),
                     columns,
                     clock,
                     cells,
@@ -142,7 +167,7 @@ impl InProcess {
             } else {
                 ReportSignals::NONE
             };
-            Signal::load(id, worker.dp_rank, row, sampled_at_micros).with_signals(signals)
+            Signal::load(id, stated_rank(spec), row, at).with_signals(signals)
         })
     }
 
@@ -160,8 +185,15 @@ impl InProcess {
         })
     }
 
-    fn tell_ended_one(&self, doc: &InForce, id: WorkerId, w: &dyn Worker, snap: &LoadSnapshot) {
-        if let Some((p, at, c)) = snap.scored_coverage_for(w) {
+    fn tell_ended_one(
+        &self,
+        doc: &InForce,
+        id: WorkerId,
+        w: &dyn Worker,
+        source: &dyn Worker,
+        snap: &LoadSnapshot,
+    ) {
+        if let Some((p, at, c)) = snap.scored_coverage_for(source) {
             let (sp, g) = (&w.metadata().spec, doc.spec.generation());
             let (s, told) = (self.sample_at(stated_ranks(sp), c), self.clock.micros(at));
             for (count, delay) in doc.spec.engine().counting_ended() {
@@ -170,13 +202,16 @@ impl InProcess {
         }
     }
 
-    pub(super) fn tell_ended(&self, doc: &InForce, members: Option<&Follow>, snap: &LoadSnapshot) {
-        if let Some(f) = members {
-            f.each_object(|id, w| self.tell_ended_one(doc, id, w.as_ref(), snap));
-        } else if let Some(reg) = self.members.get() {
-            for (_, w) in reg.standing() {
+    pub(super) fn tell_ended(&self, doc: &InForce, snap: &LoadSnapshot) {
+        if let Some(reg) = self.members.get() {
+            for (obj, w) in reg.standing() {
                 let id = reg.facts_of(&w).id_or(worker_id(w.as_ref()));
-                self.tell_ended_one(doc, id, w.as_ref(), snap);
+                let src = reg
+                    .load_source(&obj, &w)
+                    .unwrap_or_else(|| Some(Arc::clone(&w)));
+                if let Some(src) = src {
+                    self.tell_ended_one(doc, id, w.as_ref(), src.as_ref(), snap);
+                }
             }
         } else if let Some(at) = snap.latest_complete_at() {
             self.advance_latest_sample(self.clock.micros(at));
