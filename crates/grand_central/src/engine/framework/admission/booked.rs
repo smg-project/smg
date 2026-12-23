@@ -112,10 +112,6 @@ impl LoadLimits {
         self.unstaffed_on(FIRST | DECODES)
     }
 
-    pub(crate) fn staffs_count(&self, pool: usize, count: usize) -> bool {
-        (self.members[pool].load(Relaxed) & !UNLISTED) as usize == count + 1
-    }
-
     pub(crate) fn unstaffed_on(&self, road: u8) -> bool {
         let required = road & self.filtered_pools;
         self.members.iter().enumerate().any(|(pool, members)| {

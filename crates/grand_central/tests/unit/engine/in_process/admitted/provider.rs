@@ -2,8 +2,12 @@ use std::{
     cell::Cell,
     future::Future,
     pin::pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Waker},
+    time::Instant,
 };
 
 use serde_json::json;
@@ -17,6 +21,8 @@ use crate::{
     document::spec::{AppliedSpec, PolicySpec},
     engine::{
         decision::{LimitAmount, ShedReason, ADMISSION, ADMISSION_LIMIT},
+        decision_engine::DecisionEngine,
+        framework::admission::on_between_pools,
         in_process::{lists::PublishedList, InProcess, WorkerLists},
         view::fingerprint,
         PlaceRequest, RefusalBlock, Turn, Unplaced,
@@ -28,6 +34,7 @@ fn host_stages() -> StageRegistry {
     StageRegistry::builtin()
         .stating_tenants()
         .holding_requests()
+        .holding_labels()
         .counting_worker_load()
         .answering_refusal_blocks()
 }
@@ -134,6 +141,12 @@ fn request_and_token_rate_limits_refuse_and_true_up_without_workers() {
     assert_eq!(amount.get(), Some(LimitAmount::Tokens));
     let block = block.into_inner().expect("custom refusal block set");
     assert_eq!(block.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    let mut series = String::new();
+    engine.render_series(&mut series);
+    assert!(
+        series.contains(r#"smg_policy_sheds_total{reason="flow-limit",name="admission-limit"} 1"#),
+        "rate-limit refusal must increment smg_policy_sheds_total:\n{series}"
+    );
 
     let mut req_bob = PlaceRequest::of("gpt-4o", WorkerLists::None);
     req_bob.tenant_hash = bob;
@@ -180,6 +193,12 @@ async fn load_limit_hold_queues_sheds_when_full_and_wakes_on_release() {
         Err(Unplaced::Held(ticket)) => ticket,
         other => panic!("second request must be held, got {other:?}"),
     };
+    let mut before_shed = String::new();
+    engine.render_series(&mut before_shed);
+    assert!(
+        !before_shed.contains("smg_policy_sheds_total{"),
+        "holding a ticket must not increment smg_policy_sheds_total:\n{before_shed}"
+    );
 
     let req3 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
     let full = engine
@@ -194,6 +213,12 @@ async fn load_limit_hold_queues_sheds_when_full_and_wakes_on_release() {
             ..
         }
     ));
+    let mut after_shed = String::new();
+    engine.render_series(&mut after_shed);
+    assert!(
+        after_shed.contains(r#"smg_policy_sheds_total{reason="flow-limit",name="admission"} 1"#),
+        "hold-full refusal must increment smg_policy_sheds_total:\n{after_shed}"
+    );
 
     let mut wait = pin!(engine.turn(ticket));
     let mut cx = Context::from_waker(Waker::noop());
@@ -343,4 +368,144 @@ fn count_only_admission_passes_without_refusing_or_holding() {
         let guard = engine.admit(&req).expect("count-only never refuses");
         assert!(guard.is_empty());
     }
+}
+
+#[tokio::test]
+async fn two_worker_external_list_books_both_workers_and_staffs_once() {
+    struct ResetHook;
+    impl Drop for ResetHook {
+        fn drop(&mut self) {
+            on_between_pools(|_| {});
+        }
+    }
+    let _reset = ResetHook;
+    let engine = engine_from(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "provider_hold": {
+                "share": 1.0,
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "p",
+            "admission": "provider_hold"
+        }]
+    }));
+    let list = external_list(&["https://provider-a.example", "https://provider-b.example"]);
+    let joins = Arc::new(AtomicUsize::new(0));
+    let arm = || {
+        let joins = Arc::clone(&joins);
+        on_between_pools(move |_| {
+            joins.fetch_add(1, Ordering::SeqCst);
+        });
+    };
+
+    arm();
+    let req1 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
+    let guard1 = engine.admit(&req1).expect("first worker takes first admit");
+    assert_eq!(joins.load(Ordering::SeqCst), 1, "first admit staffs once");
+
+    arm();
+    let req2 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
+    let guard2 = engine
+        .admit(&req2)
+        .expect("second worker takes second admit");
+    assert_eq!(
+        joins.load(Ordering::SeqCst),
+        1,
+        "second admit on two-worker list must not re-run staffing"
+    );
+
+    arm();
+    let req3 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
+    let ticket3 = match engine.admit(&req3) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!(
+            "third concurrent admit must be held once both workers reach limit 1, got {other:?}"
+        ),
+    };
+    assert_eq!(
+        joins.load(Ordering::SeqCst),
+        1,
+        "third admit on two-worker list must not re-run staffing"
+    );
+
+    let mut wait = pin!(engine.turn(ticket3));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    drop(guard1);
+    assert_eq!(wait.await, Turn::Now);
+
+    arm();
+    let mut req3_again = PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
+    req3_again.ticket = Some(ticket3);
+    let guard3 = engine
+        .admit(&req3_again)
+        .expect("releasing one worker lets held third request take its turn");
+    assert_eq!(
+        joins.load(Ordering::SeqCst),
+        1,
+        "woken ticket admit on two-worker list must not re-run staffing"
+    );
+    drop(guard3);
+    drop(guard2);
+}
+
+#[test]
+fn republished_external_list_for_labeled_binding_is_restaffed() {
+    let engine = engine_from(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "labels": ["tier=gold"] },
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "provider_hold": {
+                "share": 1.0,
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "labels": ["tier=gold"],
+            "profile": "p",
+            "admission": "provider_hold"
+        }]
+    }));
+    let list1 = external_list(&["https://provider-a.example"]);
+    let req1 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list1.lent()));
+    let guard1 = engine.admit(&req1).expect("first list admits within limit");
+    drop(guard1);
+    drop(list1);
+
+    engine.sweep(Instant::now());
+
+    let list2 = external_list(&["https://provider-a.example"]);
+    let req2 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list2.lent()));
+    let guard2 = engine
+        .admit(&req2)
+        .expect("republished list admits first request");
+    let req3 = PlaceRequest::of("gpt-4o", WorkerLists::Single(list2.lent()));
+    assert!(
+        matches!(engine.admit(&req3), Err(Unplaced::Held(_))),
+        "republished external list must be staffed so bookings continue holding at limit 1"
+    );
+    drop(guard2);
 }

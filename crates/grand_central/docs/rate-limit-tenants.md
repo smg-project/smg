@@ -18,7 +18,7 @@ Its [Admissions](policy-spec.md#admissions) section covers the other half of an 
 4. Each request is charged once, the first time a worker is sought for it; the gateway's own retry is not charged again, and [a controller's late answer](#several-gateways) is an exception.
 5. A request over an enforced budget is refused at once, with the time after which a retry can pass.
 6. Under `count-only`, the default of a limit's own `mode`, the limit counts what it would refuse, and refuses nothing.
-7. Rate limits also apply to models served by a provider router, while the provider router still chooses the external worker.
+7. Rate limits also apply to provider-routed models, counted per gateway in each gateway's engine (even under a controller), while the provider router chooses the external worker.
 
 ## A rate limit and a load limit
 

@@ -1347,20 +1347,22 @@ impl StreamUsageObserver {
         use futures_util::{stream::unfold, StreamExt};
 
         use crate::routers::{common::stream::GuardedStream, error::internal_error};
-        if guard.is_empty()
-            || !response.status().is_success()
-            || (!is_stream && !guard.needs_usage())
-        {
+        let active = !guard.is_empty() && response.status().is_success();
+        if !active || (!is_stream && !guard.needs_usage()) {
             return response;
         }
         let (parts, body) = response.into_parts();
+        let to = |u: ReportedUsage| {
+            let c = u.cached_tokens.unwrap_or(0);
+            (u.input_tokens, u.output_tokens, c)
+        };
         if is_stream {
             let body = if guard.needs_usage() {
                 let mut obs = Self::reading(None, route, Some(CachedPart::Stated));
                 obs.held = asked.then(Vec::new);
                 Body::from_stream(unfold(
                     (Some(body.into_data_stream()), obs, Some(guard)),
-                    |(s, mut obs, mut g)| async move {
+                    move |(s, mut obs, mut g)| async move {
                         let mut s = s?;
                         while let Some(item) = s.next().await {
                             let b = match item {
@@ -1373,7 +1375,8 @@ impl StreamUsageObserver {
                         }
                         let tail = obs.behind(Bytes::new());
                         if let Some(g) = g.take() {
-                            settle_reported(g, obs.tracker.reported());
+                            let (i, o, c) = obs.tracker.reported().map_or((0, 0, 0), to);
+                            g.succeeded(i, o, c);
                         }
                         (!tail.is_empty()).then_some((Ok(tail), (None, obs, None)))
                     },
@@ -1383,17 +1386,21 @@ impl StreamUsageObserver {
             };
             return Response::from_parts(parts, body);
         }
-        let Ok(bytes) = to_bytes(body, usize::MAX).await else {
-            return internal_error("read_response_body_failed", "Failed to get response body");
+        let bytes = match to_bytes(body, usize::MAX).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return internal_error(
+                    "read_response_body_failed",
+                    format!("Failed to get response body: {e}"),
+                );
+            }
         };
-        if let Some(u) = extract_buffered_usage(route, &bytes) {
-            settle_reported(guard, Some(u));
-        } else {
-            let (i, o) = usage_from_body(route, 1, &bytes).map_or((0, 0), |u| {
-                (u.actual_input_tokens.into(), u.completion_tokens.into())
-            });
-            guard.succeeded(i, o, 0);
-        }
+        let u = extract_buffered_usage(route, &bytes).map(to).or_else(|| {
+            let u = usage_from_body(route, 1, &bytes)?;
+            Some((u.actual_input_tokens.into(), u.completion_tokens.into(), 0))
+        });
+        let (i, o, c) = u.unwrap_or((0, 0, 0));
+        guard.succeeded(i, o, c);
         Response::from_parts(parts, Body::from(bytes))
     }
 
@@ -1484,17 +1491,6 @@ impl StreamUsageObserver {
             target.record(UsageOutcome::Interrupted);
         }
     }
-}
-
-fn settle_reported(g: AdmissionGuard, u: Option<ReportedUsage>) {
-    let (i, o, c) = u.map_or((0, 0, 0), |u| {
-        (
-            u.input_tokens,
-            u.output_tokens,
-            u.cached_tokens.unwrap_or(0),
-        )
-    });
-    g.succeeded(i, o, c);
 }
 
 #[cfg(test)]

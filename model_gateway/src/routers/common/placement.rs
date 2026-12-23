@@ -998,12 +998,11 @@ pub(crate) async fn admit_provider<
                 Err(m) => {
                     let had = !snap.pool(RoutingPool::External).is_empty();
                     let d = keep_miss(&pr, Some(&hold), engine, &m, (None, had));
-                    let err = || {
+                    turn(hold, policies).ok_or_else(|| {
                         m.refusal()
                             .and_then(|r| refusal_answer(r, d.as_ref()))
                             .unwrap_or_else(|| decision_failed(model))
-                    };
-                    turn(hold, policies).ok_or_else(err)?
+                    })?
                 }
             }
         };

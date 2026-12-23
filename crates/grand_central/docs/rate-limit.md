@@ -709,7 +709,7 @@ A limit by tenant asks it for every request, on every route.
 An unauthenticated caller with no [trusted tenant header](policy-spec.md#the-tenant-and-the-priority-band) is keyed by its connection's address, so such callers behind one proxy share one budget under a limit by tenant.
 
 A provider router's request also runs its matching binding's rate limits and trues up token budgets from provider usage.
-Worker selection stays with the provider router.
+It is judged by the gateway's own in-process engine (counted per gateway rather than fleet-wide at a controller), and worker selection stays with the provider router.
 
 Why the fingerprint: the engine needs who a caller is, and never the caller's text.
 A fingerprint is eight bytes and no copy.
