@@ -828,6 +828,15 @@ pub(crate) fn key(decision: &Decision, lease: &Lease) -> Option<Key> {
 #[derive(Debug)]
 pub(crate) struct KeptOffer(Weak<LoadLimits>, Part, u8, i32);
 
+#[cfg(feature = "controller")]
+impl Drop for KeptOffer {
+    fn drop(&mut self) {
+        if let Some(room) = self.0.upgrade() {
+            room.unremember_offer();
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Standing {
     booked: FxHashMap<Key, Booking>,
@@ -989,20 +998,20 @@ impl Admitted {
         else {
             return None;
         };
+        room.remember_offer();
         Some(KeptOffer(Arc::downgrade(room), *part, *pools, *band))
     }
 
     #[cfg(feature = "controller")]
     pub(crate) fn restore_offer(&self, lease: u64, offer: KeptOffer, ended: Option<Side>) {
-        let KeptOffer(room, part, pools, band) = offer;
-        if let Some(room) = room.upgrade() {
+        if let Some(room) = offer.0.upgrade() {
             self.keep_out(
                 lease,
                 OfLease::Offered {
                     room,
-                    part,
-                    pools,
-                    band,
+                    part: offer.1,
+                    pools: offer.2,
+                    band: offer.3,
                     ended,
                 },
             );

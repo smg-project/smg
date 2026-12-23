@@ -657,6 +657,8 @@ pub(crate) struct LoadLimits {
     unobservable_in_flight: AtomicU32,
     unbooking: AtomicU32,
     unobservable_stale: AtomicU64,
+    #[cfg(feature = "controller")]
+    remembered_offers: AtomicU64,
 }
 
 impl LoadLimits {
@@ -736,6 +738,8 @@ impl LoadLimits {
             unobservable_in_flight: AtomicU32::new(0),
             unbooking: AtomicU32::new(0),
             unobservable_stale: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            remembered_offers: AtomicU64::new(0),
         }
     }
 
@@ -1036,6 +1040,26 @@ impl LoadLimits {
         counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
     }
 
+    #[cfg(feature = "controller")]
+    pub(super) fn remember_offer(&self) {
+        self.remembered_offers.fetch_add((1_u64 << 32) | 1, SeqCst);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn unremember_offer(&self) {
+        self.remembered_offers.fetch_sub(1, SeqCst);
+    }
+
+    #[cfg(feature = "controller")]
+    fn remembered_offers_word(limits: &Self) -> u64 {
+        limits.remembered_offers.load(SeqCst)
+    }
+
+    #[cfg(not(feature = "controller"))]
+    const fn remembered_offers_word(_limits: &Self) -> u64 {
+        0
+    }
+
     fn is_quiescent(&self) -> bool {
         self.latch.load(SeqCst) & WAITS == 0
             && self
@@ -1046,6 +1070,7 @@ impl LoadLimits {
             && !self.needs_unobservable_recheck()
             && !self.first.reserved_by(self.number)
             && self.outs.as_deref().is_none_or(put_out::List::is_quiescent)
+            && Self::remembered_offers_word(self) & u64::from(u32::MAX) == 0
     }
 
     /// Preserve [`Self::members`] between lists. Set [`UNLISTED`] even on zero if no pool
@@ -2615,6 +2640,11 @@ fn sync_unobservable(map: &mut Unobservable, key: Key, held: &Held) {
     }
 }
 
+pub(super) struct RetiredRoom {
+    room: Arc<LoadLimits>,
+    retired_log: Option<(Arc<str>, Box<[edges::Said]>)>,
+}
+
 /// Retired workers and rooms, pending staffing wakes, and caught panic payloads deferred past
 /// `kept` so wakes run before drops.
 #[derive(Default)]
@@ -2622,13 +2652,13 @@ pub(crate) struct DeferredDrops {
     pub(crate) workers: Vec<Arc<dyn Worker>>,
     pub(crate) reopened: bool,
     pub(super) payloads: DeferredPayloads,
-    pub(super) rooms: Vec<Arc<LoadLimits>>,
+    pub(super) rooms: Vec<RetiredRoom>,
 }
 
 type WholeDrops<'a> = (
     &'a mut Vec<Arc<dyn Worker>>,
     &'a mut bool,
-    &'a mut Vec<Arc<LoadLimits>>,
+    &'a mut Vec<RetiredRoom>,
 );
 
 impl DeferredDrops {
@@ -2665,7 +2695,15 @@ impl DeferredDrops {
                 first = catch_unwind(AssertUnwindSafe(|| drop(w))).err();
             }
         }
-        for room in self.rooms.drain(..) {
+        for RetiredRoom { room, retired_log } in self.rooms.drain(..) {
+            if let Some((model, mut said)) = retired_log {
+                let say = || room.say_retired(&mut said, &room.name, &model);
+                if thread::panicking() || first.is_some() {
+                    contained(say);
+                } else {
+                    first = catch_unwind(AssertUnwindSafe(say)).err();
+                }
+            }
             if thread::panicking() || first.is_some() {
                 contained(|| drop(room));
             } else {
@@ -3446,12 +3484,13 @@ impl Admitted {
         } = deferred;
         let mut defer = LoadDefer::enter(payloads);
         let before = defer.sink().faults;
+        let mut join_panic = None;
+        let mut restate_panic = None;
         let mut kept = self.kept.lock();
         let Some(&known_idx) = kept.known_by_number.get(&load_limits.number()) else {
             return (false, 0);
         };
         let mut joined = 0_u8;
-        let mut join_panic = None;
         for &(pool, list) in pools.iter().flatten() {
             if !should_join(pool) {
                 continue;
@@ -3478,7 +3517,6 @@ impl Admitted {
                 }
             }
         }
-        let mut restate_panic = None;
         let woke = if joined != 0 {
             let update = Update::Join(loads, &mut restate_panic);
             let woke = self.restated(
@@ -4111,7 +4149,7 @@ impl Admitted {
         &self,
         known: &mut Vec<Known>,
         known_by_number: &mut FxHashMap<u64, usize>,
-        deferred_rooms: &mut Vec<Arc<LoadLimits>>,
+        deferred_rooms: &mut Vec<RetiredRoom>,
     ) {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
@@ -4152,10 +4190,15 @@ impl Admitted {
             let mut failed = Vec::new();
             for &idx in batch {
                 let limits = &known[idx].load_limits;
+                let offers = LoadLimits::remembered_offers_word(limits);
                 let unique = Arc::strong_count(limits) == 1;
                 // Pairs with the `Release` decrement in `Arc::drop`, as `Arc::is_unique` does.
                 fence(Acquire);
-                if unique && limits.is_quiescent() {
+                if unique
+                    && offers & u64::from(u32::MAX) == 0
+                    && limits.is_quiescent()
+                    && LoadLimits::remembered_offers_word(limits) == offers
+                {
                     retired.push(idx);
                 } else {
                     failed.push(idx);
@@ -4178,18 +4221,22 @@ impl Admitted {
             return;
         }
         retired.sort_unstable();
-        let mut to_log = Vec::new();
         for idx in retired.into_iter().rev() {
             let removed = known.swap_remove(idx);
             known_by_number.remove(&removed.load_limits.number());
             if let Some(moved) = known.get(idx) {
                 known_by_number.insert(moved.load_limits.number(), idx);
             }
-            let slot = deferred_rooms.len();
-            deferred_rooms.push(removed.load_limits);
-            if removed.said.iter().copied().any(edges::Said::is_stale) {
-                to_log.push((removed.admission, removed.model, removed.said, slot));
-            }
+            let retired_log = removed
+                .said
+                .iter()
+                .copied()
+                .any(edges::Said::is_stale)
+                .then_some((removed.model, removed.said));
+            deferred_rooms.push(RetiredRoom {
+                room: removed.load_limits,
+                retired_log,
+            });
         }
         if known.capacity() > KNOWN_SHRINK_CAP && known.len() * 4 < known.capacity() {
             known.shrink_to_fit();
@@ -4198,11 +4245,6 @@ impl Admitted {
             && known_by_number.len() * 4 < known_by_number.capacity()
         {
             known_by_number.shrink_to_fit();
-        }
-        for (adm, model, mut said, slot) in to_log {
-            if let Some(admission) = self.admissions.get(adm) {
-                deferred_rooms[slot].say_retired(&mut said, &admission.name, &model);
-            }
         }
     }
 

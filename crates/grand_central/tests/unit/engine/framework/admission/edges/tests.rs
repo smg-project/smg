@@ -267,3 +267,28 @@ fn a_pool_with_no_listed_worker_skips_stale_without_clearing_prior_warning() {
     load_limits.latched();
     assert_eq!(told(&load_limits, &mut fresh), [(0, Edge::Stale)]);
 }
+
+#[test]
+fn a_pool_that_counted_a_worker_warns_when_replaced_by_an_empty_list() {
+    let (_, load_limits) = admitted();
+    let mut said = [Said::default()];
+
+    load_limits.members[0].store(2, Relaxed);
+    load_limits.counted[0].store(1, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), []);
+    assert!(!said[0].is_stale());
+
+    load_limits.members[0].store(1, Relaxed);
+    load_limits.counted[0].store(0, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Stale)]);
+    assert!(said[0].is_stale());
+    assert_eq!(told(&load_limits, &mut said), []);
+
+    load_limits.members[0].store(2, Relaxed);
+    load_limits.counted[0].store(1, Relaxed);
+    load_limits.latched();
+    assert_eq!(told(&load_limits, &mut said), [(0, Edge::Fresh)]);
+    assert!(!said[0].is_stale());
+}

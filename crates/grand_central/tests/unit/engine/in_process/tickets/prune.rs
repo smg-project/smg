@@ -1095,3 +1095,81 @@ fn unserved_wildcard_model_retires_quietly_while_served_model_loss_warns_and_clo
         assert!(lines[1].contains(word), "{word}: {}", lines[1]);
     }
 }
+
+#[test]
+fn served_model_replaced_directly_by_empty_list_before_sweep_warns_and_closes() {
+    let engine = leaked_engine(adm_spec(1, "wildcard_edges_direct"));
+    let admitted = Arc::clone(
+        engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    let shared_empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
+    let now = Instant::now();
+
+    let worker = ready_worker("http://edge-direct-w0:8000");
+    let served_list = PublishedList::with_facts(Arc::from([worker]), |_| FixedFacts::default());
+    let healthy_logs = logged(|| {
+        let req = PlaceRequest::of("served_direct", WorkerLists::Single(served_list.lent()));
+        let placed = engine.place(&req).expect("served model must place");
+        drop(placed);
+    });
+    assert!(
+        healthy_logs.is_empty(),
+        "healthy served model must stay quiet:\n{healthy_logs}"
+    );
+
+    drop(served_list);
+
+    let cell = ListCell::default();
+    let direct_empty_logs = logged(|| {
+        let req = PlaceRequest::of(
+            "served_direct",
+            WorkerLists::Single(LentList::of(&shared_empty, &cell)),
+        );
+        assert!(matches!(
+            engine.place(&req),
+            Err(Unplaced::Shed {
+                reason: ShedReason::NoEndpoints,
+                ..
+            })
+        ));
+    });
+    let warn_lines: Vec<_> = direct_empty_logs.lines().collect();
+    assert_eq!(
+        warn_lines.len(),
+        1,
+        "direct healthy-to-empty replacement before sweep must emit Edge::Stale WARN:\n{direct_empty_logs}"
+    );
+    for word in [
+        "WARN",
+        "counts no worker",
+        "admission=wildcard_edges_direct",
+        "model=served_direct",
+    ] {
+        assert!(warn_lines[0].contains(word), "{word}: {}", warn_lines[0]);
+    }
+
+    drop(cell);
+    let retire_logs = logged(|| {
+        engine.sweep(now + Duration::from_secs(1));
+    });
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+    let info_lines: Vec<_> = retire_logs.lines().collect();
+    assert_eq!(
+        info_lines.len(),
+        1,
+        "retiring warned room after empty replacement must emit closing INFO:\n{retire_logs}"
+    );
+    for word in [
+        "INFO",
+        "an admission's load limit is retired: no list names the model",
+        "admission=wildcard_edges_direct",
+        "model=served_direct",
+    ] {
+        assert!(info_lines[0].contains(word), "{word}: {}", info_lines[0]);
+    }
+}

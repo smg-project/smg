@@ -5623,3 +5623,252 @@ fn panicking_subscriber_during_retirement_logging_preserves_surviving_room_index
     );
     drop((list1, list1b, lim1));
 }
+
+#[test]
+fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_wakes_tickets() {
+    use std::{
+        io,
+        panic::{catch_unwind, panic_any, AssertUnwindSafe},
+        sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst},
+    };
+
+    use smg_worker::test_support::{panicking_reads_with, PANIC_METADATA};
+
+    struct PanicOnRetired {
+        armed: Arc<AtomicBool>,
+        buf: String,
+    }
+
+    impl io::Write for PanicOnRetired {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("is retired") {
+                    self.armed.store(false, SeqCst);
+                    panic_any("tracing subscriber unwind on say_retired");
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct WakeGuard {
+        deferred: super::DeferredDrops,
+        woke: Arc<AtomicBool>,
+    }
+
+    impl Drop for WakeGuard {
+        fn drop(&mut self) {
+            let drops = std::mem::take(&mut self.deferred);
+            let woke = Arc::clone(&self.woke);
+            drops.finish(|| {
+                woke.store(true, SeqCst);
+            });
+        }
+    }
+
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(QUEUED, 1.0)], 4.0, None);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let admitted = Arc::new(admitted);
+    let clock = Arc::new(DecisionClock::new());
+    let now = Instant::now();
+
+    let w0 = ready_worker("http://join-sub-stale-0:8000", "stale-join-0");
+    let id0 = worker_id(&*w0);
+    let list0: Arc<[Arc<dyn Worker>]> = Arc::from([w0]);
+    let lim0 = admitted.load_limits(0, "stale-join-0").expect("room 0");
+    admitted.staffed(&lim0, 0, (&list0, &[id0], None), None, &clock, now);
+
+    let url1 = "http://join-sub-live-1:8000";
+    let w1 = ready_worker(url1, "live-join-1");
+    let id1 = worker_id(&*w1);
+    let list1: Arc<[Arc<dyn Worker>]> = Arc::from([w1]);
+    let lim1 = admitted.load_limits(0, "live-join-1").expect("room 1");
+    let mut over = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over.sampled_at = Some(now);
+    let loads_over = LoadSnapshot::from_loads_for_test(vec![(url1.to_owned(), over)]);
+    admitted.staffed(
+        &lim1,
+        0,
+        (&list1, &[id1], None),
+        Some(&loads_over),
+        &clock,
+        now,
+    );
+    lim1.waits(true);
+    drop((list0, lim0));
+
+    let at1 = now + Duration::from_secs(1);
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let hook_admitted = Arc::clone(&admitted);
+    let hook_clock = Arc::clone(&clock);
+    let hook_locked = Arc::clone(&saw_locked);
+    let hook_reentered = Arc::clone(&reentered);
+    let on_drop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if hook_admitted.kept.is_locked() {
+            hook_locked.store(true, SeqCst);
+            return;
+        }
+        let _ = hook_admitted.swept(&hook_clock, at1);
+        hook_reentered.fetch_add(1, SeqCst);
+    });
+
+    let url1b = "http://join-sub-live-1b:8000";
+    let w1b = ready_worker(url1b, "live-join-1");
+    let id1b = worker_id(&*w1b);
+    let list1b: Arc<[Arc<dyn Worker>]> = Arc::from([w1b]);
+
+    let mask = Arc::new(AtomicU8::new(PANIC_METADATA));
+    let w_panic = panicking_reads_with(
+        ready_worker("http://join-sub-panic-2:8000", "live-join-1"),
+        Arc::clone(&mask),
+        on_drop,
+    );
+    let id_panic = worker_id(&*w_panic);
+    let list_panic: Arc<[Arc<dyn Worker>]> = Arc::from([w_panic]);
+
+    let mut open1 = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open1.sampled_at = Some(at1);
+    let mut open1b = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open1b.sampled_at = Some(at1);
+    let loads_open = Arc::new(LoadSnapshot::from_loads_for_test(vec![
+        (url1.to_owned(), open1),
+        (url1b.to_owned(), open1b),
+    ]));
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let writer_armed = Arc::clone(&armed);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnRetired {
+            armed: Arc::clone(&writer_armed),
+            buf: String::new(),
+        })
+        .finish();
+    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let woke_tickets = Arc::new(AtomicBool::new(false));
+
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber, || {
+            let mut guard = WakeGuard {
+                deferred: super::DeferredDrops::default(),
+                woke: Arc::clone(&woke_tickets),
+            };
+            let pools = [
+                Some((0, (&list1b, None, &[id1b][..], None, 0))),
+                Some((1, (&list_panic, None, &[id_panic][..], None, 0))),
+            ];
+            let _ = admitted.staffed_into_pools(
+                &lim1,
+                &pools,
+                Some(&loads_open),
+                (&clock, at1),
+                &mut guard.deferred,
+                (|_| true, |_| {}),
+            );
+        });
+    }));
+    assert!(
+        unwound.is_err(),
+        "join_panic must propagate out of staffed_into_pools"
+    );
+    drop(unwound);
+    assert!(
+        !armed.load(SeqCst),
+        "panicking tracing subscriber must have run during retirement logging"
+    );
+    assert!(
+        !saw_locked.load(SeqCst),
+        "join_panic payload must never drop while kept is locked"
+    );
+    assert_eq!(
+        reentered.load(SeqCst),
+        1,
+        "join_panic payload destructor must re-enter admitted cleanly after kept unlocks"
+    );
+    assert!(
+        woke_tickets.load(SeqCst),
+        "pending ticket wake handoff must not be skipped on say_retired subscriber panic"
+    );
+    assert_eq!(admitted.retained_rooms(), (1, 1, 1));
+
+    // Also verify non-join-panic subscriber unwind still runs pending ticket wakes outside kept.
+    let w2 = ready_worker("http://join-sub-stale-2:8000", "stale-join-2");
+    let id2 = worker_id(&*w2);
+    let list2: Arc<[Arc<dyn Worker>]> = Arc::from([w2]);
+    let lim2 = admitted.load_limits(0, "stale-join-2").expect("room 2");
+    let at2 = now + Duration::from_secs(2);
+    admitted.staffed(&lim2, 0, (&list2, &[id2], None), None, &clock, at2);
+    drop((list2, lim2));
+
+    let mut over2 = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over2.sampled_at = Some(at2);
+    let mut over2b = one_rank_load_reqs_only(10, 0.0, 0.0);
+    over2b.sampled_at = Some(at2);
+    let loads_over2 = LoadSnapshot::from_loads_for_test(vec![
+        (url1.to_owned(), over2),
+        (url1b.to_owned(), over2b),
+    ]);
+    admitted.reported(&loads_over2, &clock, at2);
+
+    let url1c = "http://join-sub-live-1c:8000";
+    let w1c = ready_worker(url1c, "live-join-1");
+    let id1c = worker_id(&*w1c);
+    let list1c: Arc<[Arc<dyn Worker>]> = Arc::from([w1c]);
+    let at3 = now + Duration::from_secs(3);
+    let mut open3 = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open3.sampled_at = Some(at3);
+    let mut open3b = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open3b.sampled_at = Some(at3);
+    let mut open3c = one_rank_load_reqs_only(0, 0.0, 0.0);
+    open3c.sampled_at = Some(at3);
+    let loads_open3 = Arc::new(LoadSnapshot::from_loads_for_test(vec![
+        (url1.to_owned(), open3),
+        (url1b.to_owned(), open3b),
+        (url1c.to_owned(), open3c),
+    ]));
+
+    let armed2 = Arc::new(AtomicBool::new(true));
+    let writer_armed2 = Arc::clone(&armed2);
+    let subscriber2 = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnRetired {
+            armed: Arc::clone(&writer_armed2),
+            buf: String::new(),
+        })
+        .finish();
+    let woke2 = Arc::new(AtomicBool::new(false));
+    let unwound2 = catch_unwind(AssertUnwindSafe(|| {
+        tracing::subscriber::with_default(subscriber2, || {
+            let mut guard = WakeGuard {
+                deferred: super::DeferredDrops::default(),
+                woke: Arc::clone(&woke2),
+            };
+            let pools = [Some((0, (&list1c, None, &[id1c][..], None, 0)))];
+            let _ = admitted.staffed_into_pools(
+                &lim1,
+                &pools,
+                Some(&loads_open3),
+                (&clock, at3),
+                &mut guard.deferred,
+                (|_| true, |_| {}),
+            );
+        });
+    }));
+    assert!(
+        unwound2.is_err(),
+        "say_retired subscriber panic must propagate from DeferredDrops outside kept"
+    );
+    assert!(!armed2.load(SeqCst));
+    assert!(
+        woke2.load(SeqCst),
+        "pending ticket wake must run before deferred say_retired unwinds"
+    );
+    drop((list1, list1b, list1c, lim1));
+}

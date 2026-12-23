@@ -11,6 +11,7 @@ use super::{LoadLimitRule, LoadLimits, UNLISTED};
 pub(super) struct Said {
     stale: bool,
     idle: bool,
+    counted_once: bool,
 }
 
 impl Said {
@@ -35,8 +36,10 @@ impl LoadLimits {
                 continue;
             }
             let stale = counted.load(Relaxed) == 0;
+            said.counted_once |= !stale;
             let idle = stale && rule.pool == Self::ENCODERS && self.encoders_absent();
-            if stale && !idle && self.members[rule.pool].load(Relaxed) & !UNLISTED < 2 {
+            let unlisted = self.members[rule.pool].load(Relaxed) & !UNLISTED < 2;
+            if stale && !idle && unlisted && !said.counted_once {
                 continue;
             }
             if (stale, idle) != (said.stale, said.idle) {
