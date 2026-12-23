@@ -4,12 +4,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use parking_lot::MutexGuard;
-#[cfg(feature = "controller")]
-use rustc_hash::FxHashSet;
 #[cfg(feature = "discovery")]
 use smg_worker::identity::endpoint::EndpointKey;
-#[cfg(feature = "controller")]
-use smg_worker::registry::worker_model_ids;
 use smg_worker::registry::Generation;
 #[cfg(any(test, feature = "controller"))]
 use smg_worker::{identity::basic::Worker, worker::WorkerStatus as ObjectStatus};
@@ -135,15 +131,11 @@ impl<G: Generation> Objects<G> {
         urls: &[String],
         model: Option<&str>,
     ) -> (Vec<String>, Vec<WorkerId>) {
+        use rustc_hash::FxHashSet;
+        use smg_worker::registry::worker_model_ids;
         let serves = |w| model.is_none_or(|m| worker_model_ids(w).iter().any(|id| id == m));
-        let mut seen = FxHashSet::default();
-        let found: Vec<_> = urls
-            .iter()
-            .filter(|u| seen.insert(u.as_str()))
-            .map(|u| (u.as_str(), self.registry.get_id_by_url_or_reservation(u)))
-            .collect();
-        let held = self.held.read();
         if urls.is_empty() {
+            let held = self.held.read();
             return held
                 .objects
                 .iter()
@@ -151,6 +143,13 @@ impl<G: Generation> Objects<G> {
                 .map(|(&id, (_, l))| (l.object.url().to_owned(), id))
                 .unzip();
         }
+        let mut seen = FxHashSet::default();
+        let found: Vec<_> = urls
+            .iter()
+            .filter(|u| seen.insert(u.as_str()))
+            .map(|u| (u.as_str(), self.registry.get_id_by_url_or_reservation(u)))
+            .collect();
+        let held = self.held.read();
         let (mut seen_ids, mut out, mut ids) = (FxHashSet::default(), Vec::new(), Vec::new());
         for (url, oid) in found {
             match oid.and_then(|id| held.rows.get(&id)) {

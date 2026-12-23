@@ -477,6 +477,14 @@ impl StoreSnapshot {
 pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
     let left = |model: &mut String| moved || !new.models.contains(model);
+    if old.models.is_empty() {
+        let Some(m) = old.labels.remove("model_id").filter(|m| !m.is_empty()) else {
+            return Vec::new();
+        };
+        let same = new.models.contains(&m)
+            || (new.models.is_empty() && new.labels.get("model_id") == Some(&m));
+        return (!moved && same).then(Vec::new).unwrap_or_else(|| vec![m]);
+    }
     old.models.extract_if(.., left).collect()
 }
 

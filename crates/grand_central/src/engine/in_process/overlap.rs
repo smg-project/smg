@@ -526,6 +526,18 @@ impl Affinity {
     pub(super) fn keep(&self, standing: &[WorkerId]) {
         let _updating = self.flushes.updating.lock();
         self.leaves.fetch_add(1, Ordering::Release);
+        if standing.is_empty() {
+            let mut records = self.records.lock();
+            let gone: Vec<_> = records.drain().map(|(_, r)| r).collect();
+            for r in &gone {
+                r.retired.store(true, Ordering::Release);
+                r.left.fetch_add(1, Ordering::Release);
+            }
+            self.count_gone(gone.iter());
+            drop(records);
+            self.flushes.by_worker.store(None);
+            return;
+        }
         let standing: FxHashSet<WorkerId> = standing.iter().copied().collect();
         for record in self.records.lock().values() {
             record.keep(&standing);
@@ -998,6 +1010,7 @@ struct Placed {
 
 struct Table {
     model: Box<str>,
+    canonical: Option<Box<str>>,
     phase: Phase,
     read_at: u64,
     cap: usize,
@@ -1136,6 +1149,7 @@ impl Table {
         let draw_asks = !LATER && engine.affinity_rows_join(model, phase, workers.len());
         let mut table = Self {
             model: model.into(),
+            canonical: None,
             phase,
             read_at: now,
             cap,
@@ -1194,6 +1208,7 @@ impl Table {
             id
         });
         let named = named.as_deref().unwrap_or(registered);
+        table.canonical = (named != model).then(|| named.into());
         let settings = spec.index_for(named);
         let hash = settings.kind == IndexKind::Hash;
         let record = by.map_or_else(
@@ -2875,8 +2890,9 @@ pub(super) fn decide_hashed<'p, 'h, A: Again>(
     now: impl FnOnce() -> Instant,
     decide: impl FnMut(&mut RequestFacts<'_>, bool) -> Decision,
 ) -> Decision {
+    let sends = |t: &Target, _: &str| sends_to(t);
     decide_hashed_lent::<A>(
-        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends_to, hashed,
+        affinity, pool, spec, workers, ids, facts, places, token_key, text_key, sends, hashed,
         kept, now, decide,
     )
 }
@@ -2892,7 +2908,7 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     places: Option<&[u32]>,
     token_key: impl FnOnce(usize) -> Option<TokenKey<'p>>,
     text_key: impl FnOnce() -> Option<TextKey<'p>>,
-    sends_to: impl Fn(&Target) -> bool,
+    sends_to: impl Fn(&Target, &str) -> bool,
     hashed: impl FnOnce() -> Option<&'h PromptHashes>,
     kept: &impl Keeps<'r>,
     now: impl FnOnce() -> Instant,
@@ -2928,9 +2944,11 @@ pub(super) fn decide_hashed_lent<'p, 'h, 'r, A: Again>(
     };
     with_buffers(|buffers| {
         pool.with_table(&asked, |table| {
+            let model = table.canonical.as_deref().unwrap_or(&table.model);
+            let sends = |t: &Target| sends_to(t, model);
             let keys = (token_key, text_key);
             table.decide::<A>(
-                workers, facts, places, buffers, keys, sends_to, hashed, kept, now, decide,
+                workers, facts, places, buffers, keys, sends, hashed, kept, now, decide,
             )
         })
     })
@@ -2955,19 +2973,8 @@ pub(super) fn decide_behind<'p, 'h>(
     epochs: AffinityEpochs,
     made: Decision,
 ) -> Decision {
-    let mut named = None;
-    let registered = workers.first().map_or(facts.model, |first| {
-        first.any_model(&mut |c| {
-            if c.id == facts.model || (named.is_none() && c.matches(facts.model)) {
-                named = Some(c.id.clone());
-            }
-            c.id == facts.model
-        });
-        first.model_id()
-    });
-    let model = named.as_deref().unwrap_or(registered);
     let refused = Cell::new(false);
-    decide_hashed::<Never>(
+    decide_hashed_lent::<Never>(
         affinity,
         pool,
         spec,
@@ -2977,7 +2984,7 @@ pub(super) fn decide_behind<'p, 'h>(
         None,
         token_key,
         text_key,
-        |target| {
+        |target, model| {
             if refused.get()
                 || affinity.leaves.load(Ordering::Acquire) != epochs.leaves
                 || !sends_to(target)
@@ -2989,7 +2996,7 @@ pub(super) fn decide_behind<'p, 'h>(
             stands
         },
         hashed,
-        &|_, _, _| None,
+        &|_: &RequestFacts<'_>, _: &[AffinityHolder], _: bool| None,
         now,
         |_, _| made,
     )
@@ -3546,10 +3553,11 @@ impl PoolAffinity {
     fn with_table<T>(&self, asked: &Asked<'_>, with: impl FnOnce(&Table) -> T) -> T {
         let standing = self.table.load();
         let table = standing.as_deref();
-        if let Some(table) = table.filter(|table| table.is_of(asked.model, asked.phase)) {
+        if let Some(table) =
+            table.filter(|t| t.is_of(asked.model, asked.phase) && t.stands_by_record())
+        {
             let stands = asked.now.saturating_sub(table.read_at) < TABLE_STANDS_MICROS
-                && table.stands_by_index()
-                && table.stands_by_record();
+                && table.stands_by_index();
             // One decision reads a new table; meanwhile the others use the current one.
             if stands || self.reading.swap(true, Ordering::AcqRel) {
                 return with(table);

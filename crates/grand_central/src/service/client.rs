@@ -746,8 +746,7 @@ impl Client {
         Watch::open(&mut self.stub, request, self.wait).await
     }
 
-    /// Purges controller-side sent-prefix trees and predictor records for `request`'s workers
-    /// within the client's bound.
+    /// Purges controller sent-prefix trees and predictors for `request`'s workers.
     pub async fn flush_worker_cache(
         &mut self,
         request: FlushWorkerCacheRequest,

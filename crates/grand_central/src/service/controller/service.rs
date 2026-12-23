@@ -360,7 +360,7 @@ impl Shared {
         let documents = Arc::clone(&self.generations);
         elector.at_take(move || documents.at_take());
         if let Some(trees) = self.objects.sent_trees() {
-            elector.before_stamp(move || trees.forget_all(None));
+            elector.before_stamp(move || trees.reset());
         }
         let election = election::start(elector, Arc::clone(&self.store), standing)?;
         let door = election.door();
@@ -1168,35 +1168,36 @@ impl GrandCentral for Service {
         request: Request<proto::FlushWorkerCacheRequest>,
     ) -> Result<Response<proto::FlushWorkerCacheResponse>, Status> {
         use crate::service::protocol::MAX_FLUSH_WORKERS;
-
-        let by = self
-            .admit(Call::FlushWorkerCache, &request)?
-            .subject
-            .clone();
+        let admitted = self.admit(Call::FlushWorkerCache, &request)?;
+        let by = admitted.subject.clone();
         let term = self.leading(Instant::now())?;
         let asked = request.into_inner();
-        let (urls, model_str) = (asked.worker_urls, asked.model);
+        let (urls, model) = (asked.worker_urls, asked.model);
         let bad = |s: &str, max| s.is_empty() || s.len() > max || blank(s);
+        let (max_url, max_name) = (WorkerFacts::URL_BYTES, WorkerFacts::NAME_BYTES);
+        let bad_arg = |m| Err(Status::invalid_argument(m));
         if urls.len() > MAX_FLUSH_WORKERS {
-            return Err(Status::invalid_argument(
-                "worker_urls: too many worker URLs",
+            return bad_arg(format!(
+                "worker_urls: at most {MAX_FLUSH_WORKERS} worker URLs per call"
             ));
         }
-        if urls.iter().any(|u| bad(u, WorkerFacts::URL_BYTES)) {
-            return Err(Status::invalid_argument("worker_urls: invalid URL"));
+        if urls.iter().any(|u| bad(u, max_url)) {
+            return bad_arg(format!(
+                "worker_urls: each URL is 1 to {max_url} bytes with no blank or control character"
+            ));
         }
-        if !model_str.is_empty() && bad(&model_str, WorkerFacts::NAME_BYTES) {
-            return Err(Status::invalid_argument("model: invalid model id"));
+        if !model.is_empty() && bad(&model, max_name) {
+            return bad_arg(format!(
+                "model: a model id is 1 to {max_name} bytes with no blank or control character"
+            ));
         }
         let permit = Arc::clone(&self.shared.flushes)
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("too many cache flushes waiting"))?;
-        let shared = Arc::clone(&self.shared);
-        let model = (!model_str.is_empty()).then_some(model_str);
-        let logged = model.clone();
+        let (shared, logged) = (Arc::clone(&self.shared), model.clone());
         let workers_flushed = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let m = model.as_deref();
+            let m = (!model.is_empty()).then_some(model.as_str());
             let (target_urls, ids) = shared.objects.flush_targets(&urls, m);
             if !ids.is_empty() {
                 shared
@@ -1217,10 +1218,9 @@ impl GrandCentral for Service {
         if self.leading(Instant::now())? != term {
             return Err(Status::unavailable(TAKE_OVER));
         }
-        info!(call = Call::FlushWorkerCache.name(), %by, term, model = logged.as_deref().unwrap_or(""), workers_flushed, "controller worker cache flushed");
-        Ok(Response::new(proto::FlushWorkerCacheResponse {
-            workers_flushed,
-        }))
+        info!(call = Call::FlushWorkerCache.name(), %by, term, model = %logged, workers_flushed, "controller worker cache flushed");
+        let resp = proto::FlushWorkerCacheResponse { workers_flushed };
+        Ok(Response::new(resp))
     }
 
     async fn get_snapshot(

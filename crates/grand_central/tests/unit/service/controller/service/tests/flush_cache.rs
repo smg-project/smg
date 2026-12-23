@@ -135,7 +135,8 @@ async fn flush_worker_cache_checks_scope_principal_lead_and_bounds() {
         .expect_err("over bound");
     assert_eq!(err.code(), Code::InvalidArgument);
     assert!(
-        err.message().starts_with("worker_urls:"),
+        err.message().starts_with("worker_urls:")
+            && err.message().contains(&MAX_FLUSH_WORKERS.to_string()),
         "{}",
         err.message()
     );
@@ -148,7 +149,8 @@ async fn flush_worker_cache_checks_scope_principal_lead_and_bounds() {
             .expect_err("malformed url");
         assert_eq!(err.code(), Code::InvalidArgument);
         assert!(
-            err.message().starts_with("worker_urls:"),
+            err.message().starts_with("worker_urls:")
+                && err.message().contains(&WorkerFacts::URL_BYTES.to_string()),
             "{}",
             err.message()
         );
@@ -162,7 +164,12 @@ async fn flush_worker_cache_checks_scope_principal_lead_and_bounds() {
             .await
             .expect_err("malformed model");
         assert_eq!(err.code(), Code::InvalidArgument);
-        assert!(err.message().starts_with("model:"), "{}", err.message());
+        assert!(
+            err.message().starts_with("model:")
+                && err.message().contains(&WorkerFacts::NAME_BYTES.to_string()),
+            "{}",
+            err.message()
+        );
         assert!(!err.message().contains("bad"), "{}", err.message());
     }
 }
@@ -414,13 +421,75 @@ async fn flush_worker_cache_model_filter_matches_cardless_worker_label() {
     assert_eq!(held_prefixes(&leader, "m2"), vec![id_b]);
 }
 
+#[tokio::test]
+async fn cardless_worker_relabeling_retires_obsolete_scoped_flush_epochs() {
+    use crate::store::{MembershipChange, Registrant};
+
+    let (mut elector, _standing, leader) = service_alone(&[Scope::Gateway, Scope::Control]);
+    elector.lead_at(Instant::now());
+    leader.shared.store.set_term(1);
+    let _trees = lend_trees(&leader);
+    leader
+        .shared
+        .store
+        .apply(bed::keyed_cache_aware(1))
+        .expect("applied");
+
+    let cardless = |label_model: &str| WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: Vec::new(),
+        labels: BTreeMap::from([("model_id".to_owned(), label_model.to_owned())]),
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    let id_a = bed::written_ready(&leader.shared.store, &leader.shared.objects, cardless("m0"));
+    let flushed_models = || {
+        leader
+            .shared
+            .store
+            .deciding(|world| world.front().affinity().flushed_models_len())
+    };
+
+    for (step, label) in ["m0", "m1", "m2", "m3"].into_iter().enumerate() {
+        if step > 0 {
+            let change = leader
+                .shared
+                .objects
+                .upsert(&leader.shared.store, cardless(label), Registrant::Control)
+                .expect("upsert");
+            assert_eq!(change, MembershipChange::Relabelled { id: id_a });
+            assert_eq!(
+                flushed_models(),
+                0,
+                "relabeling cardless worker to {label} must retire prior scoped flush epochs"
+            );
+        }
+        let reply = leader
+            .flush_worker_cache(flush_req(&[A], label))
+            .await
+            .expect("model-scoped flush")
+            .into_inner();
+        assert_eq!(reply.workers_flushed, 1, "model {label}");
+        assert_eq!(
+            flushed_models(),
+            1,
+            "scoped flush history must stay bounded across cardless relabeling ({label})"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn returning_leader_clears_retained_trees_and_affinity_on_new_term() {
     let lease = MemoryLease::new();
     let settings = ElectionSettings {
-        duration: Duration::from_millis(200),
-        renew_period: Duration::from_millis(10),
-        renew_deadline: Duration::from_millis(150),
+        duration: Duration::from_millis(600),
+        renew_period: Duration::from_millis(20),
+        renew_deadline: Duration::from_millis(400),
     };
     let elector = Elector::new(Box::new(lease.clone()), IDENTITY, settings)
         .expect("the settings are in order");
@@ -451,10 +520,10 @@ async fn returning_leader_clears_retained_trees_and_affinity_on_new_term() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let tree = trees.token_tree("m");
-    tree.insert_tokens(&[1, 2, 3, 4], A);
+    let before_tree = trees.token_tree("m");
+    before_tree.insert_tokens(&[1, 2, 3, 4], A);
     assert_eq!(decide_on(&leader, "m", &[11, 12, 13, 14], 1).await, id_a);
-    assert_eq!(tree.tenant_token_size(&A.into()), 4);
+    assert_eq!(before_tree.tenant_token_size(&A.into()), 4);
     assert_eq!(held_prefixes(&leader, "m"), vec![id_a]);
 
     lease.lose();
@@ -464,15 +533,37 @@ async fn returning_leader_clears_retained_trees_and_affinity_on_new_term() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
+    let after_tree = trees.token_tree("m");
+    assert!(
+        !Arc::ptr_eq(&before_tree, &after_tree),
+        "returning leader must swap SentTrees generation in O(1) instead of walking old trees on the election thread"
+    );
     assert_eq!(
-        tree.total_token_size(),
+        before_tree.total_token_size(),
+        4,
+        "election thread must not synchronously walk/evict the old generation's tree"
+    );
+    assert_eq!(
+        after_tree.total_token_size(),
         0,
-        "returning leader must clear SentTrees before serving a new term"
+        "returning leader must serve a fresh empty SentTrees generation on the new term"
     );
     assert!(
         held_prefixes(&leader, "m").is_empty(),
         "returning leader must clear Affinity predictor records before serving a new term"
     );
+
+    assert_eq!(decide_on(&leader, "m", &[21, 22, 23, 24], 2).await, id_a);
+    let old_weak = Arc::downgrade(&before_tree);
+    drop(before_tree);
+    let reclaimed = Instant::now();
+    while old_weak.strong_count() > 0 {
+        assert!(
+            reclaimed.elapsed() < wait,
+            "old SentTrees generation must be reclaimed off-thread"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     running.stop();
     tokio::time::timeout(Duration::from_secs(20), running.ended())

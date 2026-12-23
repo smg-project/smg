@@ -1758,6 +1758,75 @@ mod in_process {
             );
         }
 
+        use smg_grand_central::engine::DecisionEngine as _;
+        let mut pinned_cache = PolicySpec::preset("manual").expect("a preset of this build");
+        let cache_aware = PolicySpec::preset("cache_aware").expect("a preset of this build");
+        pinned_cache.profiles = cache_aware.profiles;
+        pinned_cache.bindings[0].profile = Some("cache_aware".into());
+        let pinned_cache = engine_under(pinned_cache, "pinned_cache", None);
+        let cache_list = ready_list(8);
+        let cache_cell = ListCell::default();
+        let cache_lent = LentList::of(&cache_list, &cache_cell);
+        let tokens: Vec<u32> = (0..64).collect();
+        let hashes = pinned_cache.prompt_hashes(
+            MODEL,
+            Some(&tokens),
+            None,
+            smg_grand_central::engine::HashSeeds::PLAIN,
+        );
+        struct KeyedAsks<'a> {
+            request: smg_grand_central::engine::Request<'a>,
+            members: LentList<'a>,
+        }
+        impl smg_grand_central::engine::RequestMaker for KeyedAsks<'_> {
+            fn model(&self) -> &str {
+                MODEL
+            }
+            fn make<'w>(&'w self, _: &'w AppliedSpec) -> smg_grand_central::engine::Request<'w> {
+                self.request
+            }
+        }
+        impl smg_grand_central::engine::LendsLists for KeyedAsks<'_> {
+            fn workers(&self) -> WorkerLists<'_> {
+                WorkerLists::Single(self.members)
+            }
+        }
+        let mut pinned_facts = RequestFacts::default();
+        pinned_facts.model = MODEL;
+        pinned_facts.session_key = smg_grand_central::engine::Identity::plain("pin-1");
+        hashes.write_to(&mut pinned_facts);
+        let asks = KeyedAsks {
+            request: smg_grand_central::engine::Request::of(b"req", pinned_facts),
+            members: cache_lent,
+        };
+        let now = Instant::now();
+        let serve_pinned = || {
+            let mut guard = smg_grand_central::tracking::DecisionGuard::decide_under(
+                pinned_cache,
+                smg_grand_central::store::GatewayId::LOCAL,
+                &asks,
+                now,
+            )
+            .expect("a decision");
+            let target = guard.take(0).expect("a target");
+            guard.dispatched(now);
+            let mut out = ok();
+            out.served = target.id;
+            guard.completed(&out, now);
+        };
+        for _ in 0..=SENDS_KEPT {
+            serve_pinned();
+        }
+        for _ in 0..64 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(serve_pinned);
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "keyed cache_aware pin (decide_behind): steady-state must allocate nothing"
+            );
+        }
+
         let document = PolicySpec::preset("power_of_two").expect("a preset of this build");
         let engine = engine_under(document, "power_of_two", None);
         let list = ready_list(1);

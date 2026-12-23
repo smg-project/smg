@@ -282,8 +282,7 @@ impl Link {
         Watch::open(&mut stub, request, ANSWER_WAIT).await
     }
 
-    /// Purges controller-side sent-prefix trees and predictor records for `request`'s workers on
-    /// the link's channel, within `wait`.
+    /// Purges controller sent-prefix trees and predictors for `request`'s workers within `wait`.
     pub async fn flush_worker_cache(
         &self,
         request: FlushWorkerCacheRequest,

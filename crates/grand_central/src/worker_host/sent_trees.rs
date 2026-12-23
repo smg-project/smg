@@ -60,11 +60,11 @@ impl SentTrees {
     }
 
     fn trees_for(&self, model: Option<&str>) -> Vec<Arc<TokenTree>> {
-        let standing = self.standing.lock();
-        let pick = |kept: &Kept| Arc::clone(&kept.tree);
+        let s = self.standing.lock();
+        let pick = |k: &Kept| Arc::clone(&k.tree);
         match model {
-            Some(name) => standing.models.get(name).map(pick).into_iter().collect(),
-            None => standing.models.values().map(pick).collect(),
+            Some(n) => s.models.get(n).map(pick).into_iter().collect(),
+            None => s.models.values().map(pick).collect(),
         }
     }
 
@@ -81,6 +81,19 @@ impl SentTrees {
     pub(crate) fn forget_all(&self, model: Option<&str>) {
         for tree in self.trees_for(model) {
             tree.evict_tenant_by_size(0);
+        }
+    }
+
+    pub(crate) fn reset(&self) {
+        let old = {
+            let mut s = self.standing.lock();
+            s.left.clear();
+            mem::take(&mut s.models)
+        };
+        if !old.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("reclaim-sent-trees".into())
+                .spawn(move || drop(old));
         }
     }
 

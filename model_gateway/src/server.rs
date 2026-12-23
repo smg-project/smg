@@ -785,10 +785,10 @@ async fn flush_controller_cache(state: &AppState, flushed: &[String]) -> Result<
     use prost::encoding::string::encoded_len;
     use smg_grand_central::service::{client as gc_client, proto::FlushWorkerCacheRequest};
     let Some(under) = state.context.policy_registry.controller() else {
-        let remote = state.context.router_config.grand_central_address.is_some();
-        return (!remote)
-            .then_some(false)
-            .ok_or_else(|| "remote Grand Central controller link is unavailable".to_owned());
+        if state.context.router_config.grand_central_address.is_some() {
+            return Err("remote Grand Central controller link is unavailable".to_owned());
+        }
+        return Ok(false);
     };
     let mut i = 0;
     while i < flushed.len() {
@@ -803,11 +803,8 @@ async fn flush_controller_cache(state: &AppState, flushed: &[String]) -> Result<
         }
         let mut req = FlushWorkerCacheRequest::default();
         req.worker_urls = flushed[start..i].to_vec();
-        match under
-            .link
-            .flush_worker_cache(req, gc_client::ANSWER_WAIT)
-            .await
-        {
+        let res = under.link.flush_worker_cache(req, gc_client::ANSWER_WAIT);
+        match res.await {
             Ok(_) => {}
             Err(gc_client::Error::Status(s)) if s.code() == tonic::Code::Unimplemented => {
                 warn!(status = %s, "Remote Grand Central controller does not implement FlushWorkerCache; controller prefix caches may remain stale");
@@ -825,9 +822,9 @@ async fn finish_flush_cache(
     flushed: &[String],
     cleanup: Option<tokio::task::JoinHandle<()>>,
 ) -> Response {
-    let controller = match state {
-        Some(s) if !flushed.is_empty() => flush_controller_cache(s, flushed).await,
-        _ => Ok(false),
+    let controller = match state.filter(|_| !flushed.is_empty()) {
+        Some(s) => flush_controller_cache(s, flushed).await,
+        None => Ok(false),
     };
     let local = match cleanup {
         Some(h) => h.await.err().map(|e| e.to_string()),
@@ -838,44 +835,38 @@ async fn finish_flush_cache(
         (Some(l), Some(r)) => Some(format!("{l}; {r}")),
         (l, r) => l.or(r),
     };
-    if err.is_none() && !unsupported {
-        return result.into_response();
-    }
-    let (status, label) = match (&err, result.failed.is_empty()) {
-        (Some(_), _) => (StatusCode::INTERNAL_SERVER_ERROR, "error"),
-        (None, true) => (StatusCode::OK, "success"),
-        (None, false) => (StatusCode::PARTIAL_CONTENT, "partial_success"),
-    };
-    let msg = match &err {
-        Some(e) => {
-            error!(error = %e, "Failed to clear policy caches after flush_cache");
-            format!("{}; gateway cache cleanup failed: {e}", result.message)
+    if err.is_some() || unsupported {
+        if let Some(error) = err {
+            error!(%error, "Failed to clear policy caches after flush_cache");
+            let mut body = serde_json::json!({
+                "status": "error",
+                "message": format!("{}; gateway cache cleanup failed: {error}", result.message),
+                "cache_cleanup_error": error.to_string(),
+                "workers_flushed": result.successful.len(),
+                "total_http_workers": result.http_workers,
+                "total_grpc_workers": result.grpc_workers,
+                "total_zmq_workers_skipped": result.zmq_workers,
+                "total_workers": result.total_workers,
+                "successful": result.successful,
+                "failed": result
+                    .failed
+                    .into_iter()
+                    .map(|(worker, err)| serde_json::json!({"worker": worker, "error": err}))
+                    .collect::<Vec<_>>(),
+            });
+            if unsupported {
+                body["controller_cache"] = "unsupported".into();
+            }
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
         }
-        None => result.message,
-    };
-    let mut body = serde_json::json!({
-        "status": label, "message": msg,
-        "workers_flushed": result.successful.len(),
-        "total_http_workers": result.http_workers,
-        "total_grpc_workers": result.grpc_workers,
-        "total_zmq_workers_skipped": result.zmq_workers,
-        "total_workers": result.total_workers,
-    });
-    if let Some(e) = &err {
-        body["cache_cleanup_error"] = e.as_str().into();
+        let (parts, body) = result.into_response().into_parts();
+        let raw = axum::body::to_bytes(body, usize::MAX).await;
+        let mut json = serde_json::from_slice::<serde_json::Value>(&raw.unwrap_or_default())
+            .unwrap_or_default();
+        json["controller_cache"] = "unsupported".into();
+        return (parts.status, Json(json)).into_response();
     }
-    if unsupported {
-        body["controller_cache"] = "unsupported".into();
-    }
-    if err.is_some() || !result.failed.is_empty() {
-        body["successful"] = serde_json::json!(result.successful);
-        body["failed"] = result
-            .failed
-            .into_iter()
-            .map(|(w, e)| serde_json::json!({"worker": w, "error": e}))
-            .collect();
-    }
-    (status, Json(body)).into_response()
+    result.into_response()
 }
 
 #[cfg(feature = "test-util")]

@@ -523,7 +523,7 @@ impl Elector {
     }
 
     /// Runs on the tick's thread at each started take before the fence opens, never at a renewal.
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(feature = "controller")]
     pub(crate) fn before_stamp(&mut self, step: impl Fn() + Send + 'static) {
         self.before_stamp = Some(Box::new(step));
     }

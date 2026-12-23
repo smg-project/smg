@@ -377,10 +377,11 @@ async fn a_replica_that_leads_again_clears_the_tree_it_wrote_before() {
     assert!(bed.elector.release().expect("the release"));
     let answer = bed.ask(hashed(2, 101)).await;
     assert_eq!(busy(&answer), Reason::NotLeader);
+    let cleared = Arc::clone(&trees);
+    bed.elector.before_stamp(move || cleared.reset());
     let tick = bed
         .elector
         .tick_taking(bed.script.taken, |term, synced| {
-            trees.forget_all(None);
             election::taken(&bed.store, term, synced)
         })
         .expect("the take");
@@ -388,6 +389,7 @@ async fn a_replica_that_leads_again_clears_the_tree_it_wrote_before() {
     assert_eq!(trees.token_tree(MODEL).total_token_size(), 0);
     let again = bed.ask(hashed(3, 102)).await;
     assert_eq!(again.term, 2);
+    assert_eq!(trees.token_tree(MODEL).total_token_size(), ENTRY);
 }
 
 /// When the total exceeds 32 bits here, the full match and prompt size both cap at `u32::MAX`.

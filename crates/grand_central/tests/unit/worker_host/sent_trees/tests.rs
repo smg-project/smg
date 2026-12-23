@@ -180,3 +180,27 @@ fn forget_workers_and_forget_all_purge_synchronously_with_optional_model_scope()
     trees.forget_all(None);
     assert_eq!(n.total_token_size(), 0);
 }
+
+#[test]
+fn reset_swaps_generation_and_reclaims_old_trees_off_thread() {
+    let trees = SentTrees::default();
+    let before = trees.token_tree("m");
+    filled(&before);
+    trees.reset();
+
+    let after = trees.token_tree("m");
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(after.total_token_size(), 0);
+    assert_eq!(held(&before, A), 4);
+
+    let weak = Arc::downgrade(&before);
+    drop(before);
+    let begun = Instant::now();
+    while weak.strong_count() > 0 {
+        assert!(
+            begun.elapsed() < Duration::from_secs(5),
+            "old generation was not reclaimed off-thread"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
