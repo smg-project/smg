@@ -86,8 +86,7 @@ pub trait Lifecycle: Send + Sync {
 
     #[doc(hidden)]
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk<'_>) {
-        let fresh = walk.take(self, mask);
-        if !fresh.is_empty() {
+        if let Some(fresh) = walk.take(self, mask) {
             self.forwards_to(&mut |part, events| part.plugins_of(fresh.intersection(events), walk));
         }
     }
@@ -97,16 +96,18 @@ pub trait Lifecycle: Send + Sync {
 pub struct PluginWalk<'a>(
     FxHashMap<(usize, &'static str), EventSet>,
     #[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
-    pub(crate)  (&'a mut dyn FnMut(usize, EventSet, bool), bool),
+    pub(crate)  &'a mut dyn FnMut(usize, EventSet, bool),
+    pub(crate) bool,
 );
 
 impl PluginWalk<'_> {
-    pub(crate) fn take<T: ?Sized>(&mut self, stage: &T, mask: EventSet) -> EventSet {
+    pub(crate) fn take<T: ?Sized>(&mut self, stage: &T, mask: EventSet) -> Option<EventSet> {
         let key = (ptr::from_ref(stage).cast::<()>() as usize, type_name::<T>());
+        let first = !self.0.contains_key(&key);
         let slot = self.0.entry(key).or_insert(EventSet::NONE);
         let fresh = mask.without(*slot);
         *slot = slot.union(fresh);
-        fresh
+        (!fresh.is_empty() || (first && self.2)).then_some(fresh)
     }
 }
 
@@ -114,7 +115,7 @@ pub(crate) fn plugins_of(s: &dyn Lifecycle, all: bool, f: &mut dyn FnMut(usize, 
     let extra = [EventSet::NONE, EventSet::ALL.without(EventSet::LEASE)][usize::from(all)];
     let mask = s.hears().intersection(EventSet::LEASE).union(extra);
     if !mask.is_empty() {
-        s.plugins_of(mask, &mut PluginWalk(FxHashMap::default(), (f, all)));
+        s.plugins_of(mask, &mut PluginWalk(FxHashMap::default(), f, all));
     }
 }
 

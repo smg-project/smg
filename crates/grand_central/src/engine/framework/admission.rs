@@ -2934,13 +2934,10 @@ impl Admitted {
     }
 
     pub(crate) fn sizes_prefill_sends_at(&self, at: u32) -> bool {
+        let ok = |r: &LoadLimitRule| r.pool == 0 && (r.terms.sizes_sends() || r.left.is_some());
+        let list = &self.admissions;
         self.of_binding(at)
-            .and_then(|i| self.admissions.get(i))
-            .is_some_and(|a| {
-                a.rules
-                    .iter()
-                    .any(|r| r.pool == 0 && (r.terms.sizes_sends() || r.left.is_some()))
-            })
+            .is_some_and(|i| list.get(i).is_some_and(|a| a.rules.iter().any(ok)))
     }
 
     #[cfg(feature = "follower")]

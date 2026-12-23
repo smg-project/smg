@@ -2054,3 +2054,102 @@ fn wasm_reload_rebuilds_profile_when_membership_only_fallback_replaces_plugin() 
         "gen 2 prefill filter must answer through replacement plugin C"
     );
 }
+
+#[cfg(feature = "in-process")]
+#[test]
+fn wasm_per_build_filter_load_preserves_profile_overrides_and_rebuilds_on_reload() {
+    use std::sync::Mutex;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, PlaceRequest, PublishedList, WorkerLists},
+        plugins::wasm::WasmFilter,
+        stages::StageRegistry,
+    };
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    let runtime = runtime();
+    let cfg = spec("fresh_filter", guest::record_guest(), mode::KEEP_EVEN);
+    let built: Arc<Mutex<Vec<Arc<Plugin>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut stages = StageRegistry::builtin().naming_profiles();
+    stages
+        .filter_with("fresh_filter", {
+            let runtime = Arc::clone(&runtime);
+            let cfg = cfg.clone();
+            let built = Arc::clone(&built);
+            move |_| {
+                let plugin = loaded(&runtime, cfg.clone());
+                let filter = WasmFilter::new(plugin.bind(), None);
+                built.lock().expect("lock").push(plugin);
+                Ok(Box::new(filter))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{
+                    "filtered":{{"filter":["healthy","fresh_filter"],"pick":"round-robin"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}},
+                    "alt":{{"filter":["healthy"],"pick":"passthrough"}}
+                }},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"plain","override":"allowed"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &stages, &[]).expect("gen 1 validates");
+    let gen1_base = Arc::clone(&built.lock().expect("lock")[0]);
+    let host: &'static InProcess = Box::leak(Box::new(InProcess::new(gen1)));
+    let workers: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|at| ready_worker(&format!("http://single-{at}:8000"), "m"))
+        .collect();
+    let list = PublishedList::new(workers);
+    let req = PlaceRequest::of("m", WorkerLists::Single(list.lent()));
+
+    let placed_alt = host
+        .place_overriding(&req, b"alt")
+        .expect("unrelated per-build filter must not disable override alt");
+    assert_eq!(placed_alt.profile, "alt");
+    drop(placed_alt);
+
+    let b1_before = gen1_base.stats().answered;
+    let placed_filtered = host
+        .place_overriding(&req, b"filtered")
+        .expect("override to filtered must stay alive");
+    assert_eq!(placed_filtered.profile, "filtered");
+    drop(placed_filtered);
+    assert!(
+        gen1_base.stats().answered > b1_before,
+        "gen 1 override must share gen 1 base filter plugin instance"
+    );
+
+    let gen2_start = built.lock().expect("lock").len();
+    let gen2 = AppliedSpec::validate_in(&doc_of(2), &stages, &[]).expect("gen 2 validates");
+    let gen2_base = Arc::clone(&built.lock().expect("lock")[gen2_start]);
+    host.apply(gen2).expect("gen 2 applies");
+
+    let placed_alt_2 = host
+        .place_overriding(&req, b"alt")
+        .expect("override alt must stay alive after reload");
+    assert_eq!(placed_alt_2.profile, "alt");
+    drop(placed_alt_2);
+
+    let b1_after_reload = gen1_base.stats().answered;
+    let b2_before = gen2_base.stats().answered;
+    let placed_filtered_2 = host
+        .place_overriding(&req, b"filtered")
+        .expect("override to filtered must stay alive after reload");
+    assert_eq!(placed_filtered_2.profile, "filtered");
+    drop(placed_filtered_2);
+    assert_eq!(
+        gen1_base.stats().answered,
+        b1_after_reload,
+        "cross-generation reload must not keep gen 1 filter plugin"
+    );
+    assert!(
+        gen2_base.stats().answered > b2_before,
+        "cross-generation reload must rebuild and share gen 2 base filter plugin"
+    );
+}

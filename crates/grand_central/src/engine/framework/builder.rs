@@ -103,20 +103,17 @@ impl Engine {
             named.sizes_sends = matches!(sent, SentOf::None(true) | SentOf::Credit(_, true));
         }
         if engine.stages_hear.intersects(EventSet::LEASE) {
-            let mut forwarded = Vec::new();
+            let mut ids = Vec::new();
             for p in &engine.profiles {
-                p.plugins_of(false, &mut |_, id, _, sized| {
-                    if sized && !forwarded.contains(&id) {
-                        forwarded.push(id);
+                p.plugins_of(false, &mut |_, id, _, s| {
+                    if s && !ids.contains(&id) {
+                        ids.push(id);
                     }
                 });
             }
-            if !forwarded.is_empty() {
-                let has = |id| forwarded.contains(&id);
-                for (p, named) in engine.profiles.iter().zip(&mut engine.named_by) {
-                    for f in &p.filters {
-                        f.plugins_of(&mut |id, s| named.sizes_sends |= s && has(id));
-                    }
+            for (p, n) in engine.profiles.iter().zip(&mut engine.named_by) {
+                for f in p.filters.iter().filter(|_| !ids.is_empty()) {
+                    f.plugins_of(&mut |id, s| n.sizes_sends |= s && ids.contains(&id));
                 }
             }
         }

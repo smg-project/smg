@@ -4397,6 +4397,15 @@ fn reload_rebuilds_profile_when_filter_or_quiet_plugin_binding_changes() {
             .expect("valid policy spec")
         };
 
+        let profile = |spec: &AppliedSpec| {
+            spec.engine()
+                .profiles()
+                .iter()
+                .find(|p| p.name == "p")
+                .cloned()
+                .expect("profile p")
+        };
+
         let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1");
         run_once(gen1.engine());
         assert_eq!(
@@ -4413,6 +4422,10 @@ fn reload_rebuilds_profile_when_filter_or_quiet_plugin_binding_changes() {
         use_c.store(true, Ordering::Relaxed);
         let mut gen2 = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2");
         gen2.keep_from(&gen1);
+        assert!(
+            !Arc::ptr_eq(&profile(&gen2), &profile(&gen1)),
+            "{kind:?}: a changed plugin rebuilds the profile"
+        );
         run_once(gen2.engine());
         assert_eq!(
             plugin_b.calls.load(Ordering::Relaxed),
@@ -4427,6 +4440,10 @@ fn reload_rebuilds_profile_when_filter_or_quiet_plugin_binding_changes() {
 
         let mut gen3 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 3");
         gen3.keep_from(&gen2);
+        assert!(
+            Arc::ptr_eq(&profile(&gen3), &profile(&gen2)),
+            "{kind:?}: an unchanged plugin keeps the profile"
+        );
         run_once(gen3.engine());
         assert_eq!(
             plugin_c.calls.load(Ordering::Relaxed),
@@ -4535,5 +4552,648 @@ fn owned_relays_of_same_type_discover_all_targets() {
     assert!(
         engine.sizes_prefill_sends(),
         "second owned relay target B receives Issued and must size prefill sends"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_rebuilds_wrapped_quiet_stage_visited_with_empty_mask() {
+    use std::sync::{atomic::AtomicUsize, OnceLock};
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{framework::Scratch, view::Constraints},
+    };
+
+    #[derive(Debug)]
+    struct QuietPlugin {
+        name: &'static str,
+        calls: AtomicUsize,
+        fail_score: bool,
+    }
+
+    impl DecisionScope for QuietPlugin {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for QuietPlugin {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn failure(&self) -> Failure {
+            Failure::Open
+        }
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+        fn observes(&self) -> EventSet {
+            EventSet::NONE
+        }
+        fn plugin_id(&self) -> usize {
+            std::ptr::from_ref(self).cast::<()>() as usize
+        }
+        fn take_observer(&self) -> bool {
+            false
+        }
+        fn bound_to(&self, _: Stage) {}
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[u32],
+            out: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            if self.fail_score {
+                return Err(Fallback);
+            }
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            out.fill(1.0);
+            Ok(TieBand::NORMALIZED)
+        }
+        fn pick(&self, _: &RequestFacts<'_>, kept: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(kept[0])
+        }
+        fn observe_issued(&self, _: &Lease, _: &Decision) {}
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+        fn observe_membership(&self, _: &Membership<'_>) {}
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    #[derive(Debug)]
+    struct LeaseMaskScorer(PluginScorer<QuietPlugin>);
+
+    impl Lifecycle for LeaseMaskScorer {
+        fn hears(&self) -> EventSet {
+            self.0.hears()
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.0, EventSet::LEASE);
+        }
+    }
+
+    impl Scorer for LeaseMaskScorer {
+        fn name(&self) -> &'static str {
+            "wrapped_quiet"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+
+        fn needs(&self) -> Needs {
+            self.0.needs()
+        }
+    }
+
+    #[derive(Debug)]
+    struct LeaseMaskPicker(PluginPicker<QuietPlugin>);
+
+    impl Lifecycle for LeaseMaskPicker {
+        fn hears(&self) -> EventSet {
+            self.0.hears()
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.0, EventSet::LEASE);
+        }
+    }
+
+    impl Picker for LeaseMaskPicker {
+        fn name(&self) -> &'static str {
+            "wrapped_quiet"
+        }
+
+        fn pick(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            scores: &[f32],
+            band: TieBand,
+            out: &mut Targets,
+        ) {
+            self.0.pick(facts, candidates, kept, scores, band, out);
+        }
+
+        fn needs(&self) -> Needs {
+            self.0.needs()
+        }
+    }
+
+    #[derive(Debug)]
+    struct EmptyMaskCycle {
+        inner: PluginScorer<QuietPlugin>,
+        next: OnceLock<Arc<Self>>,
+    }
+
+    impl Lifecycle for EmptyMaskCycle {
+        fn hears(&self) -> EventSet {
+            EventSet::NONE
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.inner, EventSet::LEASE);
+            if let Some(next) = self.next.get() {
+                visit(next.as_ref(), EventSet::LEASE);
+            }
+        }
+    }
+
+    impl Scorer for EmptyMaskCycle {
+        fn name(&self) -> &'static str {
+            "wrapped_quiet"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.inner.score(facts, candidates, kept, out)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ArcScorer(Arc<EmptyMaskCycle>);
+
+    impl Lifecycle for ArcScorer {
+        fn hears(&self) -> EventSet {
+            self.0.hears()
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(self.0.as_ref(), EventSet::LEASE);
+        }
+    }
+
+    impl Scorer for ArcScorer {
+        fn name(&self) -> &'static str {
+            "wrapped_quiet"
+        }
+
+        fn score(
+            &self,
+            facts: &RequestFacts<'_>,
+            candidates: &[Candidate],
+            kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            self.0.score(facts, candidates, kept, out)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Scorer,
+        Picker,
+        ScorerFallback,
+        Cycle,
+    }
+
+    let candidates = [Candidate {
+        id: WorkerId(1),
+        position: 0,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        ..Candidate::default()
+    }];
+    let pool = PoolFacts::default();
+    let cx = Constraints::default();
+    let run_both = |engine: &Engine| {
+        let mut scratch = Scratch::default();
+        for phase in [Phase::Prefill, Phase::Decode] {
+            let phase_facts = RequestFacts {
+                model: "m",
+                phase,
+                ..RequestFacts::default()
+            };
+            assert!(matches!(
+                engine.decide(&phase_facts, &pool, &candidates, &cx, &mut scratch),
+                Decision::Pick(_)
+            ));
+        }
+    };
+    let profile = |spec: &AppliedSpec, name: &str| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+            .expect("profile")
+    };
+
+    for kind in [
+        Kind::Scorer,
+        Kind::Picker,
+        Kind::ScorerFallback,
+        Kind::Cycle,
+    ] {
+        let plugin_b = Arc::new(QuietPlugin {
+            name: "shared_filter",
+            calls: AtomicUsize::new(0),
+            fail_score: false,
+        });
+        let plugin_c = Arc::new(QuietPlugin {
+            name: "shared_filter",
+            calls: AtomicUsize::new(0),
+            fail_score: false,
+        });
+        let outer_quiet = Arc::new(QuietPlugin {
+            name: "outer_quiet",
+            calls: AtomicUsize::new(0),
+            fail_score: true,
+        });
+        let use_c = Arc::new(AtomicBool::new(false));
+        let mut catalog = StageRegistry::builtin();
+        catalog
+            .filter_with("shared_filter", {
+                let b = Arc::clone(&plugin_b);
+                let c = Arc::clone(&plugin_c);
+                let use_c = Arc::clone(&use_c);
+                move |_| {
+                    let p = if use_c.load(Ordering::Relaxed) {
+                        Arc::clone(&c)
+                    } else {
+                        Arc::clone(&b)
+                    };
+                    Ok(Box::new(PluginFilter::new(p, None)))
+                }
+            })
+            .expect("a free name");
+        match kind {
+            Kind::Scorer => {
+                catalog
+                    .scorer_with("wrapped_quiet", {
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            Ok(Box::new(LeaseMaskScorer(PluginScorer::new(p, None))))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            Kind::Picker => {
+                catalog
+                    .picker_with("wrapped_quiet", {
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            Ok(Box::new(LeaseMaskPicker(PluginPicker::new(p, None))))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            Kind::ScorerFallback => {
+                catalog
+                    .scorer_with("wrapped_quiet", {
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let outer = Arc::clone(&outer_quiet);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            let fallback: Box<dyn Scorer> = Box::new(PluginScorer::new(p, None));
+                            Ok(Box::new(LeaseMaskScorer(PluginScorer::new(
+                                Arc::clone(&outer),
+                                Some(fallback),
+                            ))))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            Kind::Cycle => {
+                catalog
+                    .scorer_with("wrapped_quiet", {
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            let node = Arc::new(EmptyMaskCycle {
+                                inner: PluginScorer::new(p, None),
+                                next: OnceLock::new(),
+                            });
+                            let _ = node.next.set(Arc::clone(&node));
+                            Ok(Box::new(ArcScorer(node)))
+                        }
+                    })
+                    .expect("a free name");
+            }
+        }
+
+        let decode = match kind {
+            Kind::Picker => r#"{"filter":["healthy"],"pick":"wrapped_quiet"}"#,
+            Kind::Scorer | Kind::ScorerFallback | Kind::Cycle => {
+                r#"{"filter":["healthy"],"score":["wrapped_quiet"],"pick":"best"}"#
+            }
+        };
+        let doc_of = |generation: u64| -> PolicySpec {
+            serde_json::from_str(&format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                    "plans":{{"pd-pair":{{"pairing":"lenient","decode":"with-prefill"}}}},
+                    "profiles":{{
+                        "a_prefill":{{"filter":["healthy","shared_filter"],"pick":"round-robin"}},
+                        "z_decode":{decode},
+                        "plain":{{"filter":["healthy"],"pick":"round-robin"}}
+                    }},
+                    "bindings":[
+                        {{"match":{{"model":"*"}},"plan":"pd-pair","profile":{{"prefill":"a_prefill","decode":"z_decode"}}}},
+                        {{"match":{{"model":"*"}},"profile":"plain"}}
+                    ]}}"#
+            ))
+            .expect("valid policy spec")
+        };
+
+        let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1");
+        assert!(!gen1.engine().sizes_prefill_sends());
+        run_both(gen1.engine());
+        assert_eq!(
+            plugin_b.calls.load(Ordering::Relaxed),
+            2,
+            "{kind:?} gen 1 B"
+        );
+        assert_eq!(
+            plugin_c.calls.load(Ordering::Relaxed),
+            0,
+            "{kind:?} gen 1 C"
+        );
+
+        use_c.store(true, Ordering::Relaxed);
+        let mut gen2 = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2");
+        gen2.keep_from(&gen1);
+        assert!(
+            !Arc::ptr_eq(&profile(&gen2, "a_prefill"), &profile(&gen1, "a_prefill")),
+            "{kind:?}: prefill profile must rebuild on B->C swap"
+        );
+        assert!(
+            !Arc::ptr_eq(&profile(&gen2, "z_decode"), &profile(&gen1, "z_decode")),
+            "{kind:?}: wrapped quiet decode profile must rebuild on B->C swap"
+        );
+        run_both(gen2.engine());
+        assert_eq!(
+            plugin_b.calls.load(Ordering::Relaxed),
+            2,
+            "{kind:?}: gen 2 must not keep replaced plugin B on decode"
+        );
+        assert_eq!(
+            plugin_c.calls.load(Ordering::Relaxed),
+            2,
+            "{kind:?}: gen 2 must switch both prefill and decode to C"
+        );
+
+        let mut gen3 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 3");
+        gen3.keep_from(&gen2);
+        assert!(
+            Arc::ptr_eq(&profile(&gen3, "a_prefill"), &profile(&gen2, "a_prefill")),
+            "{kind:?}: unchanged prefill profile must be kept"
+        );
+        assert!(
+            Arc::ptr_eq(&profile(&gen3, "z_decode"), &profile(&gen2, "z_decode")),
+            "{kind:?}: unchanged wrapped quiet decode profile must be kept"
+        );
+        assert!(!gen3.engine().sizes_prefill_sends());
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn per_build_plugin_filter_preserves_profile_overrides_and_rebuilds_on_reload() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{InProcess, PlaceRequest, PublishedList, WorkerLists},
+    };
+
+    #[derive(Debug)]
+    struct FreshFilter(AtomicUsize);
+
+    impl DecisionScope for FreshFilter {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for FreshFilter {
+        fn name(&self) -> &'static str {
+            "fresh_filter"
+        }
+        fn failure(&self) -> Failure {
+            Failure::Open
+        }
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+        fn observes(&self) -> EventSet {
+            EventSet::NONE
+        }
+        fn plugin_id(&self) -> usize {
+            std::ptr::from_ref(self).cast::<()>() as usize
+        }
+        fn take_observer(&self) -> bool {
+            false
+        }
+        fn bound_to(&self, _: Stage) {}
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[u32],
+            out: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            out.fill(0.0);
+            Ok(TieBand::NORMALIZED)
+        }
+        fn pick(&self, _: &RequestFacts<'_>, kept: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            Ok(kept[0])
+        }
+        fn observe_issued(&self, _: &Lease, _: &Decision) {}
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+        fn observe_membership(&self, _: &Membership<'_>) {}
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    let built: Arc<Mutex<Vec<Arc<FreshFilter>>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut catalog = StageRegistry::builtin().naming_profiles();
+    catalog
+        .filter_with("fresh_filter", {
+            let built = Arc::clone(&built);
+            move |_| {
+                let plugin = Arc::new(FreshFilter(AtomicUsize::new(0)));
+                built.lock().expect("lock").push(Arc::clone(&plugin));
+                Ok(Box::new(PluginFilter::new(plugin, None)))
+            }
+        })
+        .expect("a free name");
+
+    let doc_of = |generation: u64| -> PolicySpec {
+        serde_json::from_str(&format!(
+            r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                "profiles":{{
+                    "filtered":{{"filter":["healthy","fresh_filter"],"pick":"round-robin"}},
+                    "plain":{{"filter":["healthy"],"pick":"round-robin"}},
+                    "alt":{{"filter":["healthy"],"pick":"passthrough"}}
+                }},
+                "bindings":[{{"match":{{"model":"*"}},"profile":"plain","override":"allowed"}}]}}"#
+        ))
+        .expect("valid policy spec")
+    };
+
+    let mut inspected = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("validates");
+    let named = inspected.take_named();
+    let names: Vec<&str> = named.iter().map(|entry| entry.name.as_ref()).collect();
+    assert_eq!(
+        names,
+        ["alt", "filtered", "plain"],
+        "per-build filter must not cause take_named to discard override variants"
+    );
+    for entry in &named {
+        if let Some(variant) = &entry.spec {
+            assert!(
+                variant
+                    .engine()
+                    .profiles()
+                    .iter()
+                    .zip(inspected.engine().profiles())
+                    .all(|(kept, own)| Arc::ptr_eq(kept, own)),
+                "override {} must share base generation profiles",
+                entry.name
+            );
+        }
+    }
+
+    let gen1_start = built.lock().expect("lock").len();
+    let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1");
+    let gen1_base = Arc::clone(&built.lock().expect("lock")[gen1_start]);
+    let host: &'static InProcess = Box::leak(Box::new(InProcess::new(gen1)));
+    let workers: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|at| ready_worker(&format!("http://single-{at}:8000"), "m"))
+        .collect();
+    let list = PublishedList::new(workers);
+    let req = PlaceRequest::of("m", WorkerLists::Single(list.lent()));
+
+    let placed_alt = host
+        .place_overriding(&req, b"alt")
+        .expect("unrelated per-build filter must not break override alt");
+    assert_eq!(placed_alt.profile, "alt");
+    drop(placed_alt);
+
+    let placed_filtered = host
+        .place_overriding(&req, b"filtered")
+        .expect("override filtered must succeed");
+    assert_eq!(placed_filtered.profile, "filtered");
+    drop(placed_filtered);
+    assert_eq!(
+        gen1_base.0.load(Ordering::Relaxed),
+        1,
+        "gen 1 override must run gen 1 base filter instance"
+    );
+
+    let gen2_start = built.lock().expect("lock").len();
+    let gen2 = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2");
+    let gen2_base = Arc::clone(&built.lock().expect("lock")[gen2_start]);
+    host.apply(gen2).expect("gen 2 applies");
+
+    let placed_alt_2 = host
+        .place_overriding(&req, b"alt")
+        .expect("override alt must stay alive after reload");
+    assert_eq!(placed_alt_2.profile, "alt");
+    drop(placed_alt_2);
+
+    let placed_filtered_2 = host
+        .place_overriding(&req, b"filtered")
+        .expect("override filtered must stay alive after reload");
+    assert_eq!(placed_filtered_2.profile, "filtered");
+    drop(placed_filtered_2);
+    assert_eq!(
+        gen1_base.0.load(Ordering::Relaxed),
+        1,
+        "cross-generation reload must not keep gen 1 filter instance"
+    );
+    assert_eq!(
+        gen2_base.0.load(Ordering::Relaxed),
+        1,
+        "cross-generation reload must run gen 2 base filter instance"
+    );
+
+    let shared = Arc::new(FreshFilter(AtomicUsize::new(0)));
+    let mut shared_catalog = StageRegistry::builtin().naming_profiles();
+    shared_catalog
+        .filter_with("fresh_filter", {
+            let shared = Arc::clone(&shared);
+            move |_| Ok(Box::new(PluginFilter::new(Arc::clone(&shared), None)))
+        })
+        .expect("a free name");
+    let s1 = AppliedSpec::validate_in(&doc_of(1), &shared_catalog, &[]).expect("s1");
+    let mut s2 = AppliedSpec::validate_in(&doc_of(2), &shared_catalog, &[]).expect("s2");
+    s2.keep_from(&s1);
+    let p_of = |spec: &AppliedSpec| {
+        spec.engine()
+            .profiles()
+            .iter()
+            .find(|p| p.name == "filtered")
+            .cloned()
+            .expect("filtered")
+    };
+    assert!(
+        Arc::ptr_eq(&p_of(&s2), &p_of(&s1)),
+        "unchanged shared filter still keeps profile across reload"
+    );
+    assert_eq!(
+        s2.take_named().len(),
+        3,
+        "unchanged shared filter keeps all override variants"
     );
 }

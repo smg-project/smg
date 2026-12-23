@@ -7375,7 +7375,7 @@ impl Engine {
     /// Its caller calls it before this engine takes a decision or a word: what a replaced object
     /// held until then is let go.
     #[cfg(feature = "in-process")]
-    pub(crate) fn keep_from(&mut self, standing: &Engine, same: impl Fn(&str) -> bool) {
+    pub(crate) fn keep_from(&mut self, standing: &Engine, same: impl Fn(&str) -> bool, ids: bool) {
         if self.stage_table.is_none() {
             return;
         }
@@ -7397,6 +7397,7 @@ impl Engine {
             of.plugins_of(true, &mut |i, id, h, _| ids.push((i, id, h)));
             ids
         };
+        let check_ids = ids && self.stage_table != Some(0);
         let mut places = HashMap::with_capacity(standing.profiles.len());
         for (at, stood) in standing.profiles.iter().enumerate() {
             places.entry(stood.name.as_str()).or_insert(at);
@@ -7406,8 +7407,7 @@ impl Engine {
             let like = tables
                 && same(&built.name)
                 && said(built) == said(&standing.profiles[stood])
-                && (self.stage_table == Some(0)
-                    || forwarded(built) == forwarded(&standing.profiles[stood]))
+                && (!check_ids || forwarded(built) == forwarded(&standing.profiles[stood]))
                 && self.read_as(at, standing, stood);
             like.then_some(stood)
         };
@@ -8282,22 +8282,23 @@ impl Engine {
     /// Whether any reachable [`Phase::Prefill`] binding reads prompt-sized send counts or bookings on prefill workers.
     pub fn sizes_prefill_sends(&self) -> bool {
         let sizes = |i: u16| matches!(self.named_by.get(usize::from(i)), Some(b) if b.sizes_sends);
-        for (at, e) in (0_u32..).zip(&self.bindings) {
-            if e.binding.covers(Phase::Prefill) {
-                if sizes(e.binding.profile)
-                    || shadow_index(&e.binding, Phase::Prefill).is_some_and(sizes)
-                    || e.canary.as_ref().is_some_and(|c| sizes(c.profile))
-                    || (e.override_allowed && self.named_by.iter().any(|b| b.sizes_sends))
-                {
-                    return true;
-                }
-                #[cfg(feature = "in-process")]
-                if matches!(&self.admitted, Some(a) if a.sizes_prefill_sends_at(at)) {
-                    return true;
-                }
-                if e.binding.model == "*" && !self.asks_at(at) {
-                    break;
-                }
+        for (at, e) in (0_u32..)
+            .zip(&self.bindings)
+            .filter(|(_, e)| e.binding.covers(Phase::Prefill))
+        {
+            if sizes(e.binding.profile)
+                || shadow_index(&e.binding, Phase::Prefill).is_some_and(sizes)
+                || e.canary.as_ref().is_some_and(|c| sizes(c.profile))
+                || (e.override_allowed && self.named_by.iter().any(|b| b.sizes_sends))
+            {
+                return true;
+            }
+            #[cfg(feature = "in-process")]
+            if matches!(&self.admitted, Some(a) if a.sizes_prefill_sends_at(at)) {
+                return true;
+            }
+            if e.binding.model == "*" && !self.asks_at(at) {
+                break;
             }
         }
         false
