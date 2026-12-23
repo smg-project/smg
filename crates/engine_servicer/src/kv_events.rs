@@ -1957,7 +1957,6 @@ impl KvEventRelay {
             snapshot,
             replay: replay.into(),
             refilled: false,
-            snapshot_backlog: BTreeMap::new(),
             rx,
             generation,
             incarnation,
@@ -2211,8 +2210,9 @@ type Item = Result<common::KvEventBatch, Status>;
 struct Subscriber {
     snapshot: SnapshotPhase,
     replay: VecDeque<EncodedBatch>,
+    /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so they
+    /// stay unmarked.
     refilled: bool,
-    snapshot_backlog: BTreeMap<Option<i32>, u64>,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
@@ -2259,33 +2259,6 @@ enum RefillRefused {
 }
 
 impl Subscriber {
-    /// Records each rank's relay cursor when a snapshot finishes serving chunks.
-    /// `lock_all()` holds `RelayCore::global` and every rank mutex in the same order
-    /// `Relaying::relay_from` holds across `record.cursor` and `live.send`, so every batch
-    /// relayed before this call is `<= cursor` and every later batch is `> cursor`.
-    fn record_snapshot_backlog(&mut self) {
-        let shared = self.shared.lock_all();
-        if shared.generation != self.generation {
-            return;
-        }
-        self.snapshot_backlog.clear();
-        for (&rank, record) in self.ranks.iter().zip(&shared.ranks) {
-            if let Some(cursor) = record.cursor {
-                self.snapshot_backlog.insert(Some(rank), cursor);
-            }
-        }
-    }
-
-    fn take_snapshot_backlog(&mut self, rank: Option<i32>, sequence: u64) -> bool {
-        let Some(&through) = self.snapshot_backlog.get(&rank) else {
-            return false;
-        };
-        if sequence >= through {
-            self.snapshot_backlog.remove(&rank);
-        }
-        sequence <= through
-    }
-
     fn restarted(&mut self, generation: u64) -> Result<common::KvEventBatch, Status> {
         self.done = true;
         Err(Status::data_loss(format!(
@@ -2480,17 +2453,9 @@ impl Subscriber {
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
                         *next += 1;
-                        let finished = *next >= chunks.chunk_count();
-                        if finished {
-                            self.record_snapshot_backlog();
-                        }
                         return Some(self.emit(chunk));
                     }
-                    let empty = chunks.chunk_count() == 0;
                     self.snapshot = SnapshotPhase::None;
-                    if empty {
-                        self.record_snapshot_backlog();
-                    }
                 }
                 SnapshotPhase::None => {}
             }
@@ -2498,8 +2463,7 @@ impl Subscriber {
                 let Some(mut batch) = encoded.decode() else {
                     continue;
                 };
-                let in_backlog = self.take_snapshot_backlog(batch.dp_rank, batch.sequence_number);
-                if !self.refilled || in_backlog {
+                if !self.refilled {
                     batch.replayed = true;
                 }
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
@@ -2556,7 +2520,7 @@ impl Subscriber {
                         live.pass();
                         continue;
                     }
-                    let Some(mut batch) = live.claim() else {
+                    let Some(batch) = live.claim() else {
                         error!(
                             rank = ?live.rank,
                             sequence = live.sequence,
@@ -2564,9 +2528,6 @@ impl Subscriber {
                         );
                         continue;
                     };
-                    if self.take_snapshot_backlog(live.rank, live.sequence) {
-                        batch.replayed = true;
-                    }
                     self.sent.insert(live.rank, live.sequence);
                     self.prefer_live = false;
                     return Some(self.emit(batch));

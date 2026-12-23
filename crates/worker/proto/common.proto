@@ -64,10 +64,12 @@ message KvEventBatch {
   // batches onto them.
   uint64 publisher_incarnation = 9;
   // True when the sender stored this batch or sends it again (a catch-up, the
-  // batches since a snapshot's cut, or an engine replay): its timestamp is
-  // older than its send for a reason other than delivery, so a subscriber
-  // observes no lag for it. Slow-subscriber refills stay false so real
-  // delivery lag is still observed. Unset from servicers that predate it.
+  // window since a snapshot's cut that a late joiner reads, or an engine
+  // replay): its timestamp is older than its send for a reason other than
+  // delivery, so a subscriber observes no lag for it. A slow subscriber's
+  // refill stays false, so real delivery lag is still observed, and so do the
+  // batches that reach a snapshot's first subscriber through the live channel.
+  // Unset from servicers that predate it.
   bool replayed = 10;
 }
 
