@@ -1038,6 +1038,12 @@ async fn subscriber_stamped_rate_limits_and_reused_tick_sleep_fires() {
     loads.set(9, 4);
     send(4);
     let b4 = next_batch(&mut subscriber).await;
+    assert_eq!(b4.sequence_number, 4);
+    assert!(!load_only_marker(&b4));
+    assert_eq!(
+        tokio::time::Instant::now().saturating_duration_since(t0),
+        Duration::from_millis(12)
+    );
     assert_eq!(record_of(&b4).sample, 2);
     assert_eq!(record_of(&b4).running_requests, 9);
     assert_eq!(record_of(&b4).waiting_requests, 4);
