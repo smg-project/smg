@@ -1396,4 +1396,9 @@ fn registry_lists_absent_model_does_not_fill_shared_empty_generation_cell() {
         Some("model-b")
     );
     assert_eq!(lists.resolve_model_alias("llama-3"), None);
+    assert_eq!(
+        lists.model_workers("accepted-alias").map(|ws| ws.len()),
+        Some(1)
+    );
+    assert_eq!(lists.model_workers("missing").map(|ws| ws.len()), Some(0));
 }

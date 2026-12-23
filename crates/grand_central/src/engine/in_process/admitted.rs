@@ -360,8 +360,7 @@ impl<'d> Loaded<'_, 'd> {
             };
             admitted.staffed_into_pools_with(
                 &load_limits,
-                &joins,
-                (slots, false, self.object.lists.get().map(|l| &**l)),
+                (&joins, slots, false, self.object.lists.get().map(|l| &**l)),
                 loads,
                 (&self.clock, now),
                 &mut wake.2,
@@ -980,7 +979,8 @@ impl InProcess {
         let mut any_applied = false;
         let mut prior_failed: Vec<(u64, usize, u16)> = Vec::new();
         for _ in 0..3 {
-            let unlisted = admitted.unlisted_pools();
+            let (unlisted, faults) = admitted.unlisted_pools(&**lists);
+            self.note_upkeep(faults);
             if unlisted.is_empty() {
                 break;
             }

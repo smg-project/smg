@@ -2484,7 +2484,7 @@ impl KeyListing {
     }
 }
 
-fn same_token(a: &Option<Weak<()>>, b: &Option<Weak<()>>) -> bool {
+fn same_token(a: Option<&Weak<()>>, b: Option<&Weak<()>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a.ptr_eq(b),
         (None, None) => true,
@@ -2554,6 +2554,7 @@ fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<
 struct Known {
     admission: usize,
     model: Arc<str>,
+    alias_target: Option<Arc<str>>,
     load_limits: Arc<LoadLimits>,
     lists: [Vec<Listed>; POOLS],
     slots: [u16; POOLS],
@@ -2596,6 +2597,7 @@ struct Kept {
     last_cursor: LoadCursor,
     known: Vec<Known>,
     known_by_number: FxHashMap<u64, usize>,
+    alias_known: usize,
     workers: FxHashMap<Key, Held>,
     /// Keys whose senders entries the next whole pass republishes, with the widest rank span each
     /// stood for; kept across an unwind so that pass catches up.
@@ -2872,7 +2874,6 @@ fn sync_senders(
 #[derive(Clone, Copy)]
 enum Prune<'a> {
     None,
-    Pools(usize, u8),
     Many(&'a [(usize, usize, u16)]),
     All,
     Uncovered(&'a [(u64, usize, u16)]),
@@ -2883,9 +2884,6 @@ impl Prune<'_> {
         match *self {
             Self::None => 0,
             Self::All => u16::MAX,
-            Self::Pools(target, bits) => {
-                u16::from(target == at && (bits & (1 << pool)) != 0) * u16::MAX
-            }
             Self::Many(ts) => ts
                 .iter()
                 .find(|x| (x.0, x.1) == (at, pool))
@@ -2905,6 +2903,12 @@ pub(crate) type JoinList<'a> = (
 );
 
 pub(crate) type PoolJoin<'a> = (usize, JoinList<'a>);
+pub(crate) type StaffPools<'a> = (
+    &'a [Option<PoolJoin<'a>>],
+    [u16; POOLS],
+    bool,
+    Option<&'a dyn ModelLists>,
+);
 
 enum Update<'a> {
     Join(
@@ -2961,7 +2965,7 @@ fn unindex_listed(
                     && e.cut_id == entry.cut_id
                     && e.pos == pos
                     && e.list.ptr_eq(&entry.list)
-                    && same_token(&e.token, &entry.token)
+                    && same_token(e.token.as_ref(), entry.token.as_ref())
             }) {
                 v.swap_remove(at);
             }
@@ -3049,7 +3053,7 @@ fn same_listed(standing: &[Listed], covered: u16, lists: &[(OwnedPoolList, u16, 
             || e.labels != Some(*labels)
             || e.cut_id != *labels
             || !e.list.ptr_eq(&Arc::downgrade(w))
-            || !same_token(&e.token, &tok_weak)
+            || !same_token(e.token.as_ref(), tok_weak.as_ref())
             || !cut_ok
         {
             return false;
@@ -3061,7 +3065,7 @@ fn same_listed(standing: &[Listed], covered: u16, lists: &[(OwnedPoolList, u16, 
 fn push_listed(standing: &mut Vec<Listed>, entry: Listed) -> bool {
     if let Some(existing) = standing.iter_mut().find(|e| {
         e.list.ptr_eq(&entry.list)
-            && same_token(&e.token, &entry.token)
+            && same_token(e.token.as_ref(), entry.token.as_ref())
             && *e.keys == *entry.keys
             && e.slot == entry.slot
             && e.labels == entry.labels
@@ -3072,6 +3076,108 @@ fn push_listed(standing: &mut Vec<Listed>, entry: Listed) -> bool {
     }
     standing.push(entry);
     true
+}
+
+type AliasCache = FxHashMap<usize, Option<Option<Arc<str>>>>;
+type PublishedWorkersCache = FxHashMap<usize, Option<Option<FxHashSet<*const ()>>>>;
+type EnterList<'a> = (
+    &'a Workers,
+    Option<&'a Arc<()>>,
+    &'a [WorkerId],
+    Option<&'a [u32]>,
+);
+type EnterOut<'a> = (
+    &'a mut AliasCache,
+    &'a mut Vec<Arc<dyn Worker>>,
+    &'a mut bool,
+    &'a mut DeferredPayloads,
+);
+
+fn serves_canonical(worker: &Arc<dyn Worker>, model: &str) -> bool {
+    let mut has_cards = false;
+    let matched = worker.any_model(&mut |card| {
+        has_cards = true;
+        card.id == model
+    });
+    matched || (!has_cards && worker.model_id() == model)
+}
+
+fn set_alias_target(known: &mut Known, alias_known: &mut usize, target: Option<Arc<str>>) {
+    let was = known.alias_target.is_some();
+    let is = target.is_some();
+    known.alias_target = target;
+    match (was, is) {
+        (false, true) => *alias_known += 1,
+        (true, false) => *alias_known -= 1,
+        _ => {}
+    }
+}
+
+fn cached_alias(
+    at: usize,
+    model: &str,
+    lists: &dyn ModelLists,
+    cache: &mut AliasCache,
+    payloads: &mut DeferredPayloads,
+) -> Option<Option<Arc<str>>> {
+    match cache.entry(at) {
+        Entry::Occupied(e) => e.get().clone(),
+        Entry::Vacant(e) => e
+            .insert(caught(|| lists.resolve_model_alias(model), payloads))
+            .clone(),
+    }
+}
+
+fn cached_model_workers<'a>(
+    at: usize,
+    model: &str,
+    lists: &dyn ModelLists,
+    cache: &'a mut PublishedWorkersCache,
+    payloads: &mut DeferredPayloads,
+) -> Option<Option<&'a FxHashSet<*const ()>>> {
+    let slot = cache.entry(at).or_insert_with(|| {
+        caught(|| lists.model_workers(model), payloads)
+            .map(|opt| opt.map(|ws| ws.iter().map(object).collect()))
+    });
+    slot.as_ref().map(Option::as_ref)
+}
+
+fn invalidate_withdrawn_aliases(
+    kept: &mut Kept,
+    lists: &dyn ModelLists,
+    resolved: &mut AliasCache,
+    payloads: &mut DeferredPayloads,
+) {
+    if kept.alias_known == 0 {
+        return;
+    }
+    let Kept {
+        known,
+        by_key,
+        alias_known,
+        ..
+    } = kept;
+    for (at, k) in known.iter_mut().enumerate() {
+        let Some(prev) = k.alias_target.as_deref() else {
+            continue;
+        };
+        let Some(cur) = cached_alias(at, &k.model, lists, resolved, payloads) else {
+            continue;
+        };
+        if cur.as_deref() == Some(prev) {
+            continue;
+        }
+        set_alias_target(k, alias_known, None);
+        for pool in 0..POOLS {
+            if !k.lists[pool].is_empty() {
+                retain_listed(&mut k.lists[pool], by_key, at, pool, |_| false);
+            }
+            if k.slots[pool] != 0 {
+                k.refresh[pool] |= k.slots[pool];
+                k.staff_seq[pool] = k.staff_seq[pool].wrapping_add(1);
+            }
+        }
+    }
 }
 
 type Senders = table::PersistentMap<Key, Arc<[Arc<Since>]>>;
@@ -3631,6 +3737,7 @@ impl Admitted {
         kept.known.push(Known {
             admission,
             model,
+            alias_target: None,
             load_limits: Arc::clone(&load_limits),
             lists: Default::default(),
             slots: [0; POOLS],
@@ -3662,8 +3769,7 @@ impl Admitted {
         }
         self.staffed_into_pools_with(
             load_limits,
-            pools,
-            (slots, true, None),
+            (pools, slots, true, None),
             loads,
             (clock, now),
             deferred,
@@ -3674,8 +3780,7 @@ impl Admitted {
     pub(crate) fn staffed_into_pools_with(
         &self,
         load_limits: &Arc<LoadLimits>,
-        pools: &[Option<PoolJoin<'_>>],
-        (slots, opaque_cut, lists): ([u16; POOLS], bool, Option<&dyn ModelLists>),
+        (pools, slots, opaque_cut, lists): StaffPools<'_>,
         loads: Option<&Arc<LoadSnapshot>>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -3695,9 +3800,22 @@ impl Admitted {
         };
         let mut joined = 0_u8;
         let mut join_panic = None;
+        let mut resolved_aliases = AliasCache::default();
+        let mut checked_aliases = false;
         for &(pool, list) in pools.iter().flatten() {
             if !should_join(pool) {
                 continue;
+            }
+            if !checked_aliases {
+                checked_aliases = true;
+                if let Some(provider) = lists {
+                    invalidate_withdrawn_aliases(
+                        &mut kept,
+                        provider,
+                        &mut resolved_aliases,
+                        defer.sink(),
+                    );
+                }
             }
             let step = || {
                 self.join_pool(
@@ -3706,7 +3824,7 @@ impl Admitted {
                     load_limits,
                     (pool, slots[pool], opaque_cut, lists),
                     list,
-                    (workers, reopened, defer.sink()),
+                    (&mut resolved_aliases, workers, reopened, defer.sink()),
                 );
             };
             match catch_unwind(AssertUnwindSafe(step)) {
@@ -3728,7 +3846,7 @@ impl Admitted {
             let prune = if lists.is_some() {
                 Prune::None
             } else {
-                Prune::Pools(known_idx, joined)
+                Prune::All
             };
             let update = Update::Join(prune, loads, Some(&mut restate_panic));
             let woke = self.restated(
@@ -3773,13 +3891,27 @@ impl Admitted {
         load_limits: &Arc<LoadLimits>,
         (pool, slot, opaque_cut, lists): (usize, u16, bool, Option<&dyn ModelLists>),
         (workers, live, ids, cut, cut_id): JoinList<'_>,
-        (out_workers, reopened, payloads): (
-            &mut Vec<Arc<dyn Worker>>,
-            &mut bool,
-            &mut DeferredPayloads,
-        ),
+        (resolved_aliases, out_workers, reopened, payloads): EnterOut<'_>,
     ) {
         kept.known[known_idx].slots[pool] |= slot;
+        if let Some(provider) = lists {
+            let k = &kept.known[known_idx];
+            if k.model.as_ref() != UNKNOWN_MODEL_ID
+                && k.alias_target.is_none()
+                && workers
+                    .first()
+                    .is_some_and(|w| !serves_canonical(w, &k.model))
+            {
+                if let Some(Some(target)) =
+                    cached_alias(known_idx, &k.model, provider, resolved_aliases, payloads)
+                {
+                    let Kept {
+                        known, alias_known, ..
+                    } = kept;
+                    set_alias_target(&mut known[known_idx], alias_known, Some(target));
+                }
+            }
+        }
         let meta = EnterMeta {
             known: known_idx,
             pool,
@@ -3792,7 +3924,7 @@ impl Admitted {
             kept,
             (load_limits, meta, lists),
             (workers, live, ids, cut),
-            (out_workers, reopened, payloads),
+            (resolved_aliases, out_workers, reopened, payloads),
         );
         let Kept {
             known,
@@ -3823,35 +3955,53 @@ impl Admitted {
         }
     }
 
-    pub(crate) fn unlisted_pools(&self) -> Vec<UnlistedPool> {
+    pub(crate) fn unlisted_pools(&self, provider: &dyn ModelLists) -> (Vec<UnlistedPool>, u64) {
+        let mut payloads = DeferredPayloads::default();
+        let mut defer = LoadDefer::enter(&mut payloads);
         let mut out = Vec::new();
-        for k in &self.kept.lock().known {
-            for (pool, lists) in k.lists.iter().enumerate() {
-                if k.slots[pool] == 0 {
-                    continue;
-                }
-                let (mut ask, mut present) = (k.refresh[pool], 0u16);
-                for e in lists {
-                    present |= e.slot;
-                    if !e.live() || e.keys.is_empty() {
-                        ask |= e.slot;
+        {
+            let kept = self.kept.lock();
+            for k in &kept.known {
+                let alias_changed = k.alias_target.as_deref().is_some_and(|prev| {
+                    caught(|| provider.resolve_model_alias(&k.model), defer.sink())
+                        .is_some_and(|cur| cur.as_deref() != Some(prev))
+                });
+                for (pool, lists) in k.lists.iter().enumerate() {
+                    if k.slots[pool] == 0 {
+                        continue;
                     }
-                }
-                ask |= k.slots[pool] & !present;
-                if ask != 0 {
-                    let lim = Arc::clone(&k.load_limits);
-                    out.push((
-                        k.admission,
-                        Arc::clone(&k.model),
-                        lim,
-                        pool,
-                        ask,
-                        k.staff_seq[pool],
-                    ));
+                    let (mut ask, mut present) = (
+                        if alias_changed {
+                            k.slots[pool]
+                        } else {
+                            k.refresh[pool]
+                        },
+                        0u16,
+                    );
+                    for e in lists {
+                        present |= e.slot;
+                        if !e.live() || e.keys.is_empty() {
+                            ask |= e.slot;
+                        }
+                    }
+                    ask |= k.slots[pool] & !present;
+                    if ask != 0 {
+                        let lim = Arc::clone(&k.load_limits);
+                        out.push((
+                            k.admission,
+                            Arc::clone(&k.model),
+                            lim,
+                            pool,
+                            ask,
+                            k.staff_seq[pool],
+                        ));
+                    }
                 }
             }
         }
-        out
+        let faults = defer.sink().faults;
+        drop(defer);
+        (out, faults)
     }
 
     pub(crate) fn restaff_pools(
@@ -3873,6 +4023,7 @@ impl Admitted {
         let before = defer.sink().faults;
         let mut applied = Vec::new();
         let mut conflicted = false;
+        let mut resolved_aliases = AliasCache::default();
         for (lim, pool, covered, seq, lists) in batches {
             let Some(&idx) = kept.known_by_number.get(&lim.number()) else {
                 continue;
@@ -3885,12 +4036,25 @@ impl Admitted {
                 continue;
             }
             if same_listed(&kept.known[idx].lists[*pool], *covered, lists) {
-                for entry in &mut kept.known[idx].lists[*pool] {
+                let Kept {
+                    known, alias_known, ..
+                } = &mut *kept;
+                let k = &mut known[idx];
+                for entry in &mut k.lists[*pool] {
                     if entry.slot & *covered != 0 {
                         entry.confirmed = true;
                     }
                 }
-                kept.known[idx].refresh[*pool] &= !*covered;
+                k.refresh[*pool] &= !*covered;
+                if k.model.as_ref() != UNKNOWN_MODEL_ID {
+                    if !k.lists.iter().flatten().any(|e| !e.keys.is_empty()) {
+                        set_alias_target(k, alias_known, None);
+                    } else if let Some(target) =
+                        cached_alias(idx, &k.model, provider, &mut resolved_aliases, defer.sink())
+                    {
+                        set_alias_target(k, alias_known, target);
+                    }
+                }
                 continue;
             }
             let mut entered = Vec::with_capacity(lists.len());
@@ -3909,13 +4073,14 @@ impl Admitted {
                     &mut kept,
                     (lim, meta, Some(provider)),
                     one,
-                    (workers, reopened, defer.sink()),
+                    (&mut resolved_aliases, workers, reopened, defer.sink()),
                 );
                 entered.push(entry);
                 resumed_parked.extend(resumed);
             }
             let Kept {
                 known,
+                alias_known,
                 by_key,
                 parked,
                 ..
@@ -3935,11 +4100,21 @@ impl Admitted {
                 parked.remove(&pk);
             }
             k.refresh[*pool] &= !*covered;
+            if k.model.as_ref() != UNKNOWN_MODEL_ID {
+                if !k.lists.iter().flatten().any(|e| !e.keys.is_empty()) {
+                    set_alias_target(k, alias_known, None);
+                } else if let Some(target) =
+                    cached_alias(idx, &k.model, provider, &mut resolved_aliases, defer.sink())
+                {
+                    set_alias_target(k, alias_known, target);
+                }
+            }
             applied.push((idx, *pool, *covered));
         }
         if applied.is_empty() {
             return (false, conflicted, defer.sink().faults - before);
         }
+        invalidate_withdrawn_aliases(&mut kept, provider, &mut resolved_aliases, defer.sink());
         let up = Update::Join(Prune::Many(&applied), loads, None);
         let _reopened = self.restated(
             &mut kept,
@@ -3956,16 +4131,13 @@ impl Admitted {
         &self,
         kept: &mut Kept,
         (load_limits, meta, lists): (&Arc<LoadLimits>, EnterMeta, Option<&dyn ModelLists>),
-        (workers, live, ids, cut): (&Workers, Option<&Arc<()>>, &[WorkerId], Option<&[u32]>),
-        (out_workers, reopened, payloads): (
-            &mut Vec<Arc<dyn Worker>>,
-            &mut bool,
-            &mut DeferredPayloads,
-        ),
+        (workers, live, ids, cut): EnterList<'_>,
+        (resolved_aliases, out_workers, reopened, payloads): EnterOut<'_>,
     ) -> (Listed, Vec<ParkedKey>) {
         let Kept {
             known,
             known_by_number,
+            alias_known,
             workers: held,
             dirty,
             by_url,
@@ -3989,6 +4161,12 @@ impl Admitted {
         let keys: Box<[(u32, Key)]> = members.iter().map(|(key, _)| *key).collect();
         let wake = self.in_flight_wake.get();
         let mut resumed_parked = Vec::new();
+        let mut published_workers = PublishedWorkersCache::default();
+        let mut aliased_known: Vec<(usize, Arc<str>)> = Vec::new();
+        let incoming_target = known[meta.known]
+            .alias_target
+            .as_deref()
+            .unwrap_or(&known[meta.known].model);
         for ((_, key), worker) in members {
             let mut rebound = false;
             let held = match held.entry(key) {
@@ -3999,6 +4177,7 @@ impl Admitted {
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
                         let mut rejoin = FxHashSet::default();
+                        rejoin.insert((meta.known, meta.pool));
                         let mut live_at = FxHashSet::default();
                         let mut dead_eligible = FxHashSet::default();
                         let spec = &worker.metadata().spec;
@@ -4007,6 +4186,9 @@ impl Admitted {
                             for e in entries {
                                 #[cfg(test)]
                                 tests::count_rebind_probe();
+                                if (e.known, e.pool) == (meta.known, meta.pool) {
+                                    continue;
+                                }
                                 if let Some(live) = e.upgrade() {
                                     live_at.insert((e.known, e.pool));
                                     if live
@@ -4042,27 +4224,60 @@ impl Admitted {
                                 }
                                 let resolved = match lists {
                                     Some(lists) => {
-                                        let Some(alias) =
-                                            caught(|| lists.resolve_model_alias(model), payloads)
-                                        else {
+                                        let Some(alias) = cached_alias(
+                                            at,
+                                            model,
+                                            lists,
+                                            resolved_aliases,
+                                            payloads,
+                                        ) else {
                                             continue;
                                         };
                                         alias
                                     }
                                     None => None,
                                 };
-                                let target = resolved.as_deref().unwrap_or(model);
-                                let mut has_cards = false;
-                                let serves_canonical = worker.any_model(&mut |card| {
-                                    has_cards = true;
-                                    card.id == target
-                                });
-                                if serves_canonical || (!has_cards && worker.model_id() == target) {
+                                if let Some(target) = resolved {
+                                    let confirmed = target.as_ref() == incoming_target
+                                        || rejoin.iter().any(|&(k, _)| {
+                                            known[k].model.as_ref() == target.as_ref()
+                                        })
+                                        || lists.is_some_and(|lists| {
+                                            cached_model_workers(
+                                                at,
+                                                model,
+                                                lists,
+                                                &mut published_workers,
+                                                payloads,
+                                            )
+                                            .flatten()
+                                            .is_some_and(|set| set.contains(&object(worker)))
+                                        });
+                                    if confirmed {
+                                        rejoin.insert((at, m.pool));
+                                        aliased_known.push((at, target));
+                                    }
+                                    continue;
+                                }
+                                let confirmed = match lists {
+                                    Some(lists) => match cached_model_workers(
+                                        at,
+                                        model,
+                                        lists,
+                                        &mut published_workers,
+                                        payloads,
+                                    ) {
+                                        None => false,
+                                        Some(Some(set)) => set.contains(&object(worker)),
+                                        Some(None) => serves_canonical(worker, model),
+                                    },
+                                    None => serves_canonical(worker, model),
+                                };
+                                if confirmed {
                                     rejoin.insert((at, m.pool));
                                 }
                             }
                         }
-                        rejoin.insert((meta.known, meta.pool));
                         mark_dirty(dirty, key, held.ranks);
                         let idx = (&mut *by_url, &mut *expiries, &mut *unobservable);
                         let (old, woke) = rebind_held(held, worker, key, idx);
@@ -4113,6 +4328,9 @@ impl Admitted {
                     }
                 }
             }
+        }
+        for (at, target) in aliased_known {
+            set_alias_target(&mut known[at], alias_known, Some(target));
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
@@ -4382,6 +4600,7 @@ impl Admitted {
             parked,
             retry,
             share_changed,
+            alias_known: _,
         } = kept;
         let latest = latest.as_deref();
         let refresh = matches!(update, Update::Refresh);

@@ -492,8 +492,18 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// path to keep staffed load limits current across membership changes.
     fn role_lists_of(&self, _model: &str, _role: Role, _hand: &mut dyn FnMut(LentList<'_>)) {}
 
-    /// Canonical model id for an active alias, or `None` when `model` resolves to itself.
+    /// Canonical model id for an active alias, or `None` when `model` resolves to itself. The
+    /// engine calls this under its admission lock, on the request path too: do not wait here or
+    /// call back into the engine.
     fn resolve_model_alias(&self, _model: &str) -> Option<Arc<str>> {
+        None
+    }
+
+    /// Published workers currently indexed for `model` (following an active alias to its canonical
+    /// model), or `None` when the host does not expose published slices here. The engine calls
+    /// this under its admission lock, on the request path too: do not wait here or call back into
+    /// the engine.
+    fn model_workers(&self, _model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
         None
     }
 }

@@ -97,8 +97,7 @@ impl Admitted {
         let loads = loads.map(|l| Arc::new(l.clone()));
         self.staffed_into_pools_with(
             load_limits,
-            &[Some((pool, list))],
-            (slots, opaque_cut, lists),
+            (&[Some((pool, list))], slots, opaque_cut, lists),
             loads.as_ref(),
             (clock, now),
             deferred,
@@ -2922,9 +2921,27 @@ async fn unrelated_join_keeps_dropped_pool_workers_and_deadlines_until_sweep() {
     admitted.staffed(&lim_a, 0, (&list_a, &*ids_a, None), Some(&s0), &clock, t0);
     admitted.reported(&s0, &clock, t0);
 
+    #[derive(Debug)]
+    struct NoopLists;
+    impl super::ModelLists for NoopLists {}
+
     drop(list_a);
     let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    admitted.staffed(&lim_b, 0, (&empty, &[], None), None, &clock, t0);
+    let mut deferred = super::DeferredDrops::default();
+    admitted.staffed_into(
+        &lim_b,
+        (
+            0,
+            super::slot_bit(super::Phase::Single, Role::Single),
+            Some(0),
+            Some(&NoopLists),
+        ),
+        (&empty, &[], None),
+        None,
+        (&clock, t0),
+        &mut deferred,
+    );
+    drop(deferred);
     assert_eq!(
         admitted.kept.lock().workers.len(),
         workers.len(),

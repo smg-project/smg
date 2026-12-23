@@ -133,6 +133,8 @@ impl<S: NamedService> NamedService for ByCall<S> {
     const NAME: &'static str = S::NAME;
 }
 
+use smg_worker::identity::basic::Worker;
+
 #[derive(Debug)]
 pub(crate) struct ControllerLists(pub(crate) Arc<Objects<Members>>);
 
@@ -143,7 +145,7 @@ impl crate::engine::ModelLists for ControllerLists {
         role: crate::engine::Role,
         hand: &mut dyn FnMut(crate::engine::LentList<'_>),
     ) {
-        use smg_worker::{identity::basic::Worker, registry::Generation as _, UNKNOWN_MODEL_ID};
+        use smg_worker::{registry::Generation as _, UNKNOWN_MODEL_ID};
 
         use crate::engine::{LentList, ListCell};
         static EMPTY: OnceLock<Arc<[Arc<dyn Worker>]>> = OnceLock::new();
@@ -165,6 +167,11 @@ impl crate::engine::ModelLists for ControllerLists {
 
     fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
         self.0.registry().resolve_model_alias(model)
+    }
+
+    fn model_workers(&self, model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
+        use smg_worker::registry::Generation as _;
+        Some(Arc::clone(self.0.registry().generation(model).members()))
     }
 }
 

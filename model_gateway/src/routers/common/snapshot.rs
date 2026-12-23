@@ -422,6 +422,10 @@ impl ModelLists for RegistryLists {
     fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
         self.0.resolve_model_alias(model)
     }
+
+    fn model_workers(&self, model: &str) -> Option<Arc<[Arc<dyn Worker>]>> {
+        Some(Arc::clone(self.0.get_routing_snapshot(model).members()))
+    }
 }
 
 #[cfg(any(test, feature = "test-util"))]
