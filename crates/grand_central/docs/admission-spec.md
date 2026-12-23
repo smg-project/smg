@@ -14,7 +14,6 @@ The design still turns these words of [The spec](#the-spec), which stand below a
 | [Rate limits](rate-limit.md#the-spec) keep six amounts and their own `mode`. A named tenant may override any amount that its limit states; no-tenant requests and tenants past 65,536 each share one default-sized fallback budget. | Named tenants may override any of the six amounts. Requests with no tenant share one budget. |
 | The two example specs | Their filter `not-overloaded` is main's. |
 
-The target design also adds a block `refusal` and a queue's `preemptible`.
 Each queue below reads the request's [priority after its tenant's cap](policy-spec.md#tenants).
 
 ## The spec
@@ -37,6 +36,7 @@ An admission's fields:
 | `scheduler.retry_after_s` | The range a refusal's retry hint is drawn from: `min` and `max`. | 1 to 65535 seconds, `min` at or under `max`. | Required |
 | `scheduler.size` | The most tickets the scheduler holds in one host, over all its queues. | 1 to 65535. | The sum of the queues' sizes, 65535 at the most |
 | `scheduler.queues` | A request's priority picks a queue with its own size and longest wait. [A scheduler by band](admission.md#a-scheduler-by-band) lists a queue's words. | 1 to 8. | Required |
+| `scheduler.refusal` | Custom status and headers for requests refused by a full queue or queue timeout, locally and under a controller. | `status` 400 to 599; up to 64 lowercase non-reserved `headers`, 8192 bytes total; see [`refusal`](spec-field-reference.md#refusal). | Status 429 and no header |
 | `share` | The part of each worker's ceiling one host may use, where several hosts decide alone. | Above 0, at most 1, or `auto`: one part of as many as the host counts, and the whole in a host that states no count. | `auto` |
 | `rate_limits` | Each [limit](rate-limit.md#the-spec) gives each tenant a budget per minute. Set `shared: true` for one budget across the admission. | At most 4. | None |
 
@@ -65,6 +65,7 @@ It also refuses these:
 | `admissions.NAME.scheduler.queues` | No queue, or more than eight queues. |
 | `admissions.NAME.scheduler.queues[N].priority` | A priority that an earlier queue states, or no priority beside another queue. |
 | `admissions.NAME.scheduler.size` | Left out where the queues' sizes sum over 65535. |
+| `admissions.NAME.rate_limits[N].refusal`, `admissions.NAME.scheduler.refusal` | A `refusal` block in an active admission on a host that does not declare `answering_refusal_blocks`. A rate limit's block is named before the scheduler's. |
 | The six words of the old layout | Each where it is written, in a text that names its new place: [the field reference](spec-field-reference.md#the-six-words-of-the-old-layout) lists them, and a seventh of a `has-room` rule. |
 | `admissions.NAME` | An admission that is on with no load limit and no rate limit. |
 | `admissions.NAME.rate_limits` | A fifth limit, and a limit of an admission that is on in a build that counts none: one without the `in-process` feature. |

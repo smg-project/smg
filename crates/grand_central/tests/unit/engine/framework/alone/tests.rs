@@ -1,5 +1,5 @@
 use super::{
-    super::{DecisionScope, Picker, Scorer, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
+    super::{DecisionScope, Picker, Scorer, SentOf, TieBand, WeightedScorer, PICKS_BY_NO_SCORE},
     *,
 };
 use crate::{
@@ -1258,10 +1258,10 @@ fn a_name_is_read_only_where_the_builder_says_whose_the_stages_are() {
     assert_eq!(engine.place_for(MODEL, Phase::Single), named);
 
     // A send counter prevents skipping the profile's scorers even if their names match.
-    engine.leave_unasked(&[Some(0)]);
+    engine.leave_unasked(&[SentOf::Credit(0, false)]);
     assert_eq!(engine.place_for(MODEL, Phase::Single), named);
 
-    engine.leave_unasked(&[None]);
+    engine.leave_unasked(&[SentOf::None(false)]);
     let place = engine.place_for(MODEL, Phase::Single);
     assert!(matches!(place, Place::Alone(_)), "{place:?}");
 }
@@ -1424,7 +1424,7 @@ fn a_scorer_of_the_listed_name_that_says_one_word_more_stays_asked() {
         profile.scorers = vec![WeightedScorer::of(Box::new(Says(word)), 1.0)];
         let binding = Binding::of("*".to_owned(), 0);
         let mut engine = Engine::new(vec![profile], vec![binding], 1, Needs::default());
-        engine.leave_unasked(&[None]);
+        engine.leave_unasked(&[SentOf::None(false)]);
         let place = engine.place_for(MODEL, Phase::Single);
         assert!(!matches!(place, Place::Alone(_)), "{word}: {place:?}");
     }

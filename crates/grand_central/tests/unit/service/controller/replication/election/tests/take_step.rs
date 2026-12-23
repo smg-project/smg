@@ -117,9 +117,24 @@ fn one_step(store: &Arc<MemoryStore>, elector: &mut Elector) -> ElectionObservat
     let (stop, words) = mpsc::channel();
     stop.send(Word::Stop).expect("stop after one step");
     let failed = StepFailures::default();
-    let seen = run_loop(elector, store, &standing, &words, &failed);
+    let seen = run_loop(elector, store, None, &standing, &words, &failed);
     assert_eq!(*standing.borrow(), seen, "each step publishes its read");
     seen
+}
+
+#[test]
+fn run_loop_records_the_acquired_take_in_the_log() {
+    let (store, log, _) = journaled_from(&LeasePlace::File(PathBuf::new()), 0);
+    let (_lease, mut elector) = candidate_after_release(1, unhurried());
+    let (standing, _) = watch::channel(ElectionObservation::default());
+    let (stop, words) = mpsc::channel();
+    stop.send(Word::Stop).expect("stop after one step");
+    let failed = StepFailures::default();
+    let _ = run_loop(&mut elector, &store, Some(&log), &standing, &words, &failed);
+    let expected = elector.observed().expect("acquired record").take();
+    let (place, recorded) = log.place_with_take();
+    assert_eq!(place.term, 2);
+    assert_eq!(recorded, Some(expected));
 }
 
 async fn retake(store: &Arc<MemoryStore>, candidate: Elector) {

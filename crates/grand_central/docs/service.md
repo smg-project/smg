@@ -1252,6 +1252,8 @@ The controller also records it on the served worker's circuit breaker, under a l
   The stream stays open and silent.
   Its watcher keeps the list it holds.
 
+- A position under a term reused by a restore from another take, an unverified restore or a rollback counts as another run's too.
+
 - A watch that resumes from a position that leader's own log passed and no longer holds follows this run.
   It gets `SnapshotRequired` at once, as ever, and turns nothing: the leader goes on deciding.
 
@@ -1292,7 +1294,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A standby that is not synced answers `UNAVAILABLE` and names the leader it knows.
 
 - A watch that resumes from a position its standby has not applied yet is held until the standby applies it.
-  A position that standby's log cannot reach gets `SnapshotRequired`.
+  Under a term reused by a restore from another take, an unverified restore or a rollback, it gets `SnapshotRequired` instead.
+  A position that standby's log cannot reach also gets `SnapshotRequired`.
 
 - A watch held so ends with `SnapshotRequired` when its standby takes the lead: a leader holds no position past its own head.
   A standby that takes the lead over no row holds the watch on, as the leader of an unproven list.
@@ -1300,7 +1303,8 @@ The controller also records it on the served worker's circuit breaker, under a l
 - A watch that finds its standby out of sync ends with `UNAVAILABLE` and the known leader.
   The watcher can resume from its position at any synced replica.
 
-- If the standby has already restored and caught up, a watch whose position the log lost gets `SnapshotRequired`.
+- A watch open across any restore gets `SnapshotRequired` at its next read of the log, even at a place the new history holds.
+  If the standby has already restored and caught up, a watch whose position the log lost also gets `SnapshotRequired`.
 
 - A change of leader ends a watch on a standby, and that standby's own take can end it too.
   A watch that finds its replica leading first stands under the new term, and ends with `ABORTED` as a leader's does.
