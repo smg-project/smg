@@ -4876,4 +4876,5 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
     assert_eq!(scores(&index, &chain), expected_scores);
 }
 
+mod arena_and_slab_invariants;
 mod internal_invariants;

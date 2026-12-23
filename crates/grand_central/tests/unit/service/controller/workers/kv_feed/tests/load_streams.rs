@@ -190,7 +190,7 @@ async fn held_by_another() -> (tempfile::TempDir, Config, Running) {
         .expect("the lease's directory stands");
     let (standing, mut stood) = watch::channel(ElectionObservation::default());
     let deadline = Instant::now() + WHOLE;
-    let held = election::start(other, Arc::new(MemoryStore::new()), standing)
+    let held = election::start(other, Arc::new(MemoryStore::new()), None, standing)
         .expect("the election's thread starts");
 
     let taken = stood.wait_for(|seen| seen.holder == holder);

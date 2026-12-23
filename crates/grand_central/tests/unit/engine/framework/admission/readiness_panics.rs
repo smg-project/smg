@@ -3461,8 +3461,8 @@ async fn clearing_share_isolated_live_overload_during_restate_does_not_deadlock(
         drop(guard_b);
     }
 
-    // Also verify directly that clearing a live overload mark on a SHARE_ISOLATED worker
-    // suppresses shared wake publication (`takes_owed` stays false).
+    // Also verify directly that clearing a live overload mark on a SHARE_ISOLATED worker of a
+    // sized pool publishes neither a shared wake nor a sizing wake (`takes_owed` stays false).
     let panic_flag = Arc::new(AtomicBool::new(false));
     let isolated_worker = panicking_readiness(
         ready_worker("http://if-no-wake:8000", MODEL),
@@ -3478,7 +3478,7 @@ async fn clearing_share_isolated_live_overload_during_restate_does_not_deadlock(
         Hold {
             enforce: true,
             share: Hold::FOLLOWS,
-            ..COUNT_ONLY
+            ..super::measure::sizing(COUNT_ONLY)
         },
         [0],
     );

@@ -8,10 +8,27 @@ use crate::{
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SentOf {
+    None(bool),
+    Credit(usize, bool),
+}
+
+const _: () = assert!(size_of::<SentOf>() == size_of::<Option<usize>>());
+
+impl SentOf {
+    pub(super) const fn credit(self) -> Option<usize> {
+        match self {
+            Self::Credit(at, _) => Some(at),
+            Self::None(_) => None,
+        }
+    }
+}
+
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
     sent_credits: Vec<Arc<DispatchCredit>>,
-    sent_of: Vec<Option<usize>>,
+    sent_of: Vec<SentOf>,
     #[cfg(feature = "in-process")]
     stage_table: u64,
 }
@@ -50,7 +67,7 @@ impl EngineBuilder {
         self.profiles.len()
     }
 
-    pub(crate) fn push(&mut self, profile: Profile, asked: Option<Arc<DispatchCredit>>) {
+    pub(crate) fn push(&mut self, p: Profile, asked: Option<Arc<DispatchCredit>>, sizes: bool) {
         let read = asked.map(|asked| {
             let listed = |count: &Arc<DispatchCredit>| Arc::ptr_eq(count, &asked);
             match self.sent_credits.iter().position(listed) {
@@ -61,8 +78,9 @@ impl EngineBuilder {
                 }
             }
         });
-        self.sent_of.push(read);
-        self.profiles.push(profile);
+        self.sent_of
+            .push(read.map_or(SentOf::None(sizes), |a| SentOf::Credit(a, sizes)));
+        self.profiles.push(p);
     }
 }
 
@@ -79,7 +97,26 @@ impl Engine {
         generation: u64,
         needs: Needs,
     ) -> Self {
+        use crate::tracking::lease::EventSet;
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
+        for (named, &sent) in engine.named_by.iter_mut().zip(&build.sent_of) {
+            named.sizes_sends = matches!(sent, SentOf::None(true) | SentOf::Credit(_, true));
+        }
+        if engine.stages_hear.intersects(EventSet::LEASE) {
+            let mut ids = Vec::new();
+            for p in &engine.profiles {
+                p.sized_plugins(&mut |id| {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                });
+            }
+            for (p, n) in engine.profiles.iter().zip(&mut engine.named_by) {
+                for f in p.filters.iter().filter(|_| !ids.is_empty()) {
+                    f.plugins_of(&mut |id, s| n.sizes_sends |= s && ids.contains(&id));
+                }
+            }
+        }
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();
