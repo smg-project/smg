@@ -12,6 +12,7 @@ use smg_worker::{identity::basic::Worker, runtime::RoutingState};
 
 use super::{
     call::{Call, ASKED_AGAIN},
+    clock_now,
     request::{
         matched_of, plain_of, shown, ByKeptName, PlaceRequest, Retried, ShownRead, Ticket,
         WorkerRule,
@@ -522,7 +523,7 @@ impl<'r, 'a> Made<'r, 'a> {
             let mut facts = matched_of(self.request);
             facts.priority = self.request.stated_band(spec);
             hashes.write_to(&mut facts);
-            facts.now_micros = clock.micros(Instant::now());
+            facts.now_micros = clock.micros(clock_now());
             super::overlap::deepest_held(
                 &self.engine.affinity,
                 members.affinity(),

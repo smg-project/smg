@@ -15,6 +15,7 @@ use smg_worker::load::state::LoadSnapshot;
 #[cfg(feature = "follower")]
 use super::overlap::ToldBlockSizes;
 use super::{
+    clock_now,
     document::InForce,
     hold,
     made::{first_ask, Made},
@@ -54,7 +55,7 @@ pub(super) fn encoders_asked(own: Loaded<'_, '_>, members: &PoolMembers, model: 
     let newest = own.loads.newest_if(own.document.reads_loads);
     let read = super::task::LoadsRead::Kept(newest);
     let place = (model, Phase::Prefill);
-    encoders_asked_over(own, members, place, read.snapshot(), Instant::now());
+    encoders_asked_over(own, members, place, read.snapshot(), clock_now());
 }
 
 #[cold]
@@ -1087,14 +1088,14 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     fn woken(&self, document: &InForce) {
-        let now = tokio::time::Instant::now().into_std();
+        let now = clock_now();
         pair::keeping_turns(document.spec.engine(), || self.tickets.woken(document, now));
     }
 
     #[cold]
     #[inline(never)]
     pub(super) fn wake_one(&self, document: &InForce, room: &Arc<LoadLimits>, model: &str) {
-        let now = tokio::time::Instant::now().into_std();
+        let now = clock_now();
         let wake = || self.tickets.wake_one((room, model), document, now);
         pair::keeping_turns(document.spec.engine(), wake);
     }

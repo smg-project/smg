@@ -2083,3 +2083,345 @@ async fn paused_clock_guard_keeping_end_credits_after_unstamped_test_feed_publis
     );
     task2.abort();
 }
+
+#[tokio::test]
+async fn manual_host_repeated_stale_pick_does_not_drop_direct_guard_credit() {
+    use std::time::Duration;
+
+    use smg_worker::test_support::WorkerMonitor;
+
+    use super::{IncrementalSink, WaitingSample};
+    use crate::{engine::in_process::task::tests::asks, store::GatewayId, tracking::DecisionGuard};
+
+    let a_old = ready_worker("http://ended-manual-repeat-a:8000", MODEL);
+    let a_new = ready_worker("http://ended-manual-repeat-a:8000", MODEL);
+    let b = ready_worker("http://ended-manual-repeat-b:8000", MODEL);
+    let id = worker_id(a_new.as_ref());
+    assert_eq!(id, worker_id(a_old.as_ref()));
+
+    let old_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_old), Arc::clone(&b)]));
+    let new_list = PublishedList::new(Arc::from(vec![Arc::clone(&a_new), Arc::clone(&b)]));
+
+    // Registry feeds source-bound reports through WorkerMonitor; engine remains a manual host.
+    let registry = Arc::new(WorkerRegistry::new());
+    let a_object = registry.register(Arc::clone(&a_old)).expect("reg a_old");
+    registry.register(Arc::clone(&b)).expect("reg b");
+    let monitor = Arc::new(WorkerMonitor::with_sink(
+        Arc::clone(&registry),
+        Arc::new(IncrementalSink),
+        60,
+        false,
+        false,
+    ));
+
+    let engine: &'static InProcess =
+        Box::leak(Box::new(InProcess::new(least_load_doc(1, None, 1))));
+    engine.joined(a_old.url());
+    engine.joined(b.url());
+    engine.set_loads(monitor.subscribe());
+    let task = run_static(engine).await;
+
+    let margin = Duration::from_millis(20);
+    let t0 = Instant::now() + margin;
+    monitor.apply_pushed_load(&a_old, 0, &WaitingSample(0), t0);
+    monitor.apply_pushed_load(&b, 0, &WaitingSample(10_000), t0);
+    monitor.flush_pushed_for_test();
+    settle().await;
+
+    engine.forget(a_old.url());
+    engine.joined(a_new.url());
+    assert!(registry.replace(&a_object, Arc::clone(&a_new)));
+
+    let t_rep = Instant::now() + margin;
+    monitor.apply_pushed_load(&a_new, 0, &WaitingSample(0), t_rep);
+    monitor.apply_pushed_load(&b, 0, &WaitingSample(10_000), t_rep);
+    monitor.flush_pushed_for_test();
+    settle().await;
+
+    let only_a = [worker_id(b.as_ref())];
+
+    let mut old_maker1 = asks(21, &old_list, None);
+    old_maker1.request.facts.tried = &only_a;
+    let p1_at = wait_next_micro(engine, engine.clock.micros(Instant::now()));
+    let mut warm_old = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &old_maker1, p1_at)
+        .expect("first stale pick");
+    assert_eq!(warm_old.take(0).expect("picked a_old").id, id);
+    drop(warm_old);
+
+    let mut new_maker = asks(22, &new_list, None);
+    new_maker.request.facts.tried = &only_a;
+    let d_at = wait_next_micro(engine, engine.clock.micros(p1_at));
+    let mut guard_a = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &new_maker, d_at)
+        .expect("replacement direct guard");
+    let picked_a = guard_a.take(0).expect("picked a_new");
+    assert_eq!(picked_a.id, id);
+    guard_a.dispatched(d_at);
+
+    let mut old_maker2 = asks(23, &old_list, None);
+    old_maker2.request.facts.tried = &only_a;
+    let s_at = wait_next_micro(engine, engine.clock.micros(d_at));
+    let mut stale_again = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &old_maker2, s_at)
+        .expect("second stale pick");
+    assert_eq!(stale_again.take(0).expect("picked a_old again").id, id);
+    drop(stale_again);
+    assert!(
+        Arc::ptr_eq(
+            &engine.members.object_of(id).expect("displaced to a_old"),
+            &a_old
+        ),
+        "second stale pick overwrites shared manual-host binding to a_old"
+    );
+
+    task.abort();
+    let t1 = wait_next_micro(engine, engine.clock.micros(s_at)) + margin;
+    monitor.apply_pushed_load(&a_new, 0, &WaitingSample(256), t1);
+    monitor.flush_pushed_for_test();
+    let snap = monitor.load_snapshot();
+    let (pub_a, pub_a_at, _) = snap
+        .scored_coverage_for(a_new.as_ref())
+        .expect("a_new source-bound coverage");
+    let t2 = wait_next_micro(engine, engine.clock.micros(pub_a_at));
+    guard_a.completed(
+        &Outcome {
+            served: picked_a.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        t2,
+    );
+    drop(guard_a);
+
+    let (credit_map, delay) = engine
+        .standing_spec()
+        .engine()
+        .counting_ended()
+        .next()
+        .expect("least_load counts ended");
+    let done = credit_map
+        .credits()
+        .tally
+        .load()
+        .get(&(id, 0))
+        .map_or(0, |row| row.release_counting(0, pub_a, delay));
+    assert_eq!(
+        done, 1,
+        "direct guard dispatched to a_new must credit source-bound report after repeated stale pick"
+    );
+
+    // Converse: a direct guard dispatched to a_old must not credit a_new's source-bound report.
+    let mut old_maker3 = asks(24, &old_list, None);
+    old_maker3.request.facts.tried = &only_a;
+    let d_old = wait_next_micro(engine, engine.clock.micros(t2));
+    let mut guard_old = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &old_maker3, d_old)
+        .expect("stale direct guard");
+    let picked_old = guard_old.take(0).expect("picked a_old");
+    guard_old.dispatched(d_old);
+
+    let mut new_maker2 = asks(25, &new_list, None);
+    new_maker2.request.facts.tried = &only_a;
+    let heal_at = wait_next_micro(engine, engine.clock.micros(d_old));
+    let mut heal = DecisionGuard::decide_under(engine, GatewayId::LOCAL, &new_maker2, heal_at)
+        .expect("heal binding to a_new");
+    assert_eq!(heal.take(0).expect("picked a_new").id, id);
+    drop(heal);
+    assert!(Arc::ptr_eq(
+        &engine.members.object_of(id).expect("healed to a_new"),
+        &a_new
+    ));
+
+    let t3 = wait_next_micro(engine, engine.clock.micros(heal_at)) + margin;
+    monitor.apply_pushed_load(&a_new, 0, &WaitingSample(512), t3);
+    monitor.flush_pushed_for_test();
+    let snap2 = monitor.load_snapshot();
+    let (pub_a2, pub_a2_at, _) = snap2
+        .scored_coverage_for(a_new.as_ref())
+        .expect("second a_new source-bound coverage");
+    let t4 = wait_next_micro(engine, engine.clock.micros(pub_a2_at));
+    guard_old.completed(
+        &Outcome {
+            served: picked_old.id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+        t4,
+    );
+    drop(guard_old);
+    let done_old = credit_map
+        .credits()
+        .tally
+        .load()
+        .get(&(id, 0))
+        .map_or(0, |row| row.release_counting(0, pub_a2, delay));
+    assert_eq!(
+        done_old, 0,
+        "direct guard dispatched to a_old must not credit a_new's source-bound report"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_clock_completion_reopens_sent_requests_capacity_after_joined() {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use crate::{
+        engine::Unplaced, stages::registry::StageRegistry, tracking::lease::ReleaseReason,
+    };
+
+    let mut doc = PolicySpec::preset("least_load").expect("least_load preset");
+    doc.generation = 1;
+    let admission = serde_json::from_value(json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }]
+        }
+    }))
+    .expect("admission");
+    doc.admissions.insert("one".to_owned(), admission);
+    doc.bindings[0].admission = Some("one".to_owned());
+    let catalog = StageRegistry::builtin().holding_requests();
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid admitted spec");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+    let a = ready_worker("http://ended-paused-limit-a:8000", MODEL);
+    let list = PublishedList::new(Arc::from(vec![Arc::clone(&a)]));
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    engine.joined(a.url());
+    tokio::time::advance(Duration::from_secs(1)).await;
+
+    let req = || {
+        let mut r = PlaceRequest::of(MODEL, WorkerLists::Single(list.lent()));
+        r.priority = -100;
+        r
+    };
+    let mut first = engine.place(&req()).expect("first request admitted");
+    first.sent(Side::Single);
+    let Err(Unplaced::Held(ticket)) = engine.place(&req()) else {
+        panic!("sent.requests limit of 1 must hold a second concurrent request");
+    };
+    engine.give_up(ticket, ReleaseReason::Abandoned);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    first.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(first);
+
+    let second = engine.place(&req());
+    assert!(
+        second.is_ok(),
+        "paused-clock completion must reopen sent.requests capacity without another report, got {second:?}"
+    );
+    let mut second = second.expect("second admitted");
+    second.sent(Side::Single);
+    second.ended(Side::Single, Outcome::reported(200, TransportClass::Ok));
+    drop(second);
+}
+
+#[test]
+fn alternating_manual_host_lists_above_slot_63_reset_remembered_words_in_o1() {
+    use crate::{
+        engine::in_process::{task::tests::asks, RememberedSlots},
+        store::GatewayId,
+        tracking::DecisionGuard,
+    };
+
+    const TARGET_SLOT: usize = 65;
+    const LIST_LEN: usize = 70;
+
+    let a_old = ready_worker("http://ended-alt-slot65-a:8000", MODEL);
+    let a_new = ready_worker("http://ended-alt-slot65-a:8000", MODEL);
+    let id = worker_id(a_new.as_ref());
+    let build_list = |slot65: &Arc<dyn Worker>, prefix: &str| {
+        let workers: Vec<Arc<dyn Worker>> = (0..LIST_LEN)
+            .map(|i| {
+                if i == TARGET_SLOT {
+                    Arc::clone(slot65)
+                } else {
+                    let w = ready_worker(&format!("http://{prefix}-{i}:8000"), MODEL);
+                    w.set_status(WorkerStatus::NotReady);
+                    w
+                }
+            })
+            .collect();
+        PublishedList::new(Arc::from(workers))
+    };
+    let old_list = build_list(&a_old, "ended-alt-old");
+    let new_list = build_list(&a_new, "ended-alt-new");
+    let engine = InProcess::new(least_load_doc(1, None, 1));
+    engine.joined(a_old.url());
+
+    let pick_slot = |list: &PublishedList, seed: u64| {
+        let maker = asks(seed, list, None);
+        let now = Instant::now();
+        let mut guard = DecisionGuard::decide_under(&engine, GatewayId::LOCAL, &maker, now)
+            .expect("decision picks slot 65");
+        let picked = guard.take(0).expect("target");
+        assert_eq!((picked.position as usize, picked.id), (TARGET_SLOT, id));
+        drop(guard);
+    };
+
+    // Verify per-switch invalidation work is O(1) independent of bitmap length past slot 63.
+    const SMALL_LEN: usize = 128;
+    const LARGE_LEN: usize = 64 * 8_192;
+    const SWITCHES: u64 = 4_000;
+
+    let small = RememberedSlots::default();
+    let large = RememberedSlots::default();
+    small.mark(1, TARGET_SLOT, SMALL_LEN);
+    large.mark(1, TARGET_SLOT, LARGE_LEN);
+    large.mark(1, 128, LARGE_LEN);
+    assert!(large.contains(1, 128));
+
+    let t_small = Instant::now();
+    for epoch in 2..2 + SWITCHES {
+        small.mark(epoch, TARGET_SLOT, SMALL_LEN);
+    }
+    let small_ns = t_small.elapsed().as_nanos();
+
+    let t_large = Instant::now();
+    for epoch in 2..2 + SWITCHES {
+        large.mark(epoch, TARGET_SLOT, LARGE_LEN);
+    }
+    let large_ns = t_large.elapsed().as_nanos();
+
+    assert!(large.contains(1 + SWITCHES, TARGET_SLOT));
+    assert!(
+        !large.contains(1 + SWITCHES, 128),
+        "stale words must not read true after epoch advances"
+    );
+    assert!(
+        large_ns <= small_ns.saturating_mul(20).max(5_000_000),
+        "RememberedSlots invalidation must be O(1) per switch, not O(len/64): small={small_ns}ns large={large_ns}ns"
+    );
+
+    pick_slot(&old_list, 1);
+    pick_slot(&new_list, 2);
+    for round in 0..20u64 {
+        let (active, other) = if round % 2 == 0 {
+            (&old_list, &new_list)
+        } else {
+            (&new_list, &old_list)
+        };
+        let before = engine.members.epoch();
+        pick_slot(active, 10 + round);
+        let after = engine.members.epoch();
+        assert!(after > before, "alternating manual-host picks bump epoch");
+        let active_slots = &active
+            .lent()
+            .cell
+            .first_under(engine.document.load().applied)
+            .expect("cached active")
+            .remembered;
+        let other_slots = &other
+            .lent()
+            .cell
+            .first_under(engine.document.load().applied)
+            .expect("cached other")
+            .remembered;
+        assert!(active_slots.contains(after, TARGET_SLOT));
+        assert!(!active_slots.contains(after, 0));
+        assert!(!other_slots.contains(after, TARGET_SLOT));
+    }
+}

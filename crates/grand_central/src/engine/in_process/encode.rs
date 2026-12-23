@@ -693,7 +693,7 @@ impl InProcess {
         let mut clock = Some(clock);
         #[cfg(test)]
         let clock: &mut dyn FnMut() -> Instant =
-            &mut || clock.take().map_or_else(Instant::now, |reads| reads());
+            &mut || clock.take().map_or_else(super::clock_now, |reads| reads());
         let mut whole = None;
         let document = self.in_force();
         let decided = self
@@ -846,6 +846,8 @@ impl Loaded<'_, '_> {
             );
             if let Some(made) = late {
                 made.note_shed_over(&answer.decision, super::pair::shed_over);
+            } else {
+                self.remember_decode(lists.pair.decode, answer);
             }
             // A host's own maker's shed is counted here; the engine's own call counts its answer at
             // its door.

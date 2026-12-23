@@ -36,6 +36,7 @@ use self::{
 use super::ByHost;
 use super::{
     call::{Call, Named, ASKED_AGAIN},
+    clock_now,
     document::SingleFirst,
     encode::{splits, EncodeLists},
     made::{leads_a_prompt, ready, Made, Sent, Stated},
@@ -380,7 +381,7 @@ fn decide_pass(
     whole: &mut Option<(DecideOutcome, bool)>,
 ) -> Result<Option<AlonePick>, DecisionRefused> {
     let clock = || {
-        let now = Instant::now();
+        let now = clock_now();
         dated.set(Some(now));
         now
     };
@@ -654,7 +655,7 @@ fn raise(
     decided: Result<(Option<AlonePick>, Option<Instant>), DecisionRefused>,
 ) -> ! {
     if let (Some((outcome, later)), Ok((_, dated))) = (whole, decided) {
-        give_up(engine, &outcome, later, dated.unwrap_or_else(Instant::now));
+        give_up(engine, &outcome, later, dated.unwrap_or_else(clock_now));
     }
     resume_unwind(panic)
 }
@@ -721,7 +722,7 @@ fn charged_then(
         return None;
     }
     let (facts, size) = (matched_of(request), request.body_tokens);
-    let now = Instant::now();
+    let now = clock_now();
     let refused = super::admitted::charge(engine, &facts, size, FIRST, Some(made), None, now);
     if let Some(refused) = refused {
         super::single::unleased(refused, false, whole);

@@ -41,7 +41,7 @@ impl InProcess {
         // The load limits of an admission that is on read the snapshot first, under the task's
         // catch: each worker's new report restates its part ([`Self::admitted_loads`]).
         if engine.admitted().is_some() {
-            let now = tokio::time::Instant::now().into_std();
+            let now = super::clock_now();
             let _restated = self.held(|| self.admitted_loads(newest, now));
         }
         let (keeps, counts) = (engine.keeps_loads(), document.counts_ended);
@@ -187,6 +187,7 @@ impl InProcess {
         &self,
         doc: &InForce,
         worker: Option<&dyn Worker>,
+        fallback: bool,
         h: &HeldDecision<'_>,
         o: &Outcome,
         t: (u64, Instant),
@@ -203,14 +204,14 @@ impl InProcess {
         if (o.served == WorkerId(0) || o.served == rank.0)
             && lease_events::stages_hear(h.decision, side)
         {
-            self.record_ended_under(doc, worker, (rank, t.0, self.clock.micros(t.1)));
+            self.record_ended_under(doc, worker, fallback, (rank, t.0, self.clock.micros(t.1)));
         }
     }
 
     #[cold]
     pub(crate) fn record_ended(&self, w: Option<&dyn Worker>, end: RankEnd) {
         let doc = self.in_force();
-        self.record_ended_under(&doc, w, end);
+        self.record_ended_under(&doc, w, true, end);
     }
 
     #[cold]
@@ -218,14 +219,14 @@ impl InProcess {
         &self,
         doc: &InForce,
         w: Option<&dyn Worker>,
+        fallback: bool,
         (rank, sent, ended): RankEnd,
     ) {
         if !doc.counts_ended {
             return;
         }
         self.word_caught(|| {
-            let owned = w
-                .is_none()
+            let owned = (w.is_none() && fallback)
                 .then(|| self.members.object_of(rank.0))
                 .flatten();
             let worker = w.or(owned.as_deref());

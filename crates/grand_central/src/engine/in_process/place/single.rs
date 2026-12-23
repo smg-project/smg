@@ -17,6 +17,7 @@ use crate::{
         framework::{AloneAsks, HeldAhead, DRAW_FROM},
         in_process::{
             call::{Call, ASKED_AGAIN},
+            clock_now,
             lists::LentList,
             made::{ready, Made},
             request::{
@@ -89,7 +90,7 @@ fn placed_owing<'a, const RULE: bool, const ASK: bool>(
     if ASK && engine.document.first_ask.sends_serve_load_limits && !members.listed(engine) {
         return Ok(placement);
     }
-    let now = dated.unwrap_or_else(Instant::now);
+    let now = dated.unwrap_or_else(clock_now);
     let rank = (id, worker_rank(worker.as_ref()));
     placement.encoders = owing(engine, request, now, None, rank);
     Ok(placement)
@@ -416,7 +417,7 @@ pub(super) fn charged_ahead(
         };
         if !request.asked_again {
             let facts = matched_of(request);
-            let now = Instant::now();
+            let now = clock_now();
             let refused = super::super::admitted::charge_unmade(engine, &facts, request, now);
             if let Some(refused) = refused {
                 names_refusal(engine, request, &facts, &refused);
@@ -464,7 +465,7 @@ fn charge_ahead_of_draw(
     };
     facts.budget_micros = super::super::budget::shown(request.budget_micros);
     facts.seed = fresh_seed();
-    let now = Instant::now();
+    let now = clock_now();
     if !request.asked_again {
         let refused = super::super::admitted::charge_unmade(engine, facts, request, now);
         if let Some(refused) = refused {
@@ -520,7 +521,7 @@ fn drawn_unruled<'a>(
         let mut kept_headers = None;
         let mut facts;
         let profile = if let Some((profile, _)) = word {
-            now = Instant::now();
+            now = clock_now();
             facts = RequestFacts {
                 model: request.model,
                 phase: plain.phase,
@@ -543,7 +544,7 @@ fn drawn_unruled<'a>(
             };
             facts.budget_micros = super::super::budget::shown(request.budget_micros);
             facts.seed = fresh_seed();
-            now = Instant::now();
+            now = clock_now();
             profile
         } else if engine.document.first_ask.draws_charged {
             // A decision behind the draw stands behind the charge, so the request is charged once.
@@ -625,7 +626,7 @@ fn drawn_under_rule<'a>(
         if !spec.engine().held_by_rows(profile) {
             return Ok(None);
         }
-        let now = Instant::now();
+        let now = clock_now();
         let mut facts = RequestFacts {
             model: request.model,
             phase: plain.phase,
@@ -855,7 +856,7 @@ where
                 return Err(Unplaced::Refused(DecisionRefused::Faulted));
             };
             let (key, sent) = (made.key(), made.sent.get());
-            let now = dated.unwrap_or_else(Instant::now);
+            let now = dated.unwrap_or_else(clock_now);
             // Of the maker only `made.dated` is read: the call lends its misses to the walk.
             let owes = |rank| {
                 if engine.document.first_ask.owes_sends_unadmitted {

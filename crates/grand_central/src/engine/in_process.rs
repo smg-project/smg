@@ -89,7 +89,7 @@ use super::{
     decision::{LiftedVeto, Target},
     decision_engine::{
         AlonePick, DecideOutcome, Decided, Decides, DecisionEngine, DecisionRefused, HeldDecision,
-        Plain, Request, RequestMaker,
+        Leased, Plain, Request, RequestMaker,
     },
     explain::shadow::Shadowed,
     framework::{
@@ -115,7 +115,9 @@ use crate::{
     stages::pickers::draw_alone_by,
     store::GatewayId,
     tracking::{
-        lease::{EventKind, LeaseId, Membership, Outcome, Said, Side, TransportClass},
+        lease::{
+            EventKind, LeaseId, Membership, Outcome, Said, Side, TransportClass, DISPATCH_TTL,
+        },
         placement::Followed,
         rank_credit::RankSend,
     },
@@ -313,58 +315,77 @@ pub(crate) struct PoolMembers {
 }
 
 #[derive(Debug, Default)]
-struct RememberedSlots {
+struct RememberedWord {
     epoch: AtomicU64,
-    first: AtomicU64,
-    rest: OnceLock<Box<[AtomicU64]>>,
+    bits: AtomicU64,
+}
+
+impl RememberedWord {
+    #[inline(always)]
+    fn contains(&self, epoch: u64, bit: u64) -> bool {
+        if epoch == 0 || self.epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
+        if (self.bits.load(Ordering::Acquire) & bit) == 0 {
+            return false;
+        }
+        self.epoch.load(Ordering::Relaxed) == epoch
+    }
+
+    fn mark_locked(&self, epoch: u64, bit: u64) {
+        let cur = self.epoch.load(Ordering::Relaxed);
+        if epoch < cur {
+            return;
+        }
+        if epoch > cur {
+            self.epoch.store(0, Ordering::Relaxed);
+            self.bits.store(bit, Ordering::Release);
+            self.epoch.store(epoch, Ordering::Release);
+        } else {
+            self.bits.fetch_or(bit, Ordering::Release);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RememberedSlots {
+    first: RememberedWord,
+    rest: OnceLock<Box<[RememberedWord]>>,
     lock: Mutex<()>,
 }
 
 impl RememberedSlots {
     #[inline(always)]
     fn contains(&self, epoch: u64, pos: usize) -> bool {
-        if self.epoch.load(Ordering::Acquire) != epoch {
-            return false;
-        }
         if pos < 64 {
-            return (self.first.load(Ordering::Acquire) & (1u64 << pos)) != 0;
+            return self.first.contains(epoch, 1u64 << pos);
         }
         let Some(rest) = self.rest.get() else {
             return false;
         };
         rest.get((pos - 64) >> 6)
-            .is_some_and(|word| (word.load(Ordering::Acquire) & (1u64 << (pos & 63))) != 0)
+            .is_some_and(|word| word.contains(epoch, 1u64 << (pos & 63)))
     }
 
     fn mark(&self, epoch: u64, pos: usize, len: usize) {
-        let _held = self.lock.lock();
-        let cur = self.epoch.load(Ordering::Relaxed);
-        if epoch < cur {
+        if epoch == 0 {
             return;
         }
-        if epoch > cur {
-            self.epoch.store(0, Ordering::Release);
-            self.first.store(0, Ordering::Relaxed);
-            if let Some(rest) = self.rest.get() {
-                for word in rest {
-                    word.store(0, Ordering::Relaxed);
-                }
-            }
-        }
-        if pos < 64 {
-            self.first.fetch_or(1u64 << pos, Ordering::Release);
+        let word = if pos < 64 {
+            &self.first
         } else if pos < len {
             let rest = self.rest.get_or_init(|| {
                 (0..(len - 64).div_ceil(64))
-                    .map(|_| AtomicU64::new(0))
+                    .map(|_| RememberedWord::default())
                     .collect::<Vec<_>>()
                     .into_boxed_slice()
             });
-            rest[(pos - 64) >> 6].fetch_or(1u64 << (pos & 63), Ordering::Release);
-        }
-        if epoch > cur {
-            self.epoch.store(epoch, Ordering::Release);
-        }
+            &rest[(pos - 64) >> 6]
+        } else {
+            return;
+        };
+        let _held = self.lock.lock();
+        word.mark_locked(epoch, 1u64 << (pos & 63));
     }
 }
 
@@ -715,7 +736,7 @@ impl InProcess {
                 .admitted()
                 .is_some_and(|admitted| admitted.takes_owed())
             {
-                let now = tokio::time::Instant::now().into_std();
+                let now = clock_now();
                 tickets.reported(&**in_force, now);
             }
         }));
@@ -956,10 +977,20 @@ impl InProcess {
         (sent, now): (Instant, Instant),
     ) {
         let document = self.in_force();
+        let retained = if w.is_none() && ends_direct_lease(h, Said::Completed(o)) {
+            self.members
+                .take_lease_worker(h.lease.id, h.index, credit_target_id(h, &o))
+        } else {
+            membership::LeaseWorker::Unknown
+        };
         if document.counts_ended && o.class == TransportClass::Ok {
             let sent = self.clock.micros(sent);
             if self.may_count_ended(sent) {
-                self.leased_completed(&document, w, h, &o, (sent, now));
+                let (worker, fallback) = match &retained {
+                    membership::LeaseWorker::Unknown => (w, true),
+                    membership::LeaseWorker::Bound(arc) => (arc.as_deref(), false),
+                };
+                self.leased_completed(&document, worker, fallback, h, &o, (sent, now));
             }
         }
         self.say_under(&document, h, Said::Completed(o));
@@ -1085,7 +1116,7 @@ impl InProcess {
                     dp_rank: rank,
                     ..Target::default()
                 };
-                let now = Instant::now();
+                let now = clock_now();
                 door.word_caught(|| {
                     let (reopened, faults) = admitted.restated_of_added(&target, &door.clock, now);
                     door.note_upkeep(faults);
@@ -1250,19 +1281,19 @@ impl InProcess {
                 }
             }
             Said::Completed(_) | Said::Released(..) if untrued => {
-                admitted.given_up(held, || self.clock.micros(Instant::now()));
+                admitted.given_up(held, || self.clock.micros(clock_now()));
             }
             Said::Completed(outcome) if pair && outcome.side == Side::Prefill => {
                 admitted.never_went(held);
             }
             Said::Completed(outcome) => {
-                admitted.settled(held, &outcome, || self.clock.micros(Instant::now()));
+                admitted.settled(held, &outcome, || self.clock.micros(clock_now()));
             }
             Said::Released(Some(Side::Prefill), _) if pair => admitted.never_went(held),
             Said::Released(Some(Side::Decode), _) if pair => admitted.decode_given_up(held),
             Said::Released(Some(Side::Single | Side::Encode), _) if pair => {}
             Said::Released(..) => {
-                admitted.given_up(held, || self.clock.micros(Instant::now()));
+                admitted.given_up(held, || self.clock.micros(clock_now()));
             }
         });
     }
@@ -1760,7 +1791,7 @@ impl Loaded<'_, '_> {
             let worker = members.workers().get(place as usize)?;
             worker.routing_state().eligible().then_some(place)
         };
-        let now_micros = || self.clock.micros(Instant::now());
+        let now_micros = || self.clock.micros(clock_now());
         let (place, worker, at_micros) = engine.follow_settled(at, key, now_micros, fit)?;
         let pick = AlonePick {
             place,
@@ -1885,29 +1916,55 @@ impl InProcess {
     }
 }
 
+const fn ends_direct_lease(h: &HeldDecision<'_>, said: Said) -> bool {
+    match (h.lease.side, said) {
+        (Side::Single, Said::Completed(_) | Said::Released(..)) => true,
+        (Side::Prefill, Said::Completed(o)) => matches!(o.side, Side::Decode) || h.decode.chosen,
+        (Side::Prefill, Said::Released(None | Some(Side::Decode), _)) => true,
+        (Side::Prefill, Said::Released(Some(Side::Prefill), _)) => h.decode.chosen,
+        _ => false,
+    }
+}
+
+const fn credit_target_id(h: &HeldDecision<'_>, o: &Outcome) -> Option<WorkerId> {
+    match (h.lease.side, o.side, h.target.pair) {
+        (Side::Single, Side::Single | Side::Decode, _) => Some(h.target.id),
+        (Side::Prefill, Side::Decode, Some(p)) => Some(p.decode_id),
+        _ => None,
+    }
+}
+
 impl Loaded<'_, '_> {
     #[inline]
     fn remember_single(self, members: &PoolMembers, decided: &DecideOutcome) {
-        if !self.document.counts_ended || decided.lease.is_none() {
+        if !self.document.counts_ended {
             return;
         }
+        let Some(leased) = decided.lease else {
+            return;
+        };
         let Some(pick) = decided.decision.pick() else {
             return;
         };
+        let workers = members.workers();
         let epoch = self.members.epoch();
         for target in pick.targets.as_slice() {
             let pos = target.position as usize;
             if !members.remembered.contains(epoch, pos) {
-                self.remember_target(Some(members), members.workers(), epoch, pos, target.id);
+                self.remember_target(Some(members), workers, epoch, pos, target.id);
             }
         }
+        self.remember_lease_workers(leased, workers, pick.targets.as_slice(), false);
     }
 
     #[inline]
-    fn remember_decode(self, lent: LentList<'_>, decided: &DecideOutcome) {
-        if !self.document.counts_ended || decided.lease.is_none() {
+    pub(super) fn remember_decode(self, lent: LentList<'_>, decided: &DecideOutcome) {
+        if !self.document.counts_ended {
             return;
         }
+        let Some(leased) = decided.lease else {
+            return;
+        };
         let Some(pick) = decided.decision.pick() else {
             return;
         };
@@ -1922,6 +1979,33 @@ impl Loaded<'_, '_> {
                 self.remember_target(cached, lent.workers, epoch, pos, pair.decode_id);
             }
         }
+        self.remember_lease_workers(leased, lent.workers, pick.targets.as_slice(), true);
+    }
+
+    fn remember_lease_workers(
+        self,
+        leased: Leased,
+        workers: &[Arc<dyn Worker>],
+        targets: &[Target],
+        decode: bool,
+    ) {
+        let mut kept = membership::LeaseWorkers::default();
+        for target in targets {
+            let (id, pos) = if decode {
+                let Some(pair) = target.pair else {
+                    continue;
+                };
+                (pair.decode_id, pair.decode_position as usize)
+            } else {
+                (target.id, target.position as usize)
+            };
+            kept.push(id, workers.get(pos).map(Arc::downgrade));
+        }
+        if kept.is_empty() {
+            return;
+        }
+        let due = leased.due.max(clock_now() + DISPATCH_TTL);
+        self.members.remember_lease(leased.lease.id, due, kept);
     }
 
     #[cold]
@@ -1936,9 +2020,9 @@ impl Loaded<'_, '_> {
     ) {
         self.word_caught(|| {
             if let Some(worker) = workers.get(pos) {
-                self.members.remember(id, worker);
+                let marked = self.members.remember(id, worker, epoch);
                 if let Some(members) = cached {
-                    members.remembered.mark(epoch, pos, workers.len());
+                    members.remembered.mark(marked, pos, workers.len());
                 }
             }
         });
@@ -1960,7 +2044,7 @@ impl Loaded<'_, '_> {
         let plain: &mut dyn FnMut() -> Option<Plain> = &mut || plain.take().and_then(|asks| asks());
         #[cfg(test)]
         let clock: &mut dyn FnMut() -> Instant =
-            &mut || clock.take().map_or_else(Instant::now, |reads| reads());
+            &mut || clock.take().map_or_else(clock_now, |reads| reads());
         self.caught(|| self.placed_or(maker, late, plain, clock, whole))
     }
 }
@@ -2773,7 +2857,7 @@ impl Loaded<'_, '_> {
         };
         let read = self.loads_read(made);
         let loads = read.snapshot();
-        let now = Instant::now();
+        let now = clock_now();
         held = (self.document.signals && members.reads_signal(spec, model, phase))
             .then(|| {
                 let live =
@@ -2911,6 +2995,13 @@ impl InProcess {
 
 impl DecisionEngine for InProcess {
     fn say(&self, _: GatewayId, held: &HeldDecision<'_>, said: Said, _: Instant) {
+        if self.members.has_leased_workers() {
+            if matches!(said, Said::Dispatched(..)) {
+                self.members.mark_lease_dispatched(held.lease.id);
+            } else if ends_direct_lease(held, said) {
+                self.members.release_lease(held.lease.id);
+            }
+        }
         let document = self.in_force();
         self.say_under(&document, held, said);
     }
@@ -2934,6 +3025,7 @@ impl DecisionEngine for InProcess {
         let _deferred = self.admitted_swept(now);
         self.tickets.sweep(&*self.in_force(), now);
         self.listings.swept();
+        self.members.sweep_leases(now);
         #[cfg(feature = "follower")]
         self.asked_swept(now);
         #[cfg(feature = "controller")]

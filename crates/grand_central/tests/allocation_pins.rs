@@ -2199,6 +2199,125 @@ mod in_process {
             }
         }
     }
+
+    #[test]
+    fn alternating_manual_host_direct_guards_above_slot_63_allocate_zero() {
+        use std::time::Instant;
+
+        use serde_json::json;
+        use smg_grand_central::{
+            document::Admission,
+            engine::{LendsLists, Request, RequestMaker},
+            store::GatewayId,
+            tracking::DecisionGuard,
+        };
+
+        struct DirectList<'a> {
+            list: &'a Arc<[Arc<dyn Worker>]>,
+            cell: &'a ListCell,
+            request: Request<'a>,
+        }
+
+        impl RequestMaker for DirectList<'_> {
+            fn model(&self) -> &str {
+                self.request.facts.model
+            }
+
+            fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+                self.request
+            }
+        }
+
+        impl LendsLists for DirectList<'_> {
+            fn workers(&self) -> WorkerLists<'_> {
+                WorkerLists::Single(LentList::of(self.list, self.cell))
+            }
+        }
+
+        const TARGET_SLOT: usize = 65;
+        const LIST_LEN: usize = 70;
+
+        let mut document = PolicySpec::preset("least_load").expect("least_load preset");
+        let admission: Admission = serde_json::from_value(json!({
+            "load_limits": { "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 4, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission");
+        document.admissions.insert("cap".to_owned(), admission);
+        document.bindings[0].admission = Some("cap".to_owned());
+        let catalog = StageRegistry::builtin().holding_requests();
+        let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(spec)));
+
+        let a_old = ready_worker("http://alloc-alt-slot65:8000", MODEL);
+        let a_new = ready_worker("http://alloc-alt-slot65:8000", MODEL);
+        let make_list = |slot65: &Arc<dyn Worker>, prefix: &str| -> Arc<[Arc<dyn Worker>]> {
+            (0..LIST_LEN)
+                .map(|i| {
+                    if i == TARGET_SLOT {
+                        Arc::clone(slot65)
+                    } else {
+                        let w = ready_worker(&format!("http://{prefix}-{i}:8000"), MODEL);
+                        w.set_status(WorkerStatus::NotReady);
+                        w
+                    }
+                })
+                .collect()
+        };
+        let old_list = make_list(&a_old, "alloc-alt-old");
+        let new_list = make_list(&a_new, "alloc-alt-new");
+        let (old_cell, new_cell) = (ListCell::default(), ListCell::default());
+        let mut facts = RequestFacts::default();
+        facts.model = MODEL;
+        facts.priority = -100;
+        let old_maker = DirectList {
+            list: &old_list,
+            cell: &old_cell,
+            request: Request::of(b"r-old", facts),
+        };
+        let new_maker = DirectList {
+            list: &new_list,
+            cell: &new_cell,
+            request: Request::of(b"r-new", facts),
+        };
+
+        let pick = |maker: &DirectList<'_>| {
+            let now = Instant::now();
+            let mut guard = DecisionGuard::decide_under(engine, GatewayId::LOCAL, maker, now)
+                .expect("decision picks slot 65");
+            assert!(
+                guard.lease().is_some(),
+                "admission must issue a direct lease"
+            );
+            assert_eq!(
+                guard.take(0).expect("target").position as usize,
+                TARGET_SLOT
+            );
+            drop(guard);
+        };
+
+        for _ in 0..8 {
+            pick(&old_maker);
+            pick(&new_maker);
+        }
+
+        for _ in 0..64 {
+            let freed = frees();
+            let ((), allocations) = allocations_during(|| {
+                pick(&old_maker);
+                pick(&new_maker);
+            });
+            assert_eq!(
+                (allocations, frees() - freed),
+                (0, 0),
+                "alternating manual-host direct guards above slot 63 must allocate nothing in steady state"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "worker-host")]

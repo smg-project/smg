@@ -11,6 +11,7 @@ use crate::{
         decision::{PairSide, ShedReason, Target, PREFILL_GONE, PROFILE_OVERRIDE},
         decision_engine::{DecideOutcome, DecisionRefused, DecodeRefused, HeldDecision},
         in_process::{
+            clock_now,
             document::{AtEntry, InForce},
             encode::EncodeLists,
             lists::LentList,
@@ -63,7 +64,7 @@ impl InProcess {
         };
         let mut taken = None;
         let pending = RefCell::new(None);
-        let now = Instant::now();
+        let now = clock_now();
         let decide = |door: &Self, _, lease: &HeldDecision<'_>| {
             let (first, sent) = (lease.target, prefill);
             let moved = prefills.filter(|&list| !stands_at(list, first.position, sent));

@@ -4,7 +4,6 @@
 use std::{
     cell::Cell,
     sync::{Arc, OnceLock},
-    time::Instant,
 };
 
 pub(super) use self::eligibility::meeting;
@@ -22,6 +21,7 @@ use crate::{
         decision_engine::{DecideOutcome, DecisionRefused},
         framework::{KeptTurn, LeftTurn, Lent, ShedOver, PAIR_CANARIES},
         in_process::{
+            clock_now,
             lists::LentList,
             pair::pair_turns,
             request::{RuleCell, Taken},
@@ -181,7 +181,7 @@ pub(super) fn ask<'a, const RULE: bool, const TURNLESS: bool>(
     if prefills_full(&decided.decision) {
         return Err(Unplaced::PrefillsFull);
     }
-    let now = dated.unwrap_or_else(Instant::now);
+    let now = dated.unwrap_or_else(clock_now);
     let held = |target: &Target| sides::<RULE>(request, lists, target, &kept);
     let unsent = Some((&mut call.unsent, RULE.then(pair_turns).flatten()));
     // A pair's pick is leased wherever a count of sends takes a dispatch:

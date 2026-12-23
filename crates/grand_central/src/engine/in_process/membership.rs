@@ -4,12 +4,13 @@ use std::{
     future::pending,
     mem, ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
+    time::Instant,
 };
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
@@ -27,12 +28,13 @@ use tokio::sync::broadcast::{
 use super::InProcess;
 use crate::{
     engine::{
+        decision::MAX_TARGETS,
         records::{stated_rank, stated_ranks, stated_role, worker_id},
         view::{FixedFacts, Role, WorkerId},
     },
     load::load_report::ReportSample,
     stages::Lifecycle,
-    tracking::lease::Membership,
+    tracking::lease::{LeaseId, Membership},
 };
 
 /// The engine's task calls all three, so a blocking call delays upkeep and load snapshots.
@@ -69,11 +71,53 @@ enum Bound {
     Picked(Weak<dyn Worker>),
 }
 
+pub(super) enum LeaseWorker {
+    Unknown,
+    Bound(Option<Arc<dyn Worker>>),
+}
+
+#[derive(Default)]
+pub(super) struct LeaseWorkers {
+    len: u8,
+    targets: [(WorkerId, Option<Weak<dyn Worker>>); MAX_TARGETS],
+}
+
+impl LeaseWorkers {
+    pub(super) fn push(&mut self, id: WorkerId, worker: Option<Weak<dyn Worker>>) {
+        let at = usize::from(self.len);
+        if at < MAX_TARGETS {
+            self.targets[at] = (id, worker);
+            self.len += 1;
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn worker_at(&self, index: u8, id: WorkerId) -> Option<Arc<dyn Worker>> {
+        let at = usize::from(index);
+        if at >= usize::from(self.len) {
+            return None;
+        }
+        let (wid, weak) = self.targets.get(at)?;
+        (*wid == id).then(|| weak.as_ref()?.upgrade()).flatten()
+    }
+}
+
+struct LeaseEntry {
+    due: Instant,
+    dispatched: bool,
+    workers: LeaseWorkers,
+}
+
 pub(super) struct Handed(
     OnceLock<Arc<dyn Members>>,
     AtomicBool,
     RwLock<FxHashMap<WorkerId, Bound>>,
     AtomicU64,
+    AtomicUsize,
+    Mutex<FxHashMap<LeaseId, LeaseEntry>>,
 );
 
 impl Default for Handed {
@@ -83,6 +127,8 @@ impl Default for Handed {
             AtomicBool::new(false),
             RwLock::new(FxHashMap::default()),
             AtomicU64::new(1),
+            AtomicUsize::new(0),
+            Mutex::new(FxHashMap::default()),
         )
     }
 }
@@ -112,29 +158,94 @@ impl Handed {
         self.2.write().insert(id, Bound::Ambiguous);
     }
 
-    pub(super) fn remember(&self, id: WorkerId, worker: &Arc<dyn Worker>) {
+    pub(super) fn remember(&self, id: WorkerId, worker: &Arc<dyn Worker>, epoch: u64) -> u64 {
         let keeps = |bound: &Bound| match bound {
             Bound::Ambiguous => true,
             Bound::Registry(old) => old.strong_count() > 0,
             Bound::Picked(old) => ptr::addr_eq(old.as_ptr(), Arc::as_ptr(worker)),
         };
         if self.2.read().get(&id).is_some_and(keeps) {
-            return;
+            return epoch;
         }
         let mut map = self.2.write();
         if map.get(&id).is_some_and(keeps) {
-            return;
+            return epoch;
         }
         let old = map.insert(id, Bound::Picked(Arc::downgrade(worker)));
         if matches!(old, Some(Bound::Picked(_))) {
-            self.3.fetch_add(1, Ordering::Release);
+            return self.3.fetch_add(1, Ordering::Release) + 1;
         }
+        epoch
     }
 
     pub(super) fn remove_object(&self, id: WorkerId) {
         let mut map = self.2.write();
         map.remove(&id);
         self.3.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline(always)]
+    pub(super) fn has_leased_workers(&self) -> bool {
+        self.4.load(Ordering::Acquire) != 0
+    }
+
+    pub(super) fn remember_lease(&self, lease: LeaseId, due: Instant, workers: LeaseWorkers) {
+        let mut map = self.5.lock();
+        map.insert(
+            lease,
+            LeaseEntry {
+                due,
+                dispatched: false,
+                workers,
+            },
+        );
+        self.4.store(map.len(), Ordering::Release);
+    }
+
+    pub(super) fn mark_lease_dispatched(&self, lease: LeaseId) {
+        if !self.has_leased_workers() {
+            return;
+        }
+        if let Some(entry) = self.5.lock().get_mut(&lease) {
+            entry.dispatched = true;
+        }
+    }
+
+    pub(super) fn take_lease_worker(
+        &self,
+        lease: LeaseId,
+        index: u8,
+        id: Option<WorkerId>,
+    ) -> LeaseWorker {
+        if !self.has_leased_workers() {
+            return LeaseWorker::Unknown;
+        }
+        let mut map = self.5.lock();
+        let Some(entry) = map.remove(&lease) else {
+            return LeaseWorker::Unknown;
+        };
+        self.4.store(map.len(), Ordering::Release);
+        drop(map);
+        LeaseWorker::Bound(id.and_then(|id| entry.workers.worker_at(index, id)))
+    }
+
+    pub(super) fn release_lease(&self, lease: LeaseId) {
+        if !self.has_leased_workers() {
+            return;
+        }
+        let mut map = self.5.lock();
+        if map.remove(&lease).is_some() {
+            self.4.store(map.len(), Ordering::Release);
+        }
+    }
+
+    pub(super) fn sweep_leases(&self, now: Instant) {
+        if !self.has_leased_workers() {
+            return;
+        }
+        let mut map = self.5.lock();
+        map.retain(|_, entry| entry.dispatched || entry.due > now);
+        self.4.store(map.len(), Ordering::Release);
     }
 
     pub(super) fn standing_ids(&self) -> Option<Vec<WorkerId>> {

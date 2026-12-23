@@ -2,7 +2,6 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     mem,
     sync::Arc,
-    time::Instant,
 };
 
 use super::{
@@ -13,7 +12,7 @@ use crate::{
     engine::{
         decision_engine::DecisionRefused,
         framework::{EncodeItems, EncodePlaced, Lent, PAIR_CANARIES},
-        in_process::{made::Answered, pair::pair_turns, Loaded},
+        in_process::{clock_now, made::Answered, pair::pair_turns, Loaded},
         prefills_full, EncodeLists, PairLists, WorkerLists,
     },
     tracking::{Encoders, Placement},
@@ -89,7 +88,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     };
     let dated = Cell::new(None);
     let clock = || {
-        let now = Instant::now();
+        let now = clock_now();
         dated.set(Some(now));
         now
     };
@@ -113,7 +112,7 @@ fn asked<'a, const RULE: bool, const TURNLESS: bool>(
     if prefills_full(&decided.decision) {
         return Err(Unplaced::PrefillsFull);
     }
-    let now = dated.get().unwrap_or_else(Instant::now);
+    let now = dated.get().unwrap_or_else(clock_now);
     let encoders = || {
         let mut workers = Vec::with_capacity(placed.encoders().len());
         let mut down = Vec::new();

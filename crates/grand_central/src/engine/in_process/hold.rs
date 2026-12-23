@@ -11,7 +11,7 @@ use std::{
 use smg_worker::load::state::LoadSnapshot;
 
 use super::{
-    admitted, binding_labels,
+    admitted, binding_labels, clock_now,
     document::InForce,
     made::{first_ask, unjudged, Made},
     overlap, put_out,
@@ -180,10 +180,10 @@ impl Drop for RollbackBooking<'_> {
             }
             if self.charged_stored {
                 self.admitted
-                    .give_up_key(self.key, || self.clock.micros(Instant::now()));
+                    .give_up_key(self.key, || self.clock.micros(clock_now()));
             } else if let Some(charged) = self.charged_unrecorded.take() {
                 self.admitted
-                    .untrued(charged, || self.clock.micros(Instant::now()));
+                    .untrued(charged, || self.clock.micros(clock_now()));
             }
         }
     }
@@ -1262,7 +1262,7 @@ pub(super) fn single_charged<'a>(
                 };
                 if should_untrue {
                     if let Some(admitted) = self.document.spec.engine().admitted() {
-                        admitted.untrued(word, || self.clock.micros(Instant::now()));
+                        admitted.untrued(word, || self.clock.micros(clock_now()));
                     }
                 }
             }

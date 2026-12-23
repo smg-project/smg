@@ -10,7 +10,7 @@ use std::{
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
-use super::{first_ask::FirstAsk, labels, loaded::Loaded, next_applied, InProcess};
+use super::{clock_now, first_ask::FirstAsk, labels, loaded::Loaded, next_applied, InProcess};
 use crate::{
     document::spec::{AppliedSpec, Pairing},
     engine::{
@@ -778,7 +778,7 @@ impl InProcess {
         }
         // One instant serves the settle and the follow behind it; at a later instant the follow
         // would drop the refill between.
-        let turned = Instant::now();
+        let turned = clock_now();
         // The standing document's limits settle their counters as the last step ahead of the swap,
         // so each document's amounts pay only their own time.
         if standing.charges {
@@ -847,7 +847,7 @@ impl InProcess {
         // A ticket stays with the admission of its name: the document
         // that stands now says whether it still waits. The push ends the
         // hold of the file that the store began.
-        let wakes = push.applied(&*self.document.load_full(), Instant::now());
+        let wakes = push.applied(&*self.document.load_full(), clock_now());
         self.spec_applied();
         drop(held);
         drop(wakes);
