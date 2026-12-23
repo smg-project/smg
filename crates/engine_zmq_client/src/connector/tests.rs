@@ -1037,8 +1037,21 @@ async fn idle_requires_a_matching_finish_or_an_empty_snapshot() {
     notice.abort_immediately = true;
     assert!(!VllmProtocol::retains_kv_on_abort(&notice));
     client.inner.fail_in_flight(Arc::new(Error::EngineCoreDead));
-    assert_eq!(report(0, None, 0.5).active_kv_usage, None);
-    assert!(client.inner.routing.lock().ranks.is_empty());
+    dispatcher.route_batch(
+        EngineBatch {
+            load: Some(EngineLoad {
+                num_running: 0,
+                kv_cache_usage: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Instant::now(),
+    );
+    assert_eq!(client.engine_load(0), None);
+    let routing = client.inner.routing.lock();
+    assert!(routing.ranks.is_empty());
+    assert!(routing.load.is_empty());
 }
 
 #[tokio::test]
@@ -6374,6 +6387,52 @@ async fn engine_load_sample_idle_until_uses_tokio_clock() {
             .age,
         Duration::from_millis(75)
     );
+}
+
+#[tokio::test]
+async fn terminal_disconnect_clears_cached_loads() {
+    use crate::ENGINE_CORE_DEAD_SENTINEL;
+
+    let (client, mut engine, _ns) = connect().await;
+    let stats = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        engine_index: 0,
+        scheduler_stats: Some(SchedulerStats {
+            num_running_reqs: 3,
+            num_waiting_reqs: 1,
+            kv_cache_usage: 0.5,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![Bytes::from(encode_msgpack(&stats).unwrap())])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while client.engine_load(0).is_none() {
+        assert!(Instant::now() < deadline, "load snapshot recorded");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_some());
+
+    engine
+        .send_output(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while client.is_alive() {
+        assert!(Instant::now() < deadline, "client closes");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(client.engine_load(0).is_none());
+    assert!(client.engine_load_observation(0).is_none());
+    assert!(client.engine_load_observations().is_empty());
+    assert!(client
+        .engine_load_sample(0, IdleAging::ZeroWhileIdle)
+        .is_none());
 }
 
 #[tokio::test]
