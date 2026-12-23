@@ -1480,15 +1480,15 @@ Later chunks that are ready at once join it without waiting, and a chunk that
 becomes ready after one scheduler yield joins it if less than 1 ms has passed
 since the burst's stamp. Grouping is best effort: chunked frames from one server
 write can still split into bursts microseconds apart, which shifts the estimate
-only when the first burst inside the window splits (the prefill sweep reads
+when a burst at either end of the window splits (the prefill sweep reads
 chunk by chunk with a fresh timestamp per chunk and no burst draining). Because
 the reader stamps when it can take a chunk rather than when the chunk reached
 the socket, time the client spends elsewhere (other streams of a large batch or
 a busy host) counts as arrival time; over a window this shifts only the two
 ends. Within each repeat, the overlap window is `[max(first_burst),
 min(last_burst)]`; each stream requires at least two bursts inside that window
-(and known `completion_tokens >= 2`) and computes its window mean `(last_inside
-- first_inside) / (later_inside_events * completion_tokens /
+(and known `completion_tokens >= 2`) and computes its window mean
+`(last_inside - first_inside) / (later_inside_events * completion_tokens /
 total_visible_events)` (falling back to one token per visible event with a
 stderr note when `usage` is absent). The repeat takes the median across streams,
 and the batch takes the median across repeats — that median across repeats is
