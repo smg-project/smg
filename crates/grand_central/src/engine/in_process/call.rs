@@ -108,6 +108,9 @@ impl Call<'_> {
     }
 }
 
+/// The decode the call's request names, and in the same word the call's uncharged mark
+/// (`Made::mark_uncharged`). A reset clears both, and a lost mark lets a paid re-ask's turn refund
+/// tokens it never reserved.
 #[derive(Default)]
 pub(super) struct NamedDecode(Cell<(u32, u32)>);
 
