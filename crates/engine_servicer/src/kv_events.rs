@@ -988,15 +988,12 @@ const EVENT_ID_CHUNK: u64 = 1_024;
 struct CachePadded<T>(T);
 
 #[derive(Default)]
-struct SubWake {
-    notified: AtomicBool,
-    notify: Notify,
-}
+struct SubWake(AtomicBool, Notify);
 
 fn wake_all(wakes: Vec<Arc<SubWake>>) {
     let o = Ordering::SeqCst;
-    let f = |w: &&Arc<SubWake>| !w.notified.load(o) && !w.notified.swap(true, o);
-    wakes.iter().filter(f).for_each(|w| w.notify.notify_one());
+    let f = |w: &&Arc<SubWake>| !w.0.load(o) && !w.0.swap(true, o);
+    wakes.iter().filter(f).for_each(|w| w.1.notify_one());
 }
 
 struct RankLive {
@@ -1009,7 +1006,7 @@ impl RankLive {
     fn send(&self, item: Live) -> Vec<Arc<SubWake>> {
         self.tx.as_ref().map_or_else(Vec::new, |tx| {
             let _ = tx.send(item);
-            let ok = |w: &&Arc<SubWake>| !w.notified.load(Ordering::SeqCst);
+            let ok = |w: &&Arc<SubWake>| !w.0.load(Ordering::SeqCst);
             self.wakers.iter().filter(ok).cloned().collect()
         })
     }
@@ -1038,6 +1035,7 @@ struct RankRecord {
     /// nothing from before it, which is how a relay that started (or
     /// restarted) after the publisher tells a resume from before its time.
     started_at: Option<u64>,
+    startup_clear: bool,
     /// Unrecovered sequences since incarnation start or last clear.
     unknown_before: u64,
     /// What a replay relayed past the last live batch: the publisher's live
@@ -1163,6 +1161,7 @@ impl RankRecord {
             history: History::new(history_batches, history_bytes),
             cursor: None,
             started_at: None,
+            startup_clear: false,
             unknown_before: 0,
             replayed_ahead: None,
             state: LiveState::new(),
@@ -1176,9 +1175,9 @@ impl RankRecord {
         self.unknown_before
     }
 
-    fn started_at_one(&self) -> bool {
-        let whole = self.unknown_before == 0 && self.history.holes() == 0;
-        whole && self.started_at == Some(1) && self.history.oldest() == Some(1)
+    fn valid_start(&self) -> bool {
+        let ok = |s| !joined_late(s, self.startup_clear) && self.history.oldest() == Some(s);
+        self.unknown_before == 0 && self.history.holes() == 0 && self.started_at.is_some_and(ok)
     }
 
     fn admit(&self, seq: u64, startup_clear: bool) -> Admission {
@@ -1291,6 +1290,7 @@ impl RelayCore {
         record.history.clear();
         record.cursor = None;
         record.started_at = None;
+        record.startup_clear = false;
         record.unknown_before = 0;
         record.replayed_ahead = None;
         record.state.clear_rank(dp_rank);
@@ -1305,11 +1305,9 @@ impl RelayCore {
     fn release_rank(&self, index: usize) {
         let mut r = self.rank(index);
         r.live.refs = r.live.refs.saturating_sub(1);
-        if r.live.refs == 0 {
-            let (wakes, tx) = (r.live.wakers.clone(), r.live.tx.take());
-            drop((r, tx));
-            wake_all(wakes);
-        }
+        let done = (r.live.refs == 0).then(|| (r.live.wakers.clone(), r.live.tx.take()));
+        drop(r);
+        wake_all(done.map(|(w, _tx)| w).unwrap_or_default());
     }
 
     fn remove_waker(&self, k: &Arc<SubWake>) {
@@ -2246,65 +2244,49 @@ pub(crate) fn unix_seconds() -> f64 {
 
 type Item = Result<common::KvEventBatch, Status>;
 
-enum SlotItem {
+type SlotItem = Result<Live, EncodedBatch>;
+type RankSlot = (broadcast::Receiver<Live>, VecDeque<SlotItem>, Option<u64>);
+
+enum LiveErr {
     Refill(EncodedBatch),
-    Live(Live),
-}
-
-struct RankSlot {
-    rx: broadcast::Receiver<Live>,
-    queue: VecDeque<SlotItem>,
-    end: Option<u64>,
-}
-
-enum LiveEvent {
-    Item(SlotItem),
-    Lagged { rank: usize, skipped: u64 },
+    Lagged(usize, u64),
     Closed,
 }
 
+type LiveRes = Result<Live, LiveErr>;
+
 /// Subscriber handles across every rank's live channel. Must never be dropped while holding any
 /// rank lock or [`AllRanks`], because `Drop` acquires every rank lock to deregister its waker.
-struct LiveReceivers {
-    slots: Vec<RankSlot>,
-    next_rank: usize,
-    wake: Arc<SubWake>,
-    core: Arc<RelayCore>,
-}
+struct LiveReceivers(Vec<RankSlot>, (usize, usize), Arc<SubWake>, Arc<RelayCore>);
 
 impl Drop for LiveReceivers {
     fn drop(&mut self) {
-        self.slots.clear();
-        self.core.remove_waker(&self.wake);
+        self.0.clear();
+        self.3.remove_waker(&self.2);
     }
 }
 
 impl LiveReceivers {
-    fn subscribe(shared: &Arc<RelayCore>, all: &mut AllRanks<'_>) -> Self {
-        let wake = Arc::new(SubWake::default());
+    fn subscribe(core: &Arc<RelayCore>, all: &mut AllRanks<'_>) -> Self {
+        let (wake, core) = (Arc::new(SubWake::default()), Arc::clone(core));
         let make = |r: &mut MutexGuard<'_, RankRecord>| {
-            let (rx, queue, end) = (r.live.tx.as_ref()?.subscribe(), VecDeque::new(), r.cursor);
+            let rx = r.live.tx.as_ref()?.subscribe();
             r.live.wakers.push(Arc::clone(&wake));
-            Some(RankSlot { rx, queue, end })
+            Some((rx, VecDeque::new(), r.cursor))
         };
         let slots: Option<Vec<_>> = all.ranks.iter_mut().map(make).collect();
-        Self {
-            slots: slots.unwrap_or_default(),
-            next_rank: 0,
-            wake,
-            core: Arc::clone(shared),
-        }
+        Self(slots.unwrap_or_default(), (0, 0), wake, core)
     }
 
-    fn protect(slots: &mut [RankSlot], core: &RelayCore) -> Option<(usize, u64)> {
-        let cap = core.live_cap;
+    fn protect(slots: &mut [RankSlot], ql: &mut usize, cap: usize) -> Option<(usize, u64)> {
         let lim = slots.len().saturating_sub(1) * cap;
-        let live = |i: &&SlotItem| matches!(i, SlotItem::Live(_));
-        for i in 0..slots.len() {
-            let len = slots[i].rx.len();
-            let room = len == cap && slots.iter().flat_map(|s| &s.queue).filter(live).count() < lim;
-            match (len > cap || room).then(|| slots[i].rx.try_recv()) {
-                Some(Ok(item)) => slots[i].queue.push_back(SlotItem::Live(item)),
+        for (i, s) in slots.iter_mut().enumerate() {
+            let len = s.0.len();
+            match (len > cap || (len == cap && *ql < lim)).then(|| s.0.try_recv()) {
+                Some(Ok(item)) => {
+                    s.1.push_back(Ok(item));
+                    *ql += 1;
+                }
                 Some(Err(broadcast::error::TryRecvError::Lagged(k))) => return Some((i, k)),
                 _ => {}
             }
@@ -2313,33 +2295,35 @@ impl LiveReceivers {
     }
 
     fn protect_live(&mut self) -> Option<(usize, u64)> {
-        Self::protect(&mut self.slots, &self.core)
+        Self::protect(&mut self.0, &mut self.1 .1, self.3.live_cap)
     }
 
-    fn pop(s: &mut [RankSlot], nr: &mut usize, core: &RelayCore) -> Option<LiveEvent> {
+    fn pop(s: &mut [RankSlot], rr: &mut (usize, usize), cap: usize) -> Option<LiveRes> {
         use broadcast::error::TryRecvError as E;
-        let (n, mut all_closed) = (s.len(), true);
-        for offset in 0..n {
-            let i = (*nr + offset) % n;
-            let ev = match s[i].queue.pop_front() {
-                Some(item) => item,
-                None => match s[i].rx.try_recv() {
-                    Ok(live) => SlotItem::Live(live),
-                    Err(E::Lagged(skipped)) => return Some(LiveEvent::Lagged { rank: i, skipped }),
-                    Err(e) => {
-                        all_closed &= matches!(e, E::Closed);
-                        continue;
-                    }
-                },
+        let (n, mut closed) = (s.len(), true);
+        for off in 0..n {
+            let i = (rr.0 + off) % n;
+            let ev = match s[i].1.pop_front().ok_or_else(|| s[i].0.try_recv()) {
+                Ok(ev) => {
+                    rr.1 -= usize::from(ev.is_ok());
+                    ev
+                }
+                Err(Ok(live)) => Ok(live),
+                Err(Err(E::Lagged(k))) => return Some(Err(LiveErr::Lagged(i, k))),
+                Err(Err(e)) => {
+                    closed &= matches!(e, E::Closed);
+                    continue;
+                }
             };
-            if let Some((rank, skipped)) = Self::protect(s, core) {
-                s[i].queue.push_front(ev);
-                return Some(LiveEvent::Lagged { rank, skipped });
+            if let Some((r, k)) = Self::protect(s, &mut rr.1, cap) {
+                rr.1 += usize::from(ev.is_ok());
+                s[i].1.push_front(ev);
+                return Some(Err(LiveErr::Lagged(r, k)));
             }
-            *nr = (i + 1) % n;
-            return Some(LiveEvent::Item(ev));
+            rr.0 = (i + 1) % n;
+            return Some(ev.map_err(LiveErr::Refill));
         }
-        all_closed.then_some(LiveEvent::Closed)
+        closed.then_some(Err(LiveErr::Closed))
     }
 
     /// Polls in `enable -> clear -> re-poll -> await` order so a suppressed `wake()` is caught.
@@ -2348,34 +2332,35 @@ impl LiveReceivers {
             if let Some(ev) = poll() {
                 return ev;
             }
-            tokio::pin! { let notified = wake.notify.notified(); }
-            notified.as_mut().enable();
-            wake.notified.store(false, Ordering::SeqCst);
-            if let Some(ev) = poll() {
-                return ev;
+            tokio::pin! { let n = wake.1.notified(); }
+            n.as_mut().enable();
+            wake.0.store(false, Ordering::SeqCst);
+            match poll() {
+                Some(ev) => return ev,
+                None => n.await,
             }
-            notified.await;
         }
     }
 
-    async fn recv(&mut self) -> LiveEvent {
-        let (s, nr, c) = (&mut self.slots, &mut self.next_rank, &self.core);
-        Self::wait(&self.wake, || Self::pop(s, nr, c)).await
+    async fn recv(&mut self) -> LiveRes {
+        let (s, rr, cap) = (&mut self.0, &mut self.1, self.3.live_cap);
+        Self::wait(&self.2, || Self::pop(s, rr, cap)).await
     }
 
     async fn wait_lag(&mut self) -> (usize, u64) {
-        Self::wait(&self.wake, || Self::protect(&mut self.slots, &self.core)).await
+        let (s, rr, cap) = (&mut self.0, &mut self.1, self.3.live_cap);
+        Self::wait(&self.2, || Self::protect(s, &mut rr.1, cap)).await
     }
 
-    fn lagged(&mut self, i: usize, rank: usize, skipped: u64) -> Option<(u64, &mut RankSlot)> {
-        let lag = self.slots[i].rx.len().saturating_sub(self.core.live_cap) as u64;
-        let n = if i == rank { skipped } else { lag };
-        (n > 0).then(|| (n, &mut self.slots[i]))
+    fn lagged(&mut self, i: usize, r: usize, k: u64) -> Option<(u64, &mut RankSlot)> {
+        let lag = self.0[i].0.len().saturating_sub(self.3.live_cap) as u64;
+        let n = if i == r { k } else { lag };
+        (n > 0).then(|| (n, &mut self.0[i]))
     }
 
     #[cfg(test)]
-    fn poll_all(&mut self) -> Option<LiveEvent> {
-        Self::pop(&mut self.slots, &mut self.next_rank, &self.core)
+    fn poll_all(&mut self) -> Option<LiveRes> {
+        Self::pop(&mut self.0, &mut self.1, self.3.live_cap)
     }
 }
 
@@ -2415,7 +2400,7 @@ struct Subscriber {
 }
 
 enum Waited {
-    Live(LiveEvent),
+    Live(LiveRes),
     Tick,
     EngineDead,
 }
@@ -2423,8 +2408,7 @@ enum Waited {
 enum RefillRefused {
     Failed(String),
     Restarted(u64),
-    Behind(i32, u64),
-    Limit(i32, u64),
+    Behind(i32, u64, &'static str),
 }
 
 impl Subscriber {
@@ -2441,9 +2425,21 @@ impl Subscriber {
     }
 
     fn gap_restarted(&mut self, rank: Option<i32>, seq: u64) -> Option<Item> {
-        let next = self.sent.get(&rank).map_or(1, |l| l.saturating_add(1));
+        let prev = self.sent.get(&rank).copied();
+        let next = prev.map_or(1, |l| l.saturating_add(1));
         let g = (seq > next).then(|| self.shared.global().generation)?;
-        (g != self.generation).then(|| self.restarted(g))
+        if g != self.generation {
+            return Some(self.restarted(g));
+        }
+        if self.ranks.len() < 2 || prev.is_none() || self.sent.get(&Some(0)) > Some(&0) {
+            return None;
+        }
+        self.done = true;
+        let ep = &self.endpoint;
+        Some(Err(match self.shared.global().failed.as_deref() {
+            Some(e) => relay_down(ep, e),
+            None => Status::data_loss(format!("SubscribeKvEvents: gap {seq} on {ep}; resync")),
+        }))
     }
 
     fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
@@ -2565,20 +2561,20 @@ impl Subscriber {
         if self.done {
             return None;
         }
-        if self.yield_before_next {
-            self.yield_before_next = false;
-            yield_for_flush().await;
-        }
         let mut pending_lag = None;
         loop {
+            if self.yield_before_next {
+                pending_lag = self.rx.protect_live();
+                if pending_lag.is_none() {
+                    self.yield_before_next = false;
+                    yield_for_flush().await;
+                }
+            }
             self.refresh_engine_closed();
             if is_engine_dead(self.engine_closed.as_ref()) {
                 return Some(self.fail_engine_dead());
             }
-            let lag = pending_lag.take().or_else(|| match self.snapshot {
-                SnapshotPhase::None if self.due.is_empty() && self.replay.is_empty() => None,
-                _ => self.rx.protect_live(),
-            });
+            let lag = pending_lag.take().or_else(|| self.rx.protect_live());
             let ok = lag.is_none();
             if let Some((mut batch, measured_at)) = ok.then(|| self.due.pop_front()).flatten() {
                 add_queue_age(&mut batch, measured_at);
@@ -2656,7 +2652,7 @@ impl Subscriber {
                 return Some(self.emit(batch));
             }
             let waited = if let Some((rank, skipped)) = lag {
-                Waited::Live(LiveEvent::Lagged { rank, skipped })
+                Waited::Live(Err(LiveErr::Lagged(rank, skipped)))
             } else if let Some(installed_at) = self.source.installed_at() {
                 self.refresh_engine_closed();
                 if is_engine_dead(self.engine_closed.as_ref()) {
@@ -2698,8 +2694,7 @@ impl Subscriber {
                 Waited::Live(received) => received,
             };
             match received {
-                LiveEvent::Item(SlotItem::Refill(encoded)) => self.replay.push_back(encoded),
-                LiveEvent::Item(SlotItem::Live(Live::Batch(live))) => {
+                Ok(Live::Batch(live)) => {
                     if self
                         .sent
                         .get(&live.rank)
@@ -2723,20 +2718,17 @@ impl Subscriber {
                     self.prefer_live = false;
                     return Some(self.emit(batch));
                 }
-                LiveEvent::Item(SlotItem::Live(Live::Restart { generation })) => {
-                    if generation > self.generation {
-                        return Some(self.restarted(generation));
-                    }
-                }
-                LiveEvent::Item(SlotItem::Live(Live::Failed(error))) => {
+                Ok(Live::Restart { generation }) if generation <= self.generation => continue,
+                Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
+                Ok(Live::Failed(error)) => {
                     self.done = true;
                     return Some(Err(relay_down(&self.endpoint, &error)));
                 }
-                LiveEvent::Lagged { rank, skipped } => {
-                    use RefillRefused::{Behind, Limit};
+                Err(LiveErr::Refill(encoded)) => self.replay.push_back(encoded),
+                Err(LiveErr::Lagged(rank, skipped)) => {
+                    use RefillRefused::Behind;
                     // A rank this stream sent nothing of yet is owed its whole window, which only a
                     // window from the publisher's start can be.
-                    let mut stale = Vec::new();
                     let refill: Result<(usize, u64), RefillRefused> = (|| {
                         let mut shared = self.shared.global();
                         if let Some(error) = &shared.failed {
@@ -2753,34 +2745,29 @@ impl Subscriber {
                             };
                             shared.counts.subscribers_lagged += u64::from(idx != rank);
                             total = total.saturating_add(n);
-                            let mut end = slot.end.max(self.sent.get(&Some(r)).copied());
-                            let mut rf = Vec::new();
-                            for item in &slot.queue {
-                                if let SlotItem::Refill(b) = item {
-                                    rf.push(b);
-                                } else if let SlotItem::Live(Live::Batch(b)) = item {
-                                    end = end.max(Some(b.sequence));
-                                }
-                            }
+                            let q = slot.1.iter().filter_map(|i| match i {
+                                Ok(Live::Batch(b)) => Some(b.sequence),
+                                _ => None,
+                            });
+                            let end = slot.2.max(self.sent.get(&Some(r)).copied()).max(q.max());
                             let record = self.shared.rank(idx);
                             let owed = match end.as_ref() {
                                 Some(&last) => record.history.after(last),
-                                None if record.history.complete_from_start() => {
-                                    Ok(record.history.all())
-                                }
-                                None if record.started_at_one() => Ok(record.history.all()),
+                                None if record.valid_start() => Ok(record.history.all()),
                                 None => Err(Window::Empty),
                             }
-                            .map_err(|_| Behind(r, n))?;
-                            record.history.fits(&rf, &owed).ok_or(Limit(r, n))?;
+                            .map_err(|_| Behind(r, n, "the history no longer reaches back"))?;
+                            let rf = slot.1.iter().filter_map(|i| i.as_ref().err());
+                            let ok = record.history.fits(rf.chain(&owed));
+                            ok.ok_or(Behind(r, n, "its refill queue hit the history limit"))?;
                             refilled = refilled.saturating_add(owed.len());
-                            slot.queue.extend(owed.into_iter().map(SlotItem::Refill));
-                            slot.end = record.history.newest();
-                            if let Some(tx) = &record.live.tx {
-                                stale.push(std::mem::replace(&mut slot.rx, tx.subscribe()));
-                            } else if idx != rank {
+                            slot.1.extend(owed.into_iter().map(Err));
+                            slot.2 = record.history.newest();
+                            match &record.live.tx {
+                                Some(tx) => slot.0 = tx.subscribe(),
                                 // Closed: keep the receiver so `sent` passes leftovers; clear unread lag.
-                                let _ = slot.rx.try_recv();
+                                None if idx != rank => drop(slot.0.try_recv()),
+                                None => {}
                             }
                         }
                         Ok((refilled, total))
@@ -2801,10 +2788,7 @@ impl Subscriber {
                         Err(RefillRefused::Restarted(generation)) => {
                             return Some(self.restarted(generation));
                         }
-                        Err(e @ (Behind(dp_rank, skipped) | Limit(dp_rank, skipped))) => {
-                            let why = matches!(e, Limit(..))
-                                .then_some("its refill queue hit the history limit")
-                                .unwrap_or("the history no longer reaches back");
+                        Err(Behind(dp_rank, skipped, why)) => {
                             self.done = true;
                             return Some(Err(Status::data_loss(format!(
                                 "SubscribeKvEvents: subscriber of {} fell {skipped} batches \
@@ -2814,7 +2798,7 @@ impl Subscriber {
                         }
                     }
                 }
-                LiveEvent::Closed => return None,
+                Err(LiveErr::Closed) => return None,
             }
         }
     }
@@ -2950,7 +2934,7 @@ async fn run(
             admission = relay.rank().admit_live(sequence, startup_clear, payload);
         }
         match admission {
-            Admission::Accept => relay.relay_live(sequence, decoded),
+            Admission::Accept => relay.relay_live(sequence, decoded, startup_clear),
             Admission::Duplicate => {
                 let copy = {
                     let mut record = relay.rank();
@@ -2986,7 +2970,7 @@ async fn run(
                         continue;
                     }
                 }
-                relay.relay_live(sequence, decoded);
+                relay.relay_live(sequence, decoded, startup_clear);
             }
         }
     }
@@ -3037,8 +3021,11 @@ impl Relaying<'_> {
 
     /// The load source is told of progress first, so the load record the batch carries already
     /// counts from it; replayed batches are history, not progress.
-    fn relay_live(&mut self, sequence: u64, decoded: Decoded) {
+    fn relay_live(&mut self, sequence: u64, decoded: Decoded, startup_clear: bool) {
         self.note_progress();
+        if startup_clear && self.rank().started_at.is_none() {
+            self.rank().startup_clear = true;
+        }
         self.relay_from(sequence, decoded, None);
     }
 
