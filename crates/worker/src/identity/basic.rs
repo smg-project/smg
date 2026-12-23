@@ -1622,36 +1622,47 @@ impl BasicWorker {
 
     async fn grpc_health_check(&self) -> WorkerResult<bool> {
         let timeout = Duration::from_secs(self.metadata.health_config.timeout_secs);
-        let maybe = self.engine_connection().await?;
-        let Some(backend_client) = maybe else {
-            tracing::error!(
-                "Worker {} is not a gRPC worker but connection mode is gRPC",
-                self.metadata.redacted_url
-            );
-            return Ok(false);
-        };
-
-        match time::timeout(timeout, backend_client.health_check()).await {
-            Ok(Ok(healthy)) => {
-                tracing::debug!(
-                    "gRPC health OK for {}: healthy={}",
-                    self.metadata.redacted_url,
-                    healthy
-                );
-                Ok(healthy)
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    "gRPC health RPC error for {}: {err:?}",
+        let rpc_started = AtomicBool::new(false);
+        let probe = async {
+            let Some(backend_client) = self.engine_connection().await? else {
+                tracing::error!(
+                    "Worker {} is not a gRPC worker but connection mode is gRPC",
                     self.metadata.redacted_url
                 );
-                Ok(false)
+                return Ok(false);
+            };
+            rpc_started.store(true, Ordering::Relaxed);
+            match backend_client.health_check().await {
+                Ok(healthy) => {
+                    tracing::debug!(
+                        "gRPC health OK for {}: healthy={}",
+                        self.metadata.redacted_url,
+                        healthy
+                    );
+                    Ok(healthy)
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "gRPC health RPC error for {}: {err:?}",
+                        self.metadata.redacted_url
+                    );
+                    Ok(false)
+                }
             }
-            Err(_) => {
-                tracing::warn!("gRPC health timed out for {}", self.metadata.redacted_url);
-                Ok(false)
-            }
-        }
+        };
+        time::timeout(timeout, probe).await.unwrap_or_else(|_| {
+            let phase = if rpc_started.load(Ordering::Relaxed) {
+                "awaiting the health RPC"
+            } else {
+                "connecting"
+            };
+            tracing::warn!(
+                "gRPC health timed out after {}s {phase} for {}",
+                timeout.as_secs(),
+                self.metadata.redacted_url
+            );
+            Ok(false)
+        })
     }
 
     /// Liveness check for a ZMQ worker.
