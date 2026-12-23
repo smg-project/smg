@@ -51,6 +51,7 @@ mod decode_call;
 mod dispatched;
 mod each_worker;
 mod earlier_leases;
+mod epd_staffing;
 mod in_flight;
 mod in_flight_pair;
 mod limits;

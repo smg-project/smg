@@ -610,8 +610,7 @@ So as many held requests as the scheduler's cap allows are placed together, and 
 |---|---|
 | The hold is full, or the request's queue is at its `size`. | 429, code `policy_hold_full`, with `Retry-After`. |
 | The request waited past its queue's `timeout_ms`. | 429, code `policy_hold_timeout`, with `Retry-After`. |
-| A request of a queue with `can_preempt` put this placed request out, before the head of its answer. | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
-| The same, behind the head of a stream and before its first data frame. | The stream ends with no event behind its 200 head. No header marks it: the head has left. |
+| A request of a queue with `can_preempt` put this placed request out, before its first data frame (including on a stream). | 503, code `policy_preempted`, with `X-SMG-Preempted: true` and a `Retry-After` of 1 second. |
 | The gateway shuts down. | 503, code `server_shutting_down`, with `Retry-After`. |
 | Under a controller, over gRPC: the request gets no worker within `--queue-timeout-secs` of the request queue's permit. The wait for its turn between two asks does not count. | 503, code `selection_queue_timeout`, with a `Retry-After` of 2 seconds: see [A held request](what-breaks-when-a-part-fails.md#a-held-request). |
 
