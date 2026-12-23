@@ -1174,6 +1174,7 @@ thread_local! {
     static AT_THE_REJUDGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STEP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static AT_THE_ROOM_STORED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    static AT_THE_FIT_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 pub(super) fn run_the_rejudge_step() {
@@ -1204,6 +1205,16 @@ pub(super) fn run_the_room_stored_step() {
 
 pub(crate) fn at_the_room_stored(step: impl FnOnce() + 'static) {
     AT_THE_ROOM_STORED.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
+pub(super) fn run_the_fit_read_step() {
+    if let Some(step) = AT_THE_FIT_READ.try_with(RefCell::take).ok().flatten() {
+        step();
+    }
+}
+
+pub(super) fn at_the_fit_read(step: impl FnOnce() + 'static) {
+    AT_THE_FIT_READ.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
 pub(super) fn at_the_crossing(step: impl FnMut() + 'static) {

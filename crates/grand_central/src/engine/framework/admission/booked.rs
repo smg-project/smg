@@ -718,8 +718,70 @@ struct EnvSeg {
     c: f64,
     res: f64,
     room: f64,
-    slot: u32,
+    slots: [u32; RULES],
+    slots_len: u8,
     rule: u8,
+    tied: bool,
+    overflow: bool,
+}
+
+impl EnvSeg {
+    #[inline(always)]
+    fn single(
+        (x0, x1): (f64, f64),
+        (m, c, res, room): (f64, f64, f64, f64),
+        (slot, rule, tied): (u32, u8, bool),
+    ) -> Self {
+        let mut slots = [NO_SLOT; RULES];
+        slots[0] = slot;
+        Self {
+            x0,
+            x1,
+            m,
+            c,
+            res,
+            room,
+            slots,
+            slots_len: 1,
+            rule,
+            tied,
+            overflow: false,
+        }
+    }
+
+    #[inline(always)]
+    fn witnesses(&self) -> &[u32] {
+        &self.slots[..usize::from(self.slots_len)]
+    }
+
+    #[inline(always)]
+    fn is_ambiguous(&self) -> bool {
+        self.tied || self.slots_len > 1 || self.overflow
+    }
+
+    #[inline(always)]
+    fn same_geometry(&self, other: &Self) -> bool {
+        self.m.to_bits() == other.m.to_bits()
+            && self.c.to_bits() == other.c.to_bits()
+            && self.res.to_bits() == other.res.to_bits()
+            && self.room.to_bits() == other.room.to_bits()
+            && self.rule == other.rule
+            && self.tied == other.tied
+            && self.overflow == other.overflow
+            && self.witnesses() == other.witnesses()
+    }
+
+    #[inline(always)]
+    fn same(&self, other: &Self) -> bool {
+        self.x0.to_bits() == other.x0.to_bits()
+            && self.x1.to_bits() == other.x1.to_bits()
+            && self.same_geometry(other)
+    }
+}
+
+#[inline(always)]
+fn same_env(a: &[EnvSeg], b: &[EnvSeg]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y))
 }
 
 #[inline(always)]
@@ -734,11 +796,50 @@ fn pos_div(num: f64, den: f64) -> f64 {
 
 #[inline(always)]
 fn strict_upper_x(room: f64, a: f64) -> f64 {
-    let mut pm = pos_div(room, a);
-    while pm.is_finite() && a * pm < room {
-        pm = f64::from_bits(pm.to_bits() + 1);
+    if room <= 0.0 || room.is_nan() {
+        return 0.0;
     }
-    pm
+    const LIMIT: u64 = u32::MAX as u64 + 1;
+    let q = room / a;
+    if !q.is_finite() || q >= (LIMIT as f64) + 2.0 {
+        return f64::INFINITY;
+    }
+    let mut p = if q <= 0.0 {
+        0_u64
+    } else {
+        (q.floor() as u64).min(LIMIT)
+    };
+    while p > 0 && ((p - 1) as f64) * a >= room {
+        p -= 1;
+    }
+    while p < LIMIT && (p as f64) * a < room {
+        p += 1;
+    }
+    if p == LIMIT {
+        f64::INFINITY
+    } else {
+        p as f64
+    }
+}
+
+#[inline(always)]
+fn eval_hi(x: f64, hi: f64) -> f64 {
+    if hi.is_finite() {
+        hi
+    } else {
+        f64::from(u32::MAX).max(x)
+    }
+}
+
+#[inline(always)]
+fn line_tol((c1, m1): (f64, f64), (c2, m2): (f64, f64), x: f64) -> f64 {
+    let mag = c1.max(c2) + m1.max(m2) * x;
+    (64.0 * f64::EPSILON * mag).max(f64::MIN_POSITIVE)
+}
+
+#[inline(always)]
+fn env_tol(sa: EnvSeg, sb: EnvSeg, x: f64) -> f64 {
+    line_tol((sa.c, sa.m), (sb.c, sb.m), x)
 }
 
 fn build_worker_env(
@@ -776,17 +877,15 @@ fn build_worker_env(
             }
         }
     }
+    if p_max == 0.0 {
+        return;
+    }
     if n == 0 {
-        out.push(EnvSeg {
-            x0: 0.0,
-            x1: p_max,
-            m: 0.0,
-            c: f64::INFINITY,
-            res: 0.0,
-            room: f64::INFINITY,
-            slot,
-            rule: u8::MAX,
-        });
+        out.push(EnvSeg::single(
+            (0.0, p_max),
+            (0.0, f64::INFINITY, 0.0, f64::INFINITY),
+            (slot, u8::MAX, false),
+        ));
         return;
     }
     lines[..n].sort_unstable_by(|a, b| {
@@ -820,30 +919,36 @@ fn build_worker_env(
     for (i, &(x0, m, c, res, rule, room)) in stack[..top].iter().enumerate() {
         let x1 = if i + 1 < top { stack[i + 1].0 } else { p_max };
         if x0 < x1 {
-            out.push(EnvSeg {
-                x0,
-                x1,
-                m,
-                c,
-                res,
-                room,
-                slot,
-                rule,
+            let x1e = eval_hi(x0, x1);
+            let prev_rule = if i > 0 { stack[i - 1].4 } else { u8::MAX };
+            let next_rule = if i + 1 < top { stack[i + 1].4 } else { u8::MAX };
+            let tied = lines[..n].iter().any(|&(om, oc, _, orule, _)| {
+                if orule == rule {
+                    return false;
+                }
+                let t0 = line_tol((c, m), (oc, om), x0);
+                let t1 = line_tol((c, m), (oc, om), x1e);
+                let d0 = (oc - om * x0) - (c - m * x0);
+                let d1 = (oc - om * x1e) - (c - m * x1e);
+                (d0 <= t0 && d1 <= t1)
+                    || (orule != prev_rule && d0 <= t0)
+                    || (orule != next_rule && d1 <= t1)
             });
+            out.push(EnvSeg::single(
+                (x0, x1),
+                (m, c, res, room),
+                (slot, rule, tied),
+            ));
         }
     }
 }
 
 fn push_seg(dst: &mut Vec<EnvSeg>, seg: EnvSeg) {
     if seg.x0 < seg.x1 {
-        if let Some(prev) = dst.last_mut().filter(|p| {
-            p.x1 == seg.x0
-                && p.slot == seg.slot
-                && p.rule == seg.rule
-                && p.m == seg.m
-                && p.c == seg.c
-                && p.room == seg.room
-        }) {
+        if let Some(prev) = dst
+            .last_mut()
+            .filter(|p| p.x1 == seg.x0 && p.same_geometry(&seg))
+        {
             prev.x1 = seg.x1;
             return;
         }
@@ -852,28 +957,90 @@ fn push_seg(dst: &mut Vec<EnvSeg>, seg: EnvSeg) {
 }
 
 #[inline(always)]
-fn pick_parallel(a: EnvSeg, b: EnvSeg) -> EnvSeg {
-    if a.c.is_infinite() || b.c.is_infinite() {
-        return if a.c.is_infinite() && (!b.c.is_infinite() || a.x1 >= b.x1) {
-            a
+fn merge_witnesses(mut win: EnvSeg, other: EnvSeg) -> EnvSeg {
+    win.tied |= other.tied;
+    win.overflow |= other.overflow;
+    for &s in other.witnesses() {
+        let len = usize::from(win.slots_len);
+        if win.slots[..len].contains(&s) {
+            continue;
+        }
+        if len < RULES {
+            win.slots[len] = s;
+            win.slots_len += 1;
         } else {
-            b
-        };
+            win.overflow = true;
+            break;
+        }
     }
-    if a.rule == b.rule && a.rule != u8::MAX && a.room != b.room {
-        return if a.room > b.room { a } else { b };
-    }
-    if a.c != b.c {
-        return if a.c > b.c { a } else { b };
-    }
-    if a.res != b.res {
-        return if a.res > b.res { a } else { b };
-    }
-    if a.x1 >= b.x1 {
-        a
+    win
+}
+
+#[inline(always)]
+fn pick_parallel_winner(a: EnvSeg, b: EnvSeg) -> (EnvSeg, EnvSeg) {
+    let a_wins = if a.c.is_infinite() || b.c.is_infinite() {
+        a.c.is_infinite() && (!b.c.is_infinite() || a.x1 >= b.x1)
+    } else if a.rule == b.rule && a.rule != u8::MAX && a.room != b.room {
+        a.room > b.room
+    } else if a.c != b.c {
+        a.c > b.c
+    } else if a.res != b.res {
+        a.res > b.res
+    } else if a.tied != b.tied {
+        !a.tied
     } else {
-        b
+        a.x1 >= b.x1
+    };
+    if a_wins {
+        (a, b)
+    } else {
+        (b, a)
     }
+}
+
+#[inline(always)]
+fn combine_parallel(sa: EnvSeg, sb: EnvSeg, x: f64, hi: f64) -> EnvSeg {
+    if sa.c.is_infinite() || sb.c.is_infinite() {
+        return pick_parallel_winner(sa, sb).0;
+    }
+    let tol = env_tol(sa, sb, eval_hi(x, hi));
+    let (amb_a, amb_b) = (sa.is_ambiguous(), sb.is_ambiguous());
+    if sa.rule == sb.rule && sa.rule != u8::MAX {
+        if sa.room > sb.room {
+            return if (!amb_a && !amb_b) || (sa.c - sb.c) > 2.0 * tol {
+                sa
+            } else {
+                merge_witnesses(sa, sb)
+            };
+        }
+        if sb.room > sa.room {
+            return if (!amb_a && !amb_b) || (sb.c - sa.c) > 2.0 * tol {
+                sb
+            } else {
+                merge_witnesses(sb, sa)
+            };
+        }
+        if !amb_a && !amb_b {
+            return if sa.x1 >= sb.x1 { sa } else { sb };
+        }
+        if !amb_a && sb.tied && sb.slots_len == 1 && !sb.overflow {
+            return sa;
+        }
+        if !amb_b && sa.tied && sa.slots_len == 1 && !sa.overflow {
+            return sb;
+        }
+        let (w, other) = pick_parallel_winner(sa, sb);
+        return merge_witnesses(w, other);
+    }
+    let t_scale = if amb_a || amb_b { 2.0 } else { 1.0 };
+    if sa.c - sb.c > t_scale * tol {
+        return sa;
+    }
+    if sb.c - sa.c > t_scale * tol {
+        return sb;
+    }
+    let (w, other) = pick_parallel_winner(sa, sb);
+    merge_witnesses(w, other)
 }
 
 fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
@@ -910,46 +1077,82 @@ fn merge_env(a: &[EnvSeg], b: &[EnvSeg], dst: &mut Vec<EnvSeg>) {
                 let hi = sa.x1.min(sb.x1);
                 if x < hi {
                     if sa.c.is_infinite() || sb.c.is_infinite() || sa.m == sb.m {
-                        let w = pick_parallel(sa, sb);
+                        let w = combine_parallel(sa, sb, x, hi);
                         push_seg(dst, EnvSeg { x0: x, x1: hi, ..w });
                     } else {
-                        let xc = (sa.c - sb.c) / (sa.m - sb.m);
-                        let (steep, flat) = if sa.m > sb.m { (sa, sb) } else { (sb, sa) };
-                        if x < xc && xc < hi {
-                            push_seg(
-                                dst,
-                                EnvSeg {
-                                    x0: x,
-                                    x1: xc,
-                                    ..steep
-                                },
-                            );
-                            push_seg(
-                                dst,
-                                EnvSeg {
-                                    x0: xc,
-                                    x1: hi,
-                                    ..flat
-                                },
-                            );
-                        } else if xc <= x {
+                        let hi_e = eval_hi(x, hi);
+                        let (ya0, yb0) = (sa.c - sa.m * x, sb.c - sb.m * x);
+                        let (ya1, yb1) = (sa.c - sa.m * hi_e, sb.c - sb.m * hi_e);
+                        let scale = if sa.is_ambiguous() || sb.is_ambiguous() {
+                            2.0
+                        } else {
+                            1.0
+                        };
+                        let (t0, t1) = (scale * env_tol(sa, sb, x), scale * env_tol(sa, sb, hi_e));
+                        if ya0 - yb0 > t0 && ya1 - yb1 > t1 {
                             push_seg(
                                 dst,
                                 EnvSeg {
                                     x0: x,
                                     x1: hi,
-                                    ..flat
+                                    ..sa
+                                },
+                            );
+                        } else if yb0 - ya0 > t0 && yb1 - ya1 > t1 {
+                            push_seg(
+                                dst,
+                                EnvSeg {
+                                    x0: x,
+                                    x1: hi,
+                                    ..sb
+                                },
+                            );
+                        } else if (ya0 - yb0).abs() <= t0 && (ya1 - yb1).abs() <= t1 {
+                            let (w, other) = pick_parallel_winner(sa, sb);
+                            let merged = merge_witnesses(w, other);
+                            push_seg(
+                                dst,
+                                EnvSeg {
+                                    x0: x,
+                                    x1: hi,
+                                    ..merged
                                 },
                             );
                         } else {
-                            push_seg(
-                                dst,
-                                EnvSeg {
-                                    x0: x,
-                                    x1: hi,
-                                    ..steep
-                                },
-                            );
+                            let xc = (sa.c - sb.c) / (sa.m - sb.m);
+                            let (steep, flat) = if sa.m > sb.m { (sa, sb) } else { (sb, sa) };
+                            if x < xc && xc < hi {
+                                push_seg(
+                                    dst,
+                                    EnvSeg {
+                                        x0: x,
+                                        x1: xc,
+                                        ..steep
+                                    },
+                                );
+                                push_seg(
+                                    dst,
+                                    EnvSeg {
+                                        x0: xc,
+                                        x1: hi,
+                                        ..flat
+                                    },
+                                );
+                            } else if xc <= x {
+                                let w = if (ya0 - yb0).abs() <= t0 {
+                                    merge_witnesses(flat, steep)
+                                } else {
+                                    flat
+                                };
+                                push_seg(dst, EnvSeg { x0: x, x1: hi, ..w });
+                            } else {
+                                let w = if (ya1 - yb1).abs() <= t1 {
+                                    merge_witnesses(steep, flat)
+                                } else {
+                                    steep
+                                };
+                                push_seg(dst, EnvSeg { x0: x, x1: hi, ..w });
+                            }
                         }
                     }
                 }
@@ -981,6 +1184,10 @@ struct EnvTree {
     dirty_leaves: Vec<u32>,
     cur: Vec<usize>,
     next: Vec<usize>,
+    leaf_scratch: Vec<EnvSeg>,
+    merge_scratch: Vec<EnvSeg>,
+    #[cfg(test)]
+    merge_count: usize,
 }
 
 impl EnvTree {
@@ -1002,11 +1209,13 @@ impl EnvTree {
         self.leaf_dirty.resize(new_cap, false);
         self.node_dirty.resize(new_cap, false);
         self.dirty_leaves
-            .reserve(new_cap.saturating_sub(self.dirty_leaves.capacity()));
-        self.cur
-            .reserve(new_cap.saturating_sub(self.cur.capacity()));
-        self.next
-            .reserve(new_cap.saturating_sub(self.next.capacity()));
+            .reserve(new_cap.saturating_sub(self.dirty_leaves.len()));
+        self.cur.reserve(new_cap.saturating_sub(self.cur.len()));
+        self.next.reserve(new_cap.saturating_sub(self.next.len()));
+        self.leaf_scratch
+            .reserve(RULES.saturating_sub(self.leaf_scratch.len()));
+        self.merge_scratch
+            .reserve(new_cap.saturating_sub(self.merge_scratch.len()));
         for i in (1..new_cap).rev() {
             merge_node(&mut self.nodes, i);
         }
@@ -1022,13 +1231,18 @@ impl EnvTree {
 
     fn set(&mut self, slot: u32, rq: &Row, rule_cfg: (&[RequestTerms; RULES], u8, usize)) {
         let leaf = self.cap + slot as usize;
-        build_worker_env(slot, rq, rule_cfg, &mut self.nodes[leaf]);
+        build_worker_env(slot, rq, rule_cfg, &mut self.leaf_scratch);
+        if same_env(&self.nodes[leaf], &self.leaf_scratch) {
+            return;
+        }
+        self.nodes[leaf].clear();
+        self.nodes[leaf].extend_from_slice(&self.leaf_scratch);
         self.mark_leaf(slot);
     }
 
     fn remove(&mut self, slot: u32) {
         let idx = slot as usize;
-        if idx >= self.cap {
+        if idx >= self.cap || self.nodes[self.cap + idx].is_empty() {
             return;
         }
         self.nodes[self.cap + idx].clear();
@@ -1053,7 +1267,20 @@ impl EnvTree {
             self.next.clear();
             for &node in &self.cur {
                 self.node_dirty[node] = false;
-                merge_node(&mut self.nodes, node);
+                merge_env(
+                    &self.nodes[2 * node],
+                    &self.nodes[2 * node + 1],
+                    &mut self.merge_scratch,
+                );
+                #[cfg(test)]
+                {
+                    self.merge_count += 1;
+                }
+                if same_env(&self.nodes[node], &self.merge_scratch) {
+                    continue;
+                }
+                self.nodes[node].clear();
+                self.nodes[node].extend_from_slice(&self.merge_scratch);
                 let p = node >> 1;
                 if p > 0 && !self.node_dirty[p] {
                     self.node_dirty[p] = true;
@@ -1079,15 +1306,46 @@ impl EnvTree {
             return false;
         }
         let k = env.partition_point(|s| s.x0 <= p).saturating_sub(1);
-        let hit = |slot: u32| {
+        let hit_slot = |slot: u32| {
             rows.get(slot as usize)
                 .and_then(|r| *r)
                 .is_some_and(|(_, rq, _)| (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < rq[r]))
         };
-        hit(env[k].slot)
-            || (k > 0 && hit(env[k - 1].slot))
-            || (k + 1 < env.len() && hit(env[k + 1].slot))
+        let p_tol = 64.0 * f64::EPSILON * p.max(1.0);
+        let mut lo = k;
+        while lo > 0 && p - env[lo - 1].x1 <= p_tol {
+            lo -= 1;
+        }
+        if lo == k && k > 0 {
+            lo = k - 1;
+        }
+        let mut hi = k;
+        while hi + 1 < env.len() && env[hi + 1].x0 - p <= p_tol {
+            hi += 1;
+        }
+        if hi == k && k + 1 < env.len() {
+            hi = k + 1;
+        }
+        let mut overflow = false;
+        for seg in &env[lo..=hi] {
+            if seg.witnesses().iter().any(|&slot| hit_slot(slot)) {
+                return true;
+            }
+            overflow |= seg.overflow;
+        }
+        overflow
+            && rows
+                .iter()
+                .flatten()
+                .any(|(_, rq, _)| (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < rq[r]))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FitRead {
+    Decided(bool),
+    Overflow,
+    MaskMismatch,
 }
 
 #[derive(Debug)]
@@ -1100,11 +1358,13 @@ pub(super) struct LevelSnap {
 }
 
 impl LevelSnap {
-    fn new(rc: usize) -> Self {
+    fn new(rc: usize, init_on: u8) -> Self {
         let zeros = || std::array::from_fn(|_| AtomicU64::new(0));
         Self {
             seq: AtomicU64::new(0),
-            flags: AtomicU64::new((1 << 1) | (u64::from(u8::MAX) << 16)),
+            flags: AtomicU64::new(
+                (1 << 1) | (u64::from(u8::MAX) << 16) | (u64::from(init_on) << 24),
+            ),
             max_rq: zeros(),
             best: std::array::from_fn(|_| AtomicU64::new(0)),
             pts: (rc >= 2).then(|| Box::new(std::array::from_fn(|_| zeros()))),
@@ -1114,7 +1374,7 @@ impl LevelSnap {
     fn write(
         &self,
         rc: usize,
-        (usable, exact): (bool, bool),
+        (usable, exact, on): (bool, bool, u8),
         max_rq: &Row,
         best: Option<Best>,
         (pts, pts_len): (&[Row; FRONTIER_CAP], usize),
@@ -1125,7 +1385,8 @@ impl LevelSnap {
         let flags = u64::from(usable)
             | (u64::from(exact) << 1)
             | ((pts_len as u64) << 8)
-            | (u64::from(best.map_or(u8::MAX, |b| b.1 as u8)) << 16);
+            | (u64::from(best.map_or(u8::MAX, |b| b.1 as u8)) << 16)
+            | (u64::from(on) << 24);
         self.flags.store(flags, Relaxed);
         for (dst, &val) in self.max_rq.iter().zip(max_rq).take(rc) {
             dst.store(val.to_bits(), Relaxed);
@@ -1160,26 +1421,34 @@ impl LevelSnap {
         }
     }
 
-    fn read_fits(&self, rc: usize, asked: &Row, on: u8) -> Option<bool> {
+    fn read_fits(&self, rc: usize, asked: &Row, on: u8) -> FitRead {
         let hit = |row: &[AtomicU64; RULES]| {
             (0..rc).all(|r| on & (1 << r) == 0 || asked[r] < f64::from_bits(row[r].load(Relaxed)))
         };
         let multi = on.count_ones() >= 2;
         self.read(|s| {
             let flags = s.flags.load(Relaxed);
+            let snap_on = ((flags >> 24) & 0xff) as u8;
+            if snap_on != on {
+                return FitRead::MaskMismatch;
+            }
             let (usable, exact) = (flags & 1 != 0, flags & 2 != 0);
             let len = (((flags >> 8) & 0xff) as usize).min(FRONTIER_CAP);
             if !usable || !hit(&s.max_rq) {
-                return Some(false);
+                return FitRead::Decided(false);
             }
             if !multi
                 || s.pts
                     .as_deref()
                     .is_none_or(|pts| pts.iter().take(len).any(hit))
             {
-                return Some(true);
+                return FitRead::Decided(true);
             }
-            exact.then_some(false)
+            if exact {
+                FitRead::Decided(false)
+            } else {
+                FitRead::Overflow
+            }
         })
     }
 
@@ -1211,8 +1480,8 @@ pub(super) struct RequestState {
     active_on: u8,
 }
 
-/// Per-pool request-room snapshot: lock-free dirty marks on writes, seqlock reads when clean,
-/// and amortized lazy reconciliation under `inner` when dirty.
+/// Per-pool request-room snapshot: published at the end of room-update batches off the arrival
+/// path, lock-free dirty marks on pick/send/release, and mask-checked seqlock reads when clean.
 #[derive(Debug)]
 pub(super) struct RequestPool {
     rule_at: Box<[usize]>,
@@ -1249,7 +1518,7 @@ impl RequestPool {
             dirty_gen: AtomicU64::new(0),
             clean_gen: AtomicU64::new(0),
             active_on: AtomicU8::new(init_on),
-            snaps: (0..levels).map(|_| LevelSnap::new(rc)).collect(),
+            snaps: (0..levels).map(|_| LevelSnap::new(rc, init_on)).collect(),
             inner: Mutex::new(st),
         })
     }
@@ -1261,6 +1530,36 @@ impl RequestPool {
             .levels
             .get(level)
             .map_or(0, |lvl| lvl.env.root_env().len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn env_merge_count(&self, level: usize) -> usize {
+        self.inner
+            .lock()
+            .levels
+            .get(level)
+            .map_or(0, |lvl| lvl.env.merge_count)
+    }
+
+    #[cfg(test)]
+    pub(super) fn env_scratch_capacities(&self, level: usize) -> (usize, usize, usize, usize) {
+        self.inner
+            .lock()
+            .levels
+            .get(level)
+            .map_or((0, 0, 0, 0), |lvl| {
+                (
+                    lvl.env.cap,
+                    lvl.env.dirty_leaves.capacity(),
+                    lvl.env.cur.capacity(),
+                    lvl.env.next.capacity(),
+                )
+            })
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_clean(&self) -> bool {
+        self.clean_gen.load(SeqCst) >= self.dirty_gen.load(SeqCst)
     }
 
     fn active_mask(&self, lim: &LoadLimits) -> u8 {
@@ -1330,17 +1629,19 @@ impl RequestPool {
         self.dirty_gen.fetch_add(1, SeqCst);
     }
 
-    fn reconcile(&self, lim: &LoadLimits, on: u8) {
+    pub(super) fn reconcile(&self, lim: &LoadLimits) {
+        let on = self.active_mask(lim);
         let want = self.dirty_gen.load(SeqCst);
         if self.clean_gen.load(SeqCst) >= want && self.active_on.load(SeqCst) == on {
             return;
         }
         let mut st = self.inner.lock();
-        self.drain_locked(&mut st, lim, on);
+        self.drain_locked(&mut st, lim);
     }
 
-    fn drain_locked(&self, st: &mut RequestState, lim: &LoadLimits, on: u8) {
+    fn drain_locked(&self, st: &mut RequestState, lim: &LoadLimits) {
         let target = self.dirty_gen.load(SeqCst);
+        let on = self.active_mask(lim);
         let mask_changed = st.active_on != on;
         if !mask_changed && self.clean_gen.load(SeqCst) >= target {
             return;
@@ -1349,15 +1650,15 @@ impl RequestPool {
         if mask_changed {
             st.active_on = on;
             let rc = self.rule_at.len();
-            if rc >= 3 {
-                for (lvl_idx, lvl) in st.levels.iter_mut().enumerate() {
+            for (lvl_idx, lvl) in st.levels.iter_mut().enumerate() {
+                if rc >= 3 {
                     for (slot, row) in lvl.rows.iter().enumerate() {
                         if let Some((_, rq, _)) = row {
                             lvl.env.set(slot as u32, rq, (&self.rule_terms, on, rc));
                         }
                     }
-                    changed |= 1 << lvl_idx;
                 }
+                changed |= 1 << lvl_idx;
             }
         }
         self.dirty.drain(|idx| {
@@ -1471,6 +1772,9 @@ impl RequestPool {
             let usable = rc > 0 && !lvl.heaps[0].heap.is_empty();
             let (mut max_rq, mut best): (Row, Option<Best>) = ([0.0; RULES], None);
             for (r, &at) in self.rule_at.iter().enumerate() {
+                if on & (1 << r) == 0 {
+                    continue;
+                }
                 if let Some((_, rq, cp)) = lvl.heaps[r]
                     .heap
                     .first()
@@ -1486,38 +1790,50 @@ impl RequestPool {
                 }
             }
             let (mut pts, mut pts_len, mut exact) = ([[0.0; RULES]; FRONTIER_CAP], 0_usize, true);
-            if rc >= 2 && usable {
-                let root_dom = lvl.heaps[..rc].iter().find_map(|h| {
-                    let (_, rq, _) = lvl.rows[h.heap.first()?.1 as usize]?;
-                    dom(&rq, &max_rq).then_some(rq)
-                });
+            if rc >= 2 && usable && on.count_ones() >= 2 {
+                let root_dom = lvl.heaps[..rc]
+                    .iter()
+                    .enumerate()
+                    .filter(|(r, _)| on & (1 << r) != 0)
+                    .find_map(|(_, h)| {
+                        let (_, rq, _) = lvl.rows[h.heap.first()?.1 as usize]?;
+                        dom(&rq, &max_rq).then_some(rq)
+                    });
                 if let Some(rq) = root_dom {
                     (pts[0], pts_len) = (rq, 1);
                 } else if rc == 2 {
                     (pts_len, exact) = lvl.dom.frontier_2d(&mut pts);
                 } else {
                     lvl.env.flush();
-                    for (seen, seg) in lvl.env.root_env().iter().enumerate() {
-                        if seen == FRONTIER_WORKERS {
+                    let mut seen = 0_usize;
+                    'env: for seg in lvl.env.root_env() {
+                        if seg.overflow {
                             exact = false;
                             break;
                         }
-                        let Some((_, rq, _)) = lvl.rows[seg.slot as usize] else {
-                            continue;
-                        };
-                        if pts[..pts_len].iter().any(|p| dom(p, &rq)) {
-                            continue;
-                        }
-                        if pts_len < FRONTIER_CAP {
-                            (pts[pts_len], pts_len) = (rq, pts_len + 1);
-                        } else {
-                            exact = false;
-                            break;
+                        for &slot in seg.witnesses() {
+                            if seen == FRONTIER_WORKERS {
+                                exact = false;
+                                break 'env;
+                            }
+                            seen += 1;
+                            let Some((_, rq, _)) = lvl.rows[slot as usize] else {
+                                continue;
+                            };
+                            if pts[..pts_len].iter().any(|p| dom(p, &rq)) {
+                                continue;
+                            }
+                            if pts_len < FRONTIER_CAP {
+                                (pts[pts_len], pts_len) = (rq, pts_len + 1);
+                            } else {
+                                exact = false;
+                                break 'env;
+                            }
                         }
                     }
                 }
             }
-            self.snaps[lvl_idx].write(rc, (usable, exact), &max_rq, best, (&pts, pts_len));
+            self.snaps[lvl_idx].write(rc, (usable, exact, on), &max_rq, best, (&pts, pts_len));
         }
     }
 
@@ -1525,19 +1841,37 @@ impl RequestPool {
         let Some(snap) = self.snaps.get(level) else {
             return false;
         };
-        let (mut asked, mut on, rc) = ([0.0; RULES], 0_u8, self.rule_at.len());
-        for (r, &at) in self.rule_at.iter().enumerate() {
-            if !lim.counts_nothing(&lim.rules[at]) {
-                asked[r] = lim.rules[at]
-                    .request_terms
-                    .load_of(part.tokens, part.output);
-                on |= 1 << r;
+        let rc = self.rule_at.len();
+        loop {
+            let (mut asked, mut on) = ([0.0; RULES], 0_u8);
+            for (r, &at) in self.rule_at.iter().enumerate() {
+                if !lim.counts_nothing(&lim.rules[at]) {
+                    asked[r] = lim.rules[at]
+                        .request_terms
+                        .load_of(part.tokens, part.output);
+                    on |= 1 << r;
+                }
             }
-        }
-        on == 0 || {
-            self.reconcile(lim, on);
-            snap.read_fits(rc, &asked, on)
-                .unwrap_or_else(|| self.fits_overflow((level, part), (&asked, on, rc), lim))
+            if on == 0 {
+                return true;
+            }
+            self.reconcile(lim);
+            #[cfg(test)]
+            super::tests::run_the_fit_read_step();
+            match snap.read_fits(rc, &asked, on) {
+                FitRead::Decided(fit) => return fit,
+                FitRead::Overflow => {
+                    if let Some(fit) = self.fits_overflow((level, part), (&asked, on, rc), lim) {
+                        return fit;
+                    }
+                }
+                FitRead::MaskMismatch => {
+                    if self.active_mask(lim) == on {
+                        let mut st = self.inner.lock();
+                        self.drain_locked(&mut st, lim);
+                    }
+                }
+            }
         }
     }
 
@@ -1548,10 +1882,13 @@ impl RequestPool {
         (level, part): (usize, Part),
         (asked, on, rc): (&Row, u8, usize),
         lim: &LoadLimits,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut st = self.inner.lock();
-        self.drain_locked(&mut st, lim, on);
-        st.levels.get_mut(level).is_some_and(|lvl| {
+        self.drain_locked(&mut st, lim);
+        if st.active_on != on {
+            return None;
+        }
+        Some(st.levels.get_mut(level).is_some_and(|lvl| {
             if rc == 2 {
                 lvl.dom.fits_2d(asked[0], asked[1])
             } else {
@@ -1559,12 +1896,12 @@ impl RequestPool {
                 lvl.env
                     .fits(f64::from(part.tokens), (asked, on, rc), &lvl.rows)
             }
-        })
+        }))
     }
 
     fn measure(&self, level: usize, lim: &LoadLimits) -> Option<(bool, Option<Best>)> {
         let snap = self.snaps.get(level)?;
-        self.reconcile(lim, self.active_mask(lim));
+        self.reconcile(lim);
         Some(snap.read_measure())
     }
 }

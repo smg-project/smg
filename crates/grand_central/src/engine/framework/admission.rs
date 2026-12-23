@@ -923,11 +923,11 @@ impl LoadLimits {
     }
 
     pub(crate) fn hears_no_report(&self) -> bool {
-        self.hears_no_report.load(Relaxed)
+        self.hears_no_report.load(Acquire)
     }
 
     fn hear_no_report(&self) {
-        self.hears_no_report.store(true, Relaxed);
+        self.hears_no_report.store(true, Release);
     }
 
     fn counts_nothing(&self, rule: &LoadLimitRule) -> bool {
@@ -1068,6 +1068,17 @@ impl LoadLimits {
 
     fn request_pool(&self, pool: usize) -> Option<&booked::RequestPool> {
         self.pools.get(pool)?.request.as_deref()
+    }
+
+    fn publish_request_pools(&self) {
+        if self.request_pools == 0 {
+            return;
+        }
+        for pr in &self.pools {
+            if let Some(rp) = pr.request.as_deref() {
+                rp.reconcile(self);
+            }
+        }
     }
 
     pub(super) fn usable_word(&self, over: u64) -> u64 {
@@ -3167,6 +3178,9 @@ impl Admitted {
         }
         *last_cursor = LoadCursor::default();
         self.valid_through.store(0, Release);
+        for known in &kept.known {
+            known.load_limits.publish_request_pools();
+        }
     }
 
     pub(crate) fn schedules(&self, admission: usize) -> bool {
@@ -3350,6 +3364,7 @@ impl Admitted {
         if stale_gen != 0 && load_limits.clear_unobservable_stale(stale_gen) {
             reopened = true;
         }
+        load_limits.publish_request_pools();
         reopened
     }
 
@@ -3470,6 +3485,11 @@ impl Admitted {
             for m in kept.workers.values().flat_map(|w| &w.of) {
                 if m.load_limits.reads_request() && m.load_limits.hold.follows() {
                     m.since.publish_request_room();
+                }
+            }
+            for known in &kept.known {
+                if known.load_limits.reads_request() && known.load_limits.hold.follows() {
+                    known.load_limits.publish_request_pools();
                 }
             }
         }
@@ -3766,6 +3786,7 @@ impl Admitted {
     /// Keep the restate lock through logging to preserve transition order.
     fn latched(&self, known: &mut [Known]) {
         for known in known {
+            known.load_limits.publish_request_pools();
             known.load_limits.latched();
             if let Some(admission) = self.admissions.get(known.admission) {
                 let (load_limits, said) = (&known.load_limits, &mut known.said);

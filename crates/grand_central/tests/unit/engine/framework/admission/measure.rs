@@ -1851,7 +1851,7 @@ fn three_rule_alternating_80_worker_pool_avoids_linear_tree_walk_under_pool_lock
     ));
     let now = Instant::now();
     // Workers ordered by r0 room = 100 + i with alternating (r1, r2) rooms (80, 10) and (10, 80).
-    let loads: Vec<_> = pool
+    let mut loads: Vec<_> = pool
         .workers
         .iter()
         .enumerate()
@@ -1864,8 +1864,7 @@ fn three_rule_alternating_80_worker_pool_avoids_linear_tree_walk_under_pool_lock
             (w.url().to_owned(), r)
         })
         .collect();
-    pool.staffed(&LoadSnapshot::from_loads_for_test(loads), now);
-    let _ = pool.load_limits.measure(0);
+    pool.staffed(&LoadSnapshot::from_loads_for_test(loads.clone()), now);
 
     let rp = pool.load_limits.request_pool(0).expect("request pool");
     let flags = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
@@ -1934,6 +1933,43 @@ fn three_rule_alternating_80_worker_pool_avoids_linear_tree_walk_under_pool_lock
     assert!(out.2, "(70, 5) fits even workers");
     assert!(out.3, "(5, 70) fits odd workers");
 
+    // Mutate one worker via reported without warming through measure(0): first lookup stays lock-free.
+    let t1 = now + Duration::from_millis(5);
+    loads[0].1.loads[0].num_waiting_reqs = 1;
+    loads[0].1.sampled_at = Some(t1);
+    let snap1 = Arc::new(LoadSnapshot::from_loads_for_test(loads));
+    pool.admitted.reported(&snap1, &pool.clock, t1);
+    let p_raised = Part {
+        tokens: 85,
+        uncached: 0,
+        output: 5,
+    };
+    let (got1, watcher1) = {
+        let _g = rp.inner.lock();
+        let limits = Arc::clone(&pool.load_limits);
+        let handle = thread::spawn(move || limits.fits_request(p_raised, FIRST));
+        let (tx, rx) = mpsc::channel();
+        let watcher = thread::spawn(move || {
+            let _ = tx.send(handle.join());
+        });
+        (rx.recv_timeout(Duration::from_millis(200)), watcher)
+    };
+    let raised_fit = match got1 {
+        Ok(Ok(v)) => {
+            let _ = watcher1.join();
+            v
+        }
+        Err(_) => {
+            let _ = watcher1.join();
+            panic!("first fits_request after one reported mutation blocked on RequestPool::inner");
+        }
+        Ok(Err(e)) => std::panic::resume_unwind(e),
+    };
+    assert!(
+        raised_fit,
+        "(85, 5) fits worker 0 immediately after single reported mutation"
+    );
+
     // True overflow: 9 distinct 2D Pareto workers + 71 dominated alternating workers force
     // exact == false and exercise logarithmic binary search on EnvTree.
     let t2 = now + Duration::from_millis(10);
@@ -1959,7 +1995,6 @@ fn three_rule_alternating_80_worker_pool_avoids_linear_tree_walk_under_pool_lock
         })
         .collect();
     pool.staffed(&LoadSnapshot::from_loads_for_test(loads_ov), t2);
-    let _ = pool.load_limits.measure(0);
     let flags_ov = rp.snaps.first().expect("level 0 snap").flags.load(SeqCst);
     assert_eq!(
         flags_ov & 2,
@@ -1985,4 +2020,494 @@ fn three_rule_alternating_80_worker_pool_avoids_linear_tree_walk_under_pool_lock
             );
         }
     }
+}
+
+#[test]
+fn prompt_only_fractional_multipliers_keep_feasible_worker_in_both_orders() {
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    for reversed in [false, true] {
+        let tally_r = Arc::clone(&tally);
+        let pool = room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+                let mut r0 = load_limit(
+                    &[(QUEUED, 100.0 * super::super::UNDER_SLACK - 69.0)],
+                    100.0,
+                    None,
+                );
+                r0.index = 1;
+                r0.request_terms = RequestTerms {
+                    prompt: 0.69,
+                    output: 0.0,
+                };
+                let mut r1 = load_limit(
+                    &[(
+                        CostTerm::Load(LoadField::Running),
+                        100.0 * super::super::UNDER_SLACK - 29.0,
+                    )],
+                    100.0,
+                    None,
+                );
+                r1.index = 2;
+                r1.request_terms = RequestTerms {
+                    prompt: 0.29,
+                    output: 0.0,
+                };
+                let mut r2 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 200.0, None);
+                r2.index = 3;
+                r2.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 0.0,
+                };
+                vec![sends, r0, r1, r2]
+            },
+            2,
+        );
+        let now = Instant::now();
+        // Worker A: (69, 100, 200), Worker B: (100, 29, 200).
+        let (a_idx, b_idx) = if reversed { (1, 0) } else { (0, 1) };
+        let mut ra = one_rank_load_reqs_only(1, 0.0, 0.0);
+        ra.loads[0].num_running_reqs = 0;
+        ra.sampled_at = Some(now);
+        let mut rb = one_rank_load_reqs_only(0, 0.0, 0.0);
+        rb.loads[0].num_running_reqs = 1;
+        rb.sampled_at = Some(now);
+        let snap = LoadSnapshot::from_loads_for_test(vec![
+            (pool.workers[a_idx].url().to_owned(), ra),
+            (pool.workers[b_idx].url().to_owned(), rb),
+        ]);
+        pool.staffed(&snap, now);
+
+        for tokens in 95..=105 {
+            let part = Part {
+                tokens,
+                uncached: 0,
+                output: 0,
+            };
+            let want = pool.load_limits.taken_on(0, (0, part), false);
+            let got = pool.load_limits.fits_request(part, FIRST);
+            assert_eq!(
+                got, want,
+                "reversed={reversed} tokens={tokens}: prompt-only fractional cutoff mismatch"
+            );
+        }
+        assert!(
+            pool.load_limits.fits_request(of(100), FIRST),
+            "reversed={reversed}: 100 tokens fits B (100 * 0.29 < 29) even though A rejects 100 * 0.69 == 69"
+        );
+        assert!(
+            !pool.load_limits.fits_request(of(101), FIRST),
+            "reversed={reversed}: 101 tokens fits neither A nor B"
+        );
+    }
+}
+
+#[test]
+fn parallel_line_fractional_multipliers_preserve_ambiguous_witnesses_and_match_exact_scan() {
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    // Parallel-line residual tie in both worker orders plus same-worker tied rules.
+    for (label, a_q, b_q, reversed) in [
+        ("A(21,50,100) vs B(30,27.3,100)", (1, 0), (0, 1), false),
+        ("B(30,27.3,100) vs A(21,50,100)", (1, 0), (0, 1), true),
+        (
+            "tied A(21,27.3,100) vs B(30,27.3,100)",
+            (1, 1),
+            (0, 1),
+            false,
+        ),
+        (
+            "B(30,27.3,100) vs tied A(21,27.3,100)",
+            (1, 1),
+            (0, 1),
+            true,
+        ),
+    ] {
+        let tally_r = Arc::clone(&tally);
+        let pool = room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+                let mut r0 = load_limit(
+                    &[(QUEUED, 30.0 * super::super::UNDER_SLACK - 21.0)],
+                    30.0,
+                    None,
+                );
+                r0.index = 1;
+                r0.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 1.0,
+                };
+                let mut r1 = load_limit(
+                    &[(
+                        CostTerm::Load(LoadField::Running),
+                        50.0 * super::super::UNDER_SLACK - 27.3,
+                    )],
+                    50.0,
+                    None,
+                );
+                r1.index = 2;
+                r1.request_terms = RequestTerms {
+                    prompt: 1.3,
+                    output: 1.3,
+                };
+                let mut r2 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 100.0, None);
+                r2.index = 3;
+                r2.request_terms = RequestTerms {
+                    prompt: 1.0,
+                    output: 0.0,
+                };
+                vec![sends, r0, r1, r2]
+            },
+            2,
+        );
+        let now = Instant::now();
+        let (a_idx, b_idx) = if reversed { (1, 0) } else { (0, 1) };
+        let mut ra = one_rank_load_reqs_only(a_q.0, 0.0, 0.0);
+        ra.loads[0].num_running_reqs = a_q.1;
+        ra.sampled_at = Some(now);
+        let mut rb = one_rank_load_reqs_only(b_q.0, 0.0, 0.0);
+        rb.loads[0].num_running_reqs = b_q.1;
+        rb.sampled_at = Some(now);
+        let snap = LoadSnapshot::from_loads_for_test(vec![
+            (pool.workers[a_idx].url().to_owned(), ra),
+            (pool.workers[b_idx].url().to_owned(), rb),
+        ]);
+        pool.staffed(&snap, now);
+
+        let p7_14 = Part {
+            tokens: 7,
+            uncached: 0,
+            output: 14,
+        };
+        assert!(
+            pool.load_limits.fits_request(p7_14, FIRST),
+            "{label}: (7, 14) fits B (7*1.3 + 14*1.3 = 27.299999999999997 < 27.3)"
+        );
+        for p in 0..=25 {
+            for o in 0..=25 {
+                let part = Part {
+                    tokens: p,
+                    uncached: 0,
+                    output: o,
+                };
+                assert_eq!(
+                    pool.load_limits.fits_request(part, FIRST),
+                    pool.load_limits.taken_on(0, (0, part), false),
+                    "{label}: mismatch at ({p}, {o})"
+                );
+            }
+        }
+    }
+
+    // Differential test with fractional multipliers including nearly-parallel slopes (0.3/0.1 vs 3/1).
+    let term_sets: &[&[(f64, f64)]] = &[
+        &[(0.3, 0.1), (3.0, 1.0), (0.69, 0.0)],
+        &[(0.29, 0.29), (1.3, 1.3), (0.69, 0.13), (0.0, 0.7)],
+    ];
+    for (set_idx, terms) in term_sets.iter().enumerate() {
+        let tally_r = Arc::clone(&tally);
+        let terms_vec = terms.to_vec();
+        let pool = room_holding(
+            sizing(COUNT_ONLY),
+            move |_| {
+                let mut rules = vec![load_limit(
+                    &[(CostTerm::SentRequests, 1.0)],
+                    4.0,
+                    Some(&tally_r),
+                )];
+                let fields = [
+                    (QUEUED, 0.7),
+                    (CostTerm::Load(LoadField::Running), 1.3),
+                    (CostTerm::Load(LoadField::KvUsage), 0.1),
+                    (CostTerm::Load(LoadField::Queued), 0.29),
+                ];
+                for (i, &(a, b)) in terms_vec.iter().enumerate() {
+                    let (field, coeff) = fields[i];
+                    let mut r = load_limit(&[(field, coeff)], 40.0, None);
+                    r.index = i + 1;
+                    r.request_terms = RequestTerms {
+                        prompt: a,
+                        output: b,
+                    };
+                    rules.push(r);
+                }
+                rules
+            },
+            24,
+        );
+        let now = Instant::now();
+        let mut seed = 0xfeed_face_0001_u64.wrapping_add(set_idx as u64);
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        for round in 0..6_usize {
+            let t = now + Duration::from_millis((round + 1) as u64);
+            let loads: Vec<_> = pool
+                .workers
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let q = if i < 12 {
+                        ((i + round) % 12) as i32 * 4
+                    } else {
+                        next().rem_euclid(55)
+                    };
+                    let run = if i < 12 {
+                        ((11 - (i + round) % 12) as i32) * 2
+                    } else {
+                        next().rem_euclid(30)
+                    };
+                    let kv = f64::from(next().rem_euclid(390)) / 1000.0;
+                    let mut r = one_rank_load_reqs_only(q, kv, 0.0);
+                    r.loads[0].num_running_reqs = run;
+                    r.sampled_at = Some(t);
+                    (w.url().to_owned(), r)
+                })
+                .collect();
+            pool.staffed(&LoadSnapshot::from_loads_for_test(loads), t);
+            for p in 0..=40 {
+                for o in 0..=40 {
+                    let part = Part {
+                        tokens: p,
+                        uncached: 0,
+                        output: o,
+                    };
+                    assert_eq!(
+                        pool.load_limits.fits_request(part, FIRST),
+                        pool.load_limits.taken_on(0, (0, part), false),
+                        "fractional set {set_idx} round {round} mismatch at ({p}, {o})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn staircase_128_workers_publishes_outside_arrival_and_skips_nonbinding_env_rebuild() {
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let pool = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut r0 = load_limit(&[(QUEUED, 1.0)], 200.0, None);
+            r0.index = 1;
+            r0.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut r1 = load_limit(&[(CostTerm::Load(LoadField::Running), 1.0)], 200.0, None);
+            r1.index = 2;
+            r1.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            let mut r2 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 1000.0, None);
+            r2.index = 3;
+            r2.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 1.0,
+            };
+            vec![sends, r0, r1, r2]
+        },
+        128,
+    );
+    let now = Instant::now();
+    // Rooms (200 - i, 73 + i, 1000) for i in 0..128: every worker contributes a root segment.
+    let mut loads: Vec<_> = pool
+        .workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let mut r = one_rank_load_reqs_only(i as i32, 0.0, 0.0);
+            r.loads[0].num_running_reqs = (127 - i) as i32;
+            r.sampled_at = Some(now);
+            (w.url().to_owned(), r)
+        })
+        .collect();
+    pool.staffed(&LoadSnapshot::from_loads_for_test(loads.clone()), now);
+
+    let rp = pool.load_limits.request_pool(0).expect("request pool");
+    assert!(
+        rp.is_clean(),
+        "staffed must publish RequestPool before returning so arrivals never reconcile"
+    );
+    assert_eq!(
+        rp.overflow_env_len(0),
+        128,
+        "strict 128-worker staircase retains 128 root envelope segments"
+    );
+
+    // Mutate ONLY the nonbinding third room on worker 0 (1000 -> 999); do not call measure(0).
+    let t1 = now + Duration::from_millis(10);
+    let merges_before = rp.env_merge_count(0);
+    loads[0].1.loads[0].token_usage = 0.001;
+    loads[0].1.sampled_at = Some(t1);
+    let snap1 = Arc::new(LoadSnapshot::from_loads_for_test(loads.clone()));
+    pool.admitted.reported(&snap1, &pool.clock, t1);
+    assert!(
+        rp.is_clean(),
+        "reported must publish RequestPool outside the arrival path"
+    );
+    let probe = Part {
+        tokens: 130,
+        uncached: 0,
+        output: 140,
+    };
+    assert_eq!(
+        pool.load_limits.fits_request(probe, FIRST),
+        pool.load_limits.taken_on(0, (0, probe), false),
+        "first lookup after nonbinding mutation must match exact scan"
+    );
+    assert_eq!(
+        rp.env_merge_count(0),
+        merges_before,
+        "changing only a nonbinding third room must trigger zero EnvTree ancestor merges"
+    );
+
+    // Mutate worker 0's binding first room (200 -> 199) via reported; verify first lookup does 0 merges.
+    let t2 = now + Duration::from_millis(20);
+    loads[0].1.loads[0].num_waiting_reqs = 1;
+    loads[0].1.sampled_at = Some(t2);
+    let snap2 = Arc::new(LoadSnapshot::from_loads_for_test(loads));
+    pool.admitted.reported(&snap2, &pool.clock, t2);
+    assert!(
+        rp.is_clean(),
+        "binding room publication must finish outside the arrival path"
+    );
+    let merges_after_report = rp.env_merge_count(0);
+    let p_edge = Part {
+        tokens: 199,
+        uncached: 0,
+        output: 72,
+    };
+    assert!(
+        !pool.load_limits.fits_request(p_edge, FIRST),
+        "(199, 72) no longer fits worker 0 after prompt room dropped to 199"
+    );
+    assert_eq!(
+        rp.env_merge_count(0),
+        merges_after_report,
+        "first arrival lookup after a binding mutation must perform zero EnvTree merges"
+    );
+}
+
+#[test]
+fn request_pool_fits_recomputes_when_hear_no_report_reduces_active_rule_mask_mid_read() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let pool = Arc::new(room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let mut r0 = load_limit(&[(CostTerm::SentRequests, 1.0)], 40.0, Some(&tally_r));
+            r0.index = 0;
+            r0.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut r1 = load_limit(&[(CostTerm::SentRequests, 1.0)], 40.0, Some(&tally_r));
+            r1.index = 1;
+            r1.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            let mut r2 = load_limit(&[(QUEUED, 10.0)], 80.0, None);
+            r2.index = 2;
+            r2.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            vec![r0, r1, r2]
+        },
+        2,
+    ));
+    let now = Instant::now();
+    // Worker A: r2 room = 80 (q=0); Worker B: r2 room = 10 (q=7).
+    let mut ra = one_rank_load_reqs_only(0, 0.0, 0.0);
+    ra.sampled_at = Some(now);
+    let mut rb = one_rank_load_reqs_only(7, 0.0, 0.0);
+    rb.sampled_at = Some(now);
+    let snap = LoadSnapshot::from_loads_for_test(vec![
+        (pool.workers[0].url().to_owned(), ra),
+        (pool.workers[1].url().to_owned(), rb),
+    ]);
+    pool.staffed(&snap, now);
+    // Reduce worker A's r0/r1 rooms from 40 to 20 via 20 sent requests, leaving B at (40, 40, 10).
+    for seq in 1..=20_u64 {
+        assert!(pool.pick(seq, 0, of(0)));
+    }
+    let _ = pool.load_limits.measure(0);
+
+    let probe = Part {
+        tokens: 5,
+        uncached: 0,
+        output: 15,
+    };
+    assert!(
+        pool.load_limits.fits_request(probe, FIRST),
+        "before hear_no_report, worker A (20, 20, 80) fits (5, 15)"
+    );
+
+    // Mid-read between reconcile(0b111) and read_fits: hear_no_report disables r2 and publishes
+    // only B under mask 0b011 (B's (40, 40) dominates A's (20, 20) once r2 is ignored).
+    let bg = Arc::clone(&pool);
+    at_the_fit_read(move || {
+        bg.load_limits.hear_no_report();
+        let _ = bg.load_limits.measure(0);
+    });
+    assert!(
+        pool.load_limits.fits_request(probe, FIRST),
+        "(5, 15) fits worker A under either mask and must not be rejected against a 0b011 frontier"
+    );
+}
+
+#[test]
+fn env_tree_reserve_slot_preallocates_full_capacity_for_dirty_and_level_buffers() {
+    use crate::stages::cost_terms::LoadField;
+
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let tally_r = Arc::clone(&tally);
+    let pool = room_holding(
+        sizing(COUNT_ONLY),
+        move |_| {
+            let sends = load_limit(&[(CostTerm::SentRequests, 1.0)], 4.0, Some(&tally_r));
+            let mut r0 = load_limit(&[(QUEUED, 1.0)], 100.0, None);
+            r0.index = 1;
+            r0.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 0.0,
+            };
+            let mut r1 = load_limit(&[(CostTerm::Load(LoadField::Running), 1.0)], 100.0, None);
+            r1.index = 2;
+            r1.request_terms = RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            let mut r2 = load_limit(&[(CostTerm::Load(LoadField::KvUsage), 1.0)], 200.0, None);
+            r2.index = 3;
+            r2.request_terms = RequestTerms {
+                prompt: 1.0,
+                output: 1.0,
+            };
+            vec![sends, r0, r1, r2]
+        },
+        128,
+    );
+    restated(&pool);
+    let rp = pool.load_limits.request_pool(0).expect("request pool");
+    let (cap, dirty_cap, cur_cap, next_cap) = rp.env_scratch_capacities(0);
+    assert_eq!(cap, 128);
+    assert!(
+        dirty_cap >= cap && cur_cap >= cap && next_cap >= cap,
+        "EnvTree buffers under-reserved for cap={cap}: dirty={dirty_cap}, cur={cur_cap}, next={next_cap}"
+    );
 }
