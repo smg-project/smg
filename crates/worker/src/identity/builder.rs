@@ -549,6 +549,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             card_index,
+            published_models: ArcSwapOption::empty(),
             http_client,
             http_request_base_url: self.http_request_base_url,
             status_tables: StatusTables::of(&resilience),

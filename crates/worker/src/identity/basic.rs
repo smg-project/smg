@@ -13,7 +13,7 @@ use arc_swap::{ArcSwap, ArcSwapOption, Guard};
 use async_trait::async_trait;
 #[cfg(feature = "workflow")]
 use bitflags::bitflags;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::{
     sync::{mpsc, watch, Notify, OnceCell},
     task::AbortHandle,
@@ -756,6 +756,12 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         self.metadata().spec.models.all().iter().any(pred)
     }
 
+    /// Whether the registry holding this worker indexes it under `model_id`, a canonical ID and
+    /// never an alias; `None` when the worker carries no such record and the registry must be asked.
+    fn published_under(&self, _model_id: &str) -> Option<bool> {
+        None
+    }
+
     /// Context window (in tokens) this worker advertises for `model_id`, from the matching model
     /// card (falling back to the primary card).
     fn context_length(&self, model_id: &str) -> Option<u32> {
@@ -879,6 +885,15 @@ fn basic_worker<W: Worker + ?Sized>(worker: &W) -> Option<&BasicWorker> {
     (Any::type_id(worker) == TypeId::of::<BasicWorker>())
         .then(|| worker.as_any().downcast_ref::<BasicWorker>())
         .flatten()
+}
+
+/// Records on a [`BasicWorker`] the canonical model IDs its registry indexes it under; none once
+/// it left.
+pub(crate) fn publish_models<'a>(worker: &dyn Worker, ids: impl IntoIterator<Item = &'a str>) {
+    if let Some(basic) = basic_worker(worker) {
+        let ids = ids.into_iter().map(Box::from).collect();
+        basic.published_models.store(Some(Arc::new(ids)));
+    }
 }
 
 /// A worker's HTTP client for an ask that can answer a failure: the client, or why the host built
@@ -1112,6 +1127,7 @@ pub struct BasicWorker {
     /// promotion stays poll-driven and no sink is told of the veto.
     pub connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
     pub(crate) card_index: Arc<CardIndex>,
+    pub(crate) published_models: ArcSwapOption<FxHashSet<Box<str>>>,
     pub kv_engine_id: Arc<ArcSwapOption<String>>,
     pub kv_engine_id_unconfirmed: Arc<AtomicBool>,
     pub http_client: Arc<LazyHttpClient>,
@@ -1146,6 +1162,7 @@ impl Clone for BasicWorker {
             zmq_connect_abort: Arc::clone(&self.zmq_connect_abort),
             connect_signal_tx: self.connect_signal_tx.clone(),
             card_index: Arc::clone(&self.card_index),
+            published_models: ArcSwapOption::empty(),
             kv_engine_id: Arc::new(ArcSwapOption::new(self.kv_engine_id.load_full())),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(
                 self.kv_engine_id_unconfirmed.load(Ordering::Relaxed),
@@ -2241,6 +2258,11 @@ impl Worker for BasicWorker {
 
     fn any_model(&self, pred: &mut dyn FnMut(&ModelCard) -> bool) -> bool {
         self.with_model_cards(|cards| cards.iter().any(pred))
+    }
+
+    fn published_under(&self, model_id: &str) -> Option<bool> {
+        let published = self.published_models.load();
+        published.as_ref().map(|ids| ids.contains(model_id))
     }
 
     fn known_card_provider(&self, model_id: &str) -> Option<Option<ProviderType>> {

@@ -3135,6 +3135,39 @@ fn serves_canonical(worker: &Arc<dyn Worker>, model: &str) -> bool {
     matched || (!has_cards && worker.model_id() == model)
 }
 
+/// Whether `worker` serves `model`, an alias of `target` when one is given: by the worker's own
+/// published models, else the host's index, else its cards. `None` when a read panicked.
+fn worker_serves(
+    (model, target): (&str, Option<&str>),
+    worker: &Arc<dyn Worker>,
+    lists: Option<&dyn ModelLists>,
+    payloads: &mut DeferredPayloads,
+) -> Option<bool> {
+    let canonical = target.unwrap_or(model);
+    if let Some(ok) = caught(|| worker.published_under(canonical), payloads)? {
+        return Some(ok);
+    }
+    // The host is asked by the alias's own name: it reads the literal `unknown` as every worker.
+    let listed = match lists {
+        Some(lists) => caught(|| lists.model_has_worker(model, worker), payloads)?,
+        None => None,
+    };
+    match listed {
+        Some(ok) => Some(ok),
+        None if target.is_some() => Some(false),
+        None => caught(|| serves_canonical(worker, model), payloads),
+    }
+}
+
+/// A request-path join: the known it staffed, the lists it was handed, and the pools it joined.
+type Placed<'a> = (usize, &'a [Option<PoolJoin<'a>>], u8);
+
+/// Whether `entry`, listed for known `at` in `pool`, is a list that join was just handed.
+fn handed_now((known, pools, joined): Placed<'_>, at: usize, pool: usize, entry: &Listed) -> bool {
+    let same = |&(p, (ws, ..)): &PoolJoin<'_>| p == pool && entry.list.ptr_eq(&Arc::downgrade(ws));
+    at == known && joined & (1 << pool) != 0 && pools.iter().flatten().any(same)
+}
+
 fn set_alias_target(
     idx: usize,
     known: &mut Known,
@@ -3825,8 +3858,8 @@ impl Admitted {
             if let Some(provider) = lists {
                 self.reconcile_changed_aliases(
                     &mut kept,
-                    provider,
-                    alias_gen,
+                    (provider, alias_gen),
+                    Some((known_idx, pools, joined)),
                     &mut resolved_aliases,
                     defer.sink(),
                 );
@@ -3959,8 +3992,8 @@ impl Admitted {
     fn reconcile_changed_aliases(
         &self,
         kept: &mut Kept,
-        lists: &dyn ModelLists,
-        alias_gen: Option<u64>,
+        (lists, alias_gen): (&dyn ModelLists, Option<u64>),
+        placed: Option<Placed<'_>>,
         resolved: &mut AliasCache,
         payloads: &mut DeferredPayloads,
     ) {
@@ -3973,6 +4006,21 @@ impl Admitted {
         }
         let indices: Vec<usize> = kept.aliased_known.iter().copied().collect();
         let wake = self.in_flight_wake.get();
+        // The keys a request-path join entered, and the canonical model its lists stand for.
+        let entered = placed.map(|placed| {
+            let k = &kept.known[placed.0];
+            let pools = k.lists.iter().enumerate();
+            let handed = pools.flat_map(|(pool, ls)| {
+                ls.iter()
+                    .filter(move |e| handed_now(placed, placed.0, pool, e))
+            });
+            let keys: FxHashSet<Key> = handed
+                .flat_map(|e| e.keys.iter().map(|&(_, key)| key))
+                .collect();
+            let canonical = k.alias_target.is_none() && k.model.as_ref() != UNKNOWN_MODEL_ID;
+            (keys, canonical.then(|| Arc::clone(&k.model)))
+        });
+        let mut member_of: FxHashMap<Key, FxHashSet<(u64, usize)>> = FxHashMap::default();
         let mut all_checked = true;
         for at in indices {
             let Some(prev) = kept.known[at].alias_target.as_deref() else {
@@ -3999,7 +4047,10 @@ impl Admitted {
             } = kept;
             let k = &mut known[at];
             let number = k.load_limits.number();
-            let target_model: &str = cur.as_deref().unwrap_or(&k.model);
+            let names = (&*k.model, cur.as_deref());
+            let proven = entered
+                .as_ref()
+                .is_some_and(|(_, model)| model.as_deref() == Some(names.1.unwrap_or(names.0)));
             for pool in 0..POOLS {
                 if k.slots[pool] != 0 {
                     k.refresh[pool] |= k.slots[pool];
@@ -4014,81 +4065,91 @@ impl Admitted {
                     if placeholder_meta.is_none() {
                         placeholder_meta = Some((old.slot, old.source, old.labels, old.cut_id));
                     }
-                    let keep_live =
-                        old.upgrade()
-                            .filter(|_| !old.keys.is_empty())
-                            .is_some_and(|live| {
-                                old.keys.iter().all(|&(pos, _)| {
-                                    live.get(pos as usize).is_some_and(|w| {
-                                        match caught(
-                                            || lists.model_has_worker(target_model, w),
-                                            payloads,
-                                        ) {
-                                            Some(Some(ok)) => ok,
-                                            Some(None) => {
-                                                cur.is_none() && serves_canonical(w, target_model)
-                                            }
-                                            None => {
-                                                all_checked = false;
-                                                false
-                                            }
-                                        }
-                                    })
-                                })
-                            });
-                    if keep_live {
-                        k.lists[pool].push(old);
-                        continue;
-                    }
+                    // Every read comes first, under `caught`: a listing whose read panics stays
+                    // listed and indexed as it is, until the refresh this pass owes its slot.
+                    let stay = 'read: {
+                        if placed.is_some_and(|placed| handed_now(placed, at, pool, &old)) {
+                            break 'read Some(None);
+                        }
+                        // Only off the request path is a live list read whole.
+                        let whole_read = placed.is_none() && !old.keys.is_empty();
+                        if let Some(live) = whole_read.then(|| old.upgrade()).flatten() {
+                            let mut whole = true;
+                            for &(pos, _) in &*old.keys {
+                                let worker = live.get(pos as usize);
+                                match worker.map(|w| worker_serves(names, w, Some(lists), payloads))
+                                {
+                                    Some(Some(true)) => {}
+                                    Some(None) => break 'read None,
+                                    _ => {
+                                        whole = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if whole {
+                                break 'read Some(None);
+                            }
+                        }
+                        let mut keys = Vec::new();
+                        let (Some(role), Some(mask)) = (slot_role(old.slot), old.labels) else {
+                            break 'read Some(Some(keys));
+                        };
+                        for &(_, key) in &*old.keys {
+                            if entered.as_ref().is_some_and(|(own, _)| !own.contains(&key)) {
+                                continue;
+                            }
+                            let Some(held) = workers.get(&key).filter(|held| held.role == role)
+                            else {
+                                continue;
+                            };
+                            let labels = || &held.worker.metadata().spec.labels;
+                            let fits = || mask == 0 || self.view_lists.matches_mask(labels(), mask);
+                            let serves = match caught(fits, payloads) {
+                                Some(true) if !proven => {
+                                    worker_serves(names, &held.worker, Some(lists), payloads)
+                                }
+                                read => read,
+                            };
+                            match serves {
+                                Some(true) => keys.push(key),
+                                Some(false) => {}
+                                None => break 'read None,
+                            }
+                        }
+                        Some(Some(keys))
+                    };
+                    let keys = match stay {
+                        Some(Some(keys)) => keys,
+                        whole => {
+                            all_checked &= whole.is_some();
+                            k.lists[pool].push(old);
+                            continue;
+                        }
+                    };
                     unindex_listed(by_key, at, pool, &old);
                     record_expired(expired_lists, number, pool, &old);
-                    let (Some(role), Some(mask)) = (slot_role(old.slot), old.labels) else {
-                        continue;
-                    };
-                    let mut kept_keys: Vec<(u32, Key)> = Vec::new();
-                    for &(_, key) in &old.keys {
+                    let mut kept_keys: Vec<(u32, Key)> = Vec::with_capacity(keys.len());
+                    for key in keys {
                         let Some(held) = workers.get_mut(&key) else {
                             continue;
                         };
-                        if held.role != role {
-                            continue;
-                        }
-                        if mask != 0
-                            && !self
-                                .view_lists
-                                .matches_mask(&held.worker.metadata().spec.labels, mask)
-                        {
-                            continue;
-                        }
-                        let published = match caught(
-                            || lists.model_has_worker(target_model, &held.worker),
-                            payloads,
-                        ) {
-                            Some(Some(ok)) => ok,
-                            Some(None) => {
-                                cur.is_none() && serves_canonical(&held.worker, target_model)
+                        let of = member_of.entry(key).or_insert_with(|| {
+                            let of = held.of.iter();
+                            of.map(|m| (m.load_limits.number(), m.pool)).collect()
+                        });
+                        if of.insert((number, pool)) {
+                            let join = || held.join(&k.load_limits, pool, key, wake, false, None);
+                            if caught(join, payloads).is_none() {
+                                of.remove(&(number, pool));
+                                continue;
                             }
-                            None => {
-                                all_checked = false;
-                                false
-                            }
-                        };
-                        if !published {
-                            continue;
-                        }
-                        let joined = caught(
-                            || held.join(&k.load_limits, pool, key, wake, true, None),
-                            payloads,
-                        );
-                        if let Some(Some(_)) = joined {
                             mark_dirty(dirty, key, held.ranks);
                             if let Some(m) = held.of.last() {
                                 index_unobservable_member(unobservable, key, m);
                             }
                         }
-                        if joined.is_some() {
-                            kept_keys.push((kept_keys.len() as u32, key));
-                        }
+                        kept_keys.push((kept_keys.len() as u32, key));
                     }
                     if !kept_keys.is_empty() {
                         let reconciled = Listed {
@@ -4311,8 +4372,8 @@ impl Admitted {
         }
         self.reconcile_changed_aliases(
             &mut kept,
-            provider,
-            alias_gen,
+            (provider, alias_gen),
+            None,
             &mut resolved_aliases,
             defer.sink(),
         );
@@ -4406,8 +4467,11 @@ impl Admitted {
                             let mut target_confirmed: FxHashMap<Arc<str>, bool> =
                                 FxHashMap::default();
                             for &(k, _) in &rejoin {
-                                if known[k].alias_target.is_none() {
-                                    target_confirmed.insert(Arc::clone(&known[k].model), true);
+                                let k = &known[k];
+                                // A wildcard list names every worker: no proof of the literal ID.
+                                if k.alias_target.is_none() && k.model.as_ref() != UNKNOWN_MODEL_ID
+                                {
+                                    target_confirmed.insert(Arc::clone(&k.model), true);
                                 }
                             }
                             for m in &held.of {
@@ -4420,8 +4484,8 @@ impl Admitted {
                                 {
                                     continue;
                                 }
-                                let model = &*known[at].model;
-                                if model == UNKNOWN_MODEL_ID {
+                                let model = &known[at].model;
+                                if model.as_ref() == UNKNOWN_MODEL_ID {
                                     rejoin.insert((at, m.pool));
                                     continue;
                                 }
@@ -4440,59 +4504,29 @@ impl Admitted {
                                     }
                                     None => None,
                                 };
-                                if let Some(target) = resolved {
-                                    #[cfg(test)]
-                                    tests::count_rebind_probe();
-                                    let confirmed = match target_confirmed
-                                        .get(target.as_ref())
-                                        .copied()
-                                    {
-                                        Some(ok) => ok,
-                                        None => match lists.and_then(|lists| {
-                                            caught(
-                                                || lists.model_has_worker(target.as_ref(), worker),
-                                                payloads,
-                                            )
-                                        }) {
-                                            Some(Some(ok)) => {
-                                                target_confirmed.insert(Arc::clone(&target), ok);
-                                                ok
-                                            }
-                                            _ => false,
-                                        },
-                                    };
-                                    if confirmed {
-                                        rejoin.insert((at, m.pool));
-                                        aliased_known.push((at, target));
+                                #[cfg(test)]
+                                {
+                                    if resolved.is_some() {
+                                        tests::count_rebind_probe();
                                     }
-                                    continue;
                                 }
-                                let confirmed = match target_confirmed.get(model).copied() {
+                                let canonical = resolved.as_ref().unwrap_or(model);
+                                let confirmed = match target_confirmed.get(canonical).copied() {
                                     Some(ok) => ok,
                                     None => {
-                                        let check = match lists {
-                                            Some(lists) => match caught(
-                                                || lists.model_has_worker(model, worker),
-                                                payloads,
-                                            ) {
-                                                None => None,
-                                                Some(Some(ok)) => Some(ok),
-                                                Some(None) => Some(serves_canonical(worker, model)),
-                                            },
-                                            None => Some(serves_canonical(worker, model)),
+                                        let names = (model.as_ref(), resolved.as_deref());
+                                        let Some(ok) =
+                                            worker_serves(names, worker, lists, payloads)
+                                        else {
+                                            continue;
                                         };
-                                        match check {
-                                            Some(ok) => {
-                                                target_confirmed
-                                                    .insert(Arc::clone(&known[at].model), ok);
-                                                ok
-                                            }
-                                            None => false,
-                                        }
+                                        target_confirmed.insert(Arc::clone(canonical), ok);
+                                        ok
                                     }
                                 };
                                 if confirmed {
                                     rejoin.insert((at, m.pool));
+                                    aliased_known.extend(resolved.map(|target| (at, target)));
                                 }
                             }
                         }

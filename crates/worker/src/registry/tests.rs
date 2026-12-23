@@ -6871,9 +6871,12 @@ fn contains_model_worker_and_model_alias_generation_track_published_index() {
             .model(ModelCard::new("model-b").with_alias("alias-a"))
             .build(),
     );
+    assert_eq!(w_b.published_under("model-b"), None);
     let id_b = registry.register(Arc::clone(&w_b)).unwrap();
     let g1 = registry.model_alias_generation();
     assert!(g1 > g0, "activating an alias must bump alias_generation");
+    assert_eq!(w_b.published_under("model-b"), Some(true));
+    assert_eq!(w_b.published_under("alias-a"), Some(false));
     assert!(registry.contains_model_worker("model-b", &w_b));
     assert!(registry.contains_model_worker("alias-a", &w_b));
     assert!(registry.contains_model_worker(UNKNOWN_MODEL_ID, &w_b));
@@ -6896,11 +6899,14 @@ fn contains_model_worker_and_model_alias_generation_track_published_index() {
         &w_u,
         vec![ModelCard::new("model-u"), ModelCard::new("model-b")],
     ));
+    assert_eq!(w_u.published_under("model-u"), Some(true));
+    assert_eq!(w_u.published_under("model-b"), Some(false));
     assert!(!registry.contains_model_worker("model-b", &w_u));
     assert!(!registry.contains_model_worker("alias-a", &w_u));
 
     assert!(registry.remove(&id_u).is_some());
     assert_eq!(registry.model_alias_generation(), g1);
+    assert_eq!(w_u.published_under("model-u"), Some(false));
     assert!(!registry.contains_model_worker("model-u", &w_u));
     assert!(!registry.contains_model_worker(UNKNOWN_MODEL_ID, &w_u));
 
@@ -6913,6 +6919,8 @@ fn contains_model_worker_and_model_alias_generation_track_published_index() {
     assert!(registry.replace(&id_b, Arc::clone(&w_c)));
     let g2 = registry.model_alias_generation();
     assert!(g2 > g1, "retargeting an alias must bump alias_generation");
+    assert_eq!(w_b.published_under("model-b"), Some(false));
+    assert_eq!(w_c.published_under("model-c"), Some(true));
     assert!(!registry.contains_model_worker("model-b", &w_b));
     assert!(!registry.contains_model_worker("alias-a", &w_b));
     assert!(registry.contains_model_worker("model-c", &w_c));
@@ -6929,4 +6937,16 @@ fn contains_model_worker_and_model_alias_generation_track_published_index() {
     assert!(g3 > g2, "shadowing an alias must bump alias_generation");
     assert!(registry.contains_model_worker("alias-a", &w_a));
     assert!(!registry.contains_model_worker("alias-a", &w_c));
+
+    // An alias targeting literal `unknown` only confirms workers indexed under literal `unknown`.
+    let w_unk: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://idx-unk:8080")
+            .model(ModelCard::new(UNKNOWN_MODEL_ID).with_alias("alias-unk"))
+            .build(),
+    );
+    let _id_unk = registry.register(Arc::clone(&w_unk)).unwrap();
+    assert_eq!(w_unk.published_under(UNKNOWN_MODEL_ID), Some(true));
+    assert_eq!(w_c.published_under(UNKNOWN_MODEL_ID), Some(false));
+    assert!(registry.contains_model_worker("alias-unk", &w_unk));
+    assert!(!registry.contains_model_worker("alias-unk", &w_c));
 }

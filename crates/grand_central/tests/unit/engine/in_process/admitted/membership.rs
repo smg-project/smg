@@ -3529,8 +3529,8 @@ fn rebind_of_one_worker_in_large_model_avoids_full_list_scan() {
     );
     assert_eq!(
         has_worker_calls.load(SeqCst),
-        1,
-        "placing model-b must confirm model-a membership via one O(1) index lookup"
+        0,
+        "placing model-b must confirm model-a membership by the worker's published models, with no host lookup"
     );
     assert!(
         probes <= 4,
@@ -3658,6 +3658,8 @@ fn cold_placement_of_unrelated_model_performs_zero_alias_lookups() {
 fn rejoining_many_expired_aliases_of_one_target_stays_linear() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+    use smg_worker::test_support::panicking_reads;
+
     use crate::engine::framework::admission::rebind_probes;
 
     #[derive(Debug)]
@@ -3738,7 +3740,8 @@ fn rejoining_many_expired_aliases_of_one_target_stays_linear() {
         .health_config(no_health_check())
         .build();
     replacement.set_status(WorkerStatus::Ready);
-    registry.register_or_replace(Arc::new(replacement));
+    // A wrapper carries no published models, so the host is asked: once for all M aliases.
+    registry.register_or_replace(panicking_reads(Arc::new(replacement), Arc::default()));
 
     has_worker_calls.store(0, SeqCst);
     let gen_c = registry.generation("model-c");
@@ -3762,5 +3765,427 @@ fn rejoining_many_expired_aliases_of_one_target_stays_linear() {
     assert!(
         probes <= 3 * M,
         "rejoining M={M} expired aliases of one target must stay O(M), got {probes} probes"
+    );
+
+    // A second replacement claims all M aliases for model-d, which is placed before upkeep.
+    let mut card_d = ModelCard::new("model-d");
+    for name in &names {
+        card_d = card_d.with_alias(name.as_str());
+    }
+    let replacement_d = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(card_d)
+        .health_config(no_health_check())
+        .build();
+    replacement_d.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::new(replacement_d));
+
+    has_worker_calls.store(0, SeqCst);
+    let gen_d = registry.generation("model-d");
+    let req_d = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-d", WorkerLists::Single(gen_d.single.lent()))
+    };
+    let probes_d = rebind_probes(|| {
+        drop(engine.place(&req_d).expect("placed model-d"));
+    });
+    drop(gen_d);
+
+    for name in &names {
+        assert_eq!(gauge_for(engine, name, "single"), ("1".into(), "0".into()));
+    }
+    let asks_d = has_worker_calls.load(SeqCst);
+    assert!(
+        probes_d <= 3 * M && asks_d == 0,
+        "retargeting M={M} aliases to the placed model must stay O(M) and ask the host nothing, got {probes_d} probes and {asks_d} asks"
+    );
+}
+
+/// [`HostLists`] that counts the engine's alias asks and worker-membership asks.
+#[derive(Debug)]
+struct CountedHost(HostLists, Arc<Mutex<(usize, usize)>>);
+
+impl ModelLists for CountedHost {
+    fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+        self.0.role_lists_of(model, role, hand);
+    }
+
+    fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+        self.1.lock().0 += 1;
+        self.0.resolve_model_alias(model)
+    }
+
+    fn model_alias_generation(&self) -> Option<u64> {
+        self.0.model_alias_generation()
+    }
+
+    fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+        self.1.lock().1 += 1;
+        self.0.model_has_worker(model, worker)
+    }
+}
+
+fn serving(at: usize, cards: Vec<ModelCard>) -> Arc<dyn Worker> {
+    let worker = <BasicWorkerBuilder>::new(url(at))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .models(cards)
+        .health_config(no_health_check())
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    Arc::new(worker)
+}
+
+fn place_single(engine: &'static InProcess, model: &str, list: &PublishedList) -> bool {
+    let req = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of(model, WorkerLists::Single(list.lent()))
+    };
+    engine.place(&req).is_ok()
+}
+
+#[test]
+fn one_worker_placement_reads_no_other_worker_of_a_retargeted_alias() {
+    const N: usize = 64;
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    for i in 0..N - 1 {
+        registry
+            .register(ready_worker(&url(i), "model-b"))
+            .expect("a model-b worker");
+    }
+    let claimant = |model: &str| serving(N - 1, vec![ModelCard::new(model).with_alias(MODEL)]);
+    registry
+        .register(claimant("model-b"))
+        .expect("the alias claimant");
+
+    let asks = Arc::new(Mutex::new((0, 0)));
+    let engine = enforced(&single_enforce_spec(4));
+    let host = HostLists(Arc::clone(&registry));
+    engine.set_lists(Arc::new(CountedHost(host, Arc::clone(&asks))));
+    let now = Instant::now();
+    let entries: Vec<(usize, u32)> = (0..N).map(|i| (i, 0)).collect();
+    let (_feed, ch) = monitor(&queued_report(&entries));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    assert!(place_single(
+        engine,
+        MODEL,
+        &registry.generation(MODEL).single
+    ));
+    assert_eq!(
+        gauge_for(engine, MODEL, "single"),
+        (N.to_string(), "0".into())
+    );
+
+    registry.register_or_replace(claimant("model-c"));
+    assert_eq!(
+        registry.resolve_model_alias(MODEL).as_deref(),
+        Some("model-c")
+    );
+    asks.lock().1 = 0;
+    assert!(place_single(
+        engine,
+        "model-c",
+        &registry.generation("model-c").single
+    ));
+
+    assert_eq!(
+        (gauge_for(engine, MODEL, "single"), asks.lock().1),
+        (("1".into(), "0".into()), 0),
+        "placing one model-c worker keeps it under the retargeted alias, retires the model-b peers, and asks the host about none of the N={N}"
+    );
+    engine.upkeep(now + Duration::from_secs(1));
+    assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "0".into()));
+}
+
+#[test]
+fn bulk_replacement_confirms_each_worker_by_its_published_models() {
+    const N: usize = 64;
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    for i in 0..N {
+        registry
+            .register(ready_worker(&url(i), MODEL))
+            .expect("a model-a worker");
+    }
+
+    let asks = Arc::new(Mutex::new((0, 0)));
+    let engine = enforced(&single_enforce_spec(4));
+    let host = HostLists(Arc::clone(&registry));
+    engine.set_lists(Arc::new(CountedHost(host, Arc::clone(&asks))));
+    let now = Instant::now();
+    let entries: Vec<(usize, u32)> = (0..N).map(|i| (i, 0)).collect();
+    let (_feed, ch) = monitor(&queued_report(&entries));
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+    assert!(place_single(
+        engine,
+        MODEL,
+        &registry.generation(MODEL).single
+    ));
+
+    for i in 0..N {
+        let both = vec![ModelCard::new(MODEL), ModelCard::new("model-b")];
+        registry.register_or_replace(serving(i, both));
+    }
+    *asks.lock() = (0, 0);
+    assert!(place_single(
+        engine,
+        "model-b",
+        &registry.generation("model-b").single
+    ));
+    let workers = |model: &str| gauge_for(engine, model, "single").0;
+    let all = (workers(MODEL), workers("model-b"), *asks.lock());
+
+    // Half now serve model-b alone, one of them with a refreshed card that names model-a again.
+    for i in N / 2..N {
+        let b_only = serving(i, vec![ModelCard::new("model-b")]);
+        registry.register_or_replace(Arc::clone(&b_only));
+        if i == N - 1 {
+            let refreshed = vec![ModelCard::new("model-b"), ModelCard::new(MODEL)];
+            assert!(registry.refresh_models(&b_only, refreshed));
+        }
+    }
+    *asks.lock() = (0, 0);
+    assert!(place_single(
+        engine,
+        "model-b",
+        &registry.generation("model-b").single
+    ));
+    let half = (workers(MODEL), asks.lock().1);
+
+    assert_eq!(
+        (all, half),
+        (
+            (N.to_string(), N.to_string(), (1, 0)),
+            ((N / 2).to_string(), 0)
+        ),
+        "each replaced worker answers for model-a by its own published models: one alias ask for the pass, no worker ask"
+    );
+}
+
+#[test]
+fn metadata_panic_in_alias_reconciliation_keeps_the_listing_and_orphans_no_index_entry() {
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+
+    use smg_worker::test_support::{panicking_reads, PANIC_METADATA};
+
+    /// Fails the provider's read of `MODEL` while armed, so upkeep restaffs the other model alone.
+    #[derive(Debug)]
+    struct FailingForModel(HostLists, Arc<AtomicBool>);
+
+    impl ModelLists for FailingForModel {
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            assert!(
+                model != MODEL || !self.1.load(SeqCst),
+                "injected provider failure"
+            );
+            self.0.role_lists_of(model, role, hand);
+        }
+
+        fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+            self.0.resolve_model_alias(model)
+        }
+
+        fn model_alias_generation(&self) -> Option<u64> {
+            self.0.model_alias_generation()
+        }
+
+        fn model_has_worker(&self, model: &str, worker: &Arc<dyn Worker>) -> Option<bool> {
+            self.0.model_has_worker(model, worker)
+        }
+    }
+
+    let mut doc = single_enforce_spec(1);
+    doc.view.labels = vec!["tier=gold".to_owned()];
+    doc.bindings[0].labels = vec!["tier=gold".to_owned()];
+    let engine = enforced(&doc);
+
+    let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+    let panics = Arc::new(AtomicU8::new(0));
+    let claimant = <BasicWorkerBuilder>::new(url(0))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Http)
+        .model(ModelCard::new("model-b").with_alias(MODEL))
+        .health_config(no_health_check())
+        .label("tier", "gold")
+        .build();
+    claimant.set_status(WorkerStatus::Ready);
+    let w0 = panicking_reads(Arc::new(claimant), Arc::clone(&panics));
+    let w1 = tiered_worker(1, "model-b", "gold");
+    let other = tiered_worker(3, "model-u", "gold");
+    for worker in [&w0, &w1, &other] {
+        registry.register(Arc::clone(worker)).expect("registered");
+    }
+
+    let failing = Arc::new(AtomicBool::new(false));
+    let host = HostLists(Arc::clone(&registry));
+    engine.set_lists(Arc::new(FailingForModel(host, Arc::clone(&failing))));
+    let now = Instant::now();
+    let report = queued_report(&[(0, 0), (1, 1), (2, 0), (3, 0)]);
+    let (feed, ch) = monitor(&report);
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now);
+
+    // The alias lists w0 in an expired list and the full w1 in a live one; model-u's list expired.
+    let listed = |worker: &Arc<dyn Worker>| {
+        PublishedList::new(Arc::from([Arc::clone(worker)])).with_role(Role::Single)
+    };
+    let (of_w0, of_w1, of_other) = (listed(&w0), listed(&w1), listed(&other));
+    assert!(place_single(engine, MODEL, &of_w0));
+    assert!(place_single(engine, MODEL, &of_w1));
+    assert!(place_single(engine, "model-u", &of_other));
+    drop((of_w0, of_other));
+
+    // A canonical worker withdraws the alias; the armed upkeep restaffs model-u and reconciles.
+    registry
+        .register(tiered_worker(2, MODEL, "gold"))
+        .expect("the canonical worker");
+    assert_eq!(registry.resolve_model_alias(MODEL), None);
+    failing.store(true, SeqCst);
+    panics.store(PANIC_METADATA, SeqCst);
+    engine.upkeep(now + Duration::from_secs(1));
+    let kept = gauge_for(engine, MODEL, "single");
+
+    panics.store(0, SeqCst);
+    failing.store(false, SeqCst);
+    engine.upkeep(now + Duration::from_secs(2));
+    feed.publish(&report);
+    let snap = Arc::clone(&ch.borrow());
+    engine.admitted_loads(&snap, now + Duration::from_secs(2));
+    let settled = gauge_for(engine, MODEL, "single");
+
+    assert_eq!(
+        (kept, settled),
+        (("1".into(), "0".into()), ("1".into(), "0".into())),
+        "w0's listing stays for the retry while the full w1 leaves, and no orphaned index entry brings w1 back beside the canonical worker"
+    );
+    drop(of_w1);
+}
+
+#[test]
+fn alias_of_the_literal_unknown_model_inherits_no_unrelated_worker() {
+    use smg_worker::{test_support::panicking_reads, UNKNOWN_MODEL_ID};
+
+    // The alias's worker gives way to a model-c worker while a prefiller named `unknown` claims it.
+    let inherited = |wrapped: bool, wildcard: bool| -> String {
+        let wrap = |worker: Arc<dyn Worker>| {
+            if wrapped {
+                panicking_reads(worker, Arc::default())
+            } else {
+                worker
+            }
+        };
+        let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+        let first = if wrapped {
+            serving(0, vec![ModelCard::new("model-b").with_alias(MODEL)])
+        } else {
+            ready_worker(&url(0), MODEL)
+        };
+        registry.register(wrap(first)).expect("the alias's worker");
+
+        let engine = enforced(&single_enforce_spec(4));
+        engine.set_lists(Arc::new(HostLists(Arc::clone(&registry))));
+        let (_feed, ch) = monitor(&queued_report(&[(0, 0), (1, 0)]));
+        let snap = Arc::clone(&ch.borrow());
+        engine.admitted_loads(&snap, Instant::now());
+        assert!(place_single(
+            engine,
+            MODEL,
+            &registry.generation(MODEL).single
+        ));
+
+        registry.register_or_replace(wrap(ready_worker(&url(0), "model-c")));
+        let prefiller = <BasicWorkerBuilder>::new(url(1))
+            .worker_type(WorkerType::Prefill)
+            .connection_mode(ConnectionMode::Http)
+            .model(ModelCard::new(UNKNOWN_MODEL_ID).with_alias(MODEL))
+            .health_config(no_health_check())
+            .build();
+        prefiller.set_status(WorkerStatus::Ready);
+        registry
+            .register(wrap(Arc::new(prefiller)))
+            .expect("the prefiller named unknown");
+        assert_eq!(
+            registry.resolve_model_alias(MODEL).as_deref(),
+            Some(UNKNOWN_MODEL_ID)
+        );
+
+        let placed = if wildcard {
+            UNKNOWN_MODEL_ID
+        } else {
+            "model-c"
+        };
+        assert!(place_single(
+            engine,
+            placed,
+            &registry.generation(placed).single
+        ));
+        assert_eq!(gauge_for(engine, placed, "single").0, "1");
+        gauge_for(engine, MODEL, "single").0
+    };
+
+    assert_eq!(
+        [inherited(false, false), inherited(true, false), inherited(false, true)],
+        ["0", "0", "0"],
+        "the model-c worker must stay out of the alias: by its published models, by the host's index, and when a wildcard list names it"
+    );
+}
+
+#[test]
+fn retargeted_alias_keeps_the_placed_list_without_a_host_membership_index() {
+    use smg_worker::test_support::panicking_reads;
+
+    /// A host that keeps the documented `model_has_worker` default of `None`.
+    #[derive(Debug)]
+    struct NoIndex(HostLists);
+
+    impl ModelLists for NoIndex {
+        fn role_lists_of(&self, model: &str, role: Role, hand: &mut dyn FnMut(LentList<'_>)) {
+            self.0.role_lists_of(model, role, hand);
+        }
+
+        fn resolve_model_alias(&self, model: &str) -> Option<Arc<str>> {
+            self.0.resolve_model_alias(model)
+        }
+
+        fn model_alias_generation(&self) -> Option<u64> {
+            self.0.model_alias_generation()
+        }
+    }
+
+    // Retarget the alias from model-b to model-c at one address, then place the alias or model-c.
+    let kept = |placed: &str| -> (String, String) {
+        let claimant = |model: &str| {
+            let worker = serving(0, vec![ModelCard::new(model).with_alias(MODEL)]);
+            panicking_reads(worker, Arc::default())
+        };
+        let registry = Arc::new(WorkerRegistry::<RoleLists>::new());
+        registry
+            .register(claimant("model-b"))
+            .expect("the model-b claimant");
+
+        let engine = enforced(&single_enforce_spec(4));
+        engine.set_lists(Arc::new(NoIndex(HostLists(Arc::clone(&registry)))));
+        let (_feed, ch) = monitor(&queued_report(&[(0, 0)]));
+        let snap = Arc::clone(&ch.borrow());
+        engine.admitted_loads(&snap, Instant::now());
+        assert!(place_single(
+            engine,
+            MODEL,
+            &registry.generation(MODEL).single
+        ));
+        assert_eq!(gauge_for(engine, MODEL, "single"), ("1".into(), "0".into()));
+
+        registry.register_or_replace(claimant("model-c"));
+        let _ = place_single(engine, placed, &registry.generation(placed).single);
+        gauge_for(engine, MODEL, "single")
+    };
+
+    assert_eq!(
+        [kept(MODEL), kept("model-c")],
+        [("1".into(), "0".into()), ("1".into(), "0".into())],
+        "the alias must keep counting the worker this pass was handed, whether the alias or its new target was placed"
     );
 }

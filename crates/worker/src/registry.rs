@@ -34,7 +34,7 @@ use crate::{
     connection::engine::EngineConnector,
     health::{circuit_breaker::CircuitState, liveness},
     identity::{
-        basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
+        basic::{publish_models, ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
@@ -1365,8 +1365,9 @@ impl<G: Generation> WorkerRegistry<G> {
     fn record_registered_models<'a>(
         &self,
         worker: &Arc<dyn Worker>,
-        model_ids: impl IntoIterator<Item = &'a str>,
+        model_ids: impl IntoIterator<Item = &'a str> + Clone,
     ) {
+        publish_models(worker.as_ref(), model_ids.clone());
         let ptr = Arc::as_ptr(worker).addr();
         let models: Arc<[Arc<str>]> = model_ids
             .into_iter()
@@ -1378,6 +1379,7 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn forget_registered_models(&self, worker: &Arc<dyn Worker>) {
+        publish_models(worker.as_ref(), []);
         let ptr = Arc::as_ptr(worker).addr();
         self.worker_registered_models
             .remove_if(&ptr, |_, (stored, _)| same_worker_weak(stored, worker));
