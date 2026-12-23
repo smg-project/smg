@@ -7334,7 +7334,7 @@ async fn join_edge_log_panic_still_latches_later_admission_and_wakes_fifo_ticket
         document::spec::{Admission, AppliedSpec, PolicySpec},
         engine::{
             in_process::{lists::PublishedList, InProcess, WorkerLists},
-            DecisionRefused, PlaceRequest, Ticket, Turn, Unplaced,
+            PlaceRequest, Ticket, Turn, Unplaced,
         },
         stages::registry::StageRegistry,
     };
@@ -7438,6 +7438,7 @@ async fn join_edge_log_panic_still_latches_later_admission_and_wakes_fifo_ticket
 
     worker.set_status(WorkerStatus::Ready);
     let list_a2 = PublishedList::new(Arc::from([Arc::clone(&worker)]));
+    let before_faults = engine.upkeep_faults();
     let mut join_result = None;
     let (unwound, fired) = with_tracing_panic_hook("counts a worker again", || {
         join_result = Some(
@@ -7448,12 +7449,17 @@ async fn join_edge_log_panic_still_latches_later_admission_and_wakes_fifo_ticket
     });
     assert!(
         !unwound && fired,
-        "edge log panic must fire inside InProcess::place and be caught as an engine fault"
+        "edge log panic must fire and be contained inside LoadLimits::say"
     );
     assert_eq!(
         join_result,
-        Some(Err(Unplaced::Refused(DecisionRefused::Faulted))),
-        "edge log unwind during join must fault the joining request"
+        Some(Ok(())),
+        "contained edge log panic during join must not fault the joining request"
+    );
+    assert_eq!(
+        engine.upkeep_faults(),
+        before_faults + 1,
+        "contained edge log panic must still record an upkeep fault"
     );
     assert!(
         limits_c.open(),
@@ -7462,7 +7468,7 @@ async fn join_edge_log_panic_still_latches_later_admission_and_wakes_fifo_ticket
     assert_eq!(
         poll_once(wait_b.as_mut()),
         Poll::Ready(Turn::Now),
-        "B's queued FIFO ticket must wake immediately via StaffWake even when A's edge log panics"
+        "B's queued FIFO ticket must wake immediately even when A's edge log panics"
     );
     drop(
         engine
@@ -7512,12 +7518,18 @@ fn non_join_edge_log_panic_still_latches_later_admission_and_preserves_owed_wake
         dp_rank: 0,
         ..Target::default()
     };
+    let mut got = None;
     let (unwound, fired) = with_tracing_panic_hook("counts a worker again", || {
-        let _ = admitted.restated_of(&target, &clock, t0 + Duration::from_millis(10));
+        got = Some(admitted.restated_of(&target, &clock, t0 + Duration::from_millis(10)));
     });
     assert!(
-        unwound && fired,
-        "restated_of must unwind on edge log panic"
+        !unwound && fired,
+        "edge log panic must be contained inside LoadLimits::say"
+    );
+    assert_eq!(
+        got,
+        Some((true, 1)),
+        "contained edge log panic must return the reopened wake and record the fault"
     );
     limits_b.waits(false);
     assert!(
@@ -7525,8 +7537,8 @@ fn non_join_edge_log_panic_still_latches_later_admission_and_preserves_owed_wake
         "later admission latch must be updated before edge logging panics"
     );
     assert!(
-        admitted.takes_owed(),
-        "non-join edge log unwind must preserve the reopened wake in owes"
+        !admitted.takes_owed(),
+        "delivered wake must not remain owed"
     );
 }
 
@@ -7841,28 +7853,33 @@ fn edge_log_unwind_leaves_deadline_due_for_next_refresh(targeted: bool) {
 
     worker.set_status(WorkerStatus::Ready);
     let t51 = t0 + Duration::from_millis(51);
+    let mut got = None;
     let (unwound, fired) = with_tracing_panic_hook("counts a worker again", || {
-        if targeted {
+        got = Some(if targeted {
             let target = Target {
                 id: ids[0],
                 dp_rank: 0,
                 ..Target::default()
             };
-            let _ = admitted.restated_of(&target, &clock, t51);
+            admitted.restated_of(&target, &clock, t51)
         } else {
-            let _ = admitted.refresh(&clock, t51);
-        }
+            admitted.refresh(&clock, t51)
+        });
     });
     assert!(
-        unwound && fired,
-        "the 51 ms pass must unwind on adm_b's edge log"
+        !unwound && fired,
+        "the 51 ms pass must contain adm_b's edge log panic inside LoadLimits::say"
     );
     assert_eq!(
-        admitted.refresh(&clock, t0 + Duration::from_millis(52)),
-        (true, 0),
-        "the 52 ms refresh must still be due and return the wake the unwound pass left owed"
+        got,
+        Some((true, 1)),
+        "the 51 ms pass must return the reopened wake directly and record the fault"
     );
     assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+    assert_eq!(
+        admitted.refresh(&clock, t0 + Duration::from_millis(52)),
+        (false, 0)
+    );
     limits_b.waits(false);
     assert!(limits_b.open());
 }

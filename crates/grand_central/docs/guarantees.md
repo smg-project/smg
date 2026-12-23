@@ -365,6 +365,9 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   When fallback spending is nonzero, the final page appends two rows with no fingerprint under the default budget: no-tenant then past-bound.
   A standby without the header receives only the tenant rows.
 
+- A standby sending the request header `x-smg-snapshot-generation` set to `1` receives the leader's standing generation number on snapshot part zero even when no document is held, including generation 0.
+  An older standby omitting the header receives a snapshot generation only when the leader holds a document.
+
 - With copies enabled, `StepDown` waits for all initial copies, their replacements or the policy that removes the limits.
   Pointers earn no credit.
   Later samples preserve reported positions under that policy.
@@ -1087,9 +1090,11 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
 
-- A restore from a snapshot with no generation keeps the replica's own, which may not be its leader's.
-  It compares nothing until a leader's document lands, the leader confirms its bytes, or its own take starts a term above the snapshot's.
-  Following a newer leader's place ends nothing.
+- A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.
+  A standby whose generation differs from a document-less snapshot refuses it, drops sync and requests another snapshot on retry.
+
+- A snapshot from an older leader with no generation, or a document-less one at the standby's nonzero generation, keeps the replica's own.
+  It compares nothing until a document lands, its bytes are confirmed, or a take starts a higher term.
 
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.
