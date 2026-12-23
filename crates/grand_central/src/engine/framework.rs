@@ -1702,7 +1702,7 @@ impl Buffers {
         facts: &RequestFacts<'_>,
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
-        keep: &mut dyn FnMut(&Candidate) -> bool,
+        keep: &mut dyn FnMut(u32, &Candidate) -> bool,
     ) -> (f32, bool) {
         join_named(facts, named, candidates, keep, &mut self.kept)
     }
@@ -1713,7 +1713,7 @@ impl Buffers {
         facts: &RequestFacts<'_>,
         named: &AffinityRows<'_>,
         candidates: &[Candidate],
-        keep: &mut dyn FnMut(&Candidate) -> bool,
+        keep: &mut dyn FnMut(u32, &Candidate) -> bool,
     ) -> Option<(f32, bool)> {
         join_or_none(facts, named, candidates, keep, &mut self.kept)
     }
@@ -4028,13 +4028,13 @@ fn join_named(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
     candidates: &[Candidate],
-    keep: &mut dyn FnMut(&Candidate) -> bool,
+    keep: &mut dyn FnMut(u32, &Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> (f32, bool) {
     let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let holders = named.holders.iter().map(|holder| holder.row);
     for row in holders.chain(named.warming.iter().copied()) {
-        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
+        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(|c| keep(row, c)) {
             kept.push(row);
         }
     }
@@ -4045,14 +4045,14 @@ fn join_or_none(
     facts: &RequestFacts<'_>,
     named: &AffinityRows<'_>,
     candidates: &[Candidate],
-    keep: &mut dyn FnMut(&Candidate) -> bool,
+    keep: &mut dyn FnMut(u32, &Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> Option<(f32, bool)> {
     let loads = drawn_spill_load(facts, candidates, kept, !named.holders.is_empty());
     let drawn = kept.len();
     for holder in named.holders {
         let row = holder.row;
-        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
+        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(|c| keep(row, c)) {
             kept.push(row);
         }
     }
@@ -4060,7 +4060,7 @@ fn join_or_none(
         return None;
     }
     for &row in named.warming {
-        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(&mut *keep) {
+        if !kept.contains(&row) && candidates.get(row as usize).is_some_and(|c| keep(row, c)) {
             kept.push(row);
         }
     }
@@ -4118,7 +4118,7 @@ fn order_joined<const AGAIN: bool>(
     after: &RequestFacts<'_>,
     named: AffinityRows<'_>,
     candidates: &[Candidate],
-    keep: &mut dyn FnMut(&Candidate) -> bool,
+    keep: &mut dyn FnMut(u32, &Candidate) -> bool,
     buf: &mut Buffers,
     out: &mut Targets,
 ) {
@@ -4299,9 +4299,8 @@ fn run_drawn(
         let mut targets = Targets::new();
         match after.named {
             Some(named) if profile.picker.joined_by_named() => {
-                let mut keep = |c: &Candidate| {
-                    places::contains(cx, c.position)
-                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                let mut keep = |at: u32, c: &Candidate| {
+                    places::contains(cx, at) && profile.filters.iter().all(|f| f.keep(facts, c, cx))
                 };
                 order_joined::<false>(
                     engine.planned_at(index),
@@ -4936,9 +4935,8 @@ fn run_drawn_written<const AGAIN: bool>(
                 } else {
                     write_named_plain(named, cx, fixed, rows, write, buf);
                 }
-                let mut keep = |c: &Candidate| {
-                    places::contains(cx, c.position)
-                        && profile.filters.iter().all(|f| f.keep(facts, c, cx))
+                let mut keep = |at: u32, c: &Candidate| {
+                    places::contains(cx, at) && profile.filters.iter().all(|f| f.keep(facts, c, cx))
                 };
                 order_joined::<AGAIN>(
                     engine.planned_at(index),

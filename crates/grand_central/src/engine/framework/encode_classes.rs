@@ -242,8 +242,8 @@ pub(super) struct EncoderClasses {
 }
 
 impl EncoderClasses {
-    /// Membership is read over every encoder even under `places`: it says what the model takes,
-    /// and a place only what this request may reach.
+    /// Membership starts over every encoder even under `places`: it says what the model takes, and
+    /// a place only what this request may reach, until [`Self::narrow_members`] narrows it.
     #[inline(always)]
     pub(super) fn read(
         &mut self,
@@ -349,6 +349,8 @@ impl EncoderClasses {
         &self.opened
     }
 
+    /// Replaces the whole-list set behind [`Self::serves`] with `places` until the next
+    /// [`Self::read`]; nothing after the vision block reads [`Self::serves`].
     pub(super) fn narrow_members(
         &mut self,
         encoders: &[Candidate],
@@ -434,6 +436,8 @@ impl DecodeClasses {
         holds(&self.vision, &self.far_vision, class)
     }
 
+    /// Replaces the whole-list set behind [`Self::holds_vision`] with `places` until the next
+    /// [`Self::fill`]; nothing after the vision block reads [`Self::holds_vision`].
     pub(super) fn fill_vision(
         &mut self,
         decodes: &[Candidate],
