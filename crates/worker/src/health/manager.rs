@@ -2568,21 +2568,28 @@ impl WorkerManager {
             if model_id.is_some_and(|model| !worker.supports_model(model)) {
                 continue;
             }
-            let Some((report, sampled_at)) = snapshot.report(worker.url()) else {
+            let Some((report, sampled_at, _, rank_fresh_at)) =
+                snapshot.report_with_revision(worker.url())
+            else {
                 continue;
             };
             let worker_type = worker.worker_type().to_string();
             rank_count += usize::try_from(report.dp_rank_count)
                 .unwrap_or(0)
                 .max(report.loads.len());
-            let start = loads.len();
-            loads.extend(report.current_ranks().map(|rank| SchedulerLoadSnapshot {
-                worker: Some(worker.redacted_url().to_string()),
-                worker_type: Some(worker_type.clone()),
-                ..rank.clone()
-            }));
-            for row in &mut loads[start..] {
-                let from = row.sampled_at.unwrap_or(sampled_at);
+            for (i, rank) in report.loads.iter().enumerate() {
+                if rank.verdict_excluded {
+                    continue;
+                }
+                let mut row = SchedulerLoadSnapshot {
+                    worker: Some(worker.redacted_url().to_string()),
+                    worker_type: Some(worker_type.clone()),
+                    ..rank.clone()
+                };
+                let from = rank_fresh_at
+                    .and_then(|fresh| fresh.get(i).copied().flatten())
+                    .or(row.sampled_at)
+                    .unwrap_or(sampled_at);
                 row.rebase_prefill_work(from, now);
                 let elapsed_ns = now.saturating_duration_since(from).as_nanos();
                 let elapsed_ms = u32::try_from(elapsed_ns.div_ceil(1_000_000)).unwrap_or(u32::MAX);
@@ -2598,6 +2605,7 @@ impl WorkerManager {
                     *age = age.saturating_add(elapsed_ms);
                 }
                 row.sampled_at = Some(now);
+                loads.push(row);
             }
         }
 
