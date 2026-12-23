@@ -33,7 +33,7 @@ use crate::{
 const STANDBY: &str = "standby-0";
 
 struct Replicated {
-    _elector: Elector,
+    elector: Elector,
     _standing: watch::Sender<ElectionObservation>,
     _role: watch::Sender<Option<u64>>,
     _stop: watch::Sender<bool>,
@@ -60,7 +60,7 @@ fn leader(replica_flags: Vec<u8>) -> Replicated {
     elector.lead_at(Instant::now());
     shared.store.set_term(1);
     Replicated {
-        _elector: elector,
+        elector,
         _standing: standing,
         _role: role,
         _stop: stop,
@@ -136,7 +136,13 @@ impl ReplicaStream {
     }
 }
 
-fn hello(place: Position, digest: Vec<u8>, copies: bool) -> proto::ReplicaHello {
+fn hello(
+    leader: &Replicated,
+    place: Position,
+    digest: Vec<u8>,
+    copies: bool,
+) -> proto::ReplicaHello {
+    let take = leader.elector.observed().expect("take").take();
     proto::ReplicaHello {
         replica_id: STANDBY.to_owned(),
         last_applied_seq: place.seq,
@@ -145,6 +151,8 @@ fn hello(place: Position, digest: Vec<u8>, copies: bool) -> proto::ReplicaHello 
         last_applied_term: place.term,
         settings_digest: digest,
         rate_limit_copies: copies,
+        last_applied_acquired_at_micros: take.stamp,
+        last_applied_acquired_by: take.holder,
     }
 }
 
@@ -163,7 +171,8 @@ async fn a_replica_spec_mismatch_clears_when_log_replay_converges() {
     assert!(gen2_seq > at_gen1.seq);
 
     let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[7]);
-    let mut stream = ReplicaStream::open(&leader.shared, hello(at_gen1, stale, false)).await;
+    let mut stream =
+        ReplicaStream::open(&leader.shared, hello(&leader, at_gen1, stale, false)).await;
     assert_eq!(metrics.settings_mismatches(), 1);
 
     let batch = stream.next_batch();
@@ -203,7 +212,8 @@ async fn a_replica_spec_mismatch_clears_when_snapshot_restore_converges() {
 
         let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[7]);
         let lost = Position { seq: 99, term: 1 };
-        let mut stream = ReplicaStream::open(&leader.shared, hello(lost, stale, copies)).await;
+        let mut stream =
+            ReplicaStream::open(&leader.shared, hello(&leader, lost, stale, copies)).await;
         assert_eq!(metrics.settings_mismatches(), 1);
 
         let resync = stream.next_batch();
@@ -252,7 +262,7 @@ async fn a_replica_spec_mismatch_waits_past_a_superseded_generation_without_docu
     let gen3_seq = leader.shared.log.head().seq;
 
     let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[7]);
-    let mut joined = hello(at_gen1, stale, false);
+    let mut joined = hello(&leader, at_gen1, stale, false);
     joined.max_backlog = 1;
     let mut stream = ReplicaStream::open(&leader.shared, joined).await;
     assert_eq!(metrics.settings_mismatches(), 1);
@@ -298,7 +308,8 @@ async fn a_replica_non_spec_mismatch_stays_after_replication_converges() {
     let gen2_seq = leader.shared.log.head().seq;
 
     let wrong = settings_digest(SpecState::Running(first_digest), &breaker, &[9]);
-    let mut stream = ReplicaStream::open(&leader.shared, hello(at_gen1, wrong, false)).await;
+    let mut stream =
+        ReplicaStream::open(&leader.shared, hello(&leader, at_gen1, wrong, false)).await;
     assert_eq!(metrics.settings_mismatches(), 1);
 
     let _batch = stream.next_batch();
@@ -324,7 +335,8 @@ async fn a_replica_spec_mismatch_waits_for_a_later_standing_generation_to_be_ack
     let gen2_seq = leader.shared.log.head().seq;
 
     let stale = settings_digest(SpecState::Running(first_digest), &breaker, &[7]);
-    let mut stream = ReplicaStream::open(&leader.shared, hello(at_gen1, stale, false)).await;
+    let mut stream =
+        ReplicaStream::open(&leader.shared, hello(&leader, at_gen1, stale, false)).await;
     assert_eq!(metrics.settings_mismatches(), 1);
 
     let first = stream.next_batch();
@@ -370,7 +382,8 @@ async fn a_replica_mismatch_on_an_initially_unknown_spec_clears_once_the_leader_
     let unknown_digest = AppliedSpec::validate(&read).expect("valid").digest();
 
     let unknown = settings_digest(SpecState::Running(unknown_digest), &breaker, &[7]);
-    let mut stream = ReplicaStream::open(&leader.shared, hello(at_gen1, unknown, false)).await;
+    let mut stream =
+        ReplicaStream::open(&leader.shared, hello(&leader, at_gen1, unknown, false)).await;
     assert_eq!(metrics.settings_mismatches(), 1);
     assert!(stream.poll().is_pending());
 

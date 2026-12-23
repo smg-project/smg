@@ -339,11 +339,12 @@ const _: () = assert!(RUN_DIR.is_multiple_of(DIR_BLOCK));
 
 type DirBlock = Box<[OnceLock<RunChunk>]>;
 
+#[repr(C)]
 pub(super) struct RunSlab {
+    pub(super) free: SegQueue<u32>,
+    pub(super) next: CachePadded<AtomicU32>,
     pub(super) first: DirBlock,
     pub(super) dir: Box<[OnceLock<DirBlock>]>,
-    pub(super) next: AtomicU32,
-    pub(super) free: SegQueue<u32>,
     pub(super) words: usize,
     pub(super) live_words: AtomicUsize,
 }
@@ -351,10 +352,10 @@ pub(super) struct RunSlab {
 impl RunSlab {
     pub(super) fn new(words: usize) -> Self {
         Self {
+            free: SegQueue::new(),
+            next: CachePadded::new(AtomicU32::new(0)),
             first: (0..DIR_BLOCK).map(|_| OnceLock::new()).collect(),
             dir: (0..RUN_DIR / DIR_BLOCK).map(|_| OnceLock::new()).collect(),
-            next: AtomicU32::new(0),
-            free: SegQueue::new(),
             words,
             live_words: AtomicUsize::new(0),
         }

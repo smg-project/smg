@@ -757,10 +757,10 @@ impl PDRouter {
         if let Some(refusal) = Self::unsupported_pool(caller) {
             return refusal;
         }
-        let (text, tokens) = if self.policies_need_request_text() {
-            body.routing_inputs()
-        } else {
-            (None, None)
+        let (text, tokens) = match header_utils::parse_routing_tokens_hint(headers) {
+            Some(tokens) => (None, Some(tokens)),
+            None if self.policies_need_request_text() => body.routing_inputs(),
+            None => (None, None),
         };
         let routing = RoutingDerivatives {
             tokens,
@@ -2624,7 +2624,7 @@ impl PDRouter {
     }
 
     fn count_tokens_needs_request_text(&self) -> bool {
-        self.policies_need_request_text() || self.policy_registry.single_needs_prompt_size()
+        self.policy_registry.prefill_single_needs_request_text()
     }
 
     fn count_tokens_routing_text(
@@ -3627,10 +3627,13 @@ impl RouterTrait for PDRouter {
         let model_id = canonical_model.as_deref().unwrap_or(model_id);
         // The request is never borrowed here: a borrowed local keeps its slot in the task across
         // the awaits that follow, a second copy per count.
+        let hinted = header_utils::parse_routing_tokens_hint(headers);
         let mut hold = placement::RequestHold::default();
         let (placed, body) = loop {
-            let (request_text, kept) =
-                Self::count_tokens_routing_text(body, self.count_tokens_needs_request_text());
+            let (request_text, kept) = Self::count_tokens_routing_text(
+                body,
+                hinted.is_none() && self.count_tokens_needs_request_text(),
+            );
             let selected = placement::select_single(
                 &self.worker_registry,
                 &self.policy_registry,
@@ -3639,7 +3642,7 @@ impl RouterTrait for PDRouter {
                 None,
                 PlacementInputs {
                     text: request_text.as_deref(),
-                    tokens: None,
+                    tokens: hinted.as_deref(),
                     headers,
                     rid_key: None,
                     rid: None,
