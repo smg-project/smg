@@ -186,9 +186,29 @@ pub struct WorkflowContext<D: WorkflowData> {
     pub data: D,
 }
 
+tokio::task_local! {
+    static STEP_ATTEMPT: (WorkflowInstanceId, u32);
+}
+
+pub(crate) async fn with_step_attempt<F: std::future::Future>(
+    instance_id: WorkflowInstanceId,
+    attempt: u32,
+    future: F,
+) -> F::Output {
+    STEP_ATTEMPT.scope((instance_id, attempt), future).await
+}
+
 impl<D: WorkflowData> WorkflowContext<D> {
     pub fn new(instance_id: WorkflowInstanceId, data: D) -> Self {
         Self { instance_id, data }
+    }
+
+    /// 1-based attempt number of the step executing this context (matching [`StepState::attempt`]),
+    /// or `0` outside a step attempt or in a detached task.
+    pub fn attempt(&self) -> u32 {
+        STEP_ATTEMPT
+            .try_with(|&(id, attempt)| if id == self.instance_id { attempt } else { 0 })
+            .unwrap_or(0)
     }
 }
 

@@ -35,6 +35,7 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                         name: (*name).to_string(),
                         args: Vec::new(),
                         wire: None,
+                        tokenizer: None,
                         role: None,
                         ranks: None,
                         provider: None,
@@ -46,9 +47,11 @@ pub(crate) fn bed_of(workers: &[(&str, &str)]) -> Bed {
                 listed: true,
                 alive: true,
                 prior_received: 0,
+                prior_aborts: 0,
                 prior_received_at_replace: 0,
                 replaced_at: None,
                 prior_receipts: Vec::new(),
+                prior_calls: BTreeMap::new(),
             })
             .collect(),
         later: Vec::new(),
@@ -79,6 +82,10 @@ pub(crate) fn set_prior_receipts(
 
 pub(crate) fn gateway_of(bed: &mut Bed) -> &mut String {
     &mut bed.gateways[0].url
+}
+
+pub(crate) fn with_role(bed: &mut Bed, name: &str, role: cell::Role) {
+    bed.worker_mut(name).unwrap().place.spec.role = Some(Some(role));
 }
 
 pub(crate) fn metrics_of(bed: &mut Bed) -> &mut String {
@@ -231,7 +238,7 @@ pub(crate) fn serving(answer: impl Fn(usize) -> Value + Send + 'static) -> Strin
 
 pub(crate) fn idle_admin(listener: &str, requests: u64) -> String {
     let body = json!({
-        "workers": [{ "worker": listener, "requests": requests }],
+        "workers": [{ "worker": listener, "requests": requests, "aborts": { "count": 0 } }],
         "records": [],
         "next": 0,
     });

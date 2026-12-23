@@ -137,8 +137,9 @@ or new child).
 Events of one worker must apply in engine order, so the worker is the unit of scheduling.
 
 - **Lane map (`src/lane_map.rs`):** each lane keeps an open-addressing table from engine hash to
-  `(run, offset)` for its owned workers, storing parallel `u64` mixed keys and packed `u32` values
-  (`12 B/slot` compact, widening to `BlockRef` at `16 B/slot` when needed).
+  `(run, offset, generation)` for its owned workers, storing parallel `u64` mixed keys and packed
+  `u32` values (`12 B/slot` compact while `generation == 0`, widening to `u64` `CompactGen` at
+  `16 B/slot` on the first store into a recycled run and to `20 B/slot` wide past compact bounds).
 - **Probing and prefetching:** uses no tag array, keyed home slots, linear probing, backward-shift
   deletion (no tombstones under steady churn), and home-slot prefetching a few keys ahead so one
   event's cache misses overlap.
@@ -171,8 +172,8 @@ the lanes assigned to it.
   in parallel arrays) plus coverage words (`1` word while `<= 64` workers are interned, expanding
   new and touched slab chunks to `max_workers.div_ceil(64)` words from worker 65).
 - **Child tables:** one open-addressing table per branching run, allocated in the word arena.
-- **Removal map:** `12 B` compact (`16 B` wide) `ChainBlockMap` slot kept by each lane per held
-  block.
+- **Removal map:** `12 B` compact (`16 B` with generations under churn, `20 B` wide)
+  `ChainBlockMap` slot kept by each lane per held block.
 - **Retention:** the index holds exactly what engines report—nothing ages or is pruned. Removals
   drop live entries and return freed runs, hash arrays, and child tables to lock-free free lists. A
   worker's lane-map buffers stay at their high-water mark until its clear or removal; `8 MiB` arena
@@ -277,8 +278,11 @@ Per-block footprint varies ~5× by workload shape across three components:
    lazily extending touched existing chunks) to `16` words (`176 B/run` total at
    `max_workers = 1024`) from the 65th worker.
 3. **Per-worker `ChainBlockMap`:** parallel `keys` + `vals` doubling at 3/4 load—**`12 B/slot`
-   compact** while `run_id < 2^20` (`1,048,576`) and `offset < 4096`, permanently widening to
-   **`16 B/slot` wide** (`21.3–42.7 B` per held block at 37.5%–75% load) past those bounds.
+   compact** while `run_id < 2^20` (`1,048,576`), `offset < 4096`, and `generation == 0`;
+   permanently widening to **`16 B/slot`** (`CompactGen`, `u64` values with run generation,
+   `21.3–42.7 B` per held block at 37.5%–75% load) on the first store into a recycled run
+   (`generation >= 1`, the steady state under churn) and to **`20 B/slot` wide** (`26.7–53.3 B`
+   per held block) past compact bounds.
 
 Net RSS (`VmRSS` minus harness generator overhead, `cap_refusals = 0`) scales linearly across
 4×–20× pushes and stays flat under saturated LRU churn:
@@ -291,7 +295,8 @@ Net RSS (`VmRSS` minus harness generator overhead, `cap_refusals = 0`) scales li
 
 Each row below reports the ceiling set by its **first binding limit** (`20 GiB` RSS, the compact
 lane-map transition at `2^20` runs/shard, or the per-shard root child cap of `12,582,912` distinct
-first blocks):
+first blocks) on pure linear pushes (`generation == 0`; steady-state churn adds `+4 B/slot` for
+`CompactGen`, and wide slots past compact bounds are now `20 B/slot` rather than `16 B/slot`):
 
 | Workload (`max_workers = 1024`, 1S unless noted) | Workers | Measured Net RSS (`B/live` / `B/mem`) | First Binding Limit | Reachable Distinct `blocks_live` | Reachable Fleet Memberships | Fleet HBM (`5` / `20 MiB/blk`, 70B 16t / 64t) |
 | --- | ---: | ---: | --- | ---: | ---: | ---: |
@@ -308,12 +313,14 @@ Capacity notes:
 
 - **† 10-shard RSS savings (`<= 64` workers/shard):** at 10 shards and 512 workers (`17.28M` fleet
   memberships, `~209k` runs/shard), each shard holds 51–52 workers (`56 B/run` 1-word slab instead
-  of `176 B/run`, cutting slab RAM `3.27×`) and `< 2^20` runs (`12 B/slot` compact lane maps),
-  cutting total `VmRSS` by **21%** (`1,134.5` vs `1,437.9 MiB`).
+  of `176 B/run`, cutting slab RAM `3.27×`) and `< 2^20` runs (`12 B/slot` compact lane maps on
+  linear pushes; `16 B/slot` under steady-state churn), cutting total `VmRSS` by **21%** (`1,134.5`
+  vs `1,437.9 MiB`).
 - **† 10-shard widening past `2^20` runs/shard:** past `~84M` summed `blocks_live` / `~87M`
   memberships (at the measured `8.05`-block mean run length, `~5.4 GiB` RSS), lane maps widen to
-  `16 B/slot`, so `66.3 B/mem` does not carry linearly to 20 GiB (the 1-word slab saving persists).
-  `blocks_live` sums per-shard distinct blocks, so cross-shard shared prefixes count once per shard.
+  `20 B/slot` (`16 B/slot` under churn while within compact bounds), so `66.3 B/mem` does not carry
+  linearly to 20 GiB (the 1-word slab saving persists). `blocks_live` sums per-shard distinct
+  blocks, so cross-shard shared prefixes count once per shard.
 - **‡ Adversarial 4-block root cap:** in the 1-shard `4–4b` 50%-share benchmark (`28.0M` live
   blocks, `4.84M` live root children), the `12,582,912` root cap binds at `~73M` distinct / `~178M`
   memberships (`~14.5 GiB` RSS).
@@ -335,9 +342,11 @@ Capacity notes:
   `RunChunk`s (and lazily extends existing 1-word chunks on writes from workers `>= 64`) from `1`
   coverage word (`56 B/run`) to `max_workers.div_ceil(64)` words (`176 B/run` at
   `max_workers = 1024`), a `3.14×` slab step on short runs.
-- **Wide lane-map step (`2^20` runs or `4096` offset):** reaching `run_id = 1,048,576` (`2^20`) or
-  `offset >= 4096` permanently widens affected workers' `ChainBlockMap` from `12` to `16 B/slot`
-  (`+33%` lane-map RAM).
+- **Lane-map widening steps:** the first store into a recycled run (`generation >= 1`, steady state
+  under churn) permanently widens a worker's `ChainBlockMap` from `12` to `16 B/slot` (`+33%`
+  lane-map RAM), and reaching `run_id = 1,048,576` (`2^20`) or `offset >= 4096` permanently widens
+  it to `20 B/slot` (`+67%` over `12 B` compact) until `apply_cleared` or `remove_worker` swaps in
+  a fresh map.
 - **Per-shard hard caps:** stores past any limit below are declined with
   `ApplyError::ArenaCapReached` and increment `cap_refusals`:
   - **Per-run child cap:** `196,608` live children (`2^18` table slots at 3/4 load), capping

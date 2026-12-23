@@ -153,12 +153,12 @@ fn each_dry_run_links_to_how_its_host_applies_a_change() {
             "## Check and apply a spec at the controller",
             "changes nothing",
             [
-                "`--lease-file`",
-                "`--lease-name`",
                 "requires `--spec-file`",
                 "refuses `--spec-store`",
-                "leader returns `read_only`",
-                "`ENFORCE` and `RollbackPolicySpec`",
+                "leader returns `UNIMPLEMENTED`",
+                "`ENFORCE`",
+                "`AUDIT`",
+                "`RollbackPolicySpec`",
             ],
         ),
     ];

@@ -1032,6 +1032,57 @@ fn randomized_compact_wide_and_zero_matches_fxhashmap() {
 }
 
 #[test]
+fn mixed_separates_keys_differing_by_one_bit() {
+    for word in [0x5EED_u64].into_iter().chain(keyed::cases::words(16)) {
+        let map = ChainBlockMap {
+            key_xor: word,
+            ..ChainBlockMap::default()
+        };
+        let zero_mixed = map.mixed(0);
+        let word_mixed = map.mixed(word);
+        for bit in 0..64 {
+            let delta = 1u64 << bit;
+            assert_ne!(
+                zero_mixed,
+                map.mixed(delta),
+                "word {word:#x} collided mixed(0) and mixed(1<<{bit})"
+            );
+            assert_ne!(
+                word_mixed,
+                map.mixed(word ^ delta),
+                "word {word:#x} collided mixed(word) and mixed(word^(1<<{bit}))"
+            );
+        }
+    }
+}
+
+#[test]
+fn sequential_keys_spread_across_home_slots() {
+    for word in keyed::cases::words(16) {
+        let mut map = ChainBlockMap {
+            key_xor: word,
+            ..ChainBlockMap::default()
+        };
+        map.reserve(512);
+        assert_eq!(map.capacity(), 1024);
+        let homes: std::collections::HashSet<usize> =
+            (0u64..512).map(|key| map.home(map.mixed(key))).collect();
+        assert!(
+            homes.len() * 2 > 512,
+            "word {word:#x} mapped 512 sequential keys into {} of {} home slots",
+            homes.len(),
+            map.capacity()
+        );
+        for key in 0u64..512 {
+            assert_eq!(map.insert(SequenceHash(key), at(key)), None);
+        }
+        for key in 0u64..512 {
+            assert_eq!(map.get(SequenceHash(key)), Some(at(key)));
+        }
+    }
+}
+
+#[test]
 fn tracked_compact_to_compact_gen_to_wide_preserves_generations_zero_and_grow() {
     let mut map = ChainBlockMap::default();
     let k0 = SequenceHash(map.key(0));

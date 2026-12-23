@@ -297,8 +297,9 @@ impl ChainBlockMap {
     }
 
     /// Insert or replace; the previous location when the key was present.
+    #[cfg(test)]
     #[inline]
-    pub fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
+    pub(crate) fn insert(&mut self, key: SequenceHash, at: BlockRef) -> Option<BlockRef> {
         self.insert_tracked(key, TrackedRef { at, generation: 0 })
             .map(|entry| entry.at)
     }

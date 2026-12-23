@@ -17,6 +17,7 @@ use smg_worker::{
     kv_events::{
         batch_facts, batch_rank,
         port::{BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+        MemberEnroll,
     },
 };
 
@@ -341,7 +342,10 @@ fn single_dp_rank_restart_isolates_sibling_rank_routing_in_mixed_pool_and_restor
         )
         .expect("intern rank 0")
         .into_feed();
-    assert!(!sink.enroll_member(ENGINE, rank1.url(), Some(1)));
+    assert_eq!(
+        sink.enroll_member_checked(ENGINE, rank1.url(), Some(1)),
+        MemberEnroll::Attached
+    );
 
     let rank0_id = index.worker_id(rank0.url()).expect("rank 0 interned");
     let rank1_id = index.worker_id(rank1.url()).expect("rank 1 interned");
