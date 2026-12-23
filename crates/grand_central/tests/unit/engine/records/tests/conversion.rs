@@ -1177,3 +1177,99 @@ fn reported_rebase_visits_only_decaying_positions_on_bulk_refresh() {
         }
     }
 }
+
+#[test]
+fn snapshot_miss_reads_precomputed_64_rank_staggered_prefill_decay() {
+    use smg_worker::worker::{LoadReportSource, SchedulerLoadSnapshot, WorkerLoadResponse};
+
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(2);
+    let t0 = Instant::now();
+
+    let staggered = WorkerLoadResponse {
+        dp_rank_count: 64,
+        source: LoadReportSource::Events,
+        sampled_at: Some(t0),
+        loads: (0..64i32)
+            .map(|i| {
+                let since = t0 + Duration::from_millis((i as u64) * 17);
+                let rate = 1_000.0 + f64::from((i * 197) % 1_700);
+                let drain_ms = 300 + ((i as u64 * 113) % 6_000);
+                SchedulerLoadSnapshot {
+                    dp_rank: i,
+                    num_running_reqs: 1,
+                    sampled_at: Some(since),
+                    estimated_running_prefill_tokens: Some(rate * (drain_ms as f64 / 1_000.0)),
+                    estimated_prefill_token_rate: Some(rate),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let naive = |now: Instant| -> u32 {
+        let sum: f64 = staggered
+            .loads
+            .iter()
+            .map(|r| {
+                let w = r.estimated_running_prefill_tokens.unwrap_or(0.0);
+                let rate = r.estimated_prefill_token_rate.unwrap_or(0.0);
+                let dt = now
+                    .saturating_duration_since(r.sampled_at.unwrap_or(t0))
+                    .as_secs_f64();
+                (w - rate * dt).max(0.0)
+            })
+            .sum();
+        sum.round().clamp(0.0, f64::from(u32::MAX)) as u32
+    };
+    let other = |tokens: f64| WorkerLoadResponse {
+        dp_rank_count: 1,
+        source: LoadReportSource::Events,
+        sampled_at: Some(t0),
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            num_running_reqs: 1,
+            sampled_at: Some(t0),
+            estimated_running_prefill_tokens: Some(tokens),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let snap1 = LoadSnapshot::from_loads_for_test(vec![
+        (workers[0].url().to_owned(), staggered.clone()),
+        (workers[1].url().to_owned(), other(1_000.0)),
+    ]);
+    let snap2 = LoadSnapshot::from_loads_for_test(vec![
+        (workers[0].url().to_owned(), staggered.clone()),
+        (workers[1].url().to_owned(), other(2_000.0)),
+    ]);
+
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let t1 = t0 + Duration::from_millis(500);
+    let live1 = Live::at(spec.engine(), &clock, t1, Some(&snap1), None);
+    let (r1, _) = pool.write(&workers, &live1, &mut rows);
+    assert_eq!(pool.conversions(), 1);
+    assert_eq!(r1[0].load.expect("w0").running_prefill_tokens, naive(t1));
+
+    let t2 = t0 + Duration::from_millis(1_800);
+    let live2 = Live::at(spec.engine(), &clock, t2, Some(&snap1), None);
+    let (r2, _) = pool.write(&workers, &live2, &mut rows);
+    assert_eq!(pool.conversions(), 1);
+    assert_eq!(r2[0].load.expect("w0").running_prefill_tokens, naive(t2));
+
+    // Snapshot miss: worker 1 changed, worker 0 unchanged -> report_into reads precomputed curve.
+    let t3 = t0 + Duration::from_millis(3_200);
+    let live3 = Live::at(spec.engine(), &clock, t3, Some(&snap2), None);
+    let (r3, _) = pool.write(&workers, &live3, &mut rows);
+    assert_eq!(pool.conversions(), 2);
+    assert_eq!(r3[0].load.expect("w0").running_prefill_tokens, naive(t3));
+    assert_eq!(r3[1].load.expect("w1").running_prefill_tokens, 2_000);
+
+    let t4 = t0 + Duration::from_secs(15);
+    let live4 = Live::at(spec.engine(), &clock, t4, Some(&snap2), None);
+    let (r4, _) = pool.write(&workers, &live4, &mut rows);
+    assert_eq!(r4[0].load.expect("w0").running_prefill_tokens, 0);
+}

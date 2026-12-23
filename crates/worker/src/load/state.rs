@@ -116,14 +116,10 @@ impl LoadOutcome {
         if let Self::Report(sample, _) = &mut self {
             sample.revision = revision;
             sample.rank_fresh_at = rank_fresh_at;
-            if let (Some(fresh), Some(extra)) =
-                (sample.rank_fresh_at.as_deref(), sample.extra.as_mut())
-            {
-                if extra.1.is_some() {
-                    let (t, d) = prefill_parts(&sample.load, sample.sampled_at, Some(fresh))
-                        .unwrap_or((0, None));
-                    (sample.running_prefill_tokens, Arc::make_mut(extra).1) = (t, d);
-                }
+            let e = sample.extra.as_mut().filter(|e| e.1.is_some());
+            if let (Some(f), Some(e)) = (sample.rank_fresh_at.as_deref(), e) {
+                let (t, d) = prefill_parts(&sample.load, sample.sampled_at, f).unzip();
+                (sample.running_prefill, Arc::make_mut(e).1) = (t, d.flatten());
             }
             sample.update_retention(report_fresh_at);
         }
@@ -278,82 +274,93 @@ struct DecodeMeanSample {
     member_tag: u64,
 }
 
-type DecayRank = (f64, f64, Instant);
+type DecaySeg = (f64, f64, f64);
+type ReadingExtra = (Option<Box<[OverlapRank]>>, Option<RunningPrefillDecay>);
 
-/// Precomputed running-prefill decay projection for a worker report with active prefill rates.
+/// Precomputed piecewise-linear running-prefill decay projection for a worker report.
 #[derive(Clone, Debug)]
-pub struct RunningPrefillDecay(Arc<(f64, Box<[DecayRank]>)>);
+pub struct RunningPrefillDecay(Arc<(Instant, Box<[DecaySeg]>)>);
 
 impl RunningPrefillDecay {
     #[inline]
     pub fn tokens_at(&self, now: Instant) -> u32 {
-        let left = |&(w, r, t): &DecayRank| {
-            (w - r * now.saturating_duration_since(t).as_secs_f64()).max(0.0)
+        let (base, segs) = &*self.0;
+        let dt = now.saturating_duration_since(*base).as_secs_f64();
+        let (e, at, m) = if dt < segs[0].0 {
+            segs[0]
+        } else if dt >= segs[segs.len() - 1].0 {
+            (dt, segs[segs.len() - 1].1, 0.0)
+        } else {
+            segs[1 + segs[1..].partition_point(|s| {
+                #[cfg(test)]
+                tests::decay_probe();
+                s.0 <= dt
+            })]
         };
-        let sum = self.0 .0 + self.0 .1.iter().map(left).sum::<f64>();
-        sum.round().clamp(0.0, f64::from(u32::MAX)) as u32
+        (at + m * (e - dt)).round().clamp(0.0, f64::from(u32::MAX)) as u32
     }
 }
 
-/// Precomputed running-prefill sum and optional per-rank decay state for one worker report.
+/// Precomputed running-prefill sum and optional decay projection for one worker report.
 #[derive(Clone, Copy, Debug)]
-pub struct RunningPrefill<'a> {
-    tokens: u32,
-    decay: Option<&'a RunningPrefillDecay>,
-}
+pub struct RunningPrefill<'a>(u32, Option<&'a RunningPrefillDecay>);
 
 impl<'a> RunningPrefill<'a> {
     pub fn tokens_of(load: &WorkerLoadResponse, at: Instant, now: Instant) -> Option<u32> {
-        let (t, d) = prefill_parts(load, at, None)?;
-        Some(d.map_or(t, |d| d.tokens_at(now)))
+        prefill_parts(load, at, &[]).map(|(t, d)| d.map_or(t, |d| d.tokens_at(now)))
     }
-
     #[inline]
     pub fn decay(self) -> Option<&'a RunningPrefillDecay> {
-        self.decay
+        self.1
     }
-
     #[inline]
     pub fn tokens_at(self, now: Instant) -> u32 {
-        self.decay.map_or(self.tokens, |d| d.tokens_at(now))
+        self.1.map_or(self.0, |d| d.tokens_at(now))
     }
 }
 
 fn prefill_parts(
     load: &WorkerLoadResponse,
     at: Instant,
-    fresh: Option<&[Option<Instant>]>,
+    fresh: &[Option<Instant>],
 ) -> Option<(u32, Option<RunningPrefillDecay>)> {
-    if !load.lists_every_rank() {
-        return None;
-    }
+    load.lists_every_rank().then_some(())?;
     let (mut fixed, mut ranks) = (0.0, Vec::new());
     for (i, r) in load.loads.iter().enumerate() {
-        let w = (!r.verdict_excluded)
-            .then_some(r.estimated_running_prefill_tokens?)
-            .filter(|t| t.is_finite() && *t >= 0.0)?;
-        if let Some(rate) = r
-            .estimated_prefill_token_rate
-            .filter(|v| v.is_finite() && *v > 0.0 && w > 0.0)
-        {
-            let t = fresh
-                .and_then(|f| f.get(i).copied().flatten())
-                .or(r.sampled_at)
-                .unwrap_or(at);
-            ranks.push((w, rate, t));
-        } else {
-            fixed += w;
+        let w = r.estimated_running_prefill_tokens?;
+        (!r.verdict_excluded && w.is_finite() && w >= 0.0).then_some(())?;
+        let t = fresh.get(i).and_then(|&t| t).or(r.sampled_at).unwrap_or(at);
+        match r.estimated_prefill_token_rate {
+            Some(k) if w / k > 0.0 && w / k < 1e300 => ranks.push((w, k, t)),
+            _ => fixed += w,
         }
     }
-    let decay = (!ranks.is_empty()).then(|| RunningPrefillDecay(Arc::new((fixed, ranks.into()))));
-    let tokens = decay.as_ref().map_or_else(
-        || fixed.round().clamp(0.0, f64::from(u32::MAX)) as u32,
-        |d| d.tokens_at(at),
-    );
-    Some((tokens, decay))
+    let Some(b) = ranks.iter().map(|r| r.2).min() else {
+        return Some((fixed.round().clamp(0.0, f64::from(u32::MAX)) as u32, None));
+    };
+    let mut ev = Vec::with_capacity(ranks.len() * 2);
+    for (w, r, t) in ranks {
+        let s = t.duration_since(b).as_secs_f64();
+        if s + w / r > s {
+            ev.extend([(s, -r), (s + w / r, r)]);
+        }
+    }
+    ev.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut segs, mut y, mut m, mut act, mut hi) = (Vec::new(), fixed, 0.0, 0isize, None);
+    for c in ev.chunk_by(|a, b| a.0 == b.0).rev() {
+        if let Some(hi) = hi {
+            segs.push((hi, y, m));
+            y += m * (hi - c[0].0);
+        }
+        for &(_, d) in c {
+            (m, act) = (m + d, act + d.signum() as isize);
+        }
+        (m, hi) = (if act == 0 { 0.0 } else { m.max(0.0) }, Some(c[0].0));
+    }
+    segs.reverse();
+    let d = RunningPrefillDecay(Arc::new((b, segs.into())));
+    Some((d.tokens_at(at), Some(d)))
 }
-
-type ReadingExtra = (Option<Box<[OverlapRank]>>, Option<RunningPrefillDecay>);
 
 #[cfg_attr(test, derive(Debug))]
 #[derive(Clone)]
@@ -378,8 +385,7 @@ pub(super) struct Reading {
     decode_mean: Option<DecodeMeanSample>,
     unmeasured_decode: bool,
     extra: Option<Arc<ReadingExtra>>,
-    running_prefill_tokens: u32,
-    running_prefill_reported: bool,
+    running_prefill: Option<u32>,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -466,8 +472,8 @@ impl Reading {
                 .collect::<Vec<_>>()
                 .into_boxed_slice()
         });
-        let (running_prefill_tokens, running_prefill_reported, decay) =
-            prefill_parts(&load, sampled_at, None).map_or((0, false, None), |(t, d)| (t, true, d));
+        let (running_prefill, decay) =
+            prefill_parts(&load, sampled_at, &[]).map_or((None, None), |(t, d)| (Some(t), d));
         let extra = (overlap.is_some() || decay.is_some()).then(|| Arc::new((overlap, decay)));
         Self {
             load,
@@ -487,24 +493,18 @@ impl Reading {
             decode_mean: None,
             unmeasured_decode: false,
             extra,
-            running_prefill_tokens,
-            running_prefill_reported,
+            running_prefill,
             complete_at,
             complete_ranks,
         }
     }
 
-    #[inline]
     fn overlap(&self) -> Option<&[OverlapRank]> {
         self.extra.as_deref()?.0.as_deref()
     }
-
-    #[inline]
     fn running_prefill(&self) -> Option<RunningPrefill<'_>> {
-        self.running_prefill_reported.then(|| RunningPrefill {
-            tokens: self.running_prefill_tokens,
-            decay: self.extra.as_deref().and_then(|e| e.1.as_ref()),
-        })
+        let d = self.extra.as_deref().and_then(|e| e.1.as_ref());
+        Some(RunningPrefill(self.running_prefill?, d))
     }
 
     fn complete(&self) -> Option<(usize, Instant)> {
@@ -6356,6 +6356,231 @@ mod tests {
             .expect("partial scored")
             .running_prefill
             .is_none());
+    }
+
+    thread_local! {
+        static DECAY_PROBES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn decay_probe() {
+        DECAY_PROBES.with(|p| p.set(p.get() + 1));
+    }
+
+    #[test]
+    fn running_prefill_decay_piecewise_linear_matches_per_rank_sum_with_bounded_probes() {
+        use std::time::Duration;
+
+        let naive = |load: &WorkerLoadResponse, at: Instant, now: Instant| -> u32 {
+            let sum: f64 = load
+                .loads
+                .iter()
+                .map(|r| {
+                    let w = r.estimated_running_prefill_tokens.unwrap_or(0.0);
+                    match r
+                        .estimated_prefill_token_rate
+                        .filter(|v| v.is_finite() && *v > 0.0 && w > 0.0)
+                    {
+                        Some(rate) => {
+                            let t = r.sampled_at.unwrap_or(at);
+                            (w - rate * now.saturating_duration_since(t).as_secs_f64()).max(0.0)
+                        }
+                        None => w,
+                    }
+                })
+                .sum();
+            sum.round().clamp(0.0, f64::from(u32::MAX)) as u32
+        };
+        let measure = |decay: &RunningPrefillDecay, now: Instant| -> (u32, u32) {
+            DECAY_PROBES.with(|p| p.set(0));
+            let tokens = decay.tokens_at(now);
+            (tokens, DECAY_PROBES.with(std::cell::Cell::get))
+        };
+
+        let t0 = Instant::now();
+
+        // 1. Staggered 64-rank DP worker: all 64 ranks decaying with staggered `since_i`,
+        // staggered `zero_at_i`, and a late rank creating a flat plateau gap.
+        let mut staggered_loads = Vec::with_capacity(64);
+        for i in 0..63i32 {
+            let since = t0 + Duration::from_millis((i as u64) * 17);
+            let rate = 1_000.0 + f64::from((i * 197) % 1_700);
+            let drain_ms = 300 + ((i as u64 * 113) % 6_000);
+            let tokens = rate * (drain_ms as f64 / 1_000.0);
+            staggered_loads.push(SchedulerLoadSnapshot {
+                dp_rank: i,
+                num_running_reqs: 1,
+                sampled_at: Some(since),
+                estimated_running_prefill_tokens: Some(tokens),
+                estimated_prefill_token_rate: Some(rate),
+                ..Default::default()
+            });
+        }
+        staggered_loads.push(SchedulerLoadSnapshot {
+            dp_rank: 63,
+            num_running_reqs: 1,
+            sampled_at: Some(t0 + Duration::from_secs(10)),
+            estimated_running_prefill_tokens: Some(4_000.0),
+            estimated_prefill_token_rate: Some(2_000.0),
+            ..Default::default()
+        });
+        let staggered = WorkerLoadResponse {
+            dp_rank_count: 64,
+            sampled_at: Some(t0),
+            loads: staggered_loads.clone(),
+            ..Default::default()
+        };
+        let (_, staggered_decay) = prefill_parts(&staggered, t0, &[]).expect("staggered parts");
+        let staggered_decay = staggered_decay.expect("staggered decay");
+
+        let mut samples = vec![
+            t0 - Duration::from_millis(500),
+            t0 - Duration::from_millis(1),
+            t0,
+        ];
+        for step in 1..=15u64 {
+            samples.push(t0 + Duration::from_millis(step * 65));
+        }
+        for step in 0..25u64 {
+            samples.push(t0 + Duration::from_millis(1_100 + step * 260));
+        }
+        for step in 0..5u64 {
+            samples.push(t0 + Duration::from_millis(8_000 + step * 450));
+        }
+        for offset_ms in [
+            10_000, 10_250, 10_750, 11_500, 11_999, 12_000, 20_000, 100_000,
+        ] {
+            samples.push(t0 + Duration::from_millis(offset_ms));
+        }
+        assert!(samples.len() >= 50);
+
+        let mut max_probes = 0u32;
+        for (idx, &now) in samples.iter().enumerate() {
+            let want = naive(&staggered, t0, now);
+            let (got, probes) = measure(&staggered_decay, now);
+            assert_eq!(got, want, "sample #{idx} must match per-rank sum");
+            assert!(
+                probes <= 8,
+                "staggered 64-rank read #{idx} took {probes} probes (must be <= 8, O(log R))"
+            );
+            max_probes = max_probes.max(probes);
+        }
+        assert!(
+            max_probes > 0,
+            "staggered 64-rank sweep must exercise binary search"
+        );
+
+        // 2. Mixed fixed + decaying staggered 64-rank DP worker preserves non-zero fixed floor.
+        for r in &mut staggered_loads[60..63] {
+            r.estimated_running_prefill_tokens = Some(750.0);
+            r.estimated_prefill_token_rate = None;
+        }
+        let mixed = WorkerLoadResponse {
+            dp_rank_count: 64,
+            sampled_at: Some(t0),
+            loads: staggered_loads,
+            ..Default::default()
+        };
+        let (_, mixed_decay) = prefill_parts(&mixed, t0, &[]).expect("mixed parts");
+        let mixed_decay = mixed_decay.expect("mixed decay");
+        for (idx, &now) in samples.iter().enumerate() {
+            let (got, probes) = measure(&mixed_decay, now);
+            assert_eq!(got, naive(&mixed, t0, now), "mixed sample #{idx}");
+            assert!(probes <= 8, "mixed sample #{idx} took {probes} probes");
+        }
+        assert_eq!(mixed_decay.tokens_at(t0 + Duration::from_secs(100)), 2_250);
+
+        // 3. Single-rank worker: O(1) with zero binary-search probes.
+        let mut single = one_rank_load(1, 0.2, 100.0);
+        single.sampled_at = Some(t0);
+        single.loads[0].sampled_at = Some(t0);
+        single.loads[0].estimated_running_prefill_tokens = Some(10_000.0);
+        single.loads[0].estimated_prefill_token_rate = Some(4_000.0);
+        let (_, single_decay) = prefill_parts(&single, t0, &[]).expect("single parts");
+        let single_decay = single_decay.expect("single decay");
+        for offset_ms in [-100i64, 0, 500, 1_250, 2_500, 5_000] {
+            let now = if offset_ms < 0 {
+                t0 - Duration::from_millis((-offset_ms) as u64)
+            } else {
+                t0 + Duration::from_millis(offset_ms as u64)
+            };
+            let (got, probes) = measure(&single_decay, now);
+            assert_eq!(got, naive(&single, t0, now), "single offset={offset_ms}ms");
+            assert_eq!(probes, 0, "single-rank read must be O(1) with 0 probes");
+        }
+
+        // 4. Uniform 64-rank DP worker: collapses to 1 segment -> O(1) with 0 probes.
+        let uniform = WorkerLoadResponse {
+            dp_rank_count: 64,
+            sampled_at: Some(t0),
+            loads: (0..64)
+                .map(|i| SchedulerLoadSnapshot {
+                    dp_rank: i,
+                    num_running_reqs: 1,
+                    sampled_at: Some(t0),
+                    estimated_running_prefill_tokens: Some(2_000.0 * f64::from(i + 1)),
+                    estimated_prefill_token_rate: Some(1_000.0 * f64::from(i + 1)),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let (_, uniform_decay) = prefill_parts(&uniform, t0, &[]).expect("uniform parts");
+        let uniform_decay = uniform_decay.expect("uniform decay");
+        for offset_ms in [0u64, 250, 1_000, 1_999, 2_000, 4_000] {
+            let now = t0 + Duration::from_millis(offset_ms);
+            let (got, probes) = measure(&uniform_decay, now);
+            assert_eq!(
+                got,
+                naive(&uniform, t0, now),
+                "uniform offset={offset_ms}ms"
+            );
+            assert_eq!(probes, 0, "uniform 64-rank read must be O(1) with 0 probes");
+        }
+
+        // 5. Pathological floating-point rates never panic or produce NaN.
+        let extreme = WorkerLoadResponse {
+            dp_rank_count: 4,
+            sampled_at: Some(t0),
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    sampled_at: Some(t0),
+                    estimated_running_prefill_tokens: Some(f64::MAX),
+                    estimated_prefill_token_rate: Some(f64::MAX),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    sampled_at: Some(t0),
+                    estimated_running_prefill_tokens: Some(f64::MAX),
+                    estimated_prefill_token_rate: Some(f64::MAX),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 2,
+                    sampled_at: Some(t0),
+                    estimated_running_prefill_tokens: Some(10.0),
+                    estimated_prefill_token_rate: Some(1e-310),
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 3,
+                    sampled_at: Some(t0),
+                    estimated_running_prefill_tokens: Some(1e-300),
+                    estimated_prefill_token_rate: Some(1e300),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (_, extreme_decay) = prefill_parts(&extreme, t0, &[]).expect("extreme parts");
+        let extreme_decay = extreme_decay.expect("extreme decay");
+        assert_eq!(extreme_decay.tokens_at(t0), u32::MAX);
+        assert_eq!(
+            extreme_decay.tokens_at(t0 + Duration::from_millis(500)),
+            u32::MAX
+        );
+        assert_eq!(extreme_decay.tokens_at(t0 + Duration::from_secs(2)), 10);
     }
 
     #[tokio::test(start_paused = true)]
