@@ -1892,7 +1892,7 @@ let placement = asked.place(&request)?;
 - The ask of such a request waits for its answer as long as the ticket has left, where the host's wait is shorter and not zero.
   A late answer then means that the ticket's wait is over, and the request is refused with its retry hint.
 
-- One more request waits: a first ask with no answer, of a band the host's own spec holds under `enforce`.
+- One more request waits: a first ask with no answer, of a band the host's own spec holds.
   `Asked::place` answers it a ticket of the host's own (`Unplaced::Held`), which waits its band's longest wait at most.
 
 - That first frame states the band's longest wait, and the ticket keeps the ask where no answer came inside the host's wait.

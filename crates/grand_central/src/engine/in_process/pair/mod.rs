@@ -2045,8 +2045,9 @@ fn decided_holding<'p, 'h>(
     answer: &mut DecideOutcome,
 ) {
     let step = if own.document.holds_band(request.facts.priority) {
-        let sides = [own.members_of(lists.prefill), own.members_of(lists.decode)];
-        hold::pair(own, &request.facts, sides, late, None, loads, now)
+        admitted::pair_sides(own, lists, request.constraints.wire_modes).map_or(Step::Go, |sides| {
+            hold::pair(own, &request.facts, sides, late, None, loads, now)
+        })
     } else {
         Step::Go
     };

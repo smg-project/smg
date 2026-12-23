@@ -5,7 +5,7 @@ const BAND: i32 = 5;
 const OWN_WAIT: Duration = Duration::from_millis(250);
 
 fn banded() -> InProcess {
-    let mut document = admitting("enforce");
+    let mut document = admitting();
     let queues = json!([
         { "priority": BAND - 1, "size": 8, "timeout_ms": 1000 },
         { "priority": BAND, "size": 2, "timeout_ms": 250 },

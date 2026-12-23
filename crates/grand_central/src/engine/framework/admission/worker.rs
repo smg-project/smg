@@ -494,7 +494,9 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
+                let bit = NOT_READY
+                    | uncounted_bit(at)
+                    | if rule.reads_report() { UNREPORTED } else { 0 };
                 turned(was & (bit | VETOED) == 0, is & (bit | VETOED) == 0, counted);
                 let vc = |w| w & VETOED != 0 && w & bit == 0;
                 turned(vc(was), vc(is), &self.vetoed_counted[at]);
