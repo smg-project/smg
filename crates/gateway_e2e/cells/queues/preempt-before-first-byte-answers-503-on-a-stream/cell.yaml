@@ -1,0 +1,77 @@
+shows: A placed stream preempted before its first byte answers 503 under policy_preempted instead of closing an empty 200 stream, and the higher request takes its place.
+
+not_under:
+  - file: not-under-never.yaml
+    why: Under `never` on the default band, `ahead` is not put out and `high` waits for its prefill.
+
+workers:
+  # Chunked linear prefill (8 tok/s, 8 tok/pass): a 40-word prompt takes 5 passes (~5 s) before
+  # its first token, while a one-word prompt prefills in ~0.25 s.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --prefill-tps, "8", --max-batched-tokens, "8", --decode-base-ms, "10", --decode-per-req-ms, "0", --prefix-cache, "false"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # A stream of the default band: it prefills for ~5 seconds before emitting its first SSE event.
+  # Put out before its first byte, it must answer 503 `policy_preempted` rather than a cut 200.
+  - send:
+      as: ahead
+      open: true
+      ends: [{ status: 503, code: policy_preempted }]
+      body:
+        model: mock-model
+        max_tokens: 2
+        stream: true
+        messages:
+          - role: user
+            content: "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven twentyeight twentynine thirty thirtyone thirtytwo thirtythree thirtyfour thirtyfive thirtysix thirtyseven thirtyeight thirtynine forty"
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  # The interactive class is band 100, in the top queue: it puts `ahead` out during prefill.
+  - send:
+      as: high
+      headers: { x-smg-priority: interactive }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_http_responses_total, labels: { path: /v1/chat/completions }, is: 3 }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+  # Served promptly after preempting `ahead` during prefill, well short of its 5-second prefill.
+  - answers:
+      of: high
+      status: 200
+      worker: { a: 1 }
+      took_ms: { max: 3500 }
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_preempted_total
+      labels: { admission: gate, band: "0", by_band: "100" }
+      is: 1
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "503", error_code: policy_preempted }
+      is: 1
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200" }
+      is: 2
