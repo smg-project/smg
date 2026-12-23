@@ -78,6 +78,7 @@ A gateway under it does not register, discover or health-check workers.
 There are two ways to fill the list:
 
 - Let the controller discover the workers: start it with `--discovery-provider` set to `kubernetes`, `file`, `slurm` or `consul`.
+  Add `--pd-disaggregation` or `--epd-disaggregation` for disaggregated discovery roles.
   [Worker discovery](service.md#worker-discovery) lists each provider's flags.
 - Register each worker: call `RegisterWorker` on the control listener.
   Use a gRPC client of your own for registration with [the controller's contract](../contracts/grand_central.proto).

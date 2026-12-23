@@ -233,12 +233,21 @@ fn the_discovery_flags_reach_the_configuration() {
     other_file[3] = "/run/other.json";
     assert_ne!(configured, config(&other_file).expect("another manifest"));
     assert_ne!(flags(&args), flags(&other_file));
-    let disaggregated = [&args[..], &["--prefill-selector", "role=prefill"]].concat();
+    let disaggregated = [&args[..], &["--pd-disaggregation"]].concat();
     assert_ne!(flags(&args), flags(&disaggregated));
     assert_ne!(
         configured,
         config(&disaggregated).expect("another set of roles")
     );
+    let epd = [&args[..], &["--epd-disaggregation"]].concat();
+    assert_ne!(flags(&disaggregated), flags(&epd));
+    assert!(matches!(
+        config(&[&args[..], &["--prefill-selector", "role=prefill"]].concat()),
+        Err(ConfigError::DiscoveryFlag {
+            flag: "--prefill-selector",
+            ..
+        })
+    ));
     for (flag, default) in [
         ("--worker-startup-timeout-secs", "1800"),
         ("--worker-startup-delay", "0"),
@@ -338,6 +347,8 @@ fn a_build_without_discovery_refuses_its_flags() {
         &["--service-discovery"][..],
         &["--discovery-provider", "file"],
         &["--discovery-file", "workers.json"],
+        &["--pd-disaggregation"],
+        &["--epd-disaggregation"],
         &["--api-key", "worker-key"],
         &["--api-key-file", "worker-key.txt"],
     ] {
