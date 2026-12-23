@@ -14760,15 +14760,13 @@ mod tests {
                 let want = resize_ref(&raw, dims, TorchAaFilter::Bicubic, |_, b| f32::from(b));
                 let want_bits = bits(&want);
                 let weights = TorchAaBicubicWeights::new(w, h, ow, oh).unwrap();
-                if pattern == 0 {
-                    let sc = torch_aa_test::without_sums_avx2(|| weights.resize(&raw).unwrap());
-                    assert_eq!(
-                        torch_aa_test::take_sums_pack(),
-                        (0, 0),
-                        "sc {w}x{h}->{ow}x{oh}"
-                    );
-                    assert_eq!(bits(&sc), want_bits, "sc {w}x{h}->{ow}x{oh}");
-                }
+                let sc = torch_aa_test::without_sums_avx2(|| weights.resize(&raw).unwrap());
+                assert_eq!(
+                    torch_aa_test::take_sums_pack(),
+                    (0, 0),
+                    "sc {w}x{h}->{ow}x{oh} p={pattern}"
+                );
+                assert_eq!(bits(&sc), want_bits, "sc {w}x{h}->{ow}x{oh} p={pattern}");
                 scratch.out.fill(f32::from_bits(0x7fc0_beef));
                 let mut got = Vec::new();
                 weights
