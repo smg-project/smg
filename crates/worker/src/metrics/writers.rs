@@ -575,7 +575,7 @@ pub fn describe_series() {
     describe_counter!(
         "smg_kv_event_resyncs_total",
         "KV event rank resyncs by worker and reason (out_of_range, data_loss, \
-         publisher_restart, gap_cleared, snapshot)"
+         publisher_restart, gap_cleared, snapshot, member_joined)"
     );
     describe_histogram!(
         KV_EVENT_LAG_SECONDS,
@@ -1007,6 +1007,7 @@ impl Metrics {
             "publisher_restart",
             "gap_cleared",
             "snapshot",
+            "member_joined",
         ] {
             counter!(
                 "smg_kv_event_resyncs_total",

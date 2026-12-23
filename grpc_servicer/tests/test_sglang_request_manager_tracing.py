@@ -63,9 +63,7 @@ def test_the_request_state_starts_the_trace_from_the_calls_metadata():
     # The trace context comes from the call's metadata through the shared helper.
     assert "trace_headers" in calls and "invocation_metadata" in calls
     assert _guarded_by_enable_trace(init, "init_trace_ctx")
-    # The tokenize slice closes at once, and the scheduler gets the stats on
-    # the request, as behind the tokenizer manager.
-    assert _guarded_by_enable_trace(init, "set_tokenize_finish_time")
+    assert _guarded_by_enable_trace(init, "skip_request_trace")
     assigned = [
         target.attr
         for node in ast.walk(init)
