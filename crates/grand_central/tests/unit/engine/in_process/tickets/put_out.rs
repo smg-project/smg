@@ -547,7 +547,7 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
             true
         }
 
-        fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
+        fn refresh_unobservable(&self, _room: &Self::Room<'_>) -> bool {
             let call = self.calls.get() + 1;
             self.calls.set(call);
             assert_ne!(
@@ -555,6 +555,7 @@ fn a_refresh_panic_in_wake_all_does_not_consume_another_orders_deferred_seek() {
                 call,
                 "simulated unobservable refresh panic on second order in wake_all"
             );
+            false
         }
 
         fn number(&self) -> u64 {

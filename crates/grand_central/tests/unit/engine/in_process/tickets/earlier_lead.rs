@@ -894,7 +894,7 @@ fn leave_all_keeps_waits_for_a_ticket_filed_during_an_unlocked_refresh() {
             self.calls.get() == 0
         }
 
-        fn refresh_unobservable(&self, room: &&Pool) {
+        fn refresh_unobservable(&self, room: &&Pool) -> bool {
             let call = self.calls.get();
             self.calls.set(call + 1);
             if call == 0 {
@@ -904,6 +904,7 @@ fn leave_all_keeps_waits_for_a_ticket_filed_during_an_unlocked_refresh() {
                 };
                 let _ = self.tickets.admit(&put_back, *room, &self.spec, self.now);
             }
+            false
         }
 
         fn number(&self) -> u64 {

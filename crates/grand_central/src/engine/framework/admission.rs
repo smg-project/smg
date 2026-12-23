@@ -828,7 +828,10 @@ impl LoadLimits {
 
     fn claim_stale<'a>(&self, since: &'a Since, p: &'a mut DeferredPayloads) -> RestoreStale<'a> {
         let mut notify = false;
+        let mut released_last = false;
         let claimed = since.stale_pending.load(SeqCst) && {
+            #[cfg(test)]
+            tests::look::run_before_claim_step();
             self.stale.claims.fetch_add(1, SeqCst);
             #[cfg(test)]
             tests::look::run_the_claim_step();
@@ -837,13 +840,15 @@ impl LoadLimits {
                 self.stale.dirty.clear(since.stale_slot);
                 notify = true;
             } else {
-                notify = self.stale.claims.fetch_sub(1, SeqCst) == 1;
+                released_last = self.stale.claims.fetch_sub(1, SeqCst) == 1;
+                notify = released_last;
             }
             took
         };
         RestoreStale {
             since,
             claimed,
+            released_last,
             notify,
             payloads: p,
         }
@@ -853,10 +858,10 @@ impl LoadLimits {
         &self,
         (known, budget, notify): (Option<u64>, usize, bool),
         p: &mut DeferredPayloads,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let stale = || known.unwrap_or_else(|| self.unobservable_stale_gen());
         if stale() == 0 {
-            return (false, false);
+            return (false, false, false);
         }
         let _guard = if budget == usize::MAX {
             self.stale.reconcile.lock()
@@ -865,11 +870,11 @@ impl LoadLimits {
         } else {
             self.stale.queue.queue(self);
             notify.then(|| p.wake_stale(&self.stale.queue));
-            return (false, true);
+            return (false, true, true);
         };
         let stale_gen = stale();
         if stale_gen == 0 {
-            return (false, false);
+            return (false, false, false);
         }
         let (drained, has_more) = self.stale.drain_up_to(budget, known.is_some());
         let mut restore = RestoreDirty {
@@ -888,16 +893,19 @@ impl LoadLimits {
             restore.done = idx + 1;
         }
         let more = has_more || deferred || self.stale.claims.load(SeqCst) != 0;
+        #[cfg(test)]
+        tests::look::run_before_clear_stale_step();
         reopened |= !more && self.clear_unobservable_stale(stale_gen);
         if !more && self.unobservable_stale_gen() == 0 {
-            return (reopened, false);
+            return (reopened, false, false);
         }
         self.stale.queue.queue(self);
         let odd = |s: &Arc<Since>| s.load.restating.load(SeqCst) & 1 != 0;
-        if notify && self.stale.claims.load(SeqCst) == 0 && !(deferred && drained.iter().any(odd)) {
+        let wake = self.stale.claims.load(SeqCst) == 0 && !(deferred && drained.iter().any(odd));
+        if notify && wake {
             p.wake_stale(&self.stale.queue);
         }
-        (reopened, true)
+        (reopened, true, wake)
     }
 
     fn unobservable_joined(&self) {
@@ -1259,6 +1267,7 @@ impl Drop for RestoreDirty<'_> {
 struct RestoreStale<'a> {
     since: &'a Since,
     claimed: bool,
+    released_last: bool,
     notify: bool,
     payloads: &'a mut DeferredPayloads,
 }
@@ -1266,7 +1275,7 @@ impl RestoreStale<'_> {
     fn disarm(&mut self) {
         if self.claimed {
             self.claimed = false;
-            self.since.load_limits.stale.claims.fetch_sub(1, SeqCst);
+            self.released_last |= self.since.load_limits.stale.claims.fetch_sub(1, SeqCst) == 1;
         }
     }
 }
@@ -1282,6 +1291,9 @@ impl Drop for RestoreStale<'_> {
         {
             limits.stale.queue.queue(limits);
             self.payloads.wake_stale(&limits.stale.queue);
+        } else if self.released_last {
+            limits.latched();
+            limits.owe();
         }
     }
 }
@@ -1856,7 +1868,7 @@ impl Drop for Member {
 
 type Key = (WorkerId, u16);
 
-/// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
+/// Panic payloads and deferred stale wakes; declare before locks so drops and wakes run unlocked.
 #[derive(Default)]
 pub(super) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
@@ -1875,7 +1887,11 @@ impl Drop for DeferredPayloads {
             release_all(self.payloads.drain(..));
         }
         if let Some(queue) = self.stale_wake.take() {
-            queue.wake();
+            if thread::panicking() {
+                contained(|| queue.wake());
+            } else {
+                queue.wake();
+            }
         }
     }
 }
@@ -3484,7 +3500,11 @@ impl Admitted {
 
     /// Reconciles rollback-stale members in O(1); locks `kept` only for unobservable rooms.
     pub(crate) fn recheck_stale_bounded(&self, limits: &LoadLimits, notify: bool) -> (bool, bool) {
-        self.recheck_stale(limits, STALE_PLACEMENT_BUDGET, notify)
+        let (reopened, more, _) = self.recheck_stale(limits, STALE_PLACEMENT_BUDGET, notify);
+        (reopened, more)
+    }
+    pub(crate) fn recheck_stale_deferred(&self, limits: &LoadLimits) -> bool {
+        self.recheck_stale(limits, STALE_PLACEMENT_BUDGET, false).2
     }
     pub(crate) fn schedule_stale_room(&self, limits: &LoadLimits) {
         self.stale.queue(limits);
@@ -3505,7 +3525,12 @@ impl Admitted {
         }
         reopened | self.takes_owed()
     }
-    fn recheck_stale(&self, load_limits: &LoadLimits, budget: usize, notify: bool) -> (bool, bool) {
+    fn recheck_stale(
+        &self,
+        load_limits: &LoadLimits,
+        budget: usize,
+        notify: bool,
+    ) -> (bool, bool, bool) {
         #[cfg(test)]
         run_the_unobservable_recheck_step(self.kept.is_locked());
         let mut payloads = DeferredPayloads::default();
@@ -3521,10 +3546,10 @@ impl Admitted {
                 reopened |= since.recheck_unobservable();
             }
         }
-        let (stale_reopened, more) =
+        let (stale_reopened, more, wake) =
             load_limits.reconcile_stale((Some(stale_gen), budget, notify), defer.sink());
         drop(kept);
-        (reopened | stale_reopened, more)
+        (reopened | stale_reopened, more, wake)
     }
 
     pub(crate) fn reported(
@@ -4620,7 +4645,10 @@ pub struct AdmissionLoadLimitUse<'a> {
 
 #[cfg(test)]
 pub(crate) use tests::{
-    at_the_room_step, clear_set_step, load_panics::on_worker_load, look::at_the_claim, on_set_step,
+    at_the_room_step, clear_set_step,
+    load_panics::on_worker_load,
+    look::{at_before_claim, at_before_clear_stale, at_the_claim},
+    on_set_step,
 };
 
 #[cfg(test)]

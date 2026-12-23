@@ -622,8 +622,9 @@ fn wake_all_respects_first_fit_reach_when_another_order_needs_refresh() {
             room.number() == self.unobs_room
         }
 
-        fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
+        fn refresh_unobservable(&self, _room: &Self::Room<'_>) -> bool {
             self.refreshes.set(self.refreshes.get() + 1);
+            false
         }
 
         fn number(&self) -> u64 {
@@ -1342,10 +1343,11 @@ fn woken_without_refresh_preserves_deferred_orders_and_cap_overflow_for_wake_def
             self.unobs.contains(&room.number())
         }
 
-        fn refresh_unobservable(&self, room: &Self::Room<'_>) {
+        fn refresh_unobservable(&self, room: &Self::Room<'_>) -> bool {
             self.refreshes.set(self.refreshes.get() + 1);
             room.0.free.set(4);
             room.0.largest.set(u32::MAX);
+            false
         }
 
         fn number(&self) -> u64 {

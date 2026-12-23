@@ -315,8 +315,12 @@ pub(crate) trait Rooms {
     fn needs_unobservable_refresh(&self, _room: &Self::Room<'_>) -> bool {
         false
     }
-    fn refresh_unobservable(&self, _room: &Self::Room<'_>) {}
-    fn refresh_unobservable_limits(&self, _room: &LoadLimits) {}
+    fn refresh_unobservable(&self, _room: &Self::Room<'_>) -> bool {
+        false
+    }
+    fn refresh_unobservable_limits(&self, _room: &LoadLimits) -> bool {
+        false
+    }
 
     fn number(&self) -> u64;
 
@@ -827,6 +831,24 @@ impl FileLock<'_> {
     fn into_wakes(mut self) -> Wakes {
         self.1.append(std::mem::take(&mut self.0.turned.wakes));
         std::mem::take(&mut self.1)
+    }
+
+    fn wake_orders(&mut self) {
+        self.1
+            .push(WakeOne::Orders(Arc::clone(&self.0.turned.orders)));
+    }
+
+    fn refresh_orders(&mut self, f: impl FnOnce(&mut bool)) {
+        let mut wake = false;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.unlocked(|| f(&mut wake));
+        }));
+        if wake {
+            self.wake_orders();
+        }
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     fn unlocked<T>(&mut self, f: impl FnOnce() -> T) -> T {
@@ -2142,11 +2164,11 @@ impl File {
             locked.prune_empty_held();
         }
         if !to_refresh.is_empty() {
-            locked.unlocked(|| {
+            locked.refresh_orders(|wake| {
                 let mut seen = FxHashSet::default();
                 for (_, _, r) in &to_refresh {
                     if seen.insert(r.number()) {
-                        rooms.refresh_unobservable(r);
+                        *wake |= rooms.refresh_unobservable(r);
                     }
                 }
             });
@@ -2820,8 +2842,11 @@ impl Tickets {
         let Some(lent) = lent.filter(|lent| lent.number() == room.number()) else {
             return (true, None, Wakes::default());
         };
-        rooms.refresh_unobservable(&lent);
+        let wake_stale = rooms.refresh_unobservable(&lent);
         let mut file = self.file.lock();
+        if wake_stale {
+            file.wake_orders();
+        }
         let handed = Handed {
             room,
             left: Cell::new(true),
@@ -2941,8 +2966,9 @@ impl Tickets {
                 }
                 Some(lent) => {
                     if lent.needs_unobservable_recheck() {
-                        let refresh = || rooms.refresh_unobservable_limits(lent);
-                        locked.unlocked(refresh);
+                        locked.refresh_orders(|wake| {
+                            *wake |= rooms.refresh_unobservable_limits(lent);
+                        });
                         if in_force != locked.under {
                             return;
                         }
@@ -3500,7 +3526,7 @@ impl Tickets {
             let admission = room.name();
             let mut has_waiting = file.order_has_waiting(admission, model);
             if has_waiting && room.needs_unobservable_recheck() {
-                file.unlocked(|| rooms.refresh_unobservable_limits(room));
+                file.refresh_orders(|wake| *wake |= rooms.refresh_unobservable_limits(room));
                 if under != file.under || !room.has_waiters() {
                     return;
                 }
@@ -3626,7 +3652,7 @@ fn release_left<'a, 'b, R: Rooms>(
         unbook.then(|| room.unbook(part, pools));
         return false;
     }
-    locked.unlocked(|| {
+    locked.refresh_orders(|wake| {
         let mut c = LeftCleanup {
             room,
             part,
@@ -3635,11 +3661,11 @@ fn release_left<'a, 'b, R: Rooms>(
             unbook_hold: false,
             clear_waits,
         };
-        rooms.refresh_unobservable(room);
+        *wake |= rooms.refresh_unobservable(room);
         if std::mem::take(&mut c.unbook) {
             c.unbook_hold = room.begin_unbook_hold();
             room.unbook(part, pools);
-            rooms.refresh_unobservable(room);
+            *wake |= rooms.refresh_unobservable(room);
             std::mem::take(&mut c.unbook_hold).then(|| room.end_unbook_hold());
         }
         c.clear_waits = None;
@@ -3701,17 +3727,18 @@ impl Rooms for InForce {
         room.needs_unobservable_recheck()
     }
 
-    fn refresh_unobservable(&self, room: &Arc<LoadLimits>) {
-        self.refresh_unobservable_limits(room);
+    fn refresh_unobservable(&self, room: &Arc<LoadLimits>) -> bool {
+        self.refresh_unobservable_limits(room)
     }
 
-    fn refresh_unobservable_limits(&self, room: &LoadLimits) {
+    fn refresh_unobservable_limits(&self, room: &LoadLimits) -> bool {
         if !room.needs_unobservable_recheck() {
-            return;
+            return false;
         }
-        if let Some(admitted) = self.spec.engine().admitted() {
-            let _ = admitted.recheck_stale_bounded(room, true);
-        }
+        self.spec
+            .engine()
+            .admitted()
+            .is_some_and(|admitted| admitted.recheck_stale_deferred(room))
     }
 
     fn number(&self) -> u64 {
