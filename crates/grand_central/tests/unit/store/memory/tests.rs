@@ -16,6 +16,11 @@ impl MemoryStore {
         self.loads.lock()
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn holding_lease_turn(&self) -> impl Drop + '_ {
+        self.turn_of(0)
+    }
+
     pub(in crate::store) fn health_entries(&self) -> usize {
         self.health.lock().vetoes.len()
     }

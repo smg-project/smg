@@ -1258,6 +1258,7 @@ impl Standby {
                     Ok(false) => return Ended::unfollowed(at, landed),
                     Err(refused) => {
                         self.asks.store(true, Ordering::Relaxed);
+                        self.lag.asked();
                         return sync.unread(refused, landed);
                     }
                 }

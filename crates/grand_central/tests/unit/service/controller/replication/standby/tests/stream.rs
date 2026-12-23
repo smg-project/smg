@@ -1877,6 +1877,7 @@ async fn a_rejected_snapshot_forces_a_snapshot_request_on_retry_with_retained_cu
         Some(Box::new(worker_wire::generation_told(0)));
 
     standing.send_replace(bed.holds("leader-1", 1));
+    assert_eq!(standby.lag.lag().asks(), 0);
     let named = standby.shared.leader_elsewhere();
     let applied = AtomicBool::new(false);
     let script = async {
@@ -1897,6 +1898,11 @@ async fn a_rejected_snapshot_forces_a_snapshot_request_on_retry_with_retained_cu
     let (ended, _opened) = tokio::join!(standby.stream(&named, &applied), script);
     assert_eq!((ended.next, ended.applied), (Next::Wait, false));
     assert!(standby.lag.lag().unsynced_at(Instant::now()));
+    assert_eq!(
+        standby.lag.lag().asks(),
+        1,
+        "a refused snapshot counts as a restore request"
+    );
 
     let applied = AtomicBool::new(false);
     let script = async {

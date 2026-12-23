@@ -909,9 +909,15 @@ fn a_standby_refuses_a_snapshot_without_a_document_when_generations_differ() {
         .expect("leader gen 2");
     let cut = staged(&snapshot(&leader, at), at);
     let told = leading.sent(2);
+    let published = standby.0.publications();
     assert_eq!(
         follower.restore(cut, Some(&told), Default::default()),
         Ok(true)
+    );
+    assert_eq!(
+        standby.0.publications(),
+        published + 1,
+        "restoring a new policy publishes one world"
     );
     assert_eq!(following.generation(), 2);
     assert_eq!(
@@ -959,17 +965,17 @@ fn direct_apply_beats_restore(with_doc: bool) {
     };
 
     let result = thread::scope(|scope| {
-        let handle = objects.turn(|| {
-            let handle = scope.spawn(|| follower.restore(cut, Some(&told), Default::default()));
-            until("restore holds applying lock", || {
-                following.applying_lock().try_lock().is_none()
-            });
-            standby
-                .0
-                .apply(preset("random", 1))
-                .expect("direct store apply advances 0 -> 1");
-            handle
-        });
+        let held = standby.0.holding_lease_turn();
+        let handle = scope.spawn(|| follower.restore(cut, Some(&told), Default::default()));
+        until(
+            "restore passed generation check and waits on store lease turns",
+            || objects.leaving(),
+        );
+        standby
+            .0
+            .apply(preset("random", 1))
+            .expect("direct store apply advances 0 -> 1");
+        drop(held);
         handle.join().expect("restore thread")
     });
 
