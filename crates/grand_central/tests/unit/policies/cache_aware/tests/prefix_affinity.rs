@@ -15,16 +15,12 @@ fn the_deepest_holders_rank_first_and_a_miss_leaves_every_row_alike() {
 fn a_standalone_stage_does_not_read_the_loads_it_does_not_declare() {
     let mut pool = [candidate(0, 0, 8), candidate(1, 0, 0)];
     pool[0].0.load = Some(LoadRow {
-        active_kv_permille: 1_000,
-        kv_usage_permille: 1_000,
         queue_complete: true,
         queued: 1,
         waiting_uncached_tokens: DEFAULT_MEAN_PREFILL_TOKENS + 1,
         ..LoadRow::default()
     });
     pool[1].0.load = Some(LoadRow {
-        active_kv_permille: 0,
-        kv_usage_permille: 0,
         queue_complete: true,
         ..LoadRow::default()
     });
@@ -35,12 +31,15 @@ fn a_standalone_stage_does_not_read_the_loads_it_does_not_declare() {
     };
     let stage = affinity(None);
     assert!(!stage.needs().loads);
+    LOAD_READS.set(0);
     let mut out = [0.0; 2];
     stage.score(&facts, &rows, &kept(2), &mut out);
     assert_eq!(out, [1.0, 0.5]);
+    assert_eq!(LOAD_READS.get(), 0);
     let (_, front) = stage.score_front(&facts, &rows, &kept(2), &kept(2), &mut out);
     assert_eq!(out, [1.0, 0.5]);
     assert_eq!(front, ScoreFront::At(1));
+    assert_eq!(LOAD_READS.get(), 0);
 }
 
 #[test]
@@ -51,7 +50,7 @@ fn the_affinity_pass_reads_a_kept_rows_entry_once() {
         affinity: &column,
         ..facts(16)
     };
-    let reads = std::cell::Cell::new(0u32);
+    let reads = Cell::new(0u32);
     let mut out = [0.0; 2];
     let feed = Feed::Column(&column);
     affinity(None).rank(&facts, &rows, &kept(2), &mut out, feed, || {

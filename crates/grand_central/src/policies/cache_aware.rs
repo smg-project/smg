@@ -1,6 +1,8 @@
 //! The `cache_aware` policy's composition and its affinity stages (`prefix-affinity`,
 //! `warmup-slice`, `kv-pressure`); the affinity score is a rank, not a share.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -78,6 +80,18 @@ pub(crate) const DEFAULT_WARMUP_THIN_RATIO: f32 = 0.5;
 
 pub(crate) const DEFAULT_WARMUP_DIVERT_EVERY: u64 = 8;
 
+#[cfg(test)]
+thread_local! {
+    static LOAD_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[inline(always)]
+fn read_load(candidate: &Candidate) -> Option<&LoadRow> {
+    #[cfg(test)]
+    LOAD_READS.set(LOAD_READS.get() + 1);
+    candidate.load.as_ref()
+}
+
 /// The gates the affinity stages of one profile share: the spill gate of `prefix-affinity`, the
 /// fleet KV gate of `kv-pressure`, and the block size a held prefix is priced by.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,7 +159,7 @@ impl Gates {
         }
         let mut bounds: Option<(f32, f32)> = None;
         for &i in kept {
-            let Some(load) = candidates[i as usize].load.as_ref() else {
+            let Some(load) = read_load(&candidates[i as usize]) else {
                 continue;
             };
             let usage = load.active_kv();
@@ -340,9 +354,7 @@ impl QueueGate {
     fn over(self, local: u32, candidate: &Candidate, held: f32) -> bool {
         local == 0
             && self.idle_peer
-            && candidate
-                .load
-                .as_ref()
+            && read_load(candidate)
                 .and_then(LoadRow::complete_queue_tokens)
                 .is_some_and(|queue| queue as f32 > held.max(DEFAULT_MEAN_PREFILL_TOKENS as f32))
     }
@@ -567,7 +579,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 count(i);
                 if self.backend_queue {
                     let candidate = &candidates[i as usize];
-                    queue.observe(facts.in_flight(candidate), candidate.load.as_ref());
+                    queue.observe(facts.in_flight(candidate), read_load(candidate));
                 }
             }
         }
@@ -780,7 +792,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
                 let local = facts.in_flight(candidate);
                 sum += u64::from(local);
                 if self.backend_queue {
-                    queue.observe(local, candidate.load.as_ref());
+                    queue.observe(local, read_load(candidate));
                 }
             }
             sum as f32 / kept.len().max(1) as f32
@@ -842,7 +854,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         };
         for (o, &i) in out.iter_mut().zip(kept) {
             let candidate = &candidates[i as usize];
-            let report = candidate.load.as_ref();
+            let report = read_load(candidate);
             if self.backend_queue && drawn.is_none() {
                 queue.observe(facts.in_flight(candidate), report);
             }
@@ -881,7 +893,7 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
             } else {
                 f64::from(slot & !SPARED)
             };
-            match (least, candidate.load.as_ref()) {
+            match (least, read_load(candidate)) {
                 (Some(least), Some(row)) if slot & SPARED == 0 => {
                     let backlog = f64::from(row.waiting_uncached_tokens) - f64::from(least);
                     undecayed / (1.0 + decay * (backlog / block / request))
