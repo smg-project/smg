@@ -358,6 +358,8 @@ pub(crate) struct Staged {
 
 #[cfg(feature = "controller")]
 impl Staged {
+    /// Under a shared lease the commit validates without applying; [`Door::deferred_now`] applies
+    /// the startup bytes only if no generation stands.
     pub(crate) fn commit(self, door: Arc<impl Door + 'static>) -> Result<SpecFile, SpecRejected> {
         let Self {
             path,
@@ -389,8 +391,6 @@ impl SpecFile {
         Self::stage_reading(path, look, read)
     }
 
-    /// Under a shared lease startup validates without applying; [`Door::deferred_now`] applies the
-    /// startup bytes only if no generation stands.
     #[cfg(all(test, feature = "controller"))]
     pub(crate) fn start(
         path: PathBuf,
