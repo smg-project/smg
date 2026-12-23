@@ -692,7 +692,21 @@ async fn overload_veto_agrees_with_selection_for_partial_and_all_vetoed_pools() 
         "transitioning to all-vetoed reopens room and wakes held ticket"
     );
     assert_eq!(engine.turn(ticket).await, Turn::Now);
-    drop(place(Some(ticket)).expect("woken ticket places when all-vetoed pool counts again"));
+    let placed =
+        place(Some(ticket)).expect("woken ticket places when all-vetoed pool counts again");
+    assert!(
+        Arc::ptr_eq(&placed.worker, &list[0]),
+        "woken ticket in all-vetoed pool must land on worker 0 under its limit, not full worker 1"
+    );
+    drop(placed);
+    for _ in 0..4 {
+        let placed = place(None).expect("all-vetoed pool with worker 0 under limit must place");
+        assert!(
+            Arc::ptr_eq(&placed.worker, &list[0]),
+            "all-vetoed selection must place on worker 0 under its limit, not full worker 1"
+        );
+        drop(placed);
+    }
     task.abort();
 
     let mut shed_spec = holding(
@@ -708,20 +722,37 @@ async fn overload_veto_agrees_with_selection_for_partial_and_all_vetoed_pools() 
     let shed_engine = hosted(&shed_spec);
     let shed_list = pool(2);
     let shed_members = PublishedList::new(Arc::clone(&shed_list));
-    let (_shed_feed, shed_channel) = monitor(&stating_queued_and_running(&[(0, 0), (0, 0)]));
+    let (shed_feed, shed_channel) = monitor(&stating_queued_and_running(&[(0, 0), (0, 4)]));
     shed_engine.set_loads(shed_channel);
     let shed_task = spawned(shed_engine.run()).await;
-    let shed_place = || {
-        let request = request(-100, 0, None, WorkerLists::Single(shed_members.lent()));
+    let shed_place = |priority: i32| {
+        let request = request(priority, 0, None, WorkerLists::Single(shed_members.lent()));
         shed_engine.place(&request)
     };
-    drop(shed_place().expect("initial placement before all-vetoed shed"));
+    drop(shed_place(-100).expect("initial placement before all-vetoed"));
     assert!(shed_list[0].set_overloaded(true));
     assert!(shed_list[1].set_overloaded(true));
     shed_engine.upkeep(tokio::time::Instant::now().into_std() + Duration::from_secs(1));
-    match shed_place().map(|_| ()) {
+    for _ in 0..4 {
+        let placed = shed_place(-100)
+            .expect("all-vetoed pool with worker 0 under its limit must place rather than shed");
+        assert!(
+            Arc::ptr_eq(&placed.worker, &shed_list[0]),
+            "shed_when_all_vetoed pool must place on worker 0 under its limit"
+        );
+        drop(placed);
+    }
+    shed_feed.publish(&stating_queued_and_running(&[(0, 4), (0, 4)]));
+    settle().await;
+    match shed_place(-100).map(|_| ()) {
+        Err(Unplaced::Held(_)) => {}
+        other => panic!("held band with every worker over its limit must hold: {other:?}"),
+    }
+    match shed_place(0).map(|_| ()) {
         Err(Unplaced::Shed { .. }) => {}
-        other => panic!("shed_when_all_vetoed must shed immediately rather than hold: {other:?}"),
+        other => panic!(
+            "shed_when_all_vetoed must shed once every worker is also over its limit: {other:?}"
+        ),
     }
     shed_task.abort();
 }

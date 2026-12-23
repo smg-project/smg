@@ -510,7 +510,9 @@ struct PoolRoom {
     /// Workers with room per level. Signed because a mark may land before the preceding
     /// clear, briefly giving -1 instead of wrapping to a large positive count.
     free: [AtomicI32; BandEntries::LEVELS],
+    /// Vetoed workers with room per level; signed for the same reason as [`Self::free`].
     vetoed_free: [AtomicI32; BandEntries::LEVELS],
+    /// Ready, counted, unvetoed workers in this pool; zero means every counted worker is vetoed.
     unvetoed_ready: AtomicU32,
     /// A waiting ticket reserves room from its turn until pick or cancellation. Arrivals
     /// reserve none. Room requires more free workers at the band's level than turns out.
@@ -661,6 +663,9 @@ pub(crate) struct LoadLimits {
     request_pools: u8,
     queue_rules: u64,
     report_rules: u64,
+    /// Per-pool uncounted bits: for queue pools any bit excludes a worker from `unvetoed_ready`;
+    /// for report-only pools all bits must be set to exclude it.
+    pool_uncounted: [u64; POOLS],
     counted: Box<[AtomicU32]>,
     vetoed_counted: Box<[AtomicU32]>,
     owes: Arc<(AtomicBool, AtomicI32)>,
@@ -703,14 +708,17 @@ impl LoadLimits {
         let mut pools: [PoolRoom; POOLS] = Default::default();
         let (mut filtered_pools, mut local_pools, mut queue_pools, mut queue_rules) = (0, 0, 0, 0);
         let (mut request_pools, mut report_rules) = (0, 0);
+        let (mut pool_uncounted, mut pool_queue_uncounted) = ([0_u64; POOLS], [0_u64; POOLS]);
         for (at, rule) in rules.iter().enumerate() {
             let pool = 1 << rule.pool;
+            let bit = uncounted_bit(at);
             filtered_pools |= pool;
+            pool_uncounted[rule.pool] |= bit;
             if rule.reads_request() {
                 request_pools |= pool;
             }
             if rule.reads_report() {
-                report_rules |= uncounted_bit(at) | (every * over_bit(at, 0));
+                report_rules |= bit | (every * over_bit(at, 0));
             }
             if !rule.reads_sends() {
                 continue;
@@ -719,10 +727,16 @@ impl LoadLimits {
                 local_pools |= pool;
             }
             queue_pools |= pool;
-            queue_rules |= NOT_READY | VETOED | uncounted_bit(at) | (every * over_bit(at, 0));
+            pool_queue_uncounted[rule.pool] |= bit;
+            queue_rules |= NOT_READY | VETOED | bit | (every * over_bit(at, 0));
             if hold.entries.sizes_tickets() {
                 let slot = &mut pools[rule.pool].sizing;
                 slot.get_or_insert_with(Sizing::new);
+            }
+        }
+        for (all, queued) in pool_uncounted.iter_mut().zip(pool_queue_uncounted) {
+            if queued != 0 {
+                *all = queued;
             }
         }
         let left = rules.iter().find_map(|rule| rule.left.as_ref());
@@ -746,6 +760,7 @@ impl LoadLimits {
             request_pools,
             queue_rules,
             report_rules,
+            pool_uncounted,
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             vetoed_counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
@@ -999,11 +1014,27 @@ impl LoadLimits {
         )
     }
 
-    pub(super) fn workers_counted(&self, at: usize, pool: usize) -> u32 {
-        if self.pools[pool].all_vetoed() {
-            self.vetoed_counted[at].load(Relaxed)
+    pub(super) fn counts_as_unvetoed(&self, pool: usize, word: u64) -> bool {
+        if word & (NOT_READY | VETOED | RETIRED) != 0 {
+            return false;
+        }
+        let bits = self.pool_uncounted[pool];
+        if bits == 0 {
+            return true;
+        }
+        if self.queue_pools & (1 << pool) != 0 {
+            word & bits == 0
         } else {
-            self.counted[at].load(Relaxed)
+            word & bits != bits
+        }
+    }
+
+    pub(super) fn workers_counted(&self, at: usize, pool: usize) -> u32 {
+        let unvetoed = self.counted[at].load(Relaxed);
+        if self.pools[pool].all_vetoed() {
+            unvetoed + self.vetoed_counted[at].load(Relaxed)
+        } else {
+            unvetoed
         }
     }
 
@@ -2234,8 +2265,8 @@ impl Held {
                 let late_cleared = since.stabilize(false);
                 let over = load.over.load(SeqCst);
                 cleared = late_cleared || (cleared && was & !over & OVER_MASK != 0);
-                let flipped_vetoed =
-                    was & (NOT_READY | VETOED | RETIRED) == 0 && over & (NOT_READY | VETOED) != 0;
+                let flipped_vetoed = load_limits.counts_as_unvetoed(pool, was)
+                    && !load_limits.counts_as_unvetoed(pool, over);
                 gained = gained
                     && (0..entries.levels()).any(|level| {
                         (!load_limits.pool_has_room(pool, was, level)

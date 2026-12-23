@@ -4998,7 +4998,7 @@ fn clearing_overload_veto_reports_reopened_only_when_queue_room_opens() {
 }
 
 #[test]
-fn an_all_vetoed_pool_counts_all_ready_workers_again_and_verdict_stays_overloaded() {
+fn an_all_vetoed_pool_counts_all_ready_workers_again_and_judges_by_limits() {
     let room = room(vec![queued_and_sent(4.0)], 2);
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 1), (1, 4)], start), start);
@@ -5034,7 +5034,14 @@ fn an_all_vetoed_pool_counts_all_ready_workers_again_and_verdict_stays_overloade
         judge(&room.load_limits, &request(-100)),
         Some(Judged::Passed)
     );
-    assert!(room.overloaded(0) && room.overloaded(1));
+    assert!(
+        !room.overloaded(0),
+        "all-vetoed pool must judge vetoed worker under its load limit as not overloaded"
+    );
+    assert!(
+        room.overloaded(1),
+        "all-vetoed pool must still judge vetoed worker over its load limit as overloaded"
+    );
 
     assert!(room.workers[1].set_overloaded(false));
     let t3 = t2 + Duration::from_secs(1);
@@ -5052,7 +5059,10 @@ fn an_all_vetoed_pool_counts_all_ready_workers_again_and_verdict_stays_overloade
         "when the sole remaining ready worker is vetoed, it counts again"
     );
     assert!(room.load_limits.open());
-    assert!(room.overloaded(0));
+    assert!(
+        !room.overloaded(0),
+        "sole remaining ready vetoed worker under its limit must judge as not overloaded"
+    );
 
     room.workers[1].set_status(WorkerStatus::Ready);
     let t5 = t4 + Duration::from_secs(1);
@@ -5125,4 +5135,108 @@ fn transitioning_to_all_vetoed_reopens_and_leaving_last_unvetoed_wakes_waiters()
     assert_eq!(room.first(), (1.0, 4.0, 1));
     room.load_limits.waits(false);
     assert!(room.load_limits.open());
+}
+
+#[test]
+fn an_unreported_joining_worker_does_not_end_all_vetoed_until_it_reports() {
+    use super::edges::Said;
+
+    let enforce = Hold {
+        enforce: true,
+        ..COUNT_ONLY
+    };
+    let mut room = room_holding(enforce, |_| vec![queued_and_sent(4.0)], 2);
+    let start = Instant::now();
+    assert!(room.workers[0].set_overloaded(true));
+    assert!(room.workers[1].set_overloaded(true));
+    let loads = room.loads(&[(0, 1), (1, 4)], start);
+    room.staffed(&loads, start);
+    assert!(room.load_limits.pools[0].all_vetoed());
+    assert_eq!(room.first(), (5.0, 8.0, 2));
+    assert_eq!(room.load_limits.workers_counted(0, 0), 2);
+    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
+    assert!(room.load_limits.open());
+    let mut said = [Said::default()];
+    let mut edges_seen = Vec::new();
+    room.load_limits
+        .edges(&mut said, |_, edge| edges_seen.push(edge));
+    assert!(edges_seen.is_empty());
+
+    let joining = ready_worker("http://worker-2:8000", MODEL);
+    let joining_id = worker_id(&*joining);
+    room.workers = Arc::from([
+        Arc::clone(&room.workers[0]),
+        Arc::clone(&room.workers[1]),
+        Arc::clone(&joining),
+    ]);
+    room.ids.push(joining_id);
+    let t1 = start + Duration::from_millis(10);
+    room.staffed(&loads, t1);
+    assert!(
+        room.load_limits.pools[0].all_vetoed(),
+        "unreported joining worker must not end all_vetoed before its first report"
+    );
+    assert_eq!(room.first(), (5.0, 8.0, 2));
+    assert_eq!(room.load_limits.workers_counted(0, 0), 2);
+    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
+    assert!(room.load_limits.open());
+    assert_eq!(
+        judge(&room.load_limits, &request(-100)),
+        Some(Judged::Passed)
+    );
+    room.load_limits
+        .edges(&mut said, |_, edge| edges_seen.push(edge));
+    assert!(
+        edges_seen.is_empty(),
+        "unreported joining worker must not trigger a stale-worker edge"
+    );
+
+    let t2 = t1 + Duration::from_millis(10);
+    let reported = room.loads(&[(0, 1), (1, 4), (2, 0)], t2);
+    room.admitted.reported(&reported, &room.clock, t2);
+    assert!(
+        !room.load_limits.pools[0].all_vetoed(),
+        "pool must leave all_vetoed once the joining worker's first report makes it counted"
+    );
+    assert_eq!(room.first(), (0.0, 4.0, 1));
+    assert_eq!(room.load_limits.workers_counted(0, 0), 1);
+    assert_eq!(room.load_limits.pools[0].free_at(0), 1);
+    assert!(room.load_limits.open());
+    assert!(room.overloaded(0));
+    assert!(room.overloaded(1));
+    assert!(!room.overloaded(2));
+    room.load_limits
+        .edges(&mut said, |_, edge| edges_seen.push(edge));
+    assert!(edges_seen.is_empty());
+
+    let transient = ready_worker("http://worker-3:8000", MODEL);
+    let transient_id = worker_id(&*transient);
+    let t3 = t2 + Duration::from_millis(10);
+    assert!(room.workers[2].set_overloaded(true));
+    room.admitted.swept(&room.clock, t3);
+    assert!(room.load_limits.pools[0].all_vetoed());
+    room.workers = Arc::from([
+        Arc::clone(&room.workers[0]),
+        Arc::clone(&room.workers[1]),
+        Arc::clone(&room.workers[2]),
+        Arc::clone(&transient),
+    ]);
+    room.ids.push(transient_id);
+    let t4 = t3 + Duration::from_millis(10);
+    room.staffed(&reported, t4);
+    assert!(room.load_limits.pools[0].all_vetoed());
+    room.workers = Arc::from([
+        Arc::clone(&room.workers[0]),
+        Arc::clone(&room.workers[1]),
+        Arc::clone(&room.workers[2]),
+    ]);
+    room.ids.truncate(3);
+    let t5 = t4 + Duration::from_millis(10);
+    room.staffed(&reported, t5);
+    assert!(
+        room.load_limits.pools[0].all_vetoed(),
+        "removing an unreported joining worker must leave unvetoed_ready at zero"
+    );
+    assert_eq!(room.load_limits.workers_counted(0, 0), 3);
+    assert_eq!(room.load_limits.pools[0].free_at(0), 2);
 }

@@ -173,6 +173,9 @@ impl Verdicts<'_> {
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
+        if self.limits.pools[pool].all_vetoed() {
+            word &= !VETOED;
+        }
         Some(
             has_room(word, self.level)
                 .then_some((&**member, pool))
@@ -393,8 +396,8 @@ impl LoadLimits {
     /// Apply the transition that actually won the exchange, even if another writer followed.
     /// Returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
-        let ur_delta = i32::from(is & (NOT_READY | VETOED | RETIRED) == 0)
-            - i32::from(was & (NOT_READY | VETOED | RETIRED) == 0);
+        let ur_delta = i32::from(self.counts_as_unvetoed(pool, is))
+            - i32::from(self.counts_as_unvetoed(pool, was));
         let enforced = self.enforced_queue_pools() & (1 << pool) != 0;
         let rules_moved = (was ^ is) & self.queue_rules != 0;
         let levels = self.hold.entries.levels();

@@ -127,9 +127,9 @@ fn a_limit_of_sends_needs_no_report() {
 
 #[test]
 fn a_role_limit_applies_only_on_that_side_and_keeps_the_worker_veto() {
-    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None]);
+    let room = windowed(load_limit(&[(RUNNING, 1.0)], 1.0, None), 100, &[None, None]);
     let at = Instant::now();
-    let full = stating(&room, &[(0, 8, 8)], at);
+    let full = stating(&room, &[(0, 8, 8), (1, 1, 8)], at);
     room.staffed(&full, at);
     let spec = AppliedSpec::unbound();
     let records = PoolRecords::new(&room.workers, &spec, &room.clock);
@@ -138,29 +138,48 @@ fn a_role_limit_applies_only_on_that_side_and_keeps_the_worker_veto() {
     let mut rows = Vec::new();
     for (role, expected) in [(Role::Prefill, true), (Role::Decode, false)] {
         let read = live.judged_by(role, Some(&verdicts));
-        let row = records.read(&room.workers, &read, 0).expect("one worker");
+        let row = records.read(&room.workers, &read, 0).expect("worker 0");
         assert_eq!(row.health.overloaded, expected);
         let (all, _) = records.write(&room.workers, &read, &mut rows);
         assert_eq!(all[0].health.overloaded, expected);
     }
 
-    let under = stating(&room, &[(0, 1, 8)], at + Duration::from_secs(1));
+    let partial = stating(&room, &[(0, 1, 8), (1, 8, 8)], at + Duration::from_secs(1));
     assert!(room.workers[0].set_overloaded(true));
     room.admitted
-        .reported(&under, &room.clock, at + Duration::from_secs(1));
+        .reported(&partial, &room.clock, at + Duration::from_secs(1));
     let live = Live::at(
         spec.engine(),
         &room.clock,
         at + Duration::from_secs(1),
-        Some(&under),
+        Some(&partial),
         None,
     );
     for role in [Role::Prefill, Role::Decode] {
         let read = live.judged_by(role, Some(&verdicts));
-        let row = records.read(&room.workers, &read, 0).expect("one worker");
+        let row = records.read(&room.workers, &read, 0).expect("worker 0");
         assert!(row.health.overloaded);
         let (all, _) = records.write(&room.workers, &read, &mut rows);
         assert!(all[0].health.overloaded);
+    }
+
+    assert!(room.workers[1].set_overloaded(true));
+    room.admitted
+        .swept(&room.clock, at + Duration::from_secs(2));
+    let live = Live::at(
+        spec.engine(),
+        &room.clock,
+        at + Duration::from_secs(2),
+        Some(&partial),
+        None,
+    );
+    for (role, expected) in [(Role::Prefill, [false, true]), (Role::Decode, [true, true])] {
+        let read = live.judged_by(role, Some(&verdicts));
+        let (all, _) = records.write(&room.workers, &read, &mut rows);
+        assert_eq!(
+            [all[0].health.overloaded, all[1].health.overloaded],
+            expected
+        );
     }
 }
 
