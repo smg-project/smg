@@ -617,28 +617,37 @@ pub(super) fn self_test_numa_plan() -> Result<()> {
         cpus,
         mem_allowed,
     };
-    let asym = vec![mk(0, vec![0, 1, 2], true), mk(1, vec![3], true)];
+    let asym = vec![mk(0, vec![0, 1, 2, 3, 4], true), mk(1, vec![5, 6], true)];
+    let asym_err = plan_numa_cpus(&asym, 2, 6, false)
+        .err()
+        .ok_or_else(|| anyhow!("asymmetric [5,2] must reject 2 shards x 3 lanes"))?;
     ensure!(
-        plan_numa_cpus(&asym, 2, 4, false).is_err(),
-        "asymmetric [3,1] must reject 2 shards x 2 lanes"
+        format!("{asym_err:#}").contains("single NUMA nodes"),
+        "expected single-node locality error on [5,2], got: {asym_err:#}"
     );
     let ok_asym = plan_numa_cpus(&asym, 2, 2, false)?;
     ensure!(
-        ok_asym.shard_cpus == vec![Some(0), Some(3)]
-            && ok_asym.lane_cpus == vec![Some(0), Some(3)]
+        ok_asym.shard_cpus == vec![Some(0), Some(5)]
+            && ok_asym.lane_cpus == vec![Some(0), Some(5)]
             && ok_asym.issuer_cpu.is_some()
             && !ok_asym.lane_cpus.contains(&ok_asym.issuer_cpu),
         "unexpected asymmetric 2x1 plan"
     );
 
-    let sym3 = vec![mk(0, vec![0, 1, 2], true), mk(1, vec![3, 4, 5], true)];
+    let sym3 = vec![
+        mk(0, vec![0, 1, 2, 3, 4], true),
+        mk(1, vec![5, 6, 7, 8, 9], true),
+    ];
+    let sym3_err = plan_numa_cpus(&sym3, 3, 9, false)
+        .err()
+        .ok_or_else(|| anyhow!("symmetric [5,5] must reject 3 shards x 3 lanes"))?;
     ensure!(
-        plan_numa_cpus(&sym3, 3, 6, false).is_err(),
-        "symmetric [3,3] must reject 3 shards x 2 lanes"
+        format!("{sym3_err:#}").contains("single NUMA nodes"),
+        "expected single-node locality error on [5,5], got: {sym3_err:#}"
     );
     let ok_sym3 = plan_numa_cpus(&sym3, 3, 3, false)?;
     ensure!(
-        ok_sym3.shard_cpus == vec![Some(0), Some(3), Some(1)]
+        ok_sym3.shard_cpus == vec![Some(0), Some(5), Some(1)]
             && ok_sym3.issuer_cpu.is_some()
             && !ok_sym3.lane_cpus.contains(&ok_sym3.issuer_cpu),
         "unexpected symmetric 3x1 plan"
@@ -648,9 +657,12 @@ pub(super) fn self_test_numa_plan() -> Result<()> {
         mk(0, (0..32).collect(), true),
         mk(1, (32..48).collect(), true),
     ];
+    let part_err = plan_numa_cpus(&partial, 2, 34, false)
+        .err()
+        .ok_or_else(|| anyhow!("[32,16] must reject 2 shards x 17 lanes"))?;
     ensure!(
-        plan_numa_cpus(&partial, 2, 48, false).is_err(),
-        "[32,16] must reject 2 shards x 24 lanes"
+        format!("{part_err:#}").contains("single NUMA nodes"),
+        "expected single-node locality error on [32,16], got: {part_err:#}"
     );
     ensure!(
         max_local_lps(&partial, 2, 48, false) == 16,

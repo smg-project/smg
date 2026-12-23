@@ -407,10 +407,7 @@ async fn relay_failure_without_load_sink_drains_contact_before_reopen() {
         worker: &worker,
         worker_url: worker.url(),
         roster: EngineRoster::single_cell(&worker),
-        role: Role::Index {
-            sink: Arc::as_ref(&sink),
-            id: 8,
-        },
+        role: Role::Index { sink: &sink, id: 8 },
         model_id: "m",
         load_sink: None,
         wake: wake.as_ref(),

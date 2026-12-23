@@ -2,9 +2,9 @@
 //! the registry.
 
 #[cfg(feature = "controller")]
-use std::any::Any;
+use std::{any::Any, sync::atomic::Ordering::SeqCst};
 #[cfg(feature = "in-process")]
-use std::any::TypeId;
+use std::{any::TypeId, sync::Weak};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -29,7 +29,7 @@ use smg_worker::{
         http_client::{LazyHttpClient, WorkerHttpClientCache},
     },
     health::{circuit_breaker::CircuitBreakerConfig, overload::OverloadThresholds},
-    identity::basic::{BasicWorker, Worker},
+    identity::basic::{BasicWorker, Worker, CONTEXT_WINDOW_LABELS},
     registry::{Generation, WorkerId as ObjectId, WorkerRegistry},
     worker::{HttpPoolConfig, WorkerStatus as ObjectStatus},
 };
@@ -41,12 +41,12 @@ use tracing::warn;
 
 #[cfg(feature = "in-process")]
 use super::found::{left_to_object, lends_images};
-#[cfg(feature = "controller")]
-use super::members::CarriedRings;
 #[cfg(feature = "in-process")]
 use super::members::{
     enter_staged, EncodeColumns, Members, MembersRing, Staged, StagedGuard, Stated,
 };
+#[cfg(feature = "controller")]
+use super::members::{CarriedRings, StagedCut};
 #[cfg(feature = "controller")]
 use super::object::KV_ENGINE_ID_LABEL;
 #[cfg(feature = "in-process")]
@@ -150,6 +150,10 @@ struct Held {
     objects: FxHashMap<WorkerId, (ObjectId, Laid)>,
     rows: HashMap<ObjectId, Laid>,
     by_object: FxHashMap<usize, WorkerId>,
+    #[cfg(feature = "in-process")]
+    outgoing: FxHashMap<usize, (Weak<dyn Worker>, Stated)>,
+    #[cfg(feature = "in-process")]
+    outgoing_guards: usize,
     ranks: HashMap<String, Vec<(u16, WorkerId)>>,
     #[cfg(feature = "discovery")]
     by_endpoint: HashMap<EndpointKey, Vec<WorkerId>>,
@@ -234,6 +238,16 @@ impl Held {
         }
     }
 
+    #[cfg(feature = "in-process")]
+    fn retain_outgoing(&mut self, stood: &Laid) {
+        if self.outgoing_guards > 0 {
+            self.outgoing.insert(
+                place_of(&stood.object),
+                (Arc::downgrade(&stood.object), stood.stated),
+            );
+        }
+    }
+
     #[cfg(feature = "discovery")]
     fn unindex_discovery(&mut self, row: WorkerId, key: &EndpointKey) {
         if let Some(rows) = self.by_endpoint.get_mut(key) {
@@ -250,6 +264,8 @@ impl Held {
         let Some((id, laid)) = laid else {
             let (id, stood) = self.objects.remove(&row)?;
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "in-process")]
+            self.retain_outgoing(&stood);
             #[cfg(feature = "discovery")]
             if let Some(key) = discovery_key(&stood) {
                 self.unindex_discovery(row, &key);
@@ -259,6 +275,10 @@ impl Held {
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
         if let Some((_, stood)) = &stood {
             self.by_object.remove(&place_of(&stood.object));
+            #[cfg(feature = "in-process")]
+            if !Arc::ptr_eq(&stood.object, &laid.object) {
+                self.retain_outgoing(stood);
+            }
         }
         #[cfg(feature = "discovery")]
         {
@@ -279,6 +299,22 @@ impl Held {
     }
 }
 
+#[cfg(feature = "in-process")]
+struct OutgoingGuard<'a, G>(&'a Objects<G>);
+
+#[cfg(feature = "in-process")]
+impl<G> Drop for OutgoingGuard<'_, G> {
+    fn drop(&mut self) {
+        let drained = {
+            let mut held = self.0.held.write();
+            held.outgoing_guards -= 1;
+            (held.outgoing_guards == 0 && !held.outgoing.is_empty())
+                .then(|| std::mem::take(&mut held.outgoing))
+        };
+        drop(drained);
+    }
+}
+
 #[cfg(feature = "discovery")]
 fn discovery_key(laid: &Laid) -> Option<EndpointKey> {
     if matches!(&laid.remainder.maker, Registrant::Provider(b) if b.provider() == DISCOVERY) {
@@ -290,6 +326,22 @@ fn discovery_key(laid: &Laid) -> Option<EndpointKey> {
 
 pub(super) fn place_of(object: &Arc<dyn Worker>) -> usize {
     Arc::as_ptr(object).cast::<()>().addr()
+}
+
+fn card_labels_changed(standing: &BasicWorker, row: &WorkerRow) -> bool {
+    if row.facts.models.is_empty() {
+        return false;
+    }
+    if standing.metadata().spec.models.is_wildcard() {
+        return true;
+    }
+    let before = &standing.metadata().spec.labels;
+    let after = &row.facts.labels;
+    let same =
+        |key: &str| before.get(key).map(String::as_str) == after.get(key).map(String::as_str);
+    !same("id2label_json")
+        || !same("num_labels")
+        || CONTEXT_WINDOW_LABELS.iter().any(|key| !same(key))
 }
 
 #[cfg(feature = "controller")]
@@ -325,6 +377,9 @@ pub struct Objects<G> {
     /// Under it only the KV tables' or the sent trees' own lock is taken, each a leaf.
     held: RwLock<Held>,
     leaving: AtomicU32,
+    /// Even when quiescent, odd during a registry membership write (`reconcile`, `put_beside`, `end`).
+    #[cfg(feature = "controller")]
+    list_revision: AtomicU64,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
     /// Held across the registry's write (`StagedGuard`): take it with no `held` or registry lock
@@ -400,6 +455,8 @@ impl<G: Generation> Objects<G> {
             turn: Mutex::new(()),
             held: RwLock::new(Held::default()),
             leaving: AtomicU32::new(0),
+            #[cfg(feature = "controller")]
+            list_revision: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -769,6 +826,20 @@ impl<G: Generation> Objects<G> {
         self.held.read().by_object.get(&place_of(object)).copied()
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn row_standing_revision(&self, object: &Arc<dyn Worker>) -> Option<RowRevision> {
+        let held = self.held.read();
+        let row = *held.by_object.get(&place_of(object))?;
+        let (_, laid) = held.objects.get(&row)?;
+        Arc::ptr_eq(&laid.object, object).then_some(laid.remainder.standing)
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn list_revision(&self) -> u64 {
+        self.list_revision.load(Acquire)
+    }
+
     #[cfg(feature = "in-process")]
     #[cfg_attr(
         not(any(test, feature = "follower")),
@@ -904,7 +975,11 @@ impl<G: Generation> Objects<G> {
             rows.iter().map(|row| row.facts.key.as_str()).collect()
         };
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
-        self.registry.batch_membership(rows.len() + gone.len(), || {
+        #[cfg(feature = "in-process")]
+        let _outgoing = self.hold_outgoing();
+        #[cfg(feature = "controller")]
+        let _bump = ListBump::enter(&self.list_revision);
+        let _staged = self.registry.batch_membership(rows.len() + gone.len(), || {
             let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
 
             for id in gone {
@@ -921,6 +996,17 @@ impl<G: Generation> Objects<G> {
             }
             for id in replaced {
                 self.end(id);
+            }
+            // Keep staged row data live through `MembershipBatch::drop`'s fleet publication.
+            #[cfg(feature = "controller")]
+            {
+                #[cfg(test)]
+                notify_before_reconcile_staged();
+                self.enter_staged(None, None)
+            }
+            #[cfg(not(feature = "controller"))]
+            {
+                None::<()>
             }
         });
     }
@@ -948,6 +1034,11 @@ impl<G: Generation> Objects<G> {
         let Some(held) = self.object(id) else {
             return;
         };
+        #[cfg(feature = "controller")]
+        let _bump = self
+            .registry
+            .get(&held)
+            .map(|_| ListBump::enter(&self.list_revision));
         // The registry first: the entry stands while its event is sent.
         if self.remove_staged(&held).is_none() {
             // The URL is copied out: nothing is taken under the entries' lock.
@@ -966,6 +1057,8 @@ impl<G: Generation> Objects<G> {
         }
         let stood = self.held.write().end(id);
         self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
+        #[cfg(all(test, feature = "controller"))]
+        notify_after_end(id);
     }
 
     fn lay(&self, row: &WorkerRow, old: OldLife) {
@@ -998,7 +1091,7 @@ impl<G: Generation> Objects<G> {
         let Some(standing) = standing else {
             return self.build(row);
         };
-        let mut object = self.built(&as_built(row, standing));
+        let mut object = self.built(&as_built(row, standing), false);
         object.share_kv_engine_state(standing);
         Arc::new(object)
     }
@@ -1011,7 +1104,7 @@ impl<G: Generation> Objects<G> {
         let Some(standing) = standing else {
             return self.build(row);
         };
-        let mut object = self.built(row);
+        let mut object = self.built(row, card_labels_changed(standing, row));
         let in_force = standing.kv_engine_id().filter(|id| !id.is_empty());
         if object.kv_engine_id() == in_force {
             object.share_kv_engine_state(standing);
@@ -1023,15 +1116,15 @@ impl<G: Generation> Objects<G> {
     }
 
     fn build(&self, row: &WorkerRow) -> Arc<dyn Worker> {
-        Arc::new(self.built(row))
+        Arc::new(self.built(row, true))
     }
 
-    fn built(&self, row: &WorkerRow) -> BasicWorker {
+    fn built(&self, row: &WorkerRow, warn_labels: bool) -> BasicWorker {
         let reached = !self.host_local_unchecked || row.facts.reachable_from == Reachability::Any;
         let mut worker = if reached {
-            builder(row, &self.model_aliases)
+            builder(row, &self.model_aliases, warn_labels)
         } else {
-            unchecked(row, &self.model_aliases)
+            unchecked(row, &self.model_aliases, warn_labels)
         };
         if let Some(defaults) = self.overload_defaults {
             worker = worker.overload(thresholds(&row.facts.overload));
@@ -1086,6 +1179,10 @@ impl<G: Generation> Objects<G> {
         beside: RowRemainder,
         old: OldLife,
     ) {
+        #[cfg(feature = "in-process")]
+        let _outgoing = self.hold_outgoing();
+        #[cfg(feature = "controller")]
+        let _bump = ListBump::enter(&self.list_revision);
         // The id first, then the entry, then the registry's write: its event finds the entry.
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
@@ -1225,6 +1322,31 @@ impl<G: Generation> Objects<G> {
     }
 }
 
+/// Every caller holds `Objects::turn`, so an odd revision is this thread's own enclosing write
+/// (`reconcile` or `put_beside`), which closes it.
+#[cfg(feature = "controller")]
+struct ListBump<'a>(Option<&'a AtomicU64>);
+
+#[cfg(feature = "controller")]
+impl<'a> ListBump<'a> {
+    fn enter(rev: &'a AtomicU64) -> Self {
+        if rev.load(Acquire) & 1 != 0 {
+            return Self(None);
+        }
+        rev.fetch_add(1, SeqCst);
+        Self(Some(rev))
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Drop for ListBump<'_> {
+    fn drop(&mut self) {
+        if let Some(rev) = self.0 {
+            rev.fetch_add(1, Release);
+        }
+    }
+}
+
 const FOLLOW_OFF: u8 = 0;
 const FOLLOW_PAUSED: u8 = 1;
 const FOLLOW_LIVE: u8 = 2;
@@ -1249,6 +1371,8 @@ fn leave_whole(
     let steps = || {
         let taken = told();
         if taken {
+            #[cfg(all(test, feature = "controller"))]
+            notify_after_store_leave(id);
             behind();
         }
         taken
@@ -1356,6 +1480,52 @@ impl Objects<Members> {
         pass()
     }
 
+    /// May hand back a newer generation from `reload`, or none: a caller that reads something
+    /// before the generation (the leaving count) reads it again inside `reload`.
+    #[inline]
+    pub(crate) fn ready_generation(
+        &self,
+        generation: Arc<Members>,
+        reload: impl FnMut() -> Option<Arc<Members>>,
+    ) -> Option<Arc<Members>> {
+        if generation.is_staged_cut() {
+            return Some(generation);
+        }
+        self.ready_generation_slow(generation, reload)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ready_generation_slow(
+        &self,
+        mut generation: Arc<Members>,
+        mut reload: impl FnMut() -> Option<Arc<Members>>,
+    ) -> Option<Arc<Members>> {
+        const MAX_STALE_RETRIES: usize = 4;
+        let record_unstated = |missed: u64| {
+            if missed > 0 {
+                self.unstated.fetch_add(missed, Relaxed);
+            }
+        };
+        for _ in 0..MAX_STALE_RETRIES {
+            let pending = match generation
+                .try_cut_staged(|members| self.lookup_stated(members), record_unstated)
+            {
+                StagedCut::Ready => return Some(generation),
+                StagedCut::Miss(pending) => pending,
+            };
+            let next = reload()?;
+            if Arc::ptr_eq(&generation, &next) {
+                if let Some(pending) = pending {
+                    generation.commit_fallback_cut(pending, record_unstated);
+                }
+                break;
+            }
+            generation = next;
+        }
+        Some(generation)
+    }
+
     pub(crate) fn warm_rings(&self) {
         let _ = self.warm_all(false);
     }
@@ -1405,7 +1575,11 @@ impl Objects<Members> {
             }
             Some(Arc::clone(ring))
         };
-        let fleet = warm(&self.registry.global_generation(), UNKNOWN_MODEL_ID, None);
+        let fleet = self
+            .ready_generation(self.registry.global_generation(), || {
+                Some(self.registry.global_generation())
+            })
+            .and_then(|fleet| warm(&fleet, UNKNOWN_MODEL_ID, None));
         let models = self.registry.get_models();
         for model in models.iter().filter(|m| m.as_str() != UNKNOWN_MODEL_ID) {
             if let Some(m) = self.registry.model_generation(model) {
@@ -1465,25 +1639,43 @@ impl<G: Generation> Objects<G> {
         }
     }
 
-    fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
+    fn lookup_stated(&self, members: &[Arc<dyn Worker>]) -> (Box<[Option<Stated>]>, u64) {
         #[cfg(test)]
         FIXED_FACTS_CALLS.with(|calls| calls.set(calls.get() + 1));
         let held = self.held.read();
-        members
+        let mut missed = 0_u64;
+        let stated = members
             .iter()
             .map(|member| {
+                let ptr = Arc::as_ptr(member).cast::<()>();
+                let addr = ptr.addr();
                 let stated = held
                     .by_object
-                    .get(&place_of(member))
+                    .get(&addr)
                     .and_then(|row| held.objects.get(row))
                     .filter(|(_, laid)| Arc::ptr_eq(&laid.object, member))
-                    .map(|(_, laid)| laid.stated);
-                if stated.is_none() {
-                    self.unstated.fetch_add(1, Relaxed);
-                }
+                    .map(|(_, laid)| laid.stated)
+                    .or_else(|| {
+                        held.outgoing
+                            .get(&addr)
+                            .filter(|(w, _)| {
+                                w.strong_count() > 0 && std::ptr::eq(w.as_ptr().cast(), ptr)
+                            })
+                            .map(|(_, stated)| *stated)
+                    });
+                missed += u64::from(stated.is_none());
                 stated
             })
-            .collect()
+            .collect();
+        (stated, missed)
+    }
+
+    fn fixed_facts(&self, members: &[Arc<dyn Worker>]) -> Box<[Option<Stated>]> {
+        let (stated, missed) = self.lookup_stated(members);
+        if missed > 0 {
+            self.unstated.fetch_add(missed, Relaxed);
+        }
+        stated
     }
 }
 
@@ -1499,6 +1691,16 @@ impl<G: Generation> Objects<G> {
         }
         #[cfg(not(feature = "in-process"))]
         let _ = ptr;
+    }
+
+    /// Hold the guard across a write that ends or replaces rows, past its last fleet publication:
+    /// a decider that cuts a fleet the write superseded still finds the facts of its members.
+    #[cfg(feature = "in-process")]
+    fn hold_outgoing(&self) -> Option<OutgoingGuard<'_, G>> {
+        (TypeId::of::<G>() == TypeId::of::<Members>()).then(|| {
+            self.held.write().outgoing_guards += 1;
+            OutgoingGuard(self)
+        })
     }
 
     fn remove_staged(&self, id: &ObjectId) -> Option<Arc<dyn Worker>> {
@@ -1621,9 +1823,60 @@ impl Objects<Members> {
 }
 
 #[cfg(all(test, feature = "controller"))]
+type AfterEndHook = Box<dyn FnMut(WorkerId)>;
+
+#[cfg(all(test, feature = "controller"))]
+type BeforeReconcileStagedHook = Box<dyn FnMut()>;
+
+#[cfg(all(test, feature = "controller"))]
 thread_local! {
     static ROW_LENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REMAINDERS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AFTER_END: std::cell::RefCell<Option<AfterEndHook>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_STORE_LEAVE: std::cell::RefCell<Option<AfterEndHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_RECONCILE_STAGED: std::cell::RefCell<Option<BeforeReconcileStagedHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_worker_hook(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<AfterEndHook>>>,
+    id: WorkerId,
+) {
+    let mut hook = slot.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook.as_mut() {
+        hook(id);
+    }
+    slot.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = hook;
+        }
+    });
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_after_end(id: WorkerId) {
+    notify_worker_hook(&AFTER_END, id);
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_after_store_leave(id: WorkerId) {
+    notify_worker_hook(&AFTER_STORE_LEAVE, id);
+}
+
+#[cfg(all(test, feature = "controller"))]
+fn notify_before_reconcile_staged() {
+    let mut hook = BEFORE_RECONCILE_STAGED.with(|cell| cell.borrow_mut().take());
+    if let Some(hook) = hook.as_mut() {
+        hook();
+    }
+    BEFORE_RECONCILE_STAGED.with(|cell| {
+        if cell.borrow().is_none() {
+            *cell.borrow_mut() = hook;
+        }
+    });
 }
 
 #[cfg(all(test, feature = "controller"))]
@@ -1652,6 +1905,47 @@ impl<G> Objects<G> {
 
     pub(super) fn staged_len(&self) -> usize {
         self.staged.lock().by_object.len()
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_after_end_for_test(hook: impl FnMut(WorkerId) + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_END.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        AFTER_END.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_after_store_leave_for_test(hook: impl FnMut(WorkerId) + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                AFTER_STORE_LEAVE.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        AFTER_STORE_LEAVE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn on_before_reconcile_staged_for_test(hook: impl FnMut() + 'static) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BEFORE_RECONCILE_STAGED.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        BEFORE_RECONCILE_STAGED.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Reset
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn take_fixed_facts_calls() -> usize {
+        take_fixed_facts_calls()
     }
 
     #[cfg(feature = "controller")]

@@ -206,36 +206,42 @@ fn sanitize_source(path: &Path) -> String {
         .collect()
 }
 
-fn read_u8<R: Read>(r: &mut R) -> Result<u8> {
+fn read_u8<R: Read>(r: &mut R, what: &str) -> Result<u8> {
     let mut b = [0u8; 1];
-    r.read_exact(&mut b)?;
+    r.read_exact(&mut b)
+        .with_context(|| format!("failed to read {what}"))?;
     Ok(b[0])
 }
 
-fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
+fn read_u32<R: Read>(r: &mut R, what: &str) -> Result<u32> {
     let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
+    r.read_exact(&mut b)
+        .with_context(|| format!("failed to read {what}"))?;
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_u64<R: Read>(r: &mut R) -> Result<u64> {
+fn read_u64<R: Read>(r: &mut R, what: &str) -> Result<u64> {
     let mut b = [0u8; 8];
-    r.read_exact(&mut b)?;
+    r.read_exact(&mut b)
+        .with_context(|| format!("failed to read {what}"))?;
     Ok(u64::from_le_bytes(b))
 }
 
 fn read_slab<R: Read, T>(
     r: &mut R,
+    label: &str,
     words: usize,
     mut build: impl FnMut(&[u64]) -> T,
 ) -> Result<Vec<T>> {
-    let cnt = usize::try_from(read_u64(r)?).context("corpus slab count overflow")?;
+    let cnt =
+        usize::try_from(read_u64(r, "slab length").with_context(|| format!("in {label} slab"))?)
+            .with_context(|| format!("{label} slab count overflow"))?;
     let elem_bytes = words
         .checked_mul(8)
-        .context("slab element width overflow")?;
+        .with_context(|| format!("{label} slab element width overflow"))?;
     let _total_bytes = cnt
         .checked_mul(elem_bytes)
-        .context("corpus slab byte-size overflow")?;
+        .with_context(|| format!("{label} slab byte-size overflow"))?;
     let mut out = Vec::with_capacity(cnt.min(1 << 20));
     let chunk_elems = (65_536 / elem_bytes).max(1);
     let mut buf = vec![0u8; chunk_elems * elem_bytes];
@@ -244,7 +250,13 @@ fn read_slab<R: Read, T>(
     while rem > 0 {
         let take = rem.min(chunk_elems);
         let slice = &mut buf[..take * elem_bytes];
-        r.read_exact(slice)?;
+        r.read_exact(slice).with_context(|| {
+            format!(
+                "truncated {label} slab (decoded {}/{} entries)",
+                cnt - rem,
+                cnt
+            )
+        })?;
         for raw in slice.chunks_exact(elem_bytes) {
             for (dst, c) in ws[..words].iter_mut().zip(raw.as_chunks::<8>().0) {
                 *dst = u64::from_le_bytes(*c);
@@ -266,168 +278,194 @@ fn check_slab_bounds(start: u64, len: u32, cap: usize, label: &str) -> Result<(u
     Ok((s, l))
 }
 
-fn load_smgmck01_reader<R: Read>(
+fn decode_op<R: Read>(
     r: &mut R,
-    source: String,
+    exp: usize,
+    ref_ns: u64,
+    logical_workers: u64,
+    slab_lens: (usize, usize, usize),
+    prev_key: &mut Option<(u64, bool, u64)>,
+) -> Result<CorpusOp> {
+    let (query_len, stored_len, removed_len) = slab_lens;
+    let id = read_u32(r, "op id")?;
+    let dl = read_u64(r, "op deadline_ns")?;
+    let wid = read_u64(r, "op worker_id")?;
+    let k = read_u8(r, "op kind")?;
+    ensure!(
+        id as usize == exp,
+        "non-dense operation id {id} (expected {exp})"
+    );
+    ensure!(
+        dl <= ref_ns,
+        "operation {exp} deadline {dl} exceeds reference window {ref_ns}"
+    );
+    ensure!(
+        wid < logical_workers,
+        "operation {exp} worker id {wid} out of bounds (logical_workers={logical_workers})"
+    );
+    let is_event = k != 0;
+    let key = (dl, is_event, wid);
+    if let Some((prev_dl, prev_is_event, prev_wid)) = *prev_key {
+        ensure!(
+            dl >= prev_dl,
+            "operations not deadline-sorted at op {exp} ({dl} < {prev_dl})"
+        );
+        ensure!(
+            !(dl == prev_dl && prev_is_event && !is_event),
+            "query follows event at equal deadline {dl} (op {exp})"
+        );
+        ensure!(
+            key >= (prev_dl, prev_is_event, prev_wid),
+            "operations not worker-sorted at equal deadline {dl} (op {exp}: worker {wid} < {prev_wid})"
+        );
+    }
+    *prev_key = Some(key);
+    let (dp_rank, kind) = match k {
+        0 => {
+            let start = read_u64(r, "query slab start")?;
+            let len = read_u32(r, "query slab len")?;
+            let (s, l) = check_slab_bounds(start, len, query_len, "query")?;
+            (0, OpKind::Query { start: s, len: l })
+        }
+        1 => {
+            let dp = read_u32(r, "stored dp_rank")?;
+            let _event_id = read_u64(r, "stored event_id")?;
+            let has_parent_raw = read_u8(r, "stored has_parent")?;
+            let parent_raw = read_u64(r, "stored parent")?;
+            let has_start_raw = read_u8(r, "stored has_start_position")?;
+            let start_pos_raw = read_u32(r, "stored start_position")?;
+            ensure!(
+                has_parent_raw <= 1,
+                "invalid has_parent flag {has_parent_raw} at op {exp}"
+            );
+            ensure!(
+                has_parent_raw != 0 || parent_raw == 0,
+                "non-zero parent {parent_raw:#x} with has_parent=0 at op {exp}"
+            );
+            ensure!(
+                has_start_raw <= 1,
+                "invalid has_start_position flag {has_start_raw} at op {exp}"
+            );
+            ensure!(
+                has_start_raw != 0 || start_pos_raw == 0,
+                "non-zero start_position {start_pos_raw} with has_start_position=0 at op {exp}"
+            );
+            let start = read_u64(r, "stored slab start")?;
+            let len = read_u32(r, "stored slab len")?;
+            let (s, l) = check_slab_bounds(start, len, stored_len, "stored")?;
+            (
+                dp,
+                OpKind::Stored {
+                    parent: (has_parent_raw == 1).then_some(SequenceHash(parent_raw)),
+                    start: s,
+                    len: l,
+                },
+            )
+        }
+        2 => {
+            let dp = read_u32(r, "removed dp_rank")?;
+            let _event_id = read_u64(r, "removed event_id")?;
+            let start = read_u64(r, "removed slab start")?;
+            let len = read_u32(r, "removed slab len")?;
+            let (s, l) = check_slab_bounds(start, len, removed_len, "removed")?;
+            (dp, OpKind::Removed { start: s, len: l })
+        }
+        3 => {
+            let dp = read_u32(r, "cleared dp_rank")?;
+            let _event_id = read_u64(r, "cleared event_id")?;
+            (dp, OpKind::Cleared)
+        }
+        other => bail!("unknown operation kind {other} at op {exp}"),
+    };
+    Ok(CorpusOp {
+        id,
+        deadline_ns: dl,
+        worker: WorkerKey {
+            worker: wid,
+            dp_rank,
+        },
+        kind,
+    })
+}
+
+fn decode_smgmck01_reader<R: Read>(
+    r: &mut R,
+    source: &str,
     result_source: String,
 ) -> Result<Corpus> {
     let mut magic = [0u8; 8];
-    r.read_exact(&mut magic)
-        .with_context(|| format!("truncated header in {source}"))?;
-    ensure!(&magic == MAGIC, "not an SMGMCK01 corpus: {source}");
-    let version = read_u32(r)?;
+    r.read_exact(&mut magic).context("truncated magic header")?;
+    ensure!(&magic == MAGIC, "not an SMGMCK01 corpus");
+    let version = read_u32(r, "header version")?;
     ensure!(
         version == FORMAT_VERSION,
-        "unsupported SMGMCK01 version {version} (expected {FORMAT_VERSION}) in {source}"
+        "unsupported SMGMCK01 version {version} (expected {FORMAT_VERSION})"
     );
-    let _block_size = read_u32(r)?;
-    let ref_ns = read_u64(r)?;
-    ensure!(ref_ns > 0, "zero reference window in {source}");
+    let _block_size = read_u32(r, "header block_size")?;
+    let ref_ns = read_u64(r, "header reference window")?;
+    ensure!(ref_ns > 0, "zero reference window");
     for _ in 0..3 {
-        let _header_meta = read_u64(r)?;
+        let _header_meta = read_u64(r, "header metadata")?;
     }
-    let logical_workers = read_u64(r)?;
+    let logical_workers = read_u64(r, "header logical_workers")?;
     let want = Totals {
-        requests: read_u64(r)?,
-        stored_events: read_u64(r)?,
-        removed_events: read_u64(r)?,
-        cleared_events: read_u64(r)?,
-        request_blocks: read_u64(r)?,
-        stored_blocks: read_u64(r)?,
-        removed_blocks: read_u64(r)?,
+        requests: read_u64(r, "header totals.requests")?,
+        stored_events: read_u64(r, "header totals.stored_events")?,
+        removed_events: read_u64(r, "header totals.removed_events")?,
+        cleared_events: read_u64(r, "header totals.cleared_events")?,
+        request_blocks: read_u64(r, "header totals.request_blocks")?,
+        stored_blocks: read_u64(r, "header totals.stored_blocks")?,
+        removed_blocks: read_u64(r, "header totals.removed_blocks")?,
     };
     let _want_bops = want.block_ops()?;
-    let plen = read_u64(r)?;
-    let got_path = io::copy(&mut r.by_ref().take(plen), &mut io::sink())?;
-    ensure!(got_path == plen, "truncated trace path in {source}");
+    let plen = read_u64(r, "header trace path length")?;
+    let got_path = io::copy(&mut r.by_ref().take(plen), &mut io::sink())
+        .context("failed to read header trace path")?;
+    ensure!(
+        got_path == plen,
+        "truncated trace path (read {got_path} of {plen} bytes)"
+    );
 
-    let query_hashes = read_slab(r, 1, |w| ContentHash(w[0]))?;
-    let stored_blocks = read_slab(r, 2, |w| blk(w[0], w[1]))?;
-    let removed_hashes = read_slab(r, 1, |w| SequenceHash(w[0]))?;
+    let query_hashes = read_slab(r, "query_hashes", 1, |w| ContentHash(w[0]))?;
+    let stored_blocks = read_slab(r, "stored_blocks", 2, |w| blk(w[0], w[1]))?;
+    let removed_hashes = read_slab(r, "removed_hashes", 1, |w| SequenceHash(w[0]))?;
 
-    let nops = usize::try_from(read_u64(r)?).context("corpus operation count overflow")?;
+    let nops = usize::try_from(read_u64(r, "operation count")?)
+        .context("corpus operation count overflow")?;
+    let slab_lens = (
+        query_hashes.len(),
+        stored_blocks.len(),
+        removed_hashes.len(),
+    );
     let mut ops = Vec::with_capacity(nops.min(1 << 20));
     let mut got = Totals::default();
     let mut prev_key: Option<(u64, bool, u64)> = None;
     let mut max_wid: Option<u64> = None;
     for exp in 0..nops {
-        let id = read_u32(r)?;
-        let dl = read_u64(r)?;
-        let wid = read_u64(r)?;
-        let k = read_u8(r)?;
-        ensure!(
-            id as usize == exp,
-            "non-dense operation id {id} (expected {exp}) in {source}"
-        );
-        ensure!(
-            dl <= ref_ns,
-            "operation {exp} deadline {dl} exceeds reference window {ref_ns} in {source}"
-        );
-        ensure!(
-            wid < logical_workers,
-            "operation {exp} worker id {wid} out of bounds (logical_workers={logical_workers}) in {source}"
-        );
-        max_wid = Some(max_wid.map_or(wid, |m| m.max(wid)));
-        let is_event = k != 0;
-        let key = (dl, is_event, wid);
-        if let Some((prev_dl, prev_is_event, prev_wid)) = prev_key {
-            ensure!(
-                dl >= prev_dl,
-                "operations not deadline-sorted at op {exp} ({dl} < {prev_dl}) in {source}"
-            );
-            ensure!(
-                !(dl == prev_dl && prev_is_event && !is_event),
-                "query follows event at equal deadline {dl} (op {exp}) in {source}"
-            );
-            ensure!(
-                key >= (prev_dl, prev_is_event, prev_wid),
-                "operations not worker-sorted at equal deadline {dl} (op {exp}: worker {wid} < {prev_wid}) in {source}"
-            );
-        }
-        prev_key = Some(key);
-        let (dp_rank, kind) = match k {
-            0 => {
-                let (s, l) =
-                    check_slab_bounds(read_u64(r)?, read_u32(r)?, query_hashes.len(), "query")?;
-                (0, OpKind::Query { start: s, len: l })
-            }
-            1 => {
-                let dp = read_u32(r)?;
-                let _event_id = read_u64(r)?;
-                let has_parent_raw = read_u8(r)?;
-                let parent_raw = read_u64(r)?;
-                let has_start_raw = read_u8(r)?;
-                let start_pos_raw = read_u32(r)?;
-                ensure!(
-                    has_parent_raw <= 1,
-                    "invalid has_parent flag {has_parent_raw} at op {exp} in {source}"
-                );
-                ensure!(
-                    has_parent_raw != 0 || parent_raw == 0,
-                    "non-zero parent {parent_raw:#x} with has_parent=0 at op {exp} in {source}"
-                );
-                ensure!(
-                    has_start_raw <= 1,
-                    "invalid has_start_position flag {has_start_raw} at op {exp} in {source}"
-                );
-                ensure!(
-                    has_start_raw != 0 || start_pos_raw == 0,
-                    "non-zero start_position {start_pos_raw} with has_start_position=0 at op {exp} in {source}"
-                );
-                let (s, l) =
-                    check_slab_bounds(read_u64(r)?, read_u32(r)?, stored_blocks.len(), "stored")?;
-                (
-                    dp,
-                    OpKind::Stored {
-                        parent: (has_parent_raw == 1).then_some(SequenceHash(parent_raw)),
-                        start: s,
-                        len: l,
-                    },
-                )
-            }
-            2 => {
-                let dp = read_u32(r)?;
-                let _event_id = read_u64(r)?;
-                let (s, l) =
-                    check_slab_bounds(read_u64(r)?, read_u32(r)?, removed_hashes.len(), "removed")?;
-                (dp, OpKind::Removed { start: s, len: l })
-            }
-            3 => {
-                let dp = read_u32(r)?;
-                let _event_id = read_u64(r)?;
-                (dp, OpKind::Cleared)
-            }
-            other => bail!("unknown operation kind {other} at op {exp} in {source}"),
-        };
-        got.add(kind)?;
-        ops.push(CorpusOp {
-            id,
-            deadline_ns: dl,
-            worker: WorkerKey {
-                worker: wid,
-                dp_rank,
-            },
-            kind,
-        });
+        let op = decode_op(r, exp, ref_ns, logical_workers, slab_lens, &mut prev_key)
+            .with_context(|| format!("failed to decode op {exp} of {nops}"))?;
+        max_wid = Some(max_wid.map_or(op.worker.worker, |m| m.max(op.worker.worker)));
+        got.add(op.kind)
+            .with_context(|| format!("totals overflow at op {exp} of {nops}"))?;
+        ops.push(op);
     }
-    let trailing = io::copy(&mut r.by_ref().take(1), &mut io::sink())?;
-    ensure!(trailing == 0, "trailing bytes in corpus: {source}");
+    let trailing = io::copy(&mut r.by_ref().take(1), &mut io::sink())
+        .context("failed to check trailing bytes")?;
+    ensure!(trailing == 0, "trailing bytes after operations");
     ensure!(
         got == want,
-        "corpus header totals mismatch in {source}: header={want:?}, decoded={got:?}"
+        "corpus header totals mismatch: header={want:?}, decoded={got:?}"
     );
     if let Some(max_w) = max_wid {
-        let want_workers = max_w
-            .checked_add(1)
-            .with_context(|| format!("logical_workers overflow in {source}"))?;
+        let want_workers = max_w.checked_add(1).context("logical_workers overflow")?;
         ensure!(
             logical_workers == want_workers,
-            "corpus header logical_workers mismatch in {source}: header={logical_workers}, expected={want_workers} (max_worker_id={max_w})"
+            "corpus header logical_workers mismatch: header={logical_workers}, expected={want_workers} (max_worker_id={max_w})"
         );
     }
     let block_ops = got.block_ops()?;
     Ok(Corpus {
-        source,
+        source: source.to_owned(),
         result_source,
         ref_ns,
         totals: got,
@@ -437,6 +475,15 @@ fn load_smgmck01_reader<R: Read>(
         removed_hashes,
         ops,
     })
+}
+
+fn load_smgmck01_reader<R: Read>(
+    r: &mut R,
+    source: String,
+    result_source: String,
+) -> Result<Corpus> {
+    decode_smgmck01_reader(r, &source, result_source)
+        .with_context(|| format!("failed to decode SMGMCK01 corpus {source}"))
 }
 
 pub(super) fn load_smgmck01(path: &Path) -> Result<Corpus> {
@@ -791,6 +838,31 @@ pub(super) fn self_test_loader() -> Result<()> {
         "expected trailing bytes error, got: {err:#}"
     );
 
+    let trunc_slab_err = load_smgmck01_reader(
+        &mut Cursor::new(&raw[..nops_off - 16]),
+        "trunc-slab.smgmck01".into(),
+        "trunc-slab.smgmck01".into(),
+    )
+    .err()
+    .context("loader accepted truncated stored_blocks slab")?;
+    let trunc_slab_msg = format!("{trunc_slab_err:#}");
+    ensure!(
+        trunc_slab_msg.contains("trunc-slab.smgmck01") && trunc_slab_msg.contains("stored_blocks"),
+        "expected path and slab context on truncated slab, got: {trunc_slab_msg}"
+    );
+    let trunc_op_err = load_smgmck01_reader(
+        &mut Cursor::new(&raw[..raw.len() - 4]),
+        "trunc-op.smgmck01".into(),
+        "trunc-op.smgmck01".into(),
+    )
+    .err()
+    .context("loader accepted truncated op")?;
+    let trunc_op_msg = format!("{trunc_op_err:#}");
+    ensure!(
+        trunc_op_msg.contains("trunc-op.smgmck01") && trunc_op_msg.contains("op 1"),
+        "expected path and op context on truncated op, got: {trunc_op_msg}"
+    );
+
     let mut bad_magic = raw.clone();
     bad_magic[0] = b'X';
     let mag_err = load_smgmck01_reader(&mut Cursor::new(&bad_magic), "m".into(), "m".into())
@@ -1114,6 +1186,20 @@ pub(super) fn self_test_loader() -> Result<()> {
         "failed temp creation must not truncate or delete colliding file"
     );
     drop(guard);
+
+    let (trunc_magic, mut tf) = create_unique_temp(|_| temp_corpus_path(&dir, "trunc-magic"))?;
+    tf.write_all(MAGIC)?;
+    drop(tf);
+    let trunc_magic_err = load_smgmck01(&trunc_magic.0)
+        .err()
+        .context("loader accepted magic-only corpus")?;
+    let trunc_magic_msg = format!("{trunc_magic_err:#}");
+    let trunc_magic_path = trunc_magic.0.display().to_string();
+    ensure!(
+        trunc_magic_msg.contains(&trunc_magic_path) && trunc_magic_msg.contains("header version"),
+        "expected corpus path and header version context, got: {trunc_magic_msg}"
+    );
+    drop(trunc_magic);
 
     let missing = Path::new("/nonexistent-smg-mooncake-corpus.smgmck01");
     let open_err = load_smgmck01(missing)

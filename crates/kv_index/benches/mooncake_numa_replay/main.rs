@@ -986,7 +986,7 @@ fn execute_replay(
     };
     let steps = schedule.steps;
     let updates = schedule.updates;
-    thread::scope(|scope| -> Result<()> {
+    let lane_outs = thread::scope(|scope| -> Result<Vec<LaneOut>> {
         let mut hs = Vec::with_capacity(cfg.lanes);
         for (l, ((ops, workers), &cpu)) in schedule
             .lane_ops
@@ -1052,6 +1052,7 @@ fn execute_replay(
                 return Err(e.into());
             }
         };
+        let mut lane_outs = Vec::with_capacity(hs.len());
         let rel = gate.release();
         let mut issued = false;
         let mut err = None;
@@ -1070,28 +1071,7 @@ fn execute_replay(
         }
         for h in hs {
             match h.join() {
-                Ok(Ok(Some(out))) => {
-                    stats.lookup_ns.extend(out.lookup_ns);
-                    stats.apply_ns.extend(out.apply_ns);
-                    if let Some(fin) = out.last_done_ns {
-                        stats.max_fin_ns = stats.max_fin_ns.max(fin);
-                    }
-                    stats.max_query_score = stats.max_query_score.max(out.max_query_score);
-                    stats.rejected += out.rejected;
-                    if let Some(cand) = out.first_err {
-                        let take = stats.first_err.as_ref().is_none_or(|cur| cand.0 < cur.0);
-                        if take {
-                            stats.first_err = Some(cand);
-                        }
-                    }
-                    stats.all_pinned &= out.pinned;
-                    if stats.pin_err.is_none() {
-                        stats.pin_err = out.pin_err;
-                    }
-                    stats
-                        .rev
-                        .extend(out.worker_ids.into_iter().map(|(s, id, cw)| ((s, id), cw)));
-                }
+                Ok(Ok(Some(out))) => lane_outs.push(out),
                 Ok(Ok(None)) => {}
                 Ok(Err(e)) => _ = err.get_or_insert(e),
                 Err(_) => _ = err.get_or_insert_with(|| anyhow!("lane thread panicked")),
@@ -1100,8 +1080,46 @@ fn execute_replay(
         err.map_or(Ok(()), Err)?;
         ensure!(rel.is_some(), "start gate aborted");
         ensure!(issued, "replay issuer aborted");
-        Ok(())
+        Ok(lane_outs)
     })?;
+    let total_lookups: usize = lane_outs.iter().map(|o| o.lookup_ns.len()).sum();
+    let total_applies: usize = lane_outs.iter().map(|o| o.apply_ns.len()).sum();
+    for out in lane_outs {
+        if stats.lookup_ns.is_empty() && stats.lookup_ns.capacity() == 0 {
+            stats.lookup_ns = out.lookup_ns;
+            stats
+                .lookup_ns
+                .reserve_exact(total_lookups.saturating_sub(stats.lookup_ns.len()));
+        } else {
+            stats.lookup_ns.extend(out.lookup_ns);
+        }
+        if stats.apply_ns.is_empty() && stats.apply_ns.capacity() == 0 {
+            stats.apply_ns = out.apply_ns;
+            stats
+                .apply_ns
+                .reserve_exact(total_applies.saturating_sub(stats.apply_ns.len()));
+        } else {
+            stats.apply_ns.extend(out.apply_ns);
+        }
+        if let Some(fin) = out.last_done_ns {
+            stats.max_fin_ns = stats.max_fin_ns.max(fin);
+        }
+        stats.max_query_score = stats.max_query_score.max(out.max_query_score);
+        stats.rejected += out.rejected;
+        if let Some(cand) = out.first_err {
+            let take = stats.first_err.as_ref().is_none_or(|cur| cand.0 < cur.0);
+            if take {
+                stats.first_err = Some(cand);
+            }
+        }
+        stats.all_pinned &= out.pinned;
+        if stats.pin_err.is_none() {
+            stats.pin_err = out.pin_err;
+        }
+        stats
+            .rev
+            .extend(out.worker_ids.into_iter().map(|(s, id, cw)| ((s, id), cw)));
+    }
     Ok((idxs, stats))
 }
 
