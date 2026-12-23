@@ -68,7 +68,7 @@ pub(super) fn encoders_asked_over(
     now: Instant,
 ) {
     let loads = loads.map(|loads| &**loads);
-    let _word = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now);
+    let _word = members.load_limits(own, place, LoadLimits::ENCODERS, loads, now, false);
 }
 
 impl PoolMembers {
@@ -105,6 +105,15 @@ impl PoolMembers {
         listed
     }
 
+    #[inline(always)]
+    const fn load_limits_slot(pool: usize, phase: Phase) -> usize {
+        if pool == 0 && !matches!(phase, Phase::Single) {
+            admission::POOLS
+        } else {
+            pool
+        }
+    }
+
     /// The load limits are found once per list and pool, for the model of its first ask; a request
     /// of another model reads `None`.
     #[inline]
@@ -115,10 +124,12 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        want_refused: bool,
     ) -> Option<(&Arc<LoadLimits>, bool, Option<&RefusedSet>)> {
-        let (named, word) = match self.load_limits.get(pool)?.get() {
+        let slot = Self::load_limits_slot(pool, phase);
+        let (named, word) = match self.load_limits.get(slot)?.get() {
             Some(found) => found,
-            None => self.load_limits_first(own, (model, phase), pool, loads, now)?,
+            None => self.load_limits_first(own, (model, phase), pool, loads, now, want_refused)?,
         };
         let (load_limits, every, refused) = word.as_ref().filter(|_| str_eq(named, model))?;
         Some((load_limits, *every, refused.as_deref()))
@@ -133,22 +144,31 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        want_refused: bool,
     ) -> Option<&(Box<str>, LoadLimitsWord)> {
         let mut drops = admission::DeferredDrops::default();
         let mut reopened = false;
         let mut find = || {
-            let (found, woke) =
-                self.load_limits_found(own, (model, phase), pool, loads, now, &mut drops);
+            let (found, woke) = self.load_limits_found(
+                own,
+                (model, phase),
+                pool,
+                loads,
+                now,
+                want_refused,
+                &mut drops,
+            );
             reopened = woke;
             // An empty list may return before the lookup, so its answer is not kept.
-            if !self.workers.is_empty() {
+            if !self.workers.is_empty() && !matches!(phase, Phase::Single) {
                 self.keep_encoders_load_limit(&found);
             }
             found
         };
+        let slot = Self::load_limits_slot(pool, phase);
         let entry = self
             .load_limits
-            .get(pool)?
+            .get(slot)?
             .get_or_init(|| (model.into(), find()));
         if reopened {
             own.object.tickets.reported(own.document, now);
@@ -157,6 +177,10 @@ impl PoolMembers {
         Some(entry)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the loaded document, model and phase, pool, loads, timestamp, draw-bitmap flag, and deferred drops"
+    )]
     fn load_limits_found(
         &self,
         own: Loaded<'_, '_>,
@@ -164,6 +188,7 @@ impl PoolMembers {
         pool: usize,
         loads: Option<&LoadSnapshot>,
         now: Instant,
+        want_refused: bool,
         drops: &mut admission::DeferredDrops,
     ) -> (LoadLimitsWord, bool) {
         let spec = &own.document.spec;
@@ -191,6 +216,7 @@ impl PoolMembers {
             loads,
             (&own.clock, now),
             drops,
+            want_refused,
         );
         own.note_upkeep(faults);
         (Some((load_limits, every && catches, refused)), woke)
@@ -202,7 +228,8 @@ impl PoolMembers {
     }
 
     pub(super) fn may_size(&self, pool: usize) -> bool {
-        let Some((_, word)) = self.load_limits.get(pool).and_then(|kept| kept.get()) else {
+        let slot = Self::load_limits_slot(pool, Phase::Prefill);
+        let Some((_, word)) = self.load_limits.get(slot).and_then(|kept| kept.get()) else {
             return true;
         };
         word.as_ref()
@@ -271,6 +298,7 @@ const fn road<const N: usize>() -> u8 {
 
 pub(super) enum DrawnVerdicts<'m> {
     None,
+    AllClear,
     Refused(&'m RefusedSet),
     Fallback,
 }
@@ -296,16 +324,21 @@ impl<'d> Loaded<'_, 'd> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> DrawnVerdicts<'m> {
-        let engine = self.document.spec.engine();
+        let spec = &self.document.spec;
+        let engine = spec.engine();
         let Some(admitted) = engine.admitted() else {
             return DrawnVerdicts::None;
         };
+        if !members.admits_ahead(spec, facts.model, facts.phase) {
+            return DrawnVerdicts::None;
+        }
         let Some((limits, every, refused)) = members.load_limits(
             self,
             (facts.model, facts.phase),
             0,
             loads.map(|l| &**l),
             now,
+            true,
         ) else {
             return DrawnVerdicts::None;
         };
@@ -322,10 +355,23 @@ impl<'d> Loaded<'_, 'd> {
         if reopened {
             self.object.tickets.reported(self.document, now);
         }
-        if limits.none_vetoed_single() {
+        if !limits.filters_single() || (limits.report_only_single() && limits.hears_no_report()) {
             return DrawnVerdicts::None;
         }
-        refused.map_or(DrawnVerdicts::Fallback, DrawnVerdicts::Refused)
+        if !limits.report_only_single() {
+            return DrawnVerdicts::Fallback;
+        }
+        let Some(set) = refused else {
+            return DrawnVerdicts::Fallback;
+        };
+        let zero = limits.pool0_vetoed_zero();
+        if limits.report_refused_dirty() {
+            return DrawnVerdicts::Fallback;
+        }
+        if zero {
+            return DrawnVerdicts::AllClear;
+        }
+        DrawnVerdicts::Refused(set)
     }
 
     #[inline]
@@ -379,7 +425,7 @@ impl<'d> Loaded<'_, 'd> {
                 break;
             }
             let word = members
-                .load_limits(self, place, pool, loads, now)
+                .load_limits(self, place, pool, loads, now, false)
                 .map(|(l, e, _)| (l, e));
             found = found.or(word);
         }

@@ -848,8 +848,23 @@ impl LoadLimits {
     }
 
     #[inline(always)]
-    pub(crate) fn none_vetoed_single(&self) -> bool {
-        self.report_only_single && (self.hears_no_report() || self.pool0_vetoed.load(Acquire) == 0)
+    pub(crate) const fn filters_single(&self) -> bool {
+        self.filtered_pools & 1 != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn report_only_single(&self) -> bool {
+        self.report_only_single
+    }
+
+    #[inline(always)]
+    pub(crate) fn report_refused_dirty(&self) -> bool {
+        self.report_refused_dirty.load(Acquire)
+    }
+
+    #[inline(always)]
+    pub(crate) fn pool0_vetoed_zero(&self) -> bool {
+        self.pool0_vetoed.load(Acquire) == 0
     }
 
     #[inline(always)]
@@ -872,9 +887,9 @@ impl LoadLimits {
         let had = self.is_vetoed_level0(was);
         let has = self.is_vetoed_level0(is);
         if had != has {
+            self.report_refused_dirty.store(true, SeqCst);
             self.pool0_vetoed
                 .fetch_add(i32::from(has) - i32::from(had), SeqCst);
-            self.report_refused_dirty.store(true, Relaxed);
         }
     }
 
@@ -2408,6 +2423,8 @@ type Workers = Arc<[Arc<dyn Worker>]>;
 type Listed = (Weak<[Arc<dyn Worker>]>, Box<[(u32, Key)]>);
 
 fn sync_report_refused(known: &mut [Known], workers: &FxHashMap<Key, Held>, whole: bool) {
+    use crate::engine::RefusedPlaces as _;
+
     for entry in known {
         let limits = &entry.load_limits;
         if !limits.report_only_single || limits.filtered_pools & 1 == 0 {
@@ -2416,12 +2433,18 @@ fn sync_report_refused(known: &mut [Known], workers: &FxHashMap<Key, Held>, whol
         if whole {
             entry.report_refused.retain(|(s, _)| s.strong_count() != 0);
         }
-        if !limits.report_refused_dirty.swap(false, Relaxed) {
+        if !limits.report_refused_dirty.load(Relaxed) {
+            continue;
+        }
+        if entry.report_refused.is_empty() {
+            limits.report_refused_dirty.store(false, Release);
             continue;
         }
         let no_report = limits.hears_no_report();
+        let none_vetoed = !no_report && limits.pool0_vetoed.load(Relaxed) == 0;
         let is_over = |key: &Key| {
             !no_report
+                && !none_vetoed
                 && workers
                     .get(key)
                     .and_then(|h| {
@@ -2434,6 +2457,15 @@ fn sync_report_refused(known: &mut [Known], workers: &FxHashMap<Key, Held>, whol
             let Some(set) = set_weak.upgrade() else {
                 continue;
             };
+            if no_report || none_vetoed {
+                if set.refused_count() == 0 {
+                    continue;
+                }
+                for pos in 0..keys.len() {
+                    set.open(pos);
+                }
+                continue;
+            }
             for (pos, key) in keys.iter().enumerate() {
                 if is_over(key) {
                     set.refuse(pos);
@@ -2442,6 +2474,7 @@ fn sync_report_refused(known: &mut [Known], workers: &FxHashMap<Key, Held>, whol
                 }
             }
         }
+        limits.report_refused_dirty.store(false, Release);
     }
 }
 
@@ -3270,10 +3303,14 @@ impl Admitted {
         deferred: &mut DeferredDrops,
     ) -> (bool, u64) {
         let (ok, faults, _) =
-            self.staffed_into_refused(load_limits, pool, list, loads, at, deferred);
+            self.staffed_into_refused(load_limits, pool, list, loads, at, deferred, false);
         (ok, faults)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the admission room, pool, list, loads, clock, deferred drops, and draw-bitmap flag"
+    )]
     pub(crate) fn staffed_into_refused(
         &self,
         load_limits: &Arc<LoadLimits>,
@@ -3282,6 +3319,7 @@ impl Admitted {
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
+        want_refused: bool,
     ) -> (bool, u64, Option<Arc<RefusedSet>>) {
         let (w, p) = (&mut deferred.0, &mut deferred.1);
         let mut defer = LoadDefer::enter(p);
@@ -3340,7 +3378,8 @@ impl Admitted {
         }
         // From the new generation on, placements whose lists include these IDs owe sends.
         self.list(keys.iter().map(|(_, (id, _))| *id));
-        let refused = (pool == 0
+        let refused = (want_refused
+            && pool == 0
             && load_limits.report_only_single
             && load_limits.filtered_pools & 1 != 0
             && cut.is_none()
@@ -3351,7 +3390,9 @@ impl Admitted {
             known[known_idx]
                 .report_refused
                 .push((Arc::downgrade(&set), row_keys));
-            load_limits.report_refused_dirty.store(true, Relaxed);
+            if load_limits.pool0_vetoed.load(Relaxed) != 0 {
+                load_limits.report_refused_dirty.store(true, SeqCst);
+            }
             set
         });
         let listed = Arc::downgrade(workers);
@@ -3882,6 +3923,7 @@ impl Admitted {
                 }
             }
         }
+        sync_report_refused(known, workers, false);
         self.latched(known);
         let faults = defer.sink().faults;
         drop(kept);

@@ -298,7 +298,7 @@ pub(crate) struct PoolMembers {
     shadow: OnceLock<(Box<str>, Option<ShadowWord>)>,
     affinity: PoolAffinity,
     load_limits:
-        [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS],
+        [OnceLock<(Box<str>, admitted::LoadLimitsWord)>; super::framework::admission::POOLS + 1],
     encoders_load_limit: AtomicU8,
     unlabelled: AtomicU8,
     listed: AtomicU64,
@@ -2258,6 +2258,9 @@ impl Loaded<'_, '_> {
                 admitted::DrawnVerdicts::None => {
                     super::records::pick_drawn(engine, records, profile, workers, &live, facts)
                 }
+                admitted::DrawnVerdicts::AllClear => super::records::pick_drawn_clear(
+                    engine, records, profile, workers, &live, facts,
+                ),
                 admitted::DrawnVerdicts::Refused(set) => super::records::pick_drawn_refused(
                     engine, records, profile, workers, &live, facts, set,
                 ),
@@ -2349,19 +2352,23 @@ impl Loaded<'_, '_> {
         }
         let kept = self.loads.newest_if(self.document.reads_loads);
         let loads = kept.as_ref().and_then(|newest| newest.as_ref());
-        let (refused, verdicts) =
-            if !passed && engine.seat_flags() & super::framework::ADMISSIONS != 0 {
-                match self.drawn_verdicts(facts, members, loads, now) {
-                    admitted::DrawnVerdicts::None => (None, None),
-                    admitted::DrawnVerdicts::Refused(set) => (Some(set), None),
-                    admitted::DrawnVerdicts::Fallback => (
-                        None,
-                        self.worker_verdicts(facts, &[members], loads, now, true),
-                    ),
+        let (overload, verdicts) = if !passed
+            && engine.seat_flags() & super::framework::ADMISSIONS != 0
+        {
+            match self.drawn_verdicts(facts, members, loads, now) {
+                admitted::DrawnVerdicts::None => (super::records::DrawnOverload::Leave, None),
+                admitted::DrawnVerdicts::AllClear => (super::records::DrawnOverload::Clear, None),
+                admitted::DrawnVerdicts::Refused(set) => {
+                    (super::records::DrawnOverload::Refused(set), None)
                 }
-            } else {
-                (None, None)
-            };
+                admitted::DrawnVerdicts::Fallback => (
+                    super::records::DrawnOverload::Leave,
+                    self.worker_verdicts(facts, &[members], loads, now, true),
+                ),
+            }
+        } else {
+            (super::records::DrawnOverload::Leave, None)
+        };
         let live = super::records::Live::of_front(engine, &self.clock, now, loads, None)
             .judged_by(
                 super::view::Role::Single,
@@ -2371,7 +2378,7 @@ impl Loaded<'_, '_> {
         facts.now_micros = live.now_micros();
         let workers = members.workers();
         super::records::pick_drawn_ruled(
-            engine, records, profile, workers, &live, facts, refused, takes,
+            engine, records, profile, workers, &live, facts, overload, takes,
         )
     }
 

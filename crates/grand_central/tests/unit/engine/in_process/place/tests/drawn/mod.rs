@@ -768,7 +768,7 @@ fn a_report_only_veto_counter_tracks_membership_leave_and_sweep() {
     assert!(
         matches!(
             loaded.drawn_verdicts(&facts, own_b, None, Instant::now()),
-            DrawnVerdicts::None
+            DrawnVerdicts::AllClear
         ),
         "retiring the overloaded worker restores the zero-veto fast path"
     );
@@ -902,8 +902,28 @@ fn a_passed_request_under_report_only_drawn_skips_local_verdicts() {
 fn a_report_only_load_limit_reading_request_tokens_stays_off_drawn_fast_path() {
     use crate::document::spec::Admission;
 
-    let mut document = stock();
-    let admission: Admission = serde_json::from_value(serde_json::json!({
+    let mut base = report_only_spec(true);
+    let queued_only: Admission = serde_json::from_value(serde_json::json!({
+        "load_limits": {
+            "single": [{
+                "limit": 100,
+                "metrics": [{ "name": "load.queued" }]
+            }]
+        }
+    }))
+    .expect("valid admission");
+    base.admissions.clear();
+    base.admissions.insert("req".to_owned(), queued_only);
+    base.bindings[0].admission = Some("req".to_owned());
+    let base_engine = hosted(engine_of(&base));
+    assert_eq!(
+        first_under(base_engine),
+        SingleFirst::Drawn,
+        "draw-eligible preset with load.queued and overload shedding stays on Drawn"
+    );
+
+    let mut with_req = base;
+    let with_tokens: Admission = serde_json::from_value(serde_json::json!({
         "load_limits": {
             "single": [{
                 "limit": 100,
@@ -915,24 +935,12 @@ fn a_report_only_load_limit_reading_request_tokens_stays_off_drawn_fast_path() {
         }
     }))
     .expect("valid admission");
-    document.admissions.insert("req".to_owned(), admission);
-    document.bindings[0].admission = Some("req".to_owned());
-    document
-        .profiles
-        .get_mut("power_of_two")
-        .expect("preset profile")
-        .filter = vec![
-        "healthy".into(),
-        serde_json::from_value(
-            serde_json::json!({ "has-capacity": { "refuse_when_all_overloaded": true } }),
-        )
-        .expect("filter"),
-    ];
-    let engine = hosted(engine_of(&document));
+    with_req.admissions.insert("req".to_owned(), with_tokens);
+    let engine = hosted(engine_of(&with_req));
     assert_ne!(
         first_under(engine),
         SingleFirst::Drawn,
-        "request-reading load limits must evaluate RequestVerdicts"
+        "adding only request.prompt_tokens moves off Drawn"
     );
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
@@ -972,6 +980,333 @@ fn a_report_only_load_limit_reading_request_tokens_stays_off_drawn_fast_path() {
             ..
         })
     ));
+}
+
+#[test]
+fn a_ruled_report_only_draw_clears_worker_overload_when_no_worker_is_vetoed() {
+    for hear_no_report in [false, true] {
+        let engine = hosted(engine_of(&report_only_spec(false)));
+        assert_eq!(first_under(engine), SingleFirst::Drawn);
+        let list = pool(16);
+        list[0].set_overloaded(true);
+        let members = PublishedList::new(Arc::clone(&list));
+        let _ = engine
+            .place(&stated(&members, Prompt::NONE))
+            .expect("joins admission");
+        if hear_no_report {
+            engine
+                .standing_spec()
+                .engine()
+                .admitted()
+                .expect("admitted")
+                .hear_no_report();
+        } else {
+            let reports: HashMap<_, _> = (0..16)
+                .map(|i| (list[i].url().to_owned(), one_rank_load(0, 0.2, 1_000.0)))
+                .collect();
+            engine.reported(&snapshot_of(&reports), Instant::now());
+        }
+
+        let loaded = engine.loaded();
+        let spec = &loaded.document.spec;
+        let own = loaded.members_of(members.lent());
+        let (profile, _) = own.alone(spec, MODEL).expect("list profile");
+        let request = stated(&members, Prompt::NONE);
+        let call = Call::default();
+        let made = Made::asked(loaded, &request, &call);
+        let plain = made.plain().expect("plain request");
+        let admits = |_: &dyn Worker| true;
+        for seed in 0..128u64 {
+            let now = Instant::now();
+            let mut facts = made.bare(plain, seed).facts;
+            let drawn = loaded
+                .place_drawn_ruled(own, profile, &mut facts, now, false, &admits)
+                .expect("ruled draw succeeds");
+            let mut whole = None;
+            loaded.decide_bare_at(&made, plain, own, seed, now, &mut whole);
+            let (bare, _) = whole.expect("ordinary decision");
+            let ordinary = *picked(&bare.decision)
+                .expect("ordinary pick")
+                .targets
+                .first()
+                .expect("ordinary target");
+            assert_eq!(
+                drawn, ordinary,
+                "hear_no_report={hear_no_report} seed={seed}"
+            );
+            if seed == 38 {
+                if hear_no_report {
+                    assert_ne!(drawn.position, 0, "hear_no_report retains worker overload");
+                } else {
+                    assert_eq!(
+                        drawn.position, 0,
+                        "all-clear report-only verdict overrides worker overload"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unadmitted_single_draw_does_not_disable_prefill_load_limits_on_the_same_list() {
+    for with_single_admission in [false, true] {
+        let mut admissions = serde_json::json!({
+            "pd_lim": {
+                "load_limits": {
+                    "prefill": [{ "limit": 5, "metrics": [{ "name": "load.queued" }] }]
+                }
+            }
+        });
+        let single_binding = if with_single_admission {
+            admissions.as_object_mut().expect("object").insert(
+                "single_lim".to_owned(),
+                serde_json::json!({
+                    "load_limits": {
+                        "single": [{ "limit": 100, "metrics": [{ "name": "load.queued" }] }]
+                    }
+                }),
+            );
+            serde_json::json!({
+                "match": { "model": MODEL },
+                "profile": "power_of_two",
+                "admission": "single_lim"
+            })
+        } else {
+            serde_json::json!({
+                "match": { "model": MODEL },
+                "profile": "power_of_two"
+            })
+        };
+        let doc: PolicySpec = serde_json::from_value(serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "power_of_two": {
+                    "filter": ["healthy", "not-overloaded"],
+                    "score": ["least-load"],
+                    "pick": "power-of-two"
+                },
+                "p": {
+                    "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                    "pick": "round-robin"
+                },
+                "d": {
+                    "filter": ["healthy", "not-overloaded"],
+                    "pick": "round-robin"
+                }
+            },
+            "admissions": admissions,
+            "bindings": [
+                {
+                    "match": { "model": MODEL },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "p", "decode": "d" },
+                    "admission": "pd_lim"
+                },
+                single_binding
+            ]
+        }))
+        .expect("valid dual-binding spec");
+        let engine = hosted(engine_of(&doc));
+        assert_eq!(first_under(engine), SingleFirst::Drawn);
+
+        let prefills = pool(4);
+        let shared = PublishedList::new(Arc::clone(&prefills));
+        let decodes = PublishedList::new([ready_worker("http://decode-0:8000", MODEL)].into());
+        let classes = PartnerClasses::number(1, [&[0_u32, 1, 2, 3][..], &[0][..]]);
+
+        assert!(
+            engine.place(&stated(&shared, Prompt::NONE)).is_ok(),
+            "with_single_admission={with_single_admission}: single draw places first"
+        );
+        let reports: HashMap<_, _> = (0..4)
+            .map(|i| {
+                (
+                    prefills[i].url().to_owned(),
+                    one_rank_load_reqs_only(10, 0.2, 1_000.0),
+                )
+            })
+            .collect();
+        engine.reported(&snapshot_of(&reports), Instant::now());
+
+        assert!(
+            engine.place(&stated(&shared, Prompt::NONE)).is_ok(),
+            "with_single_admission={with_single_admission}: single stays under its own limit"
+        );
+        let pair = PairLists {
+            decode: decodes.lent(),
+            ..pair_of(&shared, &classes)
+        };
+        let err = engine
+            .place(&PlaceRequest::of(MODEL, WorkerLists::Pair(pair)))
+            .expect_err("prefill load limit must shed pair on shared list");
+        assert!(
+            matches!(
+                err,
+                Unplaced::Shed {
+                    reason: ShedReason::Saturated,
+                    ..
+                }
+            ),
+            "with_single_admission={with_single_admission}: unexpected err {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_targeted_restate_after_readiness_panic_syncs_report_refused_bitmap() {
+    use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+    use smg_worker::test_support::{panicking_reads, PANIC_ROUTING_STATE};
+
+    use crate::engine::{decision::Target, in_process::admitted::DrawnVerdicts};
+
+    let engine = hosted(engine_of(&report_only_spec(false)));
+    assert_eq!(first_under(engine), SingleFirst::Drawn);
+    let mask = Arc::new(AtomicU8::new(0));
+    let mut workers: Vec<Arc<dyn Worker>> = pool(4).to_vec();
+    workers[0] = panicking_reads(Arc::clone(&workers[0]), Arc::clone(&mask));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from(workers);
+    let bad = worker_id(list[0].as_ref());
+    let members = PublishedList::new(Arc::clone(&list));
+    let _ = engine
+        .place(&stated(&members, Prompt::NONE))
+        .expect("joins admission");
+
+    let mut feed_channel = None;
+    let feed = TestFeed::attached_to(|loads| feed_channel = loads);
+    let channel = feed_channel.expect("channel");
+    let ok_reports: HashMap<_, _> = (0..4)
+        .map(|i| (list[i].url().to_owned(), one_rank_load(0, 0.2, 1_000.0)))
+        .collect();
+    feed.publish(&ok_reports);
+    engine.reported(&Arc::clone(&channel.borrow()), Instant::now());
+
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    let faults_before = engine.held.upkeep.load(atomic::Ordering::Relaxed);
+    let over_reports: HashMap<_, _> = (0..4)
+        .map(|i| {
+            let kv = if i == 0 { 0.95 } else { 0.2 };
+            (list[i].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+        })
+        .collect();
+    feed.publish(&over_reports);
+    engine.reported(&Arc::clone(&channel.borrow()), Instant::now());
+    assert!(
+        engine.held.upkeep.load(atomic::Ordering::Relaxed) > faults_before,
+        "readiness panic must trigger during report publication"
+    );
+    mask.store(0, SeqCst);
+
+    let loaded = engine.loaded();
+    let admitted = loaded.document.spec.engine().admitted().expect("admitted");
+    let target = Target {
+        id: bad,
+        dp_rank: 0,
+        position: 0,
+        ..Target::default()
+    };
+    let _ = admitted.restated_of(&target, &loaded.clock, Instant::now());
+
+    let own = loaded.members_of(members.lent());
+    let facts = RequestFacts {
+        model: MODEL,
+        ..RequestFacts::default()
+    };
+    match loaded.drawn_verdicts(&facts, own, None, Instant::now()) {
+        DrawnVerdicts::Refused(set) => {
+            assert!(
+                set.is_refused(0),
+                "targeted restate must sync worker 0 into RefusedSet"
+            );
+        }
+        _ => panic!("expected RefusedSet after targeted restate"),
+    }
+    for _ in 0..64 {
+        let placed = engine
+            .place(&stated(&members, Prompt::NONE))
+            .expect("places healthy worker");
+        assert_ne!(
+            placed.id(),
+            bad,
+            "vetoed worker must not be selected after targeted restate"
+        );
+    }
+}
+
+#[test]
+fn a_non_draw_policy_does_not_register_a_report_refused_bitmap() {
+    use crate::{
+        document::{PolicySettings, RoutingSettings},
+        engine::in_process::admitted::DrawnVerdicts,
+    };
+
+    let settings = RoutingSettings {
+        policy: PolicySettings::of_label("least_load").expect("a policy"),
+        worker_overload_protection: true,
+        worker_overload_waiting_requests: Some(8),
+        worker_overload_token_usage: Some(0.8),
+        ..RoutingSettings::default()
+    };
+    let mut non_draw_doc = settings.policy_document().expect("settings build");
+    non_draw_doc.generation = 1;
+    let non_draw = hosted(engine_of(&non_draw_doc));
+    assert_ne!(first_under(non_draw), SingleFirst::Drawn);
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let _ = non_draw
+        .place(&stated(&members, Prompt::NONE))
+        .expect("non-draw places");
+    let loaded = non_draw.loaded();
+    let own = loaded.members_of(members.lent());
+    let (_, word) = own.load_limits[0].get().expect("single slot initialized");
+    let (_, _, refused) = word.as_ref().expect("load limits word");
+    assert!(
+        refused.is_none(),
+        "non-draw policy must not allocate a report RefusedSet"
+    );
+
+    let drawn_engine = hosted(engine_of(&report_only_spec(false)));
+    assert_eq!(first_under(drawn_engine), SingleFirst::Drawn);
+    let bad = worker_id(list[0].as_ref());
+    let members_a = PublishedList::new(Arc::clone(&list));
+    let _ = drawn_engine
+        .place(&stated(&members_a, Prompt::NONE))
+        .expect("joins list_a");
+    let reports: HashMap<_, _> = (0..4)
+        .map(|i| {
+            let kv = if i == 0 { 0.95 } else { 0.2 };
+            (list[i].url().to_owned(), one_rank_load(0, kv, 1_000.0))
+        })
+        .collect();
+    drawn_engine.reported(&snapshot_of(&reports), Instant::now());
+
+    let members_b = PublishedList::new(Arc::clone(&list));
+    let _ = drawn_engine
+        .place(&stated(&members_b, Prompt::NONE))
+        .expect("joins list_b under existing veto");
+    let drawn_loaded = drawn_engine.loaded();
+    let own_b = drawn_loaded.members_of(members_b.lent());
+    let facts = RequestFacts {
+        model: MODEL,
+        ..RequestFacts::default()
+    };
+    match drawn_loaded.drawn_verdicts(&facts, own_b, None, Instant::now()) {
+        DrawnVerdicts::Refused(set) => {
+            assert!(
+                set.is_refused(0),
+                "new draw list joining under existing veto syncs worker 0 into RefusedSet"
+            );
+        }
+        _ => panic!("expected RefusedSet for draw list joining under existing veto"),
+    }
+    for _ in 0..32 {
+        let placed = drawn_engine
+            .place(&stated(&members_b, Prompt::NONE))
+            .expect("places healthy worker");
+        assert_ne!(placed.id(), bad);
+    }
 }
 
 #[derive(Debug)]
