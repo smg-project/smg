@@ -609,17 +609,17 @@ impl Affinity {
         self.flushes.clear();
     }
 
-    pub(super) fn unstated(&self, stated: impl Fn(&str) -> bool) -> Vec<(Box<str>, u64)> {
+    pub(super) fn unstated(&self) -> FxHashMap<Box<str>, u64> {
         let mut records = self.records.lock();
         let unstated = records.iter_mut().filter_map(|(model, record)| {
             let record = Arc::get_mut(record)?;
             record.predictor.get_mut().held().next()?;
-            (!stated(model)).then(|| (model.clone(), *record.taken.get_mut()))
+            Some((model.clone(), *record.taken.get_mut()))
         });
         unstated.collect()
     }
 
-    pub(super) fn let_go(&self, unstated: &[(Box<str>, u64)]) {
+    pub(super) fn let_go(&self, unstated: &FxHashMap<Box<str>, u64>) {
         let mut records = self.records.lock();
         let left: Vec<_> = unstated
             .iter()

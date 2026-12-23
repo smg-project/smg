@@ -385,6 +385,7 @@ mod tests {
                 source_fps: 30.0,
                 frame_indices: vec![0, 8, 17, 26, 35, 44, 53, 62],
             }),
+            ..MediaItemInfo::default()
         }];
         let group = |second: &str| -> Vec<TokenId> {
             [BEGIN_ID, IMAGE_ID, IMAGE_ID, END_ID]

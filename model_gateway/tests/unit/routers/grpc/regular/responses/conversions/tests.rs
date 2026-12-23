@@ -1,6 +1,7 @@
 use openai_protocol::{
     chat::ChatCompletionMessage,
     common::{StreamOptions, StringOrArray},
+    profile::ProviderProfile,
     responses::ReasoningEffort,
 };
 
@@ -15,6 +16,17 @@ use crate::{
 mod invalid_tool_index;
 mod logprobs;
 
+fn profile_of(req: &ResponsesRequest) -> ResponsesProfile {
+    ResponsesProfile {
+        provider: ProviderProfile::for_model(&req.model),
+        prompt_effort: None,
+    }
+}
+
+fn responses_to_chat(req: &ResponsesRequest) -> Result<ChatCompletionRequest, ConversionError> {
+    super::responses_to_chat(req, profile_of(req))
+}
+
 fn identity_indices(req: &ResponsesRequest) -> Vec<Option<usize>> {
     match &req.input {
         ResponseInput::Items(items) => (0..items.len()).map(Some).collect(),
@@ -27,7 +39,8 @@ fn responses_to_chat_with_tools(
     mcp_chat_tools: Option<&[Tool]>,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let indices = identity_indices(req);
-    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices).map(|(request, _)| request)
+    responses_to_chat_with_tools_mapped(req, mcp_chat_tools, &indices, profile_of(req))
+        .map(|(request, _)| request)
 }
 
 fn responses_to_chat_in_tool_loop(
@@ -36,7 +49,7 @@ fn responses_to_chat_in_tool_loop(
     folded: &mut FoldedInput,
 ) -> Result<ChatCompletionRequest, ConversionError> {
     let indices = identity_indices(req);
-    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices)
+    responses_to_chat_in_tool_loop_mapped(req, mcp_chat_tools, folded, &indices, profile_of(req))
         .map(|(request, _)| request)
 }
 
@@ -925,9 +938,14 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
     }
     let mut folded = FoldedInput::default();
     let idx_0 = identity_indices(&turn_0);
-    let (sent_0, indices_0) =
-        responses_to_chat_in_tool_loop_mapped(&turn_0, &[], &mut folded, &idx_0)
-            .expect("turn 0 converts");
+    let (sent_0, indices_0) = responses_to_chat_in_tool_loop_mapped(
+        &turn_0,
+        &[],
+        &mut folded,
+        &idx_0,
+        profile_of(&turn_0),
+    )
+    .expect("turn 0 converts");
     assert_eq!(indices_0, vec![Some(0), Some(1), Some(2)]);
     folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
     let incremental =
@@ -2440,8 +2458,14 @@ fn a_text_tool_loop_whose_requests_come_back_folds_the_new_items_alone() {
         let mut sent = None;
         let bytes = bytes_allocated_during(|| {
             sent = Some(
-                responses_to_chat_in_tool_loop_mapped(request, &[], &mut folded, &item_indices)
-                    .expect("the loop's turn"),
+                responses_to_chat_in_tool_loop_mapped(
+                    request,
+                    &[],
+                    &mut folded,
+                    &item_indices,
+                    profile_of(request),
+                )
+                .expect("the loop's turn"),
             );
         });
         let (sent, indices) = sent.expect("a request");

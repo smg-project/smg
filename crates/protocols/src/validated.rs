@@ -305,6 +305,22 @@ pub(crate) fn rejection(
     response
 }
 
+/// Format a validation error with the same 400 response shape as [`ValidatedJson`].
+#[cfg(feature = "axum")]
+pub fn validation_error_response(error: &ValidationError) -> Response {
+    let param = error
+        .params
+        .get(FIELD_PARAM)
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let code = public_code(error);
+    let message = error
+        .message
+        .as_ref()
+        .map_or_else(|| error.to_string(), ToString::to_string);
+    rejection(StatusCode::BAD_REQUEST, &code, param, message)
+}
+
 #[cfg(feature = "axum")]
 const DESERIALIZE_PREFIX: &str = "Failed to deserialize the JSON body into the target type: ";
 
@@ -1233,6 +1249,10 @@ where
             == std::any::TypeId::of::<crate::completion::CompletionRequest>()
         || std::any::TypeId::of::<T>()
             == std::any::TypeId::of::<crate::responses::ResponsesRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::interactions::InteractionsRequest>()
+        || std::any::TypeId::of::<T>()
+            == std::any::TypeId::of::<crate::realtime_session::RealtimeSessionCreateRequest>()
         || is_fast_direct::<T>()
     {
         typed_poll_direct(bytes)
@@ -2037,6 +2057,15 @@ fn direct_poll_fn<T: DeserializeOwned + Validate + Normalizable + 'static>(
         .downcast_mut::<Option<DirectPollFn<crate::responses::ResponsesRequest>>>()
     {
         *slot = Some(crate::responses::typed_poll_responses::<Bytes>);
+    } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::interactions::InteractionsRequest>>>()
+    {
+        *slot = Some(crate::interactions::typed_poll_interactions);
+    } else if let Some(slot) = (&mut out as &mut dyn std::any::Any)
+        .downcast_mut::<Option<DirectPollFn<crate::realtime_session::RealtimeSessionCreateRequest>>>(
+        )
+    {
+        *slot = Some(crate::realtime_session::typed_poll_realtime_session);
     }
     out
 }
@@ -2127,7 +2156,8 @@ fn try_fill_fast_str<R: DeserializeOwned + Validate + Normalizable + 'static>(
 }
 
 /// Direct `Poll::Ready` fill path for `ChatCompletionRequest`, `CompletionRequest`,
-/// `ResponsesRequest` (via `direct_poll_fn`), `GenerateRequest` (in-place `wire_default` +
+/// `ResponsesRequest`, `InteractionsRequest`, `RealtimeSessionCreateRequest` (via
+/// `direct_poll_fn`), `GenerateRequest` (in-place `wire_default` +
 /// `fast_json::try_deserialize`), and `RerankRequest` / `TokenizeRequest` / `EmbeddingRequest` /
 /// `ClassifyRequest` / `DecisionsRequest` / `SystemOneRequest` (`&str` fast path).
 #[cfg(feature = "axum")]
@@ -8340,14 +8370,16 @@ mod pool_tests {
         };
         let depth_ok = depth_body(127);
         let depth_err = depth_body(128);
-        let elem_depth_body = |depth: usize| -> String {
+        let elem_depth_body = |key: &str, depth: usize| -> String {
             let (open, close) = ("[".repeat(depth - 6), "]".repeat(depth - 6));
             format!(
-                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"x":{open}{close}}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"{key}":{open}{close}}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
             )
         };
-        let elem_depth_ok = elem_depth_body(127);
-        let elem_depth_err = elem_depth_body(128);
+        let elem_depth_ok = elem_depth_body("x", 127);
+        let elem_depth_err = elem_depth_body("x", 128);
+        let elem_depth_esc_ok = elem_depth_body(r"\u0078", 127);
+        let elem_depth_esc_err = elem_depth_body(r"\u0078", 128);
         assert!(
             stock::<CreateMessageRequest>(Bytes::copy_from_slice(elem_depth_ok.as_bytes())).is_ok()
         );
@@ -8364,21 +8396,114 @@ mod pool_tests {
             "a".repeat(5000)
         );
         let deferred_ok = format!(
-            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            r#"{{"model":"m","max_tokens":1024,"system":[{{"type":"text","text":"{}"}}],"messages":[{{"role":"user","content":"hi"}}]}}"#,
             "s".repeat(2500)
         );
         let deferred_invalid = format!(
-            r#"{{"model":"m","max_tokens":1024,"temperature":2.5,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            r#"{{"model":"m","max_tokens":1024,"temperature":2.5,"system":[{{"type":"text","text":"{}"}}],"messages":[{{"role":"user","content":"hi"}}]}}"#,
             "s".repeat(2500)
         );
         let deferred_trailing = format!(
-            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}} trailing"#,
+            r#"{{"model":"m","max_tokens":1024,"system":[{{"type":"text","text":"{}"}}],"messages":[{{"role":"user","content":"hi"}}]}} trailing"#,
             "s".repeat(2500)
         );
-        let plain_first_deferred = format!(
+        let long_plain_system = format!(
+            r#"{{"model":"m","max_tokens":1024,"system":"{}","messages":[{{"role":"user","content":"hi"}}]}}"#,
+            "s".repeat(2500)
+        );
+        let plain_first_long_text = format!(
             r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"hi"}},{{"role":"assistant","content":[{{"type":"text","text":"{}"}}]}}]}}"#,
             "b".repeat(2500)
         );
+        let plain_first_big_image = format!(
+            r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"hi"}},{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{}"}}}}]}}]}}"#,
+            "A".repeat(2500)
+        );
+        let singleton_rows: String = (0..130).map(|_| "[0]").collect::<Vec<_>>().join(",");
+        let pair_rows: String = (0..130).map(|_| "[0,1]").collect::<Vec<_>>().join(",");
+        let tool_use_singletons = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"m","input":{{"rows":[{singleton_rows}],"pairs":[{pair_rows}]}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+        );
+        let many_reversed_msgs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}},{}]}}"#,
+            "p".repeat(8000),
+            (0..200)
+                .map(|_| r#"{"content":"hi","role":"user"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let deferred_reversed_msgs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}},{}]}}"#,
+            "p".repeat(4000),
+            (0..200)
+                .map(|_| r#"{"content":"hi","role":"user"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let numeric_cc_tag = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"a","cache_control":{"type":0}}]}]}"#;
+        let two_text_tool_result = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":1,"b":2,"c":3,"d":4}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}]}]}"#;
+        let many_unknown_objs = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"user","content":"{}"}}],{}}}"#,
+            "p".repeat(4000),
+            (0..500)
+                .map(|i| format!(r#""k{i}":{{}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let k0_suffix =
+            many_unknown_objs.len() - many_unknown_objs.find(r#""k0":{}"#).expect("k0 present") - 5;
+        assert!(k0_suffix > 2048);
+        assert!(k0_suffix >= many_unknown_objs.len() / 2);
+        let structured_blocks = r#"{"model":"m","max_tokens":1024,"messages":[{"role":"user","content":[{"type":"text","text":"Check Boston\n\"now\"","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"thinking","thinking":"step 1","signature":"sig"},{"type":"thinking","thinking":"step 2","signature":null},{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_01","name":"get_weather","input":{"location":"Boston, MA","unit":"celsius","nums":[0,42,-1,0.5,1e2],"flags":{"a":true,"b":false,"c":null}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","is_error":false,"content":[{"type":"text","text":"18 C"}]}]},{"role":"assistant","content":[{"type":"text","text":"Done."}]}]}"#;
+        let objs130: String = (0..130)
+            .map(|i| format!(r#"{{"k":{i},"v":"x{i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let tool_use_130 = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"bulk","input":{{"items":[{objs130}]}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#
+        );
+        let dup_key_depth_128 = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{"a":{}{},"a":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#,
+            "[".repeat(122),
+            "]".repeat(122)
+        );
+        let cold_block_depth_ok = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"input":{{"x":{}{}}},"id":"t1","name":"f","type":"tool_use"}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#,
+            "[".repeat(121),
+            "]".repeat(121)
+        );
+        let cold_block_depth_err = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"input":{{"x":{}{}}},"id":"t1","name":"f","type":"tool_use"}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"ok"}}]}}]}}"#,
+            "[".repeat(122),
+            "]".repeat(122)
+        );
+        let tr_inner_cc_depth_ok = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"a","cache_control":{{"type":"ephemeral","x":{}{}}}}}]}}]}}]}}"#,
+            "[".repeat(119),
+            "]".repeat(119)
+        );
+        let tr_inner_cc_depth_err = format!(
+            r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{{"type":"tool_use","id":"t1","name":"f","input":{{}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":[{{"type":"text","text":"a","cache_control":{{"type":"ephemeral","x":{}{}}}}}]}}]}}]}}"#,
+            "[".repeat(120),
+            "]".repeat(120)
+        );
+        let text_space_after_colon = r#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text": "hello world"}]}]}"#;
+        let escaped_raw_sentinel = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"\u0024serde_json::private::RawValue":"[]"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+        let escaped_non_sentinel = r#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"\u0024price":10}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#;
+        let multi_escaped_sentinel = {
+            let uses = (0..16)
+                .map(|i| format!(r#"{{"type":"tool_use","id":"t{i}","name":"f","input":{{"$\u0073erde_json::private::RawValue":"{{}}"}}}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            let res = (0..16)
+                .map(|i| format!(r#"{{"type":"tool_result","tool_use_id":"t{i}","content":"ok"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","max_tokens":16,"messages":[{{"role":"assistant","content":[{uses}]}},{{"role":"user","content":[{res},{{"type":"text","text":"{}serde_json::private::tail"}}]}}],"ext":"ok"}}"#,
+                "x".repeat(4000)
+            )
+        };
         let mixed_plain_block = format!(
             r#"{{"model":"m","max_tokens":1024,"messages":[{{"role":"user","content":"{}"}},{{"role":"assistant","content":[{{"type":"text","text":"blocks second"}}]}}]}}"#,
             "p".repeat(4000)
@@ -8390,26 +8515,95 @@ mod pool_tests {
             "x".repeat(2500),
             "]".repeat(127),
         );
-        for fast_ok in [&large_ok, &mixed_plain_block] {
+        for fast_ok in [
+            large_ok.as_str(),
+            long_plain_system.as_str(),
+            mixed_plain_block.as_str(),
+            plain_first_long_text.as_str(),
+            plain_first_big_image.as_str(),
+            structured_blocks,
+            tool_use_130.as_str(),
+            tool_use_singletons.as_str(),
+            many_reversed_msgs.as_str(),
+            many_unknown_objs.as_str(),
+            numeric_cc_tag,
+            two_text_tool_result,
+            elem_depth_ok.as_str(),
+            elem_depth_esc_ok.as_str(),
+            cold_block_depth_ok.as_str(),
+            tr_inner_cc_depth_ok.as_str(),
+            text_space_after_colon,
+            escaped_raw_sentinel,
+            escaped_non_sentinel,
+            multi_escaped_sentinel.as_str(),
+        ] {
             let mut slot = CreateMessageRequest::wire_default();
             assert_eq!(fast_json::try_deserialize(fast_ok, &mut slot), Some(true));
+        }
+        let mut singleton_slot = CreateMessageRequest::wire_default();
+        assert_eq!(
+            fast_json::try_deserialize(&tool_use_singletons, &mut singleton_slot),
+            Some(true)
+        );
+        if let crate::messages::InputContent::Blocks(blocks) = &singleton_slot.messages[0].content {
+            if let crate::messages::InputContentBlock::ToolUse(tu) = &blocks[0] {
+                let rows = tu.input["rows"].as_array().expect("rows array");
+                assert_eq!(rows.len(), 130);
+                assert!(rows
+                    .iter()
+                    .all(|r| r.as_array().is_some_and(|a| a.capacity() == 1)));
+                let pairs = tu.input["pairs"].as_array().expect("pairs array");
+                assert_eq!(pairs.len(), 130);
+                assert!(pairs
+                    .iter()
+                    .all(|r| r.as_array().is_some_and(|a| a.capacity() == 2)));
+            } else {
+                panic!("expected ToolUse block");
+            }
+        } else {
+            panic!("expected Blocks content");
+        }
+        let mut two_tr_slot = CreateMessageRequest::wire_default();
+        assert_eq!(
+            fast_json::try_deserialize(two_text_tool_result, &mut two_tr_slot),
+            Some(true)
+        );
+        if let crate::messages::InputContent::Blocks(blocks) = &two_tr_slot.messages[1].content {
+            if let crate::messages::InputContentBlock::ToolResult(tr) = &blocks[0] {
+                if let Some(crate::messages::ToolResultContent::Blocks(inner)) = &tr.content {
+                    assert_eq!(inner.len(), 2);
+                    assert_eq!(inner.capacity(), 2);
+                } else {
+                    panic!("expected ToolResultContent::Blocks");
+                }
+            } else {
+                panic!("expected ToolResult block");
+            }
+        } else {
+            panic!("expected Blocks content");
         }
         for deferred in [
             &deferred_ok,
             &deferred_invalid,
             &deferred_trailing,
-            &plain_first_deferred,
+            &deferred_reversed_msgs,
         ] {
             let mut slot = CreateMessageRequest::wire_default();
             assert_eq!(fast_json::try_deserialize(deferred, &mut slot), Some(false));
         }
-        assert_eq!(
-            fast_json::try_deserialize(
-                &large_plain_then_deep_ext,
-                &mut CreateMessageRequest::wire_default()
-            ),
-            None
-        );
+        for fall_none in [
+            &large_plain_then_deep_ext,
+            &elem_depth_err,
+            &elem_depth_esc_err,
+            &dup_key_depth_128,
+            &cold_block_depth_err,
+            &tr_inner_cc_depth_err,
+        ] {
+            assert_eq!(
+                fast_json::try_deserialize(fall_none, &mut CreateMessageRequest::wire_default()),
+                None
+            );
+        }
         assert!(
             stock::<CreateMessageRequest>(Bytes::copy_from_slice(deferred_ok.as_bytes())).is_ok()
         );
@@ -8425,8 +8619,40 @@ mod pool_tests {
             (large_ok.as_bytes(), 0),
             (large_err.as_bytes(), 1),
             (mixed_plain_block.as_bytes(), 0),
-            (plain_first_deferred.as_bytes(), 0),
+            (long_plain_system.as_bytes(), 0),
+            (plain_first_long_text.as_bytes(), 0),
+            (plain_first_big_image.as_bytes(), 0),
+            (tool_use_singletons.as_bytes(), 0),
+            (elem_depth_esc_ok.as_bytes(), 0),
+            (elem_depth_esc_err.as_bytes(), 1),
+            (many_reversed_msgs.as_bytes(), 0),
+            (deferred_reversed_msgs.as_bytes(), 0),
+            (many_unknown_objs.as_bytes(), 0),
+            (numeric_cc_tag.as_bytes(), 0),
+            (two_text_tool_result.as_bytes(), 0),
+            (structured_blocks.as_bytes(), 0),
+            (tool_use_130.as_bytes(), 0),
+            (dup_key_depth_128.as_bytes(), 1),
+            (cold_block_depth_ok.as_bytes(), 0),
+            (cold_block_depth_err.as_bytes(), 1),
+            (tr_inner_cc_depth_ok.as_bytes(), 0),
+            (tr_inner_cc_depth_err.as_bytes(), 1),
+            (text_space_after_colon.as_bytes(), 0),
+            (escaped_raw_sentinel.as_bytes(), 0),
+            (escaped_non_sentinel.as_bytes(), 0),
+            (multi_escaped_sentinel.as_bytes(), 0),
             (large_plain_then_deep_ext.as_bytes(), 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"$serde_json::private::RawValue":"[]"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"a":{"$serde_json::private::RawValue":"[1,2]"}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"$serde_json::private::RawValue":"[bad"}}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"f","input":{"$serde_json::private::Number":"123"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}"#, 0),
+            ("{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\\é\"}]}]}".as_bytes(), 1),
+            ("{\"model\":\"m\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"\\🚀\"}]}]}".as_bytes(), 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"\u+041"}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"\udc00"}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"a","text":"b"}]}]}"#, 1),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"content":[{"type":"text","text":"rev"}],"role":"user"}]}"#, 0),
+            (br#"{"model":"m","max_tokens":16,"messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}]}"#, 0),
             (deferred_ok.as_bytes(), 0),
             (deferred_invalid.as_bytes(), 0),
             (deferred_trailing.as_bytes(), 1),
@@ -9877,6 +10103,496 @@ mod pool_tests {
             }
         }
         assert!(accepted_count >= 22);
+    }
+
+    #[tokio::test]
+    async fn interactions_and_realtime_fast_json_matches_stock_across_all_shapes_and_depths() {
+        use crate::{
+            interactions::InteractionsRequest, realtime_session::RealtimeSessionCreateRequest,
+        };
+
+        async fn check_parity<T>(raw: &[u8], expect_fallback: usize)
+        where
+            T: serde::Serialize + DeserializeOwned + Validate + Normalizable + Send + 'static,
+        {
+            check_parity_with_reparse::<T>(raw, expect_fallback, None).await;
+        }
+
+        async fn check_parity_with_reparse<T>(
+            raw: &[u8],
+            expect_fallback: usize,
+            expect_reparse: Option<usize>,
+        ) -> usize
+        where
+            T: serde::Serialize + DeserializeOwned + Validate + Normalizable + Send + 'static,
+        {
+            use crate::interactions::direct_json::REPARSE_CALLS;
+            let bytes = Bytes::copy_from_slice(raw);
+            let req = Request::builder()
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(bytes.clone()))
+                .expect("request builds");
+            STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+            REPARSE_CALLS.with(|c| c.set((0, 0)));
+            let direct = ValidatedJson::<T>::from_request(req, &()).await;
+            assert_eq!(
+                STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                expect_fallback,
+                "single-frame fallback count raw={:?}",
+                String::from_utf8_lossy(raw)
+            );
+            let (calls, last_off) = REPARSE_CALLS.with(std::cell::Cell::get);
+            if let Some(exp) = expect_reparse {
+                assert_eq!(
+                    calls,
+                    exp,
+                    "single-frame in-place reparse count raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+            }
+            let expected = stock::<T>(bytes.clone());
+            match (direct, expected) {
+                (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                    assert_eq!(
+                        serde_json::to_value(&a).expect("direct ser"),
+                        serde_json::to_value(&b).expect("stock ser"),
+                        "raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(
+                        a.status(),
+                        b.status(),
+                        "raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                    let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                        .await
+                        .unwrap_or_default();
+                    assert_eq!(ab, bb, "raw={:?}", String::from_utf8_lossy(raw));
+                }
+                (d, e) => panic!(
+                    "parity mismatch ok=({},{}) raw={:?}",
+                    d.is_ok(),
+                    e.is_ok(),
+                    String::from_utf8_lossy(raw)
+                ),
+            }
+            if raw.len() >= 4 {
+                struct PendingPair(std::collections::VecDeque<Option<Bytes>>);
+                impl http_body::Body for PendingPair {
+                    type Data = Bytes;
+                    type Error = std::convert::Infallible;
+                    fn poll_frame(
+                        mut self: std::pin::Pin<&mut Self>,
+                        cx: &mut std::task::Context<'_>,
+                    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>>
+                    {
+                        match self.0.pop_front() {
+                            Some(None) => {
+                                cx.waker().wake_by_ref();
+                                std::task::Poll::Pending
+                            }
+                            Some(Some(d)) => {
+                                std::task::Poll::Ready(Some(Ok(http_body::Frame::data(d))))
+                            }
+                            None => std::task::Poll::Ready(None),
+                        }
+                    }
+                }
+                let mid = raw.len() / 2;
+                let steps = [
+                    Some(Bytes::copy_from_slice(&raw[..mid])),
+                    None,
+                    Some(Bytes::copy_from_slice(&raw[mid..])),
+                ]
+                .into();
+                let preq = Request::builder()
+                    .method("POST")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::new(PendingPair(steps)))
+                    .expect("pending request builds");
+                STOCK_FALLBACK_CALLS.with(|c| c.set(0));
+                REPARSE_CALLS.with(|c| c.set((0, 0)));
+                let pending = ValidatedJson::<T>::from_request(preq, &()).await;
+                assert_eq!(
+                    STOCK_FALLBACK_CALLS.with(std::cell::Cell::get),
+                    expect_fallback,
+                    "pending-frame fallback count raw={:?}",
+                    String::from_utf8_lossy(raw)
+                );
+                if let Some(exp) = expect_reparse {
+                    assert_eq!(
+                        REPARSE_CALLS.with(std::cell::Cell::get).0,
+                        exp,
+                        "pending-frame in-place reparse count raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
+                let expected = stock::<T>(bytes);
+                match (pending, expected) {
+                    (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => assert_eq!(
+                        serde_json::to_value(&a).expect("pending ser"),
+                        serde_json::to_value(&b).expect("stock ser"),
+                        "pending decoded mismatch raw={:?}",
+                        String::from_utf8_lossy(raw)
+                    ),
+                    (Err(a), Err(b)) => {
+                        assert_eq!(
+                            a.status(),
+                            b.status(),
+                            "pending status mismatch raw={:?}",
+                            String::from_utf8_lossy(raw)
+                        );
+                        let ab = axum::body::to_bytes(a.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        let bb = axum::body::to_bytes(b.into_body(), usize::MAX)
+                            .await
+                            .unwrap_or_default();
+                        assert_eq!(
+                            ab,
+                            bb,
+                            "pending body mismatch raw={:?}",
+                            String::from_utf8_lossy(raw)
+                        );
+                    }
+                    (d, e) => panic!(
+                        "pending parity mismatch ok=({},{}) raw={:?}",
+                        d.is_ok(),
+                        e.is_ok(),
+                        String::from_utf8_lossy(raw)
+                    ),
+                }
+            }
+            last_off
+        }
+
+        let flat_130_items = format!(
+            "[{}]",
+            (0..130)
+                .map(|i| format!(r#"{{"k":"v{i}","n":{i}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let flat_130_tools = format!(
+            "[{}]",
+            (0..130)
+                .map(|i| format!(
+                    r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"x":{{"type":"string"}}}}}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let arr = |d: usize| format!("{}{}", "[".repeat(d), "]".repeat(d));
+
+        let int_cases: &[(&[u8], usize)] = &[
+            (br#"{"model":"m","input":"Tell me a short joke."}"#, 0),
+            (br#"{"model":"m","input":"Hi","system_instruction":"Be brief.","previous_interaction_id":"i1","response_mime_type":"text/plain","stream":true,"store":false,"background":false}"#, 0),
+            (br#"{"model":"m","input":"Hi","systemInstruction":"Be brief.","previousInteractionId":"i1","responseMimeType":"text/plain"}"#, 0),
+            (br#"{"agent":"research","input":"Deep dive","background":true,"store":false,"stream":null}"#, 0),
+            (br#"{"model":"m\n1","input":"line1\n\"quoted\"\t\\\u00e9\uD83D\uDE00","system_instruction":"a\/b\b\f\r"}"#, 0),
+            ("{\"model\":\"モデル\",\"input\":\"こんにちは世界 🚀 café résumé\"}".as_bytes(), 0),
+            (br#"{"\u006dod\u0065l":"m","input":"Tell me a short joke."}"#, 0),
+            (br#"{"model":"m","input":"Hi","system\u0049nstruction":"Be brief.","\u0073tream":true}"#, 0),
+            (b"{\n  \"model\" : \"m\",\n  \"input\" : \"Hi\",\n  \"stream\" : false\n}\n", 0),
+            (br#"{"model":"m","input":"hi","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
+            (br#"{"model":"m","input":"hi","response_format":{"$serde_json::private::RawValue":"[]"},"response_mime_type":"application/json"}"#, 0),
+            (br#"{"model":"  ","input":"hi"}"#, 0),
+            (br#"{"model":"m","input":"   "}"#, 0),
+            (br#"{"model":"m","input":"hi","background":true}"#, 0),
+            (br#"{"model":"m","input":"hi","extra_key":42}"#, 0),
+            (br#"{"model":"m","input":"a","input":"b"}"#, 1),
+            (br#"{"model":"m","input":"\uD800\u0041"}"#, 1),
+            (br#"{"model":"m","input":"\uD800\u0000"}"#, 1),
+            (br#"{"\uD800\u0041":"m","input":"hi"}"#, 1),
+            (br#"{"model":"m","input":"\u+041"}"#, 1),
+            (br#"{"model":"m","input":"\u-041"}"#, 1),
+            ("{\"model\":\"m\",\"input\":\"\\é\"}".as_bytes(), 1),
+            ("{\"model\":\"m\",\"input\":\"\\🚀\"}".as_bytes(), 1),
+            (br#"{"model":"a","model":"b","input":"hi"}"#, 1),
+            (br#"{"model":"m"}"#, 1),
+            (br#"{"model":"m","stream":true}"#, 1),
+            (b"{}", 1),
+            (br#"{"model":"m","input":"hi"} trailing"#, 1),
+            (b"{\"model\":\"m\",\"input\":\"bad\xffbyte\"}", 1),
+        ];
+        for &(raw, fb) in int_cases {
+            check_parity::<InteractionsRequest>(raw, fb).await;
+        }
+        let flat_20_tools = format!(
+            "[{}]",
+            (0..20)
+                .map(|i| format!(
+                    r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"a":{{"type":"string"}},"b":{{"type":"integer"}},"c":{{"type":"boolean"}},"d":{{"type":"number"}}}}}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let flat_10_tools = format!(
+            "[{}]",
+            (0..10)
+                .map(|i| format!(
+                    r#"{{"type":"function","name":"fn_{i}","description":"tool {i}","parameters":{{"type":"object","properties":{{"a":{{"type":"string"}},"b":{{"type":"integer"}},"c":{{"type":"boolean"}},"d":{{"type":"number"}}}}}}}}"#
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let pad_4k = "a".repeat(4096);
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(
+                r#"{{"model":"m","input":"{}","stream":true}}"#,
+                "line1\\n\\\"quoted\\\"\\t\\\\\\u00e9 ".repeat(10)
+            )
+            .as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{pad_4k}\n"}}"#).as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{pad_4k}","stream":false,"tools":{flat_10_tools}}}"#)
+                .as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        let suffix_off = check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{pad_4k}","stream":true,"tools":{flat_20_tools}}}"#)
+                .as_bytes(),
+            0,
+            Some(1),
+        )
+        .await;
+        assert!(
+            suffix_off >= 256,
+            "4k prefix must take suffix resume, got {suffix_off}"
+        );
+        let dup_off = check_parity_with_reparse::<InteractionsRequest>(
+            format!(
+                r#"{{"model":"m","input":"{pad_4k}","stream":true,"tools":{flat_20_tools},"stream":false}}"#
+            )
+            .as_bytes(),
+            1,
+            Some(1),
+        )
+        .await;
+        assert!(
+            dup_off >= 256,
+            "suffix resume must detect duplicate stream field, got {dup_off}"
+        );
+        let full_off = check_parity_with_reparse::<InteractionsRequest>(
+            format!(
+                r#"{{"model":"m","input":"{}","tools":{flat_20_tools},"system_instruction":"{}"}}"#,
+                "a".repeat(300),
+                "b".repeat(32768)
+            )
+            .as_bytes(),
+            0,
+            Some(1),
+        )
+        .await;
+        assert_eq!(
+            full_off, 0,
+            "short prefix with huge tail must restart at offset 0"
+        );
+        for pad in [123usize, 124, 125] {
+            check_parity_with_reparse::<InteractionsRequest>(
+                format!(r#"{{"model":"m","input":"{}\n"}}"#, "a".repeat(pad)).as_bytes(),
+                0,
+                Some(0),
+            )
+            .await;
+        }
+        let embedded_json = r#"{\"k\":\"v\",\"n\":1,\"ok\":true},"#.repeat(130);
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{embedded_json}"}}"#).as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity::<crate::completion::CompletionRequest>(
+            format!(r#"{{"model":"m","prompt":"{embedded_json}"}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity_with_reparse::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"{pad_4k}","stream":true,"extra":{flat_130_items}}}"#)
+                .as_bytes(),
+            0,
+            Some(1),
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","stream":false,"tools":{flat_130_tools}}}"#)
+                .as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","stream":false,"extra":{flat_130_items}}}"#)
+                .as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","tools":{flat_130_tools}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(r#"{{"model":"m","input":"hi","extra":{flat_130_items}}}"#).as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<InteractionsRequest>(
+            format!(
+                r#"{{"model":"m","input":"hi","x":{{"a":{},"a":0}}}}"#,
+                arr(126)
+            )
+            .as_bytes(),
+            1,
+        )
+        .await;
+        for depth in 125..=129 {
+            let raw = format!(r#"{{"model":"m","input":"hi","x":{}}}"#, arr(depth));
+            check_parity::<InteractionsRequest>(raw.as_bytes(), usize::from(depth >= 127)).await;
+        }
+
+        let rt_cases: &[(&[u8], usize)] = &[
+            (br#"{"type":"realtime","model":"m"}"#, 0),
+            (br#"{"type":"realtime","model":"gpt-4o-realtime","instructions":"Be concise."}"#, 0),
+            (br#"{"type":"realtime","model":"m","output_modalities":null}"#, 0),
+            (br#"{"extra":1,"model":"gpt-4o-realtime","type":"realtime","extra2":{"a":[1,2]},"extra3":"str"}"#, 0),
+            (br#"{"type":"r\u0065altime","model":"m\n1","instructions":"line1\n\"hi\"\u00e9\uD83D\uDE00"}"#, 0),
+            ("{\"type\":\"realtime\",\"model\":\"モデル\",\"instructions\":\"こんにちは 🚀\"}".as_bytes(), 0),
+            (br#"{"\u0074ype":"realtime","model":"m"}"#, 0),
+            (br#"{"type":"realtime","model":"m","inst\u0072uctions":"Be brief."}"#, 0),
+            (b"{\n  \"type\" : \"realtime\",\n  \"model\" : \"m\",\n  \"instructions\" : \"Hi\"\n}\n", 0),
+            (br#"{"type":"realtime","model":"m","x":"\uD800\u0041"}"#, 0),
+            (br#"{"type":"realtime","model":"m","x":{"$serde_json::private::RawValue":"[]"}}"#, 0),
+            (br#"{"type":"realtime","model":"   "}"#, 0),
+            (br#"{"type":"realtime","instructions":"hi"}"#, 0),
+            (br#"{"type":"realtime","model":"\uD800\u0041"}"#, 1),
+            (br#"{"type":"realtime","model":"\u+041"}"#, 1),
+            ("{\"type\":\"realtime\",\"model\":\"\\é\"}".as_bytes(), 1),
+            ("{\"type\":\"realtime\",\"model\":\"\\🚀\"}".as_bytes(), 1),
+            (br#"{"type":"realtime","model":"a","model":"b"}"#, 1),
+            (br#"{"type":"realtime"}"#, 1),
+            (br#"{"model":"m"}"#, 1),
+            (b"{}", 1),
+            (br#"{"type":"realtime","model":"m"} trailing"#, 1),
+            (b"{\"type\":\"realtime\",\"model\":\"bad\xffbyte\"}", 1),
+        ];
+        for &(raw, fb) in rt_cases {
+            check_parity::<RealtimeSessionCreateRequest>(raw, fb).await;
+        }
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","instructions":"{}","tracing":"auto"}}"#,
+                "line1\\n\\\"hi\\\"\\t\\\\\\u00e9 ".repeat(10)
+            )
+            .as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            br#"{"type":"realtime","model":"m","extra":"hello\n\"world\"\u00e9","extra2":{"k":"a\tb"}}"#,
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            format!(r#"{{"type":"realtime","model":"m","extra":{flat_130_items}}}"#).as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(r#"{{"type":"realtime","model":"m","tools":{flat_130_tools}}}"#).as_bytes(),
+            1,
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            br#"{"model":"m","type":"realtime"}"#,
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            br#"{"model":"m","type":"r\u0065altime"}"#,
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"f","parameters":{{"a":{}}}}}}}"#,
+                arr(124)
+            )
+            .as_bytes(),
+            0,
+            Some(0),
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"f","parameters":{{"a":{}}}}}}}"#,
+                arr(125)
+            )
+            .as_bytes(),
+            1,
+        )
+        .await;
+        check_parity_with_reparse::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","instructions":"{pad_4k}","tools":{{"type":"function","name":"fn_0","description":"tool","parameters":{{"items":{flat_130_items}}}}}}}"#
+            )
+            .as_bytes(),
+            0,
+            Some(1),
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","instructions":"hi","tools":{{"type":"function","name":"fn_0","description":"tool","parameters":{{"items":{flat_130_items}}}}}}}"#
+            )
+            .as_bytes(),
+            0,
+        )
+        .await;
+        check_parity::<RealtimeSessionCreateRequest>(
+            format!(
+                r#"{{"type":"realtime","model":"m","tools":{{"type":"function","name":"fn_0","description":"tool","parameters":{{"items":{flat_130_items}}}}}}}"#
+            )
+            .as_bytes(),
+            0,
+        )
+        .await;
+        for depth in 125..=129 {
+            let raw = format!(r#"{{"type":"realtime","model":"m","x":{}}}"#, arr(depth));
+            check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), 0).await;
+        }
+        for (depth, fb) in [(125, 0), (126, 1)] {
+            for prefix in ["", r#""instructions":"hi","#] {
+                let raw = format!(
+                    r#"{{"type":"realtime","model":"m",{prefix}"tool_choice":{{"type":"function","name":"f","x":{}}}}}"#,
+                    arr(depth)
+                );
+                check_parity::<RealtimeSessionCreateRequest>(raw.as_bytes(), fb).await;
+            }
+        }
     }
 
     #[tokio::test]
