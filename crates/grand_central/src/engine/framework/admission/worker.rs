@@ -284,6 +284,22 @@ impl Stated {
         let slot = self.room.as_deref().and_then(|r| r.get(level));
         slot.map_or(f64::INFINITY, |r| f64::from_bits(r.load(Acquire)))
     }
+
+    pub(super) fn record_handled_sends(&self, total: f64) {
+        if !total.is_finite() {
+            return;
+        }
+        let mut cur = self.handled_sends.load(SeqCst);
+        while total < f64::from_bits(cur) {
+            match self
+                .handled_sends
+                .compare_exchange_weak(cur, total.to_bits(), SeqCst, SeqCst)
+            {
+                Ok(_) => return,
+                Err(next) => cur = next,
+            }
+        }
+    }
 }
 
 impl LoadLimits {
@@ -563,6 +579,13 @@ struct RecheckStep {
     in_flight: i64,
 }
 
+#[derive(Clone, Copy)]
+enum Stabilize {
+    Fit,
+    WakeSized,
+    Release,
+}
+
 impl Since {
     pub(super) fn memberships(&self, (worker, rank): (WorkerId, u16)) -> usize {
         let (id, first, ranks) = self.worker;
@@ -643,7 +666,7 @@ impl Since {
     #[inline(never)]
     fn refreshed_room(&self) {
         if self.load.over.load(SeqCst) & OVER_MASK != 0 {
-            let _ = self.stabilize(false);
+            let _ = self.stabilize_mode(Stabilize::WakeSized);
         } else {
             let _ = self.publish_request_room(false);
         }
@@ -834,6 +857,34 @@ impl Since {
         }
     }
 
+    pub(super) fn record_live_sends(&self) -> bool {
+        let turn = self.load.restating.load(SeqCst);
+        if turn & 1 != 0 {
+            return false;
+        }
+        let mut totals = [f64::INFINITY; super::put_out::RULES];
+        for (slot, (rule, stated)) in totals.iter_mut().zip(self.load_limits.readings(&self.load)) {
+            if rule.pool != self.pool || !rule.reads_sends() {
+                continue;
+            }
+            let (held, _) = stated.read();
+            if let Some([r, t, l]) = rule.live_units(&self.load, turn, held.1) {
+                *slot = rule.weighed_units([r, t, l, 0.0]);
+            }
+        }
+        if self.load.restating.load(SeqCst) != turn {
+            return false;
+        }
+        self.store_handled_sends(&totals);
+        true
+    }
+
+    fn store_handled_sends(&self, totals: &[f64; super::put_out::RULES]) {
+        for (&total, stated) in totals.iter().zip(&*self.load.stated) {
+            stated.record_handled_sends(total);
+        }
+    }
+
     pub(super) fn has_sends(&self) -> bool {
         self.load.sent.read() != (0, 0, 0)
             || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
@@ -865,8 +916,9 @@ impl Since {
             let (held, cap) = stated.read();
             #[cfg(test)]
             super::tests::run_the_crossing_step();
-            let ((held, added), sample) = rule.live_sampled(&self.load, turn, held, stated, None);
-            if let (Some(out), Some(s)) = (sampled.as_deref_mut(), sample) {
+            let sample = rule.live_sampled(&self.load, turn, held, stated, None);
+            let (held, added) = (sample.held, sample.added);
+            if let (Some(out), Some(s)) = (sampled.as_deref_mut(), sample.in_flight) {
                 *out = s;
             }
             for level in 0..entries.levels() {
@@ -945,16 +997,28 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool) -> bool {
+        let mode = if notify_resized {
+            Stabilize::Release
+        } else {
+            Stabilize::Fit
+        };
+        self.stabilize_mode(mode)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stabilize_mode(&self, mode: Stabilize) -> bool {
+        let is_release = matches!(mode, Stabilize::Release);
         let mut panics = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool);
         let mut net_cleared = 0u64;
-        let mut notify = notify_resized;
+        let mut notify = mode;
         let mut deferred = false;
         let mut sampled = i64::MAX;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, notify_resized, &mut pending, &mut panics);
-            notify = false;
+            let step = self.rejudged_step(notify, is_release, &mut pending, &mut panics);
+            notify = Stabilize::Fit;
             if step.deferred {
                 deferred = true;
                 break;
@@ -983,7 +1047,7 @@ impl Since {
             }
         }
         let flushed = pending.flush();
-        if notify_resized && !deferred && sampled != i64::MAX {
+        if is_release && !deferred && sampled != i64::MAX {
             self.handled_in_flight.fetch_min(sampled, SeqCst);
         }
         if flushed
@@ -1001,7 +1065,7 @@ impl Since {
 
     fn rejudged_step(
         &self,
-        notify_resized: bool,
+        notify_resized: Stabilize,
         defer_as_release: bool,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
@@ -1039,6 +1103,7 @@ impl Since {
             let was = self.load.over.load(SeqCst);
             let mut next = was;
             let mut in_flight = i64::MAX;
+            let mut sends_totals = [f64::INFINITY; super::put_out::RULES];
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; super::put_out::RULES];
             let mut reads_full = false;
             let rules = load_limits.readings(&self.load);
@@ -1050,17 +1115,20 @@ impl Since {
                 }
                 let (held, cap) = stated.read();
                 let (held, added) = if rule.reads_sends() {
-                    let (live, sample) = rule.live_sampled(
+                    let sample = rule.live_sampled(
                         &self.load,
                         turn,
                         held,
                         stated,
                         room_guard.is_some().then_some(&mut *deferred),
                     );
-                    if let Some(s) = sample {
+                    if let Some(s) = sample.in_flight {
                         in_flight = s;
                     }
-                    live
+                    if let Some(total) = sample.sends {
+                        sends_totals[at] = total;
+                    }
+                    (sample.held, sample.added)
                 } else {
                     (held, 0.0)
                 };
@@ -1095,9 +1163,10 @@ impl Since {
                 drop(room_guard);
                 continue;
             }
+            let counts = load_limits.counts_for_release(was);
             if let Some(mut invalid) = room_guard {
                 let (raised, recovered) = self.store_rooms(&rooms, &mut invalid);
-                if (raised || recovered) && load_limits.counts_for_release(was) {
+                if (raised || recovered) && counts {
                     self.mark_sizing_dirty();
                     if !reads_full {
                         if raised || (recovered && defer_as_release) {
@@ -1117,8 +1186,19 @@ impl Since {
                 }
                 // A smaller part can let a ticket fit without clearing a mark.
                 self.mark_sizing_dirty();
-                if notify_resized && !reads_full && load_limits.counts_for_release(was) {
-                    let _ = load_limits.resized(self.pool);
+                if defer_as_release && !reads_full && counts {
+                    self.store_handled_sends(&sends_totals);
+                }
+                if !reads_full && counts {
+                    match notify_resized {
+                        Stabilize::Release => {
+                            let _ = load_limits.resized(self.pool);
+                        }
+                        Stabilize::WakeSized => {
+                            let _ = load_limits.wake_sized(self.pool);
+                        }
+                        Stabilize::Fit => {}
+                    }
                 }
                 return RecheckStep {
                     cleared: 0,
@@ -1131,6 +1211,9 @@ impl Since {
             super::tests::run_the_rejudge_step();
             match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
                 Ok(_) => {
+                    if defer_as_release && !reads_full && counts {
+                        self.store_handled_sends(&sends_totals);
+                    }
                     load_limits.moved_over(was, next);
                     self.mark_sizing_dirty();
                     let added = next & !was;
@@ -1202,6 +1285,7 @@ impl Since {
             stated.load.store(0.0_f64.to_bits(), SeqCst);
             stated.sends.store(0.0_f64.to_bits(), SeqCst);
             stated.reported.store(0.0_f64.to_bits(), SeqCst);
+            stated.handled_sends.store(f64::INFINITY.to_bits(), SeqCst);
             stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
             if let Some(room) = stated.room.as_deref() {
                 for slot in room {

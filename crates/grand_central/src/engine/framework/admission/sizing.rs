@@ -184,7 +184,11 @@ pub(super) struct Members<'a> {
 
 impl Members<'_> {
     pub(super) fn iter(&self) -> impl Iterator<Item = &Arc<WorkerLoad>> {
-        self.guard.members.iter().flatten().map(|(load, _)| load)
+        self.guard.members.iter().flatten().map(|(load, _)| {
+            #[cfg(test)]
+            tests::count_member_visit();
+            load
+        })
     }
 }
 

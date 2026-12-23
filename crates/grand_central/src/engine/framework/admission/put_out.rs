@@ -723,6 +723,8 @@ pub(crate) enum PutOut {
     None,
     Deferred,
     TurnsOut,
+    /// Aged seek needs an open sized request-metric pool scan; defer off the request path.
+    OffPath,
 }
 
 /// Keep the report separate so a large send cannot round away a small excess.
@@ -1006,6 +1008,16 @@ impl LoadLimits {
     /// [`PutOut::Deferred`] means an unobservable `candidate.in_flight` unbook hold or stale refresh is
     /// active: defer eviction until the post-unbook refresh completes.
     pub(crate) fn put_out_at(&self, band: i32, aged: bool, arrival: Option<(Part, u8)>) -> PutOut {
+        self.put_out_with(band, aged, arrival, true)
+    }
+
+    pub(crate) fn put_out_with(
+        &self,
+        band: i32,
+        aged: bool,
+        arrival: Option<(Part, u8)>,
+        scan_open: bool,
+    ) -> PutOut {
         let Some(list) = self.outs.as_deref() else {
             return PutOut::None;
         };
@@ -1026,10 +1038,23 @@ impl LoadLimits {
         if lacking == 0 || lacking & !(FIRST | DECODES) != 0 {
             return PutOut::None;
         }
+        let open_mask = if aged {
+            self.enforced_queue_pools() & self.request_pools
+        } else {
+            self.enforced_queue_pools()
+        };
+        if aged && !scan_open {
+            if let Some((_, pools)) = arrival {
+                let open = pools & open_mask & !lacking;
+                if (0..self.pools.len()).any(|p| open & (1 << p) != 0 && self.sized_pool(p)) {
+                    return PutOut::OffPath;
+                }
+            }
+        }
         // Read anew at each look: a dispatch between the two can take the room it saw.
         let untaken = || {
             arrival.map_or(0, |(part, pools)| {
-                let open = pools & self.enforced_queue_pools() & !lacking;
+                let open = pools & open_mask & !lacking;
                 let pools = (0..self.pools.len()).filter(|&pool| open & (1 << pool) != 0);
                 let untaken =
                     pools.filter(|&pool| !self.taken_on(pool, (level, part), false, aged));
@@ -1074,7 +1099,7 @@ impl LoadLimits {
     pub(crate) fn put_out(&self, band: i32, arrival: Option<(Part, u8)>) -> Option<i32> {
         match self.put_out_at(band, false, arrival) {
             PutOut::Evicted(band) => Some(band),
-            PutOut::None | PutOut::Deferred | PutOut::TurnsOut => None,
+            PutOut::None | PutOut::Deferred | PutOut::TurnsOut | PutOut::OffPath => None,
         }
     }
 

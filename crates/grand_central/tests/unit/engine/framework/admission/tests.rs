@@ -4798,3 +4798,126 @@ fn concurrent_first_creation_returns_same_room_across_lookup_tiers() {
         assert_eq!(&*kept.known[idx].model, name.as_str());
     }
 }
+
+#[test]
+fn equal_size_dispatch_conversion_race_wakes_first_fit_waiter_without_preempt_release() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use crate::{
+        document::spec::QueueOrder,
+        engine::framework::admission::{booked::Under, BandTerms},
+    };
+
+    let t0 = Instant::now();
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule_tally = Arc::clone(&tally);
+    let entries = BandEntries::of([
+        BandTerms {
+            bands: (-10, -1),
+            queue_order: QueueOrder::FirstFit,
+            ..BandTerms::default()
+        },
+        BandTerms {
+            bands: (i32::MIN, -11),
+            queue_order: QueueOrder::FirstFit,
+            limit_percent: 50,
+            ..BandTerms::default()
+        },
+    ]);
+    let hold = Hold {
+        entries,
+        ..COUNT_ONLY
+    };
+    let room = room_holding(
+        hold,
+        move |_| {
+            let mut rule = load_limit(&[(CostTerm::SentTokens, 1.0)], 1000.0, Some(&rule_tally));
+            rule.request_terms = super::RequestTerms {
+                prompt: 0.0,
+                output: 1.0,
+            };
+            vec![rule]
+        },
+        1,
+    );
+    room.load_limits.waits(true);
+    room.staffed(&room.loads(&[(0, 0)], t0), t0);
+
+    let tok = |tokens| Part {
+        tokens,
+        uncached: 0,
+        output: 0,
+    };
+    let target = Target {
+        id: room.ids[0],
+        ..Target::default()
+    };
+    let lease_of = |tokens, at| Lease {
+        issued_micros: room.clock.micros(at),
+        tokens,
+        ..Lease::default()
+    };
+
+    // Keep 300 tokens sent and 300 tokens booked (600 total: over 500 lower cap, under 1000).
+    assert!(room.pick(1, 0, tok(300)));
+    let l1 = lease_of(300, t0);
+    tally.dispatched(&l1, &target, Side::Single, 0, || true);
+    assert!(room.admitted.sent_booked(
+        (0, Key::Seed(1)),
+        FIRST,
+        (room.ids[0], 0),
+        (tok(300), None),
+    ));
+    assert!(room.pick(2, 0, tok(300)));
+    let since = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
+    assert_ne!(
+        since.load.over.load(SeqCst) & super::OVER_MASK,
+        0,
+        "lower band (cap 500) must be overloaded at 600 tokens"
+    );
+
+    // Step 1 of equal-size dispatch (issuing.rs:268): credit dispatched before sent_booked.
+    let l2 = lease_of(300, t0 + Duration::from_millis(1));
+    tally.dispatched(&l2, &target, Side::Single, 0, || true);
+    let _ = room.admitted.takes_owed();
+    let _ = room.load_limits.take_released();
+    assert!(
+        !room.load_limits.fits(
+            Under {
+                part: tok(300),
+                level: 0,
+            },
+            FIRST,
+        ),
+        "double-counted 900 tokens must reject 300-token upper-band waiter before conversion"
+    );
+
+    // Step 2 of equal-size dispatch (issuing.rs:272): conversion restores 600 tokens.
+    assert!(room.admitted.sent_booked(
+        (0, Key::Seed(2)),
+        FIRST,
+        (room.ids[0], 0),
+        (tok(300), None),
+    ));
+    assert!(
+        room.load_limits.fits(
+            Under {
+                part: tok(300),
+                level: 0,
+            },
+            FIRST,
+        ),
+        "conversion restores 600 tokens so 300-token upper-band waiter fits"
+    );
+    assert!(
+        room.admitted.takes_owed(),
+        "equal-size conversion on lower-band-overloaded worker must owe an ordinary sizing wake"
+    );
+    assert!(
+        !room.load_limits.take_released(),
+        "equal-size conversion must not set the preemption release flag"
+    );
+}

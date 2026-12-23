@@ -1,6 +1,9 @@
-use std::sync::{
-    atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
-    Arc,
+use std::{
+    cell::Cell,
+    sync::{
+        atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst},
+        Arc,
+    },
 };
 
 use super::{
@@ -531,4 +534,19 @@ fn stale_refresh_owned_slot_after_slot_reuse_preserves_replacement_dirty_bit() {
         snapshot_dirty(&sizing).is_empty(),
         "owned refresh_owned_slot clears dirty bit once restating is even"
     );
+}
+
+thread_local! {
+    static MEMBER_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::engine::framework::admission::sizing) fn count_member_visit() {
+    MEMBER_VISITS.with(|n| n.set(n.get() + 1));
+}
+
+pub(crate) fn count_member_scans<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    MEMBER_VISITS.with(|n| n.set(0));
+    let out = f();
+    let visits = MEMBER_VISITS.with(Cell::get);
+    (out, visits)
 }

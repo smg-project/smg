@@ -4671,8 +4671,18 @@ fn pd_booking_rollback_during_routine_wake_retries_in_flight_eviction_without_re
             Room::put_out(self.limits, part, pools, band)
         }
         fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
+            self.put_out_for(part, pools, band, aged, true)
+        }
+        fn put_out_for(
+            &self,
+            part: Part,
+            pools: u8,
+            band: i32,
+            aged: bool,
+            scan_open: bool,
+        ) -> PutOut {
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
-            let res = Room::put_out_checked(self.limits, part, pools, band, aged);
+            let res = Room::put_out_for(self.limits, part, pools, band, aged, scan_open);
             if n == 1 {
                 self.first_turns_out
                     .store(res == PutOut::TurnsOut, Ordering::SeqCst);
@@ -4951,7 +4961,10 @@ impl tickets::Room for CountingRoom {
         tickets::Room::put_out(&self.inner, part, pools, band)
     }
     fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
-        let res = tickets::Room::put_out_checked(&self.inner, part, pools, band, aged);
+        self.put_out_for(part, pools, band, aged, true)
+    }
+    fn put_out_for(&self, part: Part, pools: u8, band: i32, aged: bool, scan_open: bool) -> PutOut {
+        let res = tickets::Room::put_out_for(&self.inner, part, pools, band, aged, scan_open);
         self.looks.lock().push((band, res));
         res
     }
@@ -8398,7 +8411,13 @@ fn aged_promoted_head_preserves_request_terms_at_whole_ceiling_and_skips_send_si
         "apiVersion": "smg.policy/v1",
         "generation": 1,
         "profiles": {
-            "single": { "filter": ["healthy", "has-capacity"], "pick": "round-robin" }
+            "single": {
+                "filter": [
+                    "healthy",
+                    { "has-capacity": { "refuse_when_all_overloaded": true } }
+                ],
+                "pick": "round-robin"
+            }
         },
         "admissions": {
             "adm": {
@@ -8779,7 +8798,7 @@ fn wake_deferred_orders_promotes_turns_out_head_after_unobservable_refresh_relea
     thread::sleep(Duration::from_millis(15));
     assert!(room.unbook_quiet(FIRST));
     let _ = room.take_released();
-    let Err(Unplaced::Held(t_trigger)) = place(None, -8).map(|_| ()) else {
+    let Err(Unplaced::Held(t_trigger)) = place(None, -5).map(|_| ()) else {
         panic!("t_trigger must queue after starved_ahead books w1 for t_aged and defers order");
     };
     assert!(
@@ -8801,4 +8820,631 @@ fn wake_deferred_orders_promotes_turns_out_head_after_unobservable_refresh_relea
     let _ = engine.tickets.give_up(t_trigger.id, &*doc, now);
     let _ = engine.tickets.give_up(h.id, &*doc, now);
     drop((c2, g_v0, v0, wait_v0));
+}
+
+#[test]
+fn routine_sweep_does_not_replay_post_park_sent_end_on_overloaded_worker() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm_a": {
+                "load_limits": {
+                    "single": [
+                        {
+                            "limit": 100,
+                            "reopen_at_percent": 50,
+                            "metrics": [{ "name": "sent.tokens" }]
+                        },
+                        { "limit": 10, "metrics": [{ "name": "candidate.in_flight" }] }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "model-a" }, "profile": "single", "admission": "adm_a" }
+        ]
+    }))
+    .expect("first-fit 50%-reopen sent.tokens spec");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let ids = [7_u32; 100];
+    let single_a = PublishedList::new(side("single-post-park-sent-end", WorkerType::Regular, 3));
+    let place_a = |at: Option<usize>, priority: i32, tokens: usize| {
+        let prompt = Prompt {
+            tokens: Some(&ids[..tokens]),
+            ..Prompt::NONE
+        };
+        let url_filter = at.map(|idx| single_a.workers()[idx].url().to_owned());
+        let rule = |candidate: &dyn Worker| {
+            url_filter
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted)
+        };
+        let ask = PlaceRequest {
+            priority,
+            prompt,
+            admits: Some(&rule),
+            ..PlaceRequest::of("model-a", WorkerLists::Single(single_a.lent()))
+        };
+        engine.place(&ask).map(Placement::kept)
+    };
+
+    let stays_a0 = place_a(Some(0), -2, 80).expect("fill a0 to 80");
+    let fill_a1 = place_a(Some(1), -2, 90).expect("fill a1 to 90");
+    let (v_a, wait_a) = engine.preemptible(|| place_a(Some(2), -100, 70));
+    let (v_a, wait_a) = (v_a.expect("victim on a2"), wait_a.expect("v_a listed"));
+    let mut sent_e = place_a(Some(2), -2, 10).expect("10-token send e on a2");
+    sent_e.sent(Side::Single);
+    let fill_a2 = place_a(Some(2), -2, 20).expect("fill a2 to 100");
+    engine.upkeep(Instant::now());
+
+    let doc = engine.in_force();
+    let room_a = doc.room("adm_a", "model-a", FIRST).expect("room_a");
+    assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+    assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+    let Err(Unplaced::Held(t_block_a)) = place_a(None, -2, 50).map(|_| ()) else {
+        panic!("blocker must queue");
+    };
+    let Err(Unplaced::Held(h_a)) = place_a(None, -5, 50).map(|_| ()) else {
+        panic!("head h_a must queue behind blocker");
+    };
+    room_a.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(engine.tickets.give_up(t_block_a.id, &*doc, Instant::now()));
+    assert!(put_out(&wait_a).is_none(), "h_a parks in TurnsOut");
+
+    // End sent_e: a2 stays over at 90 > 50, rejudge_ended signals live, h_a looks and parks again.
+    drop(sent_e);
+    engine.wake_owed(&doc);
+    assert!(
+        put_out(&wait_a).is_none(),
+        "h_a must park again when free=2 > turns_out=1 during live sent_e release"
+    );
+
+    // Book second turn (free=2 <= turns_out=2) and sweep: upkeep must not replay sent_e's end.
+    assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+    engine.upkeep(Instant::now());
+    assert!(
+        put_out(&wait_a).is_none(),
+        "routine sweep must not replay already-handled sent_e end or evict v_a without a new release"
+    );
+
+    single_a.workers()[1].set_status(WorkerStatus::NotReady);
+    engine.upkeep(Instant::now());
+    assert!(put_out(&wait_a).is_none(), "NotReady frees nothing");
+    room_a.unbook(FIRST);
+    engine.wake_owed(&doc);
+    assert!(
+        put_out(&wait_a).is_some(),
+        "control: genuine turn release must rearm h_a and evict v_a"
+    );
+
+    room_a.unbook(FIRST);
+    let _ = engine.tickets.give_up(h_a.id, &*doc, Instant::now());
+    drop((fill_a2, fill_a1, stays_a0, v_a, wait_a));
+}
+
+#[test]
+fn routine_sweep_does_not_replay_pre_park_sent_end_from_prev_on() {
+    for on_overloaded in [true, false] {
+        let spec: PolicySpec = serde_json::from_value(json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {
+                "single": { "filter": ["healthy"], "pick": "round-robin" }
+            },
+            "admissions": {
+                "adm_a": {
+                    "load_limits": {
+                        "single": [{
+                            "limit": 100,
+                            "reopen_at_percent": 50,
+                            "metrics": [
+                                { "name": "sent.tokens" },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }]
+                    },
+                    "scheduler": {
+                        "mode": "enforce",
+                        "retry_after_s": { "min": 1, "max": 2 },
+                        "queues": [
+                            {
+                                "priority": -1,
+                                "size": 8,
+                                "timeout_ms": 10000,
+                                "starvation_threshold_ms": 5000,
+                                "order": "first-fit"
+                            },
+                            {
+                                "priority": -4,
+                                "size": 8,
+                                "timeout_ms": 10000,
+                                "starvation_threshold_ms": 5000,
+                                "order": "first-fit",
+                                "can_preempt": true
+                            },
+                            {
+                                "priority": -11,
+                                "size": 8,
+                                "timeout_ms": 10000,
+                                "preemptible": "before_first_byte"
+                            }
+                        ]
+                    }
+                }
+            },
+            "bindings": [
+                { "match": { "model": "model-a" }, "profile": "single", "admission": "adm_a" }
+            ]
+        }))
+        .expect("first-fit 50%-reopen sent.tokens + request.max_output_tokens spec");
+
+        let engine = in_flight::counting_hosted(&spec);
+        let ids = [7_u32; 100];
+        let single_a = PublishedList::new(side(
+            if on_overloaded {
+                "single-pre-park-over-sent-end"
+            } else {
+                "single-pre-park-open-sent-end"
+            },
+            WorkerType::Regular,
+            3,
+        ));
+        let place_a = |at: Option<usize>, priority: i32, tokens: usize| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let url_filter = at.map(|idx| single_a.workers()[idx].url().to_owned());
+            let rule = |candidate: &dyn Worker| {
+                url_filter
+                    .as_deref()
+                    .is_none_or(|wanted| candidate.url() == wanted)
+            };
+            let ask = PlaceRequest {
+                priority,
+                prompt,
+                admits: Some(&rule),
+                ..PlaceRequest::of("model-a", WorkerLists::Single(single_a.lent()))
+            };
+            engine.place(&ask).map(Placement::kept)
+        };
+
+        let stays_a0 = place_a(Some(0), -2, 70).expect("fill a0 to 70");
+        let mut pre_a0 = (!on_overloaded).then(|| place_a(Some(0), -2, 10).expect("a0 to 80"));
+        let fill_a1 = place_a(Some(1), -2, 90).expect("fill a1 to 90");
+        let (v_a, wait_a) = engine.preemptible(|| place_a(Some(2), -100, 70));
+        let (v_a, wait_a) = (v_a.expect("victim on a2"), wait_a.expect("v_a listed"));
+        let mut fill_a2 = place_a(Some(2), -2, 30).expect("fill a2 to 100");
+
+        let keep_a2 = if on_overloaded {
+            // Dispatch and drop fill_a2 before filing waiters while a2 stays overloaded (70 > 50).
+            fill_a2.sent(Side::Single);
+            drop(fill_a2);
+            None
+        } else {
+            let mut drop_a0 = pre_a0.take().expect("pre_a0");
+            drop_a0.sent(Side::Single);
+            drop(drop_a0);
+            Some(fill_a2)
+        };
+
+        let doc = engine.in_force();
+        let room_a = doc.room("adm_a", "model-a", FIRST).expect("room_a");
+        assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+        assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+        let Err(Unplaced::Held(t_block_a)) = place_a(None, -2, 50).map(|_| ()) else {
+            panic!("blocker must queue");
+        };
+        let Err(Unplaced::Held(h_a)) = place_a(None, -5, 50).map(|_| ()) else {
+            panic!("head h_a must queue behind blocker");
+        };
+        room_a.unbook(FIRST);
+        engine.wake_owed(&doc);
+        assert!(engine.tickets.give_up(t_block_a.id, &*doc, Instant::now()));
+        assert!(put_out(&wait_a).is_none(), "h_a parks in TurnsOut");
+        assert!(LoadLimits::book(&room_a, Part::default(), FIRST));
+
+        engine.upkeep(Instant::now());
+        assert!(
+            put_out(&wait_a).is_none(),
+            "on_overloaded={on_overloaded}: upkeep must not replay pre-park send completion from prev_on"
+        );
+
+        let mut fill_a1_2 = place_a(Some(1), 0, 10).expect("overload a1 to 100");
+        fill_a1_2.sent(Side::Single);
+        room_a.unbook(FIRST);
+        engine.wake_owed(&doc);
+        assert!(
+            put_out(&wait_a).is_some(),
+            "on_overloaded={on_overloaded}: control turn release must evict v_a"
+        );
+
+        room_a.unbook(FIRST);
+        let _ = engine.tickets.give_up(h_a.id, &*doc, Instant::now());
+        drop((keep_a2, fill_a1_2, fill_a1, stays_a0, v_a, wait_a));
+    }
+}
+
+#[test]
+fn aged_pd_cross_order_refile_defers_open_prefill_request_scan_off_request_path() {
+    use crate::engine::framework::admission::sizing::tests::count_member_scans;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "prefill": { "filter": ["healthy"], "pick": "round-robin" },
+            "decode": { "filter": ["healthy"], "pick": "round-robin" },
+            "single": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm_pd": {
+                "load_limits": {
+                    "prefill": [{
+                        "limit": 100,
+                        "metrics": [
+                            { "name": "sent.tokens" },
+                            { "name": "request.prompt_tokens" }
+                        ]
+                    }],
+                    "decode": [{
+                        "limit": 17,
+                        "reopen_at_percent": 100,
+                        "metrics": [{ "name": "sent.requests" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            },
+            "adm_b": {
+                "load_limits": {
+                    "single": [{ "limit": 4, "metrics": [{ "name": "sent.requests" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 10000 }]
+                }
+            }
+        },
+        "bindings": [
+            {
+                "match": { "model": "model-a" },
+                "plan": "pd-pair",
+                "profile": { "prefill": "prefill", "decode": "decode" },
+                "admission": "adm_pd"
+            },
+            {
+                "match": { "model": "model-b" },
+                "profile": "single",
+                "admission": "adm_b"
+            }
+        ]
+    }))
+    .expect("PD first-fit spec with prefill request.prompt_tokens");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let prefills = PublishedList::new(side("pd-aged-refile-p", WorkerType::Prefill, 16));
+    let decodes = PublishedList::new(side("pd-aged-refile-d", WorkerType::Decode, 1));
+    let single_b = PublishedList::new(side("pd-aged-refile-b", WorkerType::Regular, 1));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]; 16]);
+    let ids = [7_u32; 64];
+
+    let place_pd = |at_prefill: Option<usize>, priority: i32, tokens: usize| {
+        let p_url = at_prefill.map(|idx| prefills.workers()[idx].url().to_owned());
+        let d_url = decodes.workers()[0].url().to_owned();
+        let rule = |candidate: &dyn Worker| {
+            p_url
+                .as_deref()
+                .is_none_or(|wanted| candidate.url() == wanted || candidate.url() == d_url)
+        };
+        engine
+            .place(&PlaceRequest {
+                priority,
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                admits: Some(&rule),
+                ..PlaceRequest::of(
+                    "model-a",
+                    WorkerLists::Pair(PairLists {
+                        prefill: prefills.lent(),
+                        decode: decodes.lent(),
+                        classes: &classes,
+                        admission: &Open,
+                        prefill_places: None,
+                        decode_places: None,
+                        prefill_stalled: &[],
+                        prefill_held: &[],
+                        decode_stalled: &[],
+                        decode_held: &[],
+                    }),
+                )
+            })
+            .map(Placement::kept)
+    };
+
+    // Place 50 tokens on each of the 16 prefill workers (all open with room 50, decode 16/17).
+    let mut fills: Vec<_> = (0..16)
+        .map(|i| place_pd(Some(i), -2, 50).expect("50-token prefill fill fits"))
+        .collect();
+    // Fill decode 17/17 with a listed victim whose prefill immediately completes.
+    let (v_d, wait_v) = engine.preemptible(|| place_pd(Some(0), -100, 10));
+    let (mut v_d, wait_v) = (v_d.expect("PD victim"), wait_v.expect("v_d listed"));
+    v_d.sent(Side::Prefill);
+    v_d.sent(Side::Decode);
+    let end_p = ended_ok(Side::Prefill, v_d.id());
+    v_d.ended(Side::Prefill, end_p);
+
+    let Err(Unplaced::Held(t_block)) = place_pd(None, -2, 60).map(|_| ()) else {
+        panic!("blocker must queue while decode is full");
+    };
+    let Err(Unplaced::Held(h_aged)) = place_pd(None, -5, 60).map(|_| ()) else {
+        panic!("60-token head must queue behind blocker");
+    };
+    thread::sleep(Duration::from_millis(15));
+
+    // Cross-order refile of t_block onto model-b promotes aged h_aged on model-a.
+    let (b_placed, refile_scans) = count_member_scans(|| {
+        engine
+            .place(&PlaceRequest {
+                priority: -2,
+                ticket: Some(t_block),
+                ..PlaceRequest::of("model-b", WorkerLists::Single(single_b.lent()))
+            })
+            .expect("model-b refile passes")
+            .kept()
+    });
+    assert_eq!(
+        refile_scans, 0,
+        "cross-order refile must not scan open prefill sizing members synchronously on another request's path"
+    );
+    assert!(put_out(&wait_v).is_none());
+
+    // Off-path wake runs the scan and keeps v_d alive because no open prefill fits 60 tokens.
+    let ((), off_path_scans) = count_member_scans(|| engine.wake_tickets(Instant::now()));
+    assert!(
+        off_path_scans >= 16,
+        "off-path wake_tickets must inspect the 16 open prefill workers (got {off_path_scans})"
+    );
+    assert!(
+        put_out(&wait_v).is_none(),
+        "no open prefill worker satisfies 60 prompt tokens so v_d must not be evicted"
+    );
+
+    let doc = engine.in_force();
+    assert!(engine.tickets.give_up(h_aged.id, &*doc, Instant::now()));
+
+    // Free p0 (room 100 > 60) while refilling decode 17/17 on p15: refile still skips scan, wake_tickets evicts v_d.
+    let _ = fills.remove(0);
+    let extra_d = place_pd(Some(15), -2, 1).expect("refill decode 17/17 on p15");
+    let Err(Unplaced::Held(t_block2)) = place_pd(None, -2, 60).map(|_| ()) else {
+        panic!("second blocker must queue");
+    };
+    let Err(Unplaced::Held(h_aged2)) = place_pd(None, -5, 60).map(|_| ()) else {
+        panic!("second aged head must queue");
+    };
+    thread::sleep(Duration::from_millis(15));
+
+    let (b_placed2, refile_scans2) = count_member_scans(|| {
+        engine
+            .place(&PlaceRequest {
+                priority: -2,
+                ticket: Some(t_block2),
+                ..PlaceRequest::of("model-b", WorkerLists::Single(single_b.lent()))
+            })
+            .expect("second model-b refile passes")
+            .kept()
+    });
+    assert_eq!(
+        refile_scans2, 0,
+        "cross-order refile must defer aged open-pool scan even when a prefill worker fits"
+    );
+    assert!(put_out(&wait_v).is_none());
+
+    engine.wake_tickets(Instant::now());
+    assert!(
+        put_out(&wait_v).is_some(),
+        "off-path wake_tickets must scan open prefill and evict v_d once p0 satisfies request terms"
+    );
+
+    let _ = engine.tickets.give_up(h_aged2.id, &*doc, Instant::now());
+    drop((b_placed2, b_placed, extra_d, fills, v_d, wait_v));
+}
+
+#[test]
+fn unrelated_prefill_restate_does_not_consume_aged_decode_only_eviction() {
+    use crate::engine::framework::admission::at_the_put_out_look;
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "prefill": { "filter": ["healthy"], "pick": "round-robin" },
+            "decode": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "adm_pd": {
+                "load_limits": {
+                    "prefill": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }],
+                    "decode": [{
+                        "limit": 10,
+                        "reopen_at_percent": 80,
+                        "metrics": [
+                            { "name": "sent.tokens" },
+                            { "name": "request.max_output_tokens" }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": -1,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 5000,
+                            "order": "first-fit"
+                        },
+                        {
+                            "priority": -4,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "starvation_threshold_ms": 10,
+                            "order": "first-fit",
+                            "can_preempt": true
+                        },
+                        {
+                            "priority": -11,
+                            "size": 8,
+                            "timeout_ms": 10000,
+                            "preemptible": "before_first_byte"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "model-a" },
+            "plan": "pd-pair",
+            "profile": { "prefill": "prefill", "decode": "decode" },
+            "admission": "adm_pd"
+        }]
+    }))
+    .expect("PD first-fit spec with request metrics on decode only");
+
+    let engine = in_flight::counting_hosted(&spec);
+    let prefills = PublishedList::new(side("pd-restate-p", WorkerType::Prefill, 1));
+    let decodes = PublishedList::new(side("pd-restate-d", WorkerType::Decode, 1));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]; 1]);
+    let ids = [7_u32; 16];
+    let place_pd = |priority: i32, tokens: usize, max_out: u32| {
+        engine.place(&PlaceRequest {
+            priority,
+            max_output_tokens: max_out,
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..PlaceRequest::of(
+                "model-a",
+                WorkerLists::Pair(PairLists {
+                    prefill: prefills.lent(),
+                    decode: decodes.lent(),
+                    classes: &classes,
+                    admission: &Open,
+                    prefill_places: None,
+                    decode_places: None,
+                    prefill_stalled: &[],
+                    prefill_held: &[],
+                    decode_stalled: &[],
+                    decode_held: &[],
+                }),
+            )
+        })
+    };
+
+    let (v, wait_v) = engine.preemptible(|| place_pd(-100, 10, 0).map(Placement::kept));
+    let (mut v, wait_v) = (v.expect("decode victim"), wait_v.expect("v listed"));
+    v.sent(Side::Prefill);
+    v.sent(Side::Decode);
+    let end_p = ended_ok(Side::Prefill, v.id());
+    v.ended(Side::Prefill, end_p);
+
+    let t0 = Instant::now();
+    let report_p0 = |sampled: Instant| {
+        let mut load = one_rank_load_reqs_only(0, 0.0, 0.0);
+        load.sampled_at = Some(sampled);
+        let loads =
+            LoadSnapshot::from_loads_for_test(vec![(prefills.workers()[0].url().to_owned(), load)]);
+        engine.admitted_loads(&loads, sampled);
+    };
+    report_p0(t0);
+
+    let Err(Unplaced::Held(t_block)) = place_pd(-2, 5, 0).map(|_| ()) else {
+        panic!("blocker must queue while decode is full");
+    };
+    let Err(Unplaced::Held(h)) = place_pd(-5, 5, 3).map(|_| ()) else {
+        panic!("aged head candidate must queue behind blocker");
+    };
+
+    let doc = engine.in_force();
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_ran_cb = Arc::clone(&hook_ran);
+    let aged_at = t0 + Duration::from_millis(20);
+    at_the_put_out_look(move || {
+        hook_ran_cb.store(true, Ordering::SeqCst);
+        let doc_cb = engine.in_force();
+        assert!(engine.tickets.give_up(t_block.id, &*doc_cb, aged_at));
+    });
+    report_p0(t0 + Duration::from_millis(5));
+
+    assert!(hook_ran.load(Ordering::SeqCst), "p0 restate hook must run");
+    assert!(
+        put_out(&wait_v).is_some(),
+        "unrelated prefill restate must not block or consume aged head's decode-only eviction"
+    );
+
+    let _ = engine.tickets.give_up(h.id, &*doc, Instant::now());
+    drop((v, wait_v));
 }

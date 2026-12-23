@@ -123,6 +123,16 @@ pub(crate) trait Room {
             PutOut::None
         }
     }
+    fn put_out_for(
+        &self,
+        part: Part,
+        pools: u8,
+        band: i32,
+        aged: bool,
+        _scan_open: bool,
+    ) -> PutOut {
+        self.put_out_checked(part, pools, band, aged)
+    }
     /// Read without the file's lock: whether the request may be listed for eviction at its turn,
     /// and whether a listed request exists that it may evict.
     fn sought(&self, band: i32) -> (bool, bool);
@@ -214,6 +224,10 @@ impl<P: Deref<Target: Room>> Room for P {
 
     fn put_out_checked(&self, part: Part, pools: u8, band: i32, aged: bool) -> PutOut {
         (**self).put_out_checked(part, pools, band, aged)
+    }
+
+    fn put_out_for(&self, part: Part, pools: u8, band: i32, aged: bool, scan_open: bool) -> PutOut {
+        (**self).put_out_for(part, pools, band, aged, scan_open)
     }
 
     fn sought(&self, band: i32) -> (bool, bool) {
@@ -795,14 +809,17 @@ struct Told {
 }
 
 impl Told {
+    fn defer_key(&mut self, key: (Arc<str>, Arc<str>)) {
+        if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
+            self.owed = OwedOrders::default();
+            self.owed_all = true;
+        }
+        self.wakes.push(WakeOne::Orders(Arc::clone(&self.orders)));
+    }
+
     fn defer_order(&mut self, order: &Order, tickets: &FxHashMap<u64, Ticket>) {
         if let Some(t) = order.first().and_then(|(_, id)| tickets.get(id)) {
-            let key = (Arc::clone(&t.admission), Arc::clone(&t.model));
-            if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
-                self.owed = OwedOrders::default();
-                self.owed_all = true;
-            }
-            self.wakes.push(WakeOne::Orders(Arc::clone(&self.orders)));
+            self.defer_key((Arc::clone(&t.admission), Arc::clone(&t.model)));
         }
     }
 
@@ -1665,6 +1682,14 @@ impl File {
         }
         ticket.seek = [Seek::TurnsOut, Seek::Deferred][usize::from(deferred)];
         true
+    }
+
+    #[cold]
+    fn defer_order_of(&mut self, id: u64) {
+        if let Some(t) = self.tickets.get(&id) {
+            self.turned
+                .defer_key((Arc::clone(&t.admission), Arc::clone(&t.model)));
+        }
     }
 
     /// Sets [`Seek::Claimed`] on `Some`; marks an already-claimed head [`Seek::Woken`] or
@@ -3053,7 +3078,14 @@ impl Tickets {
             .lock()
             .seeks(id, (listed, looks), room.entries(), now);
         if let Some((lent, seeker)) = seeker {
-            self.seek_with(id, lent, room, (seeker.0, seeker.1, seeker.2, false), now);
+            self.seek_with(
+                id,
+                lent,
+                room,
+                (seeker.0, seeker.1, seeker.2, false),
+                now,
+                false,
+            );
         }
     }
 
@@ -3077,10 +3109,11 @@ impl Tickets {
         room: &dyn Room,
         mut seeker: (Part, u8, i32, bool),
         now: Instant,
+        scan_open: bool,
     ) {
         loop {
             let (part, pools, band, aged) = seeker;
-            match room.put_out_checked(part, pools, band, aged) {
+            match room.put_out_for(part, pools, band, aged, scan_open) {
                 PutOut::Evicted(_) => {
                     #[cfg(feature = "controller")]
                     if let Some((gateway, lease)) = put_out::take_named() {
@@ -3091,6 +3124,13 @@ impl Tickets {
                     return;
                 }
                 PutOut::None => return,
+                PutOut::OffPath => {
+                    let mut file = self.file.lock();
+                    if file.defer_seek(id, true) {
+                        file.defer_order_of(id);
+                    }
+                    return;
+                }
                 res @ (PutOut::Deferred | PutOut::TurnsOut) => {
                     let d = res == PutOut::Deferred;
                     #[cfg(test)]
@@ -3122,7 +3162,7 @@ impl Tickets {
         if let Some(DeferredSeek(id, lent, room)) = deferred {
             let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
             if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now);
+                self.seek_with(id, lent, &room, seeker, now, false);
             }
         }
     }
@@ -3136,7 +3176,7 @@ impl Tickets {
             let seeker = ok.then(|| f.claim_deferred_seek(id, l, r, at)).flatten();
             drop(f);
             if let Some((p, u, b, a)) = seeker {
-                self.seek_with(id, l, r, (p, u, b, a || w), at);
+                self.seek_with(id, l, r, (p, u, b, a || w), at, false);
             }
         }
     }
@@ -3151,7 +3191,7 @@ impl Tickets {
         for DeferredSeek(id, lent, room) in deferred {
             let seeker = self.file.lock().claim_deferred_seek(id, lent, &room, now);
             if let Some(seeker) = seeker {
-                self.seek_with(id, lent, &room, seeker, now);
+                self.seek_with(id, lent, &room, seeker, now, true);
             }
         }
     }
