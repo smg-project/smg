@@ -116,6 +116,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
         ("66_parenthesized_non_slice_index_refused", "{%- set v = (messages) [0] -%}{{ {'k': 1} }}", false),
         ("67_indexed_read_before_slice_binding_refused", "{%- set v = messages -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- set v = messages[1:] -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", false),
         ("68_valid_slice_binding_before_indexed_read_mirror", "{%- set v = messages[1:] -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}{%- for m in v -%}{{ m['role'] }}{%- endfor -%}", true),
+        ("69_nested_if_after_intervening_slice_loses_outer_false_arm_refused", "{%- if messages[0]['role'] == 'system' -%}{%- set v = messages[1:] -%}{%- else -%}{%- set w = messages[:1] -%}{%- if true -%}{%- set x = messages[2:] -%}{%- else -%}{%- set v = messages -%}{%- endif -%}{%- endif -%}{%- for i in range(v | length) -%}{{ v[i]['role'] }}{%- endfor -%}", false),
     ];
 
     let (mut rewritten_ok, mut untouched_ok) = (0usize, 0usize);
@@ -147,7 +148,7 @@ fn slice_look_alikes_match_unlowered_bytes_and_errors() {
             untouched_ok += 1;
         }
     }
-    assert_eq!((rewritten_ok, untouched_ok), (10, 58));
+    assert_eq!((rewritten_ok, untouched_ok), (10, 59));
 
     // Normalized `{% generation %}` blocks become `{% if true %}` before lowering and must stay
     // unrewritten when they overwrite an earlier slice so no dead list is built.
