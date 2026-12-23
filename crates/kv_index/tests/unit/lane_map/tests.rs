@@ -2,6 +2,22 @@ use rustc_hash::FxHashMap;
 
 use super::*;
 
+impl ChainBlockMap {
+    pub(crate) fn twin_bucket_counts(&self) -> (usize, usize) {
+        let Some(buckets) = self.twins.as_ref() else {
+            return (0, 0);
+        };
+        let (mut one, mut many) = (0, 0);
+        for bucket in buckets.values() {
+            match bucket {
+                Bucket::One(..) => one += 1,
+                Bucket::Many(..) => many += 1,
+            }
+        }
+        (one, many)
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -1319,7 +1335,7 @@ fn twin_buckets_handle_one_many_splits_downgrades_and_dead_entries() {
         Some(Bucket::One(r, 1)) if *r == p3
     ));
 
-    // Many refresh followed by post-refresh Take::Empty and Take::Kept.
+    // Many refresh followed by post-refresh `take` returning `Some(true)` (bucket emptied).
     forwards.borrow_mut().clear();
     map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
     forwards.borrow_mut().insert(p3, None);

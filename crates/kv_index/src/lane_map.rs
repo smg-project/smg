@@ -74,12 +74,7 @@ impl Bucket {
     }
 
     fn refresh(&mut self, resolve_ref: &impl Fn(BlockRef) -> Option<BlockRef>) -> bool {
-        let step = |p: &mut BlockRef| {
-            resolve_ref(*p).is_some_and(|r| {
-                *p = r;
-                true
-            })
-        };
+        let step = |p: &mut BlockRef| resolve_ref(*p).inspect(|&r| *p = r).is_some();
         match self {
             Self::One(p, _) => step(p),
             Self::Many(v) => {
@@ -293,21 +288,6 @@ impl ChainBlockMap {
             self.twins = None;
         }
         result
-    }
-
-    #[cfg(test)]
-    pub(crate) fn twin_bucket_counts(&self) -> (usize, usize) {
-        let Some(buckets) = self.twins.as_ref() else {
-            return (0, 0);
-        };
-        let (mut one, mut many) = (0, 0);
-        for bucket in buckets.values() {
-            match bucket {
-                Bucket::One(..) => one += 1,
-                Bucket::Many(..) => many += 1,
-            }
-        }
-        (one, many)
     }
 
     #[inline]
@@ -623,19 +603,15 @@ impl ChainBlockMap {
             let val = base.step(index as u32);
             if mixed == 0 {
                 let at = val.unpack();
-                match zero.replace(at) {
-                    None => {
-                        guard.len += 1;
-                        on_placed(index, None, at);
-                    }
-                    Some(old) if old != at => on_placed(index, Some(old), at),
-                    Some(_) => {}
+                guard.len += usize::from(zero.is_none());
+                let old = zero.replace(at);
+                if old != Some(at) {
+                    on_placed(index, old, at);
                 }
             } else {
-                match Self::put(k, v, s, mixed, val, &mut guard.len) {
-                    None => on_placed(index, None, val.unpack()),
-                    Some(old) if old != val => on_placed(index, Some(old.unpack()), val.unpack()),
-                    Some(_) => {}
+                let old = Self::put(k, v, s, mixed, val, &mut guard.len);
+                if old != Some(val) {
+                    on_placed(index, old.map(V::unpack), val.unpack());
                 }
             }
         }
