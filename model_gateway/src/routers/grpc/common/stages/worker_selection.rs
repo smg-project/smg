@@ -73,6 +73,7 @@ use crate::{
             },
             multimodal::{self, pipeline_admits},
         },
+        http::router::take_paid_admission,
         inference_pool::{
             backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
             InferencePoolScope,
@@ -514,6 +515,7 @@ struct SelectionInputs<'a> {
     partition: CachePartitionDemand,
     wire: Option<WireConstraint>,
     model_id: &'a str,
+    paid_admission: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -613,6 +615,10 @@ impl<'a> SelectionInputs<'a> {
             hints: false,
             detail: false,
         });
+        let paid_admission = input
+            .tenant_request_meta
+            .as_ref()
+            .and_then(take_paid_admission);
         Self {
             intermediate,
             media_refs,
@@ -631,6 +637,7 @@ impl<'a> SelectionInputs<'a> {
             partition,
             wire,
             model_id,
+            paid_admission,
         }
     }
 
@@ -684,6 +691,8 @@ impl<'a> SelectionInputs<'a> {
             hold: None,
             asked_again: false,
             missed: None,
+            paid_admission: self.paid_admission.as_ref(),
+            paid_admission_kept: None,
         }
     }
 }
@@ -795,6 +804,7 @@ impl WorkerSelectionStage {
                         own,
                         None,
                         None,
+                        None,
                     )
                 } else {
                     let decider = own.decider(&self.policy_registry).requiring(|| {
@@ -843,6 +853,7 @@ impl WorkerSelectionStage {
                             own,
                             answer.take(),
                             Some(&hold),
+                            inputs.paid_admission.as_ref(),
                         );
                         let Some(turn) = placement::turn(hold, &self.policy_registry) else {
                             break selected;
@@ -1184,6 +1195,7 @@ impl WorkerSelectionStage {
                             hold: None,
                             asked_again: false,
                             missed: None,
+                            ..Default::default()
                         };
                         let snapshot = self.canonical_snapshot(model_id);
                         let ask = asking.ask_of(
@@ -1216,6 +1228,7 @@ impl WorkerSelectionStage {
                     restated,
                     own,
                     answer,
+                    None,
                     None,
                 ) {
                     Ok(w) => {
@@ -1275,6 +1288,7 @@ impl WorkerSelectionStage {
                     hold: None,
                     asked_again: false,
                     missed: None,
+                    ..Default::default()
                 };
                 let pd_stated = ctx.pd_stated;
                 let before = &ctx.workers;
@@ -1484,6 +1498,7 @@ impl WorkerSelectionStage {
             hold: None,
             asked_again: false,
             missed: None,
+            ..Default::default()
         };
         let answer = call(placement::DecodeCall {
             registry: &self.worker_registry,
@@ -2893,6 +2908,7 @@ impl WorkerSelectionStage {
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
+        paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let snapshot = self.canonical_snapshot(model_id);
         // The demand as the request states it, not what the pool's windows leave, keeps the budget
@@ -2929,6 +2945,7 @@ impl WorkerSelectionStage {
             own,
             answer,
             hold,
+            paid_admission,
         )
     }
 
@@ -2964,6 +2981,7 @@ impl WorkerSelectionStage {
             placement::OwnPlacer(self.policy_registry.engine()),
             None,
             None,
+            None,
         )
         .ok()
         .map(Placed::into_worker)
@@ -2991,6 +3009,7 @@ impl WorkerSelectionStage {
         own: placement::OwnPlacer,
         answer: Option<placement::AskedSingle<'_>>,
         hold: Option<&placement::RequestHold>,
+        paid_admission: Option<&Arc<str>>,
     ) -> Result<Placed, placement::SingleMiss> {
         let media = MediaDemands::NONE.with_wire(wire);
         let pinned = |worker: &dyn Worker| {
@@ -3024,6 +3043,8 @@ impl WorkerSelectionStage {
                 hold,
                 asked_again: false,
                 missed: None,
+                paid_admission,
+                paid_admission_kept: None,
             },
             stated,
             answer,
@@ -4271,6 +4292,7 @@ impl SelectionBench {
                 placement::OwnPlacer(self.stage.policy_registry.engine()),
                 None,
                 None,
+                None,
             )
             .ok()
             .map(Placed::into_worker)
@@ -5398,6 +5420,7 @@ mod tests {
                 &[],
                 placement::Stated::nothing,
                 placement::OwnPlacer(stage.policy_registry.engine()),
+                None,
                 None,
                 None,
             )
@@ -7611,6 +7634,7 @@ mod tests {
                     &[],
                     placement::Stated::nothing,
                     placement::OwnPlacer(stage.policy_registry.engine()),
+                    None,
                     None,
                     None,
                 )
@@ -13949,6 +13973,7 @@ mod tests {
                         &[],
                         placement::Stated::nothing,
                         placement::OwnPlacer(stage.policy_registry.engine()),
+                        None,
                         None,
                         None,
                     )

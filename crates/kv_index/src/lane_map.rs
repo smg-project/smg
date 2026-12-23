@@ -20,6 +20,7 @@ pub struct BlockRef {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TrackedRef(pub(crate) BlockRef, pub(crate) Option<u32>);
+pub(crate) type GenRef = (BlockRef, u32);
 
 const MIN_SLOTS: usize = 16;
 const AHEAD: usize = 8;
@@ -195,22 +196,19 @@ impl ChainBlockMap {
         }
     }
 
-    #[inline]
     pub(crate) fn is_tracked(&self) -> bool {
         self.gens.is_some()
     }
 
-    #[inline]
     pub(crate) fn get_tracked(&self, key: SequenceHash) -> Option<TrackedRef> {
-        let at = self.get(key)?;
-        let generation = self.gens.as_deref().and_then(|g| g.get(&key).copied());
-        Some(TrackedRef(at, generation))
+        let g = self.gens.as_deref().and_then(|g| g.get(&key).copied());
+        self.get(key).map(|at| TrackedRef(at, g))
     }
 
     #[cold]
     pub(crate) fn track_generations(&mut self, mut gen_of: impl FnMut(u32) -> u32) {
         debug_assert!(self.gens.is_none());
-        let gens: Gens = self.iter().map(|(key, at)| (key, gen_of(at.run))).collect();
+        let gens: Gens = self.iter().map(|(k, at)| (k, gen_of(at.run))).collect();
         self.gens = Some(Box::new(gens));
     }
 
@@ -277,12 +275,9 @@ impl ChainBlockMap {
         self.insert_slot(key, at)
     }
 
-    #[inline]
-    pub(crate) fn insert_tracked(&mut self, key: SequenceHash, at: BlockRef, generation: u32) {
-        self.insert_slot(key, at);
-        if let Some(gens) = &mut self.gens {
-            gens.insert(key, generation);
-        }
+    pub(crate) fn insert_tracked(&mut self, k: SequenceHash, (at, g): GenRef) -> Option<GenRef> {
+        let old = self.insert_slot(k, at);
+        old.zip(self.gens.as_deref_mut().and_then(|m| m.insert(k, g)))
     }
 
     #[inline]
@@ -332,14 +327,13 @@ impl ChainBlockMap {
         self.remove_slot(key)
     }
 
-    #[inline]
-    pub(crate) fn remove_tracked(&mut self, key: SequenceHash) {
-        self.remove_slot(key);
+    pub(crate) fn remove_tracked(&mut self, key: SequenceHash) -> Option<(BlockRef, u32)> {
+        let at = self.remove_slot(key)?;
+        let g = self.gens.as_deref_mut().and_then(|g| g.remove(&key));
         if self.len == 0 {
             self.gens = None;
-        } else if let Some(gens) = &mut self.gens {
-            gens.remove(&key);
         }
+        g.map(|g| (at, g))
     }
 
     #[inline]
@@ -418,25 +412,6 @@ impl ChainBlockMap {
         }
     }
 
-    #[cold]
-    pub(crate) fn remove_all_tracked(
-        &mut self,
-        keys: &[SequenceHash],
-        mut on_removed: impl FnMut(BlockRef, u32),
-    ) {
-        debug_assert!(self.gens.is_some());
-        for &key in keys {
-            if let Some(at) = self.remove_slot(key) {
-                if let Some(g) = self.gens.as_deref_mut().and_then(|g| g.remove(&key)) {
-                    on_removed(at, g);
-                }
-            }
-        }
-        if self.len == 0 {
-            self.gens = None;
-        }
-    }
-
     #[inline(always)]
     fn remove_all_in<V: Val>(
         (k, vals): Slots<'_, V>,
@@ -500,28 +475,6 @@ impl ChainBlockMap {
         }
     }
 
-    #[cold]
-    pub(crate) fn insert_run_tracked(
-        &mut self,
-        keys: impl ExactSizeIterator<Item = SequenceHash>,
-        first: BlockRef,
-        gen_id: u32,
-        mut on_moved: impl FnMut((BlockRef, u32), (BlockRef, u32)),
-    ) {
-        debug_assert!(self.gens.is_some());
-        for (i, key) in keys.enumerate() {
-            let (run, offset) = (first.run, first.offset + i as u32);
-            let at = BlockRef { run, offset };
-            let old_gen = self.gens.as_deref_mut().and_then(|g| g.insert(key, gen_id));
-            let next = (at, gen_id);
-            if let Some(old) = self.insert_slot(key, at).zip(old_gen) {
-                if old != next {
-                    on_moved(old, next);
-                }
-            }
-        }
-    }
-
     #[inline(always)]
     fn insert_run_in<V: Val>(
         (k, vals): Slots<'_, V>,
@@ -577,9 +530,9 @@ impl ChainBlockMap {
     }
 
     pub(crate) fn tracked_places(&self) -> impl Iterator<Item = TrackedRef> + '_ {
-        let gens = self.gens.as_deref();
+        let g = self.gens.as_deref();
         self.iter()
-            .map(move |(key, at)| TrackedRef(at, gens.and_then(|g| g.get(&key).copied())))
+            .map(move |(k, at)| TrackedRef(at, g.and_then(|m| m.get(&k).copied())))
     }
 
     #[cfg(test)]
