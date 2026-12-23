@@ -113,13 +113,8 @@ impl DecisionClock {
 
     /// Microseconds from this clock's origin to `at`, saturating at both ends.
     #[must_use]
-    #[inline]
     pub fn micros(&self, at: Instant) -> u64 {
-        let elapsed = at.saturating_duration_since(self.origin);
-        elapsed
-            .as_secs()
-            .saturating_mul(1_000_000)
-            .saturating_add(u64::from(elapsed.subsec_micros()))
+        u64::try_from(at.saturating_duration_since(self.origin).as_micros()).unwrap_or(u64::MAX)
     }
 
     #[inline(always)]
@@ -457,13 +452,20 @@ impl<'a> Live<'a> {
                     self.stamp(row);
                 }
             }
+        } else if AGED {
+            self.stamp_states(rows, states);
         } else {
             for (row, state) in rows.iter_mut().zip(states) {
                 Self::state_as(state.as_ref(), row);
-                if AGED {
-                    self.stamp(row);
-                }
             }
+        }
+    }
+
+    #[inline(never)]
+    fn stamp_states(&self, rows: &mut [Candidate], states: &[Arc<WorkerRuntime>]) {
+        for (row, state) in rows.iter_mut().zip(states) {
+            Self::state_as(state.as_ref(), row);
+            self.stamp(row);
         }
     }
 
@@ -486,10 +488,16 @@ impl<'a> Live<'a> {
     #[inline]
     fn stamp(&self, row: &mut Candidate) {
         if let Some(load) = &mut row.load {
-            let micros = self.now_micros.saturating_sub(row.load_sampled_at_micros);
-            load.report_age_ms = u32::try_from(micros / 1_000).unwrap_or(u32::MAX);
+            load.report_age_ms = report_age_ms(self.now_micros, row.load_sampled_at_micros);
         }
     }
+}
+
+#[inline(always)]
+fn report_age_ms(now_micros: u64, sampled_at_micros: u64) -> u32 {
+    let max_micros = u64::from(u32::MAX) * 1_000;
+    let micros = now_micros.saturating_sub(sampled_at_micros).min(max_micros);
+    (micros / 1_000) as u32
 }
 
 #[inline(always)]
@@ -537,8 +545,7 @@ fn apply_scored_row_regular<const STAMPS: bool>(
     row: &mut Candidate,
 ) {
     let report_age_ms = if STAMPS {
-        let micros = now_micros.saturating_sub(sampled_at_micros);
-        u32::try_from(micros / 1_000).unwrap_or(u32::MAX)
+        report_age_ms(now_micros, sampled_at_micros)
     } else {
         0
     };
@@ -1734,17 +1741,76 @@ impl PoolRecords {
         live: &Live<'_>,
         position: u32,
     ) -> Option<Candidate> {
-        let fixed = self.fixed.get(position as usize)?;
-        workers.get(position as usize)?;
-        let mut row = *fixed;
-        let singly = Singly::of_one(self, workers, live);
-        if live.rest {
-            singly.write_as::<true>(fixed, &mut row);
-        } else {
-            singly.write_as::<false>(fixed, &mut row);
+        let at = position as usize;
+        let fixed = self.fixed.get(at)?;
+        let worker = workers.get(at)?;
+        if let Some(loads) = live.loads {
+            return self.read_with_loads(fixed, worker, live, loads);
         }
-        if !singly.has_reported.get() && !live.stamps() {
-            live.stamp(&mut row);
+        let mut row = *fixed;
+        if live.rest {
+            live.object_as::<true>(None, worker.as_ref(), &mut row);
+        } else {
+            live.object_as::<false>(None, worker.as_ref(), &mut row);
+        }
+        Some(row)
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches PoolRecords::read sret layout for a tail call"
+    )]
+    fn read_with_loads(
+        &self,
+        fixed: &Candidate,
+        worker: &Arc<dyn Worker>,
+        live: &Live<'_>,
+        loads: &Arc<LoadSnapshot>,
+    ) -> Option<Candidate> {
+        let at = fixed.position as usize;
+        let mut row;
+        let from_reported =
+            if self.reported_snapshot.load(Ordering::Acquire) == Arc::as_ptr(loads) as usize {
+                let held = self.reported.load();
+                if let Some(src) = held
+                    .as_deref()
+                    .filter(|reported| reported.is_of(loads))
+                    .and_then(|reported| reported.rows.get(at))
+                {
+                    row = *src;
+                    true
+                } else {
+                    row = *fixed;
+                    false
+                }
+            } else {
+                row = *fixed;
+                false
+            };
+        if live.rest {
+            live.object_as::<true>(None, worker.as_ref(), &mut row);
+        } else {
+            live.object_as::<false>(None, worker.as_ref(), &mut row);
+        }
+        if from_reported {
+            live.age(&mut row);
+        } else {
+            let scored = match self.states.get(at) {
+                Some(handle) if handle.load_key().slot().is_some() => {
+                    loads.scored_rows().get_arc(handle.load_key(), worker)
+                }
+                _ => loads.scored_row_for(worker.as_ref()),
+            };
+            if let Some(scored) = scored {
+                if let Some(sampled_at_micros) = live.clock.micros_from_anchor(scored.oldest_packed)
+                {
+                    apply_scored_row(scored, sampled_at_micros, &mut row);
+                    live.stamp(&mut row);
+                } else if report_into_slow(worker, loads, live.clock, &mut row) {
+                    live.stamp(&mut row);
+                }
+            }
         }
         Some(row)
     }
@@ -1868,15 +1934,6 @@ impl<'a> Singly<'a> {
         Self::with(use_runtime, records, workers, live)
     }
 
-    #[inline(always)]
-    fn of_one(
-        records: &'a PoolRecords,
-        workers: &'a [Arc<dyn Worker>],
-        live: &'a Live<'a>,
-    ) -> Self {
-        Self::with(false, records, workers, live)
-    }
-
     fn rested(
         records: &'a PoolRecords,
         workers: &'a [Arc<dyn Worker>],
@@ -1925,7 +1982,7 @@ impl<'a> Singly<'a> {
 
     #[inline(always)]
     fn held_simple_rows(&self) -> Option<&[Candidate]> {
-        if !self.live.rest && self.use_runtime && self.simple && !self.live.stamps() {
+        if !self.live.rest && self.simple && !self.live.stamps() {
             self.held
                 .as_deref()
                 .and_then(|held| held.as_deref())
@@ -1944,6 +2001,24 @@ impl<'a> Singly<'a> {
         };
         *row = *src;
         Live::state_as(state.as_ref(), row);
+    }
+
+    #[inline(always)]
+    fn write_held_object_simple(
+        &self,
+        reported: &[Candidate],
+        fixed: &Candidate,
+        row: &mut Candidate,
+    ) {
+        let at = fixed.position as usize;
+        let (Some(src), Some(worker)) = (reported.get(at), self.workers.get(at)) else {
+            *row = *fixed;
+            return;
+        };
+        *row = *src;
+        #[cfg(test)]
+        RECORDS_WRITTEN.with(|written| written.set(written.get() + 1));
+        (row.health, row.in_flight) = object_stated(worker.as_ref());
     }
 
     #[inline(always)]
@@ -2021,13 +2096,7 @@ impl<'a> Singly<'a> {
                 *row = *fixed;
                 return;
             };
-            self.write_reported::<false>(
-                at,
-                fixed,
-                self.handles.get(at).map(Arc::as_ref),
-                worker,
-                row,
-            );
+            self.write_reported::<false>(at, fixed, worker, row);
             return;
         }
         let at = fixed.position as usize;
@@ -2162,19 +2231,19 @@ impl<'a> Singly<'a> {
     #[inline(always)]
     fn write_live<const REST: bool>(
         &self,
-        handle: Option<&WorkerRuntime>,
+        at: usize,
         worker: &Arc<dyn Worker>,
         row: &mut Candidate,
     ) {
         if REST {
             self.live.object_as::<true>(None, worker.as_ref(), row);
         } else if self.use_runtime {
-            if let Some(state) = handle {
+            if let Some(state) = self.handles.get(at) {
                 if self.simple {
-                    Live::state_as(state, row);
+                    Live::state_as(state.as_ref(), row);
                 } else {
                     self.live
-                        .object_as::<false>(Some(state), worker.as_ref(), row);
+                        .object_as::<false>(Some(state.as_ref()), worker.as_ref(), row);
                 }
             } else {
                 self.live.object_as::<false>(None, worker.as_ref(), row);
@@ -2189,7 +2258,6 @@ impl<'a> Singly<'a> {
         &self,
         at: usize,
         fixed: &Candidate,
-        handle: Option<&WorkerRuntime>,
         worker: &Arc<dyn Worker>,
         row: &mut Candidate,
     ) {
@@ -2202,11 +2270,11 @@ impl<'a> Singly<'a> {
         };
         if let Some(reported) = reported {
             *row = *reported;
-            self.write_live::<REST>(handle, worker, row);
+            self.write_live::<REST>(at, worker, row);
             self.live.age(row);
         } else {
             *row = *fixed;
-            self.write_live::<REST>(handle, worker, row);
+            self.write_live::<REST>(at, worker, row);
         }
     }
 
@@ -2217,19 +2285,18 @@ impl<'a> Singly<'a> {
             *row = *fixed;
             return;
         };
-        let handle = self.handles.get(at).map(Arc::as_ref);
         if self.live.loads.is_none() {
             *row = *fixed;
-            self.write_live::<REST>(handle, worker, row);
+            self.write_live::<REST>(at, worker, row);
             return;
         }
         if self.has_reported.get() {
-            self.write_reported::<REST>(at, fixed, handle, worker, row);
+            self.write_reported::<REST>(at, fixed, worker, row);
             return;
         }
         *row = *fixed;
-        self.write_live::<REST>(handle, worker, row);
-        let scored = match (self.scored_table, handle) {
+        self.write_live::<REST>(at, worker, row);
+        let scored = match (self.scored_table, self.handles.get(at)) {
             (Some(table), Some(h)) if h.load_key().slot().is_some() => {
                 table.get_arc(h.load_key(), worker)
             }

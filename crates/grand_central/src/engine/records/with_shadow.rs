@@ -255,7 +255,11 @@ fn draw_shadow(
             &mut write_slow
         }
     };
-    let mut widen = || singly.convert_whole();
+    let mut widen = || {
+        if !singly.has_reported.get() {
+            singly.convert_whole();
+        }
+    };
     let decided = engine.decide_drawn_with::<false>(
         drawn.live(),
         facts,

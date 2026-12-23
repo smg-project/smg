@@ -129,12 +129,17 @@ impl PoolRecords {
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
         let singly_ref = &singly;
-        let mut widen = move || singly_ref.convert_whole();
+        let mut widen = move || {
+            if !singly_ref.has_reported.get() {
+                singly_ref.convert_whole();
+            }
+        };
         let mut write_fast_simple;
         let mut write_fast_stamped_simple;
         let mut write_fast_full;
         let mut write_fast_stamped_full;
         let mut write_held_simple;
+        let mut write_held_object_simple;
         let mut write_slow;
         let write: &mut dyn FnMut(&Candidate, &mut Candidate) = if let Some((table, origin)) =
             singly.fast_regular_parts()
@@ -170,10 +175,17 @@ impl PoolRecords {
                 }
             }
         } else if let Some(reported) = singly.held_simple_rows() {
-            write_held_simple = move |fixed: &Candidate, row: &mut Candidate| {
-                singly_ref.write_held_simple(reported, fixed, row);
-            };
-            &mut write_held_simple
+            if singly.use_runtime {
+                write_held_simple = move |fixed: &Candidate, row: &mut Candidate| {
+                    singly_ref.write_held_simple(reported, fixed, row);
+                };
+                &mut write_held_simple
+            } else {
+                write_held_object_simple = move |fixed: &Candidate, row: &mut Candidate| {
+                    singly_ref.write_held_object_simple(reported, fixed, row);
+                };
+                &mut write_held_object_simple
+            }
         } else {
             write_slow = move |fixed: &Candidate, row: &mut Candidate| singly_ref.write(fixed, row);
             &mut write_slow
@@ -208,7 +220,11 @@ impl PoolRecords {
         rows: &mut Vec<Candidate>,
         scratch: &mut Scratch,
     ) -> Option<Decision> {
-        if self.places.is_empty() {
+        if self.places.is_empty()
+            || cx.places.is_some()
+            || facts.attempt != 0
+            || !facts.tried.is_empty()
+        {
             return None;
         }
         if rows.len() < self.len() {
@@ -217,7 +233,11 @@ impl PoolRecords {
         let rows = &mut rows[..self.len()];
         let singly = Singly::new(self, workers, live);
         let singly_ref = &singly;
-        let mut widen = move || singly_ref.convert_whole();
+        let mut widen = move || {
+            if !singly_ref.has_reported.get() {
+                singly_ref.convert_whole();
+            }
+        };
         let mut write_fast;
         let mut write_slow;
         let write: &mut dyn FnMut(&Candidate, &mut Candidate) = match singly
@@ -456,12 +476,14 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
             if engine.folds(drawn) {
                 return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
             }
-        } else if let Some(decision) = drawn.and_then(|drawn| {
-            pool.claim(
-                engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-            )
-        }) {
-            return decision;
+        } else if cx.places.is_none() {
+            if let Some(decision) = drawn.and_then(|drawn| {
+                pool.claim(
+                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                )
+            }) {
+                return decision;
+            }
         }
         let (rows, pool_facts, scratch) = buffers.write_whole(pool, workers, live);
         pool.pass::<ASKED>(engine, facts, &pool_facts, rows, cx, scratch)
@@ -527,7 +549,11 @@ fn by_canary_as<const VETOED: bool>(
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
                         let singly_ref = &singly;
-                        let mut widen = move || singly_ref.convert_whole();
+                        let mut widen = move || {
+                            if !singly_ref.has_reported.get() {
+                                singly_ref.convert_whole();
+                            }
+                        };
                         let mut write_fast;
                         let mut write_slow;
                         let write: &mut dyn FnMut(&Candidate, &mut Candidate) = match singly
@@ -561,10 +587,12 @@ fn by_canary_as<const VETOED: bool>(
                             scratch,
                         );
                     }
-                } else if let Some(decision) = pool.claim(
-                    engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
-                ) {
-                    return decision;
+                } else if cx.places.is_none() {
+                    if let Some(decision) = pool.claim(
+                        engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                    ) {
+                        return decision;
+                    }
                 }
             }
         }
