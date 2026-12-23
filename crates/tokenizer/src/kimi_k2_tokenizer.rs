@@ -25,12 +25,21 @@ pub(crate) fn apply_reserved_special_tokens(
     added_tokens: &mut HashMap<String, TokenIdType>,
     base_vocab_size: usize,
 ) {
+    fill_reserved_special_tokens(added_tokens, base_vocab_size, NUM_RESERVED_SPECIAL_TOKENS);
+}
+
+/// Name the `count` slots from `base_vocab_size` that hold no token `<|reserved_token_{id}|>`.
+pub(crate) fn fill_reserved_special_tokens(
+    added_tokens: &mut HashMap<String, TokenIdType>,
+    base_vocab_size: usize,
+    count: usize,
+) {
     let Ok(start) = TokenIdType::try_from(base_vocab_size) else {
         return;
     };
 
     let occupied_ids: HashSet<TokenIdType> = added_tokens.values().copied().collect();
-    for offset in 0..NUM_RESERVED_SPECIAL_TOKENS {
+    for offset in 0..count {
         let id = start + offset as TokenIdType;
         if occupied_ids.contains(&id) {
             continue;
@@ -139,6 +148,31 @@ mod tests {
         assert_eq!(
             tokenizer.id_to_token(4).as_deref(),
             Some("<|reserved_token_4|>")
+        );
+    }
+
+    #[test]
+    fn qwen4_reserved_special_tokens_are_synthesized() {
+        let dir = write_kimi_dir(
+            MINIMAL_TIKTOKEN_MODEL,
+            r#"{
+                "tokenizer_class": "Qwen4Tokenizer",
+                "added_tokens_decoder": {
+                    "2": { "content": "<|endoftext|>", "special": true }
+                }
+            }"#,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+
+        assert_eq!(tokenizer.id_to_token(2).as_deref(), Some("<|endoftext|>"));
+        assert_eq!(
+            tokenizer.id_to_token(277).as_deref(),
+            Some("<|reserved_token_277|>")
+        );
+        assert_eq!(tokenizer.id_to_token(278), None);
+        assert_eq!(
+            tokenizer.decode(&[277], false).unwrap(),
+            "<|reserved_token_277|>"
         );
     }
 
