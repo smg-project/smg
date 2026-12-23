@@ -4112,6 +4112,15 @@ async fn stale_pod_a_sibling_probe_after_goaway_cannot_verify_replaced_pod_b_soc
     .await
     .expect("client observed GOAWAY on pod-a sibling");
 
+    let primary_end = primary.shared.live().expect("primary conn 1 live").end;
+    let peer = primary_end.peer_addr.get().copied();
+    let (gen, cur, conn2_end) = {
+        let g = primary.shared.peer();
+        let cur = Arc::clone(g.sibling.as_ref().expect("sibling allocated"));
+        let conn2_end = cur.live().expect("conn 2 live").end;
+        (g.gen, cur, conn2_end)
+    };
+
     let ch2 = primary.clone();
     #[expect(clippy::disallowed_methods, reason = "test concurrent sibling probe 2")]
     let probe2 = tokio::spawn(async move { ch2.prepare_sibling().await });
@@ -4121,16 +4130,39 @@ async fn stale_pod_a_sibling_probe_after_goaway_cannot_verify_replaced_pod_b_soc
         .expect("probe 2 replaced sibling socket with pod-b")
         .expect("p2 entered");
 
-    // Release pod-a's draining probe first: its stale matching ID MUST NOT verify pod-b's socket.
-    let _ = p1_release_tx.send(());
-    let res1 = tokio::time::timeout(Duration::from_secs(5), probe1)
+    // Keep pod-a's displaced probe pending: displacement must abort conn 2 without waiting 10s.
+    let res1 = tokio::time::timeout(Duration::from_secs(1), probe1)
         .await
-        .expect("probe 1 finishes")
+        .expect(
+            "displaced unverified probe 1 must abort promptly instead of waiting connect_timeout",
+        )
         .expect("probe 1 joins")
         .expect("probe 1 result");
     assert!(
         !res1.is_isolated(),
         "stale pod-a probe after GOAWAY must not report isolated sibling"
+    );
+    assert!(
+        conn2_end.closed.load(Ordering::Acquire),
+        "displaced unverified conn 2 driver must be aborted on replacement"
+    );
+    assert!(
+        primary.shared.peer().mode != super::SiblingMode::Verified,
+        "displaced pod-a probe must not mark replaced pod-b sibling Verified"
+    );
+    let pod_a = http::HeaderValue::from_static("pod-a");
+    let stale_ok = primary.shared.finish_sibling_probe(
+        &primary_end,
+        gen,
+        peer,
+        &cur,
+        &pod_a,
+        Some(&conn2_end),
+        Ok(Some(pod_a.clone())),
+    );
+    assert!(
+        stale_ok.is_none(),
+        "stale pod-a matching ID must not verify replaced pod-b socket"
     );
     assert!(
         primary.shared.peer().mode != super::SiblingMode::Verified,
@@ -4160,6 +4192,7 @@ async fn stale_pod_a_sibling_probe_after_goaway_cannot_verify_replaced_pod_b_soc
         );
     }
 
+    drop(p1_release_tx);
     accept_task.abort();
 }
 
@@ -4891,6 +4924,463 @@ async fn verified_draining_sibling_survives_mismatched_replacement_until_primary
     assert_eq!(err.code(), tonic::Code::OutOfRange);
 
     drop(stream1_hold_tx);
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn draining_verified_sibling_aborts_when_primary_identity_changes_on_same_connection() {
+    use std::{sync::PoisonError, task::Waker};
+
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let primary_is_pod_b = Arc::new(AtomicBool::new(false));
+    let (stream1_hold_tx, stream1_hold_rx) = oneshot::channel::<()>();
+    let (stream2_hold_tx, stream2_hold_rx) = oneshot::channel::<()>();
+    let s1_hold = Arc::new(Mutex::new(Some(stream1_hold_rx)));
+    let s2_hold = Arc::new(Mutex::new(Some(stream2_hold_rx)));
+    let primary_is_pod_b_srv = Arc::clone(&primary_is_pod_b);
+    let s1_hold_srv = Arc::clone(&s1_hold);
+    let s2_hold_srv = Arc::clone(&s2_hold);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server switching publisher identity on an existing primary connection"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let is_b = Arc::clone(&primary_is_pod_b_srv);
+            let s1_rx = Arc::clone(&s1_hold_srv);
+            let s2_rx = Arc::clone(&s2_hold_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    let path = req.uri().path();
+                    if conn_idx == 2 && path == "/s/SubscribeKvEvents" {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("stream1 headers");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(b"pod-a-batch-1"), false);
+                            h2.graceful_shutdown();
+                            if let Some(hold_rx) =
+                                s1_rx.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "hold draining pod-a KV stream open"
+                                )]
+                                tokio::spawn(async move {
+                                    let _ = hold_rx.await;
+                                    drop(send);
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    if conn_idx == 3 && path == "/s/SubscribeLoads" {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("stream2 headers");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(b"pod-a-loads-1"), false);
+                            h2.graceful_shutdown();
+                            if let Some(hold_rx) =
+                                s2_rx.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "hold second GOAWAY pod-a stream open"
+                                )]
+                                tokio::spawn(async move {
+                                    let _ = hold_rx.await;
+                                    drop(send);
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    let id = if conn_idx == 1 && is_b.load(Ordering::Acquire) {
+                        "pod-b"
+                    } else {
+                        "pod-a"
+                    };
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+                let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects on conn 1");
+    let primary1_end = primary.shared.live().expect("primary conn 1 live").end;
+
+    // Verify conn 2 (pod-a), open KV stream 1, and observe its graceful GOAWAY.
+    let prep1 = primary
+        .prepare_sibling()
+        .await
+        .expect("prepare isolated sibling conn 2");
+    assert!(prep1.is_isolated());
+    let (mut sib1_ch, _) = primary
+        .kv_channel(Some(true), Some(prep1))
+        .await
+        .expect("select verified sibling conn 2");
+    let conn2_end = sib1_ch.shared.live().expect("conn 2 live").end;
+    let resp1 = call(
+        &mut sib1_ch,
+        request("/s/SubscribeKvEvents", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("KV stream opens on conn 2");
+    let mut body1 = resp1.into_body();
+    let frame1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("frame 1 arrives")
+    .expect("frame 1 present")
+    .expect("frame 1 ok");
+    assert_eq!(
+        frame1.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-batch-1"))
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dead = sib1_ch.shared.live().is_some_and(|mut c| {
+                let mut cx = Context::from_waker(Waker::noop());
+                matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))
+            });
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed GOAWAY on conn 2");
+
+    // Reprobe parks conn 2 in PeerState::draining and verifies conn 3 (pod-a), which also GOAWAYs.
+    let (mut sib2_ch, _) = primary
+        .kv_channel(Some(false), None)
+        .await
+        .expect("loads-only reprobe verifies conn 3");
+    let conn3_end = sib2_ch.shared.live().expect("conn 3 live").end;
+    assert_eq!(primary.shared.peer().draining.len(), 1);
+    let resp2 = call(
+        &mut sib2_ch,
+        request("/s/SubscribeLoads", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("loads stream opens on conn 3");
+    let mut body2 = resp2.into_body();
+    let loads1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body2).poll_frame(cx)),
+    )
+    .await
+    .expect("loads frame 1 arrives")
+    .expect("loads frame 1 present")
+    .expect("loads frame 1 ok");
+    assert_eq!(
+        loads1.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-loads-1"))
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dead = sib2_ch.shared.live().is_some_and(|mut c| {
+                let mut cx = Context::from_waker(Waker::noop());
+                matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))
+            });
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed GOAWAY on conn 3");
+
+    // Primary changes publisher identity to pod-b on the existing primary conn 1 (no redial).
+    primary_is_pod_b.store(true, Ordering::Release);
+    let (fallback_ch, _) = primary
+        .kv_channel(Some(false), None)
+        .await
+        .expect("loads-only reprobe detects pod-b on primary and falls back on pod-a sibling");
+    assert!(Arc::ptr_eq(&fallback_ch.shared, &primary.shared));
+    assert!(
+        Arc::ptr_eq(
+            &primary.shared.live().expect("primary still live").end,
+            &primary1_end
+        ),
+        "primary identity change occurred on the existing primary connection"
+    );
+    let aborted1 = tokio::time::timeout(
+        Duration::from_secs(1),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("draining pod-a KV stream in PeerState::draining must abort when primary identity changes on same connection");
+    assert!(
+        matches!(aborted1, Some(Err(_))),
+        "draining pod-a KV stream must terminate with error, got {aborted1:?}"
+    );
+    assert!(conn2_end.closed.load(Ordering::Acquire));
+
+    let aborted2 = tokio::time::timeout(
+        Duration::from_secs(1),
+        poll_fn(|cx| Pin::new(&mut body2).poll_frame(cx)),
+    )
+    .await
+    .expect(
+        "GOAWAY pod-a sibling stream must abort when primary identity changes on same connection",
+    );
+    assert!(
+        matches!(aborted2, Some(Err(_))),
+        "GOAWAY pod-a sibling stream must terminate with error, got {aborted2:?}"
+    );
+    assert!(conn3_end.closed.load(Ordering::Acquire));
+    {
+        let g = primary.shared.peer();
+        assert!(g.mode == super::SiblingMode::Shared);
+        assert!(
+            g.draining.is_empty(),
+            "PeerState::draining must be empty after primary identity change"
+        );
+    }
+
+    let err = primary
+        .prepare_sibling()
+        .await
+        .expect_err("prepare_sibling must still report OutOfRange after loads-only reprobe");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+
+    drop((stream1_hold_tx, stream2_hold_tx));
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn stale_sibling_mismatch_while_live_slot_empty_cannot_cache_shared() {
+    use std::{sync::PoisonError, task::Waker};
+
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (conn3_drop_tx, conn3_drop_rx) = oneshot::channel::<()>();
+    let c3_drop = Arc::new(Mutex::new(Some(conn3_drop_rx)));
+    let c3_drop_srv = Arc::clone(&c3_drop);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test server exercising delayed sibling mismatch while live slot is empty"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let c3_rx = Arc::clone(&c3_drop_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                if conn_idx == 3 {
+                    let mut drop_rx = c3_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .expect("conn3 drop rx");
+                    loop {
+                        tokio::select! {
+                            _ = &mut drop_rx => break,
+                            next = h2.accept() => {
+                                let Some(Ok((_req, mut respond))) = next else { break; };
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                                    .header("grpc-status", "0")
+                                    .body(())
+                                    .expect("response");
+                                let _ = respond.send_response(reply, true);
+                            }
+                        }
+                    }
+                    return;
+                }
+                let id = if conn_idx == 2 { "pod-b" } else { "pod-a" };
+                while let Some(Ok((_req, mut respond))) = h2.accept().await {
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                    if conn_idx == 2 {
+                        h2.graceful_shutdown();
+                    }
+                }
+                let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects to pod-a");
+    let primary_end = primary.shared.live().expect("primary conn 1 live").end;
+    let peer = primary_end.peer_addr.get().copied();
+    let cur = primary.shared.sibling();
+    let gen = primary.shared.peer().gen;
+
+    // Probe 1 hits conn 2 (pod-b), receives a mismatching ID before conn 2 GOAWAYs, and stalls
+    // before finish_sibling_probe runs.
+    let mut sc1 = primary.clone();
+    sc1.shared = Arc::clone(&cur);
+    let (probed1, conn2_end) = sc1.probe_id().await;
+    assert_eq!(
+        probed1.as_ref().expect("probe 1 ok"),
+        &Some(http::HeaderValue::from_static("pod-b"))
+    );
+    let conn2_end = conn2_end.expect("probe 1 captured conn 2 end");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dead = cur.live().is_some_and(|mut c| {
+                let mut cx = Context::from_waker(Waker::noop());
+                matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))
+            });
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed GOAWAY on conn 2");
+
+    // Probe 2 verifies replacement conn 3 (pod-a) on the same sibling Shared, then conn 3 closes.
+    let prep2 = primary
+        .prepare_sibling()
+        .await
+        .expect("probe 2 verifies pod-a conn 3");
+    assert!(prep2.is_isolated());
+    let conn3_end = cur.live().expect("conn 3 live").end;
+    let _ = conn3_drop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !conn3_end.closed.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("conn 3 closed");
+
+    // Hold cur.dial so Probe 3 clears cur.live via take_live and pauses before conn 4 installs.
+    let dial_guard = cur.dial.lock().await;
+    let ch3 = primary.clone();
+    #[expect(clippy::disallowed_methods, reason = "test concurrent sibling probe 3")]
+    let probe3 = tokio::spawn(async move { ch3.prepare_sibling().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !(cur.live().is_none()
+            && primary.shared.peer().mode == super::SiblingMode::Unverified)
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("verify_sibling cleared cur.live before replacement conn 4 installed");
+
+    // Delayed pod-b mismatch and delayed error carrying conn2_end must be discarded when live is None.
+    let pod_a = http::HeaderValue::from_static("pod-a");
+    assert!(primary
+        .shared
+        .finish_sibling_probe(
+            &primary_end,
+            gen,
+            peer,
+            &cur,
+            &pod_a,
+            Some(&conn2_end),
+            probed1,
+        )
+        .is_none());
+    {
+        let g = primary.shared.peer();
+        assert!(
+            g.mode == super::SiblingMode::Unverified,
+            "stale mismatch carrying displaced End must not cache Shared when cur_live is None"
+        );
+        assert!(
+            g.sibling.as_ref().is_some_and(|x| Arc::ptr_eq(x, &cur)),
+            "stale mismatch must not clear active sibling slot mid-dial"
+        );
+    }
+    assert!(primary
+        .shared
+        .finish_sibling_probe(
+            &primary_end,
+            gen,
+            peer,
+            &cur,
+            &pod_a,
+            Some(&conn2_end),
+            Err(tonic::Status::unavailable("stale displaced probe")),
+        )
+        .is_none());
+    assert!(
+        primary
+            .shared
+            .peer()
+            .sibling
+            .as_ref()
+            .is_some_and(|x| Arc::ptr_eq(x, &cur)),
+        "stale error carrying displaced End must not clear active sibling slot mid-dial"
+    );
+
+    // Releasing cur.dial lets conn 4 complete isolation without needing a primary redial.
+    drop(dial_guard);
+    let prep3 = tokio::time::timeout(Duration::from_secs(5), probe3)
+        .await
+        .expect("probe 3 finishes")
+        .expect("probe 3 joins")
+        .expect("probe 3 succeeds");
+    assert!(
+        prep3.is_isolated(),
+        "replacement pod-a conn 4 must isolate after stale pod-b mismatch is discarded"
+    );
+    assert!(primary.shared.peer().mode == super::SiblingMode::Verified);
+
     accept_task.abort();
 }
 

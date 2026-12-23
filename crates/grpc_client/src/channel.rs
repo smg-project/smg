@@ -725,7 +725,7 @@ impl Channel {
             Some(true) => RESYNC_EVENTS,
             Some(false) => 0,
         };
-        let (sib, gen, mode) = {
+        let (sib, mut gen, mode) = {
             let g = s.peer();
             if !s.is_same_live(&p.end) {
                 return Err(tonic::Status::unavailable(
@@ -761,7 +761,11 @@ impl Channel {
                 s.is_same_live(&p.end) && prim_end.as_ref().is_some_and(|e| Arc::ptr_eq(e, &p.end));
             if ok {
                 let pid = id_p.clone().map_or(PeerId::Missing, PeerId::Known);
-                s.note_peer(peer, pid, gen);
+                if let Some(next_gen) = s.note_peer(peer, pid, gen) {
+                    gen = next_gen;
+                } else {
+                    ok = false;
+                }
             }
             if s.take_moved(bit) {
                 return Err(tonic::Status::out_of_range("KV peer changed"));
@@ -801,23 +805,16 @@ impl Channel {
         let s = &self.shared;
         let sib_live = |x: &Shared| Shared::sib_live_conn(x, peer).is_some();
         let Some(id) = id_p else {
-            let (abort, evicted) = {
+            let abort = {
                 let mut g = s.peer();
                 let keep = g.mode == Verified && g.sibling.as_deref().is_some_and(sib_live);
                 if s.is_same_live(end) && g.gen == gen && !keep {
-                    let evicted = (g.mode == Verified)
-                        .then(|| g.sibling.as_deref().and_then(Shared::take_live))
-                        .flatten()
-                        .and_then(|old| g.retain_draining(old.end));
                     g.mode = ModeShared;
-                    (g.sibling.take(), evicted)
+                    g.sibling.take()
                 } else {
-                    (None, None)
+                    None
                 }
             };
-            if let Some(end) = evicted {
-                end.abort_driver();
-            }
             if let Some(dead) = abort {
                 dead.abort_stale_live();
             }
@@ -1021,44 +1018,43 @@ impl Shared {
             let same_gen = self.is_same_live(end) && g.gen == gen;
             let same_sib = same_gen && g.sibling.as_ref().is_some_and(|x| Arc::ptr_eq(x, cur));
             let cur_live = same_sib.then(|| cur.live()).flatten();
+            let same_end = matches!(
+                (sib_end, &cur_live),
+                (Some(se), Some(c)) if Arc::ptr_eq(&c.end, se)
+            );
             match (same_gen, same_sib, g.mode, probed) {
                 (true, true, Unverified, Ok(Some(sid))) if sid == *id => {
-                    match (sib_end, &cur_live) {
-                        (Some(se), Some(c)) if Arc::ptr_eq(&c.end, se) => {
-                            if peer.is_some()
-                                && c.end.peer_addr.get().copied() == peer
-                                && Self::is_conn_ready(c)
-                            {
-                                g.mode = Verified;
-                                (Some(Arc::clone(cur)), None, None)
-                            } else {
-                                (
-                                    None,
-                                    g.sibling.take(),
-                                    Some("sibling closed after probe".to_owned()),
-                                )
-                            }
+                    if let (true, Some(c)) = (same_end, &cur_live) {
+                        if peer.is_some()
+                            && c.end.peer_addr.get().copied() == peer
+                            && Self::is_conn_ready(c)
+                        {
+                            g.mode = Verified;
+                            (Some(Arc::clone(cur)), None, None)
+                        } else {
+                            (
+                                None,
+                                g.sibling.take(),
+                                Some("sibling closed after probe".to_owned()),
+                            )
                         }
-                        _ => (None, None, None),
+                    } else {
+                        (None, None, None)
                     }
                 }
                 (true, true, Unverified, Ok(_)) => {
-                    let superseded = matches!(
-                        (sib_end, &cur_live),
-                        (Some(se), Some(c)) if !Arc::ptr_eq(&c.end, se)
-                    );
-                    if superseded {
-                        (None, None, None)
-                    } else {
+                    if same_end {
                         g.mode = ModeShared;
                         (None, g.sibling.take(), None)
+                    } else {
+                        (None, None, None)
                     }
                 }
                 (true, true, Unverified, Err(e)) => {
                     let superseded = match (sib_end, &cur_live) {
-                        (Some(se), Some(c)) => !Arc::ptr_eq(&c.end, se),
+                        (Some(_), _) => !same_end,
                         (None, Some(c)) => Self::is_conn_ready(c),
-                        _ => false,
+                        (None, None) => false,
                     };
                     if superseded {
                         (None, None, None)
@@ -1091,43 +1087,50 @@ impl Shared {
     fn peer(&self) -> std::sync::MutexGuard<'_, PeerState> {
         self.peer_state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn note_peer(&self, peer: Option<std::net::SocketAddr>, id: PeerId, expected_gen: u64) {
-        let mut g = self.peer();
-        let (sib, draining) = Self::note_peer_locked(&mut g, peer, Some(id), Some(expected_gen));
-        debug_assert!(sib.is_none() && draining.is_empty());
+    fn note_peer(
+        &self,
+        peer: Option<std::net::SocketAddr>,
+        id: PeerId,
+        expected_gen: u64,
+    ) -> Option<u64> {
+        let (next_gen, sib, draining) = {
+            let mut g = self.peer();
+            if g.gen != expected_gen {
+                return None;
+            }
+            let (sib, draining) = Self::note_peer_locked(&mut g, peer, Some(id));
+            (g.gen, sib, draining)
+        };
+        if let Some(sib) = sib {
+            sib.abort_stale_live();
+        }
+        for end in draining {
+            end.abort_driver();
+        }
+        Some(next_gen)
     }
     fn note_peer_locked(
         g: &mut PeerState,
         peer: Option<std::net::SocketAddr>,
         id: Option<PeerId>,
-        expected_gen: Option<u64>,
     ) -> (Option<Arc<Shared>>, Vec<Arc<End>>) {
-        if expected_gen.is_some_and(|e| g.gen != e) {
-            return (None, Vec::new());
-        }
         let moved = g.addr.is_some() && peer.is_some() && g.addr != peer;
         let diff = matches!(&id, Some(n) if g.id != PeerId::Unprobed && g.id != *n);
         g.addr = if moved { peer } else { g.addr.or(peer) };
         if moved || diff {
             g.moved |= RESYNC_EVENTS | RESYNC_PREPARE;
         }
-        match (moved, id) {
-            (_, Some(new)) => {
-                g.id = new;
-                (None, Vec::new())
+        if let Some(new) = id {
+            g.id = new;
+            if !moved && !diff {
+                return (None, Vec::new());
             }
-            (true, None) => {
-                g.id = PeerId::Unprobed;
-                g.mode = SiblingMode::Unverified;
-                g.gen += 1;
-                (g.sibling.take(), mem::take(&mut g.draining))
-            }
-            (false, None) => {
-                g.mode = SiblingMode::Unverified;
-                g.gen += 1;
-                (g.sibling.take(), mem::take(&mut g.draining))
-            }
+        } else if moved {
+            g.id = PeerId::Unprobed;
         }
+        g.mode = SiblingMode::Unverified;
+        g.gen += 1;
+        (g.sibling.take(), mem::take(&mut g.draining))
     }
     fn take_moved(&self, bit: u8) -> bool {
         let mut g = self.peer();
@@ -1299,6 +1302,9 @@ impl Shared {
                 connection.end.abort_driver();
                 return Err("primary peer changed".into());
             }
+            if let Some(prev) = &prev {
+                prev.end.abort_driver();
+            }
             prev
         } else {
             let (prev, old_sib, old_draining) = {
@@ -1308,12 +1314,8 @@ impl Shared {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .replace(connection.clone());
-                let (old_sib, old_draining) = Self::note_peer_locked(
-                    &mut g,
-                    connection.end.peer_addr.get().copied(),
-                    None,
-                    None,
-                );
+                let (old_sib, old_draining) =
+                    Self::note_peer_locked(&mut g, connection.end.peer_addr.get().copied(), None);
                 (prev, old_sib, old_draining)
             };
             if let Some(sib) = old_sib {
