@@ -25,7 +25,7 @@ fn publish_poll_at(
         run,
         worker.model_id(),
         members,
-        vec![PollAnswer::new(asked, None, engine)],
+        vec![PollAnswer::new(asked, 0, None, engine)],
     ));
 }
 

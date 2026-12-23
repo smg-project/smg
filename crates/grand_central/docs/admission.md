@@ -1945,6 +1945,9 @@ Log lines come at an edge, and none at a request:
 - WARN where a load limit's pool counts no worker, and INFO where it counts one again.
   An encoders' load limit with no list that holds a worker gets a WARN of its own: it closes nothing.
 
+- No WARN is written for a non-encoder pool that never counted a worker and lists none.
+  Where a warned load limit retires with no list naming its model, an INFO line (`is retired`) closes the warning.
+
 - INFO at the close, with the count of requests refused.
 
 ## What can go wrong
