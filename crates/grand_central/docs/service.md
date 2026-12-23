@@ -1249,9 +1249,10 @@ The controller also records it on the served worker's circuit breaker, under a l
   Its registrations are still to come, and a row may wait for its probes.
 
 - That leader holds a watch that resumes from a position of another run, one its log never held.
-  A position under a term reused by a restore from another take, an unverified restore or a rollback counts as another run's too.
   The stream stays open and silent.
   Its watcher keeps the list it holds.
+
+- A position under a term reused by a restore from another take, an unverified restore or a rollback counts as another run's too.
 
 - A watch that resumes from a position that leader's own log passed and no longer holds follows this run.
   It gets `SnapshotRequired` at once, as ever, and turns nothing: the leader goes on deciding.

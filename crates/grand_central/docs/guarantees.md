@@ -402,13 +402,15 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Regaining sync restores eligibility for the shorter wait.
 
 - A standby loses sync immediately when its leader requests a restore, an event is rejected, a message cannot be decoded or read, or the lease names another take.
-  So does a new stream whose first batch shows the standby behind the head, or arrives without `x-smg-take-verified` from another take than the standby recorded for its place.
+
+- A new stream also loses sync if its first batch shows the standby behind the head, or arrives without `x-smg-take-verified` from another take than the standby recorded.
 
 - A stream that only ends or times out keeps the last frame until the sync bound lapses.
 
 - After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
-  A new stream after a plain break resumes from the standby's place only when `ReplicaHello` fields 8 and 9 match the take that wrote that place.
-  Otherwise the leader sends a snapshot, so an older standby that omits those fields restores in full on every nonzero reconnect.
+
+- A new stream after a plain break resumes from the standby's place only when `ReplicaHello` fields 8 and 9 match the take that wrote that place.
+  Otherwise the leader sends a snapshot, so older standbys restore in full on every nonzero reconnect.
 
 - The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
   Reads and readiness check its age now.
