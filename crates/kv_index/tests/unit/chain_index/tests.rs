@@ -1819,7 +1819,7 @@ fn shifted_store_across_forwarded_single_block_runs_refills_via_run_index() {
     let init = [blk(50), blk(51), blk(52), blk(53)];
     multi.apply_stored(w, &init, None, &mut mw).expect("init");
     let run_id = mw.get(init[0].seq_hash).expect("run").run;
-    let swapped = [blk(50), blk(51), blk(53), blk(52)];
+    let swapped = [blk(50), blk(52), blk(51), blk(53)];
     let pending = [
         Placed {
             run: run_id,
@@ -1900,6 +1900,13 @@ fn store_in_run_classifies_already_held_prefix_and_newly_held_suffix() {
     let mut full_pending = PendingRuns::Empty;
     {
         let mut meta = writer.meta.lock();
+        assert!(!has(coverage, b));
+        assert!(matches!(
+            index.split_locked(run_id, &mut meta, 8),
+            Ok(suffix_id) if suffix_id != GONE
+        ));
+        assert!(has(coverage, b));
+        assert_eq!(run.partials.load(Ordering::Relaxed), NONE);
         assert!(matches!(
             index.store_in_run(
                 b,
