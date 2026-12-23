@@ -463,7 +463,9 @@ impl LoadLimits {
         };
         for (at, (rule, counted)) in self.limits().enumerate() {
             if rule.pool == pool {
-                let bit = NOT_READY | uncounted_bit(at);
+                let bit = NOT_READY
+                    | uncounted_bit(at)
+                    | if rule.reads_report() { UNREPORTED } else { 0 };
                 turned(was & bit == 0, is & bit == 0, counted);
             }
         }
@@ -509,7 +511,7 @@ impl<'a> PendingFree<'a> {
                 }
             }
         }
-        if (mid ^ next) & UNCOUNTED != 0 {
+        if (mid ^ next) & (UNCOUNTED | UNREPORTED) != 0 {
             self.load_limits.moved_counted(self.pool, mid, next);
         }
     }

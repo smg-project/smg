@@ -473,7 +473,7 @@ pub struct Trace {
 }
 ```
 
-`Queue` (the request waits) is answered by the engine over worker lists under an admission in `enforce`, where its host holds requests ([the admission step](admission.md)).
+`Queue` (the request waits) is answered by the engine over worker lists under an admission with a written `scheduler`, where its host holds requests ([the admission step](admission.md)).
 No built-in stage issues one.
 
 A pair's refusal names the side it is for (`Shed::side`): the role the gateway's own pair selection names in the same refusal, for which a host answers.
