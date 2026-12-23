@@ -179,6 +179,7 @@ impl RowWords {
 #[cfg(test)]
 thread_local! {
     pub(crate) static RECORDS_WRITTEN: Cell<u32> = const { Cell::new(0) };
+    pub(crate) static REBASE_VISITS: Cell<u32> = const { Cell::new(0) };
 }
 
 impl<'a> Live<'a> {
@@ -510,7 +511,7 @@ fn report_into(
     loads: &LoadSnapshot,
     live: &Live<'_>,
     row: &mut Candidate,
-    decay: Option<(&mut DecaySlots, usize)>,
+    decay: Option<&mut (DecaySlots, Vec<u32>, usize)>,
 ) -> bool {
     let Some(scored) = loads.scored_with_baseline_for(worker.as_ref()) else {
         return false;
@@ -520,12 +521,13 @@ fn report_into(
         row.decode_slot = slot;
     }
     let prefill = scored.running_prefill.map(|p| {
-        if let (Some((out, len)), Some(d)) = (decay, p.decay()) {
+        if let (Some((out, at, len)), Some(d)) = (decay, p.decay()) {
             if out.is_empty() {
-                *out = vec![None; len].into();
+                *out = vec![None; *len].into();
             }
             if let Some(cell) = out.get_mut(row.position as usize) {
                 *cell = Some(d.clone());
+                at.push(row.position);
             }
         }
         p.tokens_at(live.now)
@@ -604,8 +606,6 @@ pub(super) fn stated_signals<'c>(
     ReportSignals::new(cells.row(0).unwrap_or_default())
 }
 
-type DecaySlots = Box<[Option<RunningPrefillDecay>]>;
-
 #[derive(Debug)]
 struct Reported {
     /// Named and not held, so the snapshot's place in memory is never taken by a later snapshot and
@@ -614,6 +614,7 @@ struct Reported {
     since_micros: u64,
     rows: Box<[Candidate]>,
     prefill_decay: DecaySlots,
+    decaying: Box<[u32]>,
     all: bool,
     cells: SignalCells,
     /// The number these rows are known by ([`serial`]): what a thread's
@@ -634,19 +635,20 @@ impl Reported {
         now_micros <= self.since_micros
     }
 
-    #[inline]
     fn rebase(&self, rows: &mut [Candidate], now: Instant) {
-        for (p, row) in self.prefill_decay.iter().zip(rows) {
-            if let (Some(p), Some(l)) = (p, &mut row.load) {
-                l.running_prefill_tokens = p.tokens_at(now);
+        for &at in &*self.decaying {
+            #[cfg(test)]
+            REBASE_VISITS.with(|v| v.set(v.get() + 1));
+            if let Some(row) = rows.get_mut(at as usize) {
+                rebase_at(Some(self), at as usize, row, now);
             }
         }
     }
 }
 
 #[inline]
-fn rebase_at(decay: &[Option<RunningPrefillDecay>], at: usize, row: &mut Candidate, now: Instant) {
-    if let (Some(Some(p)), Some(l)) = (decay.get(at), &mut row.load) {
+fn rebase_at(rep: Option<&Reported>, at: usize, row: &mut Candidate, now: Instant) {
+    if let (Some(Some(p)), Some(l)) = (rep.and_then(|r| r.prefill_decay.get(at)), &mut row.load) {
         l.running_prefill_tokens = p.tokens_at(now);
     }
 }
@@ -694,6 +696,7 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
         .collect()
 }
 
+type DecaySlots = Box<[Option<RunningPrefillDecay>]>;
 type Held = Guard<Option<Arc<Reported>>>;
 
 /// One list of worker objects as the engine reads it: records built once per membership, and the
@@ -1276,7 +1279,7 @@ impl PoolRecords {
                     };
                     r
                 };
-                decay = (!r.prefill_decay.is_empty()).then(|| Arc::clone(r));
+                decay = (!r.decaying.is_empty()).then(|| Arc::clone(r));
                 (&*r.rows, r.serial, r.all)
             }
             None => (&*self.fixed, self.serial, self.fixed.is_empty()),
@@ -1592,7 +1595,6 @@ impl PoolRecords {
         // none were copied from the list's fixed rows and carry no report.
         let stamps = live.loads.is_some() && live.stamps();
         let rep = held.as_deref().and_then(Option::as_deref);
-        let decay: &[_] = rep.map_or(&[], |r| &*r.prefill_decay);
         match self.counted() {
             Some(states) => {
                 for &place in places {
@@ -1606,7 +1608,7 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
-                    rebase_at(decay, at, row, live.now);
+                    rebase_at(rep, at, row, live.now);
                 }
             }
             None => {
@@ -1619,7 +1621,7 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
-                    rebase_at(decay, at, row, live.now);
+                    rebase_at(rep, at, row, live.now);
                 }
             }
         }
@@ -1659,14 +1661,14 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
-        let (mut decay, len) = (Box::default(), self.fixed.len());
+        let mut rec = (Box::default(), Vec::new(), self.fixed.len());
         let rows = self
             .fixed
             .iter()
             .zip(workers)
             .map(|(fixed, worker)| {
                 let mut row = *fixed;
-                all &= report_into(worker, loads, live, &mut row, Some((&mut decay, len)));
+                all &= report_into(worker, loads, live, &mut row, Some(&mut rec));
                 row
             })
             .collect();
@@ -1678,7 +1680,8 @@ impl PoolRecords {
             snapshot: Arc::downgrade(loads),
             since_micros: live.now_micros,
             rows,
-            prefill_decay: decay,
+            prefill_decay: rec.0,
+            decaying: rec.1.into(),
             all,
             cells,
             serial: serial(),
@@ -1936,9 +1939,8 @@ impl<'a> Singly<'a> {
                 *row = *reported;
                 self.live.object_as::<REST>(state, worker.as_ref(), row);
                 self.live.age(row);
-                if let Some(rep) = self.held.as_deref().and_then(|h| h.as_deref()) {
-                    rebase_at(&rep.prefill_decay, at, row, self.live.now);
-                }
+                let rep = self.held.as_deref().and_then(Option::as_deref);
+                rebase_at(rep, at, row, self.live.now);
             }
             None => {
                 *row = *fixed;

@@ -903,10 +903,9 @@ fn reported_prefill_decay_indexes_directly_by_position_for_write_held_and_singly
     let mut rows = Vec::new();
     let live_flat = Live::at(spec.engine(), &clock, t0, Some(&flat), None);
     let _ = flat_pool.write(&workers, &live_flat, &mut rows);
-    assert!(held(&flat_pool)
-        .expect("flat converted")
-        .prefill_decay
-        .is_empty());
+    let flat_rep = held(&flat_pool).expect("flat converted");
+    assert!(flat_rep.prefill_decay.is_empty());
+    assert!(flat_rep.decaying.is_empty());
 
     let sparse = decaying_snapshot(
         &plain,
@@ -932,6 +931,7 @@ fn reported_prefill_decay_indexes_directly_by_position_for_write_held_and_singly
     );
     let occupied: Vec<bool> = rep.prefill_decay.iter().map(Option::is_some).collect();
     assert_eq!(occupied, [false, true, false, true, true, false]);
+    assert_eq!(&*rep.decaying, &[1, 3, 4]);
 
     url_reads.store(0, Ordering::Relaxed);
     RECORDS_WRITTEN.with(|w| w.set(0));
@@ -1067,5 +1067,113 @@ fn prepare_and_finish_kept_carry_decay_across_concurrent_convert_without_url_loo
         assert_eq!(written[0].load.expect("w0").running_prefill_tokens, 0);
         assert_eq!(written[1].load.expect("w1").running_prefill_tokens, 5_000);
         assert_eq!(written[2].load.expect("w2").running_prefill_tokens, 3_000);
+    }
+}
+
+#[test]
+fn reported_rebase_visits_only_decaying_positions_on_bulk_refresh() {
+    let spec = applied("least_load");
+    let clock = DecisionClock::new();
+    let workers = fleet(64);
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(1);
+
+    let flat = decaying_snapshot(&workers, &vec![(3_000.0, None); 64], t0);
+    let flat_pool = PoolRecords::new(&workers, &spec, &clock);
+    let mut rows = Vec::new();
+    let live_flat0 = Live::at(spec.engine(), &clock, t0, Some(&flat), None);
+    let _ = flat_pool.write(&workers, &live_flat0, &mut rows);
+    let live_flat1 = Live::at(spec.engine(), &clock, t1, Some(&flat), None);
+    REBASE_VISITS.with(|v| v.set(0));
+    let _ = flat_pool.write(&workers, &live_flat1, &mut rows);
+    assert_eq!(REBASE_VISITS.with(Cell::get), 0, "no decaying workers");
+    #[cfg(feature = "in-process")]
+    {
+        let mut kept = KeptRows::default();
+        let rest0 = Live {
+            rest: true,
+            ..Live::at(spec.engine(), &clock, t0, Some(&flat), None)
+        };
+        let p0 = flat_pool.prepare_kept((&workers, &rest0), (&mut kept, false, true));
+        let _ = flat_pool.finish_kept((&workers, &rest0), &mut kept, p0);
+        let rest1 = Live {
+            rest: true,
+            ..Live::at(spec.engine(), &clock, t1, Some(&flat), None)
+        };
+        let p1 = flat_pool.prepare_kept((&workers, &rest1), (&mut kept, false, true));
+        assert!(matches!(p1, KeptPrep::Standing(true)));
+        REBASE_VISITS.with(|v| v.set(0));
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        let _ = flat_pool.finish_kept((&workers, &rest1), &mut kept, p1);
+        assert_eq!(RECORDS_WRITTEN.with(Cell::get), 0);
+        assert_eq!(REBASE_VISITS.with(Cell::get), 0);
+    }
+
+    type DecaySpec = (usize, f64, f64, u32);
+    let cases: [&[DecaySpec]; 2] = [
+        &[(42, 10_000.0, 6_000.0, 4_000)],
+        &[
+            (5, 10_000.0, 2_000.0, 8_000),
+            (31, 8_000.0, 8_000.0, 0),
+            (60, 9_000.0, 4_000.0, 5_000),
+        ],
+    ];
+    for decaying in cases {
+        let want_visits = decaying.len() as u32;
+        let mut specs = vec![(3_000.0, None); 64];
+        for &(at, tok, rate, _) in decaying {
+            specs[at] = (tok, Some(rate));
+        }
+        let snap = decaying_snapshot(&workers, &specs, t0);
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live0 = Live::at(spec.engine(), &clock, t0, Some(&snap), None);
+        let _ = pool.write(&workers, &live0, &mut rows);
+        assert_eq!(pool.conversions(), 1);
+
+        let live1 = Live::at(spec.engine(), &clock, t1, Some(&snap), None);
+        REBASE_VISITS.with(|v| v.set(0));
+        let (written, _) = pool.write(&workers, &live1, &mut rows);
+        assert_eq!(
+            REBASE_VISITS.with(Cell::get),
+            want_visits,
+            "bulk write rebase must visit only the {want_visits} decaying worker(s)"
+        );
+        assert_eq!(written[0].load.expect("w0").running_prefill_tokens, 3_000);
+        assert_eq!(written[63].load.expect("w63").running_prefill_tokens, 3_000);
+        for &(at, _, _, want) in decaying {
+            assert_eq!(written[at].load.expect("row").running_prefill_tokens, want);
+        }
+
+        #[cfg(feature = "in-process")]
+        {
+            let mut kept = KeptRows::default();
+            let rest0 = Live {
+                rest: true,
+                ..Live::at(spec.engine(), &clock, t0, Some(&snap), None)
+            };
+            let p0 = pool.prepare_kept((&workers, &rest0), (&mut kept, false, true));
+            let _ = pool.finish_kept((&workers, &rest0), &mut kept, p0);
+            let rest1 = Live {
+                rest: true,
+                ..Live::at(spec.engine(), &clock, t1, Some(&snap), None)
+            };
+            let p1 = pool.prepare_kept((&workers, &rest1), (&mut kept, false, true));
+            assert!(matches!(p1, KeptPrep::Standing(true)));
+            REBASE_VISITS.with(|v| v.set(0));
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let (stood, reported) = pool.finish_kept((&workers, &rest1), &mut kept, p1);
+            assert!(reported);
+            assert_eq!(RECORDS_WRITTEN.with(Cell::get), 0);
+            assert_eq!(
+                REBASE_VISITS.with(Cell::get),
+                want_visits,
+                "standing finish_kept rebase must visit only the {want_visits} decaying worker(s)"
+            );
+            assert_eq!(stood[0].load.expect("w0").running_prefill_tokens, 3_000);
+            assert_eq!(stood[63].load.expect("w63").running_prefill_tokens, 3_000);
+            for &(at, _, _, want) in decaying {
+                assert_eq!(stood[at].load.expect("row").running_prefill_tokens, want);
+            }
+        }
     }
 }
