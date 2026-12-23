@@ -54,7 +54,7 @@ use crate::{
             admission::{
                 at_the_in_flight_read,
                 booked::{Key as BookedKey, Under},
-                BandTerms,
+                BandTerms, DeferredDrops,
             },
             Picker, TieBand,
         },
@@ -4964,4 +4964,321 @@ async fn room_lock_live_load_callback_preserves_downward_in_flight_hysteresis() 
     };
     engine.give_up(closed_a, ReleaseReason::ClientGone);
     guards_a.lock().expect("guards_a").clear();
+}
+
+#[tokio::test]
+async fn reactivating_parked_booking_preserves_share_isolation_until_restate() {
+    let mut spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "p": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "p", "admission": "batch" }
+        ]
+    }))
+    .expect("reactivation isolation policy spec");
+    let adm: Admission = serde_json::from_value(json!({
+        "share": "auto",
+        "load_limits": {
+            "single": [
+                {
+                    "limit": 10,
+                    "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }]
+                },
+                { "limit": 100, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 100, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 100, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 100, "metrics": [{ "name": "load.queued" }] },
+                { "limit": 100, "metrics": [{ "name": "load.queued" }] }
+            ]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": 0, "size": 4, "timeout_ms": 60_000 }]
+        }
+    }))
+    .expect("six report-reading rules auto-share admission");
+    spec.admissions.insert("batch".to_owned(), adm);
+
+    let catalog = StageRegistry::builtin().holding_requests().stating_hosts();
+    let panic_rs = Arc::new(AtomicBool::new(false));
+    let panic_st = Arc::new(AtomicBool::new(false));
+    let worker_a = panicking_readiness(
+        ready_worker("http://react-iso-a:8000", MODEL),
+        Some(Arc::clone(&panic_rs)),
+        Some(Arc::clone(&panic_st)),
+    );
+    let worker_b = ready_worker("http://react-iso-b:8000", MODEL);
+    let workers_ab: Arc<[Arc<dyn Worker>]> =
+        Arc::from([Arc::clone(&worker_a), Arc::clone(&worker_b)]);
+
+    for panic_flag in [&panic_rs, &panic_st] {
+        panic_flag.store(false, SeqCst);
+        let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+        let list_1 = PublishedList::new(Arc::clone(&workers_ab));
+        let t0 = Instant::now();
+        engine.set_hosts(NonZeroU32::new(1).expect("one host"));
+        engine.upkeep(t0);
+        assert!(!engine.awaits_hosts());
+
+        let mut rep_a = one_rank_load_reqs_only(0, 0.0, 0.0);
+        rep_a.sampled_at = Some(t0);
+        rep_a.loads[0].sampled_at = Some(t0);
+        let mut rep_b = one_rank_load_reqs_only(0, 0.0, 0.0);
+        rep_b.sampled_at = Some(t0);
+        rep_b.loads[0].sampled_at = Some(t0);
+        let s0 = LoadSnapshot::from_loads_for_test(vec![
+            (worker_a.url().to_owned(), rep_a),
+            (worker_b.url().to_owned(), rep_b),
+        ]);
+        engine.reported(&s0, t0);
+
+        let mut bookings_a = Vec::new();
+        while bookings_a.len() < 5 {
+            let placed = engine
+                .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_1.lent())))
+                .expect("initial booking under 1 host")
+                .kept();
+            if placed.worker.url() == worker_a.url() {
+                bookings_a.push(placed);
+            } else {
+                drop(placed);
+            }
+        }
+
+        // Tighten 1 -> 2 hosts while A's readiness panics (sets SHARE_ISOLATED, clears share_tightened).
+        engine.set_hosts(NonZeroU32::new(2).expect("two hosts"));
+        panic_flag.store(true, SeqCst);
+        engine.upkeep(t0 + Duration::from_secs(1));
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        // Expire list_1 across a sweep while keeping workers_ab and bookings_a alive so A's Since parks.
+        drop(list_1);
+        engine.upkeep(t0 + Duration::from_secs(2));
+        assert_eq!(engine.upkeep_faults(), 1);
+
+        // Republish the same worker array while A's readiness still fails (reactivates A's parked Since).
+        let list_2 = PublishedList::new(Arc::clone(&workers_ab));
+        let join_res = catch_unwind(AssertUnwindSafe(|| {
+            engine.place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_2.lent())))
+        }));
+        if let Ok(Ok(placed)) = join_res {
+            assert_eq!(
+                placed.worker.url(),
+                worker_b.url(),
+                "reactivated worker_a must stay SHARE_ISOLATED on join while readiness fails"
+            );
+            drop(placed);
+        }
+        assert_eq!(engine.upkeep_faults(), 2);
+
+        panic_flag.store(false, SeqCst);
+        for pick in 0..4 {
+            let placed = engine
+                .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_2.lent())))
+                .expect("healthy peer worker_b keeps pool open");
+            assert_eq!(
+                placed.worker.url(),
+                worker_b.url(),
+                "reactivated worker_a must stay SHARE_ISOLATED on pick {pick} until a restate succeeds"
+            );
+            drop(placed);
+        }
+
+        // After readiness recovers, a successful sweep reconciles A at 5/5 and clears SHARE_ISOLATED.
+        engine.upkeep(t0 + Duration::from_secs(3));
+        assert_eq!(engine.upkeep_faults(), 2);
+        let mut usage = Vec::new();
+        engine.admission_load_limits(|limit| usage.push((limit.workers, limit.used)));
+        assert_eq!(
+            usage[0],
+            (2, 5.0),
+            "successful sweep must reconcile reactivated worker_a at 5/5 under 2 hosts"
+        );
+        for _ in 0..2 {
+            let placed = engine
+                .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_2.lent())))
+                .expect("worker_b serves while reconciled worker_a is at 5/5");
+            assert_eq!(placed.worker.url(), worker_b.url());
+            drop(placed);
+        }
+
+        bookings_a.clear();
+        let mut saw_a = false;
+        for _ in 0..4 {
+            let placed = engine
+                .place(&PlaceRequest::of(MODEL, WorkerLists::Single(list_2.lent())))
+                .expect("both workers serve after reconciled worker_a releases its bookings");
+            saw_a |= placed.worker.url() == worker_a.url();
+            drop(placed);
+        }
+        assert!(
+            saw_a,
+            "worker_a must admit again after a successful restate clears SHARE_ISOLATED"
+        );
+    }
+}
+
+#[test]
+fn unrelated_worker_id_sharing_object_does_not_clear_rebind_failed() {
+    let id11 = WorkerId(11);
+    let id12 = WorkerId(12);
+    let id_prefill = WorkerId(1);
+
+    for panic_bit in [PANIC_METADATA, PANIC_URL] {
+        for recover_b in [true, false] {
+            let mut admitted = Admitted::new(2);
+            let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+            let mut rule_a = load_limit(
+                &[(QUEUED, 1.0), (CostTerm::SentRequests, 1.0)],
+                1.0,
+                Some(&tally),
+            );
+            rule_a.role = "decode";
+            rule_a.pool = 1;
+            let hold_a = Hold {
+                enforce: true,
+                ..COUNT_ONLY
+            };
+            admitted.admit("model-a", (i32::MIN, -1), vec![rule_a], hold_a, [0]);
+
+            let rule_b_p = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+            let mut rule_b_d = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+            rule_b_d.role = "decode";
+            rule_b_d.pool = 1;
+            admitted.admit(
+                "model-b",
+                (i32::MIN, -1),
+                vec![rule_b_p, rule_b_d],
+                COUNT_ONLY,
+                [1],
+            );
+
+            let limits_a = admitted.load_limits(0, "model-a").expect("model-a");
+            let limits_b = admitted.load_limits(1, "model-b").expect("model-b");
+            let (clock, now) = (DecisionClock::new(), Instant::now());
+
+            let panic_mask = Arc::new(AtomicU8::new(0));
+            let worker_a = ready_worker("http://rebind-key-a:8000", "model-a");
+            let worker_b = panicking_reads(
+                ready_worker("http://rebind-key-b:8000", "model-a"),
+                Arc::clone(&panic_mask),
+            );
+            let worker_p = ready_worker("http://rebind-key-p:8000", "model-b");
+
+            let mut rep_a = one_rank_load_reqs_only(0, 0.0, 0.0);
+            rep_a.sampled_at = Some(now);
+            rep_a.loads[0].sampled_at = Some(now);
+            let mut rep_b = one_rank_load_reqs_only(1, 0.0, 0.0);
+            rep_b.sampled_at = Some(now);
+            rep_b.loads[0].sampled_at = Some(now);
+            let snap = LoadSnapshot::from_loads_for_test(vec![
+                (worker_a.url().to_owned(), rep_a),
+                (worker_b.url().to_owned(), rep_b),
+            ]);
+            admitted.reported(&snap, &clock, now);
+
+            // Register surviving replacement B at decode ID 11, then bind old idle A at decode ID 11.
+            let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_b)]);
+            admitted.staffed(
+                &limits_a,
+                1,
+                (&list_b, &[id11], None),
+                Some(&snap),
+                &clock,
+                now,
+            );
+            let list_a_old: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+            admitted.staffed(
+                &limits_a,
+                1,
+                (&list_a_old, &[id11], None),
+                Some(&snap),
+                &clock,
+                now,
+            );
+            assert_eq!(
+                admitted
+                    .verdicts(&limits_a, None)
+                    .overloaded(Role::Decode, (id11, 0)),
+                Some(false)
+            );
+            assert_eq!(limits_a.pools[1].free[0].load(SeqCst), 1);
+
+            // Drop A's list and fail rebinding ID 11 from A to B.
+            drop(list_a_old);
+            panic_mask.store(panic_bit, SeqCst);
+            let (_deferred, faults) = admitted.swept(&clock, now + Duration::from_secs(1));
+            assert_eq!(faults, 1);
+            assert!(
+                admitted
+                    .kept
+                    .lock()
+                    .workers
+                    .get(&(id11, 0))
+                    .expect("id11")
+                    .rebind_failed
+            );
+            assert_eq!(
+                admitted
+                    .verdicts(&limits_a, None)
+                    .overloaded(Role::Decode, (id11, 0)),
+                Some(true)
+            );
+            assert_eq!(limits_a.pools[1].free[0].load(SeqCst), 0);
+
+            // Join another model's fresh pair naming object A under unrelated ID 12.
+            if recover_b {
+                panic_mask.store(0, SeqCst);
+            }
+            let list_pair_p: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_p)]);
+            let list_pair_d: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&worker_a)]);
+            let mut deferred = DeferredDrops::default();
+            let (_woke, join_faults) = admitted.staffed_into_pools(
+                &limits_b,
+                &[
+                    Some((0, (&list_pair_p, None, &[id_prefill], None, 0))),
+                    Some((1, (&list_pair_d, None, &[id12], None, 0))),
+                ],
+                Some(&snap),
+                (&clock, now + Duration::from_secs(2)),
+                &mut deferred,
+                (|_| true, |_| {}),
+            );
+            let kept = admitted.kept.lock();
+            let held11 = kept.workers.get(&(id11, 0)).expect("id11 stays tracked");
+            if recover_b {
+                assert_eq!(join_faults, 0);
+                assert!(
+                    held11.holds(&worker_b),
+                    "unrelated ID 12 sharing object A must not block rebinding ID 11 to recovered B"
+                );
+                assert!(!held11.rebind_failed);
+            } else {
+                assert_eq!(join_faults, 1);
+                assert!(
+                    held11.rebind_failed,
+                    "unrelated ID 12 sharing object A must not clear rebind_failed for ID 11"
+                );
+            }
+            drop(kept);
+            assert_eq!(
+                admitted
+                    .verdicts(&limits_a, None)
+                    .overloaded(Role::Decode, (id11, 0)),
+                Some(true),
+                "unrelated ID 12 must not restore idle A's capacity for decode ID 11"
+            );
+            assert_eq!(
+                limits_a.pools[1].free[0].load(SeqCst),
+                0,
+                "decode pool for ID 11 must stay closed rather than restoring idle A's free slot"
+            );
+            drop((list_pair_p, list_pair_d, list_b));
+        }
+    }
 }

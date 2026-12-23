@@ -1225,9 +1225,9 @@ fn observer_deferred() -> bool {
     OBSERVER_DEFER_DEPTH.with(|depth| depth.get() != 0)
 }
 
-pub(super) struct RoomLockDeferGuard;
+pub(super) struct RoomLockSectionGuard;
 
-impl Drop for RoomLockDeferGuard {
+impl Drop for RoomLockSectionGuard {
     #[inline(always)]
     fn drop(&mut self) {
         let should_drain = ROOM_LOCK_DEPTH.with(|depth| {
@@ -1241,14 +1241,16 @@ impl Drop for RoomLockDeferGuard {
     }
 }
 
+/// Marks this thread as inside a `room_lock` section: until the outermost guard drops, nested
+/// load judgments run inline without taking any `room_lock`, and `publish_request_room` is queued.
 #[inline(always)]
-pub(super) fn defer_room_lock_observers() -> RoomLockDeferGuard {
+pub(super) fn enter_room_lock_section() -> RoomLockSectionGuard {
     ROOM_LOCK_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-    RoomLockDeferGuard
+    RoomLockSectionGuard
 }
 
 #[inline(always)]
-pub(super) fn room_lock_deferred() -> bool {
+pub(super) fn in_room_lock_section() -> bool {
     ROOM_LOCK_DEPTH.with(|depth| depth.get() != 0)
 }
 
@@ -1397,7 +1399,7 @@ fn run_observer_event(since_weak: &Weak<Since>, wake: Option<&InFlightWake>, op:
     let Some(since) = since_weak.upgrade() else {
         return;
     };
-    let defer_room = room_lock_deferred() && since.load.room_lock.is_some();
+    let defer_room = in_room_lock_section() && since.load.room_lock.is_some();
     match op {
         ObserverOp::Increment => {
             if since.judged() {
@@ -4093,8 +4095,9 @@ impl Admitted {
                 .filter_map(|entry| Some((listed_upgrade(entry)?, &entry.3)))
                 .collect();
             let objects = alive.iter().flat_map(|(list, keys)| {
-                let places = keys.iter().map(|(place, _)| *place as usize);
-                places.filter_map(move |place| list.get(place)).map(object)
+                keys.iter().filter_map(move |&(place, key)| {
+                    list.get(place as usize).map(|worker| (key, object(worker)))
+                })
             });
             let named: FxHashSet<_> = objects.collect();
             for (key, held) in workers.iter_mut() {
@@ -4125,7 +4128,7 @@ impl Admitted {
                         }
                     }
                 }
-                if !named.contains(&held.object()) {
+                if !named.contains(&(*key, held.object())) {
                     // A surviving list may name another registration at this address.
                     let stands = alive.iter().find_map(|(list, keys)| {
                         let (at, _) = keys.iter().find(|(_, named)| named == key)?;

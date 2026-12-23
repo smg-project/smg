@@ -770,7 +770,7 @@ impl Since {
         let Some(lock) = self.load.room_lock.as_deref() else {
             return false;
         };
-        if super::room_lock_deferred() {
+        if super::in_room_lock_section() {
             self.mark_sizing_dirty();
             return false;
         }
@@ -778,7 +778,7 @@ impl Since {
         let _load_defer = LoadDefer::enter(&mut payloads);
         let _wakes = super::defer_in_flight_wakes();
         let mut deferred = DeferredPanics::default();
-        let _room_defer = super::defer_room_lock_observers();
+        let _room_section = super::enter_room_lock_section();
         let guard = lock.lock();
         let (limits, entries) = (&*self.load_limits, &self.load_limits.hold.entries);
         loop {
@@ -823,7 +823,7 @@ impl Since {
             }
             if !panicked_before && self.load.load_panicked.load(SeqCst) {
                 drop(guard);
-                drop(_room_defer);
+                drop(_room_section);
                 return self.stabilize(false, None);
             }
             let raised = self.store_rooms(&rooms);
@@ -942,7 +942,7 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool, owed: Option<&mut bool>) -> bool {
-        let lock_room = self.load.room_lock.is_some() && !super::room_lock_deferred();
+        let lock_room = self.load.room_lock.is_some() && !super::in_room_lock_section();
         let mut payloads = DeferredPayloads::default();
         let _load_defer = lock_room.then(|| LoadDefer::enter(&mut payloads));
         let _wakes = lock_room.then(super::defer_in_flight_wakes);
@@ -991,7 +991,7 @@ impl Since {
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
-            let _room_defer = lock_room.then(super::defer_room_lock_observers);
+            let _room_section = lock_room.then(super::enter_room_lock_section);
             let room_guard = lock_room
                 .then(|| self.load.room_lock.as_deref())
                 .flatten()
@@ -1180,7 +1180,8 @@ impl Since {
         self.load.report_at.store(0, SeqCst);
         self.load.load_panicked.store(false, SeqCst);
         self.last_unobservable_in_flight.store(0, SeqCst);
-        self.load.over.store(UNCOUNTED | UNREPORTED, SeqCst);
+        let keep = self.load.over.load(SeqCst) & SHARE_ISOLATED;
+        self.load.over.store(UNCOUNTED | UNREPORTED | keep, SeqCst);
         self.memberships.store(2, SeqCst);
     }
 
