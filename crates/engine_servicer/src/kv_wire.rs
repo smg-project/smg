@@ -95,15 +95,6 @@ pub enum WireTokens {
     Bigrams(Vec<(u32, u32)>),
 }
 
-impl WireTokens {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Ids(ids) => ids.is_empty(),
-            Self::Bigrams(pairs) => pairs.is_empty(),
-        }
-    }
-}
-
 /// One entry of vLLM's untagged per-block `extra_keys`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExtraKey {
@@ -886,7 +877,7 @@ impl Namespace {
     }
 }
 
-/// Per-rank, per-tier cap on dropped block hashes tracked so descendants are not re-rooted.
+/// Per-rank, per-tier cap on dropped main-lane block hashes.
 pub const OMITTED_BLOCKS_CAP: usize = 65_536;
 
 #[derive(Clone, Copy)]
@@ -1000,46 +991,9 @@ impl OmittedBlocks {
         self.prune(hash, drop_entry);
     }
 
-    fn cap_suppressed(&mut self, hash: i64, max_suppressed: u8) {
-        let drop_entry = self.entries.get_mut(&hash).is_some_and(|entry| {
-            entry.suppressed = entry.suppressed.min(max_suppressed);
-            !entry.omitted && entry.suppressed == 0
-        });
-        self.prune(hash, drop_entry);
-    }
-
-    fn drain_into(
-        mut self,
-        dst: &mut OmittedBlocks,
-        dst_copies: Option<&FxHashMap<i64, u8>>,
-        cap: usize,
-    ) {
-        if cap == 0 || self.entries.is_empty() {
-            return;
-        }
-        while let Some((hash, generation)) = self.order.pop_front() {
-            if self.entries.get(&hash).map(|e| e.generation) == Some(generation) {
-                if let Some(entry) = self.entries.remove(&hash) {
-                    let live_copies = dst_copies
-                        .and_then(|copies| copies.get(&hash).copied())
-                        .unwrap_or(0);
-                    let max_suppressed = COPIES_CAP_U8.saturating_sub(live_copies);
-                    let mark_omitted = entry.omitted && live_copies == 0;
-                    dst.upsert(hash, cap, mark_omitted, entry.suppressed, max_suppressed);
-                }
-            }
-        }
-    }
-
     #[cfg(test)]
     fn remove(&mut self, hash: i64) {
         self.clear_omitted(hash, COPIES_CAP_U8);
-    }
-
-    fn has_suppressed(&self, hash: i64) -> bool {
-        self.entries
-            .get(&hash)
-            .is_some_and(|entry| entry.suppressed > 0)
     }
 
     fn take_suppressed(&mut self, hash: i64) -> bool {
@@ -1265,6 +1219,7 @@ impl TierState {
         self.copies.clear();
         self.namespaces.clear();
         self.digests.clear();
+        self.omitted.clear();
         self.kindless_copies.clear();
     }
 
@@ -1559,8 +1514,6 @@ struct RankState {
     /// Forwarded as `Lane::WindowOnly` and held as main-lane blocks, so their removals must still
     /// reach the record once the rank has a main group.
     window_forwarded: FxHashSet<i64>,
-    window_omitted: FxHashMap<i32, OmittedBlocks>,
-    unknown_group_omitted: FxHashMap<(u32, i32), OmittedBlocks>,
     main_shown: bool,
     window_signals: Vec<u32>,
 }
@@ -1568,6 +1521,16 @@ struct RankState {
 impl RankState {
     fn main_seen(&self) -> bool {
         self.main_shown || self.groups.values().any(|&main| main)
+    }
+
+    fn has_non_main_group(&self) -> bool {
+        self.groups.values().any(|&main| !main)
+    }
+
+    fn clear_omitted(&mut self) {
+        for tier in self.tiers.values_mut() {
+            tier.omitted.clear();
+        }
     }
 
     fn has_live_indexed_copy(&self, hash: i64) -> bool {
@@ -1578,17 +1541,6 @@ impl RankState {
                     .get(t)
                     .is_some_and(|b| b.copies.contains_key(&hash))
             })
-    }
-
-    /// Whether a main-lane drop of `hash` on `tier` is still recorded, for any group.
-    fn main_lane_omits(&self, (tier, hash): (i32, i64)) -> bool {
-        self.tiers
-            .get(&tier)
-            .is_some_and(|b| b.omitted.contains(hash))
-            || self
-                .unknown_group_omitted
-                .iter()
-                .any(|(&(_, t), omitted)| t == tier && omitted.contains(hash))
     }
 
     fn has_namespaces_for(&self, tier: KvCacheTier) -> bool {
@@ -1635,39 +1587,6 @@ impl RankState {
         })
     }
 
-    fn migrate_unknown_omitted(&mut self, group: u32, lane: Lane, cap: usize) {
-        if self.unknown_group_omitted.is_empty() {
-            return;
-        }
-        let keys: Vec<(u32, i32)> = self
-            .unknown_group_omitted
-            .keys()
-            .copied()
-            .filter(|&(g, _)| g == group)
-            .collect();
-        for key in keys {
-            if let Some(omitted) = self.unknown_group_omitted.remove(&key) {
-                if lane == Lane::WindowOnly {
-                    let dst = self.window_omitted.entry(key.1).or_default();
-                    let copies = self.tiers.get(&key.1).map(|t| &t.copies);
-                    omitted.drain_into(dst, copies, cap);
-                    if dst.is_empty() {
-                        self.window_omitted.remove(&key.1);
-                    }
-                } else {
-                    let tier = self.tiers.entry(key.1).or_default();
-                    let copies =
-                        (self.main_shown || self.window_signals.is_empty()).then_some(&tier.copies);
-                    omitted.drain_into(&mut tier.omitted, copies, cap);
-                }
-            }
-        }
-    }
-
-    fn discard_unknown_omitted(&mut self, group: u32) {
-        self.unknown_group_omitted.retain(|&(g, _), _| g != group);
-    }
-
     fn suppress_non_main_groups(&mut self) {
         for (&group, &main) in &self.groups {
             if !main {
@@ -1684,7 +1603,6 @@ impl RankState {
 
     fn show_main(&mut self) {
         self.main_shown = true;
-        self.window_omitted.clear();
         if !self.window_signals.is_empty() {
             let signals = std::mem::take(&mut self.window_signals);
             let target = (signals.len() == 1).then_some(signals[0]);
@@ -1722,9 +1640,6 @@ pub struct Normalizer {
     counts: Counts,
     hash_check: Option<EngineHash>,
     omitted_cap: Option<usize>,
-    /// The batch holds a store that can end its rank's window-only state, so every main-lane
-    /// store of the batch is judged as after that switch.
-    main_candidate: bool,
     seen: FxHashSet<i64>,
 }
 
@@ -1904,6 +1819,10 @@ pub(crate) fn names_main(kind: Option<&str>, group_idx: Option<u32>) -> bool {
     }
 }
 
+fn valid_main_store(seen: &mut FxHashSet<i64>, s: &WireStored) -> bool {
+    is_main_store(&s.tail) && valid_store_blocks(seen, s, true)
+}
+
 impl Normalizer {
     pub fn new() -> Self {
         Self::default()
@@ -1922,107 +1841,38 @@ impl Normalizer {
         self.omitted_cap.unwrap_or(OMITTED_BLOCKS_CAP)
     }
 
-    /// Whether a kind-less grouped store takes the main lane; the batch pre-scan follows these
-    /// too, since a main store can descend from one.
-    fn kindless_main_lane(&self, rank: i32, tail: &EventTail) -> bool {
-        tail.kv_cache_spec_kind.is_none()
-            && tail.group_idx.is_some_and(|group| {
-                group != u32::MAX
-                    && self
-                        .ranks
-                        .get(&rank)
-                        .is_none_or(|state| state.groups.get(&group) != Some(&false))
-            })
+    fn tracks_omitted(&self, rank: i32) -> bool {
+        self.ranks
+            .get(&rank)
+            .is_none_or(|state| state.main_shown || !state.has_non_main_group())
     }
 
-    fn parent_omitted_peek(
-        &self,
-        rank: i32,
-        lane: Lane,
-        stored: &WireStored,
-        batch_marks: Option<&FxHashMap<(i32, i64), bool>>,
-    ) -> bool {
-        let Some(parent) = stored.parent_block_hash else {
-            return false;
-        };
-        let Some(tier) = local_tier(&stored.tail) else {
-            return false;
-        };
-        if lane == Lane::Main && !is_main_store(&stored.tail) && stored.tail.group_idx.is_none() {
-            return false;
-        }
-        let tier_key = tier as i32;
-        let batch_mark = batch_marks.and_then(|marks| marks.get(&(tier_key, parent.0)).copied());
-        let Some(state) = self.ranks.get(&rank) else {
-            return batch_mark == Some(true);
-        };
-        let ignore_window =
-            lane == Lane::Main && !state.main_shown && !state.window_signals.is_empty();
-        let live_indexed = !ignore_window
-            && matches!(tier, KvCacheTier::Device | KvCacheTier::Host)
-            && state.has_live_indexed_copy(parent.0);
-        if live_indexed {
-            return false;
-        }
-        if let Some(dropped) = batch_mark {
-            return dropped;
-        }
-        if lane == Lane::WindowOnly {
-            state
-                .window_omitted
-                .get(&tier_key)
-                .is_some_and(|o| o.contains(parent.0))
-        } else {
-            // Any group's record counts: the batch can show that group as main before this
-            // store is converted, and its records then reach every main-lane store.
-            state.main_lane_omits((tier_key, parent.0))
-        }
+    fn is_known_main(&self, rank: i32, tail: &EventTail) -> bool {
+        is_main_store(tail)
+            || (tail.kv_cache_spec_kind.is_none()
+                && tail.group_idx.is_some_and(|group| {
+                    group != u32::MAX
+                        && self
+                            .ranks
+                            .get(&rank)
+                            .is_some_and(|state| state.groups.get(&group) == Some(&true))
+                }))
     }
 
-    fn parent_omitted_touch(
-        &mut self,
-        rank: i32,
-        lane: Lane,
-        tier: KvCacheTier,
-        tail: &EventTail,
-        parent: i64,
-    ) -> bool {
+    fn parent_omitted(&mut self, rank: i32, tier: KvCacheTier, parent: i64) -> bool {
         let cap = self.omitted_cap();
-        let after_switch = self.main_candidate || is_main_store(tail);
         let Some(state) = self.ranks.get_mut(&rank) else {
             return false;
         };
-        let ignore_window = lane == Lane::Main
-            && after_switch
-            && !state.main_shown
-            && !state.window_signals.is_empty();
-        let live_indexed = !ignore_window
-            && matches!(tier, KvCacheTier::Device | KvCacheTier::Host)
-            && state.has_live_indexed_copy(parent);
-        if live_indexed {
+        if matches!(tier, KvCacheTier::Device | KvCacheTier::Host)
+            && state.has_live_indexed_copy(parent)
+        {
             return false;
         }
-        let tier_key = tier as i32;
-        if lane == Lane::WindowOnly {
-            state
-                .window_omitted
-                .get_mut(&tier_key)
-                .is_some_and(|o| o.contains_and_touch(parent, cap))
-        } else {
-            state
-                .tiers
-                .get_mut(&tier_key)
-                .is_some_and(|b| b.omitted.contains_and_touch(parent, cap))
-                || tail
-                    .group_idx
-                    .filter(|g| !state.groups.contains_key(g))
-                    .is_some_and(|g| {
-                        state
-                            .unknown_group_omitted
-                            .get_mut(&(g, tier_key))
-                            .is_some_and(|o| o.contains_and_touch(parent, cap))
-                    })
-        }
+        state
+            .tiers
+            .get_mut(&(tier as i32))
+            .is_some_and(|b| b.omitted.contains_and_touch(parent, cap))
     }
 
     /// [`Self::new`], or [`Self::with_hash_check`] when [`HASH_CHECK_ENV`] names an algorithm; an
@@ -2160,13 +2010,7 @@ impl Normalizer {
             .and_then(|s| s.tiers.get_mut(&(tier as i32)))
     }
 
-    fn record_group(
-        &mut self,
-        rank: i32,
-        tail: &EventTail,
-        stored: Option<&WireStored>,
-        batch_marks: Option<&FxHashMap<(i32, i64), bool>>,
-    ) {
+    fn record_group(&mut self, rank: i32, tail: &EventTail, stored: Option<&WireStored>) {
         let (Some(group), Some(kind)) = (
             tail.group_idx.filter(|&group| group != u32::MAX),
             tail.kv_cache_spec_kind.as_deref(),
@@ -2179,7 +2023,6 @@ impl Normalizer {
         {
             return;
         }
-        let cap = self.omitted_cap();
         if main {
             if self
                 .ranks
@@ -2188,10 +2031,7 @@ impl Normalizer {
             {
                 return;
             }
-            if !stored.is_some_and(|s| {
-                valid_store_blocks(&mut self.seen, s, true)
-                    && !self.parent_omitted_peek(rank, Lane::Main, s, batch_marks)
-            }) {
+            if !stored.is_some_and(|s| valid_store_blocks(&mut self.seen, s, true)) {
                 return;
             }
             let state = self.ranks.entry(rank).or_default();
@@ -2199,18 +2039,12 @@ impl Normalizer {
             if state.suppressed_groups.remove(&group) {
                 state.clear_migrated_targets_for(group);
             }
-            state.migrate_unknown_omitted(group, Lane::Main, cap);
             return;
         }
         let state = self.ranks.entry(rank).or_default();
         if let Entry::Vacant(entry) = state.groups.entry(group) {
             entry.insert(false);
             state.suppressed_groups.insert(group);
-            if state.main_seen() {
-                state.discard_unknown_omitted(group);
-            } else {
-                state.migrate_unknown_omitted(group, Lane::WindowOnly, cap);
-            }
         }
     }
 
@@ -2218,7 +2052,6 @@ impl Normalizer {
         let (Some(group), Some(kind)) = (tail.group_idx, tail.kv_cache_spec_kind.as_ref()) else {
             return;
         };
-        let cap = self.omitted_cap();
         let state = self.ranks.entry(rank).or_default();
         if state.suppressed_groups.remove(&group) {
             state.clear_migrated_targets_for(group);
@@ -2226,25 +2059,20 @@ impl Normalizer {
         if MAIN_ATTENTION_KINDS.contains(&kind.as_ref()) {
             state.groups.insert(group, true);
             state.advertised_specs.remove(&group);
-            state.migrate_unknown_omitted(group, Lane::Main, cap);
         } else {
             state.groups.insert(group, false);
-            if state.main_seen() {
-                state.discard_unknown_omitted(group);
-            } else {
-                state.migrate_unknown_omitted(group, Lane::WindowOnly, cap);
-            }
-            match state.advertised_specs.get_mut(&group) {
-                Some((prev_kind, prev_window)) if prev_kind == kind => {
-                    *prev_window =
-                        prefer_positive_window(tail.kv_cache_spec_sliding_window, *prev_window);
-                }
-                _ => {
-                    state
-                        .advertised_specs
-                        .insert(group, (kind.clone(), tail.kv_cache_spec_sliding_window));
-                }
-            }
+            let prev_window = state
+                .advertised_specs
+                .get(&group)
+                .filter(|(prev_kind, _)| prev_kind == kind)
+                .and_then(|(_, window)| *window);
+            state.advertised_specs.insert(
+                group,
+                (
+                    kind.clone(),
+                    prefer_positive_window(tail.kv_cache_spec_sliding_window, prev_window),
+                ),
+            );
         }
     }
 
@@ -2271,15 +2099,10 @@ impl Normalizer {
         sequence_number: u64,
         event_id: &mut u64,
     ) -> common::KvEventBatch {
-        // Learn the batch's group kinds first. A window store can precede the rank's first
-        // main store in the same step and would otherwise look like a window-only signal.
+        // Learn non-main groups first so `track_omitted` sees whether the rank is still waiting
+        // for its first main store beside window groups.
         let rank = batch.dp_rank.unwrap_or(-1);
         let mut has_window_size = false;
-        // `true` for a hash the batch drops on the main lane, `false` once a valid store of the
-        // batch restores it.
-        let mut batch_marks: FxHashMap<(i32, i64), bool> = FxHashMap::default();
-        let mut any_valid_main = false;
-        let mut main_candidate = false;
         for event in &batch.events {
             match event {
                 WireEvent::BlockStored(stored) => {
@@ -2288,68 +2111,47 @@ impl Normalizer {
                             .tail
                             .kv_cache_spec_sliding_window
                             .is_some_and(|size| size > 0);
-                    let marks = (!batch_marks.is_empty()).then_some(&batch_marks);
-                    self.record_group(rank, &stored.tail, Some(stored), marks);
-                    let main_store = is_main_store(&stored.tail);
-                    if main_store || self.kindless_main_lane(rank, &stored.tail) {
-                        if let Some(tier) = local_tier(&stored.tail) {
-                            let sound = valid_store_blocks(&mut self.seen, stored, true);
-                            main_candidate |= main_store && sound;
-                            if sound && !self.parent_omitted_peek(rank, Lane::Main, stored, marks) {
-                                any_valid_main |= main_store;
-                                let state = self.ranks.get(&rank);
-                                for h in &stored.block_hashes {
-                                    let key = (tier as i32, h.0);
-                                    if batch_marks.contains_key(&key)
-                                        || state.is_some_and(|s| s.main_lane_omits(key))
-                                    {
-                                        batch_marks.insert(key, false);
-                                    }
-                                }
-                            } else if stored.tail.group_idx != Some(u32::MAX)
-                                || stored
-                                    .tail
-                                    .kv_cache_spec_kind
-                                    .as_deref()
-                                    .is_some_and(|k| MAIN_ATTENTION_KINDS.contains(&k))
-                            {
-                                let skip_placeholder = stored.block_hashes.is_empty()
-                                    || (stored.block_size == 0
-                                        && stored.parent_block_hash.is_none()
-                                        && stored.token_ids.is_empty());
-                                if !skip_placeholder {
-                                    for h in &stored.block_hashes {
-                                        batch_marks.insert((tier as i32, h.0), true);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    self.record_group(rank, &stored.tail, None);
                 }
-                WireEvent::MalformedStored {
-                    block_hashes, tail, ..
-                } => {
-                    self.record_group(rank, tail, None, None);
-                    if is_main_store(tail) || self.kindless_main_lane(rank, tail) {
-                        if let Some(tier) = local_tier(tail) {
-                            for h in block_hashes {
-                                batch_marks.insert((tier as i32, h.0), true);
-                            }
-                        }
-                    }
-                }
-                WireEvent::AllBlocksCleared { ownership }
-                    if !is_residency_agent(ownership.as_deref()) =>
-                {
-                    batch_marks.clear();
-                }
+                WireEvent::MalformedStored { tail, .. } => self.record_group(rank, tail, None),
                 _ => {}
             }
         }
-        self.main_candidate = main_candidate;
-        if any_valid_main && !self.ranks.get(&rank).is_some_and(|s| s.main_shown) {
-            self.ranks.entry(rank).or_default().show_main();
-        }
+        let main_shown = self.ranks.get(&rank).is_some_and(|s| s.main_shown);
+        let has_non_main = self
+            .ranks
+            .get(&rank)
+            .is_some_and(RankState::has_non_main_group);
+        let track_omitted = if main_shown || !has_non_main {
+            true
+        } else {
+            if let Some(state) = self.ranks.get_mut(&rank) {
+                state.clear_omitted();
+            }
+            let has_root_main = batch.events.iter().any(|e| {
+                matches!(
+                    e,
+                    WireEvent::BlockStored(s)
+                        if s.parent_block_hash.is_none() && valid_main_store(&mut self.seen, s)
+                )
+            });
+            if has_root_main {
+                self.ranks.entry(rank).or_default().show_main();
+                true
+            } else {
+                for event in &batch.events {
+                    if let WireEvent::BlockStored(stored) = event {
+                        self.record_group(rank, &stored.tail, Some(stored));
+                    }
+                }
+                if batch.events.iter().any(
+                    |e| matches!(e, WireEvent::BlockStored(s) if valid_main_store(&mut self.seen, s)),
+                ) {
+                    self.ranks.entry(rank).or_default().show_main();
+                }
+                false
+            }
+        };
         let mut kinds: FxHashMap<u32, (Cow<'static, str>, Option<u32>)> = FxHashMap::default();
         if let Some(state) = self.ranks.get_mut(&rank).filter(|s| {
             !s.suppressed_groups.is_empty()
@@ -2367,22 +2169,8 @@ impl Normalizer {
                 let Some(g) = s.tail.group_idx.filter(|&g| g != u32::MAX) else {
                     continue;
                 };
-                let window_omitted_parent = !main_seen
-                    && s.parent_block_hash.is_some_and(|parent| {
-                        local_tier(&s.tail).is_some_and(|tier| {
-                            !(matches!(tier, KvCacheTier::Device | KvCacheTier::Host)
-                                && state.has_live_indexed_copy(parent.0))
-                                && state
-                                    .window_omitted
-                                    .get(&(tier as i32))
-                                    .is_some_and(|o| o.contains(parent.0))
-                        })
-                    });
                 if state.suppressed_groups.contains(&g) {
-                    if let Some((kind, win)) = (!window_omitted_parent)
-                        .then(|| valid_non_main_store(&mut self.seen, s, main_seen))
-                        .flatten()
-                    {
+                    if let Some((kind, win)) = valid_non_main_store(&mut self.seen, s, main_seen) {
                         let prev = prefer_positive_window(
                             kinds
                                 .get(&g)
@@ -2417,7 +2205,6 @@ impl Normalizer {
                     if let Some((adv_kind, adv_win)) = state.advertised_specs.get_mut(&g) {
                         if adv_win.is_none_or(|size| size == 0)
                             && s.tail.kv_cache_spec_kind.as_ref() == Some(adv_kind)
-                            && !window_omitted_parent
                             && valid_non_main_store(&mut self.seen, s, main_seen).is_some()
                         {
                             *adv_win = s.tail.kv_cache_spec_sliding_window;
@@ -2434,9 +2221,12 @@ impl Normalizer {
                 let (migrated, dropped) = self.take_migrated_removed(r, rank);
                 let took_migrated = migrated.is_some() || dropped;
                 if let Some(moved) = migrated {
-                    if let Ok(ev) =
-                        self.normalize(WireEvent::BlockRemoved(moved), batch.dp_rank, *event_id)
-                    {
+                    if let Ok(ev) = self.normalize_event(
+                        WireEvent::BlockRemoved(moved),
+                        batch.dp_rank,
+                        *event_id,
+                        false,
+                    ) {
                         events.push(ev);
                     }
                 }
@@ -2447,9 +2237,12 @@ impl Normalizer {
                     continue;
                 }
                 if let Some(main) = self.take_fallback_removed(r, rank, &kinds) {
-                    if let Ok(ev) =
-                        self.normalize(WireEvent::BlockRemoved(main), batch.dp_rank, *event_id)
-                    {
+                    if let Ok(ev) = self.normalize_event(
+                        WireEvent::BlockRemoved(main),
+                        batch.dp_rank,
+                        *event_id,
+                        false,
+                    ) {
                         events.push(ev);
                     }
                     if r.block_hashes.is_empty() {
@@ -2457,11 +2250,12 @@ impl Normalizer {
                     }
                 }
             }
-            if let Ok(converted) = self.normalize(event, batch.dp_rank, *event_id) {
+            if let Ok(converted) =
+                self.normalize_event(event, batch.dp_rank, *event_id, track_omitted)
+            {
                 events.push(converted);
             }
         }
-        self.main_candidate = false;
         common::KvEventBatch {
             sequence_number,
             timestamp: batch.ts,
@@ -2478,8 +2272,6 @@ impl Normalizer {
         if let Some(state) = self.ranks.get_mut(&rank) {
             state.tiers.clear();
             state.window_forwarded.clear();
-            state.window_omitted.clear();
-            state.unknown_group_omitted.clear();
             state.suppress_non_main_groups();
         }
     }
@@ -2492,8 +2284,6 @@ impl Normalizer {
                 tier.has_retained_state()
             });
             state.window_forwarded.clear();
-            state.window_omitted.clear();
-            state.unknown_group_omitted.clear();
             state.suppress_non_main_groups();
         }
     }
@@ -2502,79 +2292,24 @@ impl Normalizer {
         &mut self,
         rank: i32,
         tier: KvCacheTier,
-        lane: Lane,
         tail: &EventTail,
         hashes: &[BlockHash],
         add_suppressed: bool,
     ) {
         let cap = self.omitted_cap();
-        if hashes.is_empty() || cap == 0 || matches!(lane, Lane::Group | Lane::Suppressed) {
+        if hashes.is_empty() || cap == 0 || !self.is_known_main(rank, tail) {
             return;
         }
-        let main_store = is_main_store(tail);
-        if lane == Lane::Main && !main_store && tail.group_idx.is_none() {
-            return;
-        }
-        let tier_key = tier as i32;
-        let state = self.ranks.entry(rank).or_default();
         let add = u8::from(add_suppressed);
-        if lane == Lane::WindowOnly {
-            let copies = state.tiers.get(&tier_key).map(|b| &b.copies);
-            let omitted = state.window_omitted.entry(tier_key).or_default();
-            for hash in hashes {
-                let live_copies = copies.and_then(|c| c.get(&hash.0)).copied().unwrap_or(0);
-                let max_suppressed = COPIES_CAP_U8.saturating_sub(live_copies);
-                if live_copies == 0 {
-                    omitted.upsert(hash.0, cap, true, add, max_suppressed);
-                } else if add > 0 && max_suppressed > 0 {
-                    omitted.upsert(hash.0, cap, false, add, max_suppressed);
-                }
-            }
-            if omitted.is_empty() {
-                state.window_omitted.remove(&tier_key);
-            }
-            return;
-        }
-        let ignore_window = main_store && !state.main_shown && !state.window_signals.is_empty();
-        if let Some(group) = tail.group_idx.filter(|g| !state.groups.contains_key(g)) {
-            let omitted = state
-                .unknown_group_omitted
-                .entry((group, tier_key))
-                .or_default();
-            let tier_state = state.tiers.get(&tier_key);
-            for hash in hashes {
-                let tiers_live = if ignore_window {
-                    0
-                } else {
-                    tier_state
-                        .and_then(|b| b.copies.get(&hash.0))
-                        .copied()
-                        .unwrap_or(0)
-                };
-                let group_live = !ignore_window
-                    && tier_state.is_some_and(|b| {
-                        b.kindless_copies
-                            .get(&hash.0)
-                            .is_some_and(|entry| entry.has_kindless_group(group))
-                    });
-                let max_suppressed = COPIES_CAP_U8.saturating_sub(tiers_live);
-                let mark_omitted = !group_live;
-                if mark_omitted || (add > 0 && max_suppressed > 0) {
-                    omitted.upsert(hash.0, cap, mark_omitted, add, max_suppressed);
-                }
-            }
-            if omitted.is_empty() {
-                state.unknown_group_omitted.remove(&(group, tier_key));
-            }
-            return;
-        }
-        let blocks = state.tiers.entry(tier_key).or_default();
+        let blocks = self
+            .ranks
+            .entry(rank)
+            .or_default()
+            .tiers
+            .entry(tier as i32)
+            .or_default();
         for hash in hashes {
-            let live_copies = if ignore_window {
-                0
-            } else {
-                blocks.copies.get(&hash.0).copied().unwrap_or(0)
-            };
+            let live_copies = blocks.copies.get(&hash.0).copied().unwrap_or(0);
             let max_suppressed = COPIES_CAP_U8.saturating_sub(live_copies);
             if live_copies == 0 {
                 blocks
@@ -2602,46 +2337,29 @@ impl Normalizer {
         let Some(tier) = tier_of(tail.medium.as_deref()) else {
             return;
         };
-        let main_tail = EventTail {
-            group_idx: None,
-            ..tail.clone()
-        };
-        self.record_omitted(rank, tier, Lane::Main, &main_tail, hashes, false);
+        self.record_omitted(rank, tier, tail, hashes, false);
     }
 
     fn record_malformed_omitted(&mut self, rank: i32, tail: &EventTail, hashes: &[BlockHash]) {
         match self.classify(tail, rank, true) {
-            Ok(Admitted { tier, lane, .. }) => {
-                self.record_omitted(rank, tier, lane, tail, hashes, true);
+            Ok(Admitted {
+                tier,
+                lane: Lane::Main,
+                ..
+            }) => {
+                self.record_omitted(rank, tier, tail, hashes, true);
             }
             Err(DropReason::Malformed) => {
                 self.record_invalid_group_omitted(rank, tail, hashes);
             }
-            Err(DropReason::NonMainAttentionGroup) => {
-                self.record_unannounced_omitted(rank, tail, hashes, true);
-            }
-            Err(_) => {}
-        }
-    }
-
-    /// A kind-less store of an unannounced window group is dropped while the engine keeps its
-    /// copy, so a main-less rank records it as any other dropped window copy.
-    fn record_unannounced_omitted(
-        &mut self,
-        rank: i32,
-        tail: &EventTail,
-        hashes: &[BlockHash],
-        add_suppressed: bool,
-    ) {
-        let main_seen = self.ranks.get(&rank).is_some_and(RankState::main_seen);
-        if let Some(tier) = local_tier(tail).filter(|_| !main_seen) {
-            self.record_omitted(rank, tier, Lane::WindowOnly, tail, hashes, add_suppressed);
+            _ => {}
         }
     }
 
     fn reconcile_malformed_removed(&mut self, rank: i32, tail: &EventTail, hashes: &[BlockHash]) {
         if hashes.is_empty()
             || tail.group_idx != Some(u32::MAX)
+            || tail.group_mask == Some(0)
             || is_residency_agent(tail.ownership.as_deref())
             || locality_of(tail.locality.as_deref()).is_err()
         {
@@ -2653,96 +2371,29 @@ impl Normalizer {
         let Some(state) = self.ranks.get_mut(&rank) else {
             return;
         };
-        let tier_key = tier as i32;
         let explicit_main = tail
             .kv_cache_spec_kind
             .as_deref()
             .map(|kind| MAIN_ATTENTION_KINDS.contains(&kind));
-        let mut unknown_group: Option<u32> = None;
-        let groups = &state.groups;
-        let kindless_groups = state.tiers.values().flat_map(|t| {
-            t.kindless_copies.values().flat_map(|entry| {
-                entry.eras.iter().flat_map(|era| {
-                    era.groups
-                        .iter()
-                        .filter_map(|&(g, k, _)| (k > 0 && !groups.contains_key(&g)).then_some(g))
-                })
-            })
-        });
-        for group in state
-            .unknown_group_omitted
-            .keys()
-            .map(|&(g, _)| g)
-            .chain(kindless_groups)
-        {
-            match unknown_group {
-                None => unknown_group = Some(group),
-                Some(prev) if prev == group => {}
-                Some(_) => return,
-            }
-        }
-        let has_non_main = state.groups.values().any(|&main| !main);
+        let has_non_main = state.has_non_main_group();
         let main_groups = state.groups.values().filter(|&&main| main).count();
-        let window_empty = state.window_forwarded.is_empty()
-            && state.window_omitted.values().all(OmittedBlocks::is_empty);
         // A removal's mask names the groups that dropped the blocks; no other group gave up a copy.
         let dropped_by = |group: u32| {
             tail.group_mask
                 .is_none_or(|mask| mask.checked_shr(group).is_some_and(|bits| bits & 1 == 1))
         };
-        if unknown_group.is_none()
-            && main_groups <= 1
+        if main_groups <= 1
             && explicit_main != Some(false)
             && (explicit_main == Some(true) || !has_non_main)
-            && window_empty
-            && groups.iter().all(|(&g, &main)| !main || dropped_by(g))
+            && state
+                .groups
+                .iter()
+                .all(|(&g, &main)| !main || dropped_by(g))
         {
-            if let Some(blocks) = state.tiers.get_mut(&tier_key) {
+            if let Some(blocks) = state.tiers.get_mut(&(tier as i32)) {
                 for hash in hashes {
                     if !blocks.copies.contains_key(&hash.0) {
                         blocks.omitted.take_suppressed(hash.0);
-                    }
-                }
-            }
-        } else if unknown_group.is_none()
-            && explicit_main != Some(true)
-            && !state.main_seen()
-            && state.groups.len() == 1
-            && groups.keys().all(|&g| dropped_by(g))
-        {
-            let main_tier = state.tiers.get(&tier_key);
-            if let Some(window_omitted) = state.window_omitted.get_mut(&tier_key) {
-                for hash in hashes {
-                    let blocked = main_tier.is_some_and(|b| {
-                        b.copies.contains_key(&hash.0) || b.omitted.has_suppressed(hash.0)
-                    });
-                    if !blocked {
-                        window_omitted.take_suppressed(hash.0);
-                    }
-                }
-                if window_omitted.is_empty() {
-                    state.window_omitted.remove(&tier_key);
-                }
-            }
-        } else if let Some(group) = unknown_group.filter(|&group| dropped_by(group)) {
-            if explicit_main != Some(false)
-                && state.groups.is_empty()
-                && !state.main_shown
-                && window_empty
-            {
-                let key = (group, tier_key);
-                if let Some(omitted) = state.unknown_group_omitted.get_mut(&key) {
-                    let main_tier = state.tiers.get(&tier_key);
-                    for hash in hashes {
-                        let main_has = main_tier.is_some_and(|b| {
-                            b.copies.contains_key(&hash.0) || b.omitted.has_suppressed(hash.0)
-                        });
-                        if !main_has {
-                            omitted.take_suppressed(hash.0);
-                        }
-                    }
-                    if omitted.is_empty() {
-                        state.unknown_group_omitted.remove(&key);
                     }
                 }
             }
@@ -2755,6 +2406,17 @@ impl Normalizer {
         dp_rank: Option<i32>,
         event_id: u64,
     ) -> Result<common::KvCacheEvent, DropReason> {
+        let track_omitted = self.tracks_omitted(dp_rank.unwrap_or(-1));
+        self.normalize_event(event, dp_rank, event_id, track_omitted)
+    }
+
+    fn normalize_event(
+        &mut self,
+        event: WireEvent,
+        dp_rank: Option<i32>,
+        event_id: u64,
+        track_omitted: bool,
+    ) -> Result<common::KvCacheEvent, DropReason> {
         let rank = dp_rank.unwrap_or(-1);
         let data = match event {
             WireEvent::Unknown => return Err(self.drop(DropReason::UnknownType, event_id)),
@@ -2765,8 +2427,10 @@ impl Normalizer {
                     block_hashes, tail, ..
                 } = event
                 {
-                    self.record_group(rank, &tail, None, None);
-                    self.record_malformed_omitted(rank, &tail, &block_hashes);
+                    self.record_group(rank, &tail, None);
+                    if track_omitted {
+                        self.record_malformed_omitted(rank, &tail, &block_hashes);
+                    }
                 }
                 debug!(event_id, field, "KV event field unreadable");
                 return Err(self.drop(DropReason::Malformed, event_id));
@@ -2781,8 +2445,12 @@ impl Normalizer {
                 self.counts.forwarded_cleared += 1;
                 kv_cache_event::Data::Cleared(common::KvCacheCleared { ownership })
             }
-            WireEvent::BlockStored(stored) => self.normalize_stored(stored, rank, event_id)?,
-            WireEvent::BlockRemoved(removed) => self.normalize_removed(removed, rank, event_id)?,
+            WireEvent::BlockStored(stored) => {
+                self.normalize_stored(stored, rank, event_id, track_omitted)?
+            }
+            WireEvent::BlockRemoved(removed) => {
+                self.normalize_removed(removed, rank, event_id, track_omitted)?
+            }
         };
         Ok(common::KvCacheEvent {
             event_id,
@@ -2807,7 +2475,6 @@ impl Normalizer {
             if group == u32::MAX {
                 return Err(DropReason::Malformed);
             }
-            let cap = self.omitted_cap();
             let state = self.ranks.entry(rank).or_default();
             let main = match tail.kv_cache_spec_kind.as_deref() {
                 Some(kind) => {
@@ -2816,11 +2483,6 @@ impl Normalizer {
                         if let Entry::Vacant(entry) = state.groups.entry(group) {
                             entry.insert(false);
                             state.suppressed_groups.insert(group);
-                            if state.main_seen() {
-                                state.discard_unknown_omitted(group);
-                            } else {
-                                state.migrate_unknown_omitted(group, Lane::WindowOnly, cap);
-                            }
                         }
                     }
                     main
@@ -2965,6 +2627,7 @@ impl Normalizer {
         stored: WireStored,
         rank: i32,
         event_id: u64,
+        track_omitted: bool,
     ) -> Result<kv_cache_event::Data, DropReason> {
         let Admitted {
             tier,
@@ -2973,16 +2636,10 @@ impl Normalizer {
         } = match self.admit(&stored.tail, rank, event_id, true) {
             Ok(admitted) => admitted,
             Err(DropReason::Malformed) => {
-                self.record_invalid_group_omitted(rank, &stored.tail, &stored.block_hashes);
-                return Err(DropReason::Malformed);
-            }
-            Err(DropReason::NonMainAttentionGroup) => {
-                let tokenless = stored.token_ids.is_empty();
-                if !(tokenless && stored.block_size == 0 && stored.parent_block_hash.is_none()) {
-                    let copy = !tokenless && valid_store_blocks(&mut self.seen, &stored, false);
-                    self.record_unannounced_omitted(rank, &stored.tail, &stored.block_hashes, copy);
+                if track_omitted {
+                    self.record_invalid_group_omitted(rank, &stored.tail, &stored.block_hashes);
                 }
-                return Err(DropReason::NonMainAttentionGroup);
+                return Err(DropReason::Malformed);
             }
             Err(reason) => return Err(reason),
         };
@@ -2993,6 +2650,8 @@ impl Normalizer {
         let main_store = is_main_store(&stored.tail);
         // Match worker Admission::GroupNameless (apply.rs): nameless non-main stores hold no physical copies.
         let track_copies = main_store || stored.tail.group_idx.is_some();
+        let record_omitted =
+            track_omitted && lane == Lane::Main && self.is_known_main(rank, &stored.tail);
         let (mut token_ids, mut bigram_words): (Vec<u32>, Option<Vec<u32>>) = match stored.token_ids
         {
             WireTokens::Ids(ids) => (ids, None),
@@ -3008,8 +2667,8 @@ impl Normalizer {
         };
         let bigrams = bigram_words.is_some();
         if stored.block_hashes.is_empty() || token_ids.is_empty() {
-            if track_copies && !(stored.block_size == 0 && stored.parent_block_hash.is_none()) {
-                self.record_omitted(rank, tier, lane, &stored.tail, &stored.block_hashes, false);
+            if record_omitted && !(stored.block_size == 0 && stored.parent_block_hash.is_none()) {
+                self.record_omitted(rank, tier, &stored.tail, &stored.block_hashes, false);
             }
             return Err(self.drop(DropReason::Placeholder, event_id));
         }
@@ -3019,8 +2678,8 @@ impl Normalizer {
             .ok()
             .filter(|&width| width > 0 && i32::try_from(width).is_ok());
         let Some(width) = width else {
-            if track_copies {
-                self.record_omitted(rank, tier, lane, &stored.tail, &stored.block_hashes, true);
+            if record_omitted {
+                self.record_omitted(rank, tier, &stored.tail, &stored.block_hashes, true);
             }
             return Err(self.drop(DropReason::UnalignedBlocks, event_id));
         };
@@ -3034,8 +2693,8 @@ impl Normalizer {
                 true
             }
             _ => {
-                if track_copies {
-                    self.record_omitted(rank, tier, lane, &stored.tail, &stored.block_hashes, true);
+                if record_omitted {
+                    self.record_omitted(rank, tier, &stored.tail, &stored.block_hashes, true);
                 }
                 return Err(self.drop(DropReason::UnalignedBlocks, event_id));
             }
@@ -3047,23 +2706,16 @@ impl Normalizer {
                 seen.insert(parent.0);
             }
             if stored.block_hashes.iter().any(|hash| !seen.insert(hash.0)) {
-                if track_copies {
-                    self.record_omitted(
-                        rank,
-                        tier,
-                        lane,
-                        &stored.tail,
-                        &stored.block_hashes,
-                        false,
-                    );
+                if record_omitted {
+                    self.record_omitted(rank, tier, &stored.tail, &stored.block_hashes, false);
                 }
                 return Err(self.drop(DropReason::SelfReferencingHashes, event_id));
             }
         }
-        if track_copies {
+        if record_omitted {
             if let Some(parent) = stored.parent_block_hash {
-                if self.parent_omitted_touch(rank, lane, tier, &stored.tail, parent.0) {
-                    self.record_omitted(rank, tier, lane, &stored.tail, &stored.block_hashes, true);
+                if self.parent_omitted(rank, tier, parent.0) {
+                    self.record_omitted(rank, tier, &stored.tail, &stored.block_hashes, true);
                     return Err(self.drop(DropReason::DroppedParent, event_id));
                 }
             }
@@ -3140,14 +2792,6 @@ impl Normalizer {
                 }
             }
         }
-        let unknown_group = if lane == Lane::Main && track_copies {
-            stored
-                .tail
-                .group_idx
-                .filter(|group| !rank_state.groups.contains_key(group))
-        } else {
-            None
-        };
         let blocks_state = rank_state.tiers.entry(tier as i32).or_default();
         let stored_namespace = (!namespace.is_empty()).then(|| {
             Arc::new(CachedNamespace {
@@ -3309,41 +2953,6 @@ impl Normalizer {
             );
         }
 
-        if track_copies {
-            let tier_key = tier as i32;
-            let copies_map = &rank_state.tiers[&tier_key].copies;
-            if let Some(omitted) = rank_state.window_omitted.get_mut(&tier_key) {
-                for hash in &stored.block_hashes {
-                    let new_copies = copies_map.get(&hash.0).copied().unwrap_or(0);
-                    let max_suppressed = COPIES_CAP_U8.saturating_sub(new_copies);
-                    if window_only {
-                        omitted.clear_omitted(hash.0, max_suppressed);
-                    } else {
-                        omitted.cap_suppressed(hash.0, max_suppressed);
-                    }
-                }
-                if omitted.is_empty() {
-                    rank_state.window_omitted.remove(&tier_key);
-                }
-            }
-            if !window_only && !rank_state.unknown_group_omitted.is_empty() {
-                rank_state.unknown_group_omitted.retain(|&(g, t), omitted| {
-                    if t == tier_key {
-                        for hash in &stored.block_hashes {
-                            let max_suppressed = COPIES_CAP_U8
-                                .saturating_sub(copies_map.get(&hash.0).copied().unwrap_or(0));
-                            if unknown_group == Some(g) {
-                                omitted.clear_omitted(hash.0, max_suppressed);
-                            } else {
-                                omitted.cap_suppressed(hash.0, max_suppressed);
-                            }
-                        }
-                    }
-                    !omitted.is_empty()
-                });
-            }
-        }
-
         if window_only {
             self.counts.window_only_stores += 1;
             let rank_state = self.ranks.entry(rank).or_default();
@@ -3398,6 +3007,7 @@ impl Normalizer {
         removed: WireRemoved,
         rank: i32,
         event_id: u64,
+        track_omitted: bool,
     ) -> Result<kv_cache_event::Data, DropReason> {
         let Admitted {
             tier,
@@ -3406,75 +3016,29 @@ impl Normalizer {
         } = match self.admit(&removed.tail, rank, event_id, false) {
             Ok(admitted) => admitted,
             Err(DropReason::Malformed) => {
-                self.reconcile_malformed_removed(rank, &removed.tail, &removed.block_hashes);
+                if track_omitted {
+                    self.reconcile_malformed_removed(rank, &removed.tail, &removed.block_hashes);
+                }
                 return Err(DropReason::Malformed);
             }
             Err(reason) => return Err(reason),
         };
         let mut block_hashes: Vec<i64> = removed.block_hashes.iter().map(|hash| hash.0).collect();
         let group = removed.tail.group_idx;
-        let tier_key = tier as i32;
         if lane == Lane::Suppressed {
-            let mut suppressed_swallowed = false;
-            let kindless_group = group.filter(|_| removed.tail.kv_cache_spec_kind.is_none());
-            if let (Some(g), Some(state)) = (kindless_group, self.ranks.get_mut(&rank)) {
-                if !state.main_seen() && state.groups.len() == 1 {
-                    if let (Some(b), Some(omitted)) = (
-                        state.tiers.get(&tier_key),
-                        state.window_omitted.get_mut(&tier_key),
-                    ) {
-                        block_hashes.retain(|&h| {
-                            let live = b.copies.contains_key(&h)
-                                && b.kindless_copies
-                                    .get(&h)
-                                    .is_some_and(|e| e.has_kindless_group(g));
-                            if live && omitted.take_suppressed(h) {
-                                suppressed_swallowed = true;
-                                return false;
-                            }
-                            true
-                        });
-                        if omitted.is_empty() {
-                            state.window_omitted.remove(&tier_key);
-                        }
-                    }
-                }
-            }
-            let mut dropped = Vec::new();
-            match (kindless_group, self.tier_mut(rank, tier)) {
+            match (
+                group.filter(|_| removed.tail.kv_cache_spec_kind.is_none()),
+                self.tier_mut(rank, tier),
+            ) {
                 (Some(g), Some(b)) if b.has_migrated_target(g) => {
                     block_hashes.retain(|&h| b.take_migrated_target(g, h));
                     lane = Lane::Group;
                 }
-                (Some(g), Some(b)) => block_hashes.retain(|&h| {
-                    if b.take_kindless(g, h, false) {
-                        true
-                    } else {
-                        dropped.push(h);
-                        false
-                    }
-                }),
-                _ => dropped = std::mem::take(&mut block_hashes),
-            }
-            if !dropped.is_empty() {
-                if let Some(state) = self.ranks.get_mut(&rank).filter(|s| !s.main_seen()) {
-                    if let Some(omitted) = state.window_omitted.get_mut(&tier_key) {
-                        for hash in dropped {
-                            omitted.take_suppressed(hash);
-                        }
-                        if omitted.is_empty() {
-                            state.window_omitted.remove(&tier_key);
-                        }
-                    }
-                }
+                (Some(g), Some(b)) => block_hashes.retain(|&h| b.take_kindless(g, h, false)),
+                _ => block_hashes.clear(),
             }
             if block_hashes.is_empty() {
-                let reason = if suppressed_swallowed {
-                    DropReason::SuppressedCopy
-                } else {
-                    DropReason::NonMainAttentionGroup
-                };
-                return Err(self.drop(reason, event_id));
+                return Err(self.drop(DropReason::NonMainAttentionGroup, event_id));
             }
         }
         let mut swallowed = false;
@@ -3517,73 +3081,40 @@ impl Normalizer {
                 }
             };
             match lane {
-                Lane::Main | Lane::Suppressed => {
-                    let unknown_group = if lane == Lane::Main {
-                        group.filter(|g| !state.groups.contains_key(g))
-                    } else {
-                        None
-                    };
-                    block_hashes.retain(|&hash| {
-                        let suppressed_unknown = unknown_group.is_some_and(|g| {
-                            let taken = state
-                                .unknown_group_omitted
-                                .get_mut(&(g, tier_key))
-                                .is_some_and(|o| o.take_suppressed(hash));
-                            if taken
-                                && state
-                                    .unknown_group_omitted
-                                    .get(&(g, tier_key))
-                                    .is_some_and(OmittedBlocks::is_empty)
+                Lane::Main => {
+                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
+                        block_hashes.retain(|&hash| {
+                            if track_omitted
+                                && blocks_state.omitted.take_suppressed(hash)
+                                && blocks_state.copies.contains_key(&hash)
                             {
-                                state.unknown_group_omitted.remove(&(g, tier_key));
+                                swallowed = true;
+                                return false;
                             }
-                            taken
+                            drop_copy(blocks_state, hash);
+                            true
                         });
-                        let Some(blocks_state) = state.tiers.get_mut(&tier_key) else {
-                            return true;
-                        };
-                        let suppressed =
-                            suppressed_unknown || blocks_state.omitted.take_suppressed(hash);
-                        if suppressed && blocks_state.copies.contains_key(&hash) {
-                            swallowed = true;
-                            return false;
-                        }
-                        drop_copy(blocks_state, hash);
-                        true
-                    });
+                    }
                 }
-                Lane::WindowOnly => {
-                    block_hashes.retain(|&hash| {
-                        let suppressed = state
-                            .window_omitted
-                            .get_mut(&tier_key)
-                            .is_some_and(|o| o.take_suppressed(hash));
-                        if suppressed
-                            && state
-                                .window_omitted
-                                .get(&tier_key)
-                                .is_some_and(OmittedBlocks::is_empty)
-                        {
-                            state.window_omitted.remove(&tier_key);
-                        }
-                        if suppressed
-                            && state
-                                .tiers
-                                .get(&tier_key)
-                                .is_some_and(|b| b.copies.contains_key(&hash))
-                        {
-                            swallowed = true;
-                            return false;
-                        }
-                        state.window_forwarded.remove(&hash);
-                        if let Some(blocks_state) = state.tiers.get_mut(&tier_key) {
+                Lane::Suppressed => {
+                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
+                        for &hash in &block_hashes {
                             drop_copy(blocks_state, hash);
                         }
-                        true
-                    });
+                    }
+                }
+                Lane::WindowOnly => {
+                    for &hash in &block_hashes {
+                        state.window_forwarded.remove(&hash);
+                    }
+                    if let Some(blocks_state) = state.tiers.get_mut(&(tier as i32)) {
+                        for &hash in &block_hashes {
+                            drop_copy(blocks_state, hash);
+                        }
+                    }
                 }
                 Lane::Group => {
-                    let blocks_state = state.tiers.get_mut(&tier_key);
+                    let blocks_state = state.tiers.get_mut(&(tier as i32));
                     if let Some(blocks_state) = blocks_state {
                         for &hash in &block_hashes {
                             if state.window_forwarded.remove(&hash) {

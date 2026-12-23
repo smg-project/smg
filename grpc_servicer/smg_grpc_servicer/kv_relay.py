@@ -565,20 +565,6 @@ class _OmittedBlocks:
         else:
             self._entries[block_hash] = (False, suppressed)
 
-    def cap_suppressed(self, block_hash: int, *, max_suppressed: int) -> None:
-        entry = self._entries.get(block_hash)
-        if entry is None:
-            return
-        suppressed = min(entry[1], max_suppressed)
-        if not entry[0] and suppressed == 0:
-            del self._entries[block_hash]
-        else:
-            self._entries[block_hash] = (entry[0], suppressed)
-
-    def has_suppressed(self, block_hash: int) -> bool:
-        entry = self._entries.get(block_hash)
-        return entry is not None and entry[1] > 0
-
     def take_suppressed(self, block_hash: int) -> bool:
         entry = self._entries.get(block_hash)
         if entry is None or entry[1] == 0:
@@ -596,7 +582,6 @@ class _RankState:
         "tiers",
         "groups",
         "omitted",
-        "unknown_group_omitted",
         "kindless_copies",
         "nameless_namespaces",
         "nameless_digests",
@@ -616,10 +601,8 @@ class _RankState:
         ] = {}
         # cache group -> whether it is a main-attention group
         self.groups: dict[int, bool] = {}
-        # tier -> bounded LRU set of deliberately dropped block hashes
+        # tier -> bounded LRU set of deliberately dropped main-lane block hashes
         self.omitted: dict[int, _OmittedBlocks] = {}
-        # (group_idx, tier) -> provisional omissions recorded before group kind was learned
-        self.unknown_group_omitted: dict[tuple[int, int], _OmittedBlocks] = {}
         # (tier, hash) -> [[prefix_budget, sealed, {group: [kindless, explicit]}], ...]
         self.kindless_copies: dict[tuple[int, int], list[list]] = {}
         # tier -> hash -> (lora_name, cache_salt, salt_inferred, alt_salt) / digest (independent FIFO caps)
@@ -632,12 +615,6 @@ class _RankState:
         return any(
             (live := self.tiers.get(t)) is not None and block_hash in live for t in _INDEXED_TIERS
         )
-
-    def has_kindless_group(self, tier: int, group: int, block_hash: int) -> bool:
-        eras = self.kindless_copies.get((tier, block_hash))
-        if not eras:
-            return False
-        return any((counts := era[2].get(group)) is not None and counts[0] > 0 for era in eras)
 
     def parent_namespace(
         self, tier: int, parent_hash: int
@@ -656,35 +633,6 @@ class _RankState:
                 return record[0]
         nameless = self.nameless_namespaces.get(tier)
         return nameless.get(parent_hash) if nameless is not None else None
-
-    def migrate_unknown_omitted(self, group: int, cap: int) -> None:
-        if not self.unknown_group_omitted:
-            return
-        for key in [k for k in self.unknown_group_omitted if k[0] == group]:
-            unk_omitted = self.unknown_group_omitted.pop(key)
-            live = self.tiers.get(key[1])
-            dst = self.omitted.get(key[1])
-            for block_hash, (is_omitted, sup) in unk_omitted._entries.items():
-                record = live.get(block_hash) if live is not None else None
-                live_copies = record[2] if record is not None else 0
-                max_suppressed = max(0, COPIES_CAP - live_copies)
-                mark_omitted = is_omitted and live_copies == 0
-                if not mark_omitted and (sup == 0 or max_suppressed == 0):
-                    continue
-                if dst is None:
-                    dst = self.omitted[key[1]] = _OmittedBlocks(cap)
-                dst.insert(
-                    block_hash,
-                    mark_omitted=mark_omitted,
-                    add_suppressed=sup,
-                    max_suppressed=max_suppressed,
-                )
-
-    def discard_unknown_omitted(self, group: int) -> None:
-        if not self.unknown_group_omitted:
-            return
-        for key in [k for k in self.unknown_group_omitted if k[0] == group]:
-            del self.unknown_group_omitted[key]
 
     def set_nameless_namespace(
         self,
@@ -886,6 +834,16 @@ class Normalizer:
         if count <= 3:
             logger.debug("KV event %d not forwarded: %s", event_id, reason)
 
+    def _is_known_main(
+        self, rank: int, group_idx: int | None, kv_cache_spec_kind: str | None
+    ) -> bool:
+        if kv_cache_spec_kind is not None:
+            return kv_cache_spec_kind in MAIN_ATTENTION_KINDS
+        if group_idx is None:
+            return True
+        state = self.ranks.get(rank)
+        return state is not None and state.groups.get(group_idx) is True
+
     def _record_omitted(
         self,
         rank: int,
@@ -896,38 +854,14 @@ class Normalizer:
         kv_cache_spec_kind: str | None = None,
         suppressed: bool = False,
     ) -> None:
-        if not hashes or self._omitted_cap == 0:
-            return
         if (
-            group_idx is None
-            and kv_cache_spec_kind is not None
-            and kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
+            not hashes
+            or self._omitted_cap == 0
+            or not self._is_known_main(rank, group_idx, kv_cache_spec_kind)
         ):
             return
         state = self.ranks.setdefault(rank, _RankState())
         live = state.tiers.get(tier)
-        if group_idx is not None and group_idx not in state.groups:
-            key = (group_idx, tier)
-            unk_omitted = state.unknown_group_omitted.get(key)
-            for block_hash in hashes:
-                record = live.get(block_hash) if live is not None else None
-                tiers_live = record[2] if record is not None else 0
-                group_live = state.has_kindless_group(tier, group_idx, block_hash)
-                max_suppressed = max(0, COPIES_CAP - tiers_live)
-                mark_omitted = not group_live
-                if not mark_omitted and (not suppressed or max_suppressed == 0):
-                    continue
-                if unk_omitted is None:
-                    unk_omitted = state.unknown_group_omitted[key] = _OmittedBlocks(
-                        self._omitted_cap
-                    )
-                unk_omitted.insert(
-                    block_hash,
-                    mark_omitted=mark_omitted,
-                    add_suppressed=suppressed,
-                    max_suppressed=max_suppressed,
-                )
-            return
         omitted = state.omitted.get(tier)
         for block_hash in hashes:
             record = live.get(block_hash) if live is not None else None
@@ -996,18 +930,8 @@ class Normalizer:
         state = self.ranks.get(rank)
         if state is None:
             return
-        unknown_groups = {g for g, _ in state.unknown_group_omitted}
-        for eras in state.kindless_copies.values():
-            for era in eras:
-                for g, counts in era[2].items():
-                    if counts[0] > 0 and g not in state.groups:
-                        unknown_groups.add(g)
         main_groups = sum(1 for is_main in state.groups.values() if is_main)
-        if (
-            not unknown_groups
-            and main_groups <= 1
-            and (explicit_main is True or all(state.groups.values()))
-        ):
+        if main_groups <= 1 and (explicit_main is True or all(state.groups.values())):
             omitted = state.omitted.get(tier)
             if omitted is None:
                 return
@@ -1017,20 +941,6 @@ class Normalizer:
                     omitted.take_suppressed(block_hash)
             if not omitted:
                 del state.omitted[tier]
-        elif not state.groups and len(unknown_groups) == 1:
-            key = (next(iter(unknown_groups)), tier)
-            unk_omitted = state.unknown_group_omitted.get(key)
-            if unk_omitted is None:
-                return
-            live = state.tiers.get(tier)
-            omitted = state.omitted.get(tier)
-            for block_hash in event.block_hashes:
-                if (live is None or block_hash not in live) and (
-                    omitted is None or not omitted.has_suppressed(block_hash)
-                ):
-                    unk_omitted.take_suppressed(block_hash)
-            if not unk_omitted:
-                del state.unknown_group_omitted[key]
 
     def _remember_non_main(self, rank: int, event: WireEvent) -> None:
         if (
@@ -1042,10 +952,7 @@ class Normalizer:
             and event.kv_cache_spec_kind is not None
             and event.kv_cache_spec_kind not in MAIN_ATTENTION_KINDS
         ):
-            state = self.ranks.setdefault(rank, _RankState())
-            if event.group_idx not in state.groups:
-                state.groups[event.group_idx] = False
-                state.discard_unknown_omitted(event.group_idx)
+            self.ranks.setdefault(rank, _RankState()).groups.setdefault(event.group_idx, False)
 
     def normalize_batch(
         self, batch: WireBatch, sequence_number: int, dp_rank: int | None = None
@@ -1087,7 +994,6 @@ class Normalizer:
             if state is not None:
                 state.tiers.clear()
                 state.omitted.clear()
-                state.unknown_group_omitted.clear()
                 state.kindless_copies.clear()
                 state.nameless_namespaces.clear()
                 state.nameless_digests.clear()
@@ -1126,9 +1032,7 @@ class Normalizer:
             if event.kv_cache_spec_kind is not None:
                 main = event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS
                 if learn_group and not main:
-                    if event.group_idx not in state.groups:
-                        state.groups[event.group_idx] = False
-                        state.discard_unknown_omitted(event.group_idx)
+                    state.groups.setdefault(event.group_idx, False)
             else:
                 # A kind-less event follows its learned group; an unknown
                 # group counts as main, as a single-group publisher's does.
@@ -1203,23 +1107,17 @@ class Normalizer:
                 self._drop("self_referencing_hashes", event_id)
                 return None
             seen.add(block_hash)
-        if track_copies and event.parent_block_hash is not None:
+        if (
+            track_copies
+            and event.parent_block_hash is not None
+            and self._is_known_main(rank, event.group_idx, event.kv_cache_spec_kind)
+        ):
             state = self.ranks.get(rank)
             if state is not None and not (
                 tier in _INDEXED_TIERS and state.has_live_indexed_copy(event.parent_block_hash)
             ):
                 omitted = state.omitted.get(tier)
-                unk_omitted = (
-                    state.unknown_group_omitted.get((event.group_idx, tier))
-                    if event.group_idx is not None and event.group_idx not in state.groups
-                    else None
-                )
-                if (
-                    omitted is not None and omitted.contains_and_touch(event.parent_block_hash)
-                ) or (
-                    unk_omitted is not None
-                    and unk_omitted.contains_and_touch(event.parent_block_hash)
-                ):
+                if omitted is not None and omitted.contains_and_touch(event.parent_block_hash):
                     self._record_omitted(
                         rank,
                         tier,
@@ -1234,7 +1132,6 @@ class Normalizer:
         rank_state = self.ranks.setdefault(rank, _RankState())
         if event.group_idx is not None and event.kv_cache_spec_kind in MAIN_ATTENTION_KINDS:
             rank_state.groups[event.group_idx] = True
-            rank_state.migrate_unknown_omitted(event.group_idx, self._omitted_cap)
 
         lora_name = event.lora_name or None
         explicit_salt = event.cache_salt or None
@@ -1289,11 +1186,6 @@ class Normalizer:
                 for block_hash in event.block_hashes:
                     nameless_digest_tier.pop(block_hash, None)
             omitted = rank_state.omitted.get(tier)
-            unknown_group = (
-                event.group_idx
-                if event.group_idx is not None and event.group_idx not in rank_state.groups
-                else None
-            )
             all_seen = True
             for block_hash in event.block_hashes:
                 record = blocks_state.get(block_hash)
@@ -1311,18 +1203,10 @@ class Normalizer:
                     # A second physical copy: the digest stays, one more copy counted.
                     new_copies = min(record[2] + 1, COPIES_CAP)
                     blocks_state[block_hash] = (ns_to_store, record[1], new_copies)
-                max_suppressed = COPIES_CAP - new_copies
                 if omitted:
-                    omitted.remove(block_hash, max_suppressed=max_suppressed)
-                if rank_state.unknown_group_omitted:
-                    for key in [k for k in rank_state.unknown_group_omitted if k[1] == tier]:
-                        unk = rank_state.unknown_group_omitted[key]
-                        if unknown_group is not None and key[0] == unknown_group:
-                            unk.remove(block_hash, max_suppressed=max_suppressed)
-                        else:
-                            unk.cap_suppressed(block_hash, max_suppressed=max_suppressed)
-                        if not unk:
-                            del rank_state.unknown_group_omitted[key]
+                    omitted.remove(block_hash, max_suppressed=COPIES_CAP - new_copies)
+            if omitted is not None and not omitted:
+                del rank_state.omitted[tier]
             if all_seen:
                 self.counts.duplicate_stores += 1
             if event.group_idx is not None:
@@ -1410,30 +1294,18 @@ class Normalizer:
         elif state is not None:
             blocks_state = state.tiers.get(tier)
             omitted = state.omitted.get(tier)
-            unknown_group = (
-                event.group_idx
-                if event.group_idx is not None and event.group_idx not in state.groups
-                else None
-            )
-            unk_omitted = (
-                state.unknown_group_omitted.get((unknown_group, tier))
-                if unknown_group is not None
-                else None
-            )
             kept: list[int] = []
             swallowed = False
             for h in block_hashes:
-                taken = (unk_omitted is not None and unk_omitted.take_suppressed(h)) or (
-                    omitted is not None and omitted.take_suppressed(h)
-                )
+                taken = omitted is not None and omitted.take_suppressed(h)
                 if taken and blocks_state is not None and h in blocks_state:
                     swallowed = True
                     continue
                 if event.group_idx is not None and state.kindless_copies:
                     state.take_main(tier, event.group_idx, h)
                 kept.append(h)
-            if unk_omitted is not None and not unk_omitted and unknown_group is not None:
-                del state.unknown_group_omitted[(unknown_group, tier)]
+            if omitted is not None and not omitted:
+                del state.omitted[tier]
             block_hashes = kept
             if swallowed and not block_hashes:
                 self._drop("suppressed_copy", event_id)
