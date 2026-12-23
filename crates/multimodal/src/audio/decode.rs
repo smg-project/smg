@@ -1,6 +1,8 @@
 //! Audio decode helpers: an in-process decoder first, then an external FFmpeg binary for difficult
 //! containers or codecs.
 
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+use core::arch::x86_64::{__m256, __m256i};
 use std::{
     io::{Cursor, Write},
     mem::size_of,
@@ -686,12 +688,8 @@ fn decode_pcm16_stereo_chunk(data: &[u8], out: &mut Vec<f32>) {
 #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
 #[target_feature(enable = "avx2")]
 #[inline]
-fn decode_pcm16_stereo_vec_avx2(
-    chunk: &[u8; 32],
-    ones: core::arch::x86_64::__m256i,
-    scale: core::arch::x86_64::__m256,
-) -> [f32; 8] {
-    use core::arch::x86_64::{__m256i, _mm256_cvtepi32_ps, _mm256_madd_epi16, _mm256_mul_ps};
+fn decode_pcm16_stereo_vec_avx2(chunk: &[u8; 32], ones: __m256i, scale: __m256) -> [f32; 8] {
+    use core::arch::x86_64::{_mm256_cvtepi32_ps, _mm256_madd_epi16, _mm256_mul_ps};
     let v: __m256i = bytemuck::must_cast(*chunk);
     let sums = _mm256_madd_epi16(v, ones);
     bytemuck::must_cast(_mm256_mul_ps(_mm256_cvtepi32_ps(sums), scale))
