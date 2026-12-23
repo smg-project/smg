@@ -63,6 +63,10 @@ pub(crate) trait TenantCharge: GenerationRequest {
     fn samples_per_prompt(&self) -> u32 {
         1
     }
+
+    fn request_stream_usage(&mut self) -> bool {
+        false
+    }
 }
 
 impl TenantCharge for ChatCompletionRequest {
@@ -114,6 +118,15 @@ impl TenantCharge for ChatCompletionRequest {
                 _ => 0,
             })
             .sum()
+    }
+
+    fn request_stream_usage(&mut self) -> bool {
+        let ask =
+            self.stream && self.stream_options.as_ref().and_then(|o| o.include_usage) != Some(true);
+        if ask {
+            self.stream_options.get_or_insert_default().include_usage = Some(true);
+        }
+        ask
     }
 }
 

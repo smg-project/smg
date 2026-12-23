@@ -1,6 +1,6 @@
 //! Placement and whole decisions in the host process.
 
-mod admitted;
+pub(super) mod admitted;
 mod binding_labels;
 mod budget;
 mod by_canary;

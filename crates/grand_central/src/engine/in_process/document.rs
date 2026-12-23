@@ -693,6 +693,12 @@ struct Kept(Arc<InForce>);
 #[derive(Debug)]
 pub(in crate::engine) struct AtEntry(Rc<Kept>);
 
+impl AtEntry {
+    pub(super) fn arc(&self) -> Arc<InForce> {
+        Arc::clone(&self.0 .0)
+    }
+}
+
 impl Deref for AtEntry {
     type Target = InForce;
 

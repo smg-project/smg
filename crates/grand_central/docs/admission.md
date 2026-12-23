@@ -1742,6 +1742,9 @@ Under `--grand-central on`, a spec that holds meets them so:
   So an `epd` binding's admission judges it by its band, and a limit charges its tenant.
   The gateway keeps a held one on a ticket as it keeps a pair, with an item or with none.
 
+- A request served by a provider router also runs its matching binding's admission for rate limits and holds.
+  The provider router still chooses its external worker without running the binding's profile or labels.
+
 **The default HTTP answer.**
 A full hold and a wait that ran out answer 429 with `Retry-After`, each under a code of its own.
 The admission holds that request's band, so the refusal is a limit.

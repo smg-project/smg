@@ -24,7 +24,7 @@ pub(crate) use smg_external_router::error::{
 #[cfg(test)]
 use smg_grand_central::engine::{BINDING, PROFILE_OVERRIDE, TARGET_WORKER};
 pub(crate) use smg_grand_central::{
-    engine::Preemptible,
+    engine::{AdmissionGuard, Preemptible},
     tracking::{CountAtSend, Placed, PlacedPair, RequestEnd, SharedEnd, Stated, Unsent},
 };
 use smg_grand_central::{
@@ -915,6 +915,69 @@ pub(crate) fn select_single(
 ) -> Result<Placed, SingleMiss> {
     let own = OwnPlacer(policies.engine());
     own.select_single(registry, policies, model_id, pool, wire, inputs, stated)
+}
+
+pub(crate) async fn admit_provider<
+    T: super::super::http::tenant_rate_limit::TenantCharge + Sync,
+>(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    (headers, caller): (Option<&HeaderMap>, &crate::middleware::TenantRequestMeta),
+    req: &T,
+    model: &str,
+) -> Result<AdmissionGuard, Response> {
+    use std::cell::Cell;
+
+    use smg_grand_central::engine::{HeaderRead, ListCell};
+    let Some(engine) = policies.engine().filter(|e| e.has_admissions()) else {
+        return Ok(AdmissionGuard::default());
+    };
+    let (mut tokens, mut text) = (None, None);
+    if policies.single_needs_prompt_size() {
+        tokens = header_utils::parse_routing_tokens_hint(headers).or_else(|| {
+            req.routing_tokens()
+                .map(|v| v.iter().map(|&i| i as u32).collect())
+        });
+        text = tokens.is_none().then(|| req.routing_text());
+    }
+    let (walked, callers) = (OnceLock::new(), policies.callers());
+    let limit = Stated::of_limit(req.max_output_tokens());
+    let empty = ListCell::default();
+    let mut hold = RequestHold::default();
+    loop {
+        let next = {
+            let snap = registry.get_routing_snapshot(model);
+            let stated = callers.states_sized(limit, Some(caller), || {
+                *walked.get_or_init(|| req.estimated_input_tokens(None))
+            });
+            let mut lent = snap.lent(RoutingPool::External);
+            if lent.workers.is_empty() {
+                lent.cell = &empty;
+            }
+            let (lacking, block) = (Cell::new(None), Cell::new(None));
+            let mut pr = PlaceRequest::of(model, WorkerLists::Single(lent));
+            pr.headers = headers.map_or(&(), |h| h as &dyn HeaderRead);
+            (pr.prompt.tokens, pr.prompt.text) = (tokens.as_deref(), text.as_deref());
+            (pr.max_output_tokens, pr.body_tokens, pr.tenant_hash) =
+                (stated.max_output_tokens, stated.body_tokens, stated.tenant);
+            (pr.streaming, pr.ticket) = (req.is_stream(), hold.stated());
+            (pr.refusal_amount_kept, pr.refusal_block_kept) = (Some(&lacking), Some(&block));
+            match engine.admit(&pr) {
+                Ok(g) => return Ok(g),
+                Err(m) => {
+                    let had = !snap.pool(RoutingPool::External).is_empty();
+                    let d = keep_miss(&pr, Some(&hold), engine, &m, (None, had));
+                    let err = || {
+                        m.refusal()
+                            .and_then(|r| refusal_answer(r, d.as_ref()))
+                            .unwrap_or_else(|| decision_failed(model))
+                    };
+                    turn(hold, policies).ok_or_else(err)?
+                }
+            }
+        };
+        hold = next.await?;
+    }
 }
 
 #[derive(Clone, Copy)]
