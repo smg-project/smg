@@ -1117,7 +1117,7 @@ impl ChainIndex {
                         self.arena.array_retain(block);
                         let f = || coverage.copy_into(suffix_coverage, words);
                         let g = |h| self.copy_hot(h, suffix_coverage);
-                        self.slab.hot_at(coverage).map_or_else(f, g);
+                        self.slab.hot_get(cov_ver(coverage)).map_or_else(f, g);
                     },
                 ),
                 _ => None,
@@ -1809,8 +1809,7 @@ impl ChainIndex {
         Ok(None)
     }
 
-    /// Callers hold `meta`; `h` is `Some` when `grow` already opened the version step.
-    fn append(&self, i: u32, blocks: &[StoredBlock], h: Option<&HotCoverage>) -> Result<(), AtCap> {
+    fn append(&self, i: u32, blocks: &[StoredBlock]) -> Result<(), AtCap> {
         let (run, writer) = self.slab.run_and_writer(i);
         let block = run.block.load(Ordering::Relaxed);
         let engine = writer.engine.load(Ordering::Relaxed);
@@ -1857,7 +1856,7 @@ impl ChainIndex {
                 capacity_for(grown),
             )
             .ok_or(AtCap)?;
-        h.is_none().then(|| run.begin_update());
+        run.begin_update();
         run.block.store(new_block, Ordering::Relaxed);
         run.base.store(0, Ordering::Relaxed);
         writer.engine.store(new_engine, Ordering::Relaxed);

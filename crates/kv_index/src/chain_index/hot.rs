@@ -1,8 +1,8 @@
 //! Adaptive hot-run coverage: 64 cache-line-padded stripes (`HOT_DIRECT`) switching on
 //! the writer side to flat-combined contiguous coverage words once a reader visits.
-//! - Witness: outside a handoff, `witness.0 == GONE` iff all stripes are 0; a departing
-//!   witness stores `witness.0 = GONE` (`SeqCst`) and drains without stepping `version`.
-//! - Dekker: `try_hot_flip` stores `active_runs[w]` then loads `version` and `witness.0`,
+//! - Witness: outside a handoff or leaf growth, `witness.0 == GONE` iff all stripes are 0;
+//!   both store `witness.0 = GONE` (`SeqCst`) and drain without stepping `version`.
+//! - Dekker: `try_hot_flip` stores `active_runs[w]` then loads `witness.0`, `version`, and `len`,
 //!   paired with `drain_hot` in splits, kills, mode switches, witness handoffs, and leaf growth.
 
 use super::{Claim::*, Ordering::*, *};
@@ -90,13 +90,14 @@ impl ChainIndex {
 
     #[inline]
     pub(super) fn has_cov(&self, c: Coverage<'_>, w: u32) -> bool {
-        Option::map_or_else(self.slab.hot_at(c), || has(c, w), |h| h.has(w))
+        Option::map_or_else(self.slab.hot_get(cov_ver(c)), || has(c, w), |h| h.has(w))
     }
 
-    /// Callers hold `meta`: a witness handoff in flight reads as empty.
+    /// Callers hold `meta`: a witness handoff or growth gate in flight reads as empty.
     pub(super) fn is_empty_cov(&self, c: Coverage<'_>) -> bool {
-        let h = Option::map(self.slab.hot_at(c), |h| h.witness.0.load(Acquire) == GONE);
-        h.unwrap_or_else(|| coverage_is_empty(c, self.coverage_words()))
+        let f = || coverage_is_empty(c, self.coverage_words());
+        let g = |h: &HotCoverage| h.witness.0.load(Acquire) == GONE;
+        self.slab.hot_get(cov_ver(c)).map_or_else(f, g)
     }
 
     #[cold]
@@ -167,21 +168,25 @@ impl ChainIndex {
 
     /// Under `meta`, applies an optional full-run flip and drains on witness handoff or switch.
     #[inline]
-    pub(super) fn apply_hot(&self, id: u32, cov: Coverage<'_>, op: Option<(u32, bool)>, f: bool) {
-        let c = || op.map_or((), |(w, j)| (if j { set } else { clear })(cov, w));
-        Option::map_or_else(self.slab.hot_at(cov), c, |h| self.hot_op(id, cov, op, f, h));
+    pub(super) fn apply_hot(&self, id: u32, c: Coverage<'_>, o: Option<(u32, bool)>, f: bool) {
+        let z = || o.map_or((), |(w, j)| (if j { set } else { clear })(c, w));
+        let h = || self.hot_op(id, c, o, f);
+        Option::unwrap_or_else((cov_ver(c) & HOT_MASK == 0).then(z), h);
     }
 
     #[cold]
-    fn hot_op(&self, i: u32, c: Coverage<'_>, op: Option<(u32, bool)>, f: bool, h: &HotCoverage) {
-        let (run, v) = (self.slab.run(i), self.slab.run(i).version.load(Relaxed));
-        let (wit, sw) = (h.witness.0.load(Relaxed), v & 1 == 0 && (f || h.hinted()));
-        let (ho, sw) = (op == Some((wit, false)), sw && v & HOT_DIRECT != 0);
-        sw.then(|| (run.begin_update(), self.drain_hot(i, v)));
-        ho.then(|| (h.witness.0.store(GONE, SeqCst), self.drain_hot(i, v)));
-        let _ = op.inspect(|&(w, j)| self.flip_hot(h, c, w, j, v));
-        (ho || wit == GONE).then(|| h.witness.0.store(h.any_holder(), Release));
-        sw.then(|| (self.copy_hot(h, c), run.end_update_flags(HOT_DIRECT, 0)));
+    #[inline(never)]
+    fn hot_op(&self, i: u32, c: Coverage<'_>, op: Option<(u32, bool)>, f: bool) {
+        let (run, v) = (self.slab.run(i), cov_ver(c));
+        if let Some(h) = self.slab.hot_get(v) {
+            let (wit, sw) = (h.witness.0.load(Relaxed), v & 1 == 0 && (f || h.hinted()));
+            let (ho, sw) = (op == Some((wit, false)), sw && v & HOT_DIRECT != 0);
+            sw.then(|| (run.begin_update(), self.drain_hot(i, v)));
+            ho.then(|| (h.witness.0.store(GONE, SeqCst), self.drain_hot(i, v)));
+            let _ = op.inspect(|&(w, j)| self.flip_hot(h, c, w, j, v));
+            (ho || wit == GONE).then(|| h.witness.0.store(h.any_holder(), Release));
+            sw.then(|| (self.copy_hot(h, c), run.end_update_flags(HOT_DIRECT, 0)));
+        }
     }
 
     pub(super) fn try_hot_flip(&self, w: u32, id: u32, r: (u64, u64), n: usize, j: bool) -> bool {
@@ -189,10 +194,10 @@ impl ChainIndex {
         self.slab.hot_get(r.0).filter(ok).is_some_and(|h| {
             let (run, wr, cov) = self.slab.run_writer_and_coverage(id);
             self.active_runs[w as usize].store(id, SeqCst);
-            let ok = (run.version.load(SeqCst), self.slab.wraps.load(Relaxed)) == r
+            let ok = matches!(h.witness.0.load(SeqCst), t if t != GONE && (j || t != w))
+                && (run.version.load(SeqCst), self.slab.wraps.load(Relaxed)) == r
                 && (run.len.load(Relaxed) as usize, run.partials.load(Relaxed)) == (n, NONE)
-                && (j || (wr.forwards.load(Relaxed) == NONE && h.has(w)))
-                && matches!(h.witness.0.load(SeqCst), t if t != GONE && (j || t != w));
+                && (j || (wr.forwards.load(Relaxed) == NONE && h.has(w)));
             ok.then(|| self.flip_hot(h, cov, w, j, r.0));
             self.active_runs[w as usize].store(GONE, Release);
             Option::is_some(&ok.then(|| (if j { Self::credit } else { Self::debit })(self, w, n)))
@@ -205,31 +210,29 @@ impl ChainIndex {
             && (covers_whole_run(off, x.len) && self.try_hot_flip(w, id, r, x.len as usize, false))
     }
 
-    /// Links `c` under `meta`; returns `Changed` if stale or `id` became an appendable leaf.
+    /// Links `c` under `meta`; returns `Changed` if stale or `i` became an exclusive leaf.
     pub(super) fn claim_locked(&self, w: u32, i: u32, e: u32, o: usize, c: u32, h: u64) -> Claim {
         let ((r, u, cov), k) = (self.slab.run_writer_and_coverage(i), self.slab.run(c));
         let (m, n, v) = (u.meta.lock(), r.len(), r.version.load(Relaxed));
         let ok = !m.dead && (v >> 32) as u32 == e && o <= n && (o == n || self.hash_at(r, o) != h);
         let z = (o, r.children.load(Relaxed), u.forwards.load(Relaxed)) == (n, 0, 0) && !is_root(i);
         let only = || covered_only_by(cov, w, self.coverage_words());
-        let d = z && self.slab.hot_get(v).map_or_else(only, |hc| hc.only(w));
-        let (b, base) = (r.block.load(Relaxed), r.base.load(Relaxed) + n as u32);
-        let fit = |(x, a)| x == base && x as usize + k.len() <= class_capacity(a);
-        let q = ok && !(d && fit(unpack_array(self.arena.array_header(b).load(Acquire))));
+        let q = ok && !(z && self.slab.hot_get(v).map_or_else(only, |hc| hc.only(w)));
         let f = |x: Option<(u32, u32)>| x.map_or(Inserted, |(a, b)| Exists(a, b));
         let s = q.then(|| k.start.store((r.start() + o) as u32, Relaxed));
-        let l = if d { Changed } else { Full };
-        s.map_or(Changed, |()| self.link_child(i, r, u, o, h, c).map_or(l, f))
+        let l = |()| self.link_child(i, r, u, o, h, c).map_or(Full, f);
+        s.map_or(Changed, l)
     }
 
-    /// Appends `b` if `w` solely holds `s.run`, gating fast flips first on hot runs.
+    /// Under `meta` with no step open, appends `b` if `w` solely holds `s.run`, gating fast
+    /// flips via `witness.0` so refused or in-place growth never steps `version`.
     pub(super) fn grow(&self, s: RunState<'_>, w: u32, b: &[StoredBlock]) -> Result<bool, AtCap> {
-        let (r, h, v) = (s.run, self.slab.hot_at(s.coverage), &s.run.0.version);
-        let cold = || covered_only_by(s.coverage, w, self.coverage_words());
-        let step = |h: &HotCoverage| (r.begin_update(), self.drain_hot(r.2, HOT_MASK), h.only(w)).2;
-        let ok = Option::map_or_else(h, cold, |h| h.only(w) && step(h));
-        let o = Option::unwrap_or(ok.then(|| self.append(r.2, b, h).map(|()| true)), Ok(false));
-        ((v.load(Relaxed) & 1 != 0).then(|| r.end_update()), o).1
+        let a = |o: bool| Ok(o && self.append(s.run.2, b).map(|()| true)?);
+        let c = || a(covered_only_by(s.coverage, w, self.coverage_words()));
+        let g = |t: &AtomicU32| (t.store(GONE, SeqCst), self.drain_hot(s.run.2, HOT_MASK));
+        let k = |h: &HotCoverage, t: &AtomicU32| (g(t), a(h.only(w)), t.store(w, Release)).1;
+        let f = |h: &HotCoverage| Ok(h.only(w) && k(h, &h.witness.0)?);
+        self.slab.hot_get(cov_ver(s.coverage)).map_or_else(c, f)
     }
 }
 

@@ -491,10 +491,10 @@ impl RunSlab {
     pub(super) fn hot_get(&self, v: u64) -> Option<&HotCoverage> {
         hot_slot(v).and_then(|s| Some(&**self.hot.get()?.0[s].get()?))
     }
+}
 
-    pub(super) fn hot_at(&self, c: Coverage<'_>) -> Option<&HotCoverage> {
-        self.hot_get(c.chunk.arrays.runs[c.slot].version.load(Ordering::Relaxed))
-    }
+pub(super) fn cov_ver(c: Coverage<'_>) -> u64 {
+    c.chunk.arrays.runs[c.slot].version.load(Ordering::Relaxed)
 }
 
 #[inline]

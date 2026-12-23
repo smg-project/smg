@@ -7867,6 +7867,13 @@ fn claim_locked_leaf_append_predicate_boundaries() {
     let (c_over, h_over) = alloc_child(&idx, suf, 4, 5102, w0);
     assert!(matches!(
         idx.claim_locked(w0, suf, suf_gen, 2, c_over, h_over),
+        Claim::Changed
+    ));
+    idx.discard_run(c_over, w0);
+
+    let (c_mid, h_mid) = alloc_child(&idx, suf, 1, 5104, w0);
+    assert!(matches!(
+        idx.claim_locked(w0, suf, suf_gen, 1, c_mid, h_mid),
         Claim::Inserted
     ));
 
@@ -7893,8 +7900,10 @@ fn claim_locked_leaf_append_predicate_boundaries() {
     let (c_hot_over, h_hot_over) = alloc_child(&idx, hot_id, 7, 5112, w0);
     assert!(matches!(
         idx.claim_locked(w0, hot_id, hot_gen, 2, c_hot_over, h_hot_over),
-        Claim::Inserted
+        Claim::Changed
     ));
+    assert_eq!(idx.slab.run(hot_id).children.load(Ordering::Relaxed), NONE);
+    idx.discard_run(c_hot_over, w0);
 
     let ch2_sh: Vec<ContentHash> = (0..2).map(|p| content(5113, p)).collect();
     let bl2_sh = blocks_of(&ch2_sh);
@@ -7946,8 +7955,9 @@ fn claim_locked_leaf_append_predicate_boundaries() {
     let (c_used, h_used) = alloc_child(&idx, used_id, 1, 5131, w0);
     assert!(matches!(
         idx.claim_locked(w0, used_id, used_gen, 2, c_used, h_used),
-        Claim::Inserted
+        Claim::Changed
     ));
+    idx.discard_run(c_used, w0);
 
     let ch_shared: Vec<ContentHash> = (0..2).map(|p| content(5140, p)).collect();
     let bl_shared = blocks_of(&ch_shared);
@@ -7974,6 +7984,8 @@ fn claim_locked_leaf_append_predicate_boundaries() {
     let bl_rec2 = blocks_of(&ch_rec2);
     idx.apply_stored(w0, &bl_rec2, None, &mut m0)
         .expect("s2_rec1");
+    idx.apply_stored(w1, &bl_rec2, None, &mut m1)
+        .expect("s2_rec1_sh");
     let rec_id = m0.get(bl_rec2[0].seq_hash).expect("rec").run;
     let rec_gen = idx.slab.run(rec_id).generation();
     assert!(rec_gen >= 1);
@@ -7982,6 +7994,124 @@ fn claim_locked_leaf_append_predicate_boundaries() {
         idx.claim_locked(w0, rec_id, rec_gen, 2, c_rec, h_rec),
         Claim::Inserted
     ));
+}
+
+#[test]
+fn claim_locked_reuses_reserved_pair_instead_of_clearing_worker_on_moved_hash() {
+    for hot in [false, true] {
+        let index = ChainIndex::with_max_workers(16);
+        let w0 = index.intern_worker("w0").expect("w0");
+        let w1 = index.intern_worker("w1").expect("w1");
+        let w2 = index.intern_worker("w2").expect("w2");
+        let mut m0 = ChainBlockMap::default();
+        let mut m1 = ChainBlockMap::default();
+        let mut m2 = ChainBlockMap::default();
+
+        let ab: Vec<ContentHash> = (0..2).map(|p| content(5250, p)).collect();
+        let ab_bl = blocks_of(&ab);
+        index.apply_stored(w0, &ab_bl, None, &mut m0).expect("ab0");
+        let parent_id = m0.get(ab_bl[0].seq_hash).expect("parent").run;
+        if hot {
+            promote(&index, parent_id);
+        }
+        index.apply_stored(w1, &ab_bl, None, &mut m1).expect("ab1");
+
+        let mut child_ids = Vec::new();
+        for k in 0..4u64 {
+            let mut full = ab.clone();
+            full.push(content(5251 + k, 0));
+            let bl = blocks_of(&full);
+            index
+                .apply_stored(w1, &bl[2..], Some(ab_bl[1].seq_hash), &mut m1)
+                .expect("child");
+            child_ids.push(m1.get(bl[2].seq_hash).expect("cid").run);
+        }
+        let table_before = index.slab.run(parent_id).children.load(Ordering::Relaxed);
+        assert_eq!(index.arena.table_slots(table_before), 4);
+        assert_eq!(index.arena.table_live(table_before), 4);
+
+        let ef: Vec<ContentHash> = (0..2).map(|p| content(5260, p)).collect();
+        let ef_bl = blocks_of(&ef);
+        index.apply_stored(w0, &ef_bl, None, &mut m0).expect("ef0");
+
+        let dummy7: Vec<ContentHash> = (0..7).map(|p| content(5270, p)).collect();
+        let dummy7_bl = blocks_of(&dummy7);
+        index
+            .apply_stored(w2, &dummy7_bl, None, &mut m2)
+            .expect("dummy7");
+        let dummy7_seq: Vec<SequenceHash> = dummy7_bl.iter().map(|b| b.seq_hash).collect();
+        index.apply_removed(w2, &dummy7_seq, &mut m2);
+        assert_eq!(index.arena.free_arrays[ARRAY_CLASSES + 1].len(), 1);
+        for list in &index.arena.free_tables {
+            while list.pop().is_some() {}
+        }
+        for list in &index.arena.free_partials {
+            while list.pop().is_some() {}
+        }
+        index
+            .arena
+            .next
+            .store((WORD_DIR * WORD_CHUNK - 6) as u64, Ordering::Relaxed);
+
+        let mut ext = ab.clone();
+        ext.extend((0..7).map(|p| content(5280, p)));
+        let mut ext_bl = blocks_of(&ext);
+        ext_bl[8].seq_hash = ef_bl[1].seq_hash;
+        let live_before = index.slab.allocated() - index.slab.free.len();
+
+        let res = std::thread::scope(|s| {
+            let meta = index.slab.writer(parent_id).meta.lock();
+            let handle =
+                s.spawn(|| index.apply_stored(w0, &ext_bl[2..], Some(ab_bl[1].seq_hash), &mut m0));
+            let mut saw_alloc = false;
+            for _ in 0..2_000_000 {
+                if index.slab.allocated() - index.slab.free.len() > live_before {
+                    saw_alloc = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(saw_alloc, "writer did not reserve 7-block child");
+            let (run, writer, cov) = index.slab.run_writer_and_coverage(parent_id);
+            for &cid in &child_ids {
+                index.unlink_child(parent_id, run, writer, cid);
+            }
+            index.apply_hot(parent_id, cov, Some((w1, false)), false);
+            assert_eq!(run.children.load(Ordering::Relaxed), NONE);
+            assert!(index.arena.free_tables[0].is_empty());
+            assert!(index.arena.free_partials[0].is_empty());
+            assert!(index.arena.free_arrays[ARRAY_CLASSES + 1].is_empty());
+            drop(meta);
+            handle.join().expect("join")
+        });
+
+        res.expect("reusing 12-slot pair must leave 6 words so E stays without clearing w0");
+        assert_eq!(index.slab.run(parent_id).len(), 9);
+        assert_eq!(
+            index.slab.run(parent_id).children.load(Ordering::Relaxed),
+            NONE
+        );
+        assert_eq!(
+            m0.get(ef_bl[1].seq_hash),
+            Some(BlockRef {
+                run: parent_id,
+                offset: 8,
+            })
+        );
+        assert!(m0.contains_key(ef_bl[0].seq_hash));
+        assert_eq!(scores(&index, &ef[..1]), vec![(w0, 1)]);
+        assert_eq!(scores(&index, &ext), vec![(w0, 9)]);
+        assert_eq!(index.worker_block_count(w0), 10);
+        assert_eq!(index.stats().cap_refusals, 0);
+        assert_eq!(
+            index.arena.used(),
+            (WORD_DIR * WORD_CHUNK - 2) as u64,
+            "only the 4-word partial table for E should consume fresh words"
+        );
+        for cid in child_ids {
+            index.discard_run(cid, w1);
+        }
+    }
 }
 
 #[test]
@@ -8221,8 +8351,18 @@ fn promoted_four_block_leaf_appends_in_place_at_slab_cap() {
         .apply_stored(w0, &ext_bl[4..6], Some(ext_bl[3].seq_hash), &mut m0)
         .expect("promoted 4-block leaf should append in place at slab cap");
     let v_after = run.version.load(Ordering::Relaxed);
-    assert_eq!(v_after, v_before + 2);
+    assert_eq!(v_after, v_before);
     assert_eq!(v_after & HOT_DIRECT, HOT_DIRECT);
+    assert_eq!(
+        index
+            .slab
+            .hot_get(v_after)
+            .expect("hot")
+            .witness
+            .0
+            .load(Ordering::Acquire),
+        w0
+    );
     assert_eq!(run.len(), 6);
     assert_eq!(run.children.load(Ordering::Relaxed), NONE);
     for (i, b) in ext_bl.iter().enumerate().take(6) {
@@ -8300,7 +8440,15 @@ fn promoted_four_block_leaf_appends_in_place_at_slab_cap() {
         .apply_stored(w1, &ext_bl[..10], None, &mut m1)
         .expect("w1 rejoin lock-free");
     let v_shared = run.version.load(Ordering::Relaxed);
-    for _ in 0..4 {
+    let hot_run = index.slab.hot_get(v_shared).expect("hot");
+    assert_eq!(hot_run.witness.0.load(Ordering::Acquire), w0);
+    assert_does_not_block_in_drain(&index.active_runs[w0 as usize], run_id, || {
+        assert!(index
+            .apply_stored(w1, &ext_bl[10..11], Some(ext_bl[9].seq_hash), &mut m1)
+            .is_err());
+    });
+    assert_eq!(hot_run.witness.0.load(Ordering::Acquire), w0);
+    for _ in 0..3 {
         assert!(index
             .apply_stored(w0, &ext_bl[10..11], Some(ext_bl[9].seq_hash), &mut m0)
             .is_err());
@@ -8324,18 +8472,29 @@ fn promoted_four_block_leaf_appends_in_place_at_slab_cap() {
         .arena
         .next
         .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
-    let v_cap = run.version.load(Ordering::Relaxed);
-    assert!(index
-        .apply_stored(w0, &ext_bl[10..13], Some(ext_bl[9].seq_hash), &mut m0)
-        .is_err());
-    assert_eq!(run.version.load(Ordering::Relaxed), v_cap + 2);
+    let (_, rev_cap) = run.snapshot();
+    let v_cap = rev_cap.0;
+    for _ in 0..4 {
+        assert!(index
+            .apply_stored(w0, &ext_bl[10..13], Some(ext_bl[9].seq_hash), &mut m0)
+            .is_err());
+        assert_eq!(run.version.load(Ordering::Relaxed), v_cap);
+        assert!(run.confirm(rev_cap));
+        assert_eq!(hot_run.witness.0.load(Ordering::Acquire), w0);
+    }
     assert_eq!(run.len(), 10);
     assert_eq!(index.worker_blocks[w0 as usize].load(Ordering::Relaxed), 10);
     assert_eq!(
         index.distinct_blocks[w0 as usize].load(Ordering::Relaxed),
         10
     );
-    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 5);
+    assert_eq!(index.cap_refusals.load(Ordering::Relaxed), 8);
+    assert_eq!(scores(&index, &ext[..10]), vec![(w0, 10)]);
+    index
+        .apply_stored(w1, &ext_bl[..10], None, &mut m1)
+        .expect("w1 lock-free join succeeds after refused growth restores witness");
+    assert_eq!(scores(&index, &ext[..10]), vec![(w0, 10), (w1, 10)]);
+    index.apply_removed(w1, &seq10, &mut m1);
 
     let hi_idx = ChainIndex::with_max_workers(128);
     let mut ids = Vec::with_capacity(66);
@@ -8495,10 +8654,12 @@ fn hot_run_promotion_migrates_worker_64_joined_while_waiting_for_meta() {
     use std::sync::atomic::AtomicBool;
     let index = ChainIndex::with_max_workers(128);
     let w0 = index.intern_worker("w0").expect("w0");
+    let w1 = index.intern_worker("w1").expect("w1");
     assert_eq!(index.coverage_words(), 1);
     let chain: Vec<ContentHash> = (0..4).map(|p| content(5320, p)).collect();
     let blocks = blocks_of(&chain);
     let mut m0 = ChainBlockMap::default();
+    let mut m1 = ChainBlockMap::default();
     index.apply_stored(w0, &blocks, None, &mut m0).expect("s0");
     let run_id = m0.get(blocks[0].seq_hash).expect("run").run;
     let exp = index.slab.run(run_id).generation();
@@ -8509,13 +8670,17 @@ fn hot_run_promotion_migrates_worker_64_joined_while_waiting_for_meta() {
 
     let ready = Arc::new(AtomicBool::new(false));
     let mut w64 = 0;
+    let mut join_res = Ok(());
     std::thread::scope(|scope| {
         let meta = index.slab.writer(run_id).meta.lock();
         let ready_child = Arc::clone(&ready);
         let idx = &index;
+        let bl = &blocks;
+        let m1_ref = &mut m1;
+        let res_ref = &mut join_res;
         scope.spawn(move || {
-            with_lock_slow_hook(run_id, ready_child, || {
-                drop(idx.lock_slow(run_id, exp));
+            *res_ref = with_lock_slow_hook(run_id, ready_child, || {
+                idx.apply_stored(w1, bl, None, m1_ref)
             });
         });
         let mut observed = false;
@@ -8526,8 +8691,8 @@ fn hot_run_promotion_migrates_worker_64_joined_while_waiting_for_meta() {
             }
             std::thread::yield_now();
         }
-        assert!(observed, "lock_slow did not reach meta.lock()");
-        for i in 1..=64 {
+        assert!(observed, "contended apply_stored did not enter lock_slow");
+        for i in 2..=64 {
             w64 = index.intern_worker(&format!("pw{i}")).expect("pw");
         }
         assert_eq!(w64, 64);
@@ -8536,14 +8701,16 @@ fn hot_run_promotion_migrates_worker_64_joined_while_waiting_for_meta() {
         assert_eq!(index.slab.coverage(run_id).word(1), 1);
         drop(meta);
     });
+    join_res.expect("w1 contended store should promote and join");
 
     let v = index.slab.run(run_id).version.load(Ordering::Relaxed);
     assert!(hot_slot(v).is_some());
     assert_eq!(v & HOT_DIRECT, HOT_DIRECT);
     assert!(index.has_cov(index.slab.coverage(run_id), w0));
+    assert!(index.has_cov(index.slab.coverage(run_id), w1));
     assert!(index.has_cov(index.slab.coverage(run_id), w64));
     assert_eq!(index.slab.coverage(run_id).word(1), 0);
-    assert_eq!(scores(&index, &chain), vec![(w0, 4), (w64, 4)]);
+    assert_eq!(scores(&index, &chain), vec![(w0, 4), (w1, 4), (w64, 4)]);
 
     index.switch_hot(run_id, true);
     assert_eq!(
@@ -8552,7 +8719,7 @@ fn hot_run_promotion_migrates_worker_64_joined_while_waiting_for_meta() {
     );
     assert!(index.has_cov(index.slab.coverage(run_id), w64));
     assert_eq!(index.slab.coverage(run_id).word(1), 1);
-    assert_eq!(scores(&index, &chain), vec![(w0, 4), (w64, 4)]);
+    assert_eq!(scores(&index, &chain), vec![(w0, 4), (w1, 4), (w64, 4)]);
 }
 
 #[test]
@@ -8918,13 +9085,16 @@ fn promoted_leaf_in_place_growth_preserves_arena_words_for_moved_block_split() {
             std::thread::yield_now();
         }
         assert!(observed, "realloc growth did not enter drain_hot");
-        assert_eq!(idx4.slab.run(r4).version.load(Ordering::Acquire) & 1, 1);
+        assert_eq!(idx4.slab.run(r4).version.load(Ordering::Acquire), rev4.0);
+        assert!(idx4.slab.run(r4).confirm(rev4));
+        assert_eq!(hot4.witness.0.load(Ordering::Acquire), GONE);
         assert!(!idx4.try_hot_flip(q2, r4, rev4, 6, true));
         assert_eq!(idx4.arena.used(), (WORD_DIR * WORD_CHUNK - 25) as u64);
         test_set_stripe(hot4, q1, true);
         drop(guard);
     });
     res4.expect("concurrent join before realloc must leave all 25 words for 23-word child");
+    assert_eq!(hot4.witness.0.load(Ordering::Acquire), q0);
     assert_ne!(mq0.get(bl4[6].seq_hash).expect("child").run, r4);
     assert_eq!(idx4.cap_refusals.load(Ordering::Relaxed), 0);
     assert_eq!(scores(&idx4, &ch4), vec![(q0, 9), (q1, 6)]);
