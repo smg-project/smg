@@ -2698,7 +2698,7 @@ fn measure(
     }
     assert_eq!(
         flow_limited,
-        admitted::refuses_before_pick(run),
+        admitted::refuses(run) && admitted::own_rate_limit(run).is_some(),
         "a refused rate limit on this binding sheds during warm-up"
     );
     // A single pick needs no reports, even through labels or a rate limit.

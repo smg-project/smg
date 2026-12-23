@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    mem::size_of,
+    mem::{align_of, size_of},
     num::{NonZeroU32, NonZeroU64},
     ptr,
     sync::{Arc, LazyLock, Weak},
@@ -188,7 +188,10 @@ impl ScoredSummary {
                     && rank.num_running_reqs >= 0
                     && rank.num_waiting_reqs >= 0
                     && rank.num_waiting_uncached_tokens >= 0
+                    // A missing count or token measurement can appear as zero.
                     && (rank.num_waiting_uncached_tokens > 0) == (rank.num_waiting_reqs > 0);
+                // Ordinary rows can be reordered. An ordered listing can prove uniqueness
+                // at any rank number; unordered listings outside the bitset stay unknown.
                 queue_ordered &= last_rank < id;
                 last_rank = id;
                 if (0..64).contains(&id) {
@@ -219,6 +222,7 @@ impl ScoredSummary {
                 .map(|(sum, count)| sum + i128::from(count));
         }
 
+        // A rank out of the current ones counts as one the report left out.
         let complete = report.lists_every_rank() && counted == report.loads.len();
         let max_running = if complete {
             match window.finish() {
@@ -251,6 +255,7 @@ impl ScoredSummary {
             kv_usage_permille: permille(kv_usage / ranks),
             active_kv_permille: permille(active_kv / ranks),
             queue_complete,
+            // Counted when the report is complete and every rank it lists sends it.
             resident_counted: resident.is_some(),
             source: report.source,
         };
@@ -271,6 +276,8 @@ fn permille(ratio: f64) -> u16 {
 #[inline]
 fn clamp_rate(rate: f64) -> u32 {
     if rate.is_finite() && rate > 0.0 {
+        // Zero says no rate: cut to it, a rate under one token a second
+        // would drain its row at the mean rate of the row's peers.
         rate.clamp(1.0, f64::from(u32::MAX)) as u32
     } else {
         0
@@ -290,13 +297,15 @@ pub struct ScoredRow {
 }
 
 #[derive(Clone, Copy)]
+#[repr(align(64))]
 pub(super) struct ScoredRowCell {
     pub(super) source_addr: usize,
     pub(super) row: ScoredRow,
 }
 
 // Keep every cell in one 64-byte cache line so page indexing shifts by 6 instead of multiplying.
-const _: () = assert!(size_of::<Option<ScoredRowCell>>() == 64);
+const _: () =
+    assert!(size_of::<Option<ScoredRowCell>>() == 64 && align_of::<Option<ScoredRowCell>>() == 64);
 
 impl ScoredRowCell {
     #[inline(always)]

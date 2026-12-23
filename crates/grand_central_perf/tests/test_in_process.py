@@ -378,6 +378,7 @@ class InProcess(unittest.TestCase):
             ("admission", 8, "refused", 0),
             ("both", 512, "refused", 0),
             ("tenant", 4096, "refused", 0),
+            ("no-tenant", 8, "refused", 0),
         ]:
             with self.subTest(limit=limit, workers=workers, mode=mode):
                 args = f"--cell power_of_two --entry place --workers {workers}"
