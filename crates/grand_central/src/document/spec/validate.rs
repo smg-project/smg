@@ -657,7 +657,7 @@ fn check_header_match(
     })
 }
 
-fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
+pub(super) fn header_place(view: &ViewSpec, name: &str) -> Option<u8> {
     let mut listed = view.headers.iter().zip(0..=u8::MAX);
     listed.find_map(|(listed, place)| (listed.as_str() == name).then_some(place))
 }

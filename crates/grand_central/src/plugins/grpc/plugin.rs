@@ -33,8 +33,9 @@ use crate::{
         view::{Candidate, Phase, PoolFacts, RequestFacts},
     },
     plugins::shared::{
+        check_plugin_name,
         config::{EventSet, Exposure, Failure, FrameBudget},
-        intern, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
+        intern_plugin, BoundPlugin, Budget, Counters, Fallback, HalfOpen, Loaded, Shown, Stage,
     },
     service::proto,
     stages::registry::StageKind,
@@ -126,7 +127,6 @@ fn micros(duration: Duration) -> u64 {
 struct Inner {
     me: Weak<Inner>,
     runtime: Arc<Runtime>,
-    name: &'static str,
     frame: FrameBudget,
     exposure: Exposure,
     needs: Needs,
@@ -156,7 +156,7 @@ impl Inner {
 
     fn invalid(&self, why: view::Invalid) {
         bump(&self.tally.invalid);
-        tracing::warn!(plugin = self.name, %why, "a plugin's answer broke the contract");
+        tracing::warn!(plugin = self.peer.name, %why, "a plugin's answer broke the contract");
         self.unit.fail(self.now());
     }
 
@@ -192,7 +192,7 @@ impl LaneEvents for Inner {
 
     fn stream_failed(&self, why: &str, at: Instant) {
         bump(&self.tally.failed_streams);
-        tracing::warn!(plugin = self.name, why, "a plugin stream failed");
+        tracing::warn!(plugin = self.peer.name, why, "a plugin stream failed");
         self.unit.stream_failed(at, || self.now());
     }
 
@@ -201,13 +201,15 @@ impl LaneEvents for Inner {
     }
 
     fn observe_failed(&self, why: &str) {
-        tracing::warn!(plugin = self.name, why, "a plugin's observe stream failed");
+        let plugin = &self.peer.name;
+        tracing::warn!(plugin, why, "a plugin's observe stream failed");
     }
 }
 
 /// A connected plugin, shared by every profile that binds it and every thread that decides.
 pub struct Plugin {
     inner: Arc<Inner>,
+    name: &'static str,
     /// A thread that exited leaves its lane to the next thread with its id.
     lanes: ThreadLocal<Arc<Lane>>,
     served: u32,
@@ -216,7 +218,7 @@ pub struct Plugin {
 impl fmt::Debug for Plugin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Plugin")
-            .field("name", &self.inner.name)
+            .field("name", &self.name)
             .finish_non_exhaustive()
     }
 }
@@ -226,6 +228,7 @@ fn check(spec: &GrpcPluginSpec) -> Result<(), LoadError> {
     if spec.name.is_empty() {
         return refuse("the name is empty");
     }
+    check_plugin_name(&spec.name).map_err(LoadError::Spec)?;
     if spec.max_candidates == 0 {
         return refuse("max_candidates is zero");
     }
@@ -255,7 +258,6 @@ impl Plugin {
     pub fn load(runtime: &Arc<Runtime>, spec: GrpcPluginSpec) -> Result<Arc<Self>, LoadError> {
         check(&spec)?;
         let frame = spec.frame();
-        let name = intern(&spec.name);
         let peer = Arc::new(Peer {
             name: spec.name,
             transport: spec.transport,
@@ -271,7 +273,6 @@ impl Plugin {
         let inner = Arc::new_cyclic(|me| Inner {
             me: me.clone(),
             runtime: Arc::clone(runtime),
-            name,
             frame,
             exposure: spec.view,
             needs: spec.needs,
@@ -280,7 +281,7 @@ impl Plugin {
             max_candidates: spec.max_candidates,
             declared: spec.metrics.len(),
             counters: Counters::new(spec.metrics),
-            unit: Unit::new(name, spec.breaker),
+            unit: Unit::new(peer.name.as_str(), spec.breaker),
             tally: Tally::default(),
             peer,
             observe_tx,
@@ -288,10 +289,12 @@ impl Plugin {
         });
         let mut plugin = Self {
             inner,
+            name: "",
             lanes: ThreadLocal::new(),
             served: 0,
         };
         plugin.served = plugin.open()?;
+        plugin.name = intern_plugin(&plugin.inner.peer.name).map_err(LoadError::Spec)?;
         Ok(Arc::new(plugin))
     }
 
@@ -333,7 +336,7 @@ impl Plugin {
     }
 
     pub fn name(&self) -> &'static str {
-        self.inner.name
+        self.name
     }
 
     pub fn failure(&self) -> Failure {
@@ -531,7 +534,7 @@ pub struct PluginBinding {
 impl fmt::Debug for PluginBinding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PluginBinding")
-            .field("plugin", &self.plugin.inner.name)
+            .field("plugin", &self.plugin.name)
             .finish_non_exhaustive()
     }
 }
@@ -566,7 +569,7 @@ impl PluginBinding {
     fn say_unimplemented(&self, bound_stages: u32, implemented_stages: u32) {
         if !self.unimplemented_said.swap(true, Ordering::Relaxed) {
             tracing::warn!(
-                plugin = self.plugin.inner.name,
+                plugin = self.plugin.name,
                 bound_stages,
                 implemented_stages,
                 "a plugin does not implement a stage its profile binds: the stage takes its fallback"
