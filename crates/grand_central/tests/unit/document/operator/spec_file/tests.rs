@@ -31,7 +31,6 @@ use crate::{
     store::MemoryStore,
 };
 
-mod audited;
 mod notices;
 mod polls;
 mod read_whole;

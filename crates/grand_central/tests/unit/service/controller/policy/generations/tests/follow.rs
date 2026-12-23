@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 use super::{
     super::{one_switch, Generations, NOT_ABOVE, NUMBER},
-    applied, election, followed, generations, generations_under, sent, stored, switched, yaml,
+    applied, election, followed, generations, generations_under, sent, switched, yaml,
 };
 use crate::{
     document::{
@@ -296,21 +296,6 @@ fn a_hand_waits_for_the_lock_a_generation_enters_under() {
 }
 
 #[test]
-fn a_door_beside_a_spec_store_follows_no_document() {
-    let (_, leader) = generations();
-    yaml(&leader, RANDOM).expect("a valid document");
-    let (_dir, store, standby) = stored();
-    let own = standing(&store);
-    let refused = followed(&standby, &sent(&leader)).expect_err("a store is bound here");
-    assert_eq!(refused.path, "generation.document");
-    assert_eq!(
-        refused.why,
-        "a spec store is bound here, and no standby follows beside one"
-    );
-    assert_eq!(standing(&store), own);
-}
-
-#[test]
 fn a_refused_generation_sent_again_is_refused_from_memory() {
     thread_local! {
         static PASSES: Cell<u32> = const { Cell::new(0) };
@@ -387,27 +372,6 @@ fn a_file_differs_by_its_generation_line_alone() {
     assert!(differs(&door), "the leader runs it under 1");
     door.shown(Some(&with_line(LEAST_LOAD, 1)), Format::Yaml);
     assert!(!differs(&door));
-}
-
-#[test]
-fn an_audits_base_differs_only_under_a_line_above_the_audits() {
-    let (_dir, _, leader) = stored();
-    leader
-        .enforce("", LEAST_LOAD.into(), Format::Yaml)
-        .expect("no guard")
-        .ran
-        .expect("the base document");
-    let audited = leader
-        .audit("", RANDOM.into(), Format::Yaml)
-        .expect("no guard")
-        .ran;
-    assert_eq!(audited.map(|ran| ran.0), Ok(2));
-    let door = following_with(&election(), &leader, LEAST_LOAD.as_bytes());
-    assert!(!differs(&door), "the base, under no line");
-    door.shown(Some(&with_line(LEAST_LOAD, 1)), Format::Yaml);
-    assert!(!differs(&door), "the base, under a lower line");
-    door.shown(Some(&with_line(LEAST_LOAD, 9)), Format::Yaml);
-    assert!(differs(&door), "the base, under a higher line");
 }
 
 #[test]

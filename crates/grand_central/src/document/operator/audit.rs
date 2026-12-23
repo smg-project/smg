@@ -92,11 +92,8 @@ fn bindings(spec: &PolicySpec) -> Cow<'_, [BindingSpec]> {
 /// same composition, so either digest matches.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(any(test, feature = "controller")),
-    expect(
-        dead_code,
-        reason = "Only a controller's door holds a file to an audit's base."
-    )
+    not(test),
+    expect(dead_code, reason = "Only operator unit tests read an audit's base.")
 )]
 pub(crate) struct Base {
     written: Digest,
@@ -104,7 +101,7 @@ pub(crate) struct Base {
 }
 
 impl Base {
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(test)]
     pub(crate) fn is(&self, digest: Digest) -> bool {
         self.written == digest || self.bare == Some(digest)
     }

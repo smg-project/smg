@@ -40,7 +40,6 @@ use crate::{
                 standby::{Lag, LagWriter},
                 tests::journaled_from,
             },
-            spec_store::{tests::names, SpecStore},
             wire::Checked,
             PROTOCOL_FLOOR, PROTOCOL_VERSION,
         },
@@ -1301,25 +1300,6 @@ async fn the_presence_tables_task_ends_at_the_stop_it_is_handed() {
         Duration::ZERO,
         "the task ended in the instant its stop was said"
     );
-}
-
-fn stored(
-    leads: bool,
-) -> (
-    tempfile::TempDir,
-    Elector,
-    watch::Sender<ElectionObservation>,
-    Service,
-) {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (elector, standing, control) = electing(leads);
-    let opened = SpecStore::open(dir.path().to_owned()).expect("the directory opens");
-    control
-        .shared
-        .generations
-        .bind_store(opened)
-        .expect("the store binds");
-    (dir, elector, standing, control)
 }
 
 #[test]

@@ -1055,9 +1055,6 @@ fn unanswered(unanswered: Unanswered) -> Status {
         Unanswered::Manager(EnforceRefused::NotHeld(not_held)) => {
             Status::not_found(not_held.to_string())
         }
-        Unanswered::Unread { generation, why } => Status::internal(format!(
-            "generation {generation} was not read from its file: {why}"
-        )),
     }
 }
 
@@ -1246,7 +1243,7 @@ impl GrandCentral for Service {
         }
         self.admit(Call::GetPolicySpec, &request)?;
         let wanted = request.get_ref().generation;
-        let mut document = generations.read(wanted).await.map_err(unanswered)?;
+        let mut document = generations.read(wanted).map_err(unanswered)?;
         document.acks = self.shared.spec_acks();
         Ok(Response::new(document))
     }

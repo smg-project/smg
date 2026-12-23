@@ -25,7 +25,7 @@ mod service;
 mod session;
 mod settings;
 mod snapshot;
-pub(crate) use crate::document::operator::{spec_store, SpecRejected};
+pub(crate) use crate::document::operator::SpecRejected;
 pub(crate) mod tls;
 mod warm_lists;
 mod warm_up;
@@ -57,7 +57,6 @@ pub use self::{
     readiness::{Readiness, State},
     replication::election::{ElectionConfig, LeaseError, LeasePlace},
     run::{run, run_dialing},
-    spec_store::StoreRefused,
     tls::TlsError,
 };
 use self::{
@@ -68,7 +67,6 @@ use self::{
         standby::{Lag, LagWriter, Standby},
     },
     service::{Service, Shared},
-    spec_store::SpecStore,
     workers::worker_objects,
 };
 #[doc(inline)]
@@ -207,12 +205,6 @@ pub enum Error {
         path: PathBuf,
         #[source]
         source: SpecRejected,
-    },
-    #[error("the spec store {}: {source}", .path.display())]
-    SpecStore {
-        path: PathBuf,
-        #[source]
-        source: StoreRefused,
     },
     #[error("the election's lease: {0}")]
     Lease(#[source] LeaseError),
@@ -559,6 +551,12 @@ impl Controller {
     /// [`Self::stage_registry`] or a second source.
     pub async fn spec_file(&mut self, path: impl Into<PathBuf>) -> Result<(), Error> {
         let path = path.into();
+        if self.spec_file.is_some() {
+            return Err(Error::SpecFile {
+                path,
+                source: SpecRejected::SecondSource,
+            });
+        }
         let generations = Arc::clone(&self.shared.generations);
         // Under a shared lease a watch may publish only in the term that read the bytes.
         let read = {
@@ -579,52 +577,6 @@ impl Controller {
         );
         self.metrics.spec(generations);
         Ok(())
-    }
-
-    /// Takes `dir` as the store of persistent specs, waiting up to [`Config::shutdown_grace`] for
-    /// its lock; refused beside a shared lease or when empty.
-    pub async fn spec_store(&mut self, dir: impl Into<PathBuf>) -> Result<(), Error> {
-        let path = dir.into();
-        let refused = |source| Error::SpecStore {
-            path: path.clone(),
-            source,
-        };
-        if self.config.election.lease.is_shared() {
-            return Err(refused(StoreRefused::BesideASharedLease));
-        }
-        // Avoid waiting on our own directory lock. The spec manager rechecks under its lock.
-        if self.shared.generations.bound() {
-            return Err(refused(StoreRefused::SecondSource));
-        }
-        let generations = Arc::clone(&self.shared.generations);
-        let metrics = Arc::clone(&self.metrics);
-        let controller_id = self.config.controller_id.clone();
-        let bound = {
-            let path = path.clone();
-            let wait = self.config.shutdown_grace;
-            // Keep the log and metrics with the bind in case the caller stops waiting.
-            tokio::task::spawn_blocking(move || {
-                let store = SpecStore::open_within(path, wait)?;
-                if store.is_empty() {
-                    return Err(StoreRefused::Empty);
-                }
-                let held = store.dir().to_owned();
-                generations.bind_store(store)?;
-                info!(
-                    controller_id = %controller_id,
-                    path = %held.display(),
-                    generation = generations.generation(),
-                    "spec store"
-                );
-                metrics.spec(generations);
-                Ok(())
-            })
-        };
-        match bound.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(source)) => Err(refused(source)),
-            Err(join) => Err(Error::Task(join.to_string())),
-        }
     }
 
     /// With a spec source bound, apply through it alone: a direct [`MemoryStore::apply`] checks
