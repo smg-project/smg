@@ -28,7 +28,9 @@ use smg_worker::{
         without_runtime_state, LoadReaders, WorkerMonitor, WorkerRegistry, PANIC_METADATA,
         PANIC_ROUTING_STATE, PANIC_STATUS, PANIC_URL,
     },
-    worker::{NamedValue, WorkerStatus, WorkerType},
+    worker::{
+        LoadRecord, LoadTelemetry, NamedValue, SchedulerLoadSnapshot, WorkerStatus, WorkerType,
+    },
 };
 use tokio::{net::TcpListener, task::JoinSet};
 
@@ -6483,4 +6485,546 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
         }
     });
     assert_eq!(uses, [(7.0, 2)]);
+}
+
+fn with_panic_on_no_window(f: impl FnOnce()) -> bool {
+    use tracing::{
+        subscriber::{self, NoSubscriber},
+        Dispatch,
+    };
+
+    struct PanicOnNoWindow {
+        armed: Arc<AtomicBool>,
+        buf: String,
+    }
+
+    impl io::Write for PanicOnNoWindow {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed.load(SeqCst) {
+                self.buf.push_str(&String::from_utf8_lossy(bytes));
+                if self.buf.contains("states no running window") {
+                    self.armed.store(false, SeqCst);
+                    panic_any("tracing subscriber unwind on warn_of_no_window");
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let writer_flag = Arc::clone(&armed);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || PanicOnNoWindow {
+            armed: Arc::clone(&writer_flag),
+            buf: String::new(),
+        })
+        .finish();
+    let _beside = Dispatch::new(NoSubscriber::default());
+    catch_unwind(AssertUnwindSafe(|| subscriber::with_default(subscriber, f))).is_err()
+}
+
+struct WindowSignalSample {
+    window: i32,
+    values: Vec<(&'static str, f64)>,
+}
+
+impl LoadRecord for WindowSignalSample {
+    fn age(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn telemetry(&self) -> LoadTelemetry {
+        LoadTelemetry::all()
+    }
+    fn fields(&self) -> SchedulerLoadSnapshot {
+        SchedulerLoadSnapshot {
+            dp_rank: 0,
+            max_running_requests: self.window,
+            values: self
+                .values
+                .iter()
+                .map(|&(name, value)| NamedValue {
+                    name: name.into(),
+                    unit: "tokens".into(),
+                    value,
+                    age_ms: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+    fn values_sent(&self) -> usize {
+        self.values.len()
+    }
+    fn engine_silence(&self) -> Option<Duration> {
+        None
+    }
+    fn reports_every_step(&self) -> bool {
+        false
+    }
+    fn prefill_pending(&self) -> Option<u64> {
+        None
+    }
+}
+
+fn two_max_running_rules(sig: SignalColumn) -> Vec<LoadLimitRule> {
+    let sends_only = LoadLimitRule {
+        index: 0,
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    let sends_and_signal = LoadLimitRule {
+        index: 1,
+        capacity: Some(OwnLimit::RunningWindow),
+        rest: 100,
+        signals: Box::from([(sig, 1.0)]),
+        ..load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, None)
+    };
+    vec![sends_only, sends_and_signal]
+}
+
+#[test]
+fn join_warn_of_no_window_unwind_preserves_newly_armed_expiry_and_syncs_index() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let sig = SignalColumn::new("held", "tokens", 0, Some(100));
+    let mut admitted = Admitted::new(1);
+    admitted.name_signals(std::slice::from_ref(&sig));
+    admitted.admit(
+        "win_adm",
+        (i32::MIN, -1),
+        two_max_running_rules(sig),
+        COUNT_ONLY,
+        [0],
+    );
+    let limits = admitted.load_limits(0, MODEL).expect("win_adm");
+
+    let mask = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_worker(0, None, Arc::clone(&mask));
+    let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let ids = [worker_id(&*w0)];
+    let key = (ids[0], 0);
+
+    let snap = |window: i32, at: Instant| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].max_running_requests = window;
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(vec![(url_of(0), report)])
+    };
+
+    let p0 = snap(8, t0);
+    admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+    assert!(limits.open());
+    assert_eq!(
+        admitted.valid_through.load(Acquire),
+        clock.micros(t0) + 100_000
+    );
+
+    let t90 = t0 + Duration::from_millis(90);
+    let p90 = snap(4, t90);
+    mask.store(PANIC_ROUTING_STATE, SeqCst);
+    assert_eq!(admitted.reported(&p90, &clock, t90), 1);
+    assert!(!limits.open());
+    assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+    {
+        let kept = admitted.kept.lock();
+        assert_eq!(kept.workers[&key].valid_through, u64::MAX);
+        assert!(kept.expiries.is_empty());
+    }
+
+    let t95 = t0 + Duration::from_millis(95);
+    let t95_end = clock.micros(t95) + 100_000;
+    let p95 = snap(0, t95);
+    mask.store(0, SeqCst);
+    let unwound = with_panic_on_no_window(|| {
+        let mut drops = DeferredDrops::default();
+        let _ = admitted.staffed_into(
+            &limits,
+            0,
+            (&list, &ids, None),
+            Some(&p95),
+            (&clock, t95),
+            &mut drops,
+        );
+    });
+    assert!(unwound, "warn_of_no_window panic must unwind staffed_into");
+    assert!(
+        limits.open(),
+        "95 ms sample was counted before warn_unbound unwound"
+    );
+    assert_eq!(
+        admitted.valid_through.load(Acquire),
+        t95_end,
+        "caught join unwind must keep newly armed 195 ms deadline instead of overwriting with MAX"
+    );
+    {
+        let kept = admitted.kept.lock();
+        assert_eq!(kept.workers[&key].valid_through, t95_end);
+        assert!(
+            kept.expiries.contains(&(t95_end, key)),
+            "caught join unwind must synchronize expiry index with newly armed deadline"
+        );
+    }
+
+    let t196 = t0 + Duration::from_millis(196);
+    assert_eq!(admitted.refresh(&clock, t196).1, 0);
+    assert!(
+        !limits.open(),
+        "refresh at 196 ms must expire the 95 ms sample after caught join unwind"
+    );
+    assert!(
+        !limits.book(Part::default(), FIRST),
+        "expired 95 ms capacity must not stay bookable at 196 ms"
+    );
+    assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+    assert_eq!(admitted.kept.lock().workers[&key].valid_through, u64::MAX);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn twin_unwind_paths_preserve_newly_armed_expiry_and_sync_expiries() {
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap = |place: usize, window: i32, at: Instant| {
+        let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+        report.sampled_at = Some(at);
+        report.loads[0].max_running_requests = window;
+        report.loads[0].values = vec![NamedValue {
+            name: "held".into(),
+            unit: "tokens".into(),
+            value: 0.0,
+            age_ms: None,
+        }];
+        LoadSnapshot::from_loads_for_test(vec![(url_of(place), report)])
+    };
+
+    // Case 1: full Update::Publication unwind.
+    {
+        let sig = SignalColumn::new("held", "tokens", 0, Some(100));
+        let mut admitted = Admitted::new(1);
+        admitted.name_signals(std::slice::from_ref(&sig));
+        admitted.admit(
+            "pub_full",
+            (i32::MIN, -1),
+            two_max_running_rules(sig),
+            COUNT_ONLY,
+            [0],
+        );
+        let limits = admitted.load_limits(0, MODEL).expect("pub_full");
+        let mask = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_worker(0, None, Arc::clone(&mask));
+        w0.set_status(WorkerStatus::NotReady);
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let ids = [worker_id(&*w0)];
+        let key = (ids[0], 0);
+        admitted.staffed(&limits, 0, (&list, &ids, None), None, &clock, t0);
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+
+        let t95 = t0 + Duration::from_millis(95);
+        let t95_end = clock.micros(t95) + 100_000;
+        w0.set_status(WorkerStatus::Ready);
+        let p95 = snap(0, 0, t95);
+        let unwound = with_panic_on_no_window(|| {
+            let _ = admitted.reported(&p95, &clock, t95);
+        });
+        assert!(unwound, "full publication must unwind on warn_of_no_window");
+        assert!(limits.open());
+        assert_eq!(admitted.valid_through.load(Acquire), t95_end);
+        {
+            let kept = admitted.kept.lock();
+            assert_eq!(kept.workers[&key].valid_through, t95_end);
+            assert!(kept.expiries.contains(&(t95_end, key)));
+        }
+
+        let t196 = t0 + Duration::from_millis(196);
+        assert_eq!(admitted.refresh(&clock, t196).1, 0);
+        assert!(!limits.open());
+        assert!(!limits.book(Part::default(), FIRST));
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+    }
+
+    // Case 2: incremental Update::Publication unwind.
+    {
+        let sig = SignalColumn::new("held", "tokens", 0, Some(100));
+        let mask0 = Arc::new(AtomicU8::new(0));
+        let mask1 = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_worker(0, None, Arc::clone(&mask0));
+        let w1 = panicking_worker(1, None, Arc::clone(&mask1));
+        w0.set_status(WorkerStatus::NotReady);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&w0)).expect("w0");
+        registry.register(Arc::clone(&w1)).expect("w1");
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let mut admitted = Admitted::new(2);
+        admitted.name_signals(std::slice::from_ref(&sig));
+        admitted.admit(
+            "pub_inc",
+            (i32::MIN, -1),
+            two_max_running_rules(sig),
+            COUNT_ONLY,
+            [0],
+        );
+        admitted.admit(
+            "sibling",
+            (i32::MIN, -1),
+            vec![queued_and_sent(5.0)],
+            COUNT_ONLY,
+            [0],
+        );
+        let limits0 = admitted.load_limits(0, MODEL).expect("pub_inc");
+        let limits1 = admitted.load_limits(1, MODEL).expect("sibling");
+        let l0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let l1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+        let id0 = [worker_id(&*w0)];
+        let id1 = [worker_id(&*w1)];
+        let k0 = (id0[0], 0);
+        monitor.apply_pushed_load(
+            &w1,
+            0,
+            &WindowSignalSample {
+                window: 0,
+                values: Vec::new(),
+            },
+            t0,
+        );
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+        admitted.staffed(&limits0, 0, (&l0, &id0, None), None, &clock, t0);
+        admitted.staffed(&limits1, 0, (&l1, &id1, None), Some(&s0), &clock, t0);
+        assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+
+        let t95 = t0 + Duration::from_millis(95);
+        w0.set_status(WorkerStatus::Ready);
+        monitor.apply_pushed_load(
+            &w0,
+            0,
+            &WindowSignalSample {
+                window: 0,
+                values: vec![("held", 0.0)],
+            },
+            t95,
+        );
+        monitor.flush_pushed_for_test();
+        let s95 = monitor.load_snapshot();
+        let (_, s95_at) = s95.report_for(&w0).expect("s95 report");
+        let t95_end = clock.micros(s95_at) + 100_000;
+        let unwound = with_panic_on_no_window(|| {
+            let _ = admitted.reported(&s95, &clock, t95);
+        });
+        assert!(
+            unwound,
+            "incremental publication must unwind on warn_of_no_window"
+        );
+        assert!(limits0.open());
+        assert_eq!(admitted.valid_through.load(Acquire), t95_end);
+        {
+            let kept = admitted.kept.lock();
+            assert_eq!(kept.workers[&k0].valid_through, t95_end);
+            assert!(kept.expiries.contains(&(t95_end, k0)));
+        }
+
+        let t196 = t0 + Duration::from_millis(196);
+        assert_eq!(admitted.refresh(&clock, t196).1, 0);
+        assert!(!limits0.open());
+        assert!(!limits0.book(Part::default(), FIRST));
+    }
+
+    // Cases 3 & 4: Update::Sweep and restated_of_with unwinds.
+    for use_sweep in [true, false] {
+        let sig = SignalColumn::new("held", "tokens", 0, Some(100));
+        let mut admitted = Admitted::new(1);
+        admitted.name_signals(std::slice::from_ref(&sig));
+        admitted.admit(
+            "parked_path",
+            (i32::MIN, -1),
+            two_max_running_rules(sig),
+            COUNT_ONLY,
+            [0],
+        );
+        let limits = admitted.load_limits(0, MODEL).expect("parked_path");
+        let mask = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_worker(0, None, Arc::clone(&mask));
+        let list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let ids = [worker_id(&*w0)];
+        let key = (ids[0], 0);
+
+        let p0 = snap(0, 8, t0);
+        admitted.staffed(&limits, 0, (&list, &ids, None), Some(&p0), &clock, t0);
+        let t85 = t0 + Duration::from_millis(85);
+        w0.set_status(WorkerStatus::NotReady);
+        let (drops, faults) = admitted.swept(&clock, t85);
+        drop(drops);
+        assert_eq!(faults, 0);
+
+        let t90 = t0 + Duration::from_millis(90);
+        mask.store(PANIC_ROUTING_STATE, SeqCst);
+        assert_eq!(admitted.reported(&snap(0, 4, t90), &clock, t90), 1);
+        let t95 = t0 + Duration::from_millis(95);
+        let t95_end = clock.micros(t95) + 100_000;
+        assert_eq!(admitted.reported(&snap(0, 0, t95), &clock, t95), 1);
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+        {
+            let kept = admitted.kept.lock();
+            assert_eq!(kept.workers[&key].valid_through, u64::MAX);
+            assert!(kept.expiries.is_empty());
+        }
+
+        let t96 = t0 + Duration::from_millis(96);
+        mask.store(0, SeqCst);
+        w0.set_status(WorkerStatus::Ready);
+        let unwound = with_panic_on_no_window(|| {
+            if use_sweep {
+                let (drops, _) = admitted.swept(&clock, t96);
+                drop(drops);
+            } else {
+                let target = Target {
+                    id: ids[0],
+                    dp_rank: 0,
+                    ..Target::default()
+                };
+                let _ = admitted.restated_of(&target, &clock, t96);
+            }
+        });
+        assert!(
+            unwound,
+            "use_sweep={use_sweep}: must unwind on warn_of_no_window"
+        );
+        assert!(
+            limits.open(),
+            "use_sweep={use_sweep}: latch must reflect counted sample"
+        );
+        assert_eq!(admitted.valid_through.load(Acquire), t95_end);
+        {
+            let kept = admitted.kept.lock();
+            assert_eq!(kept.workers[&key].valid_through, t95_end);
+            assert!(kept.expiries.contains(&(t95_end, key)));
+        }
+
+        let t196 = t0 + Duration::from_millis(196);
+        assert_eq!(admitted.refresh(&clock, t196).1, 0);
+        assert!(
+            !limits.open(),
+            "use_sweep={use_sweep}: refresh at 196 ms must expire 95 ms sample"
+        );
+        assert!(!limits.book(Part::default(), FIRST));
+    }
+
+    // Case 5: restate_expired unwind preserves remaining expiry in expiries.
+    {
+        let fast = SignalColumn::new("fast", "tokens", 0, Some(50));
+        let slow = SignalColumn::new("slow", "tokens", 1, Some(200));
+        let mask0 = Arc::new(AtomicU8::new(0));
+        let mask1 = Arc::new(AtomicU8::new(0));
+        let w0 = panicking_worker(0, None, Arc::clone(&mask0));
+        let w1 = panicking_worker(1, None, Arc::clone(&mask1));
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&w0)).expect("w0");
+        registry.register(Arc::clone(&w1)).expect("w1");
+        let monitor = Arc::new(WorkerMonitor::with_sink(
+            registry,
+            Arc::new(IncrementalSink),
+            60,
+            false,
+            false,
+        ));
+
+        let mut admitted = Admitted::new(3);
+        admitted.name_signals(&[fast.clone(), slow.clone()]);
+        let fast_rule = LoadLimitRule {
+            signals: Box::from([(fast, 1.0)]),
+            ..load_limit(&[(CostTerm::SentRequests, 1.0)], 10.0, None)
+        };
+        admitted.admit("fast_adm", (i32::MIN, -1), vec![fast_rule], COUNT_ONLY, [0]);
+        admitted.admit(
+            "slow_adm",
+            (i32::MIN, -1),
+            two_max_running_rules(slow),
+            COUNT_ONLY,
+            [0],
+        );
+        admitted.admit(
+            "other_adm",
+            (i32::MIN, -1),
+            vec![queued_and_sent(5.0)],
+            COUNT_ONLY,
+            [0],
+        );
+        let limits_fast = admitted.load_limits(0, MODEL).expect("fast_adm");
+        let limits_slow = admitted.load_limits(1, MODEL).expect("slow_adm");
+        let limits_other = admitted.load_limits(2, MODEL).expect("other_adm");
+        let l0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+        let l1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w1)]);
+        let id0 = [worker_id(&*w0)];
+        let id1 = [worker_id(&*w1)];
+        let k0 = (id0[0], 0);
+
+        monitor.apply_pushed_load(
+            &w0,
+            0,
+            &WindowSignalSample {
+                window: 0,
+                values: vec![("fast", 0.0), ("slow", 0.0)],
+            },
+            t0,
+        );
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(0), t0);
+        monitor.flush_pushed_for_test();
+        let s0 = monitor.load_snapshot();
+        w0.set_status(WorkerStatus::NotReady);
+        admitted.staffed(&limits_fast, 0, (&l0, &id0, None), Some(&s0), &clock, t0);
+        admitted.staffed(&limits_slow, 0, (&l0, &id0, None), Some(&s0), &clock, t0);
+        admitted.staffed(&limits_other, 0, (&l1, &id1, None), Some(&s0), &clock, t0);
+        assert_eq!(admitted.reported(&s0, &clock, t0), 0);
+
+        let t60 = t0 + Duration::from_millis(60);
+        let (_, s0_at) = s0.report_for(&w0).expect("s0 report");
+        let slow_end = clock.micros(s0_at) + 200_000;
+        w0.set_status(WorkerStatus::Ready);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(1), t60);
+        monitor.flush_pushed_for_test();
+        let s60 = monitor.load_snapshot();
+        let unwound = with_panic_on_no_window(|| {
+            let _ = admitted.reported(&s60, &clock, t60);
+        });
+        assert!(unwound, "restate_expired must unwind on warn_of_no_window");
+        assert!(limits_slow.open());
+        assert!(admitted.valid_through.load(Acquire) <= slow_end);
+        {
+            let kept = admitted.kept.lock();
+            assert_eq!(kept.workers[&k0].valid_through, slow_end);
+            assert!(
+                kept.expiries.contains(&(slow_end, k0)),
+                "restate_expired unwind must keep remaining 200 ms expiry in expiries"
+            );
+        }
+
+        let t201 = t0 + Duration::from_millis(201);
+        monitor.apply_pushed_load(&w1, 0, &QueuedSample(2), t201);
+        monitor.flush_pushed_for_test();
+        let s201 = monitor.load_snapshot();
+        assert_eq!(admitted.reported(&s201, &clock, t201), 0);
+        assert!(
+            !limits_slow.open(),
+            "subsequent incremental publication at 201 ms must expire slow signal"
+        );
+        assert!(!limits_slow.book(Part::default(), FIRST));
+        assert_eq!(admitted.valid_through.load(Acquire), u64::MAX);
+    }
 }

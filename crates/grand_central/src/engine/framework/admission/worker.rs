@@ -140,8 +140,7 @@ impl Held {
         if planned < floor.load(Relaxed) {
             floor.store(planned, Release);
         }
-        let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
-        self.valid_through = planned;
+        let reopened = self.restate(key, (now, planned), (true, url_faulted), payloads)?;
         Some((self.valid_through, reopened))
     }
 
