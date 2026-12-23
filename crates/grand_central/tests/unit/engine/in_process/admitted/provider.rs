@@ -3,11 +3,12 @@ use std::{
     future::Future,
     pin::pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc,
     },
-    task::{Context, Poll, Waker},
-    time::Instant,
+    task::{Context, Poll, Wake, Waker},
+    thread,
+    time::{Duration, Instant},
 };
 
 use serde_json::json;
@@ -17,7 +18,7 @@ use smg_worker::{
         basic::{Worker, WorkerLoadGuard},
         builder::BasicWorkerBuilder,
     },
-    test_support::without_runtime_state,
+    test_support::{count_worker_reads, without_runtime_state},
     worker::{RuntimeType, WorkerStatus},
 };
 
@@ -26,7 +27,7 @@ use crate::{
     engine::{
         decision::{LimitAmount, ShedReason, ADMISSION, ADMISSION_LIMIT},
         decision_engine::DecisionEngine,
-        framework::admission::on_between_pools,
+        framework::admission::{at_the_unobservable_recheck, on_between_pools},
         in_process::{lists::PublishedList, InProcess, WorkerLists},
         view::fingerprint,
         PlaceRequest, RefusalBlock, Turn, Unplaced,
@@ -644,5 +645,227 @@ async fn unobservable_worker_enforces_in_flight_limit_and_wakes_on_recheck() {
         engine
             .admit(&next)
             .expect("queued arrival admits once turn opens"),
+    );
+
+    struct PanicWake;
+    impl Wake for PanicWake {
+        fn wake(self: Arc<Self>) {
+            panic!("waiting provider ticket waker panicked");
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            panic!("waiting provider ticket waker panicked");
+        }
+    }
+
+    let external_load2 = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    assert_eq!(worker.load(), 1);
+    let panic_ticket = match engine.admit(&req()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("expected Held at limit 1 before panicking waker, got {other:?}"),
+    };
+    let panic_waker = Waker::from(Arc::new(PanicWake));
+    let mut panic_cx = Context::from_waker(&panic_waker);
+    let mut panic_wait = pin!(engine.turn(panic_ticket));
+    assert!(panic_wait.as_mut().poll(&mut panic_cx).is_pending());
+
+    drop(external_load2);
+    assert_eq!(worker.load(), 0);
+    let unheard_before = engine.unheard();
+    let queued2 = match engine.admit(&req()) {
+        Err(Unplaced::Held(other)) => other,
+        other => panic!("arrival must still queue after panicking waker, got {other:?}"),
+    };
+    assert_eq!(
+        engine.unheard(),
+        unheard_before + 1,
+        "panicking waker during recheck notification must increment unheard()"
+    );
+    assert_eq!(
+        panic_wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "waiting ticket still receives Turn::Now after its waker panicked"
+    );
+    let mut woken2 = req();
+    woken2.ticket = Some(panic_ticket);
+    drop(
+        engine
+            .admit(&woken2)
+            .expect("head ticket admits after panicking waker"),
+    );
+    assert_eq!(engine.turn(queued2).await, Turn::Now);
+    let mut next2 = req();
+    next2.ticket = Some(queued2);
+    drop(
+        engine
+            .admit(&next2)
+            .expect("queued arrival admits after panicking-waker head completes"),
+    );
+}
+
+struct ResetUnobservableRecheck;
+
+impl Drop for ResetUnobservableRecheck {
+    fn drop(&mut self) {
+        at_the_unobservable_recheck(|_| {});
+    }
+}
+
+#[tokio::test]
+async fn observable_worker_cached_admit_uses_lock_free_fast_path() {
+    let _reset_recheck = ResetUnobservableRecheck;
+    let engine = engine_from(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+        "admissions": {
+            "provider_hold": {
+                "share": 1.0,
+                "load_limits": {
+                    "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 1 },
+                    "queues": [{ "priority": 0, "size": 2, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "p",
+            "admission": "provider_hold"
+        }]
+    }));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let base = BasicWorkerBuilder::<NoConnector>::new("https://provider-obs.example")
+        .runtime_type(RuntimeType::External)
+        .build();
+    base.set_status(WorkerStatus::Ready);
+    let worker = count_worker_reads(Arc::new(base) as Arc<dyn Worker>, Arc::clone(&reads));
+    assert!(
+        worker.runtime_state().is_some(),
+        "production BasicWorker must expose runtime_state()"
+    );
+    let list = Arc::new(PublishedList::new(Arc::from([Arc::clone(&worker)])));
+
+    let req = || PlaceRequest::of("gpt-4o", WorkerLists::Single(list.lent()));
+    drop(
+        engine
+            .admit(&req())
+            .expect("first admit staffs observable worker"),
+    );
+
+    let (in_kept_tx, in_kept_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let lock_thread = thread::spawn(move || {
+        let _reset = ResetBetweenPools;
+        let other_list = external_list(&["https://provider-lock-holder.example"]);
+        on_between_pools(move |_| {
+            let _ = in_kept_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let other = PlaceRequest::of("other-model", WorkerLists::Single(other_list.lent()));
+        drop(engine.admit(&other).expect("other model staffs"));
+    });
+    in_kept_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("other-model staffing holds admitted.kept lock");
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("engine has admitted");
+    assert!(
+        admitted.kept_locked(),
+        "other-model staffing must hold admitted.kept lock during cached observable admit"
+    );
+
+    let recheck_called = Arc::new(AtomicBool::new(false));
+    let recheck_flag = Arc::clone(&recheck_called);
+    let joins = Arc::new(AtomicUsize::new(0));
+    let joins_thread = Arc::clone(&joins);
+    let reads_thread = Arc::clone(&reads);
+    let list_thread = Arc::clone(&list);
+    let (done_tx, done_rx) = mpsc::channel();
+    let admit_thread = thread::spawn(move || {
+        let _reset_pools = ResetBetweenPools;
+        let _reset_recheck = ResetUnobservableRecheck;
+        install_join_counter(joins_thread);
+        at_the_unobservable_recheck(move |_| {
+            recheck_flag.store(true, Ordering::SeqCst);
+        });
+        let req = || PlaceRequest::of("gpt-4o", WorkerLists::Single(list_thread.lent()));
+        let guard = engine
+            .admit(&req())
+            .expect("cached observable admit must not lock admitted.kept");
+        reads_thread.store(0, Ordering::SeqCst);
+        let held = match engine.admit(&req()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("second concurrent admit must hold at limit 1, got {other:?}"),
+        };
+        let held_reads = reads_thread.load(Ordering::SeqCst);
+        let _ = done_tx.send((guard, held, held_reads));
+    });
+
+    let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+    let still_locked = admitted.kept_locked();
+    let _ = release_tx.send(());
+    lock_thread.join().expect("lock thread joins");
+    admit_thread.join().expect("admit thread joins");
+
+    let (guard, held, held_reads) =
+        outcome.expect("cached observable admit must finish without waiting on admitted.kept lock");
+    assert!(still_locked, "admitted.kept stayed locked throughout admit");
+    assert!(
+        !recheck_called.load(Ordering::SeqCst),
+        "observable BasicWorker must skip recheck_unobservable_in_flight"
+    );
+    assert_eq!(
+        joins.load(Ordering::SeqCst),
+        0,
+        "cached observable admit must not re-staff"
+    );
+    assert_eq!(
+        held_reads, 0,
+        "cached observable held admit must perform 0 worker load scans"
+    );
+    drop(guard);
+    assert_eq!(engine.turn(held).await, Turn::Now);
+    let mut woken = req();
+    woken.ticket = Some(held);
+    drop(engine.admit(&woken).expect("woken ticket admits"));
+
+    let external_load = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+    reads.store(0, Ordering::SeqCst);
+    let recheck_ext = Arc::new(AtomicBool::new(false));
+    let recheck_ext_flag = Arc::clone(&recheck_ext);
+    at_the_unobservable_recheck(move |_| {
+        recheck_ext_flag.store(true, Ordering::SeqCst);
+    });
+    let ticket2 = match engine.admit(&req()) {
+        Err(Unplaced::Held(ticket)) => ticket,
+        other => panic!("observer-published load must hold cached admit, got {other:?}"),
+    };
+    assert!(
+        !recheck_ext.load(Ordering::SeqCst),
+        "observable BasicWorker must not run unobservable recheck on external load"
+    );
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "cached observable admit must not scan worker.load() when observer already published load"
+    );
+    let mut wait = pin!(engine.turn(ticket2));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    drop(external_load);
+    assert_eq!(
+        wait.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "dropping WorkerLoadGuard on observable worker wakes waiting ticket via runtime observer"
+    );
+    let mut woken2 = req();
+    woken2.ticket = Some(ticket2);
+    drop(
+        engine
+            .admit(&woken2)
+            .expect("woken ticket admits after observer wake"),
     );
 }

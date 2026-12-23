@@ -1178,7 +1178,7 @@ impl InProcess {
             | (l.needs_unobservable_recheck()
                 && (admitted.recheck_unobservable_in_flight(&l) | admitted.takes_owed()))
         {
-            self.tickets.reported(own.document, now);
+            self.word_caught(|| self.tickets.reported(own.document, now));
         }
         let on = || {
             let ids = m.records(&doc.spec, &own.clock).ids();
