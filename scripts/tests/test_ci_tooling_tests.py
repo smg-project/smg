@@ -84,6 +84,6 @@ def test_the_tooling_step_runs_the_whole_directory_and_every_shell_test():
     )
     # `python -m pytest`: the console script leaves the repository root off sys.path,
     # and the tests that import `scripts.<module>` then fail to collect.
-    assert "python -m pytest -q -rs scripts/tests\n" in step["run"], step["run"]
+    assert "python -m pytest -n 4 -q -rs scripts/tests\n" in step["run"], step["run"]
     assert 'for test in scripts/tests/test_*.sh; do bash "$test"; done' in step["run"], step["run"]
     assert sorted((ROOT / "scripts" / "tests").glob("test_*.sh")), "the glob has shell tests to run"

@@ -347,7 +347,7 @@ jobs:
       # that import `scripts.<module>` need to collect.
       - name: Run CI tooling unit tests
         run: |
-          python -m pytest -q -rs scripts/tests
+          python -m pytest -n 4 -q -rs scripts/tests
           for test in scripts/tests/test_*.sh; do bash "$test"; done
 
       # CPU-only unit tests for the e2e harness itself (connection-mode parsing,
