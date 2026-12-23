@@ -4300,6 +4300,16 @@ impl Admitted {
         }
     }
 
+    pub(crate) fn held_under(&self, n: u64) {
+        for l in &self.limited {
+            l.limits.iter().for_each(|l| l.held_under(n));
+        }
+    }
+    pub(crate) fn untrued_ticket(&self, adm: &str, u: u64, cur: u64, c: limits::Charged, now: u64) {
+        for (p, l) in self.limited.iter().enumerate() {
+            (*l.name == *adm).then(|| c.untrued_at(&l.limits, p, u, cur, now));
+        }
+    }
     /// Call before the first decision because load limits take counters at creation.
     pub(crate) fn succeed(&self, standing: &Self) {
         for own in &self.admissions {

@@ -77,7 +77,7 @@ pub fn worker_rank(worker: &dyn Worker) -> u16 {
 /// its own.
 #[derive(Debug)]
 pub struct DecisionClock {
-    origin: Instant,
+    pub(crate) origin: Instant,
     pools: AtomicU64,
 }
 

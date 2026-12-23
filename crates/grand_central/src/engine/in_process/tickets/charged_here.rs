@@ -6,18 +6,20 @@ use rustc_hash::FxHashMap;
 use super::Stands;
 use super::{
     Asked, Carried, Counts, GatewayId, Room, Rooms, SpareWaiters, Ticket, TicketEnd, Tickets,
-    DISPATCH_TTL,
+    TurnWord, DISPATCH_TTL,
 };
+use crate::engine::framework::limits::Charged;
 
 #[derive(Debug)]
 pub(crate) struct Paid {
     pub(super) under: u64,
     pub(super) filed_under: u64,
     pub(super) cached: u32,
+    pub(super) charged: Charged,
     pub(super) held_tokens: u32,
     issued: Instant,
     gateway: GatewayId,
-    admission: Arc<str>,
+    pub(super) admission: Arc<str>,
     band: i32,
     model: Arc<str>,
     pools: u8,
@@ -39,6 +41,7 @@ impl Paid {
             under: ticket.under,
             filed_under: ticket.filed_under,
             cached: ticket.charged_cached,
+            charged: ticket.charged,
             held_tokens: ticket.held_tokens,
             issued: ticket.issued,
             gateway: ticket.gateway,
@@ -54,16 +57,18 @@ impl Paid {
         }
     }
 
-    pub(in crate::engine::in_process) fn carried(&self, seed: u64, now: Instant) -> Carried {
+    pub(crate) fn carried(&self, seed: u64, adm: &str, now: Instant) -> Carried {
         let waited = self
             .turned
             .unwrap_or(now)
             .saturating_duration_since(self.issued);
+        let c = self.charged.only(*self.admission == *adm);
         Carried {
             seed,
             waited,
             held_tokens: self.held_tokens,
             under: Some(self.under),
+            charged: c.holding(self.cached),
         }
     }
 
@@ -125,6 +130,7 @@ impl ChargedHere {
                 under: ticket.under,
                 filed_under: ticket.filed_under,
                 cached: ticket.charged_cached,
+                charged: ticket.charged,
                 held_tokens: ticket.held_tokens,
                 issued: ticket.issued,
                 gateway: ticket.gateway,
@@ -213,10 +219,11 @@ impl ChargedHere {
         admission: &str,
         model: &str,
         pools: u8,
-    ) -> Option<(u64, u64)> {
+    ) -> Option<(u64, u64, Charged)> {
         let paid = self.0.get(&id)?;
+        let c = paid.charged.only(*paid.admission == *admission);
         paid.is_of(gateway, admission, model, pools)
-            .then_some((paid.under, paid.filed_under))
+            .then_some((paid.under, paid.filed_under, c))
     }
 
     pub(super) fn held_tokens(&self, id: u64, gateway: GatewayId, model: &str) -> Option<u32> {
@@ -242,10 +249,11 @@ impl ChargedHere {
         None
     }
 
-    pub(super) fn turned_charged(&self, id: u64, model: &str, pools: u8) -> Option<(u64, u32)> {
+    pub(super) fn turned_charged(&self, id: u64, a: &str, m: &str, pools: u8) -> Option<TurnWord> {
         let p = self.0.get(&id)?;
-        (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", model, pools))
-            .then_some((p.under, p.cached))
+        let c = p.charged.only(*p.admission == *a);
+        (p.turned.is_some() && p.is_of(GatewayId::LOCAL, "", m, pools))
+            .then_some((p.under, p.cached, c))
     }
 
     pub(super) fn take_cached(&mut self, id: u64) -> Option<u32> {
@@ -265,6 +273,13 @@ pub(in crate::engine::in_process) fn push_taken(tickets: Arc<Tickets>, id: u64, 
 
 pub(in crate::engine::in_process) fn clear_taken_cached() {
     TAKEN.with_borrow_mut(|s| _ = s.last_mut().map(|(_, _, p)| p.cached = 0));
+}
+pub(in crate::engine::in_process) fn untrue_taken(r: &impl Rooms, now: u64) {
+    let _ = TAKEN.with_borrow_mut(|s| {
+        let (_, _, p) = s.last_mut()?;
+        (p.charged.cached() != 0 && mem::replace(&mut p.cached, 0) != 0)
+            .then(|| r.untrued(&p.admission, p.under, p.charged, now))
+    });
 }
 
 pub(in crate::engine::in_process) fn pop_taken(restore: bool) {

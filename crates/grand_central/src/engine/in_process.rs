@@ -723,6 +723,7 @@ impl InProcess {
             sheds: sheds::Sheds::new(),
         };
         engine.keep_bookings(&engine.document.load());
+        engine.tickets.set_origin(engine.clock.origin);
         engine
     }
 
@@ -765,10 +766,12 @@ impl InProcess {
     /// Use the host's origin so stages read host-dated leases on the clock that wrote them.
     #[must_use]
     pub(crate) fn with_origin(spec: AppliedSpec, origin: Instant) -> Self {
-        Self {
+        let engine = Self {
             clock: DecisionClock::from_origin(origin),
             ..Self::new(spec)
-        }
+        };
+        engine.tickets.set_origin(origin);
+        engine
     }
 
     #[must_use]
@@ -2053,6 +2056,7 @@ impl Loaded<'_, '_> {
         loads: Option<&Arc<LoadSnapshot>>,
         now: Instant,
     ) -> Result<Option<hold::Unfiled<'m>>, super::decision::Decision> {
+        let _c = word.map(|w| tickets::found::keep_charged(self, facts.seed, w));
         if let Some(sides) = sides {
             let road = ((&sides[..], encoders), hold::PAIR);
             let _ = admitted::unleased(self, facts, road, (None, true), asker, loads, now);

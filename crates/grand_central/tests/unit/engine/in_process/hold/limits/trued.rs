@@ -12,6 +12,7 @@ use super::{
 use crate::{
     document::spec::AppliedSpec,
     engine::{
+        decision::LimitAmount,
         framework::{
             admission::booked::tests::charged as kept_words,
             limits::{Answer, TENANTS},
@@ -181,14 +182,14 @@ async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
 }
 
 #[tokio::test]
-async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
+async fn a_ticket_that_waited_across_a_push_refunds_a_carried_over_limit() {
     spent(turned_and_ended(false, good(5, 5)).await, 20.0);
-    spent(turned_and_ended(true, good(5, 5)).await, 30.0);
+    spent(turned_and_ended(true, good(5, 5)).await, 20.0);
     spent(turned_and_ended(true, good(20, 10)).await, 40.0);
 }
 
 #[tokio::test]
-async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back() {
+async fn a_put_back_of_a_ticket_that_waited_across_a_push_refunds_a_carried_over_limit() {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
     let document = |number: u64| {
@@ -258,7 +259,7 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
     let mut again = again.expect("its turn came");
     again.sent(Side::Single);
     again.ended(Side::Single, good(5, 5));
-    spent(engine, 45.0);
+    spent(engine, 35.0);
     drop(plain);
 }
 
@@ -819,4 +820,549 @@ fn a_lease_of_a_document_that_settles_and_lists_ends_both() {
     );
     assert!(wait.first_byte(), "an ended listing passes the first byte");
     drop((placed, wait));
+}
+
+fn with_limits(generation: u64, limits: Value) -> PolicySpec {
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let mut document = holding(stock("round_robin"), generation, load_limits, 4);
+    for admission in document.admissions.values_mut() {
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("well-formed limits");
+    }
+    document
+}
+
+#[track_caller]
+fn spent_at(engine: &InProcess, binding: u32, index: usize, tenant: u64, tokens: f64) {
+    let document = engine.in_force();
+    let admitted = document
+        .spec
+        .engine()
+        .admitted()
+        .expect("an admission is on");
+    let spent = admitted.limits_of(binding)[index]
+        .spent(tenant)
+        .expect("a counter stands");
+    let stands = (tokens - 5.0..=tokens).contains(&spent);
+    assert!(
+        stands,
+        "limit {index}: {spent} tokens are spent, not about {tokens}"
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_that_waited_across_multiple_pushes_refunds_carried_over_limits() {
+    let engine = hosted(&with_limits(
+        1,
+        json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]),
+    ));
+    let members = PublishedList::new(pool(2));
+    let place = |body_tokens: u32, ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            body_tokens,
+            ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+    let fitted: Vec<_> = (0..2).map(|_| place(5, None).expect("room")).collect();
+    let Err(Unplaced::Held(ticket)) = place(20, None).map(|_| ()) else {
+        panic!("the load limit is full");
+    };
+    for (generation, tokens_per_minute, burst_s) in [(2, 120, 30), (3, 90, 60)] {
+        let next = with_limits(
+            generation,
+            json!([{
+                "by": "admission",
+                "tokens_per_minute": tokens_per_minute,
+                "burst_s": burst_s,
+                "mode": "enforce"
+            }]),
+        );
+        engine.apply(validated(&next)).expect("later generation");
+    }
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let mut placed = place(20, Some(ticket)).expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(5, 5));
+    assert_eq!(kept(engine), (0, 0));
+    spent(engine, 20.0);
+}
+
+#[tokio::test]
+async fn a_ticket_across_a_push_refunds_carried_limits_and_not_new_ones() {
+    for (end, expected) in [(good(5, 5), [40.0, 20.0]), (good(20, 15), [65.0, 35.0])] {
+        let engine = hosted(&with_limits(
+            1,
+            json!([{ "by": "admission", "tokens_per_minute": 120, "mode": "enforce" }]),
+        ));
+        let members = PublishedList::new(pool(2));
+        let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
+            engine.place(&PlaceRequest {
+                body_tokens,
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+        };
+        let fitted: Vec<_> = (0..2)
+            .map(|_| place(-100, 5, None).expect("room"))
+            .collect();
+        let Err(Unplaced::Held(ticket)) = place(-100, 20, None).map(|_| ()) else {
+            panic!("the load limit is full");
+        };
+        let next = with_limits(
+            2,
+            json!([
+                { "by": "admission", "tokens_per_minute": 120, "mode": "enforce" },
+                { "by": "admission", "tokens_per_minute": 120, "mode": "enforce" }
+            ]),
+        );
+        engine.apply(validated(&next)).expect("later generation");
+        let _other = place(0, 20, None).expect("room in both limits");
+        drop(fitted);
+        engine.sweep(Instant::now());
+        assert_eq!(engine.turn(ticket).await, Turn::Now);
+        let mut placed = place(-100, 20, Some(ticket)).expect("its turn came");
+        placed.sent(Side::Single);
+        placed.ended(Side::Single, end);
+        spent_at(engine, 0, 0, 0, expected[0]);
+        spent_at(engine, 0, 1, 0, expected[1]);
+    }
+}
+
+#[tokio::test]
+async fn a_ticket_across_a_push_does_not_refund_removed_replaced_or_rebound_limits() {
+    let members = PublishedList::new(pool(2));
+
+    let engine = hosted(&with_limits(
+        1,
+        json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]),
+    ));
+    let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            body_tokens,
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+    let fitted: Vec<_> = (0..2)
+        .map(|_| place(-100, 5, None).expect("room"))
+        .collect();
+    let Err(Unplaced::Held(ticket)) = place(-100, 20, None).map(|_| ()) else {
+        panic!("the load limit is full");
+    };
+    let dropped = with_limits(
+        2,
+        json!([{ "by": "admission", "requests_per_minute": 600, "mode": "enforce" }]),
+    );
+    engine.apply(validated(&dropped)).expect("gen 2");
+    let added_back = with_limits(
+        3,
+        json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]),
+    );
+    engine.apply(validated(&added_back)).expect("gen 3");
+    let _other = place(0, 30, None).expect("room on fresh token budget");
+    drop(fitted);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let mut placed = place(-100, 20, Some(ticket)).expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(5, 5));
+    spent(engine, 30.0);
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
+    let mut doc1 = holding(stock("round_robin"), 1, load_limits.clone(), 4);
+    let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
+    for admission in doc1.admissions.values_mut() {
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("limits");
+    }
+    let bulk = doc1.admissions.get("batch").cloned().expect("batch");
+    doc1.admissions.insert("bulk".to_owned(), bulk);
+    let mut other_binding = doc1.bindings[0].clone();
+    other_binding.matcher.model = "other-model".into();
+    other_binding.admission = Some("bulk".to_owned());
+    doc1.bindings.insert(0, other_binding);
+    let rebound = hosted(&doc1);
+    let fitted: Vec<_> = (0..2)
+        .map(|_| {
+            rebound
+                .place(&PlaceRequest {
+                    body_tokens: 5,
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .expect("room")
+        })
+        .collect();
+    let Err(Unplaced::Held(ticket)) = rebound
+        .place(&PlaceRequest {
+            body_tokens: 20,
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(|_| ())
+    else {
+        panic!("the load limit is full");
+    };
+    let _spent_on_bulk = rebound
+        .place(&PlaceRequest {
+            model: "other-model",
+            body_tokens: 30,
+            ..request(0, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("room on bulk");
+    let mut doc2 = doc1;
+    doc2.generation = 2;
+    doc2.bindings[1].admission = Some("bulk".to_owned());
+    rebound.apply(validated(&doc2)).expect("gen 2");
+    drop(fitted);
+    rebound.sweep(Instant::now());
+    assert_eq!(rebound.turn(ticket).await, Turn::Now);
+    let mut placed = rebound
+        .place(&PlaceRequest {
+            body_tokens: 20,
+            ..request(-100, 0, Some(ticket), WorkerLists::Single(members.lent()))
+        })
+        .expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(5, 5));
+    spent_at(rebound, 1, 0, 0, 30.0);
+
+    let kinds = hosted(&with_limits(
+        1,
+        json!([{ "by": "admission", "output_tokens_per_minute": 60, "mode": "enforce" }]),
+    ));
+    let fitted: Vec<_> = (0..2)
+        .map(|_| {
+            kinds
+                .place(&PlaceRequest {
+                    body_tokens: 5,
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .expect("room")
+        })
+        .collect();
+    let Err(Unplaced::Held(ticket)) = kinds
+        .place(&PlaceRequest {
+            body_tokens: 20,
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(|_| ())
+    else {
+        panic!("the load limit is full");
+    };
+    let added_uncached = with_limits(
+        2,
+        json!([{
+            "by": "admission",
+            "output_tokens_per_minute": 60,
+            "uncached_tokens_per_minute": 60,
+            "mode": "enforce"
+        }]),
+    );
+    kinds.apply(validated(&added_uncached)).expect("gen 2");
+    let _other = kinds
+        .place(&PlaceRequest {
+            body_tokens: 30,
+            ..request(0, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .expect("room");
+    drop(fitted);
+    kinds.sweep(Instant::now());
+    assert_eq!(kinds.turn(ticket).await, Turn::Now);
+    let mut placed = kinds
+        .place(&PlaceRequest {
+            body_tokens: 20,
+            ..request(-100, 0, Some(ticket), WorkerLists::Single(members.lent()))
+        })
+        .expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(5, 5));
+    let uncached = kinds
+        .in_force()
+        .spec
+        .engine()
+        .admitted()
+        .expect("admitted")
+        .limits_of(0)[0]
+        .spent_of(0, LimitAmount::UncachedTokens)
+        .expect("uncached counter");
+    assert!((25.0..=30.0).contains(&uncached), "uncached {uncached}");
+
+    let counted = hosted(&with_limits(
+        1,
+        json!([
+            { "by": "admission", "tokens_per_minute": 60, "mode": "enforce" },
+            { "by": "admission", "tokens_per_minute": 15, "mode": "count-only" }
+        ]),
+    ));
+    let fitted: Vec<_> = (0..2)
+        .map(|_| {
+            counted
+                .place(&PlaceRequest {
+                    body_tokens: 5,
+                    ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+                })
+                .expect("room")
+        })
+        .collect();
+    let Err(Unplaced::Held(ticket)) = counted
+        .place(&PlaceRequest {
+            body_tokens: 20,
+            ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(|_| ())
+    else {
+        panic!("the load limit is full");
+    };
+    let next = with_limits(
+        2,
+        json!([
+            { "by": "admission", "tokens_per_minute": 60, "mode": "enforce" },
+            { "by": "admission", "tokens_per_minute": 60, "mode": "count-only" }
+        ]),
+    );
+    counted.apply(validated(&next)).expect("gen 2");
+    drop(fitted);
+    counted.sweep(Instant::now());
+    assert_eq!(counted.turn(ticket).await, Turn::Now);
+    let mut placed = counted
+        .place(&PlaceRequest {
+            body_tokens: 20,
+            ..request(-100, 0, Some(ticket), WorkerLists::Single(members.lent()))
+        })
+        .expect("its turn came");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(5, 5));
+    spent_at(counted, 0, 0, 0, 20.0);
+    spent_at(counted, 0, 1, 0, 10.0);
+}
+
+#[tokio::test]
+async fn a_cancelled_or_timed_out_ticket_after_a_push_keeps_its_charge() {
+    use crate::tracking::lease::ReleaseReason;
+
+    let members = PublishedList::new(pool(2));
+    for cancel in [true, false] {
+        let mut doc1 = with_limits(
+            1,
+            json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]),
+        );
+        if !cancel {
+            for admission in doc1.admissions.values_mut() {
+                if let Some(scheduler) = &mut admission.scheduler {
+                    scheduler.queues[0].timeout_ms = Some(20);
+                }
+            }
+        }
+        let engine = hosted(&doc1);
+        let place = |priority: i32, body_tokens: u32, ticket: Option<Ticket>| {
+            engine.place(&PlaceRequest {
+                body_tokens,
+                ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+        };
+        let fitted: Vec<_> = (0..2)
+            .map(|_| place(-100, 5, None).expect("room"))
+            .collect();
+        let Err(Unplaced::Held(ticket)) = place(-100, 20, None).map(|_| ()) else {
+            panic!("the load limit is full");
+        };
+        let mut doc2 = doc1;
+        doc2.generation = 2;
+        engine.apply(validated(&doc2)).expect("gen 2");
+        if cancel {
+            engine.give_up(ticket, ReleaseReason::ClientGone);
+        } else {
+            assert!(matches!(engine.turn(ticket).await, Turn::Waited { .. }));
+        }
+        spent(engine, 30.0);
+        assert_eq!(kept(engine).1, 0);
+        drop(fitted);
+        engine.sweep(Instant::now());
+        let mut fresh = place(-100, 20, Some(ticket)).expect("treated as new arrival");
+        spent(engine, 50.0);
+        fresh.sent(Side::Single);
+        fresh.ended(Side::Single, good(5, 5));
+        spent(engine, 40.0);
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_ticket_across_a_push_refunds_only_its_charged_tenant() {
+    use crate::engine::view::fingerprint;
+
+    let doc1 = with_limits(
+        1,
+        json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]),
+    );
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
+    let applied1 = AppliedSpec::validate_in(&doc1, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied1)));
+    let members = PublishedList::new(pool(2));
+    let place = |tenant: Option<&'static str>, priority: i32, body_tokens: u32, ticket| {
+        engine.place(&PlaceRequest {
+            tenant,
+            body_tokens,
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+    let fitted: Vec<_> = (0..2)
+        .map(|_| place(None, -100, 5, None).expect("room"))
+        .collect();
+    let Err(Unplaced::Held(same)) = place(Some("alpha"), -100, 40, None).map(|_| ()) else {
+        panic!("alpha queues");
+    };
+    let Err(Unplaced::Held(switched)) = place(Some("beta"), -100, 40, None).map(|_| ()) else {
+        panic!("beta queues");
+    };
+    let doc2 = with_limits(
+        2,
+        json!([{ "by": "tenant", "tokens_per_minute": 60, "mode": "enforce" }]),
+    );
+    let applied2 = AppliedSpec::validate_in(&doc2, &catalog, &[]).expect("validates");
+    engine.apply(applied2).expect("gen 2");
+    let _gamma = place(Some("gamma"), 0, 40, None).expect("gamma spends 40");
+    drop(fitted);
+    engine.sweep(Instant::now());
+
+    assert_eq!(engine.turn(same).await, Turn::Now);
+    let mut placed = place(Some("alpha"), -100, 40, Some(same)).expect("alpha turns");
+    placed.sent(Side::Single);
+    placed.ended(Side::Single, good(10, 5));
+    spent_at(engine, 0, 0, fingerprint(b"alpha"), 15.0);
+    drop((placed, _gamma));
+    engine.sweep(Instant::now());
+
+    assert_eq!(engine.turn(switched).await, Turn::Now);
+    let mut cross = place(Some("gamma"), -100, 40, Some(switched)).expect("cross-tenant turn");
+    cross.sent(Side::Single);
+    cross.ended(Side::Single, good(10, 5));
+    spent_at(engine, 0, 0, fingerprint(b"gamma"), 40.0);
+    spent_at(engine, 0, 0, fingerprint(b"beta"), 40.0);
+}
+
+#[tokio::test]
+async fn a_nested_placement_in_a_sized_pair_callback_preserves_the_outer_tickets_refund() {
+    use std::borrow::Cow;
+
+    use crate::engine::{PairAdmission, PairLists, Prompt, PromptEntry, TokenKey};
+
+    struct Entry<'a>(&'a [u32]);
+    impl PromptEntry for Entry<'_> {
+        fn token_key(&self, _: usize) -> Option<TokenKey<'_>> {
+            Some(TokenKey::of(Cow::Borrowed(self.0), 0))
+        }
+    }
+
+    struct Nesting<'a> {
+        engine: &'static InProcess,
+        nested_lists: PairLists<'a>,
+        entry: &'a Entry<'a>,
+        fired: Cell<bool>,
+    }
+    impl std::fmt::Debug for Nesting<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Nesting")
+        }
+    }
+    impl PairAdmission for Nesting<'_> {
+        fn has_capacity(&self, _: usize) -> bool {
+            if !self.fired.replace(true) {
+                let nested = PlaceRequest {
+                    body_tokens: 10,
+                    prompt: Prompt {
+                        tokens: Some(self.entry.0),
+                        entry: Some(self.entry),
+                        ..Prompt::NONE
+                    },
+                    ..request(0, 0, None, WorkerLists::Pair(self.nested_lists))
+                };
+                let _ = self.engine.place(&nested);
+            }
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    const PROMPT: u32 = 4_096;
+    let load_limits = json!({
+        "prefill": [{ "limit": PROMPT, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+        "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
+    });
+    let mut doc = holding(
+        PolicySpec::pair_presets("cache_aware", "round_robin").expect("presets"),
+        1,
+        load_limits,
+        8,
+    );
+    let limits = json!([{ "by": "admission", "tokens_per_minute": 200, "mode": "enforce" }]);
+    for admission in doc.admissions.values_mut() {
+        admission.rate_limits = serde_json::from_value(limits.clone()).expect("limits");
+    }
+    let engine = hosted(&doc);
+    let sides = Sides::one_prefill();
+    let fill_tokens: Vec<u32> = (0..PROMPT).collect();
+    let outer_tokens: Vec<u32> = (1_000_000..1_000_000 + PROMPT).collect();
+    let nested_tokens: Vec<u32> = (2_000_000..2_000_000 + PROMPT).collect();
+    let fill_entry = Entry(&fill_tokens);
+    let outer_entry = Entry(&outer_tokens);
+    let nested_entry = Entry(&nested_tokens);
+    let filled = engine
+        .place(&PlaceRequest {
+            body_tokens: 10,
+            prompt: Prompt {
+                tokens: Some(fill_entry.0),
+                entry: Some(&fill_entry),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Pair(sides.lists()))
+        })
+        .expect("room on load limit");
+    let gate = Nesting {
+        engine,
+        nested_lists: sides.lists(),
+        entry: &nested_entry,
+        fired: Cell::new(false),
+    };
+    let nested_lists = PairLists {
+        admission: &gate,
+        ..sides.lists()
+    };
+    let Err(Unplaced::Held(ticket)) = engine
+        .place(&PlaceRequest {
+            body_tokens: 40,
+            prompt: Prompt {
+                tokens: Some(outer_entry.0),
+                entry: Some(&outer_entry),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, None, WorkerLists::Pair(nested_lists))
+        })
+        .map(|_| ())
+    else {
+        panic!("outer pair request must queue while load limit is full");
+    };
+    assert!(gate.fired.get(), "nested callback must have run");
+    drop(filled);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.turn(ticket).await, Turn::Now);
+    let mut placed = engine
+        .place(&PlaceRequest {
+            body_tokens: 40,
+            prompt: Prompt {
+                tokens: Some(outer_entry.0),
+                entry: Some(&outer_entry),
+                ..Prompt::NONE
+            },
+            ..request(-100, 0, Some(ticket), WorkerLists::Pair(sides.lists()))
+        })
+        .expect("outer ticket's turn");
+    placed.sent(Side::Prefill);
+    placed.sent(Side::Decode);
+    placed.ended(Side::Decode, good(5, 5));
+    // One fill (10) + nested placement (10) + outer actual usage (10, refunded 30 from 40) = 30.
+    spent(engine, 30.0);
 }

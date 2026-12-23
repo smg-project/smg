@@ -139,7 +139,11 @@ fn a_ticket_gives_back_only_where_its_request_was_charged_whatever_leaves_betwee
             ticket: Some(first),
             ..under(3, NORTH, 1)
         };
-        let own = |id| tickets.own_under(id, NORTH, ADMISSION, MODEL, 1);
+        let own = |id| {
+            tickets
+                .own_under(id, NORTH, ADMISSION, MODEL, 1)
+                .map(|(u, f, _)| (u, f))
+        };
         assert_eq!(own(first + 1), None, "{case}");
         match between {
             Between::SweptBeforeTheLookup => {
@@ -215,7 +219,9 @@ fn a_ticket_of_an_earlier_lead_asked_again_is_not_charged_again() {
     assert!(tickets.lead_taken(&spec, led(3), now));
 
     assert_eq!(
-        tickets.own_under(id, NORTH, ADMISSION, MODEL, 1),
+        tickets
+            .own_under(id, NORTH, ADMISSION, MODEL, 1)
+            .map(|(u, f, _)| (u, f)),
         Some((spec.number(), led(1)))
     );
 }
@@ -308,7 +314,7 @@ fn a_ticket_of_an_earlier_lead_asked_again_files_under_the_spec_that_charged_it(
     assert_eq!(
         tickets
             .own_under(first, NORTH, ADMISSION, MODEL, 1)
-            .map(|(number, _)| number),
+            .map(|(number, ..)| number),
         Some(spec.number())
     );
 
@@ -831,7 +837,7 @@ fn a_request_whose_turn_came_starved_before_a_take_is_never_put_out() {
         let charged = || {
             tickets
                 .own_under(id, NORTH, ADMISSION, MODEL, 1)
-                .map(|(number, _)| number)
+                .map(|(number, ..)| number)
         };
         assert_eq!(charged(), Some(before.number()), "{case}");
 

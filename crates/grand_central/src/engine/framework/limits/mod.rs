@@ -61,6 +61,10 @@ pub(crate) const AMOUNTS: [LimitAmount; 6] = [
 ];
 
 const INPUT_PARTS: [LimitAmount; 2] = [LimitAmount::UncachedTokens, LimitAmount::CachedTokens];
+pub(super) const REFUNDABLE: [LimitAmount; 4] = {
+    use LimitAmount::{CachedTokens, InputTokens, Tokens, UncachedTokens};
+    [Tokens, UncachedTokens, CachedTokens, InputTokens]
+};
 
 const PLAIN: usize = 2;
 
@@ -666,6 +670,8 @@ pub(crate) struct Limit {
     burst_s: u32,
     follows: bool,
     state: OnceLock<Arc<State>>,
+    /// Earliest applied spec number from which this limit continuously carried each refundable amount.
+    carried_since: [AtomicU64; REFUNDABLE.len()],
     latched: AtomicU8,
     said: AtomicU8,
     superseded: Superseded,
@@ -688,6 +694,7 @@ impl Limit {
             burst_s: AdmissionRateLimit::MOST_BURST_SECONDS,
             follows: false,
             state: OnceLock::new(),
+            carried_since: array::from_fn(|_| AtomicU64::new(u64::MAX)),
             latched: AtomicU8::new(0),
             said: AtomicU8::new(0),
             superseded: Superseded::new(),
@@ -829,6 +836,15 @@ impl Limit {
             .get_or_init(|| Arc::new(State::new(self.by, self.by_kind)))
     }
 
+    pub(crate) fn held_under(&self, n: u64) {
+        let s = self.budget.states();
+        for (slot, amount) in self.carried_since.iter().zip(REFUNDABLE) {
+            slot.store(if s[amount as usize] { n } else { u64::MAX }, Relaxed);
+        }
+    }
+    pub(crate) fn carried_since(&self) -> [u64; REFUNDABLE.len()] {
+        self.carried_since.each_ref().map(|slot| slot.load(Relaxed))
+    }
     /// Call ahead of this limit's first charge; the engine settles `standing` ahead of the swap so
     /// its amounts pay the time before the push.
     pub(crate) fn succeed(&self, standing: &Self) {
@@ -837,6 +853,10 @@ impl Limit {
             && self.state.set(Arc::clone(standing.state())).is_ok()
         {
             mark_superseded(&standing.superseded);
+            let (s, prev) = (self.budget.states(), standing.carried_since());
+            for ((slot, since), a) in self.carried_since.iter().zip(prev).zip(REFUNDABLE) {
+                (s[a as usize] && since != u64::MAX).then(|| slot.store(since, Relaxed));
+            }
         }
     }
 

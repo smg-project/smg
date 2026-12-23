@@ -22,7 +22,7 @@ use super::{
     pair::{self, PairLists},
     request::PlaceRequest,
     short_eq::eq as str_eq,
-    tickets::{Rooms, TRUED_UP},
+    tickets::TRUED_UP,
     Asker, InProcess, Loaded, PoolMembers,
 };
 use crate::{
@@ -583,20 +583,22 @@ fn charge_at(
         Some(asker) => asker.ticket.and_then(|id| {
             let (.., named) = admitted.limited_of(at)?;
             let (tickets, model) = (&own.tickets, facts.model);
-            let (under, filed_under) = tickets.own_under(id, asker.gateway, named, model, pools)?;
+            let (u, f, c) = tickets.own_under(id, asker.gateway, named, model, pools)?;
             // No refund under a later term: a copy may have replaced the counters that charged it.
-            Some((under, filed_under == asker.minted_under))
+            Some((u, c.only(f == asker.minted_under)))
         }),
         None => {
             let carried = late.and_then(Made::ticket);
-            let under =
-                carried.and_then(|ticket| own.tickets.turned_under(ticket.id, facts.model, pools));
-            under.map(|under| (under, true))
+            carried.and_then(|t| {
+                let (n, m) = (admitted.limited_of(at)?.2, facts.model);
+                let (u, _, c) = own.tickets.turned_charged(t.id, n, m, pools)?;
+                Some((u, c))
+            })
         }
     };
-    if let Some((under, this_term)) = issued {
-        let again = |gives| again(gives && this_term);
-        return Ok(turned(under, Rooms::number(own.document), again));
+    if let Some(prev) = issued {
+        let word = |p| turned(prev, list, p, (tenant, body_tokens));
+        return Ok(place.map_or(Charged::NONE, word));
     }
     let now_micros = own.clock.micros(now);
     hold::would_refuse_begins(asker);
@@ -616,11 +618,11 @@ fn charge_at(
 
 /// A ticket that states [`TRUED_UP`] is a put-back whose charge a good end trued up first; its turn
 /// takes no word, so the request is charged what the trued-up run used.
-fn turned(under: u64, in_force: u64, again: impl FnOnce(bool) -> Charged) -> Charged {
-    if under == TRUED_UP {
+fn turned(prev: (u64, Charged), list: &[Limit], place: usize, ask: (u64, u32)) -> Charged {
+    if prev.0 == TRUED_UP {
         return Charged::NONE;
     }
-    again(under == in_force)
+    Charged::turned(list, place, prev, ask)
 }
 
 pub(super) enum Looked<'d> {
@@ -677,9 +679,9 @@ pub(super) fn charge_looking<'d>(
     // profile, and the part still stands in the cached budget.
     let turn = sized.zip(late.and_then(Made::ticket)).filter(|_| first());
     let turn = turn.and_then(|(place, ticket)| {
-        let (under, cached) = own.tickets.turned_charged(ticket.id, facts.model, pools)?;
-        let again = |gives| Charged::again(list, place, tenant, body_tokens, gives);
-        Some(turned(under, Rooms::number(own.document), again).holding(cached))
+        let (n, t) = (admitted.limited_of(at)?.2, &own.tickets);
+        let (u, cached, prev) = t.turned_charged(ticket.id, n, facts.model, pools)?;
+        Some(turned((u, prev), list, place, (tenant, body_tokens)).holding(cached))
     });
     if let Some(word) = turn {
         return Ok(Looked::Kept(word));

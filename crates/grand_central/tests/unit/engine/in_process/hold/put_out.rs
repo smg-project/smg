@@ -566,7 +566,7 @@ async fn a_restored_ticket_offered_for_preemption_keeps_its_wait_and_charge_spec
         engine
             .tickets
             .own_under(back.id, GatewayId::LOCAL, "batch", MODEL, FIRST)
-            .map(|(under, _)| under),
+            .map(|(under, ..)| under),
         Some(gen1),
         "restored preemption offer must preserve original charging spec"
     );
