@@ -5,14 +5,18 @@ use super::{
     blocks_of, content, scores,
 };
 
-// Abort if the parent unwinds inside thread::scope while a worker is blocked on inflight.
-struct AbortOnPanic;
+struct ResetInflightOnDrop<'a>(&'a AtomicU16);
 
-impl Drop for AbortOnPanic {
+impl<'a> ResetInflightOnDrop<'a> {
+    fn acquire(inflight: &'a AtomicU16) -> Self {
+        inflight.fetch_add(1, Ordering::SeqCst);
+        Self(inflight)
+    }
+}
+
+impl Drop for ResetInflightOnDrop<'_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            std::process::abort();
-        }
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -74,93 +78,94 @@ fn run_confirm_rejects_inflight_completed_and_reincarnated_versions() {
 
     let (_, v_reincarnated) = run.snapshot();
     assert!(run.confirm(v_reincarnated));
+    assert!(!run.confirm(v_reincarnated ^ (1u64 << 32)));
     assert_eq!((v_reincarnated >> 32) as u32, 1);
     let (_, v_full) = run.snapshot_full(&writer);
     assert_eq!(v_full, v_reincarnated);
 }
 
 #[test]
-fn run_writer_wait_inflight_blocks_until_inflight_count_drains() {
-    let writer = RunWriter::blank();
-    for _ in 0..4 {
-        writer.inflight.store(1, Ordering::SeqCst);
-        let ready = AtomicBool::new(false);
-        let drained = AtomicBool::new(false);
-        let mut saw_early_drain = false;
-        std::thread::scope(|scope| {
-            let _abort = AbortOnPanic;
-            scope.spawn(|| {
-                let _ready = SetDoneOnDrop(&ready);
-                ready.store(true, Ordering::Release);
-                writer.wait_inflight();
-                drained.store(true, Ordering::Release);
-            });
-            while !ready.load(Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-            for _ in 0..256 {
-                if drained.load(Ordering::Acquire) {
-                    saw_early_drain = true;
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            writer.inflight.store(0, Ordering::SeqCst);
-        });
-        assert!(!saw_early_drain);
-        assert!(drained.load(Ordering::Acquire));
-    }
+fn apply_stored_child_table_grow_waits_for_inflight_claims() {
+    const MAX_WAIT_YIELDS: usize = 200_000;
 
     let index = ChainIndex::with_max_workers(8);
     let w0 = index.intern_worker("w0").expect("w0");
     let mut map0 = ChainBlockMap::default();
     let base = [content(91, 0), content(91, 1), content(91, 2)];
-    let branch = [content(91, 0), content(91, 3)];
+    let branch1 = [content(91, 0), content(91, 3)];
+    let branch2 = [content(91, 0), content(91, 4)];
+    let branch3 = [content(91, 0), content(91, 5)];
     index
         .apply_stored(w0, &blocks_of(&base), None, &mut map0)
         .expect("store base");
+    index
+        .apply_stored(w0, &blocks_of(&branch1), None, &mut map0)
+        .expect("store branch1");
+    index
+        .apply_stored(w0, &blocks_of(&branch2), None, &mut map0)
+        .expect("store branch2");
+
     let (run_id, _) = index.head_entry(base[0].0).expect("head");
     let (parent, parent_writer) = index.slab.run_and_writer(run_id);
     let v0 = parent.version.load(Ordering::Acquire);
+    let old_table = parent.children.load(Ordering::Acquire);
     assert_eq!(v0 & 1, 0);
-    assert_eq!(parent.children.load(Ordering::Acquire), NONE);
+    assert_ne!(old_table, NONE);
+    assert_eq!(index.arena.table_slots(old_table), MIN_TABLE_SLOTS);
+    assert_eq!(index.arena.table_live(old_table), MIN_TABLE_SLOTS);
+    assert_eq!(parent_writer.inflight.load(Ordering::Acquire), 0);
 
-    parent_writer.inflight.store(1, Ordering::SeqCst);
     let done = AtomicBool::new(false);
-    let branch_blocks = blocks_of(&branch);
+    let branch3_blocks = blocks_of(&branch3);
+    let mut timed_out = false;
     let mut observed_version = v0;
-    let mut observed_children = NONE;
+    let mut observed_children = old_table;
     let mut observed_done = false;
     let store_result = std::thread::scope(|scope| {
-        let _abort = AbortOnPanic;
+        let reset_inflight = ResetInflightOnDrop::acquire(&parent_writer.inflight);
         let worker = scope.spawn(|| {
             let _done = SetDoneOnDrop(&done);
-            index.apply_stored(w0, &branch_blocks, None, &mut map0)
+            index.apply_stored(w0, &branch3_blocks, None, &mut map0)
         });
+        let mut yields = 0usize;
         while parent.version.load(Ordering::Acquire) == v0 && !done.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-        for _ in 0..256 {
-            observed_version = parent.version.load(Ordering::Acquire);
-            observed_children = parent.children.load(Ordering::Acquire);
-            observed_done = done.load(Ordering::Acquire);
-            if observed_done || observed_version & 1 == 0 || observed_children != NONE {
+            if yields >= MAX_WAIT_YIELDS {
+                timed_out = true;
                 break;
             }
+            yields += 1;
             std::thread::yield_now();
         }
-        parent_writer.inflight.store(0, Ordering::SeqCst);
+        if !timed_out {
+            for _ in 0..256 {
+                observed_version = parent.version.load(Ordering::Acquire);
+                observed_children = parent.children.load(Ordering::Acquire);
+                observed_done = done.load(Ordering::Acquire);
+                if observed_done || observed_version & 1 == 0 || observed_children != old_table {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+        drop(reset_inflight);
         worker.join()
     });
     store_result
         .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-        .expect("store branch");
+        .expect("store branch3");
+    assert!(!timed_out);
     assert_eq!(observed_version, v0 + 1);
-    assert_eq!(observed_children, NONE);
+    assert_eq!(observed_children, old_table);
     assert!(!observed_done);
     assert!(done.load(Ordering::Acquire));
-    assert_ne!(parent.children.load(Ordering::Acquire), NONE);
-    assert_eq!(scores(&index, &branch), vec![(w0, 2)]);
+    assert_eq!(parent_writer.inflight.load(Ordering::Acquire), 0);
+    let new_table = parent.children.load(Ordering::Acquire);
+    assert_ne!(new_table, old_table);
+    assert_eq!(index.arena.table_slots(new_table), 4);
+    assert_eq!(index.arena.table_live(new_table), 3);
+    assert_eq!(scores(&index, &branch1), vec![(w0, 2)]);
+    assert_eq!(scores(&index, &branch2), vec![(w0, 2)]);
+    assert_eq!(scores(&index, &branch3), vec![(w0, 2)]);
 }
 
 #[test]
@@ -271,7 +276,16 @@ fn recycled_partial_table_clears_live_count_and_avoids_zombie_runs() {
 #[test]
 fn table_for_preserves_load_factor_headroom_after_split_and_compaction() {
     let arena = WordArena::new();
-    for (entries, expected_slots) in [(1usize, 4usize), (2, 4), (4, 8), (7, 16), (13, 32)] {
+    for (entries, expected_slots) in [
+        (1usize, 4usize),
+        (2, 4),
+        (3, 8),
+        (4, 8),
+        (6, 16),
+        (7, 16),
+        (12, 32),
+        (13, 32),
+    ] {
         let table = arena.table_for(entries).expect("table");
         let slots = arena.table_slots(table);
         assert_eq!(slots, expected_slots, "entries={entries}");
@@ -319,7 +333,7 @@ fn table_for_preserves_load_factor_headroom_after_split_and_compaction() {
         .apply_stored(w1, &parent_blocks, None, &mut map1)
         .expect("w1 parent");
 
-    for branch_id in 0..6u64 {
+    for branch_id in 0..5u64 {
         let branch = [parent_chain[0], content(120 + branch_id, 1)];
         index
             .apply_stored(w0, &blocks_of(&branch), None, &mut map0)
@@ -335,17 +349,17 @@ fn table_for_preserves_load_factor_headroom_after_split_and_compaction() {
     let split_live = index.arena.table_live(table_after_split);
     let split_claimed =
         (index.arena.word(table_after_split).load(Ordering::Relaxed) >> 32) as usize;
-    assert_eq!(split_live, 7);
+    assert_eq!(split_live, 6);
     assert_eq!(split_slots, 16);
     assert!(split_live * 4 <= split_slots * 3);
     assert!(split_claimed * 8 <= split_slots * 7);
 
-    let extra_branch = [parent_chain[0], content(126, 1)];
+    let extra_branch = [parent_chain[0], content(125, 1)];
     index
         .apply_stored(w0, &blocks_of(&extra_branch), None, &mut map0)
-        .expect("eighth child");
+        .expect("seventh child");
     assert_eq!(parent.children.load(Ordering::Acquire), table_after_split);
-    assert_eq!(index.arena.table_live(table_after_split), 8);
+    assert_eq!(index.arena.table_live(table_after_split), 7);
 }
 
 #[test]
