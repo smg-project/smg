@@ -602,9 +602,11 @@ pub(crate) fn is_retired(worker: &Arc<dyn Worker>) -> bool {
 pub fn on_contact(worker: &Arc<dyn Worker>) {
     match worker.runtime_state() {
         Some(rt) => {
-            with_live_worker(&rt, worker, true, |target| {
-                on_contact_on(target, Some(&rt));
-            });
+            if with_live_worker(&rt, worker, false, |_| {
+                rt.note_contact();
+            }) {
+                clear_unreachable_on_contact_if(worker, Some(&rt), |live| live);
+            }
         }
         None => on_contact_on(worker, None),
     }
@@ -619,7 +621,7 @@ fn on_contact_on(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) {
     if let Some(state) = state {
         state.note_contact();
     }
-    clear_unreachable_on_contact_if(worker, state, || true);
+    clear_unreachable_on_contact_if(worker, state, |live| live);
 }
 
 fn signal_if_demoted(worker: &Arc<dyn Worker>) {
@@ -662,17 +664,15 @@ pub(crate) fn on_contact_if(
             if !rt.unreachable_or_provisional() {
                 return true;
             }
-            let mut active = false;
-            with_live_worker(rt, worker, true, |target| {
-                active = true;
-                clear_unreachable_on_contact_if(target, Some(rt), || {
-                    active = !is_retired(worker) && is_live_worker(rt, worker) && still_active();
-                    active
-                });
-            }) && active
+            let mut active = true;
+            clear_unreachable_on_contact_if(worker, Some(rt), |live| {
+                active = live && !is_retired(worker) && still_active();
+                active
+            });
+            active
         }
         None => {
-            clear_unreachable_on_contact_if(worker, None, still_active);
+            clear_unreachable_on_contact_if(worker, None, |live| live && still_active());
             true
         }
     }
@@ -681,7 +681,7 @@ pub(crate) fn on_contact_if(
 fn clear_unreachable_on_contact_if(
     worker: &Arc<dyn Worker>,
     state: Option<&WorkerRuntime>,
-    still_active: impl FnOnce() -> bool,
+    still_active: impl FnOnce(bool) -> bool,
 ) {
     if !state.map_or_else(
         || worker.stall_reason() == Some(StallReason::Unreachable),
@@ -692,16 +692,23 @@ fn clear_unreachable_on_contact_if(
     #[cfg(test)]
     tests::fire_liveness_hook(tests::LivenessHook::ContactBeforeLivenessLock);
     let liveness = state.map(WorkerRuntime::liveness_lock);
-    if is_superseded(worker)
-        || !still_active()
-        || stall_reason_of(worker, state) != Some(StallReason::Unreachable)
+    let target = match state {
+        Some(rt) => resolve_live_worker(rt, worker),
+        None => (!is_superseded(worker)).then(|| Arc::clone(worker)),
+    };
+    let Some(target) = target else {
+        let _ = still_active(false);
+        return;
+    };
+    if !still_active(true)
+        || stall_reason_of(&target, state) != Some(StallReason::Unreachable)
         || state.is_some_and(WorkerRuntime::contact_failure_active)
     {
         return;
     }
-    set(worker, state, None, "contact");
+    set(&target, state, None, "contact");
     drop(liveness);
-    signal_if_demoted(worker);
+    signal_if_demoted(&target);
 }
 
 /// Record freshness from a sibling transport without clearing primary transport failures or vetoes.
@@ -711,11 +718,14 @@ pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
-fn is_live_worker(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>) -> bool {
-    worker
-        .as_any()
-        .downcast_ref::<BasicWorker>()
-        .is_none_or(|basic| basic.is_liveness_live(runtime))
+fn resolve_live_worker(
+    runtime: &WorkerRuntime,
+    worker: &Arc<dyn Worker>,
+) -> Option<Arc<dyn Worker>> {
+    match worker.as_any().downcast_ref::<BasicWorker>() {
+        Some(basic) => basic.resolve_liveness_target(runtime, worker),
+        None => Some(Arc::clone(worker)),
+    }
 }
 
 fn with_live_worker(
@@ -974,22 +984,23 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
     if !runtime.has_stall_or_provisional() {
         return;
     }
-    with_live_worker(runtime, worker, true, |target| {
-        #[cfg(test)]
-        tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
-        let liveness = runtime.liveness_lock();
-        match runtime.stall_reason() {
-            Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
-                set(target, Some(runtime), None, "contact");
-                drop(liveness);
-                signal_if_demoted(target);
-            }
-            Some(StallReason::Wedged) => {
-                set(target, Some(runtime), None, "progress");
-            }
-            Some(StallReason::Unreachable) | None => {}
+    #[cfg(test)]
+    tests::fire_liveness_hook(tests::LivenessHook::TokenBeforeLivenessLock);
+    let liveness = runtime.liveness_lock();
+    let Some(target) = resolve_live_worker(runtime, worker) else {
+        return;
+    };
+    match runtime.stall_reason() {
+        Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
+            set(&target, Some(runtime), None, "contact");
+            drop(liveness);
+            signal_if_demoted(&target);
         }
-    });
+        Some(StallReason::Wedged) => {
+            set(&target, Some(runtime), None, "progress");
+        }
+        Some(StallReason::Unreachable) | None => {}
+    }
 }
 
 pub(crate) fn retire_engine_stall(worker: &Arc<dyn Worker>, cause: &'static str) {
@@ -1267,6 +1278,8 @@ fn finish_stall(
                 // The outage's connection failures also opened the circuit breaker, which would
                 // hold the worker out for its timeout and reopen on one error from a stale channel.
                 if previous == StallReason::Unreachable && cause != TRIAL_CAUSE {
+                    #[cfg(test)]
+                    tests::fire_liveness_hook(tests::LivenessHook::BeforeResetCircuitBreaker);
                     worker.reset_circuit_breaker();
                 }
                 Metrics::set_worker_stalled(worker.url(), previous.as_str(), false);
@@ -1276,7 +1289,7 @@ fn finish_stall(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::thread;
 
     use tokio::sync::mpsc;
@@ -1289,11 +1302,12 @@ mod tests {
     };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    pub(super) enum LivenessHook {
+    pub(crate) enum LivenessHook {
         SweepSelectedUnreachable,
         ContactBeforeLivenessLock,
         ProbeBeforeLivenessLock,
         TokenBeforeLivenessLock,
+        BeforeResetCircuitBreaker,
     }
 
     type LivenessHookFn = Box<dyn FnMut(LivenessHook)>;
@@ -1301,6 +1315,10 @@ mod tests {
     std::thread_local! {
         static LIVENESS_HOOK: std::cell::RefCell<Option<LivenessHookFn>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn set_liveness_hook(hook: Option<LivenessHookFn>) {
+        LIVENESS_HOOK.with(|slot| *slot.borrow_mut() = hook);
     }
 
     pub(super) fn fire_liveness_hook(point: LivenessHook) {
@@ -5576,5 +5594,120 @@ mod tests {
             50
         );
         assert!(ms_at_fresh(unpaused) >= EPOCH_ORIGIN_MS);
+    }
+
+    #[test]
+    fn adopted_contact_recovery_paused_before_breaker_reset_does_not_publish_available_over_newer_open_breaker(
+    ) {
+        use std::sync::mpsc as std_mpsc;
+
+        use crate::{
+            health::circuit_breaker::CircuitState,
+            runtime::CIRCUIT_OPEN_CODE,
+            test_support::WorkerRegistry,
+            worker::{ConnectionMode, RuntimeType},
+        };
+
+        for mode in ["on_contact_if", "on_contact"] {
+            let url = format!("grpc://adopted-breaker-race-{mode}:9000");
+            let build = |failure_threshold: u32| -> Arc<dyn Worker> {
+                Arc::new(
+                    BasicWorkerBuilder::new(&url)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::Sglang)
+                        .health_config(no_health_check())
+                        .circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold,
+                            timeout_duration: Duration::from_secs(3600),
+                            ..Default::default()
+                        })
+                        .build(),
+                )
+            };
+
+            let registry = Arc::new(WorkerRegistry::new());
+            let worker_a = build(1);
+            worker_a.set_status(WorkerStatus::Ready);
+            registry
+                .register(Arc::clone(&worker_a))
+                .expect("register A");
+            worker_a.record_circuit_breaker_outcome(false);
+            assert_eq!(worker_a.circuit_breaker_state(), CircuitState::Open);
+            worker_a.set_stall(Some(StallReason::Unreachable));
+
+            let worker_b = build(2);
+            assert!(worker_b.inherit_shared_state_from(worker_a.as_ref()));
+            for _ in 0..2 {
+                worker_b.record_circuit_breaker_outcome(false);
+            }
+            assert_eq!(worker_b.circuit_breaker_state(), CircuitState::Open);
+            assert_eq!(worker_b.stall_reason(), Some(StallReason::Unreachable));
+
+            let (entered_tx, entered_rx) = std_mpsc::channel();
+            let (release_tx, release_rx) = std_mpsc::channel();
+            let worker_a_bg = Arc::clone(&worker_a);
+            let rec_thread = thread::spawn(move || {
+                set_liveness_hook(Some(Box::new(move |point| {
+                    if point == LivenessHook::BeforeResetCircuitBreaker {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    }
+                })));
+                if mode == "on_contact_if" {
+                    let _ = on_contact_if(
+                        &worker_a_bg,
+                        |note| {
+                            note();
+                            true
+                        },
+                        || true,
+                    );
+                } else {
+                    on_contact(&worker_a_bg);
+                }
+                set_liveness_hook(None);
+            });
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("recovery paused before reset_circuit_breaker");
+
+            registry.register_or_replace(Arc::clone(&worker_b));
+            let worker_c = build(3);
+            registry.register_or_replace(Arc::clone(&worker_c));
+            for _ in 0..3 {
+                worker_c.record_circuit_breaker_outcome(false);
+            }
+            assert_eq!(worker_c.circuit_breaker_state(), CircuitState::Open);
+            assert!(!worker_c.published_available());
+            assert!(!worker_c.is_available());
+
+            let _ = release_tx.send(());
+            rec_thread.join().expect("recovery thread");
+
+            let rt = worker_c.runtime_state().expect("C runtime");
+            assert_eq!(
+                worker_c.circuit_breaker_state(),
+                CircuitState::Open,
+                "{mode}: C's distinct open breaker must remain open"
+            );
+            assert!(
+                !worker_c.published_available(),
+                "{mode}: stale adopted view must not publish AVAILABLE_CODE over C's open breaker"
+            );
+            assert!(
+                !worker_c.is_available(),
+                "{mode}: C must remain unavailable while its distinct breaker is open"
+            );
+            assert!(
+                !worker_c.routing_state().can_execute,
+                "{mode}: C routing_state must observe its open breaker"
+            );
+            assert_eq!(
+                rt.published_state(),
+                CIRCUIT_OPEN_CODE,
+                "{mode}: C's read must republish CIRCUIT_OPEN_CODE after stale mark"
+            );
+        }
     }
 }

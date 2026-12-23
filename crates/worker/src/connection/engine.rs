@@ -67,6 +67,10 @@ impl EngineConnectionCache {
         std::ptr::eq(Arc::as_ptr(&*self.slot.load()), other.as_ptr())
     }
 
+    pub(crate) fn same_slot(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || Arc::ptr_eq(&*self.slot.load(), &*other.slot.load())
+    }
+
     /// Retire only the cell the probe found dead. A later generation may
     /// already be serving requests by the time this probe resumes.
     pub fn evict(&self, observed: &Arc<ConnectionCell>) {

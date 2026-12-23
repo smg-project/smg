@@ -3172,24 +3172,52 @@ async fn in_flight_load_paused_before_mark_does_not_undo_incompatible_replace_re
         .expect("in-flight load reached pause_before_load_mark")
         .expect("entered channel");
 
+    let (before_lock_tx, before_lock_rx) = sync_mpsc::channel();
+    let (after_reset_tx, after_reset_rx) = sync_mpsc::channel();
     let replace_thread = std::thread::spawn({
         let registry = Arc::clone(&registry);
         let old_id = old_id.clone();
         let next = Arc::clone(&next);
         move || {
+            use crate::identity::basic::tests::{
+                set_incompatible_reset_hook, IncompatibleResetPoint,
+            };
+
+            set_incompatible_reset_hook(Some(Box::new(move |point| match point {
+                IncompatibleResetPoint::BeforeLivenessLock => {
+                    let _ = before_lock_tx.send(());
+                }
+                IncompatibleResetPoint::AfterReset => {
+                    let _ = after_reset_tx.send(());
+                }
+            })));
             assert!(
                 registry.replace(&old_id, next),
                 "incompatible registry.replace must succeed"
             );
+            set_incompatible_reset_hook(None);
         }
     });
-    let deadline = Instant::now() + Duration::from_millis(50);
-    while Instant::now() < deadline && !Arc::ptr_eq(&next_activity, &rt.engine_activity()) {
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    before_lock_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("incompatible replace reached prepare before liveness_lock");
+    let reset_blocked = matches!(
+        after_reset_rx.recv_timeout(Duration::from_millis(20)),
+        Err(sync_mpsc::RecvTimeoutError::Timeout)
+    );
+    let activity_unchanged = !Arc::ptr_eq(&next_activity, &rt.engine_activity());
     let _ = release_tx.send(());
     load_thread.join().expect("load thread");
     replace_thread.join().expect("replace thread");
+
+    assert!(
+        reset_blocked && activity_unchanged,
+        "incompatible replace reset must block on liveness_lock while in-flight load holds it"
+    );
+    assert!(
+        after_reset_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "incompatible replace reset must complete once in-flight load releases liveness_lock"
+    );
 
     assert!(Arc::ptr_eq(
         &rt,

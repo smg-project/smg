@@ -4,7 +4,7 @@ use std::{
     fmt,
     sync::{
         atomic::{fence, AtomicBool, Ordering},
-        Arc, OnceLock,
+        Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -1076,8 +1076,22 @@ fn shared_card_provider(cards: &[ModelCard]) -> Option<&ProviderType> {
 #[derive(Debug)]
 pub(crate) struct WorkerLivenessGuard {
     retired: Arc<AtomicBool>,
-    slot: ConnectionSlot,
+    cache: Weak<EngineConnectionCache>,
     breaker: Arc<CircuitBreaker>,
+}
+
+impl WorkerLivenessGuard {
+    fn matches_cache(&self, cache: &Arc<EngineConnectionCache>) -> bool {
+        self.cache
+            .upgrade()
+            .is_some_and(|guarded| cache.same_slot(&guarded))
+    }
+
+    fn matches_slot(&self, slot: &ConnectionSlot) -> bool {
+        self.cache
+            .upgrade()
+            .is_some_and(|guarded| guarded.slot_ptr_eq(slot))
+    }
 }
 
 pub struct BasicWorker {
@@ -1103,6 +1117,7 @@ pub struct BasicWorker {
     /// the code stale, and the replacement's next read publishes it again.
     pub superseded: AtomicBool,
     pub(crate) liveness_retired: Arc<AtomicBool>,
+    pub(crate) liveness_view_slot: Option<ConnectionSlot>,
     /// The running window this worker's newest complete load record states.
     pub(crate) reported_window: ReportedWindow,
     /// The registry's signal sender ([`WorkerSignal`]). It wakes the
@@ -1152,6 +1167,7 @@ impl Clone for BasicWorker {
             )),
             superseded: AtomicBool::new(self.superseded.load(Ordering::Relaxed)),
             liveness_retired: Arc::new(AtomicBool::new(self.superseded.load(Ordering::Relaxed))),
+            liveness_view_slot: self.liveness_view_slot.clone(),
             reported_window: self.reported_window.clone(),
             http_client: Arc::clone(&self.http_client),
             http_request_base_url: self.http_request_base_url.clone(),
@@ -1353,8 +1369,28 @@ impl BasicWorker {
         rt.notify_or_defer_readiness(usize::from(notify));
     }
 
-    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
+    fn matches_guard_transport(&self, g: &WorkerLivenessGuard) -> bool {
+        match &self.liveness_view_slot {
+            Some(slot) => g.matches_slot(slot),
+            None => g.matches_cache(&self.engine_connection),
+        }
+    }
+
+    fn publish_guard_matches(&self, rt: &WorkerRuntime) -> bool {
         if self.superseded.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = rt.liveness_guard.load();
+        let Some(g) = guard.as_deref() else {
+            return true;
+        };
+        !g.retired.load(Ordering::Acquire)
+            && Arc::ptr_eq(&self.circuit_breaker.load(), &g.breaker)
+            && self.matches_guard_transport(g)
+    }
+
+    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
+        if !self.publish_guard_matches(rt) {
             return rt
                 .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
                 .1;
@@ -1397,7 +1433,7 @@ impl BasicWorker {
     fn attach_liveness_guard(&self, replace: bool) {
         let g = Some(Arc::new(WorkerLivenessGuard {
             retired: Arc::clone(&self.liveness_retired),
-            slot: self.engine_connection.slot_weak(),
+            cache: Arc::downgrade(&self.engine_connection),
             breaker: self.circuit_breaker.load_full(),
         }));
         let slot = &self.runtime.load().liveness_guard;
@@ -1408,22 +1444,43 @@ impl BasicWorker {
         slot.compare_and_swap(&None::<Arc<WorkerLivenessGuard>>, g);
     }
 
-    fn liveness_view(&self) -> Self {
+    fn liveness_view(&self, slot: ConnectionSlot) -> Self {
         let mut view = self.clone();
         view.engine_connection = Arc::new(EngineConnectionCache::new(OnceCell::new()));
+        view.liveness_view_slot = Some(slot);
         view.engine_connector = None;
         view.completion_sink = Arc::new(std::sync::RwLock::new(None));
         view.superseded = AtomicBool::new(false);
         view
     }
 
-    pub(crate) fn is_liveness_live(&self, rt: &WorkerRuntime) -> bool {
-        match rt.liveness_guard.load().as_deref() {
-            Some(g) => {
-                !g.retired.load(Ordering::Acquire) && self.engine_connection.slot_ptr_eq(&g.slot)
+    pub(crate) fn resolve_liveness_target(
+        &self,
+        rt: &WorkerRuntime,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<Arc<dyn Worker>> {
+        let guard = rt.liveness_guard.load();
+        if let Some(g) = guard.as_deref() {
+            if g.retired.load(Ordering::Acquire) || !self.matches_guard_transport(g) {
+                return None;
             }
-            None => !self.liveness_retired.load(Ordering::Acquire),
+            if self.superseded.load(Ordering::Acquire)
+                || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.breaker)
+            {
+                let slot = self
+                    .liveness_view_slot
+                    .clone()
+                    .unwrap_or_else(|| self.engine_connection.slot_weak());
+                let view = self.liveness_view(slot);
+                view.circuit_breaker.store(Arc::clone(&g.breaker));
+                return Some(Arc::new(view) as Arc<dyn Worker>);
+            }
+        } else if self.liveness_retired.load(Ordering::Acquire)
+            || self.superseded.load(Ordering::Acquire)
+        {
+            return None;
         }
+        Some(Arc::clone(worker))
     }
 
     pub(crate) fn with_liveness_target(
@@ -1435,14 +1492,18 @@ impl BasicWorker {
     ) -> bool {
         let guard = rt.liveness_guard.load();
         if let Some(g) = guard.as_deref() {
-            if g.retired.load(Ordering::Acquire) || !self.engine_connection.slot_ptr_eq(&g.slot) {
+            if g.retired.load(Ordering::Acquire) || !self.matches_guard_transport(g) {
                 return false;
             }
             if need_target
                 && (self.superseded.load(Ordering::Acquire)
                     || !Arc::ptr_eq(&self.circuit_breaker.load(), &g.breaker))
             {
-                let view = self.liveness_view();
+                let slot = self
+                    .liveness_view_slot
+                    .clone()
+                    .unwrap_or_else(|| self.engine_connection.slot_weak());
+                let view = self.liveness_view(slot);
                 view.circuit_breaker.store(Arc::clone(&g.breaker));
                 #[cfg(test)]
                 tests::fire_liveness_guard_hook();
@@ -1460,13 +1521,13 @@ impl BasicWorker {
 
     fn primary_transport_hook(&self) -> TransportStateHook {
         self.attach_liveness_guard(false);
-        let worker = Arc::new(self.liveness_view());
         let slot = self.engine_connection.slot_weak();
+        let worker = Arc::new(self.liveness_view(slot.clone()));
         Arc::new(move |state| {
             let Some(g) = slot
                 .upgrade()
                 .and_then(|_| worker.runtime.load().liveness_guard.load_full())
-                .filter(|g| !g.retired.load(Ordering::Acquire) && slot.ptr_eq(&g.slot))
+                .filter(|g| !g.retired.load(Ordering::Acquire) && g.matches_slot(&slot))
             else {
                 return;
             };
@@ -1510,15 +1571,18 @@ impl BasicWorker {
             other.superseded.store(true, Ordering::Release);
             self.runtime.load().invalidate_routing_summaries();
         }
-        self.publish_state();
-
         self.adopt_backend_client_from(other);
         self.attach_liveness_guard(true);
+        self.publish_state();
         if !same_engine {
+            #[cfg(test)]
+            tests::fire_incompatible_reset_hook(tests::IncompatibleResetPoint::BeforeLivenessLock);
             let _liveness = shared_runtime.liveness_lock();
             shared_runtime.forget_load_records();
             shared_runtime.note_engine_stall(false);
             shared_runtime.replace_activity(self.engine_activity.load_full());
+            #[cfg(test)]
+            tests::fire_incompatible_reset_hook(tests::IncompatibleResetPoint::AfterReset);
         }
     }
 
@@ -2042,9 +2106,12 @@ impl Worker for BasicWorker {
     }
 
     fn reset_circuit_breaker(&self) {
-        let in_flight = self.begin_routing_mutation();
-        self.circuit_breaker.load().reset();
-        self.publish_state_with(Some(in_flight));
+        let rt = self.runtime.load();
+        let in_flight = rt.begin_routing_mutation();
+        if self.publish_guard_matches(&rt) {
+            self.circuit_breaker.load().reset();
+        }
+        self.publish_state_under(&rt, false, Some(in_flight));
     }
 
     fn readmit_circuit_breaker(&self) -> bool {

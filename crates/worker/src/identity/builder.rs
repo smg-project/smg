@@ -546,6 +546,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
             liveness_retired: Arc::new(AtomicBool::new(false)),
+            liveness_view_slot: None,
             reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
             card_index,

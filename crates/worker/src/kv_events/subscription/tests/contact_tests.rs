@@ -1,5 +1,8 @@
 use super::*;
-use crate::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
+use crate::{
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    worker::WorkerStatus,
+};
 
 fn open_unreachable_worker(script: Script) -> Arc<dyn Worker> {
     let engine = Arc::new(ScriptedEngine::new(script));
@@ -294,4 +297,363 @@ async fn unadopted_predecessor_batch_before_registry_swap_keeps_successor_failur
         CircuitState::Closed,
         "adopted live transport recovery must reset the guard's successor circuit breaker"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zmq_to_grpc_replace_before_registry_swap_drops_zmq_contact_and_unreachable_clear() {
+    let cb = CircuitBreakerConfig::default();
+    let registry = Arc::new(WorkerRegistry::new());
+    let reg_cell: OnceLock<Weak<dyn WorkerLookup>> = OnceLock::new();
+    let _ = reg_cell.set(Arc::downgrade(&registry) as Weak<dyn WorkerLookup>);
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    let load_sink: Weak<dyn PushedLoadSink> = Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+
+    let zmq_old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://zmq-to-grpc-replace:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Zmq)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .circuit_breaker_config(cb.clone())
+            .build(),
+    );
+    registry
+        .register(Arc::clone(&zmq_old))
+        .expect("register zmq old");
+
+    let grpc_next: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://zmq-to-grpc-replace:9000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .circuit_breaker_config(cb.clone())
+            .build(),
+    );
+    assert!(grpc_next.inherit_shared_state_from(zmq_old.as_ref()));
+
+    let rt = grpc_next.runtime_state().expect("shared runtime");
+    rt.set_last_contact_for_test(1);
+    rt.note_transport_failure();
+    for _ in 0..cb.failure_threshold {
+        grpc_next.record_circuit_breaker_outcome(false);
+    }
+    grpc_next.set_stall(Some(StallReason::Unreachable));
+
+    let load_record = KvEventBatch {
+        dp_rank: Some(0),
+        load: Some(EngineLoad {
+            load_only: true,
+            running_requests: 2,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sub = WorkerSubscription::<Said> {
+        stream_id: 1,
+        worker: &zmq_old,
+        worker_url: zmq_old.url(),
+        roster: EngineRoster::single_cell(&zmq_old),
+        role: Role::Loads,
+        model_id: "m",
+        load_sink: Some(&load_sink),
+        registry: Some(&reg_cell),
+        wake: None,
+        avail: &parking_lot::Mutex::new(()),
+    };
+    let (_keep, mut shutdown_rx) = oneshot::channel();
+    let mut snapshot = None;
+    let _ = Rounds::drain_stream(
+        &sub,
+        futures::stream::iter([Ok(load_record)]),
+        Instant::now(),
+        &mut snapshot,
+        &mut shutdown_rx,
+    )
+    .await;
+
+    assert!(
+        rt.contact_age() >= Duration::from_secs(60),
+        "ZMQ record between prepare and workers.insert must not refresh gRPC successor contact time"
+    );
+    assert!(rt.transport_failure_pending());
+    assert_eq!(grpc_next.stall_reason(), Some(StallReason::Unreachable));
+    assert_eq!(grpc_next.circuit_breaker_state(), CircuitState::Open);
+    assert!(!rt.pushes_load_records());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zmq_group_upsert_sharing_engine_cache_keeps_rank_zero_pushed_loads_live() {
+    use tokio::sync::OnceCell;
+
+    use crate::{connection::engine::EngineConnectionCache, test_support::ScriptedAnswers};
+
+    for rank1_connected in [false, true] {
+        let base = format!("ipc:///tmp/zmq-group-upsert-{rank1_connected}");
+        let registry = Arc::new(WorkerRegistry::new());
+        let reg_cell: OnceLock<Weak<dyn WorkerLookup>> = OnceLock::new();
+        let _ = reg_cell.set(Arc::downgrade(&registry) as Weak<dyn WorkerLookup>);
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let load_sink: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+
+        let build_rank =
+            |rank: usize, shared: Option<Arc<EngineConnectionCache>>| -> Arc<dyn Worker> {
+                let mut b = BasicWorkerBuilder::new(&base)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Zmq)
+                    .runtime_type(RuntimeType::Sglang)
+                    .health_config(no_health_check())
+                    .dp_config(rank, 2);
+                if let Some(cache) = shared {
+                    b = b.shared_engine_connection(cache);
+                }
+                Arc::new(b.build())
+            };
+
+        let old0 = build_rank(0, None);
+        let old1_cache = rank1_connected.then(|| {
+            let conn: Arc<dyn EngineConnection> =
+                Arc::new(ScriptedAnswers::answering_health(Ok(HealthAnswer {
+                    healthy: true,
+                    message: String::new(),
+                })));
+            Arc::new(EngineConnectionCache::new(OnceCell::from(conn)))
+        });
+        let old1 = build_rank(1, old1_cache);
+        registry.register(Arc::clone(&old0)).expect("register old0");
+        registry.register(Arc::clone(&old1)).expect("register old1");
+
+        let shared = Arc::new(EngineConnectionCache::new(OnceCell::new()));
+        let new0 = build_rank(0, Some(Arc::clone(&shared)));
+        let new1 = build_rank(1, Some(Arc::clone(&shared)));
+        registry.register_or_replace(Arc::clone(&new0));
+        registry.register_or_replace(Arc::clone(&new1));
+
+        for (rank, worker) in [(0_i32, &new0), (1_i32, &new1)] {
+            let rank_u32 = u32::try_from(rank).expect("non-negative rank");
+            worker.set_stall(Some(StallReason::Unreachable));
+            let record = KvEventBatch {
+                dp_rank: Some(rank),
+                load: Some(EngineLoad {
+                    load_only: true,
+                    running_requests: 4 + rank_u32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let sub = WorkerSubscription::<Said> {
+                stream_id: u64::from(rank_u32) + 1,
+                worker,
+                worker_url: worker.url(),
+                roster: EngineRoster::single_cell(worker),
+                role: Role::Loads,
+                model_id: "m",
+                load_sink: Some(&load_sink),
+                registry: Some(&reg_cell),
+                wake: None,
+                avail: &parking_lot::Mutex::new(()),
+            };
+            let (_keep, mut shutdown_rx) = oneshot::channel();
+            let mut snapshot = None;
+            let _ = Rounds::drain_stream(
+                &sub,
+                futures::stream::iter([Ok(record)]),
+                Instant::now(),
+                &mut snapshot,
+                &mut shutdown_rx,
+            )
+            .await;
+
+            let rt = worker.runtime_state().expect("rank runtime");
+            assert!(
+                rt.pushes_load_records(),
+                "rank1_connected={rank1_connected}: rank {rank} must keep receiving pushed loads after shared-cache group upsert"
+            );
+            assert_eq!(
+                worker.stall_reason(),
+                None,
+                "rank1_connected={rank1_connected}: rank {rank} contact must lift Unreachable after shared-cache group upsert"
+            );
+        }
+    }
+}
+
+#[test]
+fn accepted_contact_paused_before_liveness_lock_lifts_unreachable_when_adopted_before_swap() {
+    use std::sync::mpsc as std_mpsc;
+
+    use crate::health::liveness::tests::{set_liveness_hook, LivenessHook};
+
+    let build = |url: &str, api_key: &str, cb: CircuitBreakerConfig| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang)
+                .api_key(api_key)
+                .health_config(no_health_check())
+                .circuit_breaker_config(cb)
+                .build(),
+        )
+    };
+    let cb_old = CircuitBreakerConfig {
+        failure_threshold: 2,
+        timeout_duration: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let cb_new = CircuitBreakerConfig {
+        failure_threshold: 3,
+        timeout_duration: Duration::from_secs(3600),
+        ..Default::default()
+    };
+
+    for case in [
+        "adopted_before_swap",
+        "unadopted_before_swap",
+        "adopted_after_swap",
+    ] {
+        let url = format!("grpc://pause-contact-lock-{case}:9000");
+        let registry = Arc::new(WorkerRegistry::new());
+        let reg_cell = Arc::new(OnceLock::<Weak<dyn WorkerLookup>>::new());
+        let _ = reg_cell.set(Arc::downgrade(&registry) as Weak<dyn WorkerLookup>);
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            false,
+        ));
+        let load_sink: Weak<dyn PushedLoadSink> =
+            Arc::downgrade(&monitor) as Weak<dyn PushedLoadSink>;
+
+        let worker_a = build(&url, "key-a", cb_old.clone());
+        worker_a.set_status(WorkerStatus::Ready);
+        registry
+            .register(Arc::clone(&worker_a))
+            .expect("register A");
+        for _ in 0..cb_old.failure_threshold {
+            worker_a.record_circuit_breaker_outcome(false);
+        }
+        worker_a.set_stall(Some(StallReason::Unreachable));
+
+        let key_b = if case == "unadopted_before_swap" {
+            "key-b"
+        } else {
+            "key-a"
+        };
+        let worker_b = build(&url, key_b, cb_new.clone());
+
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let (release_tx, release_rx) = std_mpsc::channel();
+        let worker_a_bg = Arc::clone(&worker_a);
+        let reg_cell_bg = Arc::clone(&reg_cell);
+        let drain_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current_thread runtime");
+            set_liveness_hook(Some(Box::new(move |point| {
+                if point == LivenessHook::ContactBeforeLivenessLock {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                }
+            })));
+            let load_record = KvEventBatch {
+                dp_rank: Some(0),
+                load: Some(EngineLoad {
+                    load_only: true,
+                    running_requests: 5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let avail = parking_lot::Mutex::new(());
+            let sub = WorkerSubscription::<Said> {
+                stream_id: 1,
+                worker: &worker_a_bg,
+                worker_url: worker_a_bg.url(),
+                roster: EngineRoster::single_cell(&worker_a_bg),
+                role: Role::Loads,
+                model_id: "m",
+                load_sink: Some(&load_sink),
+                registry: Some(reg_cell_bg.as_ref()),
+                wake: None,
+                avail: &avail,
+            };
+            let (_keep, mut shutdown_rx) = oneshot::channel();
+            let mut snapshot = None;
+            rt.block_on(Rounds::drain_stream(
+                &sub,
+                futures::stream::iter([Ok(load_record)]),
+                Instant::now(),
+                &mut snapshot,
+                &mut shutdown_rx,
+            ));
+            set_liveness_hook(None);
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("contact paused before liveness_lock");
+
+        if case == "adopted_after_swap" {
+            registry.register_or_replace(Arc::clone(&worker_b));
+        } else {
+            assert!(worker_b.inherit_shared_state_from(worker_a.as_ref()));
+        }
+        for _ in 0..cb_new.failure_threshold {
+            worker_b.record_circuit_breaker_outcome(false);
+        }
+        assert_eq!(worker_b.circuit_breaker_state(), CircuitState::Open);
+        assert_eq!(worker_b.stall_reason(), Some(StallReason::Unreachable));
+
+        let _ = release_tx.send(());
+        drain_thread.join().expect("drain thread");
+
+        let rt = worker_b.runtime_state().expect("shared runtime");
+        if case == "adopted_before_swap" {
+            assert!(
+                rt.pushes_load_records(),
+                "{case}: adopted contact before registry swap should forward load"
+            );
+            assert_eq!(
+                worker_b.stall_reason(),
+                None,
+                "{case}: accepted contact paused before liveness_lock must lift Unreachable on adopted replacement"
+            );
+            assert_eq!(
+                worker_b.circuit_breaker_state(),
+                CircuitState::Closed,
+                "{case}: accepted contact must reset the adopted replacement's breaker"
+            );
+        } else {
+            assert!(
+                !rt.pushes_load_records(),
+                "{case}: rejected contact must not forward load"
+            );
+            assert_eq!(
+                worker_b.stall_reason(),
+                Some(StallReason::Unreachable),
+                "{case}: rejected contact must leave replacement Unreachable"
+            );
+            assert_eq!(
+                worker_b.circuit_breaker_state(),
+                CircuitState::Open,
+                "{case}: rejected contact must leave replacement breaker open"
+            );
+        }
+    }
 }

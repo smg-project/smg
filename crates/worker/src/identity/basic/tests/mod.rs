@@ -20,14 +20,40 @@ use crate::{
     worker::{HealthCheckConfig, WorkerSpec},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IncompatibleResetPoint {
+    BeforeLivenessLock,
+    AfterReset,
+}
+
+type IncompatibleResetHookFn = Box<dyn FnMut(IncompatibleResetPoint)>;
+
 std::thread_local! {
     pub(crate) static LIVENESS_GUARD_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static INCOMPATIBLE_RESET_HOOK: std::cell::RefCell<Option<IncompatibleResetHookFn>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn set_incompatible_reset_hook(hook: Option<IncompatibleResetHookFn>) {
+    INCOMPATIBLE_RESET_HOOK.with(|slot| *slot.borrow_mut() = hook);
 }
 
 pub(super) fn fire_liveness_guard_hook() {
     if let Some(hook) = LIVENESS_GUARD_HOOK.with(|slot| slot.borrow_mut().take()) {
         hook();
+    }
+}
+
+pub(super) fn fire_incompatible_reset_hook(point: IncompatibleResetPoint) {
+    let hook = INCOMPATIBLE_RESET_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f(point);
+        INCOMPATIBLE_RESET_HOOK.with(|slot| {
+            if slot.borrow().is_none() {
+                *slot.borrow_mut() = Some(f);
+            }
+        });
     }
 }
 
