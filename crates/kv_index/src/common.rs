@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Borrow,
-    collections::{hash_map::Entry as HashEntry, HashMap},
+    collections::HashMap,
     fmt,
     hash::{BuildHasher, BuildHasherDefault, Hash, Hasher},
     ops::Deref,
@@ -145,6 +145,8 @@ pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 #[cfg(test)]
 pub(super) type TenantMap<V> = DashMap<TenantKey, V, TenantHashBuilder>;
 
+/// Invariant: `Many` is never empty (`remove_if` demotes to `Inline(None)`), so `is_empty` checks
+/// only the variant.
 pub(super) enum TenantEntries {
     Inline(Option<(TenantKey, AtomicU64)>),
     Many(HashMap<TenantKey, AtomicU64, TenantHashBuilder>),
@@ -152,7 +154,7 @@ pub(super) enum TenantEntries {
 
 impl TenantEntries {
     #[inline]
-    fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&AtomicU64>
+    pub(super) fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&AtomicU64>
     where
         TenantKey: Borrow<Q>,
     {
@@ -163,84 +165,39 @@ impl TenantEntries {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn promote(&mut self, key: TenantKey, value: u64) {
-        let mut map = HashMap::with_capacity_and_hasher(4, TenantHashBuilder::default());
-        if let Self::Inline(Some((k, v))) = std::mem::replace(self, Self::Inline(None)) {
-            map.insert(k, v);
+    fn first(&self) -> Option<(&TenantKey, &AtomicU64)> {
+        match self {
+            Self::Inline(slot) => slot.as_ref().map(|(k, v)| (k, v)),
+            Self::Many(map) => map.iter().next(),
         }
-        map.insert(key, AtomicU64::new(value));
-        *self = Self::Many(map);
     }
 
-    #[inline]
-    fn upsert_locked(
-        &mut self,
-        key: &TenantKey,
-        val: u64,
-        on_hit: impl FnOnce(&AtomicU64),
-    ) -> bool {
+    fn upsert_locked(&mut self, key: &TenantKey, val: u64, f: impl FnOnce(&AtomicU64)) -> bool {
+        if let Some(v) = self.get(key) {
+            f(v);
+            return false;
+        }
+        let entry = (key.clone(), AtomicU64::new(val));
         match self {
-            Self::Inline(slot @ None) => {
-                *slot = Some((TenantKey::clone(key), AtomicU64::new(val)));
+            Self::Inline(slot @ None) => *slot = Some(entry),
+            Self::Inline(slot) => {
+                let mut map = HashMap::with_capacity_and_hasher(4, TenantHashBuilder::default());
+                map.extend(slot.take().into_iter().chain([entry]));
+                *self = Self::Many(map);
             }
-            Self::Inline(Some((k, v))) if k == key => {
-                on_hit(v);
-                return false;
-            }
-            Self::Inline(_) => self.promote(TenantKey::clone(key), val),
-            Self::Many(map) => match map.entry(TenantKey::clone(key)) {
-                HashEntry::Occupied(e) => {
-                    on_hit(e.get());
-                    return false;
-                }
-                HashEntry::Vacant(e) => {
-                    e.insert(AtomicU64::new(val));
-                }
-            },
+            Self::Many(map) => _ = map.insert(entry.0, entry.1),
         }
         true
-    }
-}
-
-pub(super) struct Stamp<'a> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "keeps the read lock held until dropped")
-    )]
-    guard: RwLockReadGuard<'a, TenantEntries>,
-    value: u64,
-}
-
-impl Stamp<'_> {
-    #[cfg(test)]
-    pub(super) fn contains_key<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
-    where
-        TenantKey: Borrow<Q>,
-    {
-        self.guard.get(key).is_some()
-    }
-}
-
-impl Deref for Stamp<'_> {
-    type Target = u64;
-
-    #[inline]
-    fn deref(&self) -> &u64 {
-        &self.value
     }
 }
 
 pub(super) struct TenantEntry(TenantKey, u64);
 
 impl TenantEntry {
-    #[inline]
     pub(super) fn key(&self) -> &TenantKey {
         &self.0
     }
 
-    #[inline]
     pub(super) fn value(&self) -> &u64 {
         &self.1
     }
@@ -260,7 +217,16 @@ impl Iterator for TenantsIter {
             Self::Many(it) => it.next(),
         }
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Inline(it) => it.size_hint(),
+            Self::Many(it) => it.size_hint(),
+        }
+    }
 }
+
+impl ExactSizeIterator for TenantsIter {}
 
 impl IntoIterator for &NodeTenants {
     type Item = TenantEntry;
@@ -271,7 +237,7 @@ impl IntoIterator for &NodeTenants {
     }
 }
 
-type EntriesWrite<'a> = RwLockWriteGuard<'a, TenantEntries>;
+use TenantEntries::{Inline, Many};
 
 /// Per-node tenant stamp map with inline single-tenant storage and shared-lock atomic stamps.
 #[repr(align(64))]
@@ -279,28 +245,21 @@ pub(super) struct NodeTenants(RwLock<TenantEntries>);
 
 impl Clone for NodeTenants {
     fn clone(&self) -> Self {
-        let copy = |(k, v): (&TenantKey, &AtomicU64)| {
-            (
-                TenantKey::clone(k),
-                AtomicU64::new(v.load(Ordering::Relaxed)),
-            )
-        };
+        let load = |v: &AtomicU64| AtomicU64::new(v.load(Ordering::Relaxed));
         Self(RwLock::new(match &*self.0.read() {
-            TenantEntries::Inline(slot) => {
-                TenantEntries::Inline(slot.as_ref().map(|(k, v)| copy((k, v))))
-            }
-            TenantEntries::Many(map) => TenantEntries::Many(map.iter().map(copy).collect()),
+            Inline(s) => Inline(s.as_ref().map(|(k, v)| (k.clone(), load(v)))),
+            Many(m) => Many(m.iter().map(|(k, v)| (k.clone(), load(v))).collect()),
         }))
     }
 }
 
 impl NodeTenants {
     pub(super) fn new() -> Self {
-        Self(RwLock::new(TenantEntries::Inline(None)))
+        Self(RwLock::new(Inline(None)))
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        matches!(*self.0.read(), TenantEntries::Inline(None))
+        matches!(*self.0.read(), Inline(None))
     }
 
     #[inline]
@@ -312,58 +271,46 @@ impl NodeTenants {
     }
 
     #[inline]
-    pub(super) fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<Stamp<'_>>
+    pub(super) fn get<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<u64>
     where
         TenantKey: Borrow<Q>,
     {
-        let guard = self.0.read();
-        let value = guard.get(key)?.load(Ordering::Relaxed);
-        Some(Stamp { guard, value })
+        Some(self.0.read().get(key)?.load(Ordering::Relaxed))
     }
 
     #[inline]
-    pub(super) fn touch_existing<Q: Hash + Eq + ?Sized>(&self, key: &Q, ts: u64) -> bool
-    where
-        TenantKey: Borrow<Q>,
-    {
-        let guard = self.0.read();
-        let Some(slot) = guard.get(key) else {
-            return false;
-        };
-        slot.fetch_max(ts, Ordering::Relaxed);
-        true
+    pub(super) fn touch_existing(&self, key: &TenantKey, ts: u64) -> bool {
+        if let Some(v) = self.0.read().get(key) {
+            v.fetch_max(ts, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
-    pub(super) fn insert(&self, key: TenantKey, value: u64) -> Option<u64> {
+    pub(super) fn insert(&self, key: TenantKey, val: u64) -> Option<u64> {
         let mut prev = None;
-        self.upsert(&key, value, |v| {
-            let old = v.load(Ordering::Relaxed);
-            if old != value {
-                v.store(value, Ordering::Relaxed);
-            }
-            prev = Some(old);
-        });
+        self.upsert(&key, val, |v| prev = Some(v.swap(val, Ordering::Relaxed)));
         prev
     }
 
     #[inline]
-    pub(super) fn upsert(
-        &self,
-        key: &TenantKey,
-        val: u64,
-        on_hit: impl FnOnce(&AtomicU64),
-    ) -> bool {
+    pub(super) fn upsert_max(&self, key: &TenantKey, ts: u64) -> bool {
+        self.upsert(key, ts, |v| _ = v.fetch_max(ts, Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(super) fn upsert(&self, key: &TenantKey, val: u64, f: impl FnOnce(&AtomicU64)) -> bool {
         if let Some(slot) = self.0.read().get(key) {
-            on_hit(slot);
+            f(slot);
             return false;
         }
-        self.upsert_slow(key, val, on_hit)
+        self.upsert_slow(key, val, f)
     }
 
     #[cold]
     #[inline(never)]
-    fn upsert_slow(&self, key: &TenantKey, val: u64, on_hit: impl FnOnce(&AtomicU64)) -> bool {
-        self.0.write().upsert_locked(key, val, on_hit)
+    fn upsert_slow(&self, key: &TenantKey, val: u64, f: impl FnOnce(&AtomicU64)) -> bool {
+        self.0.write().upsert_locked(key, val, f)
     }
 
     pub(super) fn remove<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<(TenantKey, u64)>
@@ -383,78 +330,76 @@ impl NodeTenants {
     {
         let mut guard = self.0.write();
         let (k, v) = match &mut *guard {
-            TenantEntries::Inline(slot) => {
-                slot.take_if(|(k, v)| Borrow::<Q>::borrow(&*k) == key && pred(k, v.get_mut()))?
-            }
-            TenantEntries::Many(map) => {
-                if !map
-                    .get_key_value(key)
-                    .is_some_and(|(k, v)| pred(k, &v.load(Ordering::Relaxed)))
-                {
-                    return None;
-                }
-                let entry = map.remove_entry(key)?;
+            Inline(s) => s.take_if(|(k, v)| (*k).borrow() == key && pred(k, v.get_mut()))?,
+            Many(map) => {
+                let (k, v) = map.get_key_value(key)?;
+                let e = pred(k, &v.load(Ordering::Relaxed)).then(|| map.remove_entry(key))??;
                 if map.is_empty() {
-                    *guard = TenantEntries::Inline(None);
+                    *guard = Inline(None);
                 }
-                entry
+                e
             }
         };
         Some((k, v.into_inner()))
     }
 
     pub(super) fn clear(&self) {
-        *self.0.write() = TenantEntries::Inline(None);
+        *self.0.write() = Inline(None);
     }
 
     #[inline]
     pub(super) fn matched_tenants(&self) -> Vec<TenantId> {
         match &*self.0.read() {
-            TenantEntries::Inline(None) => Vec::new(),
-            TenantEntries::Inline(Some((k, _))) => vec![Arc::clone(k)],
-            TenantEntries::Many(map) => map
-                .keys()
-                .take(MATCHED_TENANTS_CAP)
-                .map(|k| Arc::clone(k))
-                .collect(),
+            Inline(None) => Vec::new(),
+            Inline(Some((k, _))) => vec![Arc::clone(k)],
+            Many(m) => {
+                let ks = m.keys().take(MATCHED_TENANTS_CAP);
+                ks.map(|k| Arc::clone(k)).collect()
+            }
         }
+    }
+
+    pub(super) fn first_key(&self) -> Option<TenantKey> {
+        self.0.read().first().map(|(k, _)| k.clone())
     }
 
     pub(super) fn touch_first(&self, ts: u64) -> Option<TenantKey> {
         let guard = self.0.read();
-        let (k, v) = match &*guard {
-            TenantEntries::Inline(slot) => slot.as_ref().map(|(k, v)| (k, v))?,
-            TenantEntries::Many(map) => map.iter().next()?,
-        };
+        let (k, v) = guard.first()?;
         v.fetch_max(ts, Ordering::Relaxed);
-        Some(TenantKey::clone(k))
+        Some(k.clone())
     }
 
     pub(super) fn iter(&self) -> TenantsIter {
-        let snap = |(k, v): (&TenantKey, &AtomicU64)| {
-            TenantEntry(TenantKey::clone(k), v.load(Ordering::Relaxed))
-        };
+        let f =
+            |(k, v): (&TenantKey, &AtomicU64)| TenantEntry(k.clone(), v.load(Ordering::Relaxed));
         match &*self.0.read() {
-            TenantEntries::Inline(slot) => {
-                TenantsIter::Inline(slot.as_ref().map(|(k, v)| snap((k, v))).into_iter())
-            }
-            TenantEntries::Many(map) => {
-                TenantsIter::Many(map.iter().map(snap).collect::<Vec<_>>().into_iter())
-            }
+            Inline(s) => TenantsIter::Inline(s.as_ref().map(|(k, v)| f((k, v))).into_iter()),
+            Many(m) => TenantsIter::Many(m.iter().map(f).collect::<Vec<_>>().into_iter()),
         }
     }
 
-    pub(super) fn ensure_zero_guard(&self, tenant: &TenantKey) -> EntriesWrite<'_> {
+    pub(super) fn ensure_zero_guard(&self, key: &TenantKey) -> RwLockReadGuard<'_, TenantEntries> {
+        let read = self.0.read();
+        if read.get(key).is_some() {
+            return read;
+        }
+        drop(read);
         let mut write = self.0.write();
-        if write.upsert_locked(tenant, 0, |_| {}) {
+        if write.upsert_locked(key, 0, |_| {}) {
             #[cfg(test)]
             TENANT_ROW_WRITES.with(|writes| writes.set(writes.get() + 1));
         }
-        write
+        RwLockWriteGuard::downgrade(write)
     }
 
     #[cfg(test)]
-    pub(super) fn write_lock(&self) -> EntriesWrite<'_> {
+    pub(super) fn read_lock(&self) -> RwLockReadGuard<'_, TenantEntries> {
+        self.0.read()
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_lock(&self) -> RwLockWriteGuard<'_, TenantEntries> {
         self.0.write()
     }
 
@@ -696,7 +641,7 @@ thread_local! {
 
 /// Ensures `tenant` has rows in `root_map` and `counts`, gated by `root_tenants`.
 /// The cold path holds `counts` then `root_map` guards while setting the bit; removals clear the
-/// bit under each map's shard write lock so a set bit cannot outlive a removed row.
+/// bit under `counts`'s shard write lock or `root_map`'s node write lock so no bit outlives its row.
 #[inline]
 pub(super) fn ensure_root_rows(
     root_tenants: &TenantBitset,

@@ -431,6 +431,18 @@ fn a_token_tree_fused_hit_allocates_no_map_shard_guards() {
         single <= 2 && capped <= 2,
         "token fused hit asked the heap ({single}, {capped}) times, expected <= 2"
     );
+
+    let cached_root = tree.match_prefix_with_counts(&[]).tenant;
+    tree.remove_tenant_all(&cached_root);
+    let stale_root = counted(|| {
+        let res = tree.match_prefix_with_counts(&[]);
+        assert_ne!(res.tenant, cached_root);
+    })
+    .0;
+    assert_eq!(
+        stale_root, 0,
+        "token stale cached root owner asked the heap {stale_root} times, expected 0"
+    );
 }
 
 #[test]
@@ -459,5 +471,25 @@ fn a_string_tree_fused_hit_allocates_no_map_shard_guards() {
     assert!(
         single <= 3 && capped <= 3,
         "string fused hit asked the heap ({single}, {capped}) times, expected <= 3"
+    );
+
+    let cached = tree.match_prefix_with_counts(shared).tenant;
+    tree.remove_tenant_all(&cached);
+    let stale_hit = counted(|| {
+        let res = tree.match_prefix_with_counts(shared);
+        assert_ne!(res.tenant, cached);
+        assert_eq!(res.matched_tenants.len(), MATCHED_TENANTS_CAP);
+    })
+    .0;
+    let cached_root = tree.match_prefix_with_counts("").tenant;
+    tree.remove_tenant_all(&cached_root);
+    let stale_root = counted(|| {
+        let res = tree.match_prefix_with_counts("");
+        assert_ne!(res.tenant, cached_root);
+    })
+    .0;
+    assert!(
+        stale_hit <= 1 && stale_root == 0,
+        "string stale cached owner asked the heap ({stale_hit}, {stale_root}) times, expected (<= 1, 0)"
     );
 }

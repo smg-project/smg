@@ -852,8 +852,7 @@ impl Tree {
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
         let epoch = get_epoch();
-        prev.tenant_last_access_time
-            .insert(TenantKey::clone(&tenant_id), epoch);
+        prev.tenant_last_access_time.upsert_max(&tenant_id, epoch);
         self.record(&prev, naming);
     }
 
@@ -928,9 +927,7 @@ impl Tree {
         drop(cached);
         let t = node
             .tenant_last_access_time
-            .iter()
-            .next()
-            .map(|kv| TenantKey::clone(kv.key()))
+            .first_key()
             .unwrap_or_else(|| intern_tenant("empty"));
         (t, true)
     }
@@ -1102,8 +1099,7 @@ impl Tree {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), epoch);
+            leaf.tenant_last_access_time.upsert_max(&tenant_id, epoch);
             self.record_hash(leaf, path_hash);
         } else {
             let resume = current.map(|i| {
@@ -1269,7 +1265,7 @@ impl Tree {
             for tenant in Tree::leaf_of(&curr) {
                 if let Some(timestamp) = curr.tenant_last_access_time.get(tenant.as_ref()) {
                     pq.push(Reverse(EvictionEntry {
-                        timestamp: *timestamp,
+                        timestamp,
                         tenant: Arc::clone(&tenant),
                         node: Arc::clone(&curr),
                     }));
@@ -1322,7 +1318,7 @@ impl Tree {
                         if let Some(timestamp) = parent.tenant_last_access_time.get(tenant.as_ref())
                         {
                             pq.push(Reverse(EvictionEntry {
-                                timestamp: *timestamp,
+                                timestamp,
                                 tenant: Arc::clone(&tenant),
                                 node: Arc::clone(parent),
                             }));
@@ -1456,8 +1452,7 @@ impl Tree {
                 let Some(ts) = child.tenant_last_access_time.get(tenant_id) else {
                     continue;
                 };
-                result.push((Arc::clone(child), *ts));
-                drop(ts);
+                result.push((Arc::clone(child), ts));
                 stack.push(Arc::clone(child));
             }
         }
@@ -1524,7 +1519,7 @@ impl Tree {
         while let Some(node) = stack.pop() {
             if !Arc::ptr_eq(&node, &self.root) {
                 if let Some(ts) = node.tenant_last_access_time.get(tenant_id) {
-                    result.push((Arc::clone(&node), *ts));
+                    result.push((Arc::clone(&node), ts));
                 }
             }
             let start = stack.len();
@@ -2190,6 +2185,30 @@ fn collect_sorted_children(node: &NodeRef) -> Vec<NodeRef> {
     children.into_iter().map(|(_, n)| n).collect()
 }
 
+const MAX_IMPORTED_EPOCH: u64 = 1 << 62;
+
+fn sync_restored_epochs(nodes: &[SnapshotNode], root: &NodeRef) {
+    let epochs = nodes.iter().flat_map(|n| &n.tenants);
+    let max_epoch = epochs.clone().map(|&(_, e)| e).max().unwrap_or(0);
+    if max_epoch < MAX_IMPORTED_EPOCH {
+        EPOCH_COUNTER.fetch_max(max_epoch + 1, Ordering::Relaxed);
+        return;
+    }
+    let mut ranks: Vec<u64> = epochs.map(|&(_, e)| e).collect();
+    ranks.sort_unstable();
+    ranks.dedup();
+    let base = EPOCH_COUNTER.fetch_add(ranks.len() as u64, Ordering::Relaxed);
+    let mut stack = vec![Arc::clone(root)];
+    while let Some(node) = stack.pop() {
+        let m = &node.tenant_last_access_time;
+        for e in m {
+            let rank = ranks.binary_search(e.value()).unwrap_or(0) as u64;
+            m.insert(e.key().clone(), base + rank);
+        }
+        stack.extend(node.children.iter().map(|c| Arc::clone(c.value())));
+    }
+}
+
 impl Tree {
     /// The snapshot must be in pre-order (parent before children) with `child_count` giving the
     /// structure.
@@ -2245,6 +2264,7 @@ impl Tree {
             }
         }
 
+        sync_restored_epochs(nodes, &tree.root);
         tree
     }
 
@@ -2624,22 +2644,10 @@ impl Tree {
         remote_tenants: &TenantHashMap<u64>,
         edge_chars: impl Fn() -> usize,
     ) {
+        let map = &node.tenant_last_access_time;
         for (tenant_id, &remote_epoch) in remote_tenants {
-            let is_new = !node.tenant_last_access_time.contains_key(tenant_id);
-
-            let should_update = node
-                .tenant_last_access_time
-                .get(tenant_id)
-                .map(|local_epoch| remote_epoch > *local_epoch)
-                .unwrap_or(true);
-
-            if should_update {
-                node.tenant_last_access_time
-                    .insert(TenantKey::clone(tenant_id), remote_epoch);
-
-                if is_new {
-                    self.add_tenant_chars(tenant_id, edge_chars() + self.weight_of(node));
-                }
+            if map.upsert_max(tenant_id, remote_epoch) {
+                self.add_tenant_chars(tenant_id, edge_chars() + self.weight_of(node));
             }
         }
     }

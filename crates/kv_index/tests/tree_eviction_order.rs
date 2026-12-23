@@ -1665,3 +1665,65 @@ fn string_tree_radix_tree_reset_clears_all_entries_and_tenant_sizes() {
         5 + STRING_NODE_WEIGHT
     );
 }
+
+#[test]
+fn string_tree_match_prefix_with_counts_samples_every_eighth_epoch() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let tree = Tree::new();
+    tree.insert_text("stamp-rate-probe", "rate-tenant");
+    let ts_of = || {
+        tree.iter_entries()
+            .find(|(path, _)| path == "stamp-rate-probe")
+            .and_then(|(_, tenants)| {
+                tenants
+                    .into_iter()
+                    .find(|(t, _)| t.as_ref() == "rate-tenant")
+            })
+            .expect("rate-tenant entry")
+            .1
+    };
+    let mut prev = ts_of();
+    let mut refreshed = 0usize;
+    for _ in 0..(8 * STRING_MATCH_SAMPLE_PERIOD) {
+        let _ = tree.match_prefix_with_counts("stamp-rate-probe");
+        let now = ts_of();
+        if now != prev {
+            refreshed += 1;
+            prev = now;
+        }
+    }
+    assert_eq!(refreshed, 8);
+}
+
+#[test]
+fn string_tree_from_snapshot_lookups_update_lru_order_past_imported_and_max_epochs() {
+    let _guard = lock_unpoisoned(&STRING_EPOCH_LOCK);
+    let probe = Tree::new();
+    probe.insert_text("probe", "t1");
+    let cur = probe
+        .iter_entries()
+        .find(|(p, _)| p == "probe")
+        .expect("probe")
+        .1[0]
+        .1;
+
+    for (a_epoch, b_epoch) in [(cur + 100, cur + 99), (u64::MAX, u64::MAX - 1)] {
+        let snapshot = TreeSnapshot {
+            nodes: vec![
+                snap_node("", &[("t1", 1)], 2),
+                snap_node("alpha", &[("t1", a_epoch)], 0),
+                snap_node("bravo", &[("t1", b_epoch)], 0),
+            ],
+        };
+        let tree = Tree::from_snapshot(&snapshot);
+        assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "alpha");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+
+        let one_leaf = 5 + STRING_NODE_WEIGHT;
+        assert_eq!(tree.total_char_size(), 2 * one_leaf);
+        tree.evict_tenant_by_size(one_leaf);
+
+        assert_eq!(tree.prefix_match_tenant("alpha", "t1"), "");
+        assert_eq!(tree.prefix_match_tenant("bravo", "t1"), "bravo");
+    }
+}

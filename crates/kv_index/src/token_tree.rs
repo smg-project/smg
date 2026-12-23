@@ -924,11 +924,7 @@ impl Node {
         }
         drop(guard);
 
-        let tenant = self
-            .tenant_last_access_time
-            .iter()
-            .next()
-            .map(|entry| TenantKey::clone(entry.key()))?;
+        let tenant = self.tenant_last_access_time.first_key()?;
         if let Some(mut guard) = self.last_tenant.try_write() {
             *guard = Some(TenantKey::clone(&tenant));
         }
@@ -962,9 +958,7 @@ impl Node {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
         }
 
-        let newly_attached = self.tenant_last_access_time.upsert(tenant, ts, |v| {
-            v.fetch_max(ts, Ordering::Relaxed);
-        });
+        let newly_attached = self.tenant_last_access_time.upsert_max(tenant, ts);
 
         if ts & 0xF == 0 {
             if let Some(mut guard) = self.last_tenant.try_write() {
@@ -975,8 +969,8 @@ impl Node {
         newly_attached
     }
 
-    /// A returned tenant is always one this call stamped, picked and stamped under the same shard
-    /// guard; `None` when no tenant owns the node, and a match never re-attaches an evicted tenant.
+    /// A returned tenant is always one this call stamped, picked and stamped under the same
+    /// `NodeTenants` read guard; `None` when unowned, and a match never re-attaches an evicted tenant.
     fn touch_any_tenant(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
         let cached = self.last_tenant.read().clone();
         let mut missed = false;
@@ -1075,9 +1069,7 @@ fn replay_owned_step<'a>(
         let Some(existing) = node.tenant_last_access_time.get(tenant_id) else {
             return ReplayOwned::Missing;
         };
-        let stale = *existing < ts;
-        drop(existing);
-        if stale {
+        if existing < ts {
             return replay_serialized_owned_step(node, expected_parent(), tenant_id, ts, false);
         }
         ReplayOwned::Owned
@@ -2363,10 +2355,7 @@ impl TokenTree {
             if any_child_has_tenant || Arc::ptr_eq(&node, &self.root) {
                 continue;
             }
-            let stamp = node
-                .tenant_last_access_time
-                .get(tenant_id.as_ref())
-                .map(|ts| *ts);
+            let stamp = node.tenant_last_access_time.get(tenant_id.as_ref());
             if let Some(ts) = stamp {
                 result.push((node, ts));
             }
@@ -2736,7 +2725,7 @@ impl TokenTree {
                 LeafCheck::UnownedOrDetached
             };
         }
-        match node.tenant_last_access_time.get(tenant).map(|ts| *ts) {
+        match node.tenant_last_access_time.get(tenant) {
             Some(ts) => LeafCheck::Eligible(ts),
             None => LeafCheck::UnownedOrDetached,
         }
@@ -2776,7 +2765,7 @@ impl TokenTree {
         if !allow_remove(cur_count) {
             return None;
         }
-        // Eviction skips `self.root`, but keep its bit cleared under the shard lock if passed.
+        // Eviction skips `self.root`, but keep its bit cleared under the node write lock if passed.
         let removed = if Arc::ptr_eq(node, &self.root) {
             node.tenant_last_access_time
                 .remove_if(tenant_id, |key, _| {
@@ -2820,7 +2809,7 @@ impl TokenTree {
         if !self.is_tenant_leaf(node, tenant_id) {
             return None;
         }
-        let ts = *node.tenant_last_access_time.get(tenant_id.as_ref())?;
+        let ts = node.tenant_last_access_time.get(tenant_id.as_ref())?;
         Some((Arc::clone(node), ts))
     }
 
@@ -3475,7 +3464,7 @@ impl TokenTree {
                 {
                     continue;
                 }
-                if let Some(parent_ts) = parent.tenant_last_access_time.get(&tenant).map(|ts| *ts) {
+                if let Some(parent_ts) = parent.tenant_last_access_time.get(&tenant) {
                     promoted.insert(key);
                     let priority = self.compute_eviction_priority(&parent, parent_ts);
                     leaf_data.push(Some((parent, tenant)));

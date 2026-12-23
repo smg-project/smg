@@ -3,9 +3,10 @@ use std::{
     hash::BuildHasher,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        mpsc, Arc, Barrier,
     },
     thread,
+    time::Duration,
 };
 
 use rustc_hash::FxBuildHasher;
@@ -463,7 +464,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     ensure_root_rows(&bitset, &root_map, &counts, &key);
     assert_eq!(written() - before, 2);
     assert!(bitset.contains(key.slot()));
-    assert_eq!(root_map.get(&key).map(|v| *v), Some(0));
+    assert_eq!(root_map.get(&key), Some(0));
     assert_eq!(counts.get(&key).map(|v| *v), Some(0));
 
     ensure_root_rows(&bitset, &root_map, &counts, &key);
@@ -475,7 +476,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     ensure_root_rows(&bitset, &root_map, &counts, &preset_counts);
     assert_eq!(written() - before_preset, 1);
     assert_eq!(counts.get(&preset_counts).map(|v| *v), Some(42));
-    assert_eq!(root_map.get(&preset_counts).map(|v| *v), Some(0));
+    assert_eq!(root_map.get(&preset_counts), Some(0));
     assert!(bitset.contains(preset_counts.slot()));
 
     let preset_root = intern_tenant("http://ensure-root-preset-root:8000");
@@ -483,7 +484,7 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     let before_root = written();
     ensure_root_rows(&bitset, &root_map, &counts, &preset_root);
     assert_eq!(written() - before_root, 1);
-    assert_eq!(root_map.get(&preset_root).map(|v| *v), Some(99));
+    assert_eq!(root_map.get(&preset_root), Some(99));
     assert_eq!(counts.get(&preset_root).map(|v| *v), Some(0));
     assert!(bitset.contains(preset_root.slot()));
 
@@ -503,38 +504,59 @@ fn ensure_root_rows_populates_once_and_respects_bitset() {
     let inline_guard = inline_map.ensure_zero_guard(&t1);
     drop(inline_guard);
     assert_eq!(written() - before_inline, 0);
-    assert_eq!(*inline_map.get(&t1).expect("t1"), 7);
+    assert_eq!(inline_map.get(&t1), Some(7));
 
     assert!(!inline_map.write_lock().upsert_locked(&t1, 0, |v| {
         v.store(19, Ordering::Relaxed);
     }));
-    assert_eq!(*inline_map.get(&t1).expect("t1 updated"), 19);
+    assert_eq!(inline_map.get(&t1), Some(19));
     assert!(inline_map.write_lock().upsert_locked(&t2, 23, |_| {}));
     assert!(!inline_map.write_lock().upsert_locked(&t2, 0, |v| {
         v.store(29, Ordering::Relaxed);
     }));
-    assert_eq!(*inline_map.get(&t2).expect("t2 updated"), 29);
+    assert_eq!(inline_map.get(&t2), Some(29));
 
-    let holder_ready = std::sync::Barrier::new(2);
-    let release_holder = std::sync::Barrier::new(2);
-    thread::scope(|scope| {
-        let reader = scope.spawn(|| {
-            let _read = inline_map.0.read();
-            holder_ready.wait();
-            release_holder.wait();
+    let (done_tx, done_rx) = mpsc::channel();
+    let read_guard = inline_map.read_lock();
+    let (worker_result, recv_result) = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            assert!(inline_map.touch_existing(&t1, 31));
+            assert_eq!(inline_map.get(&t1), Some(31));
+            assert_eq!(inline_map.insert(t2.clone(), 37), Some(29));
+            assert_eq!(inline_map.get(&t2), Some(37));
+            assert!(!inline_map.upsert_max(&t1, 41));
+            assert_eq!(inline_map.get(&t1), Some(41));
+            assert!(!inline_map.upsert_max(&t1, 10));
+            assert_eq!(inline_map.get(&t1), Some(41));
+            assert!(inline_map.first_key().is_some());
+            let touched = inline_map.touch_first(53).expect("touch_first");
+            assert_eq!(inline_map.get(&touched), Some(53));
+            let _existing_zero = inline_map.ensure_zero_guard(&t1);
+            let _ = done_tx.send(());
         });
-        holder_ready.wait();
-        assert!(inline_map.touch_existing(&t1, 31));
-        assert_eq!(*inline_map.get(&t1).expect("t1 touched"), 31);
-        assert_eq!(inline_map.insert(t2.clone(), 37), Some(29));
-        assert_eq!(*inline_map.get(&t2).expect("t2 inserted"), 37);
-        assert!(!inline_map.upsert(&t1, 41, |v| {
-            v.fetch_max(41, Ordering::Relaxed);
-        }));
-        assert_eq!(*inline_map.get(&t1).expect("t1 upserted"), 41);
-        let touched = inline_map.touch_first(53).expect("touch_first");
-        assert_eq!(*inline_map.get(&touched).expect("first touched"), 53);
-        release_holder.wait();
-        reader.join().unwrap();
+        let recv_result = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(read_guard);
+        (worker.join(), recv_result)
     });
+    worker_result.expect("shared-lock updates panicked");
+    recv_result.expect("shared-lock updates blocked on a held read guard");
+
+    for _ in 0..64 {
+        assert!(inline_map.insert(t1.clone(), 5).is_some());
+        let start = Barrier::new(2);
+        let (old_a, old_b) = thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                start.wait();
+                inline_map.insert(t1.clone(), 10).expect("a replaced")
+            });
+            let b = scope.spawn(|| {
+                start.wait();
+                inline_map.insert(t1.clone(), 12).expect("b replaced")
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let mut seen = [old_a, old_b, inline_map.get(&t1).expect("final")];
+        seen.sort_unstable();
+        assert_eq!(seen, [5, 10, 12]);
+    }
 }
