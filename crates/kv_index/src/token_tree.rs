@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::{BuildHasherDefault, Hash, Hasher},
     sync::{
-        atomic::{fence, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Weak,
     },
 };
@@ -804,15 +804,8 @@ fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
 }
 
-struct SpanSnapshot {
-    base: usize,
-    parent_ptr: usize,
-}
-
 struct Node {
     buf: Arc<[TokenId]>,
-    /// Seqlock guarding `(base, parent_ptr)`: odd while a split writes.
-    version: AtomicU32,
     base: AtomicU32,
     end: u32,
     /// Serializes `split_child` against removals, `walk_edges`, and serialized replay.
@@ -865,7 +858,6 @@ impl Node {
         let span = TokenSpan::from_slice(tokens.as_ref());
         Self {
             buf: span.buf,
-            version: AtomicU32::new(0),
             base: AtomicU32::new(0),
             end: span.len,
             write_lock: ParkingLotMutex::new(()),
@@ -886,7 +878,6 @@ impl Node {
     fn new_root() -> Self {
         Self {
             buf: TokenSpan::empty().buf,
-            version: AtomicU32::new(0),
             base: AtomicU32::new(0),
             end: 0,
             write_lock: ParkingLotMutex::new(()),
@@ -910,60 +901,14 @@ impl Node {
         }
     }
 
-    #[inline(always)]
-    fn try_snapshot_span(&self) -> Option<SpanSnapshot> {
-        let v = self.version.load(Ordering::Acquire);
-        let base = self.base.load(Ordering::Relaxed);
-        let parent_ptr = self.parent_ptr.load(Ordering::Relaxed);
-        fence(Ordering::Acquire);
-        let version = v & !1;
-        if self.version.load(Ordering::Relaxed) == version {
-            Some(SpanSnapshot {
-                base: base as usize,
-                parent_ptr,
-            })
-        } else {
-            None
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn snapshot_span_slow(&self) -> SpanSnapshot {
-        loop {
-            for _ in 0..64u32 {
-                #[cfg(test)]
-                tests::on_snapshot_retry_hook();
-                std::hint::spin_loop();
-                if let Some(span) = self.try_snapshot_span() {
-                    return span;
-                }
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    #[inline(always)]
-    fn snapshot_span(&self) -> SpanSnapshot {
-        match self.try_snapshot_span() {
-            Some(span) => span,
-            None => self.snapshot_span_slow(),
-        }
-    }
-
     #[inline]
     fn token_len(&self) -> usize {
         (self.end - self.base.load(Ordering::Acquire)) as usize
     }
 
     #[inline]
-    fn slice(&self, base: usize) -> &[TokenId] {
-        &self.buf[base..self.end as usize]
-    }
-
-    #[inline]
     fn slice_acquired(&self) -> &[TokenId] {
-        self.slice(self.base.load(Ordering::Acquire) as usize)
+        &self.buf[self.base.load(Ordering::Acquire) as usize..self.end as usize]
     }
 
     fn token_span_at(&self, base: u32) -> TokenSpan {
@@ -1071,6 +1016,8 @@ impl Node {
     /// A returned tenant is always one this call stamped, picked and stamped under the same shard
     /// guard; `None` when no tenant owns the node, and a match never re-attaches an evicted tenant.
     fn touch_any_tenant(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
+        #[cfg(test)]
+        tests::on_touch_any_tenant_hook();
         let cached = self.last_tenant.read().clone();
         let mut missed = false;
         let tenant = cached
@@ -1118,15 +1065,10 @@ pub struct TokenTree {
     root_tenants: TenantBitset,
 }
 
-#[inline]
-fn is_parent_ptr(ptr: usize, parent: &NodeRef) -> bool {
-    ptr == Arc::as_ptr(parent) as usize
-}
-
 /// Rejects a child reached through a stale edge; a split re-parents it under `write_lock`.
 #[inline]
 fn node_parent_is(node: &NodeRef, parent: &NodeRef) -> bool {
-    is_parent_ptr(node.parent_ptr.load(Ordering::Acquire), parent)
+    node.parent_ptr.load(Ordering::Acquire) == Arc::as_ptr(parent) as usize
 }
 
 struct ReplayStep {
@@ -1684,7 +1626,7 @@ impl TokenTree {
         (tokens_added, ends_at)
     }
 
-    /// Advances `child.base` and re-parents it under `write_lock` and one seqlock version pair.
+    /// Advances `child.base` and re-parents it under `write_lock`.
     fn split_child(
         current: &NodeRef,
         child: &NodeRef,
@@ -1712,7 +1654,6 @@ impl TokenTree {
 
         let intermediate_node = ExtendGuard::locked_private(Arc::new(Node {
             buf,
-            version: AtomicU32::new(0),
             base: AtomicU32::new(base),
             end,
             write_lock: ParkingLotMutex::new(()),
@@ -1734,11 +1675,8 @@ impl TokenTree {
         intermediate_node
             .children
             .insert(suffix_page_key, Arc::clone(child));
-        child.version.fetch_add(1, Ordering::Relaxed);
-        fence(Ordering::Release);
         child.base.store(suffix_base, Ordering::Release);
         child.set_parent(&intermediate_node, suffix_page_key);
-        child.version.fetch_add(1, Ordering::Release);
 
         intermediate_node
     }
@@ -1750,6 +1688,8 @@ impl TokenTree {
         ts: u64,
         track_lfu: bool,
     ) -> Option<(TenantKey, Vec<TenantId>)> {
+        #[cfg(test)]
+        tests::on_touch_partial_hit_hook();
         let _leaf = ExtendRef::lock(child);
         let tenant = child.touch_any_tenant(ts, track_lfu)?;
         Some((tenant, child.matched_tenants()))
@@ -3816,33 +3756,17 @@ impl Iterator for EntriesIter {
                 continue;
             }
 
-            let snap = child.snapshot_span();
-            let parent_matches = is_parent_ptr(snap.parent_ptr, &frame_node);
             let page_key = *child.page_key.read();
-            if parent_matches {
-                self.path.extend_from_slice(child.slice(snap.base));
-            }
-
-            let live = match (parent_matches, page_key) {
-                (true, Some(pk))
-                    if frame_node
-                        .children
-                        .get(&pk)
-                        .is_some_and(|entry| Arc::ptr_eq(entry.value(), &child)) =>
-                {
-                    true
-                }
-                _ => match path_from_root(&root, &child) {
-                    Some(rebuilt) => {
-                        self.path = rebuilt;
-                        true
-                    }
-                    None => false,
-                },
-            };
-            if !live {
-                self.path.truncate(frame_prefix_len);
-                continue;
+            let linked = page_key
+                .and_then(|pk| frame_node.children.get(&pk))
+                .filter(|edge| Arc::ptr_eq(edge.value(), &child))
+                .map(|_edge| self.path.extend_from_slice(child.slice_acquired()))
+                .is_some();
+            if !linked {
+                let Some(rebuilt) = path_from_root(&root, &child) else {
+                    continue;
+                };
+                self.path = rebuilt;
             }
 
             let child_prefix_len = self.path.len();

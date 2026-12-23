@@ -93,7 +93,7 @@ pub(super) fn leased_encode(
         })
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed, None);
+    let answer = wire::decided(id, 1, &decision, None, placed, None, None);
     (decision, encoders_of(answer.encode.as_ref()), filed)
 }
 

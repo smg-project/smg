@@ -13,7 +13,8 @@ mod internal_invariants;
 type TestHook = std::cell::RefCell<Option<Box<dyn FnMut()>>>;
 
 thread_local! {
-    static ON_SNAPSHOT_RETRY_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    static ON_TOUCH_ANY_TENANT_HOOK: TestHook = const { std::cell::RefCell::new(None) };
+    static ON_TOUCH_PARTIAL_HIT_HOOK: TestHook = const { std::cell::RefCell::new(None) };
 }
 
 impl Node {
@@ -46,12 +47,20 @@ fn with_hook<T>(
     f()
 }
 
-pub(super) fn on_snapshot_retry_hook() {
-    run_hook(&ON_SNAPSHOT_RETRY_HOOK);
+pub(super) fn on_touch_any_tenant_hook() {
+    run_hook(&ON_TOUCH_ANY_TENANT_HOOK);
 }
 
-fn with_on_snapshot_retry_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
-    with_hook(&ON_SNAPSHOT_RETRY_HOOK, hook, f)
+fn with_on_touch_any_tenant_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    with_hook(&ON_TOUCH_ANY_TENANT_HOOK, hook, f)
+}
+
+pub(super) fn on_touch_partial_hit_hook() {
+    run_hook(&ON_TOUCH_PARTIAL_HIT_HOOK);
+}
+
+fn with_on_touch_partial_hit_hook<T>(hook: impl FnMut() + 'static, f: impl FnOnce() -> T) -> T {
+    with_hook(&ON_TOUCH_PARTIAL_HIT_HOOK, hook, f)
 }
 
 fn on_threads(tree: &TokenTree, num_threads: usize, body: impl Fn(&TokenTree, usize) + Sync) {
@@ -3282,8 +3291,6 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
                 panic!("root must hold child");
             };
             let _write_guard = child.write_lock.lock();
-            child.version.fetch_add(1, Ordering::Relaxed);
-            fence(Ordering::Release);
             let (tree_ref, full_ref, started_ref, finished_ref) =
                 (&tree, &full, &started, &finished);
             let reader = scope.spawn(move || {
@@ -3307,7 +3314,6 @@ fn node_parent_is_and_stale_parent_ptr_retries_probe() {
             intermediate.children.insert(p2_key, Arc::clone(&child));
             child.base.store(PAGE_SIZE as u32, Ordering::Release);
             child.set_parent(&intermediate, p2_key);
-            child.version.fetch_add(1, Ordering::Release);
             root_entry.insert(Arc::clone(&intermediate));
             drop(_write_guard);
             drop(root_entry);
@@ -9735,7 +9741,6 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
             let prefix_span = TokenSpan::from_slice(&[1]);
             let intermediate = Arc::new(Node {
                 buf: prefix_span.buf,
-                version: AtomicU32::new(0),
                 base: AtomicU32::new(prefix_span.start),
                 end: prefix_span.len,
                 write_lock: ParkingLotMutex::new(()),
@@ -9752,11 +9757,8 @@ fn match_and_insert_lfu_replay_serializes_with_concurrent_split() {
                 path_hash: AtomicU64::new(0),
             });
             intermediate.children.insert(suffix_key, Arc::clone(n12));
-            n12.version.fetch_add(1, Ordering::Relaxed);
-            fence(Ordering::Release);
             n12.base.store(1, Ordering::Release);
             n12.set_parent(&intermediate, suffix_key);
-            n12.version.fetch_add(1, Ordering::Release);
             let newly_attached = intermediate.touch_tenant(&splitter_key, next_timestamp(), true);
             root_entry.insert(intermediate);
             drop(write_guard);
@@ -10114,77 +10116,6 @@ fn match_and_insert_co_owner_replay_keeps_newer_lru_stamp() {
 }
 
 #[test]
-fn seqlock_odd_version_retries_until_split_completes() {
-    struct FinishOnDrop<'a>(&'a Node, bool);
-    impl Drop for FinishOnDrop<'_> {
-        fn drop(&mut self) {
-            if self.1 {
-                self.0.version.fetch_add(1, Ordering::Release);
-            }
-        }
-    }
-    let full = make_tokens(1, 2);
-    let root = Arc::new(Node::new_root());
-    let child = Arc::new(Node::new(&full));
-    let key = page_key_of(&full, PAGE_SIZE);
-    child.set_parent(&root, key);
-    let root_ptr = Arc::as_ptr(&root) as usize;
-    let initial = child.snapshot_span();
-    assert_eq!((initial.base, initial.parent_ptr), (0, root_ptr));
-    assert_eq!(child.version.load(Ordering::Acquire), 0);
-    assert_eq!(child.token_len(), 2 * PAGE_SIZE);
-    assert_eq!(child.tokens_slice(), &full[..]);
-
-    let intermediate = Arc::new(Node::new(&full[..PAGE_SIZE]));
-    let inter_ptr = Arc::as_ptr(&intermediate) as usize;
-    let retries = Arc::new(AtomicUsize::new(0));
-    let finished = AtomicBool::new(false);
-
-    child.version.fetch_add(1, Ordering::Relaxed);
-    fence(Ordering::Release);
-    child.base.store(PAGE_SIZE as u32, Ordering::Release);
-    child.parent_ptr.store(0, Ordering::Release);
-
-    let snap = thread::scope(|scope| {
-        let mut release = FinishOnDrop(&child, true);
-        let retries_reader = Arc::clone(&retries);
-        let (retry_tx, retry_rx) = mpsc::channel();
-        let (child_ref, finished_ref) = (&child, &finished);
-        let reader = scope.spawn(move || {
-            with_on_snapshot_retry_hook(
-                move || {
-                    if retries_reader.fetch_add(1, Ordering::Release) + 1 == 65 {
-                        let _ = retry_tx.send(());
-                    }
-                },
-                || {
-                    let res = child_ref.snapshot_span();
-                    finished_ref.store(true, Ordering::Release);
-                    res
-                },
-            )
-        });
-        assert!(
-            retry_rx.recv().is_ok(),
-            "snapshot reader exited before 65 retries"
-        );
-        assert!(!finished.load(Ordering::Acquire));
-        child.set_parent(&intermediate, page_key_of(&full[PAGE_SIZE..], PAGE_SIZE));
-        child.version.fetch_add(1, Ordering::Release);
-        release.1 = false;
-        reader.join().unwrap()
-    });
-
-    assert!(retries.load(Ordering::Acquire) >= 65);
-    assert_eq!((snap.base, snap.parent_ptr), (PAGE_SIZE, inter_ptr));
-    assert_eq!(child.version.load(Ordering::Acquire), 2);
-    let after = child.snapshot_span();
-    assert_eq!((after.base, after.parent_ptr), (PAGE_SIZE, inter_ptr));
-    assert_eq!(child.token_len(), PAGE_SIZE);
-    assert_eq!(child.tokens_slice(), &full[PAGE_SIZE..]);
-}
-
-#[test]
 fn repeated_splits_advance_base_and_preserve_slices_and_counts() {
     let tree = TokenTree::new();
     let full = make_tokens(1, 4);
@@ -10198,7 +10129,6 @@ fn repeated_splits_advance_base_and_preserve_slices_and_counts() {
             .value(),
     );
     assert_eq!(leaf.token_len(), 4 * PAGE_SIZE);
-    assert_eq!(leaf.version.load(Ordering::Relaxed), 0);
 
     for (pages, name) in [(1usize, "t2"), (2, "t3"), (3, "t4")] {
         tree.insert_tokens(&full[..pages * PAGE_SIZE], name);
@@ -10206,7 +10136,6 @@ fn repeated_splits_advance_base_and_preserve_slices_and_counts() {
 
     assert_eq!(leaf.base.load(Ordering::Acquire), (3 * PAGE_SIZE) as u32);
     assert_eq!(leaf.token_len(), PAGE_SIZE);
-    assert_eq!(leaf.version.load(Ordering::Acquire), 6);
     assert_eq!(leaf.tokens_slice(), &full[3 * PAGE_SIZE..]);
 
     let mut collected_nodes = Vec::new();
@@ -10243,7 +10172,7 @@ fn repeated_splits_advance_base_and_preserve_slices_and_counts() {
 }
 
 #[test]
-fn concurrent_seqlock_reads_beside_splits_and_removals() {
+fn concurrent_reads_beside_splits_and_removals() {
     struct SetOnDrop<'a>(&'a AtomicBool);
     impl Drop for SetOnDrop<'_> {
         fn drop(&mut self) {
@@ -10433,53 +10362,65 @@ fn full_hit_holds_parent_edge_through_timestamp_update() {
             let p1_key = page_key_of(&[1], 1);
             let n12 = Arc::clone(tree.root.children.get(&p1_key).expect("[1,2]").value());
 
-            let matcher_done = AtomicBool::new(false);
-            let split_started = AtomicBool::new(false);
             let split_done = AtomicBool::new(false);
             let res = thread::scope(|scope| {
                 let a_stamp = n12
                     .tenant_last_access_time
                     .get_mut("A")
                     .expect("A owns [1,2]");
-                let (tree_ref, m_done) = (&tree, &matcher_done);
+                let (at_touch_tx, at_touch_rx) = mpsc::channel();
+                let (go_tx, go_rx) = mpsc::channel();
+                let tree_ref = &tree;
                 let matcher = scope.spawn(move || {
-                    let _done = SetOnDrop(m_done);
-                    if fused {
-                        tree_ref.match_and_insert_with(&[1, 2], |_| None)
-                    } else {
-                        tree_ref.match_prefix_with_counts(&[1, 2])
-                    }
+                    with_on_touch_any_tenant_hook(
+                        move || {
+                            let _ = at_touch_tx.send(());
+                            let _ = go_rx.recv_timeout(Duration::from_secs(2));
+                        },
+                        || {
+                            if fused {
+                                tree_ref.match_and_insert_with(&[1, 2], |_| None)
+                            } else {
+                                tree_ref.match_prefix_with_counts(&[1, 2])
+                            }
+                        },
+                    )
                 });
-                while !matches!(tree.root.children.try_get_mut(&p1_key), TryResult::Locked) {
-                    assert!(
-                        !matcher_done.load(Ordering::Acquire),
-                        "policy={policy:?} fused={fused}: matcher exited without holding parent edge"
+                let reached_touch = at_touch_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+                let edge_held = reached_touch
+                    && matches!(tree.root.children.try_get_mut(&p1_key), TryResult::Locked);
+                if !edge_held {
+                    drop(go_tx);
+                    drop(a_stamp);
+                    let _ = matcher.join();
+                    panic!(
+                        "policy={policy:?} fused={fused}: matcher did not hold parent edge at touch_any_tenant (reached_touch={reached_touch})"
                     );
-                    thread::yield_now();
                 }
 
-                let (started_ref, done_ref) = (&split_started, &split_done);
+                let (split_started_tx, split_started_rx) = mpsc::channel();
+                let done_ref = &split_done;
                 let splitter = scope.spawn(move || {
                     let _done = SetOnDrop(done_ref);
-                    started_ref.store(true, Ordering::Release);
+                    let _ = split_started_tx.send(());
                     tree_ref.insert_tokens(&[1], "B");
                 });
-                while !split_started.load(Ordering::Acquire) {
-                    assert!(!split_done.load(Ordering::Acquire));
-                    thread::yield_now();
-                }
+                let split_started = split_started_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .is_ok();
                 for _ in 0..64 {
                     thread::yield_now();
                 }
-                assert!(
-                    !split_done.load(Ordering::Acquire),
-                    "policy={policy:?} fused={fused}: split bypassed matcher's held parent edge"
-                );
-                assert_eq!(n12.token_len(), 2);
-
+                let blocked_split =
+                    split_started && !split_done.load(Ordering::Acquire) && n12.token_len() == 2;
+                let _ = go_tx.send(());
                 drop(a_stamp);
                 let matched = matcher.join().unwrap();
                 splitter.join().unwrap();
+                assert!(
+                    blocked_split,
+                    "policy={policy:?} fused={fused}: split bypassed matcher's held parent edge"
+                );
                 matched
             });
 
@@ -10538,31 +10479,64 @@ fn partial_hit_holds_leaf_guard_across_touch_and_matched_tenants() {
         let n12 = Arc::clone(tree.root.children.get(&p1_key).expect("[1,2]").value());
 
         let done = AtomicBool::new(false);
+        let bypassed_evict = Arc::new(AtomicBool::new(false));
         let res = thread::scope(|scope| {
             let evict = EvictGuard::lock(&n12);
+            let (at_partial_tx, at_partial_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
             let (tree_ref, done_ref) = (&tree, &done);
+            let n12_hook = Arc::clone(&n12);
+            let bypassed_hook = Arc::clone(&bypassed_evict);
             let matcher = scope.spawn(move || {
                 let _done = SetOnDrop(done_ref);
-                if fused {
-                    tree_ref.match_and_insert_with(&[1], |_| None)
-                } else {
-                    tree_ref.match_prefix_with_counts(&[1])
-                }
+                with_on_touch_partial_hit_hook(
+                    move || {
+                        let _ = at_partial_tx.send(());
+                        let _ = go_rx.recv_timeout(Duration::from_secs(2));
+                    },
+                    || {
+                        with_on_touch_any_tenant_hook(
+                            move || {
+                                if n12_hook.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING != 0
+                                {
+                                    bypassed_hook.store(true, Ordering::Release);
+                                }
+                            },
+                            || {
+                                if fused {
+                                    tree_ref.match_and_insert_with(&[1], |_| None)
+                                } else {
+                                    tree_ref.match_prefix_with_counts(&[1])
+                                }
+                            },
+                        )
+                    },
+                )
             });
-            while !matches!(tree.root.children.try_get_mut(&p1_key), TryResult::Locked) {
-                assert!(
-                    !done.load(Ordering::Acquire),
-                    "fused={fused}: partial matcher bypassed EvictGuard"
+            let reached_partial = at_partial_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let edge_held = reached_partial
+                && matches!(tree.root.children.try_get_mut(&p1_key), TryResult::Locked);
+            if !edge_held {
+                drop(go_tx);
+                drop(evict);
+                let _ = matcher.join();
+                panic!(
+                    "fused={fused}: partial matcher did not hold parent edge at leaf acquisition (reached_partial={reached_partial})"
                 );
+            }
+            let _ = go_tx.send(());
+            for _ in 0..64 {
                 thread::yield_now();
             }
-            assert!(
-                !done.load(Ordering::Acquire),
-                "fused={fused}: partial matcher bypassed EvictGuard"
-            );
+            let finished_early = done.load(Ordering::Acquire);
             n12.tenant_last_access_time.remove("A");
             drop(evict);
-            matcher.join().unwrap()
+            let matched = matcher.join().unwrap();
+            assert!(
+                !finished_early && !bypassed_evict.load(Ordering::Acquire),
+                "fused={fused}: partial matcher bypassed EvictGuard"
+            );
+            matched
         });
         assert_eq!(res.matched_token_count, 0);
         assert!(res.matched_tenants.is_empty());
@@ -10571,44 +10545,61 @@ fn partial_hit_holds_leaf_guard_across_touch_and_matched_tenants() {
         tree.insert_tokens(&[1, 2], "A");
         let n12 = Arc::clone(tree.root.children.get(&p1_key).expect("[1,2]").value());
 
-        let matcher_done = AtomicBool::new(false);
         let purger_done = AtomicBool::new(false);
         let res = thread::scope(|scope| {
-            let last_guard = n12.last_tenant.write();
-            let (tree_ref, m_done) = (&tree, &matcher_done);
+            let (at_touch_tx, at_touch_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel();
+            let tree_ref = &tree;
             let matcher = scope.spawn(move || {
-                let _done = SetOnDrop(m_done);
-                if fused {
-                    tree_ref.match_and_insert_with(&[1], |_| None)
-                } else {
-                    tree_ref.match_prefix_with_counts(&[1])
-                }
+                with_on_touch_any_tenant_hook(
+                    move || {
+                        let _ = at_touch_tx.send(());
+                        let _ = go_rx.recv_timeout(Duration::from_secs(2));
+                    },
+                    || {
+                        if fused {
+                            tree_ref.match_and_insert_with(&[1], |_| None)
+                        } else {
+                            tree_ref.match_prefix_with_counts(&[1])
+                        }
+                    },
+                )
             });
-            let mut spins = 0u32;
-            while n12.leaf_state.load(Ordering::Acquire) == 0 {
-                spins += 1;
-                assert!(
-                    !matcher_done.load(Ordering::Acquire) && spins < 1_000_000,
-                    "fused={fused}: partial matcher exited or stalled without acquiring ExtendRef"
+            let reached_touch = at_touch_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let leaf_held = reached_touch && n12.leaf_state.load(Ordering::Acquire) != 0;
+            if !leaf_held {
+                drop(go_tx);
+                let _ = matcher.join();
+                panic!(
+                    "fused={fused}: partial matcher did not hold ExtendRef at touch_any_tenant (reached_touch={reached_touch})"
                 );
-                thread::yield_now();
             }
             let done_ref = &purger_done;
             let purger = scope.spawn(move || {
                 let _done = SetOnDrop(done_ref);
                 tree_ref.remove_tenant_all(&tenant("A"));
             });
-            while n12.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING == 0 {
-                assert!(
-                    !purger_done.load(Ordering::Acquire),
-                    "fused={fused}: purger exited without blocking on ExtendRef"
-                );
+            let mut spins = 0u32;
+            let mut purger_blocked = false;
+            while spins < 1_000_000 {
+                if n12.leaf_state.load(Ordering::Acquire) & LEAF_EVICTING != 0 {
+                    purger_blocked = true;
+                    break;
+                }
+                if purger_done.load(Ordering::Acquire) {
+                    break;
+                }
+                spins += 1;
                 thread::yield_now();
             }
-            assert!(!purger_done.load(Ordering::Acquire));
-            drop(last_guard);
+            let purger_still_blocked = purger_blocked && !purger_done.load(Ordering::Acquire);
+            let _ = go_tx.send(());
             let matched = matcher.join().unwrap();
             purger.join().unwrap();
+            assert!(
+                purger_still_blocked,
+                "fused={fused}: purger exited or stalled without blocking on ExtendRef"
+            );
             matched
         });
         assert_eq!(res.matched_token_count, 1);

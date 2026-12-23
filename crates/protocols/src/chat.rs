@@ -1454,6 +1454,11 @@ pub struct ChatCompletionRequest {
     /// Request ID forwarded to the backend for log correlation (an engine extension)
     pub rid: Option<String>,
 
+    /// Original values replaced by a provider at ingress. Never read from or written to JSON.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub profile_rewrites: Option<crate::profile::ChatProfileRewrites>,
+
     /// Additional fields not explicitly defined above (e.g. engine-specific parameters)
     #[serde(flatten)]
     pub other: Map<String, Value>,
@@ -1678,6 +1683,7 @@ macro_rules! chat_request_optional_fields {
                 messages: _,
                 model: _,
                 $( $field: _, )*
+                profile_rewrites: _,
                 other: _,
             } = req;
         };
@@ -1921,6 +1927,7 @@ fn wire_default_chat_request_with(
         return_prompt_text: false,
         sampling_seed: None,
         rid: None,
+        profile_rewrites: None,
         other,
     }
 }
@@ -2218,14 +2225,14 @@ mod fast_json {
     use std::{cell::Cell, marker::PhantomData as PD, mem::take, task::Poll};
 
     use super::{ChatCompletionRequest as Req, ChatRequestField as F, *};
-    use crate::{common::deserialize_optional_arc_slice as de_tools, kind_read::*, validated::*};
+    use crate::{kind_read::*, validated::*};
 
     thread_local! { static TAIL: Cell<Vec<ChatMessage>> = const { Cell::new(Vec::new()) }; }
 
     macro_rules! de_wrap {
         ($($n:ident($t:ty, $f:expr);)*) => { $(struct $n($t); impl<'de> Deserialize<'de> for $n { fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> { ($f)(d).map(Self) } })* };
     }
-    de_wrap! { ArcTools(Option<Arc<[Tool]>>, de_tools); ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
+    de_wrap! { ReasoningOpt(Option<String>, deserialize_reasoning_effort); ChatMessages(Vec<ChatMessage>, list); TailMsgs(Vec<ChatMessage>, |d| list_from(d, TAIL.with(Cell::take))); OneMsg(ChatMessage, one); }
 
     fn mark(seen: &mut u64, field: ChatRequestField) -> Option<()> {
         (*seen & field.bit() == 0).then(|| *seen |= field.bit())
@@ -2466,7 +2473,18 @@ mod fast_json {
 
         #[expect(deprecated, reason = "deprecated ChatCompletionRequest wire fields")]
         #[inline(never)]
-        fn read_opt(&mut self, key: Cow<'a, str>, req: &mut Req, seen: &mut u64) -> Option<()> {
+        fn read_opt(
+            &mut self,
+            key: Cow<'a, str>,
+            s: &mut ChatPollSlot,
+            seen: &mut u64,
+        ) -> Option<()> {
+            let l = self.0.len();
+            self.2 = key != "tools"
+                && l >= 2048
+                && (self.1 - l) * 4 < l
+                && self.0.starts_with(['[', '{']);
+            let req = (!self.2).then(|| spill_cold(s))??;
             let Some(field) = F::from_str(&key) else {
                 req.other.insert(key.into_owned(), self.resume::<127, _>()?);
                 return Some(());
@@ -2474,7 +2492,7 @@ mod fast_json {
             mark(seen, field)?;
             macro_rules! opt_fields {
                 (b: [$($b:ident => $fb:ident : $d:expr),*], u: [$($u:ident => $fu:ident),*], s: [$($s:ident => $fs:ident),*]) => { match field {
-                    F::Tools => write_fresh_field(&mut req.tools, self.resume::<127, ArcTools>()?.0),
+                    F::Tools => { let (v, r) = crate::common::parse_arc_tools_str(self.0)?; write_fresh_field(&mut req.tools, (self.0 = r, v).1); }
                     F::ReasoningEffort => write_fresh_field(&mut req.reasoning_effort, self.resume::<0, ReasoningOpt>()?.0),
                     F::ToolChoice => write_fresh_field(&mut req.tool_choice, match [("\"auto\"", ToolChoiceValue::Auto), ("\"none\"", ToolChoiceValue::None), ("\"required\"", ToolChoiceValue::Required)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, Some(ToolChoice::Value(v))).1)) { Some(v) => v, None => self.resume::<127, _>()? }),
                     $(F::$b => req.$fb = [("true", true), ("false", false), ("null", $d)].into_iter().find_map(|(k, v)| self.0.strip_prefix(k).map(|r| (self.0 = r, v).1))?,)*
@@ -2564,11 +2582,7 @@ mod fast_json {
                         more = cur.next_or_end(b']')?;
                     }
                 }
-                _ => {
-                    let l = cur.0.len();
-                    cur.2 = l >= 2048 && (cur.1 - l) * 4 < l && cur.0.starts_with(['[', '{']);
-                    cur.read_opt(key, (!cur.2).then(|| spill_cold(slot))??, &mut seen)?;
-                }
+                _ => cur.read_opt(key, slot, &mut seen)?,
             }
             more_top = cur.next_or_end(b'}')?;
         }
@@ -2594,6 +2608,28 @@ mod fast_json {
         let (mut de, _g) = (serde_json::Deserializer::from_str(t), enter_direct::<Req>());
         let r = de.deserialize_map(ChatPollVisitor(slot)).ok();
         r.filter(|_| de.end().is_ok())
+    }
+
+    #[cfg(test)]
+    pub(super) fn parse_inner_direct(t: &str) -> Option<(ChatCompletionRequest, bool)> {
+        let mut cur = Cursor(t, t.len(), false, PD::<()>);
+        let mut slot = ChatPollSlot {
+            messages: Vec::new(),
+            model: String::new(),
+            cold: Poll::Pending,
+        };
+        let is_hot = parse_inner(&mut cur, &mut slot)?;
+        let req = if is_hot {
+            let mut req = wire_default_chat_request();
+            (req.messages, req.model) = (slot.messages, slot.model);
+            req
+        } else {
+            match slot.cold {
+                Poll::Ready(Ok(ValidatedJson(req))) => req,
+                _ => return None,
+            }
+        };
+        Some((req, cur.2))
     }
 }
 
@@ -2977,7 +3013,7 @@ const SEARCHED_ALLOWED_ENTRIES: usize = 36;
 /// `auto` are allowed without tools; a named function must be declared; an
 /// allowed-tools choice names a mode and function tools only, each declared.
 #[inline]
-fn validate_tool_choice(
+pub(crate) fn validate_tool_choice(
     req: &ChatCompletionRequest,
     provider: ProviderProfile,
     tool_choice: &ToolChoice,
@@ -3320,6 +3356,11 @@ fn is_valid_non_trivial_tool_choice(
 }
 
 #[inline]
+pub(crate) fn is_valid_temperature(value: f32) -> bool {
+    value.validate_range(Some(0.0), Some(2.0), None, None)
+}
+
+#[inline]
 fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
     if req.messages.is_empty() {
         return false;
@@ -3361,7 +3402,7 @@ fn is_valid_chat_fields(req: &ChatCompletionRequest) -> bool {
         }
     }
     if let Some(v) = req.temperature {
-        if !v.validate_range(Some(0.0), Some(2.0), None, None) {
+        if !is_valid_temperature(v) {
             return false;
         }
     }
@@ -6240,6 +6281,43 @@ mod content_tests {
                     "expected `{needle}` in `{err}` (derived: `{derived_err}`) for {msg}"
                 );
             }
+        }
+    }
+
+    #[cfg(feature = "axum")]
+    #[test]
+    fn fast_json_parse_inner_handles_large_tools_and_non_leading_sentinel_directly() {
+        use super::fast_json;
+        use crate::validated::Normalizable;
+        let ten_tools = {
+            let items = (0..10)
+                .map(|i| {
+                    format!(
+                        r#"{{"type":"function","function":{{"name":"t{i}","description":"d{i}","parameters":{{"type":"object","properties":{{"a":{{"type":"integer","minimum":0,"maximum":10}},"b":{{"type":"number","default":-0.5}},"c":{{"type":"boolean"}},"d":{{"type":"string","enum":["x","y","z","w"]}}}},"required":["a","b"]}},"strict":true}}}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{items}]}}"#
+            )
+        };
+        let non_leading_sentinel_over_248 = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"tools":[{{"type":"function","function":{{"name":"s8","parameters":{{"pad":"{}","a":1,"b":2,"c":3,"$serde_json::private::RawValue":"[]"}}}}}}]}}"#,
+            "x".repeat(260)
+        );
+        for body in [&ten_tools, &non_leading_sentinel_over_248] {
+            let (mut direct, spilled) = fast_json::parse_inner_direct(body)
+                .unwrap_or_else(|| panic!("parse_inner bailed before visitor fallback: {body}"));
+            assert!(!spilled, "parse_inner unexpectedly set spill flag");
+            direct.normalize();
+            let mut stock: ChatCompletionRequest =
+                serde_json::from_str(body).expect("stock deserialize");
+            stock.normalize();
+            assert_eq!(
+                serde_json::to_string(&direct).ok(),
+                serde_json::to_string(&stock).ok()
+            );
         }
     }
 }
