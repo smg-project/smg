@@ -700,10 +700,14 @@ fn store_walk_locked_restarts_on_stale_child_to_reincarnated_run() {
     r1_run.end_update();
 
     let mut pending = PendingRuns::Empty;
+    let mut origin = Some((
+        prefix_blocks[1].seq_hash,
+        TrackedRef(BlockRef { run: r1, offset: 1 }, None),
+    ));
     let outcome = index.store_walk_locked(
         w1,
         &reincarnated_blocks,
-        Some((prefix_blocks[1].seq_hash, BlockRef { run: r1, offset: 1 })),
+        &mut origin,
         &mut map1,
         &mut pending,
     );

@@ -2432,3 +2432,112 @@ fn cap_refusal_that_empties_worker_map_refreshes_group_dropped_when_pending_is_f
         "cap-emptied restart must refresh counters.group_dropped immediately"
     );
 }
+
+#[test]
+fn stale_twin_parent_after_slot_reuse_is_not_rerooted() {
+    let indexer = KvIndex::chain();
+    let w0 = indexer
+        .intern_worker("http://stale-twin-same:8000")
+        .expect("w0");
+    let mut wb0 = WorkerIndexState::default();
+    let a_hash = compute_content_hash(&TOKENS);
+    let d_hash = compute_content_hash(&THIRD);
+
+    // Same-worker recycle: store A(h1), twin A(h2), remove h1, re-store A(h1), then store D under h2.
+    apply_events(
+        &[
+            store_event(stored_event(101, &TOKENS)),
+            store_event(stored_event(102, &TOKENS)),
+        ],
+        w0,
+        &indexer,
+        &mut wb0,
+    );
+    let same_slot = wb0.blocks.get(SequenceHash::from(101i64)).expect("h1").run;
+    apply_events(
+        &[
+            remove_event(removed_event(101)),
+            store_event(stored_event(101, &TOKENS)),
+        ],
+        w0,
+        &indexer,
+        &mut wb0,
+    );
+    assert_eq!(
+        wb0.blocks
+            .get(SequenceHash::from(101i64))
+            .expect("re-h1")
+            .run,
+        same_slot
+    );
+    apply_events(
+        &[store_event(stored_width(104, 4, &THIRD, Some(102)))],
+        w0,
+        &indexer,
+        &mut wb0,
+    );
+
+    assert_eq!(overlap(&indexer, w0, &[d_hash]), 0);
+    assert_eq!(overlap(&indexer, w0, &[a_hash]), 1);
+    assert_eq!(overlap(&indexer, w0, &[a_hash, d_hash]), 1);
+    assert!(!wb0.blocks.contains_key(SequenceHash::from(102i64)));
+    assert!(!wb0.blocks.contains_key(SequenceHash::from(104i64)));
+    assert!(wb0.blocks.contains_key(SequenceHash::from(101i64)));
+    assert_eq!(wb0.counters.parentless_stores, 1);
+    assert_eq!(wb0.counters.parentless_blocks, 1);
+
+    // Cross-worker recycle: w2 reuses w1's freed slot for [B, C]; w1 storing D under h2 must not
+    // attach under B or re-root D.
+    let w1 = indexer
+        .intern_worker("http://stale-twin-w1:8000")
+        .expect("w1");
+    let w2 = indexer
+        .intern_worker("http://stale-twin-w2:8000")
+        .expect("w2");
+    let mut wb1 = WorkerIndexState::default();
+    let mut wb2 = WorkerIndexState::default();
+    let a2_tokens = [21, 22, 23, 24];
+    let d2_tokens = [111, 112, 113, 114];
+    let b_hash = compute_content_hash(&SECOND);
+    let c_hash = compute_content_hash(&THIRD);
+    let d2_hash = compute_content_hash(&d2_tokens);
+
+    apply_events(
+        &[
+            store_event(stored_event(201, &a2_tokens)),
+            store_event(stored_event(202, &a2_tokens)),
+        ],
+        w1,
+        &indexer,
+        &mut wb1,
+    );
+    let cross_slot = wb1.blocks.get(SequenceHash::from(201i64)).expect("201").run;
+    apply_events(&[remove_event(removed_event(201))], w1, &indexer, &mut wb1);
+    apply_events(
+        &[store_event(KvBlocksStored {
+            blocks: vec![block(210, &SECOND), block(211, &THIRD)],
+            parent_block_hash: None,
+            ..Default::default()
+        })],
+        w2,
+        &indexer,
+        &mut wb2,
+    );
+    assert_eq!(
+        wb2.blocks.get(SequenceHash::from(210i64)).expect("210").run,
+        cross_slot
+    );
+    apply_events(
+        &[store_event(stored_width(204, 4, &d2_tokens, Some(202)))],
+        w1,
+        &indexer,
+        &mut wb1,
+    );
+
+    assert_eq!(overlap(&indexer, w1, &[d2_hash]), 0);
+    assert_eq!(overlap(&indexer, w1, &[b_hash, d2_hash]), 0);
+    assert_eq!(overlap(&indexer, w2, &[b_hash, c_hash]), 2);
+    assert!(!wb1.blocks.contains_key(SequenceHash::from(202i64)));
+    assert_eq!(wb1.counters.parentless_stores, 1);
+    assert_eq!(wb1.counters.parentless_blocks, 1);
+}
