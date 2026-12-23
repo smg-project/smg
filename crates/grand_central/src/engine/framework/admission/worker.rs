@@ -727,15 +727,6 @@ impl Since {
         self.judged_with(true, None)
     }
 
-    /// Runs only the lock-free ceiling check so an increment inside `room_lock` latches
-    /// hysteresis marks before revalidation is deferred until `room_lock` drops.
-    pub(super) fn cross_only(&self) -> u64 {
-        if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
-            return self.crossed();
-        }
-        0
-    }
-
     #[inline(always)]
     fn judged_with(&self, publish: bool, owed: Option<&mut bool>) -> bool {
         if self.load.on.past(&self.load.near) || self.load.in_flight_past_near() {
@@ -774,6 +765,13 @@ impl Since {
         let Some(lock) = self.load.room_lock.as_deref() else {
             return false;
         };
+        if super::room_lock_deferred() {
+            self.mark_sizing_dirty();
+            return false;
+        }
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
+        let _wakes = super::defer_in_flight_wakes();
         let mut deferred = DeferredPanics::default();
         let _room_defer = super::defer_room_lock_observers();
         let guard = lock.lock();
@@ -939,13 +937,17 @@ impl Since {
     #[cold]
     #[inline(never)]
     pub(super) fn stabilize(&self, notify_resized: bool, owed: Option<&mut bool>) -> bool {
+        let lock_room = self.load.room_lock.is_some() && !super::room_lock_deferred();
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = lock_room.then(|| LoadDefer::enter(&mut payloads));
+        let _wakes = lock_room.then(super::defer_in_flight_wakes);
         let mut deferred = DeferredPanics::default();
         let mut pending = PendingFree::new(&self.load_limits, self.pool, owed);
         let mut net_cleared = 0u64;
         let mut notify = notify_resized;
         let live = self.load.live_worker.is_some() || self.has_sends();
         loop {
-            let step = self.rejudged_step(notify, &mut pending, &mut deferred);
+            let step = self.rejudged_step(notify, lock_room, &mut pending, &mut deferred);
             notify = false;
             if step.deferred {
                 break;
@@ -975,6 +977,7 @@ impl Since {
     fn rejudged_step(
         &self,
         notify_resized: bool,
+        lock_room: bool,
         pending: &mut PendingFree<'_>,
         deferred: &mut DeferredPanics,
     ) -> RecheckStep {
@@ -983,12 +986,11 @@ impl Since {
         loop {
             #[cfg(test)]
             super::tests::run_the_room_step();
-            let _room_defer = self
-                .load
-                .room_lock
-                .is_some()
-                .then(super::defer_room_lock_observers);
-            let room_guard = self.load.room_lock.as_deref().map(|l| l.lock());
+            let _room_defer = lock_room.then(super::defer_room_lock_observers);
+            let room_guard = lock_room
+                .then(|| self.load.room_lock.as_deref())
+                .flatten()
+                .map(|l| l.lock());
             let turn = self.load.restating.load(SeqCst);
             // A restate under way holds its sends in neither the tally nor what it states.
             if turn & 1 != 0 {

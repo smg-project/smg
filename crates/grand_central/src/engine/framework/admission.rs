@@ -1153,17 +1153,19 @@ struct WorkerLoad {
 #[derive(Clone, Copy)]
 enum ObserverOp {
     Increment,
-    Revalidate,
     Decrement,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, ObserverOp);
+type DeferredRoomPublish = (Weak<Since>, Option<InFlightWake>);
 
 thread_local! {
     static OBSERVER_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
     static OBSERVER_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_IN_FLIGHT_OBSERVERS: RefCell<Vec<DeferredObserverEvent>> = const { RefCell::new(Vec::new()) };
     static ROOM_LOCK_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static ROOM_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_ROOM_PUBLISHES: RefCell<Vec<DeferredRoomPublish>> = const { RefCell::new(Vec::new()) };
     static WAKE_DEFER_DEPTH: Cell<u32> = const { Cell::new(0) };
     static WAKE_HAS_DEFERRED: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_IN_FLIGHT_WAKES: RefCell<Vec<InFlightWake>> = const { RefCell::new(Vec::new()) };
@@ -1201,9 +1203,7 @@ impl Drop for ObserverDeferGuard {
         let should_drain = OBSERVER_DEFER_DEPTH.with(|depth| {
             let next = depth.get().saturating_sub(1);
             depth.set(next);
-            next == 0
-                && !room_lock_deferred()
-                && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
+            next == 0 && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
         });
         if should_drain {
             drain_deferred_in_flight_observers();
@@ -1232,12 +1232,10 @@ impl Drop for RoomLockDeferGuard {
         let should_drain = ROOM_LOCK_DEPTH.with(|depth| {
             let next = depth.get().saturating_sub(1);
             depth.set(next);
-            next == 0
-                && !observer_deferred()
-                && OBSERVER_HAS_DEFERRED.with(|has| has.replace(false))
+            next == 0 && ROOM_HAS_DEFERRED.with(|has| has.replace(false))
         });
         if should_drain {
-            drain_deferred_in_flight_observers();
+            drain_deferred_room_publishes();
         }
     }
 }
@@ -1249,7 +1247,7 @@ pub(super) fn defer_room_lock_observers() -> RoomLockDeferGuard {
 }
 
 #[inline(always)]
-fn room_lock_deferred() -> bool {
+pub(super) fn room_lock_deferred() -> bool {
     ROOM_LOCK_DEPTH.with(|depth| depth.get() != 0)
 }
 
@@ -1269,10 +1267,10 @@ impl Drop for WakeDeferGuard {
     }
 }
 
-/// Defer only wake callbacks until `Admitted::kept` unlocks so inline load judgments preserve
-/// `candidate.in_flight` hysteresis.
+/// Defer only wake callbacks until `Admitted::kept` or `room_lock` unlocks so inline load
+/// judgments preserve `candidate.in_flight` hysteresis.
 #[inline(always)]
-fn defer_in_flight_wakes() -> WakeDeferGuard {
+pub(super) fn defer_in_flight_wakes() -> WakeDeferGuard {
     WAKE_DEFER_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
     WakeDeferGuard
 }
@@ -1354,20 +1352,54 @@ fn drain_deferred_in_flight_observers() {
     }
 }
 
-fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, op: ObserverOp) {
-    let Some(since) = since.upgrade() else {
-        return;
-    };
-    match op {
-        ObserverOp::Increment => {
-            if since.judged() {
-                if let Some(w) = wake {
-                    run_in_flight_wake(w);
+#[cold]
+#[inline(never)]
+fn defer_room_publish(since: Weak<Since>, wake: Option<InFlightWake>) {
+    ROOM_HAS_DEFERRED.with(|has| has.set(true));
+    DEFERRED_ROOM_PUBLISHES.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        if !queue.iter().any(|(queued, _)| Weak::ptr_eq(queued, &since)) {
+            queue.push((since, wake));
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn drain_deferred_room_publishes() {
+    loop {
+        ROOM_HAS_DEFERRED.with(|has| has.set(false));
+        let pending = DEFERRED_ROOM_PUBLISHES.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            if queue.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut *queue)
+            }
+        });
+        if pending.is_empty() {
+            return;
+        }
+        for (since, wake) in pending {
+            if let Some(since) = since.upgrade() {
+                if since.publish_request_room() {
+                    if let Some(w) = wake {
+                        run_in_flight_wake(&w);
+                    }
                 }
             }
         }
-        ObserverOp::Revalidate => {
-            if since.stabilize(false, None) {
+    }
+}
+
+fn run_observer_event(since_weak: &Weak<Since>, wake: Option<&InFlightWake>, op: ObserverOp) {
+    let Some(since) = since_weak.upgrade() else {
+        return;
+    };
+    let defer_room = room_lock_deferred() && since.load.room_lock.is_some();
+    match op {
+        ObserverOp::Increment => {
+            if since.judged() {
                 if let Some(w) = wake {
                     run_in_flight_wake(w);
                 }
@@ -1383,6 +1415,9 @@ fn run_observer_event(since: &Weak<Since>, wake: Option<&InFlightWake>, op: Obse
                 run_in_flight_wake(w);
             }
         }
+    }
+    if defer_room {
+        defer_room_publish(since_weak.clone(), wake.cloned());
     }
 }
 
@@ -1740,19 +1775,6 @@ impl WorkerLoadObserver for InFlightMemberObserver {
             defer_in_flight_observer(self.since.clone(), self.wake.clone(), ObserverOp::Increment);
             return;
         }
-        if room_lock_deferred() {
-            if let Some(since) = self.since.upgrade() {
-                let op = if since.cross_only() != 0
-                    && (since.load.live_worker.is_some() || since.has_sends())
-                {
-                    ObserverOp::Revalidate
-                } else {
-                    ObserverOp::Increment
-                };
-                defer_in_flight_observer(self.since.clone(), self.wake.clone(), op);
-            }
-            return;
-        }
         run_observer_event(&self.since, self.wake.as_ref(), ObserverOp::Increment);
     }
 
@@ -1767,7 +1789,7 @@ impl WorkerLoadObserver for InFlightMemberObserver {
             }
             return;
         }
-        if observer_deferred() || room_lock_deferred() {
+        if observer_deferred() {
             defer_in_flight_observer(self.since.clone(), self.wake.clone(), ObserverOp::Decrement);
             return;
         }
@@ -1960,6 +1982,8 @@ struct Held {
     valid_through: u64,
     /// Pending restate after a report update or caught unwind; cleared by `refresh_until`.
     needs_restate: bool,
+    /// Set when a whole-pass rebind panics: keeps the old binding `SHARE_ISOLATED` and skipped by
+    /// updates and restates until a rebind succeeds or a surviving list names it again.
     rebind_failed: bool,
     /// Per-worker usage-scrape panic state (`USAGE_WARNED`, `USAGE_FAILED`, `USAGE_READ`).
     usage_panic_state: AtomicU8,
@@ -2113,6 +2137,7 @@ impl Held {
         owed: &mut bool,
         payloads: &mut DeferredPayloads,
     ) -> Option<bool> {
+        debug_assert!(!self.rebind_failed);
         let was_pending = self.needs_restate;
         self.needs_restate = true;
         let worker = &self.worker;
@@ -4051,7 +4076,7 @@ impl Admitted {
             // The rank can belong to an object keyed by an earlier first rank of this worker.
             for first in 0..=rank {
                 let key = (id, first);
-                let covers = |held: &&mut Held| rank - first < held.ranks;
+                let covers = |held: &&mut Held| !held.rebind_failed && rank - first < held.ranks;
                 if let Some(held) = workers.get_mut(&key).filter(covers) {
                     match held.restate(key, now_micros, (wake_sized, false), owed, defer.sink()) {
                         Some(reopened) => reopened_for_waiters |= reopened,

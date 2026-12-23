@@ -702,8 +702,8 @@ fn sizing_share_round_trip_keeps_live_room_and_fit() {
 
     room.admitted.turn(|| 2, &room.clock, send_at);
     assert_eq!(
-        room.load_limits.measure(0).room,
-        0.0,
+        room.load_limits.measure(0),
+        Measure::FULL,
         "tightened room stays closed until reconciled by a whole pass"
     );
     room.admitted.swept(&room.clock, send_at);
