@@ -87,22 +87,17 @@ fn block_of_invokes(
             count.separated(invokes),
             Grammar::ConstString(count.end(block.close)),
         ])
-    } else if let (Some(bare), true) = (bare, in_thought) {
-        let text = Grammar::AnyText {
-            excludes: vec![block.open.to_string(), bare.to_string()],
-        };
-        let calls = Tag::new(open, count.separated(invokes), count.end(block.close));
-        let calls = Grammar::Sequence(vec![text.clone(), Grammar::Tag(calls)]);
-        if count.one {
-            Grammar::Or(vec![calls, text])
-        } else {
-            Grammar::Sequence(vec![Grammar::Star(Box::new(calls)), text])
-        }
     } else {
-        let mut outside = bare.map_or_else(Vec::new, |_| invokes.clone());
+        let trigger = bare.filter(|_| !in_thought);
+        let excluded = bare.filter(|_| in_thought);
+        let mut outside = trigger.map_or_else(Vec::new, |_| invokes.clone());
         outside.push(Tag::new(open, count.separated(invokes), block.close));
-        let triggers = [Some(block.open), bare].into_iter().flatten();
-        count.triggered(triggers.map(str::to_string).collect(), outside)
+        let triggers = [Some(block.open), trigger].into_iter().flatten();
+        let mut grammar = count.triggered(triggers.map(str::to_string).collect(), outside);
+        if let Grammar::TriggeredTags { excludes, .. } = &mut grammar {
+            excludes.extend(excluded.map(str::to_string));
+        }
+        grammar
     }
 }
 
@@ -303,8 +298,7 @@ mod tests {
         format::Format,
         formats,
         grammar::{
-            AddedTokens,
-            GrammarStart::{AfterReasoning, Unknown},
+            GrammarStart::{AfterReasoning, Either, Unknown},
             Options,
         },
         testing::tool,
@@ -332,7 +326,7 @@ mod tests {
             (formats::deepseek_v4_1(), Some("<｜DSML｜ invoke name=\"")),
         ] {
             for one_call in [false, true] {
-                let grammar = |at_least_one, reasoning_open, start| {
+                let payload = |at_least_one, reasoning_open, start| {
                     let options = Options {
                         at_least_one,
                         reasoning_open,
@@ -340,10 +334,8 @@ mod tests {
                         start,
                         ..Options::default()
                     };
-                    format.grammar_for(&tools, options).expect("a grammar")
-                };
-                let payload = |at_least_one, reasoning_open, start| {
-                    grammar(at_least_one, reasoning_open, start).payload()["format"].take()
+                    let grammar = format.grammar_for(&tools, options).expect("a grammar");
+                    grammar.payload()["format"].take()
                 };
                 let owed = &payload(true, false, Unknown)["elements"];
                 let begin = owed[0]["value"].as_str().expect("the opener").trim_start();
@@ -370,22 +362,14 @@ mod tests {
                 ] {
                     assert_eq!(answer, expected, "{}", format.name());
                 }
-                if bare.is_some() {
-                    let text = value!({"type": "any_text", "excludes": triggers});
-                    let calls = value!({"type": "sequence", "elements": [text, block]});
-                    expected = if one_call {
-                        value!({"type": "or", "elements": [calls, text]})
-                    } else {
-                        value!({"type": "sequence", "elements": [{"type": "star", "content": calls}, text]})
-                    };
-                    let lark = grammar(false, true, Unknown)
-                        .to_lark(&AddedTokens::default())
-                        .expect("a Lark spelling");
-                    let opener = format!("{begin:?}");
-                    let mut lazy = lark.text.lines().filter(|line| line.contains("[lazy]"));
-                    assert!(lazy.any(|line| line.ends_with(&opener)), "{}", lark.text);
+                if let Some(bare) = bare {
+                    expected["triggers"] = value!([begin.trim_end()]);
+                    expected["tags"] = value!([block]);
+                    expected["excludes"] = value!([bare]);
                 }
-                assert_eq!(payload(false, true, Unknown), expected, "{}", format.name());
+                for start in [Unknown, Either] {
+                    assert_eq!(payload(false, true, start), expected, "{}", format.name());
+                }
             }
         }
     }

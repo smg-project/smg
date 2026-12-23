@@ -68,8 +68,11 @@ pub enum Grammar {
     /// One token of the model's vocabulary, by its text: a marker written as that token, never
     /// spelled in others ([`Format::marker_tokens`]).
     Token(String),
+    /// Tags that open from free text at a trigger; that text contains none of `excludes`, which
+    /// is not written when empty.
     TriggeredTags {
         triggers: Vec<String>,
+        excludes: Vec<String>,
         tags: Vec<Tag>,
         at_least_one: bool,
         stop_after_first: bool,
@@ -315,12 +318,16 @@ impl Serialize for Grammar {
             }
             Self::TriggeredTags {
                 triggers,
+                excludes,
                 tags,
                 at_least_one,
                 stop_after_first,
             } => {
                 map.serialize_entry("type", "triggered_tags")?;
                 map.serialize_entry("triggers", triggers)?;
+                if !excludes.is_empty() {
+                    map.serialize_entry("excludes", excludes)?;
+                }
                 map.serialize_entry("tags", tags)?;
                 map.serialize_entry("at_least_one", at_least_one)?;
                 if *stop_after_first {
@@ -386,11 +393,13 @@ fn bound(grammar: Grammar, tokens: &[String]) -> Grammar {
         Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
         Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags,
             at_least_one,
             stop_after_first,
         } => Grammar::TriggeredTags {
             triggers,
+            excludes,
             tags: tags.into_iter().map(in_tag).collect(),
             at_least_one,
             stop_after_first,
@@ -618,6 +627,7 @@ impl Count<'_> {
             .collect();
         Grammar::TriggeredTags {
             triggers,
+            excludes: Vec::new(),
             tags,
             at_least_one: self.at_least_one,
             stop_after_first: self.one,
@@ -2734,6 +2744,7 @@ mod tests {
         ]);
         let tagged = |content: Grammar, end: Bound| Grammar::TriggeredTags {
             triggers: vec!["<c>".to_string()],
+            excludes: Vec::new(),
             tags: vec![Tag::bounded("<c>", content, end)],
             at_least_one: true,
             stop_after_first: false,
@@ -5010,11 +5021,13 @@ mod tests {
             Grammar::Tag(tag) => Grammar::Tag(in_tag(tag)),
             Grammar::TriggeredTags {
                 triggers,
+                excludes,
                 tags,
                 at_least_one,
                 stop_after_first,
             } => Grammar::TriggeredTags {
                 triggers,
+                excludes,
                 tags: tags.into_iter().map(in_tag).collect(),
                 at_least_one,
                 stop_after_first,
@@ -5334,12 +5347,14 @@ mod tests {
         let grammar = Grammar::Sequence(vec![
             Grammar::TriggeredTags {
                 triggers: vec!["<a\"\n>".to_string()],
+                excludes: vec!["<x>".to_string()],
                 tags: vec![tag(Bound::Text("</a>".to_string()))],
                 at_least_one: true,
                 stop_after_first: false,
             },
             Grammar::TriggeredTags {
                 triggers: vec!["<b>".to_string()],
+                excludes: Vec::new(),
                 tags: vec![tag(Bound::Text("</b>".to_string()))],
                 at_least_one: false,
                 stop_after_first: true,
