@@ -639,6 +639,159 @@ fn a_revived_decode_later_prefill_holds_no_decode_preemption_credit() {
     );
 }
 
+#[test]
+fn a_decode_first_revived_pair_holds_no_prefill_preemption_credit() {
+    for later in [false, true] {
+        let bed = one_each_bed(full_document([1, 4]));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (revived, decode) = pair_of(&bed, 1, later);
+        assert_eq!(
+            decode.is_none(),
+            later,
+            "later={later}: initial decode state"
+        );
+        assert_eq!(
+            kept_outs(store),
+            1,
+            "later={later}: offer kept after filing"
+        );
+
+        let sides = store.sides(GATEWAY, revived.id).expect("pair on file");
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(
+            store.expire(after_ttl).len(),
+            1,
+            "later={later}: pair expires"
+        );
+        assert_eq!(kept_outs(store), 0, "later={later}: expiry drops offer");
+        pass(store);
+        assert_eq!(
+            booked_on(store).0,
+            [0.0, 0.0],
+            "later={later}: expiry clears both pools"
+        );
+
+        let (holder, holder_decode) = pair_of(&bed, 2, false);
+        assert!(holder_decode.is_some(), "holder issues decode with prefill");
+        send(&bed, &hand, &holder, proto::Side::Prefill);
+        send(&bed, &hand, &holder, proto::Side::Decode);
+        pass(store);
+        assert_eq!(
+            booked_on(store).0,
+            [1.0, 1.0],
+            "later={later}: holder occupies sole prefill slot"
+        );
+
+        let frame = sent(&revived, proto::Side::Decode, 0);
+        lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+            .expect("late decode-first dispatch reads");
+        pass(store);
+        assert_eq!(
+            booked_on(store).0,
+            [1.0, 2.0],
+            "later={later}: decode-first replay holds only decode capacity"
+        );
+
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(3), false));
+        assert_eq!(
+            session.take_named(),
+            [holder.id.0],
+            "later={later}: decode-first revived pair is not evicted for prefill capacity it does not hold"
+        );
+    }
+
+    for later in [false, true] {
+        let bed = one_each_bed(full_document([1, 4]));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (revived, _) = pair_of(&bed, 1, later);
+        let sides = store.sides(GATEWAY, revived.id).expect("pair on file");
+        let decode_worker = sides.decode.expect("decode side").target;
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(store.expire(after_ttl).len(), 1);
+
+        let decode_sent = sent(&revived, proto::Side::Decode, 0);
+        lifecycle::dispatched(
+            store,
+            &hand,
+            &decode_sent,
+            after_ttl + Duration::from_secs(1),
+        )
+        .expect("late decode-first dispatch reads");
+        let prefill_sent = sent(&revived, proto::Side::Prefill, 0);
+        lifecycle::dispatched(
+            store,
+            &hand,
+            &prefill_sent,
+            after_ttl + Duration::from_secs(2),
+        )
+        .expect("subsequent prefill dispatch reads");
+        pass(store);
+        assert_eq!(
+            booked_on(store).0,
+            [1.0, 1.0],
+            "later={later}: subsequent prefill dispatch counts prefill"
+        );
+
+        let ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+        assert_eq!(
+            session.take_named(),
+            [revived.id.0],
+            "later={later}: prefill dispatch restores prefill preemption eligibility"
+        );
+
+        let prefill = given_up(&revived, proto::Side::Prefill, revived.booked);
+        completed(store, &hand, &prefill).expect("prefill cancels");
+        let decode = given_up(&revived, proto::Side::Decode, decode_worker);
+        completed(store, &hand, &decode).expect("decode cancels");
+        assert_eq!(
+            counted_out(store),
+            Some(1),
+            "later={later}: eviction counted"
+        );
+        assert_eq!(
+            turned(store, GATEWAY),
+            [ticket],
+            "later={later}: evicting the revived pair hands the turn to the arrival"
+        );
+        assert_eq!(kept_outs(store), 0, "later={later}: no offer left behind");
+    }
+
+    for later in [false, true] {
+        let bed = one_each_bed(full_document([4, 1]));
+        let store = &bed.0;
+        let hand = open(store, GATEWAY);
+        let session = session_of(store, GATEWAY);
+
+        let (revived, _) = pair_of(&bed, 1, later);
+        let sides = store.sides(GATEWAY, revived.id).expect("pair on file");
+        let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+        assert_eq!(store.expire(after_ttl).len(), 1);
+
+        let frame = sent(&revived, proto::Side::Decode, 0);
+        lifecycle::dispatched(store, &hand, &frame, after_ttl + Duration::from_secs(1))
+            .expect("late decode-first dispatch reads");
+        pass(store);
+        assert_eq!(
+            booked_on(store).0,
+            [0.0, 1.0],
+            "later={later}: decode-first replay counts decode only"
+        );
+
+        let _ticket = ticket_of(&pair_answered(&bed, arrival(2), false));
+        assert_eq!(
+            session.take_named(),
+            [revived.id.0],
+            "later={later}: decode-first revived pair still frees decode capacity"
+        );
+    }
+}
+
 fn filed_pair_frame(bed: &Bed, frame: proto::DecideRequest) -> (Lease, Option<Lease>) {
     filed_frame(bed, frame, 1)
         .expect("the store files the leases")

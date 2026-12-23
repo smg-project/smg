@@ -2289,7 +2289,8 @@ impl Leases {
         #[cfg(feature = "controller")]
         if let (Some(offer), Some((store, one))) = (offer, store) {
             let ended = found.decode.and_then(|decode| match dispatch.side {
-                Side::Decode => (!found.record.state.is_issued()).then_some(Side::Prefill),
+                // Expiry unbooked prefill; replay recounts only decode until prefill dispatches.
+                Side::Decode => Some(Side::Prefill),
                 _ => (!(decode.state.is_issued() && !decode.untold)).then_some(Side::Decode),
             });
             store.offer_admitted(one.world(store), &found.record, |on| {
