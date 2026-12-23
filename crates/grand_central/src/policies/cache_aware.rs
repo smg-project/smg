@@ -58,7 +58,8 @@ pub(crate) fn profile() -> ProfileSpec {
 }
 
 const MIN_ABSOLUTE_MARGIN: f32 = 4.0;
-const FLOOR: f32 = DEFAULT_MEAN_PREFILL_TOKENS as f32;
+/// Tokens charged per uncounted local request, and the least backlog lead that spills a holder.
+const QUEUE_FLOOR: u32 = DEFAULT_MEAN_PREFILL_TOKENS;
 
 /// A match of at most this many blocks and under half the request is a miss for the slice.
 const WARMUP_MISS_BLOCKS: u32 = 4;
@@ -164,11 +165,11 @@ impl Gates {
         (hi > self.kv_ceiling || hi - lo > self.kv_spread).then_some(lo)
     }
 
-    fn kv_over<'a>(&self, min_kv: Option<f32>, load: impl FnOnce() -> Option<&'a LoadRow>) -> bool {
-        let Some(kv) = min_kv.and_then(|_| load()).filter(|row| !row.kv_unmeasured) else {
+    fn kv_over<'a>(&self, min: Option<f32>, load: impl FnOnce() -> Option<&'a LoadRow>) -> bool {
+        let Some(row) = min.and_then(|_| load()).filter(|row| !row.kv_unmeasured) else {
             return false;
         };
-        kv.active_kv() > self.kv_ceiling || kv.active_kv() - min_kv.unwrap_or(0.0) > self.kv_spread
+        row.active_kv() > self.kv_ceiling || row.active_kv() - min.unwrap_or(0.0) > self.kv_spread
     }
 
     /// The swing is two standard deviations of a Poisson count, rounded up.
@@ -364,7 +365,7 @@ impl QueueGate {
             self.reported = true;
             let over = matches!(self.mean, Some(mean) if gates.over(eff as f32, mean, margin));
             if !over && !gates.kv_over(self.min_kv, || Some(row)) {
-                let extra = eff.saturating_sub(queued).saturating_mul(FLOOR as u32);
+                let extra = eff.saturating_sub(queued).saturating_mul(QUEUE_FLOOR);
                 let pair = (row.waiting_uncached_tokens.saturating_add(extra), eff);
                 self.min = Some(self.min.map_or(pair, |cur| cur.min(pair)));
             }
@@ -373,11 +374,11 @@ impl QueueGate {
         local
     }
 
-    fn blocked(&self, gates: &Gates, report: Option<&LoadRow>, held: Option<f32>) -> bool {
-        let waiting = report.and_then(|row| self.mean.and_then(|_| row.complete_queue_tokens()));
-        let floor = self.min.map_or(u32::MAX, |(backlog, _)| backlog);
-        let over = |(wait, price): (u32, f32)| wait.saturating_sub(floor) as f32 > price.max(FLOOR);
-        gates.kv_over(self.min_kv, || report) || waiting.zip(held).is_some_and(over)
+    fn blocked(&self, gates: &Gates, row: Option<&LoadRow>, held: Option<f32>) -> bool {
+        let least = self.min.map_or(u32::MAX, |(backlog, _)| backlog);
+        let gap = row.and_then(|load| Some(load.complete_queue_tokens()?.saturating_sub(least)));
+        let over = |(lead, price): (u32, f32)| lead as f32 > price.max(QUEUE_FLOOR as f32);
+        gates.kv_over(self.min_kv, || row) || self.mean.is_some() && gap.zip(held).is_some_and(over)
     }
 }
 
@@ -567,12 +568,12 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         queue.min_kv = self.gates.kv_min(candidates, kept, &load);
         if self.backend_queue && !kept.is_empty() {
             let drawn = usize::from(drawn.map_or(0, |rows| rows.drawn_count)).min(kept.len());
-            let base = if drawn == 0 { kept.len() } else { drawn };
+            let base_rows = if drawn == 0 { kept.len() } else { drawn };
             for (idx, c) in kept.iter().map(|&i| &candidates[i as usize]).enumerate() {
                 let eff = queue.note(&self.gates, c.in_flight, load(c), 0.0);
-                sum += if idx < base { u64::from(eff) } else { 0 };
+                sum += if idx < base_rows { u64::from(eff) } else { 0 };
             }
-            queue.mean = queue.reported.then(|| sum as f32 / base as f32);
+            queue.mean = queue.reported.then(|| sum as f32 / base_rows as f32);
         }
         queue
     }
@@ -598,17 +599,16 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let whole = self.gates.whole(facts);
         let (mut in_flight, mut most) = (0u64, 0u32);
         let mut queue = QueueGate::default();
-        let (mut sum, use_queue) = (0u64, self.backend_queue);
+        let (mut sum, queued) = (0u64, self.backend_queue);
         queue.min_kv = self.gates.kv_min(candidates, kept, &load);
-        let read = use_queue || queue.min_kv.is_some();
         let mut count = |row: u32| {
             let candidate = &candidates[row as usize];
             let local = facts.in_flight(candidate);
             in_flight += u64::from(local);
             most = most.max(local);
-            let report = read.then(|| load(candidate)).flatten();
-            sum += u64::from(queue.note(&self.gates, local, report.filter(|_| use_queue), 0.0));
-            self.gates.kv_over(queue.min_kv, || report)
+            let rep = Option::flatten((queued || queue.min_kv.is_some()).then(|| load(candidate)));
+            sum += u64::from(queue.note(&self.gates, local, rep.filter(|_| queued), 0.0));
+            self.gates.kv_over(queue.min_kv, || rep)
         };
         let mut best = 0;
         let mut low = u32::MAX;
@@ -722,9 +722,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let margin = |held: Option<f32>| held.filter(|_| priced).unwrap_or(0.0);
         if matches!(queue.min, Some((_, eff)) if gates.over(eff as f32, avg, 0.0)) {
             queue.min = None;
-            for (&o, &i) in out.iter().zip(kept) {
-                let c = &candidates[i as usize];
-                queue.note(gates, c.in_flight, load(c), margin(price(hit_of(o))));
+            for (idx, c) in kept.iter().map(|&i| &candidates[i as usize]).enumerate() {
+                queue.note(gates, c.in_flight, load(c), margin(price(hit_of(out[idx]))));
             }
         }
         for (o, &i) in out.iter_mut().zip(kept) {
@@ -1005,8 +1004,8 @@ impl<const TEMPERED: bool> PrefixAffinity<TEMPERED> {
         let priced = self.priced(facts);
         if matches!(queue.min, Some((_, eff)) if gates.over(eff as f32, avg, 0.0)) {
             queue.min = None;
-            let base = tree.map(|(_, (_, price))| price);
-            let tokens = |slot| base.unwrap_or_else(|| gates.tokens_of(slot & !SPARED, facts));
+            let price = tree.map(|(_, (_, price))| price);
+            let tokens = |slot| price.unwrap_or_else(|| gates.tokens_of(slot & !SPARED, facts));
             for (&o, &i) in out.iter().zip(kept) {
                 let (c, slot) = (&candidates[i as usize], o.to_bits());
                 let stands = if slot > 0 { standing(slot, c) } else { 0.0 };
@@ -1627,7 +1626,7 @@ impl WarmupSlice {
             request_blocks,
             ..
         } = *pass;
-        let (min_kv, get) = (pass.min_kv, pass.load);
+        let (min_kv, read_load) = (pass.min_kv, pass.load);
         let shallow = best as f32 / request_blocks as f32 <= DIVERT_SHALLOW_SHARE;
         if shallow {
             self.shallow_seen.store(true, Ordering::Relaxed);
@@ -1639,13 +1638,14 @@ impl WarmupSlice {
         if !due {
             return None;
         }
+        let kv_over = |c: &Candidate| self.gates.kv_over(min_kv, || read_load(c));
         let holder_load = if shallow {
             None
         } else {
             let mut reads = feed.reads();
             kept.iter()
                 .filter(|&&i| feed.read::<DRAWN>(&mut reads, i).overlap_blocks == best)
-                .filter(|&&i| !self.gates.kv_over(min_kv, || get(&candidates[i as usize])))
+                .filter(|&&i| !kv_over(&candidates[i as usize]))
                 .map(|&i| pass.requests(&candidates[i as usize]))
                 .min()
         };
@@ -1656,7 +1656,7 @@ impl WarmupSlice {
             let (mut warming, mut held) = (self.warming::<DRAWN>(warm, feed), feed.reads());
             let slot = pass.least_loaded(|i, c, load| {
                 warming(i)
-                    && !self.gates.kv_over(min_kv, || get(c))
+                    && !kv_over(c)
                     && !(load > 0 && until.get(&c.id).is_some_and(|&t| now < t))
                     && !(holder_load.is_some_and(|h| load >= h)
                         && feed.read::<DRAWN>(&mut held, i).overlap_blocks != best)
