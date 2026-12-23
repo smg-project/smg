@@ -1,7 +1,3 @@
-//! tt-tok: the adapter of the tiktoken Rust crate (`tiktoken-rs` 0.12.1), read directly: a `tiktoken.model` ranks file with the checkpoint
-//! class's regex pattern and special tokens (Kimi K3), or the crate's own `o200k_harmony` ranks (gpt-oss).
-//! The crate has no incremental decoder: the streamer below is the form a user writes
-//! over `decode_bytes` (bytes accumulated, the longest valid UTF-8 prefix emitted), named as such in the backend string.
 #![allow(clippy::expect_used)]
 
 #[path = "../../cells.rs"]
@@ -22,7 +18,6 @@ struct Tt {
     kind: String,
     specials: Vec<(String, u32)>,
     vocab: usize,
-    /// id of each single-byte token where the ranks hold one (the failure cells' invalid-UTF-8 inputs).
     byte_ids: HashMap<u8, u32>,
 }
 
@@ -35,7 +30,6 @@ impl Streamer for TtStream<'_> {
     fn step(&mut self, id: u32, out: &mut String) -> Result<bool, String> {
         let bytes = self.bpe.decode_bytes(&[id]).map_err(|e| e.to_string())?;
         self.held.extend_from_slice(&bytes);
-        // emit the longest valid prefix; keep an incomplete trailing sequence
         match std::str::from_utf8(&self.held) {
             Ok(s) => {
                 let any = !s.is_empty();
@@ -46,7 +40,6 @@ impl Streamer for TtStream<'_> {
             Err(e) => {
                 let valid = e.valid_up_to();
                 if e.error_len().is_some() {
-                    // an invalid sequence (not a truncation): replace it, as a lossy decode does
                     let s = String::from_utf8_lossy(&self.held).into_owned();
                     out.push_str(&s);
                     self.held.clear();
@@ -144,7 +137,6 @@ impl Tok for Tt {
     }
 }
 
-/// Kimi's pattern: `tokenization_kimi.py`'s `pat_str` list joined by `|` (the checkpoint class's own regex).
 const KIMI_PATTERN: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 fn read_specials(dir: &Path) -> Vec<(String, u32)> {
@@ -208,7 +200,6 @@ fn factory(dir: &Path, flags: &HashMap<String, String>) -> Result<Box<dyn Tok>, 
             byte_ids,
         )
     } else {
-        // the crate's own ranks for gpt-oss (o200k_harmony); the single-byte ids found by decoding every id once
         let bpe = tiktoken_rs::o200k_harmony().map_err(|e| e.to_string())?;
         let mut byte_ids = HashMap::new();
         let mut vocab = 0usize;

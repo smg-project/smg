@@ -1,6 +1,4 @@
-//! Count at most one failure per plugin per decision across bindings and pair sides on a thread.
-//! [`Unit::stream_failed`] counts stream failures separately. [`Unit::leave`] shares the latency
-//! thresholds. gRPC never arms the deciding thread because its CPU time cannot measure remote work.
+//! gRPC never arms the deciding thread because its CPU time cannot measure remote work.
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,7 +17,7 @@ use crate::plugins::shared::{
 
 #[derive(Debug)]
 pub(crate) struct Unit {
-    name: &'static str,
+    name: Box<str>,
     breaker: Breaker,
     latency: ThreadLocal<RefCell<Latency>>,
     /// Per decision on this thread, total round-trip charges and frame budgets in microseconds.
@@ -28,9 +26,9 @@ pub(crate) struct Unit {
 }
 
 impl Unit {
-    pub(crate) fn new(name: &'static str, spec: BreakerSpec) -> Self {
+    pub(crate) fn new(name: impl Into<Box<str>>, spec: BreakerSpec) -> Self {
         Self {
-            name,
+            name: name.into(),
             breaker: Breaker::new(spec),
             latency: ThreadLocal::new(),
             part: ThreadLocal::new(),
@@ -53,8 +51,6 @@ impl Unit {
         failed
     }
 
-    /// Report the failure even outside a decision, but mark only an open decision.
-    /// If this plugin fails one side of a pair, skip its in-flight answer for the other side.
     pub(crate) fn fail(&self, now_micros: u64) {
         let cell = self.part.get_or_default();
         let (mut part, charged, frames) = cell.get();
@@ -63,17 +59,14 @@ impl Unit {
         self.report(now_micros);
     }
 
-    /// Report a failure without marking a decision, as for a broken stream.
     pub(crate) fn report(&self, now_micros: u64) {
         if self.breaker.failure(now_micros) {
             self.opened("failures");
         }
     }
 
-    /// Pass the stream's failure time as `at`. Decisions may retry that stream no sooner than
-    /// [`RECONNECT_PAUSE`] (100 ms) later, regardless of breaker settings. Apply may retry at once.
-    /// To count a restart once across threads, report at most one failure per pause from the last
-    /// report's `at` across the plugin's `Decide` streams, including retries at apply.
+    /// Decisions may retry the stream no sooner than [`RECONNECT_PAUSE`] after `at`; report at most
+    /// one failure per pause across the plugin's `Decide` streams.
     pub(crate) fn stream_failed(&self, at: Instant, now: impl FnOnce() -> u64) {
         let mut counted = self.outage.lock();
         if counted.is_some_and(|last| at.saturating_duration_since(last) < RECONNECT_PAUSE) {
@@ -84,16 +77,13 @@ impl Unit {
         self.report(now());
     }
 
-    /// A failure stays marked until this thread opens the plugin for another decision.
     pub(crate) fn failed_in(&self, decision: u64) -> bool {
         let (part, _, _) = self.part.get_or_default().get();
         part.failed_in(decision)
     }
 
-    /// For latency, exclude host stalls. Charge the full round trip for a reply, even a late one.
-    /// For a miss, charge [`Budget::grant_missed`], which can be less than the frame sent if
-    /// the decision budget ended the wait early. Charge at least one microsecond either way.
-    /// Compare against the plugin's full frame even when the grant was shorter.
+    /// Charge the full round trip for a reply, even a late one; for a miss, charge
+    /// [`Budget::grant_missed`], which can be less than the frame sent.
     pub(crate) fn charge(&self, decision: u64, micros: u64, frame_micros: u64) {
         let cell = self.part.get_or_default();
         let (part, charged, frames) = cell.get();
@@ -106,7 +96,6 @@ impl Unit {
         }
     }
 
-    /// The plugin's spend so far in this thread's decision, in microseconds.
     pub(crate) fn charged(&self, decision: u64) -> u64 {
         let (part, charged, _) = self.part.get_or_default().get();
         if part.is_of(decision) {
@@ -116,10 +105,6 @@ impl Unit {
         }
     }
 
-    /// At the last close, sample the plugin's total charge for this decision on this thread
-    /// against its summed frames capped at the initial budget ([`Budget::sample_frame`]).
-    /// Skip a zero charge or frame. A window made up of misses at the plugin's own limit exceeds
-    /// the median threshold even for unread misses. A slow window opens a closed breaker.
     pub(crate) fn leave(&self, decision: u64, budget: &Budget, now: impl FnOnce() -> u64) {
         let cell = self.part.get_or_default();
         let (mut part, charged, frames) = cell.get();
@@ -141,10 +126,9 @@ impl Unit {
     }
 
     /// Warn once per opening with the same text and fields as the WebAssembly host.
-    /// All of this plugin's stages fall back during the cool-down.
     fn opened(&self, rule: &'static str) {
         tracing::warn!(
-            plugin = self.name,
+            plugin = &*self.name,
             rule,
             cooldown_micros = self.breaker.cooldown_micros(),
             "the plugin's breaker opened: its stages take their fallback for the cool-down"

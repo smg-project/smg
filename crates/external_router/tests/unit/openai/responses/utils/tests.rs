@@ -23,8 +23,6 @@ fn test_tool(name: &str) -> Tool {
     Tool::new(name.to_string(), "internal", schema)
 }
 
-/// The request the tests start from: one text input and, unless a test
-/// adds them, no tools of its own.
 fn hello_request() -> ResponsesRequest {
     ResponsesRequest {
         model: "gpt-5.4".to_string(),
@@ -464,9 +462,6 @@ async fn restore_original_tools_hides_builtin_list_tools_keeps_passthrough_call(
 
     restore_original_tools(&mut response, &original_body, Some(&session));
 
-    // Builtin mcp_list_tools is hidden — clients don't see the underlying
-    // MCP server for builtin-routed tools like web_search_preview.
-    // Builtin passthrough mcp_call remains visible.
     assert_eq!(
         response["output"],
         serde_json::json!([
@@ -484,12 +479,6 @@ async fn restore_original_tools_hides_builtin_list_tools_keeps_passthrough_call(
     );
 }
 
-/// Regression: when the client sends `conversation` as an object
-/// (`ConversationRef::Object { id }`), the non-streaming response patcher
-/// must emit a flat `{ "conversation": { "id": "conv_..." } }`. Before the
-/// `as_id()` fix, the old code interpolated the whole `ConversationRef`,
-/// serializing the `Object` variant as `{"id": "conv_..."}` and producing
-/// a nested `{"conversation": {"id": {"id": "conv_..."}}}`.
 #[test]
 fn patch_response_flattens_object_conversation_ref() {
     let original_body = ResponsesRequest {
@@ -506,7 +495,6 @@ fn patch_response_flattens_object_conversation_ref() {
         Some(&json!({ "id": "conv_abc" })),
         "object-form conversation must emit flat {{id}}, not nested {{id:{{id}}}}"
     );
-    // Negative guard: the inner value must be a string, not an object.
     let inner = response
         .get("conversation")
         .and_then(|v| v.get("id"))
@@ -517,7 +505,6 @@ fn patch_response_flattens_object_conversation_ref() {
     );
 }
 
-/// Regression: same invariant for the streaming SSE rewriter.
 #[test]
 fn rewrite_streaming_block_flattens_object_conversation_ref() {
     let original_body = ResponsesRequest {
@@ -527,13 +514,11 @@ fn rewrite_streaming_block_flattens_object_conversation_ref() {
         ..hello_request()
     };
 
-    // Minimal response.created SSE block with a `response` object to patch.
     let block = "event: response.created\n\
                      data: {\"type\":\"response.created\",\"response\":{}}\n";
 
     let rewritten = rewrite_streaming_block(block, &original_body, None).expect("block rewritten");
 
-    // Extract the `data:` line payload and re-parse it.
     let data_line = rewritten
         .lines()
         .find(|l| l.starts_with("data: "))

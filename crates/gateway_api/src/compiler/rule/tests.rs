@@ -95,7 +95,6 @@ fn redirect_defaults_to_302_and_refuses_odd_schemes() {
     let r = rule("filters: [{type: RequestRedirect, requestRedirect: {statusCode: 304}}]");
     assert!(compile_filters(r.filters.as_deref()).is_err());
 
-    // Path modifiers must begin with `/` (or be empty for ReplacePrefixMatch).
     for bad in [
         "filters: [{type: RequestRedirect, requestRedirect: {path: {type: ReplaceFullPath, replaceFullPath: '@evil.com'}}}]",
         "filters: [{type: RequestRedirect, requestRedirect: {path: {type: ReplaceFullPath, replaceFullPath: ''}}}]",
@@ -124,8 +123,6 @@ fn unsupported_and_incompatible_filters_are_refused() {
     let err = compile_filters(both.filters.as_deref()).unwrap_err();
     assert_eq!(err.reason(), "IncompatibleFilters");
 
-    // Repeatable but unsupported filters report the unsupported kind, not
-    // the repetition.
     let mirrors = rule(
         "filters:
          - {type: RequestMirror, requestMirror: {backendRef: {name: m, port: 80}}}
@@ -142,8 +139,6 @@ fn unsupported_and_incompatible_filters_are_refused() {
     let err = compile_filters(twice.filters.as_deref()).unwrap_err();
     assert_eq!(err.reason(), "IncompatibleFilters");
 
-    // A rule asking for a CORS policy or external authorization is refused,
-    // never served without it.
     for yaml in [
         "filters: [{type: CORS, cors: {allowOrigins: ['https://app.example.com']}}]",
         "filters: [{type: ExternalAuth, externalAuth: {protocol: HTTP, backendRef: {name: auth}}}]",
@@ -296,8 +291,6 @@ fn mirror_fraction_and_retry_validation() {
     assert!(compile_retry(rule("retry: {codes: [302]}").retry.as_ref()).is_err());
     assert!(compile_retry(rule("retry: {codes: [399]}").retry.as_ref()).is_err());
     assert!(compile_retry(rule("retry: {codes: [70000]}").retry.as_ref()).is_err());
-    // Upstream `attempts` is an unbounded int: decode it, then refuse
-    // values that do not fit.
     assert!(compile_retry(rule("retry: {attempts: -1}").retry.as_ref()).is_err());
     assert!(compile_retry(rule("retry: {attempts: 4294967296}").retry.as_ref()).is_err());
     assert_eq!(

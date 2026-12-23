@@ -1,5 +1,3 @@
-//! The filters of a rule or a backend, compiled to apply to a request.
-
 use http::{
     header::{HeaderName, HeaderValue},
     HeaderMap,
@@ -12,14 +10,12 @@ use super::backend::BackendTarget;
 pub enum RouteFilter {
     RequestHeaderModifier(HeaderModifier),
     ResponseHeaderModifier(HeaderModifier),
-    /// Answer with a redirect instead of forwarding.
     RequestRedirect(RequestRedirect),
     UrlRewrite(UrlRewrite),
     RequestMirror(RequestMirror),
 }
 
-/// Fraction of requests to mirror (`numerator / denominator`, `denominator >= 1`,
-/// `numerator <= denominator`).
+/// `denominator >= 1`, `numerator <= denominator`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirrorFraction {
     pub numerator: u32,
@@ -33,7 +29,7 @@ impl MirrorFraction {
         denominator: 1,
     };
 
-    /// Deterministic sampling decision from a caller-supplied roll.
+    /// Whether to mirror a request, given a random `roll` from the caller.
     pub fn should_mirror(self, roll: u64) -> bool {
         if self.numerator == 0 {
             return false;
@@ -45,8 +41,7 @@ impl MirrorFraction {
     }
 }
 
-/// A compiled `RequestMirror` filter targeting a resolved Service or
-/// InferencePool.
+/// A compiled `RequestMirror` filter targeting a resolved Service or InferencePool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestMirror {
     pub target: BackendTarget,
@@ -56,9 +51,7 @@ pub struct RequestMirror {
 /// Header edits, applied in the order `set`, `add`, `remove`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeaderModifier {
-    /// Headers to set, replacing any value present.
     pub set: Vec<(HeaderName, HeaderValue)>,
-    /// Headers to add beside any value present.
     pub add: Vec<(HeaderName, HeaderValue)>,
     pub remove: Vec<HeaderName>,
 }
@@ -81,14 +74,12 @@ impl HeaderModifier {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PathModifier {
     ReplaceFullPath(String),
-    /// Replace the part of the path the rule's prefix match matched.
     ReplacePrefixMatch(String),
 }
 
 impl PathModifier {
-    /// The path after the change. `matched_prefix` is the value of the
-    /// prefix match the request took ([`super::RouteMatch::matched_prefix`]);
-    /// without one a prefix replacement leaves the path as it is.
+    /// `matched_prefix` is the value of the prefix match the request took; without one a prefix
+    /// replacement leaves the path as it is.
     pub fn apply(&self, path: &str, matched_prefix: Option<&str>) -> String {
         match self {
             Self::ReplaceFullPath(full) => full.clone(),
@@ -129,14 +120,10 @@ impl PathModifier {
     }
 }
 
-/// A redirect answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRedirect {
-    /// The scheme of the target; the request's when unset.
     pub scheme: Option<String>,
-    /// The hostname of the target; the request's when unset.
     pub hostname: Option<String>,
-    /// The path change; the request's path when unset.
     pub path: Option<PathModifier>,
     /// The port of the target; derived from the scheme when unset.
     pub port: Option<u16>,
@@ -144,8 +131,7 @@ pub struct RequestRedirect {
 }
 
 impl RequestRedirect {
-    /// The `Location` of the redirect for a request. `host` is the request
-    /// host without its port, `listener_port` the port it arrived on.
+    /// `host` is the request host without its port, `listener_port` the port it arrived on.
     pub fn location(
         &self,
         request_scheme: &str,
@@ -192,7 +178,6 @@ fn well_known_port(scheme: &str) -> Option<u16> {
 /// A rewrite of the request before it is forwarded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UrlRewrite {
-    /// The host to send to the backend.
     pub hostname: Option<String>,
     pub path: Option<PathModifier>,
 }

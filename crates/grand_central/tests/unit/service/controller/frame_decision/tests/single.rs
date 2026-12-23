@@ -1,6 +1,3 @@
-//! Each decision uses one store snapshot and the holder's worker objects.
-//! Under a one-profile plan, prefill frames can stand alone, as can decode frames without a lease.
-
 use smg_worker::kv_events::port::BatchOutcome;
 
 use super::*;
@@ -19,7 +16,6 @@ use crate::{
     worker_host::tests::stored_chain,
 };
 
-/// If no stage can refuse by report, skip even a lent place. Other files keep their watched frames.
 #[test]
 fn a_served_decision_whose_stages_refuse_by_no_report_applies_nothing_at_the_other_files() {
     let store = Arc::new(MemoryStore::new().with_decision_slots(2));
@@ -43,8 +39,6 @@ fn a_served_decision_whose_stages_refuse_by_no_report_applies_nothing_at_the_oth
     );
 }
 
-/// Leases count in-flight requests per key and worker. Because the cap allows a handoff,
-/// the overload veto lifts for that key while its owner is below the cap.
 #[test]
 fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its_cap() {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a preset of this build");
@@ -55,7 +49,6 @@ fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its
     rule.inflight_cap = 2;
     document.generation = 1;
     document.view.headers = manual.view.headers.clone();
-    // The rule names the key's header, so the view leaves out the ring's block.
     document.view.routing_key = None;
     document.set_rule(0, Some(rule));
     let store = Arc::new(MemoryStore::new());
@@ -90,7 +83,6 @@ fn a_served_key_under_a_capped_rule_keeps_an_owner_over_its_thresholds_below_its
     assert_ne!(next, owner, "the key's owner is at its cap");
 }
 
-/// `Late` files both leases between the filter's first reads and the `count-first` pick.
 #[test]
 fn a_served_lease_filed_after_a_records_first_read_moves_nothing_the_decision_reads() {
     let store = Arc::new(MemoryStore::new());
@@ -139,7 +131,6 @@ fn a_served_lease_filed_after_a_records_first_read_moves_nothing_the_decision_re
     assert_eq!(first(&next), Some(members[0]), "the next reads the two");
 }
 
-/// Fewest-request placement needs lease counts even if no stage declares that dependency.
 #[test]
 fn a_served_placement_by_the_fewest_requests_reads_the_leases_on_file() {
     let ruled = |assignment: Assignment, pick: &str| {
@@ -191,7 +182,6 @@ struct Handed {
     kept: Vec<WorkerId>,
 }
 
-/// The `random` picker, keeping what each decision is handed.
 #[derive(Debug)]
 struct Hands(Arc<Mutex<Vec<Handed>>>);
 
@@ -226,8 +216,6 @@ impl Picker for Hands {
     }
 }
 
-/// Only the asking gateway's vetoes active at decision time on the decider's clock apply.
-/// An unserved model skips the stages.
 #[test]
 fn a_served_decision_is_handed_its_gateways_vetoes_its_instant_and_the_budget_left() {
     let heard = Arc::new(Mutex::new(Vec::new()));
@@ -288,8 +276,6 @@ fn a_served_decision_is_handed_its_gateways_vetoes_its_instant_and_the_budget_le
     assert_eq!(asked, None, "decided over no worker");
 }
 
-/// Even if the shared engine advances, the original generation's picker must make the pick
-/// and hear the issue.
 #[test]
 fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_worlds() {
     let did = Arc::new(Mutex::new(Vec::new()));
@@ -301,7 +287,6 @@ fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_w
         Box::new(Which { made, did })
     };
     catalog.picker("which", stage).expect("a free name");
-    // Change the profile so the second generation has a distinct picker.
     let spec = |generation: u64, filters: &str| {
         let text = format!(
             r#"{{
@@ -345,7 +330,6 @@ fn a_decision_whose_world_a_generation_replaced_is_decided_and_filed_under_its_w
     assert_eq!(standing, 2, "the later generation stands");
 }
 
-/// Host-supplied prompt overlap, as named rows or a column.
 struct Fed<'a> {
     frame: FrameRequest<'a>,
     named: Option<AffinityRows<'a>>,
@@ -371,7 +355,6 @@ impl LendsLists for Fed<'_> {
     }
 }
 
-/// This profile takes no sample, so rows are uncapped. Both feeds must break the tie alike.
 #[test]
 fn a_served_request_decides_by_the_rows_named_under_no_cap_as_by_the_column_filled_from_them() {
     let document: PolicySpec = serde_json::from_str(
@@ -443,7 +426,6 @@ fn a_served_request_decides_by_the_rows_named_under_no_cap_as_by_the_column_fill
     assert!(picked.len() > 1, "the deepest holders tie: {picked:?}");
 }
 
-/// Use a custom stage because none of the built-ins here keeps reports.
 #[test]
 fn a_request_is_given_the_snapshot_where_its_document_reads_reports_and_keeps_none() {
     let applied = |document: &str| {
@@ -497,7 +479,6 @@ fn a_request_is_given_the_snapshot_where_its_document_reads_reports_and_keeps_no
     );
 }
 
-/// Vary the unreachable and vetoed positions by role to expose use of the wrong list.
 #[test]
 fn a_frame_that_stands_alone_takes_its_own_phases_list_by_that_roles_places_and_vetoes() {
     let store = Arc::new(MemoryStore::new());
@@ -543,7 +524,6 @@ fn a_frame_that_stands_alone_takes_its_own_phases_list_by_that_roles_places_and_
     assert_eq!(named(OTHER, behind), BTreeSet::from(decodes));
 }
 
-/// For each mismatched term, a member and a nonmember must get the same refusal.
 #[test]
 fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
     use crate::store::LeaseRefused;
@@ -579,7 +559,6 @@ fn a_pick_of_no_member_meets_the_stores_word_on_its_term_first() {
     assert_eq!(store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// When the decision's world lists the worker, filing skips the store lookup that would miss.
 #[test]
 fn a_pick_under_a_world_that_lists_its_worker_is_filed_behind_the_rows_leave() {
     let store = Arc::new(MemoryStore::new());
@@ -632,7 +611,6 @@ fn crediting(credit: bool) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// Default facts supply time zero and no report, so this read neither ends nor ages any send.
 fn sent_tokens(store: &MemoryStore, worker: WorkerId) -> u64 {
     let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
     let row = Candidate {
@@ -642,8 +620,6 @@ fn sent_tokens(store: &MemoryStore, worker: WorkerId) -> u64 {
     count.read(&RequestFacts::default(), &row).tokens
 }
 
-/// With uncached credit, the issue counts what is left to prefill and the dispatch adds nothing.
-/// Without credit, the pick still reports overlap but the count takes the prompt whole.
 #[test]
 fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit() {
     for credit in [true, false] {
@@ -711,7 +687,6 @@ fn a_served_send_to_a_holder_counts_the_prompt_left_to_prefill_under_the_credit(
     }
 }
 
-/// Only the first target can have recorded overlap. Without it, dispatch counts the full prompt.
 #[test]
 fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit() {
     let store = Arc::new(MemoryStore::new());
@@ -771,7 +746,6 @@ fn a_served_dispatch_behind_its_picks_first_target_counts_whole_under_the_credit
     assert_eq!(whole, 1_024 + 4_096, "a record that keeps no statement");
 }
 
-/// A frame of `id` decided and filed at `now` as a deciding thread files it: its lease.
 fn filed_at(store: &MemoryStore, objects: &Objects<Members>, id: u8, now: Instant) -> Lease {
     let frame = frame_for(BOOKED, id, u64::from(id));
     let request = Checked::new(frame).expect("a frame the record holds");
@@ -786,7 +760,6 @@ fn filed_at(store: &MemoryStore, objects: &Objects<Members>, id: u8, now: Instan
     })
 }
 
-/// What the document's first count of sends reads of `row` at `now_micros`, on the engine's clock.
 fn read_at(store: &MemoryStore, row: &Candidate, now_micros: u64) -> CreditedDispatches {
     let count = store.deciding(|world| Arc::clone(&world.spec().engine().sent_credits[0]));
     let facts = RequestFacts {
@@ -796,7 +769,6 @@ fn read_at(store: &MemoryStore, row: &Candidate, now_micros: u64) -> CreditedDis
     count.read(&facts, row)
 }
 
-/// The requests the document's first count of sends reads on `worker`, as [`sent_tokens`] reads.
 fn sent_requests(store: &MemoryStore, worker: WorkerId) -> u32 {
     let row = Candidate {
         id: worker,
@@ -805,8 +777,6 @@ fn sent_requests(store: &MemoryStore, worker: WorkerId) -> u32 {
     read_at(store, &row, 0).requests
 }
 
-/// A gateway tells the dispatch a round trip behind its answer: the request decided in between
-/// reads the single in the count from its issue on.
 #[test]
 fn a_served_single_is_counted_at_its_issue_and_its_dispatch_to_its_first_target_counts_none() {
     let store = Arc::new(MemoryStore::new());
@@ -839,8 +809,6 @@ fn a_served_single_is_counted_at_its_issue_and_its_dispatch_to_its_first_target_
     );
 }
 
-/// A record that says its issue was counted: the dispatch to the pick's first target counts
-/// nothing, and one to another target counts there.
 #[test]
 fn a_single_counted_at_its_issue_is_counted_at_its_dispatch_behind_its_picks_first_target() {
     let store = Arc::new(MemoryStore::new());
@@ -890,8 +858,6 @@ fn a_single_counted_at_its_issue_is_counted_at_its_dispatch_behind_its_picks_fir
     assert_eq!(sent_requests(&store, first), 0, "and nothing on the first");
 }
 
-/// No end is told without a load limit: a report of the worker sampled at the issue or later ends
-/// the send, as it ends a pair's decode issued and never sent.
 #[test]
 fn a_served_single_that_is_never_sent_counts_until_its_workers_next_report() {
     let store = Arc::new(MemoryStore::new());
@@ -926,8 +892,6 @@ fn a_served_single_that_is_never_sent_counts_until_its_workers_next_report() {
     );
 }
 
-/// A resize keeps the worker's id while replacing its DP rank; an issue counted behind that resize
-/// must not recreate the old rank's credit row.
 #[test]
 fn a_single_issued_behind_a_resize_does_not_recreate_the_old_ranks_credit_row() {
     use crate::{
@@ -999,8 +963,6 @@ fn a_single_issued_behind_a_resize_does_not_recreate_the_old_ranks_credit_row() 
     );
 }
 
-/// Under a plan that pairs no side, a prefill or decode frame that stands alone carries a single's
-/// lease, is counted at its issue, and its dispatch to target 0 adds nothing.
 #[test]
 fn a_standalone_prefill_or_decode_frame_is_counted_at_its_issue_and_not_again_at_dispatch() {
     let store = Arc::new(MemoryStore::new());
@@ -1060,7 +1022,6 @@ fn a_standalone_prefill_or_decode_frame_is_counted_at_its_issue_and_not_again_at
     }
 }
 
-/// The controller disables per-profile holder rows even if the supplied catalog allows them.
 #[test]
 fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_catalog() {
     let aware = PolicySpec::preset("cache_aware").expect("a built-in preset");
@@ -1094,11 +1055,9 @@ fn a_controller_refuses_a_second_holders_profile_by_rows_of_its_own_over_any_cat
     }
 }
 
-/// Frames carry no estimate. Only `single` supports matching on estimated uncached tokens.
-/// The gateway reads any profile override before the controller can estimate them.
 #[test]
 fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catalog() {
-    let shaped = |held: bool, rest: &str| {
+    let shaped = |held: bool, rest: &str, fallback: &str| {
         let admissions = r#""admissions": { "batch": {
             "load_limits": { "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] },
             "scheduler": { "mode": "enforce", "retry_after_s": { "min": 1, "max": 2 },
@@ -1111,7 +1070,7 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
               {admissions}
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {rest} }},
-                {{ "profile": "warm" }}
+                {{ {fallback} }}
               ]
             }}"#
         );
@@ -1119,48 +1078,39 @@ fn a_controller_takes_a_match_by_the_estimate_on_a_single_binding_over_any_catal
     };
     let says = || StageRegistry::builtin().estimating_uncached_tokens();
     let alone = r#""profile": "cold""#;
-    assert!(shaped(false, alone).validate_in(&says(), &[]).is_ok());
+    let warm = r#""profile": "warm""#;
+    let pair = r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#;
+    let epd =
+        r#""plan": "epd", "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#;
+    assert!(shaped(false, alone, warm).validate_in(&says(), &[]).is_ok());
     let taken = [
-        (false, alone),
-        (true, r#""profile": "cold", "admission": "batch""#),
-    ];
-    let field = "bindings[0].match.uncached_tokens";
-    let refused = [
+        (false, alone, warm),
+        (true, r#""profile": "cold", "admission": "batch""#, warm),
+        (false, pair, pair),
+        (false, epd, epd),
+        (false, r#""profile": "cold", "override": "allowed""#, warm),
         (
-            r#""profile": "cold", "override": "allowed""#,
-            "bindings[0].override",
-            "a profile that a request names where its estimated uncached tokens choose its binding",
+            false,
+            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }, "override": "allowed""#,
+            pair,
         ),
         (
-            r#""plan": "pd-pair", "profile": { "prefill": "cold", "decode": "warm" }"#,
-            field,
-            "the uncached-tokens matcher",
-        ),
-        (
+            false,
             r#""plan": "epd",
-               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" }"#,
-            field,
-            "the uncached-tokens matcher",
+               "profile": { "encode": "cold", "prefill": "warm", "decode": "warm" },
+               "override": "allowed""#,
+            epd,
         ),
     ];
     for handed in [StageRegistry::builtin(), says()] {
         let served = Controller::served_catalog(handed);
-        for (held, rest) in taken {
-            let checked = shaped(held, rest).validate_in(&served, &[]);
+        for (held, rest, fallback) in taken {
+            let checked = shaped(held, rest, fallback).validate_in(&served, &[]);
             assert!(checked.is_ok(), "{rest}: {:?}", checked.err());
-        }
-        for (rest, at, lacks) in refused {
-            let told = match shaped(false, rest).validate_in(&served, &[]) {
-                Err(SpecError::NotInBuild { path, what }) => (path, what),
-                other => panic!("{rest}: not refused as lacking: {:?}", other.err()),
-            };
-            assert_eq!(told, (at.to_owned(), lacks), "{rest}");
         }
     }
 }
 
-/// The gateway uses the full prompt. Bindings split only by estimate must agree on the key
-/// and ring rule. A frame fact such as prompt size can distinguish keys at both ends.
 #[test]
 fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_states() {
     let shaped = |rings: [&str; 2], first: &str, second: &str| {
@@ -1170,13 +1120,16 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
         let text = format!(
             r#"{{
               "apiVersion": "smg.policy/v1",
-              "view": {{ "headers": ["x-long", "x-short", "x-session", "x-user"] }},
-              "profiles": {{ "cold": {cold}, "warm": {warm} }},
+              "view": {{
+                "headers": ["x-session"],
+                "routing_key": {{ "sources": [{{ "header": "x-session" }}] }}
+              }},
+              "profiles": {{ "cold": {cold}, "warm": {warm}, "plain": {{ "filter": ["healthy"], "pick": "best" }} }},
               "sessions": {{
-                "long": {{ "sticky_header": "x-long" }},
-                "short": {{ "sticky_header": "x-short" }},
-                "session": {{ "sticky_header": "x-session" }},
-                "user": {{ "sticky_header": "x-user" }}
+                "long": {{ "issue_session_id": true }},
+                "short": {{}},
+                "session": {{ "issue_session_id": true }},
+                "user": {{}}
               }},
               "bindings": [
                 {{ "match": {{ "model": "m", "uncached_tokens": {{ "min": 4096 }} }}, {first} }},
@@ -1224,18 +1177,66 @@ fn a_controller_holds_the_bindings_an_estimate_tells_apart_to_what_a_frame_state
     assert_eq!(checked([near, ""], cold, warm), unlike());
     assert_eq!(checked(["", wide], cold, warm), unlike());
     assert_eq!(checked([near, ""], cold, cold), Ok(()));
+
+    let pair = |p: &str, d: &str| {
+        format!(r#""plan": "pd-pair", "profile": {{ "prefill": "{p}", "decode": "{d}" }}"#)
+    };
+    assert_eq!(
+        checked([near, near], &pair("cold", "cold"), &pair("warm", "warm")),
+        Ok(())
+    );
+    assert_eq!(
+        checked([near, ""], &pair("cold", "warm"), &pair("warm", "warm")),
+        unlike()
+    );
+    assert_eq!(
+        checked(["", wide], &pair("cold", "cold"), &pair("cold", "warm")),
+        unlike()
+    );
+    assert_eq!(
+        checked([near, wide], &pair("cold", "cold"), &pair("warm", "warm")),
+        unlike()
+    );
+
+    let epd = |e: &str, p: &str, d: &str| {
+        format!(
+            r#""plan": "epd", "profile": {{ "encode": "{e}", "prefill": "{p}", "decode": "{d}" }}"#
+        )
+    };
+    let keyed_ring = r#""score": ["consistent-hash"],"#;
+    assert_eq!(
+        checked(
+            [keyed_ring, keyed_ring],
+            &epd("cold", "cold", "cold"),
+            &epd("warm", "warm", "warm")
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        checked(
+            ["", keyed_ring],
+            &epd("cold", "cold", "cold"),
+            &epd("warm", "cold", "cold")
+        ),
+        unlike()
+    );
+    assert_eq!(
+        checked(
+            [keyed_ring, near],
+            &epd("cold", "plain", "plain"),
+            &epd("warm", "plain", "plain")
+        ),
+        unlike()
+    );
 }
 
-/// Without a fallback, the full prompt may exceed the upper bound even when the estimate fits.
-/// The frame can then lack both a key and a ring place.
 #[test]
 fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
-    // A view with explicit key sources precludes a sessions rule that names its own header.
     let shaped = |ring: &str, range: &str, key: &str, rest: &str, behind: &str| {
         let rules = if rest.is_empty() {
             ""
         } else {
-            r#""sessions": { "sticky": { "sticky_header": "x-session" } },"#
+            r#""sessions": { "sticky": {} },"#
         };
         let text = format!(
             r#"{{
@@ -1274,8 +1275,8 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
         told("view.routing_key", key)
     );
     assert_eq!(
-        checked("", most, "", sticky, ""),
-        told("bindings[0].sessions", key)
+        checked("", most, keyed, sticky, ""),
+        told("view.routing_key", key)
     );
     assert_eq!(checked("", most, "", "", ""), Ok(()));
     let hashed = r#""score": [{ "consistent-hash": { "prefix_tokens": 256 } }],"#;
@@ -1309,16 +1310,34 @@ fn a_controller_holds_an_estimates_binding_to_the_frame_of_no_binding() {
     assert_eq!(checked("", least, numbered, "", fallback), Ok(()));
 
     let named = r#", { "match": { "model": "m" }, "profile": "warm", "override": "allowed" }"#;
-    let name =
-        "a profile that a request names where its estimated uncached tokens choose its binding";
-    assert_eq!(
-        checked("", least, "", "", named),
-        told("bindings[1].override", name)
+    assert_eq!(checked("", least, "", "", named), Ok(()));
+
+    let epd_alone: PolicySpec = serde_json::from_str(
+        r#"{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {
+            "enc": { "filter": ["healthy"], "score": ["consistent-hash"], "pick": "best" },
+            "plain": { "filter": ["healthy"], "pick": "best" }
+          },
+          "bindings": [{
+            "match": { "model": "m", "uncached_tokens": { "max": 2048 } },
+            "plan": "epd",
+            "profile": { "encode": "enc", "prefill": "plain", "decode": "plain" }
+          }]
+        }"#,
+    )
+    .expect("a policy document");
+    let refused = epd_alone.validate_in(&served, &[]).err();
+    assert!(
+        matches!(
+            refused,
+            Some(SpecError::NotInBuild { ref path, what })
+                if path == "bindings[0].profile" && what == ring
+        ),
+        "epd encode ring alone under max must be refused: {refused:?}"
     );
 }
 
-/// The controller lends its ring when the frame supplies a place. Frames can omit places,
-/// so prefix depth must still fit the view's blocks.
 #[test]
 fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
     let depth: PolicySpec = serde_json::from_str(
@@ -1341,8 +1360,6 @@ fn a_controller_says_no_word_of_a_lent_ring_over_any_catalog() {
     }
 }
 
-/// A frame can supply only the binding profile's ring places. In-process placement uses
-/// the canary's own ring rule when the canary takes the request.
 #[test]
 fn a_controller_refuses_a_canary_that_reads_a_ring_by_a_place_of_its_own_over_any_catalog() {
     let refused_in = |catalog: &StageRegistry, live: &str, canary: &str, depth: Option<u32>| {

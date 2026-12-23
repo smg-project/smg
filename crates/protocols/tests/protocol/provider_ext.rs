@@ -1,7 +1,3 @@
-//! Provider extension fields must survive the HTTP router's
-//! deserialize→serialize round trip, and tool_choice validation must
-//! accept "auto"/"none" without tools.
-
 use std::borrow::Cow;
 
 use openai_protocol::{
@@ -224,8 +220,6 @@ fn kimi_profile_rejects_tools_on_user_and_assistant() {
 
 #[test]
 fn non_kimi_models_ignore_message_tools_of_any_shape() {
-    // The capture is raw JSON, so a malformed value on a role that only the
-    // Kimi profile inspects is dropped as before rather than failing parsing.
     for model in ["gpt-4o-mini", "MiniMax-M3"] {
         for role in ["user", "assistant", "system", "developer"] {
             for tools in [json!({"name": "x"}), json!([{}]), json!("x"), json!(null)] {
@@ -299,8 +293,6 @@ fn kimi_profile_rejects_tools_of_any_shape_on_user_and_assistant() {
 
 #[test]
 fn kimi_profile_allows_tools_on_developer_like_system() {
-    // `developer` supersedes `system` in the OpenAI spec, and the verifier
-    // has no case for it, so it follows the system rule.
     let req = kimi_request(json!([declaring(
         "developer",
         json!(""),
@@ -311,7 +303,6 @@ fn kimi_profile_allows_tools_on_developer_like_system() {
 
 #[test]
 fn kimi_profile_rejects_an_empty_tools_list_on_user() {
-    // The contract keys on the key being declared, not on its contents.
     let mut req: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "kimi-k3",
         "messages": [{"role": "user", "content": "hi", "tools": []}]
@@ -367,8 +358,6 @@ fn kimi_ext_request(model: &str) -> Value {
 
 #[test]
 fn openai_profile_drops_kimi_extensions_on_normalize() {
-    // Typed so Kimi can reject them, they must not reach an OpenAI backend:
-    // the same outcome as when serde dropped the unknown key.
     let out = normalized(kimi_ext_request("gpt-4o"));
     for message in out["messages"].as_array().expect("messages") {
         assert!(message.get("tools").is_none(), "{message}");
@@ -385,8 +374,6 @@ fn minimax_profile_drops_kimi_extensions_on_normalize() {
 
 #[test]
 fn kimi_profile_keeps_its_extensions_on_normalize() {
-    // Kept on every role: the system tools are the feature, and the user and
-    // assistant ones stay for the profile's rules to reject with a 400.
     let out = normalized(kimi_ext_request("kimi-k3"));
     for message in out["messages"].as_array().expect("messages") {
         assert!(message.get("tools").is_some(), "{message}");
@@ -395,8 +382,6 @@ fn kimi_profile_keeps_its_extensions_on_normalize() {
 
 #[test]
 fn vendor_model_ids_in_paths_and_aggregator_prefixes_keep_kimi_extensions() {
-    // Profile selection must agree with the parser factories, or a working
-    // feature disappears silently on a mis-detected id.
     for model in [
         "/models/Kimi-K3",
         "moonshotai/kimi-k2",
@@ -413,9 +398,8 @@ fn vendor_model_ids_in_paths_and_aggregator_prefixes_keep_kimi_extensions() {
 
 #[test]
 fn stripping_runs_before_validation_so_tool_choice_required_needs_request_tools() {
-    // For a non-Kimi model the system-message tools are gone by the time
-    // rule 7 runs, so nothing can satisfy tool_choice=required: a 400, not a
-    // 200 that the backend then cannot honour.
+    // A tool-choice `required` check runs after the system-message tools are stripped for non-Kimi
+    // models, so without request tools nothing can satisfy it and the result is a 400.
     let mut req: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "gpt-4o",
         "messages": [
@@ -428,7 +412,6 @@ fn stripping_runs_before_validation_so_tool_choice_required_needs_request_tools(
     req.normalize();
     assert!(error_codes(&req).contains(&"tool_choice_requires_tools".to_string()));
 
-    // The Kimi profile keeps them, so the same request validates there.
     let mut req: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "kimi-k3",
         "messages": [
@@ -476,8 +459,6 @@ fn allowed(name: &str) -> Value {
 
 #[test]
 fn named_tool_choice_resolves_against_dynamic_tools() {
-    // Only dynamic tools, on either role that may declare them: a declared
-    // name is accepted and an unknown one rejected, for both choice shapes.
     for role in ["system", "developer"] {
         let known = dynamic_tools_request(role, Value::Null, named("get_weather"));
         assert!(
@@ -509,7 +490,6 @@ fn named_tool_choice_resolves_against_dynamic_tools() {
 
 #[test]
 fn named_tool_choice_sees_dynamic_tools_beside_request_tools() {
-    // Unrelated request-level tools must not hide a dynamic tool's name.
     for role in ["system", "developer"] {
         let req = dynamic_tools_request(
             role,
@@ -532,12 +512,10 @@ fn kimi_request(messages: Value) -> ChatCompletionRequest {
     normalized_request(json!({"model": "kimi-k3", "messages": messages}))
 }
 
-/// A system-like message declaring dynamic tools.
 fn declaring(role: &str, content: Value, tools: &[Value]) -> Value {
     json!({"role": role, "content": content, "tools": tools})
 }
 
-/// The message of the first validation error carrying `code`.
 fn error_message(req: &ChatCompletionRequest, code: &str) -> String {
     let Err(errors) = req.validate() else {
         return String::new();
@@ -554,7 +532,6 @@ fn error_message(req: &ChatCompletionRequest, code: &str) -> String {
 
 #[test]
 fn kimi_profile_rejects_content_with_dynamic_tools() {
-    // KVV test_content_and_dynamic_tools_nonempty_rejected.
     for role in ["system", "developer"] {
         for content in [json!("not empty"), json!([{"type": "text", "text": "x"}])] {
             let req = kimi_request(json!([declaring(
@@ -570,18 +547,15 @@ fn kimi_profile_rejects_content_with_dynamic_tools() {
         }
         let req = kimi_request(json!([declaring(role, json!(""), &[named("get_weather")])]));
         assert!(req.validate().is_ok(), "{role}: {:?}", error_codes(&req));
-        // An empty list is not a declaration, so content stays legal beside it.
         let req = kimi_request(json!([declaring(role, json!("hi"), &[])]));
         assert!(req.validate().is_ok(), "{role}: {:?}", error_codes(&req));
     }
-    // System content defaults to empty when omitted.
     let req = kimi_request(json!([{"role": "system", "tools": [named("get_weather")]}]));
     assert!(req.validate().is_ok(), "{:?}", error_codes(&req));
 }
 
 #[test]
 fn kimi_profile_rejects_unsupported_dynamic_tool_type() {
-    // KVV test_unsupported_tool_type_rejected and test_mixed_valid_and_bogus_type_tools_rejected.
     let bogus = json!({"type": "bogus", "function": {"name": "x"}});
     let req = kimi_request(json!([declaring(
         "system",
@@ -613,8 +587,6 @@ fn kimi_profile_rejects_unsupported_dynamic_tool_type() {
 
 #[test]
 fn kimi_profile_rejects_invalid_dynamic_tool_names() {
-    // KVV test_invalid_dynamic_tool_name_rejected, plus the characters the
-    // ASCII-identifier grammar excludes and the verifier never sends.
     let too_long = "a".repeat(257);
     for name in [
         "",
@@ -655,9 +627,6 @@ fn kimi_profile_rejects_invalid_dynamic_tool_names() {
 
 #[test]
 fn kimi_profile_rejects_duplicate_dynamic_tool_names() {
-    // KVV test_duplicate_dynamic_tool_names_rejected,
-    // test_duplicate_tool_names_across_dynamic_messages_rejected and
-    // test_duplicate_tool_name_between_global_and_dynamic_rejected.
     let dup = || named("dup");
     for request in [
         json!({"messages": [declaring("system", json!(""), &[dup(), dup()])]}),
@@ -670,7 +639,6 @@ fn kimi_profile_rejects_duplicate_dynamic_tool_names() {
             declaring("developer", json!(""), &[dup()])
         ]}),
         json!({"tools": [dup()], "messages": [declaring("system", json!(""), &[dup()])]}),
-        // KVV's [stream] variants: the same rule fires on streaming requests.
         json!({
             "stream": true,
             "stream_options": {"include_usage": true},
@@ -695,8 +663,6 @@ fn kimi_profile_rejects_duplicate_dynamic_tool_names() {
 
 #[test]
 fn kimi_profile_accepts_dynamic_tools_at_any_position() {
-    // KVV positive shapes: first, after a plain system prompt and a turn, last,
-    // three in one message, a nested schema, strict=false.
     let nested = json!({"type": "function", "function": {
         "name": "nested_tool",
         "parameters": {"type": "object", "properties": {
@@ -747,8 +713,6 @@ fn kimi_profile_accepts_dynamic_tools_at_any_position() {
 
 #[test]
 fn kimi_profile_accepts_distinct_global_and_dynamic_tools() {
-    // KVV test_global_and_dynamic_tools_coexist and
-    // test_two_dynamic_messages_with_distinct_tools.
     let user = json!({"role": "user", "content": "what is the weather in beijing?"});
     let req = normalized_request(json!({
         "model": "kimi-k3",
@@ -772,8 +736,6 @@ fn kimi_profile_accepts_distinct_global_and_dynamic_tools() {
 
 #[test]
 fn kimi_profile_leaves_request_level_tools_unjudged() {
-    // Request-level names only seed the duplicate set; their own shape is
-    // not held to the dynamic-tool rules.
     for tools in [
         json!([named("bad@name")]),
         json!([named("dup"), named("dup")]),
@@ -807,7 +769,6 @@ fn non_kimi_models_ignore_dynamic_tool_rules() {
 
 #[test]
 fn non_k3_kimi_models_keep_dynamic_tool_rules() {
-    // Profile-wide, like the role rule in non_k3_kimi_models_keep_openai_sampling.
     let req = normalized_request(json!({
         "model": "moonshotai/kimi-k2",
         "messages": [declaring("system", json!(""), &[named("dup"), named("dup")])]
@@ -862,21 +823,18 @@ fn unanswered_request(model: &str) -> ChatCompletionRequest {
 
 #[test]
 fn minimax_profile_enforces_tool_history_strictness() {
-    // MPV 16_08: unknown tool_call_id
     let mismatch = tool_history_request("MiniMax-M3", "call_999", "{}");
     assert!(
         has_code(&mismatch, "tool_call_id_mismatch"),
         "{:?}",
         error_codes(&mismatch)
     );
-    // MPV 16_12: invalid JSON arguments
     let malformed = tool_history_request("MiniMax-M3", "call_1", "{invalid json}");
     assert!(
         has_code(&malformed, "tool_call_arguments_invalid_json"),
         "{:?}",
         error_codes(&malformed)
     );
-    // valid history passes
     assert!(
         tool_history_request("MiniMax-M3", "call_1", "{\"city\":\"Beijing\"}")
             .validate()
@@ -894,7 +852,6 @@ fn minimax_profile_requires_arguments_to_be_a_json_object_when_present() {
             error_codes(&req)
         );
     }
-    // An empty or blank string is how a zero-argument call is often spelled.
     for arguments in ["", "  "] {
         let req = tool_history_request("MiniMax-M3", "call_1", arguments);
         assert!(
@@ -903,7 +860,6 @@ fn minimax_profile_requires_arguments_to_be_a_json_object_when_present() {
             error_codes(&req)
         );
     }
-    // An absent field is not malformed JSON.
     let absent = history_request(
         "MiniMax-M3",
         json!([
@@ -929,9 +885,7 @@ fn minimax_profile_rejects_unanswered_tool_calls() {
 
 #[test]
 fn long_tool_histories_validate_in_linear_time() {
-    // 100k calls answered in reverse order. The 2 s bound is a generous
-    // tripwire (the quadratic version took seconds at this size), not a
-    // measured budget; a breach on a loaded runner is noise.
+    // The 2 s bound is a loose tripwire against quadratic behavior, not a measured budget.
     let n = 100_000;
     let calls: Vec<Value> = (0..n).map(|i| tool_call(&format!("call_{i}"))).collect();
     let mut messages = vec![
@@ -955,7 +909,6 @@ fn long_tool_histories_validate_in_linear_time() {
 
 #[test]
 fn minimax_profile_rejects_reused_tool_call_ids_across_turns() {
-    // Both calls are answered, so only conversation-wide uniqueness catches it.
     let req = history_request(
         "MiniMax-M3",
         json!([
@@ -993,8 +946,6 @@ fn minimax_profile_rejects_a_second_answer_to_an_answered_call() {
 
 #[test]
 fn kimi_and_the_default_profile_tolerate_loose_tool_history() {
-    // KVV requires invalid-JSON history arguments to be ACCEPTED for Kimi;
-    // a self-hosted model (no vendor profile) leaves the history to the engine.
     for model in ["kimi-k3", "qwen3-8b"] {
         assert!(
             tool_history_request(model, "call_1", "{invalid json}")
@@ -1017,15 +968,12 @@ fn kimi_and_the_default_profile_tolerate_loose_tool_history() {
 
 #[test]
 fn openai_tolerates_loose_arguments_but_pairs_tool_messages() {
-    // The public API takes any string as historical arguments ...
     assert!(
         tool_history_request("gpt-4o-mini", "call_1", "{invalid json}")
             .validate()
             .is_ok(),
         "gpt-4o-mini must tolerate loose arguments"
     );
-    // ... and rejects a tool message that answers no issued call, and a
-    // tool_calls turn left unanswered (the recorded public-API behaviour).
     let mismatch = tool_history_request("gpt-4o-mini", "call_999", "{}");
     assert!(
         has_code(&mismatch, "tool_call_id_not_found"),
@@ -1197,9 +1145,6 @@ fn minimax_merges_root_parts_and_text_into_one_parts_list() {
     assert_eq!(messages[1]["content"], json!("Be terse"));
 }
 
-/// The date and the location a root message carries for the template's
-/// system slot survive the read and the write; a root without them writes
-/// neither key.
 #[test]
 fn minimax_root_keeps_its_date_and_location() {
     let request = |root: &Value| {
@@ -1221,9 +1166,6 @@ fn minimax_root_keeps_its_date_and_location() {
     assert_eq!(normalized(request(&bare))["messages"][0], bare);
 }
 
-/// Merged roots keep, for the date and for the location, the first one a
-/// root names: a root that names none, or an empty text, does not blank a
-/// later root's.
 #[test]
 fn minimax_merged_roots_keep_the_first_date_and_location() {
     let merged = normalized(json!({
@@ -1458,7 +1400,6 @@ fn kimi_profile_accepts_the_verifier_sampling_set() {
 
 #[test]
 fn kimi_profile_rejects_off_contract_sampling() {
-    // KVV tests/params wrong_value cases, each pinned to its own rule.
     for (fields, code) in [
         (json!({"temperature": 1.1}), "temperature_not_allowed"),
         (json!({"temperature": 2.0}), "temperature_not_allowed"),
@@ -1480,7 +1421,6 @@ fn kimi_profile_rejects_off_contract_sampling() {
             error_codes(&req)
         );
     }
-    // Out of the OpenAI range as well: rejected, by whichever rule fires first.
     assert!(sampling_request("kimi-k3", json!({"temperature": -0.1}))
         .validate()
         .is_err());
@@ -1512,7 +1452,6 @@ fn non_k3_kimi_models_keep_openai_sampling() {
         bare.normalize();
         assert_eq!(bare.temperature, None, "{model}");
         assert_eq!(bare.top_p, None, "{model}");
-        // The dynamic-tools role rule stays profile-wide.
         assert!(
             error_codes(&request_with_tools_on_role(model, "user"))
                 .iter()
@@ -1544,6 +1483,29 @@ fn k3_ids_in_paths_and_prefixes_get_the_sampling_pins() {
 }
 
 #[test]
+fn medium_thinking_effort_belongs_to_k31_and_not_k3_or_k310() {
+    use openai_protocol::profile::ProviderProfile;
+    const K31_OVER_K3: &str = "version-pin/kimi-k3.1-pro";
+    const K3_OVER_K31: &str = "version-pin/kimi-k3";
+    ProviderProfile::register_model_aliases([
+        (K31_OVER_K3, "version-target/kimi-k3"),
+        (K3_OVER_K31, "version-target/kimi-k3.1-pro"),
+    ]);
+    for (model, accepts) in [
+        (K31_OVER_K3, false),
+        (K3_OVER_K31, true),
+        ("moonshotai/Kimi-K3.1-Pro", true),
+        ("nvidia/Kimi-K3.1-Pro-NVFP4", true),
+        ("kimi_k3.1", true),
+        ("kimi-k3", false),
+        ("kimi-k3.10", false),
+    ] {
+        let req = sampling_request(model, json!({"thinking":{"effort":"medium"}}));
+        assert_eq!(req.validate().is_ok(), accepts, "{model}");
+    }
+}
+
+#[test]
 fn k3_rejects_invalid_thinking_effort_and_adaptive_type() {
     for (thinking, code) in [
         (
@@ -1551,7 +1513,6 @@ fn k3_rejects_invalid_thinking_effort_and_adaptive_type() {
             "thinking_effort_invalid",
         ),
         (json!({"effort": "bogus"}), "thinking_effort_invalid"),
-        // Rejected even when thinking is off: the rule keys on the field.
         (
             json!({"type": "disabled", "effort": "medium"}),
             "thinking_effort_invalid",
@@ -1565,7 +1526,6 @@ fn k3_rejects_invalid_thinking_effort_and_adaptive_type() {
             error_codes(&req)
         );
     }
-    // An unknown `type` fails at the parse boundary (400 json_parse_error).
     assert!(serde_json::from_value::<ChatCompletionRequest>(json!({
         "model": "kimi-k3",
         "messages": [{"role": "user", "content": "hi"}],
@@ -1576,7 +1536,6 @@ fn k3_rejects_invalid_thinking_effort_and_adaptive_type() {
 
 #[test]
 fn k3_accepts_disabled_with_any_keep() {
-    // KVV: `keep != "all"` rejection is skipped upstream; the renderer ignores keep.
     for thinking in [
         json!({"type": "disabled", "keep": "none"}),
         json!({"type": "enabled", "keep": "all", "effort": "low"}),
@@ -1626,7 +1585,6 @@ fn effective_tool_names(value: Value) -> Vec<String> {
 fn effective_tools_merge_request_and_dynamic_tools() {
     let tool = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object"}}});
 
-    // Request-level tools come first, then dynamic tools in message order.
     let merged = effective_tool_names(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1638,7 +1596,6 @@ fn effective_tools_merge_request_and_dynamic_tools() {
     }));
     assert_eq!(merged, ["global", "dynamic_a", "dynamic_b"]);
 
-    // Dynamic tools alone are still tools.
     let dynamic_only = effective_tool_names(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1648,7 +1605,6 @@ fn effective_tools_merge_request_and_dynamic_tools() {
     }));
     assert_eq!(dynamic_only, ["get_weather"]);
 
-    // Tools on other roles are not part of the set.
     let none = effective_tool_names(json!({
         "model": "kimi-k3",
         "messages": [{"role": "user", "content": "hi"}]
@@ -1672,7 +1628,6 @@ fn tool_lists_are_borrowed_from_the_request_where_nothing_narrows_them() {
         serde_json::from_value(value).expect("request deserializes")
     };
 
-    // Request-level tools and a choice that narrows nothing: the request's own list, as it is.
     let plain = request(json!({
         "model": "self-hosted-model",
         "messages": [{"role": "user", "content": "hi"}],
@@ -1682,7 +1637,6 @@ fn tool_lists_are_borrowed_from_the_request_where_nothing_narrows_them() {
     assert!(matches!(plain.effective_tool_list(), Cow::Borrowed(tools) if tools.len() == 2));
     assert!(matches!(plain.callable_tools(), Cow::Borrowed(tools) if tools.len() == 2));
 
-    // A named choice narrows: the narrowed list is the request's subset.
     let named = request(json!({
         "model": "self-hosted-model",
         "messages": [{"role": "user", "content": "hi"}],
@@ -1694,7 +1648,6 @@ fn tool_lists_are_borrowed_from_the_request_where_nothing_narrows_them() {
         matches!(named.callable_tools(), Cow::Owned(tools) if tools.len() == 1 && tools[0].function.name == "b")
     );
 
-    // A tool declared on a message joins the request's: one list that chains both.
     let dynamic = request(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1707,7 +1660,6 @@ fn tool_lists_are_borrowed_from_the_request_where_nothing_narrows_them() {
         matches!(dynamic.effective_tool_list(), Cow::Owned(tools) if tools.len() == 2 && tools[1].function.name == "get_weather")
     );
 
-    // No tools anywhere: an empty list, borrowed.
     let none = request(json!({
         "model": "self-hosted-model",
         "messages": [{"role": "user", "content": "hi"}]
@@ -1719,7 +1671,6 @@ fn tool_lists_are_borrowed_from_the_request_where_nothing_narrows_them() {
 fn callable_tools_follow_tool_choice_across_request_and_dynamic_tools() {
     let tool = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object"}}});
 
-    // `required` keeps every tool: request-level first, then dynamic.
     let required = callable_tool_names(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1731,7 +1682,6 @@ fn callable_tools_follow_tool_choice_across_request_and_dynamic_tools() {
     }));
     assert_eq!(required, ["get_stock_price", "get_weather"]);
 
-    // A named choice narrows dynamic tools the same way as request-level ones.
     let named = callable_tool_names(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1742,7 +1692,6 @@ fn callable_tools_follow_tool_choice_across_request_and_dynamic_tools() {
     }));
     assert_eq!(named, ["get_time"]);
 
-    // `allowed_tools` keeps the listed functions from either origin.
     let allowed = callable_tool_names(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1757,7 +1706,6 @@ fn callable_tools_follow_tool_choice_across_request_and_dynamic_tools() {
     }));
     assert_eq!(allowed, ["get_news", "get_weather"]);
 
-    // No tools anywhere: nothing the choice could force.
     let none = callable_tool_names(json!({
         "model": "kimi-k3",
         "messages": [{"role": "user", "content": "hi"}],
@@ -1766,7 +1714,6 @@ fn callable_tools_follow_tool_choice_across_request_and_dynamic_tools() {
     assert!(none.is_empty());
 }
 
-/// `declares_tools` on a request as the HTTP layer hands it on (normalized).
 #[expect(clippy::expect_used, reason = "test helper")]
 fn declares_tools(value: Value) -> bool {
     let mut req: ChatCompletionRequest =
@@ -1780,14 +1727,12 @@ fn declares_tools_reads_request_and_message_declarations_alike() {
     let tool = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object"}}});
     let user = json!({"role": "user", "content": "hi"});
 
-    // Request-level only.
     assert!(declares_tools(json!({
         "model": "kimi-k3",
         "messages": [user],
         "tools": [tool("get_time")]
     })));
 
-    // Message-level only: not a request without tools.
     assert!(declares_tools(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1796,7 +1741,6 @@ fn declares_tools_reads_request_and_message_declarations_alike() {
         ]
     })));
 
-    // Both.
     assert!(declares_tools(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1806,7 +1750,6 @@ fn declares_tools_reads_request_and_message_declarations_alike() {
         "tools": [tool("get_time")]
     })));
 
-    // No declaration anywhere.
     assert!(!declares_tools(
         json!({"model": "kimi-k3", "messages": [user]})
     ));
@@ -1817,10 +1760,6 @@ fn declares_tools_resolves_conflicting_declarations_as_effective_tools_does() {
     let tool = |name: &str| json!({"type": "function", "function": {"name": name, "parameters": {"type": "object"}}});
     let user = json!({"role": "user", "content": "hi"});
 
-    // An empty request-level list beside a message's declaration still declares
-    // tools, and the message's tool is the effective set; the empty list
-    // switches the calls off through the normalizer's `tool_choice: none`, as
-    // it does without the message.
     let mut empty_list: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "kimi-k3",
         "messages": [
@@ -1838,8 +1777,6 @@ fn declares_tools_resolves_conflicting_declarations_as_effective_tools_does() {
         Some(ToolChoice::Value(ToolChoiceValue::None))
     ));
 
-    // A message's declaration under a profile that reads none widens nothing,
-    // with or without the normalizer's pass over foreign extensions.
     let unread: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "self-hosted-model",
         "messages": [
@@ -1862,10 +1799,8 @@ fn declares_tools_resolves_conflicting_declarations_as_effective_tools_does() {
 #[test]
 fn a_registered_alias_of_kimi_k3_takes_its_sampling_rules() {
     use openai_protocol::{profile::ProviderProfile, validated::Normalizable};
-    // K3 is read from the names the served model is served under, not from
-    // the name as sent: an opaque alias of a K3 model gets the contract's
-    // sampling defaults and pins. Names unique to this test: the alias table
-    // is process-wide.
+    // K3 is detected from the names the served model is served under, not the name as sent; alias
+    // registrations are process-wide, so each test needs a unique alias.
     const ALIAS: &str = "chat-under-an-opaque-alias-of-k3";
     ProviderProfile::register_model_aliases([(ALIAS, "kimi-k3")]);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);
@@ -1891,8 +1826,6 @@ fn a_registered_alias_of_kimi_k3_takes_its_sampling_rules() {
 #[test]
 fn another_vendors_name_for_kimi_k3_takes_its_sampling_rules() {
     use openai_protocol::{profile::ProviderProfile, validated::Normalizable};
-    // A GLM-named alias of `kimi-k3` takes the Kimi profile from the model it
-    // reaches, and K3's pins with it: its own name carries no contract here.
     const ALIAS: &str = "glm-5-name-of-a-k3-model";
     ProviderProfile::register_model_aliases([(ALIAS, "kimi-k3")]);
     assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Kimi);

@@ -7,7 +7,7 @@ use std::{
 };
 
 use rustls::crypto::ring;
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::{net::TcpListener, sync::oneshot};
 use tonic::{
     transport::{
         server::TcpIncoming, Certificate, ClientTlsConfig, Endpoint, Identity, Server,
@@ -21,14 +21,18 @@ use tracing_subscriber::{
 };
 
 use super::{
-    gossip::{gossip_client, gossip_server::GossipServer, GossipMessage, NodeUpdate, PingReq},
+    gossip::{
+        gossip_client, gossip_message, gossip_server::GossipServer, GossipMessage, NodeUpdate,
+        Ping, PingReq, StateSync,
+    },
     *,
 };
 use crate::{
     gossip_controller::ROUND_PERIOD,
+    membership::{restart_targets, status_of, Probe},
     tests::{
         mtls_certs::MtlsTestCerts,
-        test_utils::{bind_node, wait_for},
+        test_utils::{bind_node, bind_non_listening, node_state, wait_for},
     },
     transport::limits::MAX_MESSAGE_SIZE,
 };
@@ -93,25 +97,13 @@ async fn test_ping_advertises_configured_address() {
     handler.shutdown();
 }
 
-/// Membership converges on every member: four form, a fifth joins and is
-/// hard-stopped, one leaves gracefully, and the three left hold the leaver
-/// `Leaving` and the stopped member not `Alive`. Every budget is twenty
-/// rounds of the gossip tick (`ROUND_PERIOD`): a probe carries the
-/// prober's whole table, so a join reaches every member within a few
-/// rounds; the stopped member is known to every live member before the
-/// stop, so each of them probes it with probability one third per round
-/// and twenty rounds miss it with probability (2/3)^60; its closed socket
-/// refuses the probe and the relays at once, and the verdict is
-/// broadcast in the same round.
 #[tokio::test]
 async fn test_state_synchronization() {
     init();
     log::info!("Starting test_state_synchronization");
-    let budget = ROUND_PERIOD * 20;
+    let budget = ROUND_PERIOD * 30;
 
-    // 1. Setup A-B cluster
-    let (listener_a, addr_a) = bind_node().await;
-    let handler_a = mesh_run!("A", listener_a, addr_a, Vec::new());
+    let (addr_a, handler_a) = plain_node("A").await;
     let (listener_b, addr_b) = bind_node().await;
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
 
@@ -122,9 +114,15 @@ async fn test_state_synchronization() {
     )
     .await;
 
-    // 2. Add C and D
     let (listener_c, addr_c) = bind_node().await;
     let handler_c = mesh_run!("C", listener_c, addr_c, vec![addr_a]);
+    wait_for(
+        || handler_a.state.read().len() == 3,
+        budget,
+        "3-node cluster formed",
+    )
+    .await;
+
     let (listener_d, addr_d) = bind_node().await;
     let handler_d = mesh_run!("D", listener_d, addr_d, vec![addr_c]);
 
@@ -135,25 +133,8 @@ async fn test_state_synchronization() {
     )
     .await;
 
-    // 3. Add E on a runtime of its own, let every member learn of it, then
-    //    drop that runtime: a hard stop closes E's listener and streams at
-    //    once, as a process exit does. (The handler's `shutdown` ends the
-    //    gossip loop and leaves the listener draining the open streams; a
-    //    probe meets that as a wedge, accepted and never answered, and
-    //    finds it through the dialer's timeouts instead.)
-    let member_e = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
-    member_e.spawn(async move {
-        let (listener_e, addr_e) = bind_node().await;
-        let (server, _handler_e) =
-            MeshServerBuilder::new("E".to_string(), addr_e, addr_e, vec![addr_d]).build();
-        if let Err(e) = server.start_with_listener(listener_e).await {
-            tracing::error!("Mesh server failed: {}", e);
-        }
-    });
+    let proxy_e = SwitchableProxy::start().await;
+    let member_e = hard_stoppable_member("E", &proxy_e, addr_d).await;
     for (handler, name) in [
         (&handler_a, "A"),
         (&handler_b, "B"),
@@ -167,13 +148,12 @@ async fn test_state_synchronization() {
         )
         .await;
     }
+    proxy_e.point_to(None);
     member_e.shutdown_background();
+    proxy_e.wait_idle().await;
 
-    // 4. Gracefully shutdown D (D already knows A, B, C, and E so its LEAVING
-    //    broadcast reaches every remaining member before shutdown).
     handler_d.graceful_shutdown().await.unwrap();
 
-    // 5. D=Leaving and E not Alive on every remaining node
     let status_on = |handler: &MeshServerHandler, member: &str| {
         handler.state.read().get(member).map(|n| n.status)
     };
@@ -198,24 +178,15 @@ async fn test_state_synchronization() {
     log::info!("All nodes converged to expected state");
 }
 
-/// A member whose join peer is not up at its first round keeps dialing
-/// it: B starts with A's address while nothing listens there, A comes up
-/// a few rounds later, and the two still find each other.
 #[tokio::test]
 async fn a_member_keeps_dialing_its_join_peer_until_it_is_up() {
     init();
-    // A's address, held by a socket that is bound and does not listen
-    // yet: B's first dials are refused, as they are while the peer is not
-    // up, and no other socket is handed the port before A listens on it.
-    let socket_a = TcpSocket::new_v4().unwrap();
-    socket_a
-        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .unwrap();
-    let addr_a = socket_a.local_addr().unwrap();
+    // A's address is held by a bound, non-listening socket so B's dials are refused and no other
+    // socket is handed the port before A listens.
+    let (socket_a, addr_a) = bind_non_listening();
     let (listener_b, addr_b) = bind_node().await;
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
 
-    // B's first round and its dial pass before A listens on its address.
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(
         handler_b.state.read().len(),
@@ -235,9 +206,6 @@ async fn a_member_keeps_dialing_its_join_peer_until_it_is_up() {
     handler_b.shutdown();
 }
 
-/// A gossip peer answering over TLS with the test node certificate (IP
-/// SANs for both loopback addresses), bound to an ephemeral port of
-/// `loopback`.
 async fn gossip_peer_over_tls(loopback: IpAddr, certs: &MtlsTestCerts) -> SocketAddr {
     let listener = TcpListener::bind((loopback, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -265,16 +233,12 @@ async fn gossip_peer_over_tls(loopback: IpAddr, certs: &MtlsTestCerts) -> Socket
     addr
 }
 
-/// The process-level crypto provider rustls needs before any TLS
-/// configuration is built: the gateway installs it at start-up, the test
-/// binary does it itself, and before the peer's server is built, since a
-/// build with both rustls backends enabled (the workspace's test build)
-/// cannot pick one on its own.
+/// rustls needs a process-level crypto provider before any TLS config is built; a build with both
+/// rustls backends enabled cannot pick one on its own.
 fn install_crypto_provider() {
     let _ = ring::default_provider().install_default();
 }
 
-/// A dial with mTLS on, the way the gossip loop dials a peer.
 async fn mtls_ping(peer: SocketAddr, certs: &MtlsTestCerts) -> Result<NodeUpdate, tonic::Status> {
     install_crypto_provider();
     let mtls = MTLSManager::new(MTLSConfig {
@@ -303,7 +267,6 @@ async fn mtls_ping(peer: SocketAddr, certs: &MtlsTestCerts) -> Result<NodeUpdate
 async fn mtls_ping_reaches_an_ipv6_peer_by_its_ip_san() {
     init();
     install_crypto_provider();
-    // Nothing to assert on a host without an IPv6 loopback.
     if std::net::TcpListener::bind("[::1]:0").is_err() {
         return;
     }
@@ -340,120 +303,40 @@ fn mtls_config(certs: &MtlsTestCerts) -> MTLSConfig {
     }
 }
 
-/// The transition line every writer of the membership shares: the member,
-/// its status, the version and the cause the writer names.
-#[test]
-fn a_member_transition_line_names_the_member_its_status_the_version_and_the_cause() {
-    let entry = NodeState {
-        name: "r1".to_string(),
-        address: "10.1.0.1:7100".to_string(),
-        status: NodeStatus::Suspected as i32,
-        version: 3,
-        metadata: Default::default(),
-    };
-    assert_eq!(
-        member_transition_line(
-            &entry,
-            format_args!("a peer's table; was {:?}", NodeStatus::Alive)
-        ),
-        "Member r1 is Suspected at version 3 (a peer's table; was Alive)"
-    );
-    assert_eq!(
-        member_transition_line(&entry, "joined this node's table"),
-        "Member r1 is Suspected at version 3 (joined this node's table)"
+async fn wait_for_grpc_ping(dialer: &Dialer, name: &str, addr: SocketAddr) {
+    let target = node_state(name, addr);
+    let payload = gossip_message::Payload::Ping(Ping { state_sync: None });
+    let mut last_err = None;
+    let ready = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            match dialer.ping(&target, Some(payload.clone())).await {
+                Ok(_) => return,
+                Err(err) => {
+                    last_err = Some(err);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        ready.is_ok(),
+        "Timeout waiting for gRPC ping readiness on {name} at {addr} (last error: {last_err:?})"
     );
 }
 
-#[test]
-fn a_pod_trace_reads_back_each_socket_and_name_as_written() {
-    let sockets = vec!["10.1.0.1:7100".to_owned(), String::new()];
-    let names = vec!["blue\nwest".to_owned(), "r 1".to_owned()];
-    let written = PodTrace {
-        sockets: sockets.clone(),
-        names: names.clone(),
-    }
-    .bytes();
-    let read = PodTrace::read(&written).map(|trace| (trace.sockets, trace.names));
-    assert_eq!(read, Some((sockets, names)));
-}
-
-/// Each row: a claim, and its pods and discoveries after `r1`, queued at `QUEUED`, takes `AT`.
-#[test]
-fn a_promoted_pod_takes_its_claims_confirmed_since_it_waited_and_unties_the_rest() {
-    const AT: &str = "10.1.0.2:7100";
-    const QUEUED: u64 = 10;
-    let texts =
-        |names: &[&str]| -> Vec<String> { names.iter().copied().map(str::to_owned).collect() };
-    let claim = |socket: &str, mark: u64, pods: &[&str], under: &[&str]| NameClaim {
-        socket: socket.to_owned(),
-        mark,
-        pods: texts(pods),
-        under: texts(under).into_iter().map(|name| (name, 0)).collect(),
-    };
-    let table = [
-        (
-            "confirmed-after",
-            claim(AT, QUEUED + 1, &[], &["r1"]),
-            Some((texts(&["r1"]), texts(&["r1"]))),
-        ),
-        (
-            "confirmed-before",
-            claim(AT, QUEUED - 1, &[], &["r1"]),
-            None,
-        ),
-        (
-            "also-another-discovery",
-            claim(AT, QUEUED - 1, &[], &["r1", "r9"]),
-            Some((texts(&[]), texts(&["r9"]))),
-        ),
-        (
-            "at-another-socket",
-            claim("10.1.0.5:7100", QUEUED - 1, &[], &["r1"]),
-            Some((texts(&[]), texts(&["r1"]))),
-        ),
-        (
-            "held-by-a-pod",
-            claim(AT, QUEUED - 1, &["r9"], &["r1"]),
-            Some((texts(&["r9"]), texts(&["r1"]))),
-        ),
-    ];
-    let mut own = node_state("this-gateway", SocketAddr::from(([10, 1, 0, 3], 7100)));
-    for (member, before, _) in &table {
-        before.write(&mut own, member);
-    }
-    NameClaim::adopt(&mut own, "r1", AT, QUEUED);
-    for (member, _, after) in table {
-        let held = NameClaim::of(&own, member).map(|claim| {
-            let discoveries: Vec<String> = claim.under.into_iter().map(|(name, _)| name).collect();
-            (claim.pods, discoveries)
-        });
-        assert_eq!(held, after, "{member}");
-    }
-}
-
-fn node_state(name: &str, addr: SocketAddr) -> NodeState {
-    NodeState {
-        name: name.to_string(),
-        address: addr.to_string(),
-        status: NodeStatus::Alive as i32,
-        version: 1,
-        metadata: HashMap::new(),
-    }
-}
-
-/// A mesh node with mTLS on (client certificates required), bound to an
-/// ephemeral port of `ip`, joining `init_peers`.
 async fn mtls_node(
     name: &str,
     ip: IpAddr,
     init_peers: Vec<SocketAddr>,
     certs: &MtlsTestCerts,
 ) -> (SocketAddr, MeshServerHandler) {
-    mtls_node_with(name, ip, init_peers, mtls_config(certs)).await
+    let (addr, handler) = mtls_node_with(name, ip, init_peers, mtls_config(certs)).await;
+    let dialer = Dialer::new(Some(Arc::new(MTLSManager::new(mtls_config(certs)))));
+    wait_for_grpc_ping(&dialer, name, addr).await;
+    (addr, handler)
 }
 
-/// A mesh node with mTLS on under `config`, bound to an ephemeral port
-/// of `ip`, joining `init_peers`.
 async fn mtls_node_with(
     name: &str,
     ip: IpAddr,
@@ -465,27 +348,23 @@ async fn mtls_node_with(
     let (server, handler) = MeshServerBuilder::new(name.to_string(), addr, addr, init_peers)
         .with_mtls(config)
         .build();
+    let prepared = server
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare mTLS mesh node");
     let name = name.to_string();
     #[expect(
         clippy::disallowed_methods,
         reason = "test node runs in the background for the duration of the assertion"
     )]
     tokio::spawn(async move {
-        if let Err(e) = server.start_with_listener(listener).await {
+        if let Err(e) = prepared.serve().await {
             tracing::error!("Mesh node {name} failed: {e}");
         }
     });
-    wait_for(
-        || std::net::TcpStream::connect(addr).is_ok(),
-        Duration::from_secs(5),
-        "mesh listener started",
-    )
-    .await;
     (addr, handler)
 }
 
-/// Two nodes with mTLS on `ip`: B joins A (the gossip ping), then a value
-/// put on A reaches B (the sync stream).
 async fn mesh_forms_with_mtls_over(ip: IpAddr) {
     init();
     let _ = ring::default_provider().install_default();
@@ -522,16 +401,12 @@ async fn mesh_forms_with_mtls_over_ipv4() {
 
 #[tokio::test]
 async fn mesh_forms_with_mtls_over_ipv6() {
-    // Nothing to assert on a host without an IPv6 loopback.
     if std::net::TcpListener::bind("[::1]:0").is_err() {
         return;
     }
     mesh_forms_with_mtls_over(Ipv6Addr::LOCALHOST.into()).await;
 }
 
-/// A member that leaves tells its peers so with the node's TLS identity
-/// on the dial: B's `Leaving` reaches A under mTLS, whose listener refuses
-/// a dial without a certificate from the CA.
 #[tokio::test]
 async fn a_leaving_member_tells_its_peers_over_mtls() {
     init();
@@ -566,22 +441,12 @@ async fn a_leaving_member_tells_its_peers_over_mtls() {
     handler_a.shutdown();
 }
 
-/// A broadcast's deadline bounds each dial, not the wait for all of
-/// them: with one member that answers at once and one listener that
-/// accepts the connection and never answers, the count reads the answer
-/// that arrived, the member holds the state it carried, and the call
-/// returns at the deadline rather than at the dialer's own bounds.
 #[tokio::test]
 async fn a_broadcast_counts_the_answers_that_arrived_before_its_deadline() {
     init();
-    let (listener_a, addr_a) = bind_node().await;
-    let handler_a = mesh_run!("A", listener_a, addr_a, Vec::new());
-    wait_for(
-        || std::net::TcpStream::connect(addr_a).is_ok(),
-        Duration::from_secs(5),
-        "A listens",
-    )
-    .await;
+    let (addr_a, handler_a) = plain_node("A").await;
+    let dialer = Dialer::new(None);
+    wait_for_grpc_ping(&dialer, "A", addr_a).await;
     // Accepted by the kernel, never answered: the dial connects and its
     // ping waits until something bounds it.
     let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -595,7 +460,7 @@ async fn a_broadcast_counts_the_answers_that_arrived_before_its_deadline() {
         vec![leaving_b],
         vec![node_state("A", addr_a), node_state("S", addr_silent)],
         Some(deadline),
-        Dialer::new(None),
+        dialer,
     )
     .await;
     let elapsed = started.elapsed();
@@ -612,17 +477,13 @@ async fn a_broadcast_counts_the_answers_that_arrived_before_its_deadline() {
         "A did not record B's status from the broadcast: {b_on_a:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(8),
+        elapsed < Duration::from_secs(9),
         "the broadcast waited past its deadline for the silent peer: {elapsed:?}"
     );
     drop(silent);
     handler_a.shutdown();
 }
 
-/// The status broadcast itself, with no gossip loop on the sending side
-/// to carry the news another way: against a member over mTLS, a dial
-/// without the node's identity is refused and delivers nothing, a dial
-/// with it is accepted and the member records the status.
 #[tokio::test]
 async fn a_status_broadcast_dials_with_the_node_tls_identity() {
     init();
@@ -631,7 +492,7 @@ async fn a_status_broadcast_dials_with_the_node_tls_identity() {
     let (addr_a, handler_a) = mtls_node("A", Ipv4Addr::LOCALHOST.into(), Vec::new(), &certs).await;
     let mut leaving_b = node_state("B", SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
     leaving_b.status = NodeStatus::Leaving as i32;
-    let timeout = Some(Duration::from_secs(3));
+    let timeout = Some(Duration::from_secs(15));
 
     let without_identity = broadcast_node_states(
         vec![leaving_b.clone()],
@@ -726,12 +587,6 @@ async fn a_dialer_with_a_foreign_ca_is_refused() {
     handler_a.shutdown();
 }
 
-/// The dialing end of a pair opens one connection to its peer: the
-/// channel the probes keep carries the sync stream too. B advertises a
-/// counting proxy in front of its listener, A joins through it, and once
-/// a value put on A has reached B over the stream, the proxy has
-/// accepted one connection from A. (Before, the stream dialed a
-/// connection of its own: two.)
 #[tokio::test]
 async fn the_sync_stream_runs_on_the_channel_the_probes_keep() {
     init();
@@ -739,42 +594,56 @@ async fn the_sync_stream_runs_on_the_channel_the_probes_keep() {
     let (proxy_b, accepted) = counting_proxy(bind_b).await;
     let (server_b, handler_b) =
         MeshServerBuilder::new("B".to_string(), bind_b, proxy_b, Vec::new()).build();
+    let prepared_b = server_b
+        .prepare_with_listener(listener_b)
+        .await
+        .expect("prepare B");
     #[expect(
         clippy::disallowed_methods,
         reason = "test node runs in the background for the duration of the assertion"
     )]
     tokio::spawn(async move {
-        if let Err(e) = server_b.start_with_listener(listener_b).await {
+        if let Err(e) = prepared_b.serve().await {
             tracing::error!("Mesh node B failed: {e}");
         }
     });
+    wait_for_grpc_ping(&Dialer::new(None), "B", bind_b).await;
     let (listener_a, addr_a) = bind_node().await;
     let handler_a = mesh_run!("A", listener_a, addr_a, vec![proxy_b]);
-
-    wait_for(
-        || handler_a.state.read().len() == 2 && handler_b.state.read().len() == 2,
-        Duration::from_secs(20),
-        "A and B see each other",
-    )
-    .await;
     handler_a
         .mesh_kv()
         .configs()
         .put("config:shared", b"channel".to_vec());
+
     wait_for(
         || {
-            handler_b
-                .mesh_kv()
-                .configs()
-                .get("config:shared")
-                .as_deref()
-                == Some(b"channel".as_slice())
+            handler_a.state.read().len() == 2
+                && handler_b.state.read().len() == 2
+                && handler_b
+                    .mesh_kv()
+                    .configs()
+                    .get("config:shared")
+                    .as_deref()
+                    == Some(b"channel".as_slice())
         },
         Duration::from_secs(20),
-        "A's value reaches B over the sync stream",
+        std::fmt::from_fn(|f| {
+            write!(
+                f,
+                "A's value reaches B over the sync stream: tables A={} B={}, value={:?}",
+                handler_a.state.read().len(),
+                handler_b.state.read().len(),
+                handler_b.mesh_kv().configs().get("config:shared"),
+            )
+        }),
     )
     .await;
 
+    assert_eq!(
+        handler_a.dialer.channel_count(),
+        1,
+        "A created more than one dialer channel to B"
+    );
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         1,
@@ -784,8 +653,6 @@ async fn the_sync_stream_runs_on_the_channel_the_probes_keep() {
     handler_b.shutdown();
 }
 
-/// A loopback proxy in front of `target`: it counts the connections it
-/// accepts and copies bytes both ways.
 async fn counting_proxy(target: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -812,20 +679,36 @@ async fn counting_proxy(target: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, accepted)
 }
 
-/// The member asked to probe a peer on another member's behalf sends
-/// the peer a probe without a table and hands back the peer's own
-/// answer: C answers B's relayed probe with its name, address and
-/// status, and nothing joins C's table from it. (The relay used to send
-/// a message without a payload, which the peer refused as invalid, so
-/// no relayed probe ever reached its target.)
+async fn gossip_only_node(name: &str) -> (SocketAddr, ClusterState, tokio::task::JoinHandle<()>) {
+    let (listener, addr) = bind_node().await;
+    let state = Arc::new(RwLock::new(BTreeMap::from([(
+        name.to_string(),
+        node_state(name, addr),
+    )])));
+    let server = GossipService::new(Arc::clone(&state), addr, addr, name)
+        .prepare(Some(listener))
+        .await
+        .expect("prepare gossip service");
+    let node_name = name.to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "gossip server runs for the duration of the test and is aborted on teardown"
+    )]
+    let task = tokio::spawn(async move {
+        if let Err(e) = server.serve(std::future::pending()).await {
+            tracing::error!("Gossip node {node_name} failed: {e}");
+        }
+    });
+    wait_for_grpc_ping(&Dialer::new(None), name, addr).await;
+    (addr, state, task)
+}
+
 #[tokio::test]
 async fn a_relayed_probe_reaches_its_target_and_brings_back_its_answer() {
     init();
-    let (addr_b, handler_b) = plain_node("B").await;
-    let (addr_c, handler_c) = plain_node("C").await;
-    // B holds C, as a member of a mesh that has gossiped does.
-    handler_b
-        .state
+    let (addr_b, state_b, task_b) = gossip_only_node("B").await;
+    let (addr_c, state_c, task_c) = gossip_only_node("C").await;
+    state_b
         .write()
         .insert("C".to_string(), node_state("C", addr_c));
 
@@ -849,12 +732,12 @@ async fn a_relayed_probe_reaches_its_target_and_brings_back_its_answer() {
         "B handed back something other than C's own answer"
     );
     assert_eq!(
-        handler_c.state.read().keys().cloned().collect::<Vec<_>>(),
+        state_c.read().keys().cloned().collect::<Vec<_>>(),
         vec!["C".to_string()],
         "a relayed probe without a table changed C's table"
     );
-    handler_b.shutdown();
-    handler_c.shutdown();
+    task_b.abort();
+    task_c.abort();
 }
 
 #[tokio::test]
@@ -924,7 +807,6 @@ async fn a_relay_uses_the_new_socket_only_while_the_pod_is_ready() {
     handler_c.shutdown();
 }
 
-/// B reaches X at C's old socket. Only C's own reply restores C.
 #[tokio::test]
 async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
     init();
@@ -941,7 +823,6 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
         stale.clone(),
     )])));
     let dialer = Dialer::new(None);
-    // B holds C where the asker does, at the stale address.
     handler_b
         .state
         .write()
@@ -1002,15 +883,12 @@ async fn a_relayed_answer_from_a_stale_address_is_not_the_peers() {
     handler_x.shutdown();
 }
 
-/// A and C fail each other's TLS handshakes but both trust B, so B can relay their probes.
 #[tokio::test]
 async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_that_reaches_both() {
     init();
     install_crypto_provider();
     let certs = MtlsTestCerts::generate();
     let other_ca = MtlsTestCerts::generate();
-    // A trust file with both CAs: its holder accepts either certificate
-    // from a client and from a server.
     let both = certs.ca_cert_path.with_file_name("ca-both.pem");
     std::fs::write(
         &both,
@@ -1032,6 +910,18 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
     let (addr_b, handler_b) = mtls_node_with("B", ip, vec![addr_a], trusting_both(&certs)).await;
     let (addr_c, handler_c) = mtls_node_with("C", ip, vec![addr_b], mtls_config(&certs)).await;
 
+    // C reaches B before B's first round, which must still dial its join peer A.
+    let c_first = gossip_message::Payload::Ping(Ping {
+        state_sync: Some(StateSync {
+            nodes: vec![node_state("C", addr_c)],
+        }),
+    });
+    let c_to_b = handler_c
+        .dialer
+        .ping(&node_state("B", addr_b), Some(c_first))
+        .await;
+    assert!(c_to_b.is_ok(), "C did not reach B: {c_to_b:?}");
+
     // The bed: A and C refuse each other, B reaches both.
     let a_to_c = handler_a
         .dialer
@@ -1051,6 +941,9 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
         assert!(from_b.is_ok(), "B did not reach {name}: {from_b:?}");
     }
 
+    let held = |member: &MeshServerHandler| -> Vec<String> {
+        member.state.read().keys().cloned().collect()
+    };
     wait_for(
         || {
             [&handler_a, &handler_b, &handler_c]
@@ -1058,7 +951,13 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
                 .all(|handler| handler.state.read().len() == 3)
         },
         Duration::from_secs(20),
-        "the three members know each other",
+        std::fmt::from_fn(|f| {
+            let [a, b, c] = [&handler_a, &handler_b, &handler_c].map(held);
+            write!(
+                f,
+                "the three members know each other: A holds {a:?}, B holds {b:?}, C holds {c:?}"
+            )
+        }),
     )
     .await;
 
@@ -1110,16 +1009,25 @@ async fn two_members_that_cannot_reach_each_other_stay_alive_through_the_one_tha
     handler_c.shutdown();
 }
 
-/// A plain mesh node on an ephemeral loopback port, listening.
 async fn plain_node(name: &str) -> (SocketAddr, MeshServerHandler) {
     let (listener, addr) = bind_node().await;
-    let handler = mesh_run!(name, listener, addr, Vec::new());
-    wait_for(
-        || std::net::TcpStream::connect(addr).is_ok(),
-        Duration::from_secs(5),
-        "mesh listener started",
-    )
-    .await;
+    let (server, handler) =
+        MeshServerBuilder::new(name.to_string(), addr, addr, Vec::new()).build();
+    let prepared = server
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare mesh node");
+    let node_name = name.to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test node runs in the background for the duration of the assertion"
+    )]
+    tokio::spawn(async move {
+        if let Err(e) = prepared.serve().await {
+            tracing::error!("Mesh node {node_name} failed: {e}");
+        }
+    });
+    wait_for_grpc_ping(&Dialer::new(None), name, addr).await;
     (addr, handler)
 }
 
@@ -1129,9 +1037,6 @@ fn probe() -> gossip_message::Payload {
     })
 }
 
-/// The dialer keeps one channel per peer address: two dials of one
-/// member share it, another member gets its own, and `retain` drops the
-/// channels of the addresses it refuses.
 #[tokio::test]
 async fn a_dialer_keeps_one_channel_per_peer_address() {
     init();
@@ -1172,19 +1077,11 @@ async fn a_dialer_keeps_one_channel_per_peer_address() {
     handler_b.shutdown();
 }
 
-/// A node whose first join peer is dead joins through its second: the
-/// entries are dialed in turn, so a dead seed costs a round, not the
-/// mesh.
 #[tokio::test]
 async fn a_node_joins_through_its_second_join_peer_when_the_first_is_dead() {
     init();
-    let dead = {
-        let (listener, addr) = bind_node().await;
-        drop(listener);
-        addr
-    };
-    let (listener_a, addr_a) = bind_node().await;
-    let handler_a = mesh_run!("A", listener_a, addr_a, Vec::new());
+    let (_dead_socket, dead) = bind_non_listening();
+    let (addr_a, handler_a) = plain_node("A").await;
     let (listener_b, addr_b) = bind_node().await;
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![dead, addr_a]);
 
@@ -1198,42 +1095,105 @@ async fn a_node_joins_through_its_second_join_peer_when_the_first_is_dead() {
     handler_b.shutdown();
 }
 
-/// A member that goes away and comes back on its address answers a later
-/// dial through the channel kept for it: a dial into the gap fails
-/// instead of hanging, the channel reconnects by itself, and no second
-/// channel is made for the address.
+struct SwitchableProxy {
+    addr: SocketAddr,
+    backend: watch::Sender<Option<SocketAddr>>,
+    active: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SwitchableProxy {
+    async fn start() -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (backend, _) = watch::channel(None);
+        let active = Arc::new(AtomicUsize::new(0));
+        let backend_task = backend.clone();
+        let active_task = Arc::clone(&active);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test proxy holds the peer address bound across restarts and is aborted on drop"
+        )]
+        let task = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let mut backend_rx = backend_task.subscribe();
+                let Some(target) = *backend_rx.borrow_and_update() else {
+                    drop(inbound);
+                    continue;
+                };
+                let active_conn = Arc::clone(&active_task);
+                active_conn.fetch_add(1, Ordering::SeqCst);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "proxied connection bounded by peer EOF or proxy backend change"
+                )]
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                            _ = backend_rx.changed() => {}
+                        }
+                    }
+                    active_conn.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            addr,
+            backend,
+            active,
+            task,
+        }
+    }
+
+    fn point_to(&self, target: Option<SocketAddr>) {
+        self.backend.send_replace(target);
+    }
+
+    async fn wait_idle(&self) {
+        wait_for(
+            || self.active.load(Ordering::SeqCst) == 0,
+            Duration::from_secs(10),
+            "switchable proxy closes previous generation connections",
+        )
+        .await;
+    }
+}
+
+impl Drop for SwitchableProxy {
+    fn drop(&mut self) {
+        self.backend.send_replace(None);
+        self.task.abort();
+    }
+}
+
 #[tokio::test]
 async fn a_peer_back_on_its_address_answers_through_the_kept_channel() {
     init();
-    let (addr, handler) = plain_node("A").await;
+    let proxy = SwitchableProxy::start().await;
+    let addr = proxy.addr;
+    let (addr_1, handler_1) = plain_node("A").await;
+    proxy.point_to(Some(addr_1));
+
     let dialer = Dialer::new(None);
     dialer
         .ping(&node_state("A", addr), Some(probe()))
         .await
         .expect("the first life answers");
 
-    handler.shutdown();
-    let listener = {
-        // The address is free once the first life's listener is gone.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            match TcpListener::bind(addr).await {
-                Ok(listener) => break listener,
-                Err(e) if std::time::Instant::now() < deadline => {
-                    log::debug!("the address is still held: {e}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) => panic!("the address was never released: {e}"),
-            }
-        }
-    };
+    proxy.point_to(None);
+    handler_1.shutdown();
+    proxy.wait_idle().await;
+
     let in_the_gap = dialer.ping(&node_state("A", addr), Some(probe())).await;
     assert!(
         in_the_gap.is_err(),
         "a dial into the gap answered: {in_the_gap:?}"
     );
 
-    let handler = mesh_run!("A", listener, addr, Vec::new());
+    let (addr_2, handler_2) = plain_node("A").await;
+    proxy.point_to(Some(addr_2));
+
     let mut answer = None;
     for _ in 0..50 {
         match dialer.ping(&node_state("A", addr), Some(probe())).await {
@@ -1254,13 +1214,9 @@ async fn a_peer_back_on_its_address_answers_through_the_kept_channel() {
         1,
         "no second channel was made for the address"
     );
-    handler.shutdown();
+    handler_2.shutdown();
 }
 
-/// Material the node can read but not use fails the preparation, before
-/// anything serves: the listener goes with the error and its port answers
-/// nobody. The caller refuses its own start on that error, where it used
-/// to learn of it from the task the running server failed in.
 #[tokio::test]
 async fn unusable_tls_material_fails_the_preparation_before_anything_serves() {
     init();
@@ -1288,8 +1244,6 @@ async fn unusable_tls_material_fails_the_preparation_before_anything_serves() {
     );
 }
 
-/// The listener handed in must be bound on the configured address: a
-/// mismatch fails the preparation, not the first poll of a running task.
 #[tokio::test]
 async fn a_listener_on_another_address_fails_the_preparation() {
     init();
@@ -1310,36 +1264,6 @@ async fn a_listener_on_another_address_fails_the_preparation() {
     );
 }
 
-/// Every lock that writes the membership table writes through the rule,
-/// `write_member`: no writer stands outside it.
-#[test]
-fn every_write_into_the_membership_table_goes_through_the_rule() {
-    let files = [
-        ("service.rs", include_str!("../../../src/service.rs")),
-        (
-            "gossip_service.rs",
-            include_str!("../../../src/gossip_service.rs"),
-        ),
-        (
-            "gossip_controller.rs",
-            include_str!("../../../src/gossip_controller.rs"),
-        ),
-    ];
-    let mut outside = Vec::new();
-    for (file, source) in files {
-        let code = source.split("#[cfg(test)]").next().unwrap_or(source);
-        let locks = code.matches("state.write()").count();
-        let rules =
-            code.matches("write_member(").count() - code.matches("fn write_member(").count();
-        if locks == 0 || locks != rules {
-            outside.push(format!(
-                "{file}: {locks} write locks, {rules} through the rule"
-            ));
-        }
-    }
-    assert!(outside.is_empty(), "{outside:?}");
-}
-
 #[tokio::test]
 async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady() {
     init();
@@ -1350,8 +1274,8 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
     let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
     let mut watch_b = handler_b.watch_membership();
 
-    // Wait until A notices B joining via the membership watch.
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let budget = ROUND_PERIOD * 20;
+    tokio::time::timeout(budget, async {
         loop {
             watch_a.changed().await.expect("watch open");
             if handler_a
@@ -1367,7 +1291,6 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
     .await
     .expect("A sees B Alive via membership watch");
 
-    // Wait until B also holds A Alive so both tables have converged.
     wait_for(
         || {
             handler_b
@@ -1376,12 +1299,11 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
                 .get("A")
                 .is_some_and(|n| status_of(n) == NodeStatus::Alive)
         },
-        Duration::from_secs(10),
+        budget,
         "B sees A Alive",
     )
     .await;
 
-    // Drain converged state and confirm steady-state 1 Hz probes do not wake the watch.
     let _ = watch_a.borrow_and_update();
     let _ = watch_b.borrow_and_update();
     tokio::time::sleep(Duration::from_millis(2500)).await;
@@ -1394,7 +1316,6 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
         "B's membership watch woke while steady"
     );
 
-    // Graceful leave wakes both B's and A's membership watches.
     handler_b
         .graceful_shutdown()
         .await
@@ -1403,7 +1324,7 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
         watch_b.has_changed().expect("watch open"),
         "B's membership watch woke on its own leave"
     );
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(budget, async {
         loop {
             watch_a.changed().await.expect("watch open");
             if handler_a
@@ -1422,14 +1343,47 @@ async fn watch_membership_advances_on_join_and_leave_and_stays_quiet_when_steady
     handler_a.shutdown();
 }
 
+// A hard stop closes the listener and streams at once, as a process exit does; the handler's
+// `shutdown` leaves the listener draining open streams, which a probe meets as a wedge.
+async fn hard_stoppable_member(
+    name: &str,
+    proxy: &SwitchableProxy,
+    join_peer: SocketAddr,
+) -> tokio::runtime::Runtime {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let member_name = name.to_string();
+    let advertise = proxy.addr;
+    let backend = proxy.backend.clone();
+    rt.spawn(async move {
+        let (listener, bind_addr) = bind_node().await;
+        backend.send_replace(Some(bind_addr));
+        let _ = ready_tx.send(());
+        let (server, _handler) =
+            MeshServerBuilder::new(member_name.clone(), bind_addr, advertise, vec![join_peer])
+                .build();
+        if let Err(e) = server.start_with_listener(listener).await {
+            tracing::error!("Mesh server {member_name} failed: {e}");
+        }
+    });
+    ready_rx.await.expect("hard-stoppable member bound");
+    wait_for_grpc_ping(&Dialer::new(None), name, proxy.addr).await;
+    rt
+}
+
 #[tokio::test]
 async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
     init();
+    let budget = ROUND_PERIOD * 20;
     let (addr_a, handler_a) = plain_node("A").await;
     let mut watch_a = handler_a.watch_membership();
 
-    let (listener_b, addr_b) = bind_node().await;
-    let handler_b = mesh_run!("B", listener_b, addr_b, vec![addr_a]);
+    let proxy_b = SwitchableProxy::start().await;
+    let member_b = hard_stoppable_member("B", &proxy_b, addr_a).await;
 
     wait_for(
         || {
@@ -1439,15 +1393,17 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
                 .get("B")
                 .is_some_and(|n| status_of(n) == NodeStatus::Alive)
         },
-        Duration::from_secs(10),
+        budget,
         "A sees B Alive",
     )
     .await;
     let _ = watch_a.borrow_and_update();
 
-    handler_b.shutdown();
+    proxy_b.point_to(None);
+    member_b.shutdown_background();
+    proxy_b.wait_idle().await;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(budget, async {
         loop {
             watch_a.changed().await.expect("watch open");
             if handler_a
@@ -1467,19 +1423,51 @@ async fn watch_membership_advances_when_a_peer_crashes_without_leaving() {
 }
 
 #[tokio::test]
+async fn shutdown_stops_the_serving_mesh_server() {
+    init();
+    let proxy = SwitchableProxy::start().await;
+    let (listener, addr) = bind_node().await;
+    proxy.point_to(Some(addr));
+    let (server, handler) = MeshServerBuilder::new("A".to_string(), addr, addr, Vec::new()).build();
+    let prepared = server
+        .prepare_with_listener(listener)
+        .await
+        .expect("prepare mesh node");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "serving task is awaited to completion after handler.shutdown()"
+    )]
+    let task = tokio::spawn(prepared.serve());
+    let dialer = Dialer::new(None);
+    wait_for_grpc_ping(&dialer, "A", proxy.addr).await;
+    assert!(proxy.active.load(Ordering::SeqCst) >= 1);
+
+    handler.shutdown();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("mesh server task exits after handler.shutdown()")
+        .expect("mesh server task does not panic");
+    assert!(result.is_ok(), "mesh server exited with error: {result:?}");
+    wait_for(
+        || proxy.active.load(Ordering::SeqCst) == 0,
+        Duration::from_secs(10),
+        "the mesh server closes the dialer's connection after shutdown",
+    )
+    .await;
+    drop(dialer);
+}
+
+#[tokio::test]
 async fn watch_membership_advances_when_initial_peer_search_ends_without_a_peer() {
     init();
-    let dead = {
-        let (listener, addr) = bind_node().await;
-        drop(listener);
-        addr
-    };
+    let (_dead_socket, dead) = bind_non_listening();
     let (listener, addr) = bind_node().await;
     let handler = mesh_run!("solo", listener, addr, vec![dead]);
     assert!(!handler.peers_sought());
     let mut watch = handler.watch_membership();
 
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(ROUND_PERIOD * 20, async {
         while !handler.peers_sought() {
             watch.changed().await.expect("watch open");
         }

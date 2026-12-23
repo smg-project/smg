@@ -57,8 +57,6 @@ fn pending_tokenspeed_assembly_transfers_shm_ownership() {
     assert!(!path.exists());
 }
 
-/// A 1x1 inline image frame carrying `payload` under `hash`: the tests'
-/// image items differ in nothing else.
 fn inline_image(payload: &'static [u8], hash: &str) -> Arc<ImageFrame> {
     Arc::new(ImageFrame::new(
         image::DynamicImage::new_rgb8(1, 1),
@@ -69,9 +67,6 @@ fn inline_image(payload: &'static [u8], hash: &str) -> Arc<ImageFrame> {
     ))
 }
 
-/// Two items bound one after the other, each at its own prompt offset: a
-/// two-token structural span and one patch of the same span, the batch shape
-/// the assembly tests share.
 fn two_item_bindings(offsets: [usize; 2]) -> Vec<PromptBinding> {
     offsets
         .into_iter()
@@ -85,10 +80,6 @@ fn two_item_bindings(offsets: [usize; 2]) -> Vec<PromptBinding> {
         .collect()
 }
 
-/// One image whose flat span is the whole encoder input: the tensor
-/// handed over by value moves into the item's payload, and the item is
-/// the same as the one written from a view of it. (Shared with the encode
-/// stage's tests, which plan this one image for an encode server.)
 pub(crate) fn single_image_intermediate() -> PrecomputedMultimodalIntermediate {
     let mut model_specific = HashMap::new();
     model_specific.insert(
@@ -131,11 +122,10 @@ pub(crate) fn single_image_intermediate() -> PrecomputedMultimodalIntermediate {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
-/// The raw-file transport hands the engine each frame's own file: the
-/// request's bytes are the frame's bytes, shared, not a copy of them.
 #[test]
 fn the_raw_file_transport_shares_each_frames_bytes_with_the_request() {
     let intermediate = single_image_intermediate();
@@ -175,7 +165,6 @@ fn a_single_whole_item_moves_its_encoder_input_into_the_same_payload() {
     match (&a.storage, &b.storage) {
         (TokenSpeedTensorStorage::Inline(x), TokenSpeedTensorStorage::Inline(y)) => {
             assert_eq!(x, y);
-            // Eight bfloat16 values, two bytes each.
             assert_eq!(x.len(), 16);
         }
         other => panic!("inline payloads expected, got {other:?}"),
@@ -187,12 +176,9 @@ fn a_single_whole_item_moves_its_encoder_input_into_the_same_payload() {
     assert_eq!(owned.items[0].content_hash, borrowed.items[0].content_hash);
 }
 
-/// The production case of the move: the one-pass wire buffer, already
-/// in the dtype the worker reads, handed over whole.
 fn single_image_wire_intermediate() -> PrecomputedMultimodalIntermediate {
     use llm_multimodal::PixelNorm;
     let mut intermediate = single_image_intermediate();
-    // Eight bfloat16 values with the shape [4, 2]: 1.0, 2.0, ... 8.0.
     let bytes: Vec<u8> = [
         0x3f80u16, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100,
     ]
@@ -251,8 +237,6 @@ fn a_single_whole_wire_item_moves_its_own_bytes_into_the_payload() {
     }
 }
 
-/// With shared memory off, the items of a wire batch in the worker's dtype
-/// are its own rows of the batch's allocation, where each was a written copy.
 #[test]
 fn the_items_of_a_wire_batch_view_its_allocation() {
     use crate::routers::grpc::proto_wrapper::TokenSpeedTensorStorage;
@@ -263,7 +247,6 @@ fn the_items_of_a_wire_batch_view_its_allocation() {
             other => panic!("an inline payload expected, got {other:?}"),
         }
     }
-    // The sixteen wire bytes of two items, in `shape`.
     let wire = |shape: [usize; 2]| {
         let mut input = single_image_wire_intermediate().preprocessed.encoder_input;
         if let EncoderInput::Wire { shape: own, .. } = &mut input {
@@ -271,8 +254,6 @@ fn the_items_of_a_wire_batch_view_its_allocation() {
         }
         input
     };
-    // Where each item's payload starts in the batch's sixteen bytes, `None`
-    // for storage of its own; every payload is what the borrowed path writes.
     let offsets = |input: EncoderInput, batched: bool, shm_enabled: bool| {
         let mut two = two_image_intermediate();
         two.preprocessed.encoder_input = input;
@@ -304,16 +285,11 @@ fn the_items_of_a_wire_batch_view_its_allocation() {
             })
             .collect::<Vec<_>>()
     };
-    // The rows by flat sizes, and the rows of a batched layout.
     assert_eq!(offsets(wire([4, 2]), false, false), [Some(0), Some(8)]);
     assert_eq!(offsets(wire([2, 4]), true, false), [Some(0), Some(8)]);
-    // The rows of a wire that is shared already, in an allocation of exactly
-    // its sixteen bytes.
     let mut whole = wire([4, 2]);
     assert!(whole.share_wire(usize::MAX));
     assert_eq!(offsets(whole, false, false), [Some(0), Some(8)]);
-    // Written from views into storage of their own: a layout that does not
-    // cover the wire, shared memory on, and a part of a larger shared wire.
     assert_eq!(offsets(wire([4, 2]), true, false), [None, None]);
     assert_eq!(offsets(wire([4, 2]), false, true), [None, None]);
     let mut twice = wire([8, 2]);
@@ -325,7 +301,6 @@ fn the_items_of_a_wire_batch_view_its_allocation() {
     assert_eq!(offsets(part, false, false), [None, None]);
 }
 
-/// Two items share one tensor: both are written from views, nothing moves.
 #[test]
 fn a_batch_of_two_items_keeps_its_encoder_input() {
     let mut two = two_image_intermediate();
@@ -378,6 +353,7 @@ fn two_image_intermediate() -> PrecomputedMultimodalIntermediate {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
@@ -390,7 +366,6 @@ fn assemble_tokenspeed_splits_image_items() {
     let first = &assembled.items[0];
     assert_eq!(first.modality, TokenSpeedModality::Image);
     assert_eq!(first.encoder_input.shape, vec![2, 2]);
-    // bf16 is the default TokenSpeed encoder_input wire dtype (2 bytes/elem).
     assert_eq!(first.encoder_input.nbytes(), 4 * size_of::<u16>());
     assert_eq!(first.mm_placeholders, vec![(10, 2)]);
     assert_eq!(
@@ -419,8 +394,6 @@ fn assemble_tokenspeed_splits_image_items() {
     );
 }
 
-/// One image with two encoder features, bound to a structural range of
-/// `structural_length` and the given patch ranges.
 fn one_image_intermediate(
     structural_length: usize,
     patches: Vec<PlaceholderRange>,
@@ -460,12 +433,10 @@ fn one_image_intermediate(
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
-/// An item with no patches is sent as its whole structural range, so a
-/// range that does not match the item's feature count would hand the
-/// backend the wrong prompt positions.
 #[test]
 fn a_patchless_item_is_rejected_when_its_range_misses_the_features() {
     let good = one_image_intermediate(2, vec![]);
@@ -482,8 +453,6 @@ fn a_patchless_item_is_rejected_when_its_range_misses_the_features() {
     );
 }
 
-/// The same mismatch is fine once the item declares patches: those are the
-/// ranges that get sent, and they already carry the feature count.
 #[test]
 fn a_patched_item_may_span_a_wider_structural_range() {
     let intermediate = one_image_intermediate(
@@ -497,11 +466,6 @@ fn a_patched_item_may_span_a_wider_structural_range() {
     assert_eq!(assembled.items[0].mm_placeholders, vec![(11, 2)]);
 }
 
-/// One image in a layout with structural tokens around its feature runs:
-/// four crops of 81 image tokens between their start and end tokens, a
-/// newline after the first row, then the view's 169 between its own. The
-/// runs are the reservation (493 of the 504 positions); `features` is the
-/// count the item claims for them.
 fn one_image_in_a_structural_layout(features: usize) -> PrecomputedMultimodalIntermediate {
     let mut offset = 10;
     let mut patches = Vec::new();
@@ -521,16 +485,10 @@ fn one_image_in_a_structural_layout(features: usize) -> PrecomputedMultimodalInt
     intermediate
 }
 
-/// The structural tokens of a layout are prompt text, not reserved
-/// positions: an item fits when its feature count is the runs' length, and a
-/// count that took the structural tokens for features never fits.
 #[test]
 fn a_layouts_structural_tokens_are_not_reserved_positions() {
     let fits = one_image_in_a_structural_layout(493);
     assert!(validate_precomputed_batch(&fits).is_ok());
-    // The wire that picks the feature positions out of the structural range
-    // is sent the whole range; the wires that take the runs as they are get
-    // exactly as many positions as the item has features.
     assert_eq!(
         placeholders_for_bindings(&fits.bindings, false).unwrap(),
         vec![(10, 504)]
@@ -557,11 +515,8 @@ fn a_layouts_structural_tokens_are_not_reserved_positions() {
 fn assemble_tokenspeed_v41_layouts_stay_inline_when_shm_disabled() {
     use crate::routers::grpc::proto_wrapper::TokenSpeedTensorStorage;
 
-    // DeepSeek-V4.1-shaped batch: flat primary sliced by patches_per_image,
-    // batched int grids, and a second flat tensor (`types`) sliced by
-    // types_per_image. shm_min_bytes=0 would push every tensor to /dev/shm
-    // if SHM were on; the ZMQ arm assembles with SHM off and must keep all
-    // payloads inline.
+    // The ZMQ arm assembles with SHM off and must keep all payloads inline, even with
+    // shm_min_bytes=0.
     let mut model_specific = HashMap::new();
     model_specific.insert(
         "patches_per_image".to_string(),
@@ -631,6 +586,7 @@ fn assemble_tokenspeed_v41_layouts_stay_inline_when_shm_disabled() {
             "types".to_string(),
         ],
         encoder_input_key: Some("patches".to_string()),
+        video_timestamps: None,
     };
 
     let assembled = assemble_tokenspeed_with_options(
@@ -656,22 +612,14 @@ fn assemble_tokenspeed_v41_layouts_stay_inline_when_shm_disabled() {
         assert_eq!(item.model_specific_tensors["vit_grid"].shape, vec![1, 3]);
         assert_eq!(item.model_specific_tensors["llm_grid"].shape, vec![1, 3]);
         assert_eq!(item.model_specific_tensors["types"].shape, vec![3]);
-        // Grid/type metadata must keep the exact integer wire dtype that
-        // `model_specific_to_tensor_bytes` assigns to `UintTensor`; casting
-        // to the encoder dtype would corrupt the values. (Side tensors are
-        // `TensorBytes` — always inline by construction.)
+        // Grid/type metadata must keep the exact integer wire dtype of
+        // `model_specific_to_tensor_bytes`; casting to the encoder dtype would corrupt the values.
         for key in ["vit_grid", "llm_grid", "types"] {
             assert_eq!(item.model_specific_tensors[key].dtype, "uint32", "{key}");
         }
     }
 }
 
-/// A video batch of the Qwen3-VL family, from the family's processor to the
-/// vLLM wire with the layout its spec declares for video: validation must
-/// find the batch's own sizes tensor (`patches_per_video`), and the wire
-/// must name it, not the image one. The spec once answered every modality
-/// with the image layout, and every video failed here with
-/// "missing flat sizes tensor patches_per_image".
 #[test]
 fn a_qwen3_vl_video_batch_assembles_with_its_own_sizes_key() {
     use llm_multimodal::{
@@ -753,6 +701,7 @@ fn a_qwen3_vl_video_batch_assembles_with_its_own_sizes_key() {
         field_layouts: spec.encoder_field_layouts_for(Modality::Video),
         keep_on_cpu_keys: spec.keep_on_cpu_keys_for(Modality::Video),
         encoder_input_key: spec.encoder_input_key_for(Modality::Video),
+        video_timestamps: None,
     };
 
     validate_precomputed_batch(&intermediate)
@@ -861,6 +810,7 @@ fn assemble_tokenspeed_splits_video_items() {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
 
     let assembled = assemble_tokenspeed(&intermediate, None, false).unwrap();
@@ -869,7 +819,6 @@ fn assemble_tokenspeed_splits_video_items() {
     let first = &assembled.items[0];
     assert_eq!(first.modality, TokenSpeedModality::Video);
     assert_eq!(first.encoder_input.shape, vec![2, 2]);
-    // bf16 is the default TokenSpeed encoder_input wire dtype (2 bytes/elem).
     assert_eq!(first.encoder_input.nbytes(), 4 * size_of::<u16>());
     assert_eq!(first.mm_placeholders, vec![(30, 2)]);
     assert_eq!(
@@ -898,7 +847,6 @@ fn assemble_tokenspeed_splits_video_items() {
     );
 }
 
-/// One clip, two encoder rows, sized and bound however the caller asks.
 fn one_video_intermediate(
     item_size: u32,
     prompt_positions: usize,
@@ -945,6 +893,7 @@ fn one_video_intermediate(
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     }
 }
 
@@ -970,10 +919,6 @@ fn intermediate_with_features(
     intermediate
 }
 
-/// A model that packs several encoder outputs into each placed embedding
-/// reserves fewer positions than it has features, and must still be sent.
-/// The ratios here are the ones a 336px tile produces at the shuffle
-/// settings a shipped vision model uses.
 #[test]
 fn a_prompt_that_packs_several_features_into_each_position_is_sent() {
     for (features, reserved) in [(576, 144), (288, 144), (2, 2)] {
@@ -983,8 +928,6 @@ fn a_prompt_that_packs_several_features_into_each_position_is_sent() {
         );
     }
 
-    // Part of a feature cannot be placed anywhere, so a count that does not
-    // divide is still the mismatch this guards against.
     let error = validate_precomputed_batch(&intermediate_with_features(500, 144))
         .unwrap_err()
         .to_string();
@@ -1052,7 +995,6 @@ fn nemotron_audio_reaches_vllm_with_native_lengths_and_prompt_bindings() {
         })
         .collect();
 
-    // A vision worker's pixel-normalization setting must not reinterpret audio.
     for device_normalizes in [false, true] {
         let preprocessed = processor.preprocess(&audios).unwrap();
         let bindings = preprocessed
@@ -1082,6 +1024,7 @@ fn nemotron_audio_reaches_vllm_with_native_lengths_and_prompt_bindings() {
             field_layouts: spec.encoder_field_layouts_for(Modality::Audio),
             keep_on_cpu_keys: spec.keep_on_cpu_keys_for(Modality::Audio),
             encoder_input_key: spec.encoder_input_key_for(Modality::Audio),
+            video_timestamps: None,
         };
         validate_precomputed_batch(&intermediate).unwrap();
         let assembled = assemble_vllm(
@@ -1176,6 +1119,7 @@ fn assemble_tokenspeed_splits_audio_items_as_bfloat16_by_default() {
         ),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
 
     let assembled = assemble_tokenspeed(&intermediate, None, false).unwrap();
@@ -1230,6 +1174,7 @@ fn tokenspeed_epd_items_and_hashes_follow_prompt_binding_order() {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
     let video_batch = PrecomputedMultimodalIntermediate {
         preprocessed: one_item_inputs(),
@@ -1252,6 +1197,7 @@ fn tokenspeed_epd_items_and_hashes_follow_prompt_binding_order() {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
     let audio_batch = PrecomputedMultimodalIntermediate {
         preprocessed: one_item_inputs(),
@@ -1277,6 +1223,7 @@ fn tokenspeed_epd_items_and_hashes_follow_prompt_binding_order() {
         field_layouts: EncoderFieldLayouts::default(),
         keep_on_cpu_keys: vec![],
         encoder_input_key: None,
+        video_timestamps: None,
     };
     let intermediate =
         MultimodalIntermediate::try_new(vec![image_batch, video_batch, audio_batch]).unwrap();
@@ -1300,9 +1247,6 @@ fn tokenspeed_epd_items_and_hashes_follow_prompt_binding_order() {
     );
 }
 
-/// An encode server on the ZMQ lane takes its tensors inline: an inline
-/// encode assembly writes no /dev/shm segment even for an encode worker whose
-/// spec asks for shared memory, which the gRPC encoder's assembly honours.
 #[test]
 #[cfg(target_os = "linux")]
 fn an_inline_encode_assembly_writes_no_shared_memory() {
@@ -1439,8 +1383,6 @@ fn flat_sizes(sizes: Vec<i64>) -> HashMap<String, ModelSpecificValue> {
     HashMap::from([("sizes".to_string(), ModelSpecificValue::int_1d(sizes))])
 }
 
-/// The item loop walks the items in prompt order, so a span is found by the
-/// item index alone, whatever was asked before it.
 #[test]
 fn flat_spans_do_not_depend_on_the_order_of_the_asks() {
     let model_specific = flat_sizes(vec![3, 0, 5, 2]);
@@ -1457,8 +1399,6 @@ fn flat_spans_do_not_depend_on_the_order_of_the_asks() {
     );
 }
 
-/// A size list that is missing or malformed is refused at every ask, as it
-/// was when each item read the list for itself.
 #[test]
 fn flat_spans_refuse_a_bad_size_list_at_every_ask() {
     let missing = HashMap::new();
@@ -1483,8 +1423,6 @@ fn flat_spans_refuse_a_bad_size_list_at_every_ask() {
     );
 }
 
-/// Only the rows ahead of an item decide whether its span overflows: the item
-/// whose own rows pass `usize::MAX` still gets its span, the next one does not.
 #[test]
 fn flat_row_totals_refuse_only_the_items_behind_an_overflow() {
     let totals = FlatRowTotals::new(vec![usize::MAX - 1, 1, 7, 1]);
@@ -1502,8 +1440,6 @@ fn flat_row_totals_refuse_only_the_items_behind_an_overflow() {
     );
 }
 
-/// Each item's rows are encoded in place: the answer is the one a copy of
-/// the rows gives, for every kind and both layouts.
 #[test]
 fn an_item_encodes_its_rows_as_a_copy_of_them_would() {
     use super::super::serialize::model_specific_to_tensor_bytes;
@@ -1609,8 +1545,6 @@ fn an_item_encodes_its_rows_as_a_copy_of_them_would() {
     );
 }
 
-/// An item's rows are read in place: one item of a batched tensor asks
-/// about the bytes it hands back, not a copy of its rows on top.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -1646,9 +1580,6 @@ fn an_item_reads_its_rows_in_place() {
     );
 }
 
-/// A flat layout reads its size list once a batch: eight times the items cost
-/// about eight times the bytes, where a list read again for every item costs
-/// their square.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -1703,9 +1634,6 @@ fn flat_items_read_their_size_list_once_a_batch() {
     );
 }
 
-/// A batch whose input and whose flat field name two sizes keys reads each
-/// list once: the two readers ask in turn at every item, and neither ask
-/// makes the list of the other key be read again.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -1803,8 +1731,6 @@ fn vllm_layout_adapter_restores_legacy_primary_field_name() {
     assert!(flat_keys.is_empty());
 }
 
-/// DeepSeek-V4.1's forward pops `patches`: the layout keys and the wire
-/// key name the primary tensor by the spec's `encoder_input_key_for`.
 #[test]
 fn vllm_layout_adapter_names_the_primary_tensor_by_the_spec_key() {
     let layouts = EncoderFieldLayouts::new(
@@ -1827,11 +1753,6 @@ fn vllm_layout_adapter_names_the_primary_tensor_by_the_spec_key() {
     assert!(!flat_keys.contains_key("pixel_values"));
 }
 
-/// The direct-ZMQ SGLang arm reaches the SGLang assembly (the function the
-/// gRPC arm calls) instead of the "not supported" refusal, and what it
-/// assembles crosses the wire: sent through the client to a mock scheduler,
-/// the request the scheduler decodes carries one image item whose feature
-/// bytes, grid tensor, offsets and image token are the assembled payload's.
 #[tokio::test]
 async fn the_zmq_sglang_arm_assembles_the_grpc_paths_payload_and_the_wire_carries_it() {
     use std::time::Duration;
@@ -1883,7 +1804,6 @@ async fn the_zmq_sglang_arm_assembles_the_grpc_paths_payload_and_the_wire_carrie
     let pixel_values_shape = assembled.pixel_values_shape.clone();
     let grid = assembled.model_specific_tensors["patches_per_image"].clone();
 
-    // The prompt the placeholders describe: the four image tokens at 10..14.
     let mut input_ids: Vec<u32> = (1..=16).collect();
     for id in &mut input_ids[10..14] {
         *id = 151655;
@@ -1944,13 +1864,6 @@ async fn the_zmq_sglang_arm_assembles_the_grpc_paths_payload_and_the_wire_carrie
     );
 }
 
-/// A batch of images of different sizes through the Pixtral processor is
-/// floats (the reference pads it after normalizing, with a value no byte
-/// maps to), which a worker that normalizes pixels on device cannot take:
-/// the request is refused with the typed error instead of written as floats
-/// the device would normalize again. A same-size batch reaches that worker
-/// as bytes, and the mixed-size batch reaches a worker that normalizes on
-/// host as floats.
 #[test]
 fn a_mixed_size_batch_is_refused_by_a_worker_that_normalizes_on_device() {
     use llm_multimodal::{vision::PixtralProcessor, ImageSource, VisionPreProcessor};
@@ -2004,6 +1917,7 @@ fn a_mixed_size_batch_is_refused_by_a_worker_that_normalizes_on_device() {
             ),
             keep_on_cpu_keys: vec![],
             encoder_input_key: None,
+            video_timestamps: None,
         }
     };
     let normalizes_on_device = VllmAssembly {
@@ -2039,8 +1953,71 @@ fn a_mixed_size_batch_is_refused_by_a_worker_that_normalizes_on_device() {
     assert_eq!(floats.pixel_values_dtype, "bfloat16");
 }
 
-/// Selected SGLang workers receive their declared precision in every batch;
-/// unknown or absent labels retain float32 and integer metadata stays intact.
+/// DeepSeek V4.1's patches are the image's own bytes: a worker that normalizes on device takes
+/// them as they are, and its image wire dtype asks for no float wire.
+#[test]
+fn deepseek_v41_images_reach_a_worker_that_normalizes_on_device_as_bytes() {
+    use llm_multimodal::{
+        vision::DeepseekV41Processor, EncoderInput, ImageSource, VisionPreProcessor,
+    };
+
+    let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 48, |x, y| {
+        image::Rgb([x as u8 * 3, y as u8 * 5, 7])
+    }));
+    let preprocessed = DeepseekV41Processor::new()
+        .preprocess(&[&image])
+        .expect("DeepSeek V4.1 preprocess");
+    let EncoderInput::U8 { patches, .. } = &preprocessed.encoder_input else {
+        panic!("DeepSeek V4.1 patches are pixel bytes");
+    };
+    let patches = patches.clone();
+    let length = preprocessed.feature_token_counts[0];
+    let intermediate = PrecomputedMultimodalIntermediate {
+        preprocessed,
+        media: MediaBatch::Images(vec![Arc::new(ImageFrame::new(
+            image,
+            bytes::Bytes::from_static(b"bytes"),
+            ImageDetail::Auto,
+            ImageSource::InlineBytes,
+            "hash".to_string(),
+        ))]),
+        bindings: vec![PromptBinding {
+            item_index: 0,
+            prompt_ordinal: 0,
+            structural: PlaceholderRange { offset: 10, length },
+            patches: vec![],
+        }],
+        placeholder_token_id: Some(10),
+        field_layouts: EncoderFieldLayouts::new(
+            FieldLayout::flat("patches_per_image"),
+            HashMap::from([
+                ("vit_grid".to_string(), FieldLayout::Batched),
+                ("llm_grid".to_string(), FieldLayout::Batched),
+                ("types".to_string(), FieldLayout::flat("types_per_image")),
+                ("patches_per_image".to_string(), FieldLayout::Batched),
+                ("types_per_image".to_string(), FieldLayout::Batched),
+            ]),
+        ),
+        keep_on_cpu_keys: vec![],
+        encoder_input_key: None,
+        video_timestamps: None,
+    };
+    let normalizes_on_device = VllmAssembly {
+        encoder_dtype: "bfloat16".into(),
+        device_normalizes: true,
+        shm_enabled: false,
+        shm_min_bytes: 0,
+    };
+    assert_eq!(normalizes_on_device.image_wire_dtype(), None);
+    let assembled = assemble_vllm(intermediate, &normalizes_on_device)
+        .expect("a worker that normalizes on device takes DeepSeek V4.1's bytes");
+    assert_eq!(assembled.pixel_values_dtype, "uint8");
+    assert_eq!(
+        assembled.pixel_values.as_slice(),
+        patches.as_slice().expect("standard layout")
+    );
+}
+
 #[test]
 fn sglang_assembly_honors_worker_dtype_for_all_batches() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -2089,4 +2066,176 @@ fn sglang_assembly_honors_worker_dtype_for_all_batches() {
             assert_eq!(batch.model_specific_tensors[grid].dtype, "uint32");
         }
     }
+}
+
+fn compact_video_intermediate(
+    grid_rows: &[[i64; 3]],
+    second_per_grid: Option<Vec<f32>>,
+    video_timestamps: Option<Vec<Option<Vec<f64>>>>,
+) -> PrecomputedMultimodalIntermediate {
+    let mut model_specific = HashMap::from([(
+        "video_grid_thw".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: grid_rows.iter().flat_map(|r| r.iter().copied()).collect(),
+            shape: vec![grid_rows.len(), 3],
+        },
+    )]);
+    if let Some(spg) = second_per_grid {
+        let len = spg.len();
+        model_specific.insert(
+            "video_second_per_grid".to_string(),
+            ModelSpecificValue::Tensor {
+                data: spg,
+                shape: vec![len],
+            },
+        );
+    }
+    let total_patches: usize = grid_rows
+        .iter()
+        .map(|r| (r[0].max(0) * r[1].max(0) * r[2].max(0)) as usize)
+        .sum();
+    let counts: Vec<usize> = grid_rows
+        .iter()
+        .map(|r| ((r[0].max(1) * r[1].max(1) * r[2].max(1)) as usize).max(1))
+        .collect();
+    let clips = (0..grid_rows.len())
+        .map(|i| {
+            Arc::new(VideoClip::new(
+                vec![image::DynamicImage::new_rgb8(1, 1)],
+                bytes::Bytes::from(format!("clip-{i}")),
+                llm_multimodal::VideoSource::InlineBytes,
+                format!("video-hash-{i}"),
+            ))
+        })
+        .collect();
+    let bindings = counts
+        .iter()
+        .enumerate()
+        .map(|(item_index, &length)| PromptBinding {
+            item_index,
+            prompt_ordinal: item_index,
+            structural: PlaceholderRange {
+                offset: 10 + item_index * 100,
+                length,
+            },
+            patches: vec![],
+        })
+        .collect();
+    let rows = total_patches.max(1);
+    PrecomputedMultimodalIntermediate {
+        preprocessed: PreprocessedEncoderInputs {
+            encoder_input: ArrayD::from_shape_vec(IxDyn(&[rows, 2]), vec![1.0; rows * 2])
+                .unwrap()
+                .into(),
+            feature_token_counts: counts,
+            item_sizes: vec![(1, 1); grid_rows.len()],
+            model_specific,
+        },
+        media: MediaBatch::Videos(clips),
+        bindings,
+        placeholder_token_id: Some(151656),
+        field_layouts: EncoderFieldLayouts::new(
+            FieldLayout::flat("patches_per_video"),
+            HashMap::from([("video_grid_thw".to_string(), FieldLayout::Batched)]),
+        ),
+        keep_on_cpu_keys: vec!["video_grid_thw".to_string()],
+        encoder_input_key: None,
+        video_timestamps,
+    }
+}
+
+#[test]
+fn sglang_compact_video_timestamps_and_legacy_timing_contract() {
+    let assemble = |batch, spec| {
+        assemble_sglang_compact_batches(
+            MultimodalIntermediate::try_new(vec![batch]).unwrap(),
+            "bfloat16",
+            spec,
+            &[],
+            1024 * 1024,
+            |_| Ok(()),
+        )
+    };
+
+    // Timestamped video forwards per-clip Option<Vec<f64>> and suppresses second_per_grid_ts.
+    let timestamps = vec![Some(vec![0.25, 1.25]), None, Some(vec![0.5, 1.5, 2.5])];
+    let compact = assemble(
+        compact_video_intermediate(
+            &[[2, 2, 2], [2, 2, 2], [3, 2, 2]],
+            Some(vec![1.0, 1.0, 1.0]),
+            Some(timestamps.clone()),
+        ),
+        "qwen3_vl",
+    )
+    .expect("timestamped video batch assembles");
+    assert_eq!(compact.batches[0].video_timestamps, Some(timestamps));
+    assert_eq!(compact.batches[0].second_per_grid_ts, None);
+
+    // Non-timestamped video keeps video_timestamps=None and preserves second_per_grid_ts.
+    let legacy = assemble(
+        compact_video_intermediate(&[[2, 2, 2]], Some(vec![1.0]), None),
+        "qwen_vl",
+    )
+    .expect("non-timestamped video batch assembles");
+    assert_eq!(legacy.batches[0].video_timestamps, None);
+    assert_eq!(
+        legacy.batches[0].second_per_grid_ts,
+        Some((vec![1.0], vec![1]))
+    );
+
+    for (name, grid, timestamps, expected_err) in [
+        (
+            "clip count mismatch",
+            vec![[2, 2, 2], [2, 2, 2]],
+            vec![Some(vec![0.0, 1.0])],
+            "does not match video_grid_thw count",
+        ),
+        (
+            "grid_t mismatch",
+            vec![[2, 2, 2]],
+            vec![Some(vec![0.0, 1.0, 2.0])],
+            "does not match grid_t",
+        ),
+        (
+            "non-positive grid_t",
+            vec![[0, 2, 2]],
+            vec![Some(vec![])],
+            "invalid video_grid_thw temporal size",
+        ),
+        (
+            "nan timestamp",
+            vec![[2, 2, 2]],
+            vec![Some(vec![0.0, f64::NAN])],
+            "non-finite value",
+        ),
+        (
+            "infinite timestamp",
+            vec![[2, 2, 2]],
+            vec![Some(vec![0.0, f64::INFINITY])],
+            "non-finite value",
+        ),
+    ] {
+        let err = assemble(
+            compact_video_intermediate(&grid, None, Some(timestamps)),
+            "qwen3_vl",
+        )
+        .expect_err(name);
+        assert!(err.to_string().contains(expected_err), "{name}: {err:#}");
+    }
+
+    let mut image = single_image_intermediate();
+    image.preprocessed.model_specific.insert(
+        "image_grid_thw".to_string(),
+        ModelSpecificValue::IntTensor {
+            data: vec![1, 2, 2],
+            shape: vec![1, 3],
+        },
+    );
+    image.video_timestamps = Some(vec![Some(vec![0.0])]);
+    let err = assemble(image, "qwen3_vl").expect_err("non-video batch rejected");
+    assert!(
+        err.to_string()
+            .contains("non-video batch cannot carry video_timestamps"),
+        "{err:#}"
+    );
 }

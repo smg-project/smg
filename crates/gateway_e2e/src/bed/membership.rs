@@ -1,6 +1,3 @@
-//! Dynamic worker membership on a running bed: `join`, `leave`, `restart`,
-//! `replace` and `kill` for in-process and controller beds over HTTP or gRPC.
-
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -8,34 +5,25 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at};
 
-use super::{rows, try_again, worker::mock_worker, Bed, POLL, START_TIMEOUT};
-use crate::http;
+use super::{rows, try_again, worker::mock_worker, Bed, Worker, POLL, START_TIMEOUT};
+use crate::{cell::Role, http};
 
-/// How long a gateway may take to show a joined, removed, restarted or replaced worker.
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl Bed {
-    /// Starts a worker stated for later and registers it through the bed's
-    /// membership path, waiting until every gateway lists it as healthy.
     pub async fn join_worker(&mut self, name: &str) -> Result<()> {
         self.start_later(name).await?;
         self.register_worker(name, None).await
     }
 
-    /// Removes a worker from every gateway, waiting until each drops it from
-    /// `GET /workers`. Its process stays as it was.
     pub async fn leave_worker(&mut self, name: &str) -> Result<()> {
         self.deregister_worker(name).await.map(|_| ())
     }
 
-    /// Ends a worker process abruptly without removing it from the gateways,
-    /// preserving its earlier received count and receipts for expectations.
     pub async fn kill_worker(&mut self, name: &str) -> Result<()> {
         self.stop_worker_process(name).await
     }
 
-    /// Ends a worker process (if still running) and starts it again on the
-    /// same ports, preserving its earlier received count and receipts for expectations.
     pub async fn restart_worker(&mut self, name: &str) -> Result<()> {
         let listed = self.worker(name)?.listed;
         self.stop_worker_process(name).await?;
@@ -46,13 +34,13 @@ impl Bed {
         Ok(())
     }
 
-    /// Removes a worker, restarts its process on the same ports, and registers
-    /// it again so every gateway sees a new registration identity at that URL.
     pub async fn replace_worker(&mut self, name: &str) -> Result<()> {
         let old_ids = self.deregister_worker(name).await?;
         self.stop_worker_process(name).await?;
         let prior = self.worker(name)?.prior_received;
-        self.worker_mut(name)?.prior_received_at_replace = prior;
+        let worker = self.worker_mut(name)?;
+        worker.prior_received_at_replace = prior;
+        worker.replaced_at = Some(Instant::now());
         self.spawn_worker_process(name).await?;
         self.register_worker(name, Some(&old_ids)).await
     }
@@ -62,25 +50,30 @@ impl Bed {
         name: &str,
         old_ids: Option<&[(String, String)]>,
     ) -> Result<()> {
-        let url = self.worker(name)?.url.clone();
+        let worker = self.worker(name)?;
+        let url = worker.url.clone();
+        let role = worker.role();
+        let bootstrap_port = worker.place.bootstrap_port;
         if self.controller.is_some() {
-            let urls: Vec<String> = self
+            let workers: Vec<&Worker> = self
                 .workers
                 .iter()
                 .filter(|worker| worker.listed || worker.name == name)
-                .map(|worker| worker.url.clone())
                 .collect();
-            self.publish_controller_workers(&urls)?;
+            self.publish_controller_workers(&workers)?;
         } else {
+            let mut body = json!({ "url": url });
+            if role != Role::Single {
+                body["worker_type"] = json!(role.as_str());
+            }
+            if let Some(port) = bootstrap_port {
+                body["bootstrap_port"] = json!(port);
+            }
             let client = self.client.clone();
             for gateway in self.gateway_urls() {
-                http::post_json(
-                    &client,
-                    &format!("{gateway}/workers"),
-                    &json!({ "url": url }),
-                )
-                .await
-                .with_context(|| format!("registering `{name}` on {gateway}"))?;
+                http::post_json(&client, &format!("{gateway}/workers"), &body)
+                    .await
+                    .with_context(|| format!("registering `{name}` on {gateway}"))?;
             }
         }
         let kind = if old_ids.is_some() {
@@ -105,13 +98,12 @@ impl Bed {
             ids.push((gateway.clone(), id));
         }
         if self.controller.is_some() {
-            let urls: Vec<String> = self
+            let workers: Vec<&Worker> = self
                 .workers
                 .iter()
                 .filter(|worker| worker.listed && worker.name != name)
-                .map(|worker| worker.url.clone())
                 .collect();
-            self.publish_controller_workers(&urls)?;
+            self.publish_controller_workers(&workers)?;
         } else {
             for (gateway, id) in &ids {
                 http::delete(&client, &format!("{gateway}/workers/{id}"))
@@ -141,19 +133,40 @@ impl Bed {
         }
         let client = self.client.clone();
         let prior_receipts = self.receipts(&client, &worker).await?;
-        let total = self.received(&client, &worker).await?;
+        let (total, aborts, prior_calls) = self.counters(&client, &worker).await?;
+        let epd_prefill = worker.role() == Role::Prefill
+            && (self.workers.iter().any(|w| w.role() == Role::Encode)
+                || self.later.iter().any(|p| p.spec.role() == Role::Encode));
+        let cur = &prior_receipts[worker.prior_receipts.len()..];
+        let (expected, available) = if epd_prefill {
+            ensure!(
+                (1..).zip(cur).all(|(seq, r)| r.seq == seq),
+                "worker `{name}` has a gap in its receipt sequence before stopping"
+            );
+            (total.saturating_sub(worker.prior_received), cur.len())
+        } else {
+            (total, prior_receipts.len())
+        };
         ensure!(
-            u64::try_from(prior_receipts.len()).ok() == Some(total),
-            "worker `{name}` reported {total} received requests before stopping, \
-             but {} receipt(s) were available",
-            prior_receipts.len()
+            worker.role() == Role::Encode
+                || u64::try_from(available).is_ok_and(|n| {
+                    if epd_prefill {
+                        n >= expected
+                    } else {
+                        n == expected
+                    }
+                }),
+            "worker `{name}` reported {expected} received requests before stopping, \
+             but {available} receipt(s) were available"
         );
         let program = worker.place.program();
         let (at, running) = self.signal_program(&program)?;
         // Commit before awaiting reap so cancelling beside an open request keeps the snapshot.
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
+        entry.prior_aborts = aborts;
         entry.prior_receipts = prior_receipts;
+        entry.prior_calls = prior_calls;
         entry.alive = false;
         self.reap_program(at, running).await
     }
@@ -167,8 +180,10 @@ impl Bed {
             let dir = self.dir.clone();
             let command = mock_worker(
                 &self.paths.mock_worker,
+                &dir,
                 &worker.place.spec,
                 worker.place.ports,
+                worker.place.bootstrap_port,
             );
             self.spawn(program.clone(), command, &dir).await?;
             match self.wait_worker(&worker, deadline).await {

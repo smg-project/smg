@@ -1,12 +1,3 @@
-//! The lines a stage's answer writes at the levels an operator reads by default. A refusal that
-//! is the request's to fix is never an ERROR line: the stage that names the cause writes one WARN
-//! and marks the answer, so the pipeline's stage line and the access log's response line stay at
-//! DEBUG. The access log reports other refusals, including a policy's 5xx. A stage
-//! writes that WARN only for a cause typed as the request's own. Every other failure keeps an
-//! ERROR line: the stage's own where it answers 400 (a model configuration found nowhere, a
-//! tokenizer with no chat template), the pipeline's too in the server's class (a model
-//! configuration this host holds and cannot load, a vocabulary without the placeholder token).
-
 use tracing::Level;
 
 use super::*;
@@ -117,9 +108,9 @@ async fn an_overload_shed_in_pd_decode_admission_is_marked_and_writes_no_error_l
         WorkerType::Decode,
         &[("max_running_requests", "1")],
     );
-    // Wide decode in membership keeps `widest_decode_short_of` returning `None`
-    // so `admit_decode` sheds (503) instead of refusing 400, while marking it
-    // overloaded ensures selection picks the narrow decode.
+    // Wide decode in membership keeps `widest_decode_short_of` returning `None` so `admit_decode`
+    // sheds (503) instead of refusing 400; marking it overloaded makes selection pick the narrow
+    // decode.
     let wide_decode = register_worker_with_labels(
         &registry,
         1,
@@ -178,9 +169,6 @@ async fn an_overload_shed_in_pd_decode_admission_is_marked_and_writes_no_error_l
     });
 }
 
-/// A refusal no stage writes a line for (an image to a pool whose engines run without a vision
-/// encoder) is the client's mistake, not the pipeline's ERROR: nothing is written at WARN or
-/// above here and the answer is left unmarked, so the access log's WARN line is its one line.
 #[tokio::test]
 async fn a_refusal_no_stage_reports_is_left_to_the_access_logs_line() {
     let model_dir = unreadable_model_dir();
@@ -204,18 +192,12 @@ async fn a_refusal_no_stage_reports_is_left_to_the_access_logs_line() {
     assert!(lines.lines().is_empty(), "{:?}", lines.lines());
 }
 
-/// The answer to one image for a model whose directory holds `config` as its `config.json`
-/// ([`image_answer_over_model_dir`]). The directory is a local one and lives to the end of the
-/// awaited call: the configuration is read on this host, with no fetch.
 async fn image_answer_over_model_config(config: &str) -> (Response, Vec<(Level, String)>) {
     let model_dir = tempfile::tempdir().expect("a model directory");
     std::fs::write(model_dir.path().join("config.json"), config).expect("the model's config");
     image_answer_over_model_dir(model_dir.path()).await
 }
 
-/// The answer to one image for a model whose source is `model_dir` (a local directory, or a
-/// repository id for a test's hub), under router-side processing over the mock tokenizer, with
-/// the lines at WARN or above the request wrote.
 async fn image_answer_over_model_dir(model_dir: &Path) -> (Response, Vec<(Level, String)>) {
     let (pipeline, pooled, _) = chat_pipeline_over(RuntimeType::Sglang, &[], model_dir).await;
     let tokenizer = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
@@ -250,9 +232,6 @@ async fn image_answer_over_model_dir(model_dir: &Path) -> (Response, Vec<(Level,
     (response, lines.lines())
 }
 
-/// Media to a model whose family has no media spec, under router-side processing, is the
-/// request's to fix: the stage writes one WARN with the cause and marks the answer, and neither
-/// it nor the pipeline writes an ERROR.
 #[tokio::test]
 async fn media_the_preparation_refuses_is_one_warn_and_marked() {
     let (response, lines) = image_answer_over_model_config(r#"{"model_type":"llama"}"#).await;
@@ -272,10 +251,6 @@ async fn media_the_preparation_refuses_is_one_warn_and_marked() {
     );
 }
 
-/// A fault of the deployment in the same preparation is answered in the server's class: a 500
-/// under the pipeline's own code, whose sentence does not carry `cause`. The stage's line
-/// stays ERROR and the answer unmarked, so an operator still reads it, and the pipeline adds
-/// its own line as for every failure of that class.
 async fn a_deployment_fault_keeps_the_stages_error_line(config: &str, cause: &str) {
     let (response, lines) = image_answer_over_model_config(config).await;
 
@@ -305,15 +280,11 @@ async fn a_deployment_fault_keeps_the_stages_error_line(config: &str, cause: &st
     assert!(body.contains("the request is not at fault"), "{body}");
 }
 
-/// Media to a model whose configuration this host cannot load (a `config.json` that does not
-/// parse) is the deployment's to fix, and its answer is a 500.
 #[tokio::test]
 async fn media_of_a_model_whose_config_cannot_be_loaded_keeps_the_stages_error_line() {
     a_deployment_fault_keeps_the_stages_error_line("{", "Failed to parse config.json").await;
 }
 
-/// So is media to a model whose placeholder token the tokenizer's vocabulary lacks (the
-/// tokenizer of another checkpoint than the configuration's).
 #[tokio::test]
 async fn media_for_a_vocabulary_without_the_placeholder_token_keeps_the_stages_error_line() {
     a_deployment_fault_keeps_the_stages_error_line(
@@ -323,13 +294,6 @@ async fn media_for_a_vocabulary_without_the_placeholder_token_keeps_the_stages_e
     .await;
 }
 
-/// Media to a model whose configuration is found nowhere keeps the answer it had: a directory
-/// of this host with no `config.json`, which the hub is not asked for, or a repository the hub
-/// answers that it has none for (404) or does not open (401, 403). The gateway cannot tell
-/// whether such a model takes media, so the request may be the one at fault: a 400 that names
-/// the cause, unmarked, with the stage's ERROR line and none of the pipeline's. A hub that
-/// fails to serve a repository's file (503) is the hub's fault, a 502. No network: the hub is a
-/// loopback listener.
 #[tokio::test]
 async fn media_of_a_model_whose_config_is_found_nowhere_keeps_the_answer_it_had() {
     use std::sync::atomic::{AtomicU16, Ordering};
@@ -388,8 +352,6 @@ async fn media_of_a_model_whose_config_is_found_nowhere_keeps_the_answer_it_had(
     assert_eq!(lines.first(), stage_line.first(), "{lines:?}");
 }
 
-/// The chat and the Messages pipelines over `tokenizer` and no worker: both render the
-/// conversation through the tokenizer's chat template in their preparation stage.
 async fn both_doors_over(
     tokenizer: Arc<dyn Tokenizer>,
 ) -> (RequestPipeline, RequestPipeline, Arc<SharedComponents>) {
@@ -404,6 +366,7 @@ async fn both_doors_over(
         .await
         .expect("load the tokenizer");
     let worker_registry = Arc::new(WorkerRegistry::new());
+    register_worker(&worker_registry, 1, WorkerType::Regular);
     let components = shared_components(tokenizer_registry, worker_registry.clone(), false);
     let deps = PipelineDeps::new(
         worker_registry,
@@ -418,8 +381,6 @@ async fn both_doors_over(
     (chat, messages, components)
 }
 
-/// One user turn through both doors of [`both_doors_over`]: the chat answer, then the Messages
-/// one.
 async fn one_turn_through_both_doors(
     chat: &RequestPipeline,
     messages: &RequestPipeline,
@@ -453,8 +414,6 @@ async fn one_turn_through_both_doors(
     [from_chat, from_messages]
 }
 
-/// A conversation the model's chat template refuses through its own `raise_exception` is the
-/// client's on both doors that render through it: one WARN each, the answer marked, no ERROR.
 #[tokio::test]
 async fn a_conversation_the_template_refuses_is_one_warn_and_marked_on_both_doors() {
     let tokenizer = Arc::new(
@@ -485,11 +444,6 @@ async fn a_conversation_the_template_refuses_is_one_warn_and_marked_on_both_door
     );
 }
 
-/// A chat template that fails on its own account whatever the request holds (here it asks for
-/// another template, and the model has this one alone) is the deployment's to fix, and answered
-/// in the server's class so that it alerts. Both doors answer a 500 `chat_template_render_failed`
-/// under the render failure's text, unmarked, with the stage's ERROR line and the pipeline's own
-/// after it.
 #[tokio::test]
 async fn a_template_that_fails_on_its_own_is_a_500_with_the_error_lines_on_both_doors() {
     let tokenizer = Arc::new(
@@ -540,13 +494,6 @@ async fn a_template_that_fails_on_its_own_is_a_500_with_the_error_lines_on_both_
     }
 }
 
-/// A render that stops on a value stays the 400 it was on both doors, unmarked, with the stage's
-/// ERROR line and none of the pipeline's: the request may be the cause. The first template reads
-/// a second message, which a conversation of one turn does not have. The second iterates over a
-/// number and fails on every conversation: the template is at fault there, but its error is of
-/// the kind a request's value brings about, which the render cannot tell apart, so it is not
-/// answered as the deployment's. The third calls a macro it declares only for a conversation
-/// that opens with `hello`: the name is unknown for this one, and the conversation decided that.
 #[tokio::test]
 async fn a_render_that_stops_on_a_value_stays_a_400_on_both_doors() {
     for template in [
@@ -590,11 +537,6 @@ async fn a_render_that_stops_on_a_value_stays_a_400_on_both_doors() {
     }
 }
 
-/// A `chat_template_kwargs` entry can break a sound template's render: one under the name of a
-/// function the template calls (its own `raise_exception` among them), one of a kind the
-/// template does not expect, one that names a template the model does not have. The request is
-/// the cause, and the chat door answers the 400 `process_messages_failed`, not the deployment's
-/// 500.
 #[tokio::test]
 async fn a_template_argument_that_breaks_the_render_stays_a_400() {
     for (template, kwargs, kind) in [
@@ -668,10 +610,6 @@ async fn a_template_argument_that_breaks_the_render_stays_a_400() {
     }
 }
 
-/// The chat door's answer to a request that continues a final assistant message with reasoning,
-/// over a model whose chat template is `template`, and the lines at WARN or above it wrote. The
-/// render cannot fall back on the message's text after a generation prompt: the reasoning would
-/// be lost.
 async fn a_message_with_reasoning_continued_over(
     template: &str,
 ) -> (Response, Vec<(Level, String)>) {
@@ -702,10 +640,6 @@ async fn a_message_with_reasoning_continued_over(
     (response, lines.lines())
 }
 
-/// A continuation the render refuses is the request's and stays a 400: a final assistant message
-/// the template does not write cannot be continued, and its reasoning would be lost after the
-/// generation prompt. Nobody types that check, so the stage keeps its ERROR line and the answer
-/// is unmarked.
 #[tokio::test]
 async fn a_continuation_the_render_refuses_stays_a_400() {
     let (response, lines) = a_message_with_reasoning_continued_over(
@@ -725,9 +659,6 @@ async fn a_continuation_the_render_refuses_stays_a_400() {
     );
 }
 
-/// The same continuation over a template that fails on its own account is the deployment's 500
-/// `chat_template_render_failed`: the template failed before the render could continue anything,
-/// and the reasoning that would be lost is said after that failure, not in its place.
 #[tokio::test]
 async fn a_continuation_over_a_template_that_fails_on_its_own_is_a_500() {
     let (response, lines) =
@@ -759,9 +690,6 @@ async fn a_continuation_over_a_template_that_fails_on_its_own_is_a_500() {
     );
 }
 
-/// A tokenizer with no chat template fails every request at the render, whatever the request
-/// holds: the deployment's to fix. Both doors keep the stage's ERROR line, leave the answer
-/// unmarked and say in it what the model lacks and that no request can supply it.
 #[tokio::test]
 async fn a_tokenizer_with_no_chat_template_keeps_the_error_line_on_both_doors() {
     let tokenizer_dir = tempfile::tempdir().expect("a tokenizer directory");
@@ -811,8 +739,6 @@ async fn a_tokenizer_with_no_chat_template_keeps_the_error_line_on_both_doors() 
     }
 }
 
-/// A Responses input the chat pipeline has no form for is refused by the conversion: one WARN
-/// with the cause, the answer marked, no ERROR.
 #[tokio::test]
 async fn a_responses_input_the_conversion_refuses_is_one_warn_and_marked() {
     let ctx = responses_context(&Arc::new(WorkerRegistry::new()), 0).await;
@@ -828,7 +754,9 @@ async fn a_responses_input_the_conversion_refuses_is_one_warn_and_marked() {
     let lines = LinesAtWarnOrAbove::default();
     let _subscriber = test_subscriber(lines.clone());
 
-    let response = route_responses(&ctx, request, None, anonymous(), MODEL.to_string()).await;
+    let profile = responses_profile(MODEL);
+    let response =
+        route_responses(&ctx, request, None, anonymous(), MODEL.to_string(), profile).await;
 
     assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
     assert_eq!(
@@ -845,11 +773,8 @@ async fn a_responses_input_the_conversion_refuses_is_one_warn_and_marked() {
     );
 }
 
-/// A generate input only the request can put right is refused with one WARN that carries the
-/// cause, the answer marked, no ERROR.
 #[tokio::test]
 async fn a_generate_input_the_request_gets_wrong_is_one_warn_and_marked() {
-    // Past the mock's vocabulary and none of its added tokens; no worker reports a table.
     let unknown = MockTokenizer::new().vocab_size() as u32 + 7;
     for body in [
         serde_json::json!({"model": MODEL, "input_ids": [[1, 2], [3]]}),
@@ -858,7 +783,6 @@ async fn a_generate_input_the_request_gets_wrong_is_one_warn_and_marked() {
         serde_json::json!({"model": MODEL}),
     ] {
         let input = body.to_string();
-        // The chat door's pipeline is the generate route's too.
         let (pipeline, _, components) = both_doors_over(Arc::new(MockTokenizer::new())).await;
         let request: Arc<GenerateRequest> =
             Arc::new(serde_json::from_value(body).expect("generate request"));
@@ -892,8 +816,6 @@ async fn a_generate_input_the_request_gets_wrong_is_one_warn_and_marked() {
     }
 }
 
-/// A failure in the server's class keeps its ERROR lines, the pipeline's among them: a served
-/// model with no tokenizer on a gateway that loads none itself.
 #[tokio::test]
 async fn a_failure_in_the_server_class_keeps_the_pipelines_error_line() {
     let port = spawn_stub(GatedScheduler::default()).await;

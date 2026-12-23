@@ -1,15 +1,9 @@
-//! Test configuration builders to reduce duplication across tests
-//!
-//! Provides pre-configured RouterConfig and MockWorkerConfig builders
-//! for common test scenarios.
-
 use smg::config::{
     CircuitBreakerConfig, ManualAssignmentMode, PolicyConfig, RetryConfig, RouterConfig,
 };
 
 use super::mock_worker::{HealthStatus, MockWorkerConfig, WorkerType};
 
-/// Default test configuration values
 pub mod defaults {
     pub const HOST: &str = "127.0.0.1";
     pub const MAX_PAYLOAD_SIZE: usize = 256 * 1024 * 1024; // 256MB
@@ -20,23 +14,16 @@ pub mod defaults {
     pub const QUEUE_TIMEOUT_SECS: u64 = 60;
 }
 
-/// Apply default test overrides to a freshly-built RouterConfig.
-///
-/// Test mock workers don't expose real health endpoints, so we disable
-/// health checks by default. Tests that need to exercise Pending/NotReady/
-/// Failed semantics should override this by setting
-/// `config.health_check.disable_health_check = false` after calling
-/// `TestRouterConfig::*`.
+/// Tests exercising Pending/NotReady/Failed set `disable_health_check = false` on the config a
+/// `TestRouterConfig` builder returns.
 fn apply_test_defaults(mut config: RouterConfig) -> RouterConfig {
     config.health_check.disable_health_check = true;
     config
 }
 
-/// Builder for common test RouterConfig patterns
 pub struct TestRouterConfig;
 
 impl TestRouterConfig {
-    /// Create a basic round-robin config for routing tests
     pub fn round_robin(port: u16) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -54,7 +41,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a random load balancing config
     pub fn random(port: u16) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -72,7 +58,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a cache-aware config for routing tests
     pub fn cache_aware(port: u16) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -96,7 +81,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a power-of-two config
     pub fn power_of_two(port: u16) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -114,7 +98,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a prefix-hash config
     pub fn prefix_hash(port: u16, prefix_token_count: usize) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -137,17 +120,14 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a manual routing config (for sticky routing tests)
     pub fn manual(port: u16) -> RouterConfig {
         Self::manual_with_mode(port, ManualAssignmentMode::Random)
     }
 
-    /// Create a manual routing config with min_group assignment mode
     pub fn manual_min_group(port: u16) -> RouterConfig {
         Self::manual_with_mode(port, ManualAssignmentMode::MinGroup)
     }
 
-    /// Create a manual routing config with specified assignment mode
     pub fn manual_with_mode(port: u16, assignment_mode: ManualAssignmentMode) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -169,7 +149,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a config with custom concurrent request limit (for rate limiting tests)
     pub fn with_concurrency(port: u16, max_concurrent: i32) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -187,7 +166,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a config with custom payload size limit
     pub fn with_payload_limit(port: u16, max_payload_size: usize) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -205,7 +183,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a config with short timeouts (for timeout/retry tests)
     pub fn with_short_timeouts(port: u16) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -223,7 +200,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a round-robin config with retry settings
     pub fn round_robin_with_retry(port: u16, retry_config: RetryConfig) -> RouterConfig {
         apply_test_defaults(
             RouterConfig::builder()
@@ -242,7 +218,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a round-robin config with circuit breaker
     pub fn round_robin_with_circuit_breaker(
         port: u16,
         circuit_breaker: CircuitBreakerConfig,
@@ -264,7 +239,6 @@ impl TestRouterConfig {
         )
     }
 
-    /// Create a round-robin config with both retry and circuit breaker
     pub fn round_robin_with_reliability(
         port: u16,
         retry_config: RetryConfig,
@@ -289,11 +263,9 @@ impl TestRouterConfig {
     }
 }
 
-/// Builder for common MockWorkerConfig patterns
 pub struct TestWorkerConfig;
 
 impl TestWorkerConfig {
-    /// Create a healthy worker config
     pub fn healthy(port: u16) -> MockWorkerConfig {
         MockWorkerConfig {
             port,
@@ -304,12 +276,10 @@ impl TestWorkerConfig {
         }
     }
 
-    /// Create multiple healthy workers with sequential ports
     pub fn healthy_workers(start_port: u16, count: u16) -> Vec<MockWorkerConfig> {
         (0..count).map(|i| Self::healthy(start_port + i)).collect()
     }
 
-    /// Create an unhealthy worker config
     pub fn unhealthy(port: u16) -> MockWorkerConfig {
         MockWorkerConfig {
             port,
@@ -320,7 +290,6 @@ impl TestWorkerConfig {
         }
     }
 
-    /// Create a slow worker config (for timeout tests)
     pub fn slow(port: u16, delay_ms: u64) -> MockWorkerConfig {
         MockWorkerConfig {
             port,
@@ -331,14 +300,12 @@ impl TestWorkerConfig {
         }
     }
 
-    /// Create multiple slow workers with sequential ports
     pub fn slow_workers(start_port: u16, count: u16, delay_ms: u64) -> Vec<MockWorkerConfig> {
         (0..count)
             .map(|i| Self::slow(start_port + i, delay_ms))
             .collect()
     }
 
-    /// Create a flaky worker config (for retry/fault tolerance tests)
     pub fn flaky(port: u16, fail_rate: f32) -> MockWorkerConfig {
         MockWorkerConfig {
             port,
@@ -349,7 +316,6 @@ impl TestWorkerConfig {
         }
     }
 
-    /// Create a decode worker config (for PD routing tests)
     pub fn decode(port: u16) -> MockWorkerConfig {
         MockWorkerConfig {
             port,
@@ -360,7 +326,6 @@ impl TestWorkerConfig {
         }
     }
 
-    /// Create a prefill worker config (for PD routing tests)
     pub fn prefill(port: u16) -> MockWorkerConfig {
         MockWorkerConfig {
             port,

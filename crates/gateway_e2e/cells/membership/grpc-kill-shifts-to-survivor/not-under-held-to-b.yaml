@@ -1,0 +1,16 @@
+# As spec.yaml, but a request carrying `x-pin: b` is held to `b` by the
+# context length that worker alone serves.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_context_length=65536]
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_context_length=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

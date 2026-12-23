@@ -55,8 +55,6 @@ fn extract_image_generation_overrides_missing_declaration_returns_none() {
 
 #[test]
 fn extract_image_generation_ignores_non_matching_declarations_first() {
-    // A non-matching declaration precedes the image_generation one; matching logic
-    // should skip past it rather than short-circuiting on the first tool.
     let tools = vec![
         ResponseTool::Computer,
         image_gen_tool(Some("1024x1024"), None, None),
@@ -72,9 +70,6 @@ fn extract_image_generation_ignores_non_matching_declarations_first() {
 
 #[test]
 fn extract_other_hosted_kinds_are_empty_by_default_today() {
-    // These structs currently have no fields that are caller-configurable-at-dispatch
-    // (all are Option<None> when default-constructed). The arms exist for consistency
-    // and will yield real overrides automatically once the tool structs grow fields.
     let web_tools = vec![ResponseTool::WebSearchPreview(
         WebSearchPreviewTool::default(),
     )];
@@ -89,7 +84,6 @@ fn extract_other_hosted_kinds_are_empty_by_default_today() {
         max_num_results: None,
         ranking_options: None,
     })];
-    // file_search has a required `vector_store_ids` field which serializes even when empty.
     let overrides = extract_hosted_tool_overrides(&fs_tools, BuiltinToolType::FileSearch);
     if let Some(value) = overrides {
         assert!(value

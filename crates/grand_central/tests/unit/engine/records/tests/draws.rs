@@ -1,16 +1,10 @@
-//! The draw, which writes a worker's record when it asks about the worker:
-//! the floor it draws from, and its targets beside the whole write's.
-
-use smg_worker::runtime::StallReason;
-
 use super::*;
 use crate::{
-    document::spec::{OverloadSpec, ProfileNames, ShadowSpec},
+    document::spec::{ProfileNames, ShadowSpec},
     engine::decision::{LiftedVeto, ShedReason},
 };
 
-/// Every target of a decision, by position and id; none for a shed.
-fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
+pub(super) fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     decision.pick().map_or_else(Vec::new, |pick| {
         pick.targets
             .iter()
@@ -19,10 +13,30 @@ fn targets(decision: &Decision) -> Vec<(u32, WorkerId)> {
     })
 }
 
-/// A fleet of `workers` whose reports and states differ worker by worker:
-/// queued work that falls and rises over the list, one worker in seven not
-/// ready, one in eleven overloaded, and a few requests in flight.
-fn mixed_fleet(workers: usize) -> (Vec<Arc<dyn Worker>>, Arc<LoadSnapshot>) {
+type Answer = (
+    u8,
+    Option<ShedReason>,
+    &'static str,
+    Vec<(u32, WorkerId)>,
+    LiftedVeto,
+);
+
+pub(super) fn answer(decision: &Decision) -> Answer {
+    let (kind, reason, stage) = match decision {
+        Decision::Pick(_) => (0, None, ""),
+        Decision::Shed(shed) => (1, Some(shed.reason), shed.emptied_by),
+        Decision::Queue(_) => (2, None, ""),
+    };
+    (
+        kind,
+        reason,
+        stage,
+        targets(decision),
+        decision.trace().lifted,
+    )
+}
+
+pub(super) fn mixed_fleet(workers: usize) -> (Vec<Arc<dyn Worker>>, Arc<LoadSnapshot>) {
     let fleet = fleet(workers);
     for (at, worker) in fleet.iter().enumerate() {
         if at % 7 == 3 {
@@ -42,14 +56,6 @@ fn mixed_fleet(workers: usize) -> (Vec<Arc<dyn Worker>>, Arc<LoadSnapshot>) {
     (fleet, loads)
 }
 
-/// Asserts that, for `seeds` seeds, the decision that writes a worker's
-/// record when its draw asks about the worker ([`decide`]) hands out the
-/// targets of the decision over every worker's record written first, under
-/// two engines of `document` asked the same requests in the same order.
-/// `converted` says whether the drawing side's list holds its snapshot's
-/// rows before the draws: a draw then copies a worker's report from them,
-/// and looks the report up itself where the list holds none. Returns how
-/// many of the decisions were a draw's.
 fn assert_drawn_as_written(
     document: &PolicySpec,
     workers: &[Arc<dyn Worker>],
@@ -57,10 +63,10 @@ fn assert_drawn_as_written(
     named: Option<AffinityRows<'_>>,
     seeds: u64,
     converted: bool,
-) -> usize {
+) -> (usize, usize) {
     let (drawing, writing) = (applied_of(document.clone()), applied_of(document.clone()));
     let clock = DecisionClock::new();
-    let drawn_pool = PoolRecords::new(workers, &drawing, &clock);
+    let drawn_pool = pool_records(workers, &drawing, &clock);
     let written_pool = PoolRecords::new(workers, &writing, &clock);
     let cx = Constraints::default();
     let mut rows = Vec::new();
@@ -70,7 +76,7 @@ fn assert_drawn_as_written(
     }
     assert_eq!(held(&drawn_pool).is_some(), converted);
     let mut scratch = Scratch::default();
-    let mut draws = 0;
+    let (mut draws, mut drew) = (0, 0);
     for seed in 0..seeds {
         let now = Instant::now();
         let request = RequestFacts {
@@ -96,6 +102,7 @@ fn assert_drawn_as_written(
             &mut facts,
             &cx,
         );
+        drew += usize::from(drawn.trace().drew_first());
 
         let live = Live::at(writing.engine(), &clock, now, Some(loads), None);
         let mut facts = request;
@@ -115,12 +122,10 @@ fn assert_drawn_as_written(
             matches!(whole, Decision::Shed(_))
         );
     }
-    // Where every decision was a draw's, the list was converted one time, ahead
-    // of them or by them: the targets above are the whole write's either side.
     if draws as u64 == seeds {
         assert_eq!(drawn_pool.conversions(), 1);
     }
-    draws
+    (draws, drew)
 }
 
 #[test]
@@ -139,13 +144,12 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
         ("round_robin", preset("round_robin")),
     ] {
         for converted in [false, true] {
-            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            let (draws, _) =
+                assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
             assert_eq!(draws, 400, "{name}: every decision is its draw's");
         }
     }
 
-    // The sampled best draws for a request that names rows, and the rows
-    // named join the rows drawn: their records are written too.
     let holders = [
         AffinityHolder {
             row: 9,
@@ -165,27 +169,19 @@ fn a_draw_before_the_records_hands_out_the_whole_writes_targets() {
     };
     let document = preset("cache_aware");
     for converted in [false, true] {
-        let draws =
+        let (draws, _) =
             assert_drawn_as_written(&document, &workers, &loads, Some(named), 400, converted);
         assert_eq!(
             draws, 400,
             "cache_aware: a request that names rows is drawn for"
         );
     }
-    // A request that names none is the whole pass's, and decides the same.
     assert_eq!(
         assert_drawn_as_written(&document, &workers, &loads, None, 50, false),
-        0
+        (0, 0)
     );
 }
 
-/// Under a temperature or a decay the cache-aware preset weighs every
-/// holder: its lists are named whole beside its sample of sixteen. A
-/// request named no more rows than the sample in each list is its draw's,
-/// before the records as behind them, and each row named has its record
-/// written beside the rows drawn. A request named one row more in either
-/// list is no draw's: every record is written first, and the decision is
-/// the one the engine makes over them.
 #[test]
 fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample() {
     use crate::document::spec::{ScoreSpec, ScoreStage};
@@ -219,22 +215,24 @@ fn a_profile_that_weighs_every_holder_draws_before_the_records_within_its_sample
         assert_eq!(sample, 16, "{temperature:?} {decay:?}: the sample stands");
         for converted in [false, true] {
             let within = Some(named(16, 16));
-            let draws =
+            let (draws, _) =
                 assert_drawn_as_written(&document, &workers, &loads, within, 400, converted);
             assert_eq!(draws, 400, "{temperature:?} {decay:?}: within the sample");
         }
         for past in [named(17, 1), named(2, 17)] {
-            let draws =
+            let (draws, drew) =
                 assert_drawn_as_written(&document, &workers, &loads, Some(past), 100, false);
-            assert_eq!(draws, 0, "{temperature:?} {decay:?}: past the sample");
+            assert_eq!(
+                (draws, drew),
+                (0, 0),
+                "{temperature:?} {decay:?}: past the sample"
+            );
         }
     }
 }
 
 #[test]
 fn a_draw_that_keeps_nobody_widens_to_every_record() {
-    // One worker in sixty-four is ready: nearly every draw of two lands on
-    // refused workers alone, and the whole pass finds the one.
     let (workers, loads) = mixed_fleet(64);
     for (at, worker) in workers.iter().enumerate() {
         if at != 29 {
@@ -261,17 +259,11 @@ fn a_draw_that_keeps_nobody_widens_to_every_record() {
     assert_eq!(picked(&decision).0, 29);
 }
 
-/// Under the floor every profile draws from, a pick of two draws only over
-/// a list whose every worker publishes its routing state available. A list
-/// with a worker that does not is written whole, as every list of that size
-/// was before a pick of two drew there: no refused row costs it a draw, and
-/// the decision reads the routing state of every worker. From that floor on
-/// a draw is asked of every list, as it was.
 #[test]
 fn a_pick_of_two_draws_under_the_floor_only_over_a_list_that_stands() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
     let decided = |workers: &Vec<Arc<dyn Worker>>| {
-        let pool = PoolRecords::new(workers, &spec, &clock);
+        let pool = pool_records(workers, &spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         decide(
             spec.engine(),
@@ -299,9 +291,6 @@ fn a_pick_of_two_draws_under_the_floor_only_over_a_list_that_stands() {
     }
 }
 
-/// The floor a pick of two draws from, by its number: seven workers are
-/// written whole and read by the pass, and of eight the two drawn alone
-/// are written.
 #[test]
 fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
@@ -312,7 +301,7 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     facts.now_micros = live.now_micros();
 
     let seven = fleet(7);
-    let pool = PoolRecords::new(&seven, &spec, &clock);
+    let pool = pool_records(&seven, &spec, &clock);
     let unsaid = pool.facts(&live, false);
     assert!(engine.drawn_for(&facts, &unsaid, pool.len()).is_none());
     let whole = decide(engine, &pool, &seven, &live, &mut single(), &cx);
@@ -320,14 +309,14 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     assert_eq!(whole.pick().expect("a pick").targets.len(), 2);
 
     let eight = fleet(8);
-    let pool = PoolRecords::new(&eight, &spec, &clock);
+    let pool = pool_records(&eight, &spec, &clock);
     let unsaid = pool.facts(&live, false);
     let drawn = engine.drawn_for(&facts, &unsaid, pool.len());
     let written = Cell::new(0);
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         written.set(written.get() + 1);
         *row = *fixed;
-        live.write::<false>(eight[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&eight[fixed.position as usize], row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
     let decision = engine.decide_drawn::<false>(
@@ -346,20 +335,13 @@ fn a_pick_of_two_draws_over_eight_workers_and_not_over_seven() {
     assert!(drew.trace().drew_first(), "eight workers: a draw");
 }
 
-/// The model the pick-of-two profile is bound to beside another profile
-/// ([`pair_alone_and_beside`]).
 const PAIR_MODEL: &str = "pair-model";
 
-/// The pick-of-two preset alone, and its profile bound to [`PAIR_MODEL`]
-/// beside the least-load preset: under the draw's floor of every profile
-/// the second document asks no draw, so its decision is the whole pass's.
 fn pair_alone_and_beside() -> (AppliedSpec, AppliedSpec) {
     pair_filtered_by(None)
 }
 
-/// [`pair_alone_and_beside`] with `filter` behind the pick-of-two profile's
-/// own filters, in both documents.
-fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, AppliedSpec) {
+pub(super) fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, AppliedSpec) {
     let mut alone = PolicySpec::preset("power_of_two").expect("a built-in preset");
     let mut mixed = PolicySpec::preset("least_load").expect("a built-in preset");
     let mut bound = alone.bindings[0].clone();
@@ -376,13 +358,6 @@ fn pair_filtered_by(filter: Option<FilterSpec>) -> (AppliedSpec, AppliedSpec) {
     (applied_of(alone), applied_of(mixed))
 }
 
-/// Under the draw's floor of every profile a pick of two is its draw's only
-/// where no filter refuses a row. A request that names a worker tried or
-/// excluded, carries a session key, is held to places or stands under a
-/// veto of its host is written whole, and its targets are the whole pass's
-/// for that seed: the ones the same profile hands out beside another kind,
-/// where no draw is asked. A request that refuses nothing draws, and hands
-/// out the same.
 #[test]
 fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() {
     let (alone, mixed) = pair_alone_and_beside();
@@ -391,7 +366,7 @@ fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() 
         let workers = fleet(size);
         let ids: Vec<WorkerId> = (0..2).map(|at| WorkerId::from_address(&url(at))).collect();
         let decided = |spec: &AppliedSpec, facts: RequestFacts<'_>, cx: &Constraints<'_>| {
-            let pool = PoolRecords::new(&workers, spec, &clock);
+            let pool = pool_records(&workers, spec, &clock);
             let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
             let mut facts = facts;
             decide(spec.engine(), &pool, &workers, &live, &mut facts, cx)
@@ -446,711 +421,6 @@ fn a_request_that_refuses_a_row_is_the_whole_pass_under_the_floor_to_the_seed() 
     }
 }
 
-/// The presets whose profile draws first.
-const DRAWING: [&str; 4] = ["round_robin", "passthrough", "random", "power_of_two"];
-
-/// Asserts that requests held to the places of `cx` are decided over
-/// `workers` as the whole write decides them, target for target: the
-/// decision of the host that asks a draw first ([`decide`]) beside the
-/// decision over every record written first, under two engines of
-/// `document` asked the same requests in the same order. `shaped` makes
-/// each request of its seed. No decision of the host is a draw's.
-fn assert_held_as_written<'a>(
-    document: &PolicySpec,
-    workers: &[Arc<dyn Worker>],
-    loads: Option<&Arc<LoadSnapshot>>,
-    cx: &Constraints<'_>,
-    shaped: impl Fn(u64) -> RequestFacts<'a>,
-    at: &str,
-) {
-    let (drawing, writing) = (applied_of(document.clone()), applied_of(document.clone()));
-    let clock = DecisionClock::new();
-    let drawn_pool = PoolRecords::new(workers, &drawing, &clock);
-    let written_pool = PoolRecords::new(workers, &writing, &clock);
-    let mut rows = Vec::new();
-    let mut scratch = Scratch::default();
-    for seed in 0..32u64 {
-        let now = Instant::now();
-        let request = shaped(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-
-        let live = Live::at(drawing.engine(), &clock, now, loads, None);
-        let mut facts = request;
-        let held = decide(
-            drawing.engine(),
-            &drawn_pool,
-            workers,
-            &live,
-            &mut facts,
-            cx,
-        );
-
-        let live = Live::at(writing.engine(), &clock, now, loads, None);
-        let mut facts = request;
-        facts.now_micros = live.now_micros();
-        let (written, pool_facts) = written_pool.write(workers, &live, &mut rows);
-        let whole = writing
-            .engine()
-            .decide(&facts, &pool_facts, written, cx, &mut scratch);
-
-        assert!(!held.trace().drew_first(), "{at}, seed {seed}: no draw's");
-        assert_eq!(
-            targets(&held),
-            targets(&whole),
-            "{at}, seed {seed}: the whole write's targets"
-        );
-        assert_eq!(
-            matches!(held, Decision::Shed(_)),
-            matches!(whole, Decision::Shed(_)),
-            "{at}, seed {seed}"
-        );
-    }
-}
-
-/// A request held to places is decided as the whole write decides it, at
-/// every size of its list, under each preset that draws: a first attempt,
-/// and a retry that names the first worker tried. Under 16 workers such a
-/// request is written whole, as every request that refuses a row is. From
-/// 16 its host asks no draw of it either, and writes the list whole. The
-/// fleets: every worker ready, and one whose states differ, with a report
-/// of every worker, of the first half and of none.
-#[test]
-fn a_request_held_to_places_is_the_whole_writes_at_every_size() {
-    /// A fleet of the case: its name, its workers and their reports.
-    type Fleet<'a> = (
-        &'a str,
-        &'a [Arc<dyn Worker>],
-        Option<&'a Arc<LoadSnapshot>>,
-    );
-    for size in [DRAW_FROM - 1, DRAW_FROM, DRAW_FROM + 1, 4 * DRAW_FROM] {
-        let tried = [WorkerId::from_address(&url(0))];
-        let last = size as u32 - 1;
-        let (few, alone) = ([1, 2, 5, last - 1], [last]);
-        let but_first: Vec<u32> = (1..=last).collect();
-        let ready = fleet(size);
-        let (mixed, all) = mixed_fleet(size);
-        let queued: Vec<i32> = (0..size / 2).map(|at| (at as i32 % 9) * 300).collect();
-        let (half, _) = reports(&queued, Duration::from_millis(5));
-        let fleets: [Fleet<'_>; 4] = [
-            ("every worker ready, no report", &ready[..], None),
-            ("states that differ, a report each", &mixed[..], Some(&all)),
-            ("states that differ, half reported", &mixed[..], Some(&half)),
-            ("states that differ, no report", &mixed[..], None),
-        ];
-        let fresh = |seed| RequestFacts { seed, ..single() };
-        let retry = |seed| RequestFacts {
-            seed,
-            attempt: 1,
-            tried: &tried,
-            ..single()
-        };
-        for (fleet, workers, loads) in fleets {
-            for name in DRAWING {
-                let document = PolicySpec::preset(name).expect("a built-in preset");
-                let held = [
-                    ("a few places", &few[..]),
-                    ("every place but the first", &but_first[..]),
-                    ("one place", &alone[..]),
-                ];
-                for (held, places) in held {
-                    let cx = Constraints {
-                        places: Some(places),
-                        ..Constraints::default()
-                    };
-                    let at = format!("{name}, {size} workers, {fleet}, {held}");
-                    assert_held_as_written(&document, workers, loads, &cx, fresh, &at);
-                    let at = format!("{at}, a retry");
-                    assert_held_as_written(&document, workers, loads, &cx, retry, &at);
-                }
-            }
-        }
-    }
-}
-
-/// From the draw's floor up a request held to places is asked no draw. A
-/// thread that has decided such requests alone never made the rows a draw
-/// asks about, and its targets stand among the places. The same thread's
-/// next request, held to nothing, is its draw's and makes them.
-#[test]
-fn a_request_held_to_places_is_asked_no_draw() {
-    const PLACES: [u32; 3] = [1, 2, 5];
-    for name in DRAWING {
-        for size in [DRAW_FROM, 4 * DRAW_FROM] {
-            // The rows are the calling thread's own: each list is decided
-            // by a thread that has decided nothing.
-            let decided = std::thread::spawn(move || {
-                let (spec, clock) = (applied(name), DecisionClock::new());
-                let workers = fleet(size);
-                let pool = PoolRecords::new(&workers, &spec, &clock);
-                let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-                let held = Constraints {
-                    places: Some(&PLACES),
-                    ..Constraints::default()
-                };
-                let drawn_rows = || with_buffers(|buffers| buffers.rows.len());
-                for seed in 0..8u64 {
-                    let mut facts = RequestFacts { seed, ..single() };
-                    let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &held);
-                    let named = targets(&decision);
-                    assert!(!decision.trace().drew_first(), "seed {seed}: no draw's");
-                    assert!(!named.is_empty(), "seed {seed}: a pick");
-                    assert!(
-                        named.iter().all(|(place, _)| PLACES.contains(place)),
-                        "seed {seed}: {named:?}"
-                    );
-                }
-                assert_eq!(drawn_rows(), 0, "no row of a draw is made");
-                let free = Constraints::default();
-                let drew = decide(spec.engine(), &pool, &workers, &live, &mut single(), &free);
-                assert!(drew.trace().drew_first(), "held to nothing: a draw");
-                assert_eq!(drawn_rows(), size, "the draw's rows");
-            });
-            assert!(decided.join().is_ok(), "{name}, {size} workers");
-        }
-    }
-}
-
-/// From the draw's floor up, a request held to places under a preset that
-/// draws has the records at its places written and no other, behind its
-/// thread's first whole write of the list. Its pass opens with the places
-/// and its stages read no row outside them: every other row of the
-/// thread's buffer is overwritten here ahead of each decision, with a
-/// record every filter of a row's health refuses, and each decision names
-/// the targets of the decision over every record written first.
-#[test]
-fn a_request_held_to_places_reads_the_rows_at_its_places_alone() {
-    const PLACES: [u32; 4] = [1, 2, 5, 9];
-    for name in DRAWING {
-        for size in [DRAW_FROM, 4 * DRAW_FROM] {
-            // The rows are the calling thread's own: each list is decided
-            // by a thread that has decided nothing.
-            let decided = std::thread::spawn(move || {
-                let document = PolicySpec::preset(name).expect("a built-in preset");
-                let (holding, writing) = (applied_of(document.clone()), applied_of(document));
-                let clock = DecisionClock::new();
-                let (workers, loads) = mixed_fleet(size);
-                let held_pool = PoolRecords::new(&workers, &holding, &clock);
-                let written_pool = PoolRecords::new(&workers, &writing, &clock);
-                let cx = Constraints {
-                    places: Some(&PLACES),
-                    ..Constraints::default()
-                };
-                let refused = Health {
-                    healthy: false,
-                    breaker_open: true,
-                    stalled: true,
-                    draining: true,
-                    overloaded: true,
-                };
-                let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
-                for seed in 0..32u64 {
-                    let now = Instant::now();
-                    let request = RequestFacts {
-                        seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
-                        ..single()
-                    };
-                    with_buffers(|buffers| {
-                        for (at, row) in (0u32..).zip(buffers.whole.iter_mut()) {
-                            if !PLACES.contains(&at) {
-                                row.health = refused;
-                                row.in_flight = u32::MAX;
-                            }
-                        }
-                    });
-
-                    let live = Live::at(holding.engine(), &clock, now, Some(&loads), None);
-                    let mut facts = request;
-                    RECORDS_WRITTEN.with(|written| written.set(0));
-                    let held = decide(
-                        holding.engine(),
-                        &held_pool,
-                        &workers,
-                        &live,
-                        &mut facts,
-                        &cx,
-                    );
-                    let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-                    // The thread's first decision finds no rows standing.
-                    let places = if seed == 0 { size } else { PLACES.len() };
-                    assert_eq!(read, places, "seed {seed}: the records written");
-
-                    let live = Live::at(writing.engine(), &clock, now, Some(&loads), None);
-                    let mut facts = request;
-                    facts.now_micros = live.now_micros();
-                    let (written, pool_facts) = written_pool.write(&workers, &live, &mut rows);
-                    let whole =
-                        writing
-                            .engine()
-                            .decide(&facts, &pool_facts, written, &cx, &mut scratch);
-
-                    assert!(!held.trace().drew_first(), "seed {seed}: no draw's");
-                    assert!(!targets(&whole).is_empty(), "seed {seed}: a pick");
-                    assert_eq!(
-                        targets(&held),
-                        targets(&whole),
-                        "seed {seed}: the whole write's targets"
-                    );
-                }
-            });
-            assert!(decided.join().is_ok(), "{name}, {size} workers");
-        }
-    }
-}
-
-/// A request held to places is written whole on every other road: under
-/// the draw's floor, under a preset whose profile does not draw, a stage
-/// of which may read another row, held to more than a third of its list,
-/// where the whole write is the cheaper one, and under a profile that
-/// holds a filter the engine does not fold into its one test of a row.
-#[test]
-fn a_request_held_to_places_is_written_whole_on_every_other_road() {
-    const FEW: [u32; 3] = [1, 2, 5];
-    const MANY: [u32; 6] = [1, 2, 5, 9, 11, 14];
-    for (name, size, places) in [
-        ("round_robin", DRAW_FROM - 1, &FEW[..]),
-        ("power_of_two", DRAW_FROM - 1, &FEW[..]),
-        ("least_load", 4 * DRAW_FROM, &FEW[..]),
-        ("round_robin", DRAW_FROM, &MANY[..]),
-        ("power_of_two", DRAW_FROM, &MANY[..]),
-    ] {
-        let decided = std::thread::spawn(move || {
-            let (spec, clock) = (applied(name), DecisionClock::new());
-            let workers = fleet(size);
-            let pool = PoolRecords::new(&workers, &spec, &clock);
-            let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-            let held = Constraints {
-                places: Some(places),
-                ..Constraints::default()
-            };
-            for seed in 0..4u64 {
-                let mut facts = RequestFacts { seed, ..single() };
-                RECORDS_WRITTEN.with(|written| written.set(0));
-                let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &held);
-                let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-                assert_eq!(read, size, "seed {seed}: every record");
-                let named = targets(&decision);
-                assert!(
-                    !named.is_empty() && named.iter().all(|(place, _)| places.contains(place)),
-                    "seed {seed}: {named:?}"
-                );
-            }
-        });
-        assert!(decided.join().is_ok(), "{name}, {size} workers");
-    }
-
-    // A profile that holds a filter the engine does not fold into its one
-    // test of a row, here the room rule, draws from the floor on: the
-    // request below is its draw's but for the places. Such a filter may be
-    // a host's own, which is handed the whole list and may read any row of
-    // it, so every record is written.
-    let decided = std::thread::spawn(|| {
-        let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
-            used: [("load.waiting_uncached_tokens".to_owned(), 1.0)].into(),
-            capacity_per_worker: Some(Capacity::Fixed(1_000.0)),
-            headroom: 0.0,
-            capacity: None,
-        }));
-        let ((spec, _), clock) = (pair_filtered_by(Some(rule)), DecisionClock::new());
-        let size = 4 * DRAW_FROM;
-        let workers = fleet(size);
-        let (loads, _) = reports(&vec![50; size], Duration::from_millis(5));
-        let pool = PoolRecords::new(&workers, &spec, &clock);
-        let live = Live::at(spec.engine(), &clock, Instant::now(), Some(&loads), None);
-        let held = Constraints {
-            places: Some(&FEW),
-            ..Constraints::default()
-        };
-        let unsaid = pool.facts(&live, false);
-        let drawn = spec.engine().drawn_for(&single(), &unsaid, size);
-        assert!(drawn.is_some(), "a draw's but for the places");
-        for seed in 0..4u64 {
-            let mut facts = RequestFacts { seed, ..single() };
-            RECORDS_WRITTEN.with(|written| written.set(0));
-            let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &held);
-            let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-            assert_eq!(read, size, "seed {seed}: every record");
-            let named = targets(&decision);
-            assert!(
-                !named.is_empty() && named.iter().all(|(place, _)| FEW.contains(place)),
-                "seed {seed}: {named:?}"
-            );
-        }
-    });
-    assert!(decided.join().is_ok(), "the room rule");
-}
-
-/// How the workers at a request's places are refused
-/// ([`decide_over_older_rows`]).
-#[derive(Clone, Copy, Debug)]
-enum Refused {
-    NotReady,
-    Over,
-    Doubted,
-}
-
-/// What a case reads of a decision ([`answer`]): its kind, a shed's reason
-/// and the stage that emptied the list, its targets and the veto lifted
-/// for them.
-type Answer = (
-    u8,
-    Option<ShedReason>,
-    &'static str,
-    Vec<(u32, WorkerId)>,
-    LiftedVeto,
-);
-
-/// What a case reads of `decision`.
-fn answer(decision: &Decision) -> Answer {
-    let (kind, reason, stage) = match decision {
-        Decision::Pick(_) => (0, None, ""),
-        Decision::Shed(shed) => (1, Some(shed.reason), shed.emptied_by),
-        Decision::Queue(_) => (2, None, ""),
-    };
-    (
-        kind,
-        reason,
-        stage,
-        targets(decision),
-        decision.trace().lifted,
-    )
-}
-
-/// Eight requests held to three places of sixteen workers under the preset
-/// `name`, each place refused as `refused` says, under a binding that sheds
-/// (`shed`) or steers. Two rows at no place are older than their workers:
-/// with `older`, the rows say one is over its thresholds and one doubted
-/// where the workers say neither; without it the workers say so, behind
-/// the thread's whole write, and the rows do not. Asserts that each
-/// decision is the one over every record written first ([`answer`]), and
-/// that the records at the places alone were written for it.
-fn decide_over_older_rows(name: &str, shed: bool, refused: Refused, older: bool) {
-    const PLACES: [u32; 3] = [1, 2, 5];
-    const OVER: usize = 8;
-    const DOUBTED: usize = 11;
-    let mut document = PolicySpec::preset(name).expect("a built-in preset");
-    if shed {
-        let binding = document.bindings.first_mut();
-        binding.expect("the preset's binding").overload = Some(OverloadSpec {
-            shed_when_all_vetoed: true,
-            ..OverloadSpec::default()
-        });
-    }
-    let (holding, writing) = (applied_of(document.clone()), applied_of(document));
-    let clock = DecisionClock::new();
-    let workers = fleet(DRAW_FROM);
-    for place in PLACES {
-        let worker = &workers[place as usize];
-        match refused {
-            Refused::NotReady => worker.set_status(WorkerStatus::NotReady),
-            Refused::Over => {
-                worker.set_overloaded(true);
-            }
-            Refused::Doubted => {
-                worker.set_stall(Some(StallReason::Wedged));
-            }
-        }
-    }
-    let held_pool = PoolRecords::new(&workers, &holding, &clock);
-    let written_pool = PoolRecords::new(&workers, &writing, &clock);
-    let cx = Constraints {
-        places: Some(&PLACES),
-        ..Constraints::default()
-    };
-    let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
-    for seed in 0..8u64 {
-        let now = Instant::now();
-        let request = RequestFacts {
-            seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
-            ..single()
-        };
-        if seed == 1 && !older {
-            // The thread's whole write is behind it: the two workers turn.
-            workers[OVER].set_overloaded(true);
-            workers[DOUBTED].set_stall(Some(StallReason::Wedged));
-        }
-        if seed > 0 && older {
-            with_buffers(|buffers| {
-                buffers.whole[OVER].health.overloaded = true;
-                buffers.whole[DOUBTED].health.stalled = true;
-            });
-        }
-
-        let live = Live::at(holding.engine(), &clock, now, None, None);
-        let mut facts = request;
-        RECORDS_WRITTEN.with(|written| written.set(0));
-        let held = decide(
-            holding.engine(),
-            &held_pool,
-            &workers,
-            &live,
-            &mut facts,
-            &cx,
-        );
-        let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-        // The thread's first decision finds no rows standing.
-        let places = if seed == 0 { DRAW_FROM } else { PLACES.len() };
-        assert_eq!(read, places, "seed {seed}: the records written");
-
-        let live = Live::at(writing.engine(), &clock, now, None, None);
-        let mut facts = request;
-        facts.now_micros = live.now_micros();
-        let (written, pool_facts) = written_pool.write(&workers, &live, &mut rows);
-        let whole = writing
-            .engine()
-            .decide(&facts, &pool_facts, written, &cx, &mut scratch);
-        assert_eq!(answer(&held), answer(&whole), "seed {seed}");
-    }
-}
-
-/// Where a hard filter refuses every place, the engine's rule for such a
-/// list reads the rows at its places: whether one is over its thresholds,
-/// and whether one is doubted. On this road a row at no place holds what the
-/// thread's last whole write left on it. Here one such row reads over its
-/// thresholds and one doubted where their workers say neither now, and
-/// then the other way about. Under a binding that steers and one that
-/// sheds, over places that are not ready, over their thresholds and
-/// doubted, each decision is the one over every record written first: its
-/// kind, the stage that emptied the list, its targets and the veto lifted
-/// for them.
-#[test]
-fn a_request_whose_every_place_is_refused_is_the_whole_writes_over_older_rows() {
-    for name in ["round_robin", "power_of_two"] {
-        for shed in [false, true] {
-            for refused in [Refused::NotReady, Refused::Over, Refused::Doubted] {
-                for older in [true, false] {
-                    // The rows are the calling thread's own: each list is
-                    // decided by a thread that has decided nothing.
-                    let decided = std::thread::spawn(move || {
-                        decide_over_older_rows(name, shed, refused, older);
-                    });
-                    assert!(
-                        decided.join().is_ok(),
-                        "{name}, a binding that sheds: {shed}, places {refused:?}, the rows say \
-                         it: {older}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// The cache-aware preset draws for a request that names rows, so such a
-/// request held to places has the records at its places written and no
-/// other, as under a preset that draws for every request. A holder and a
-/// warming row named at no place have no record written for them: every
-/// row outside the places is overwritten here ahead of each decision, its
-/// report with it, and each decision names the targets of the decision
-/// over every record written first. So no stage of the preset reads a row
-/// its pass did not keep, a row the request names either.
-#[test]
-fn a_request_that_names_rows_held_to_places_reads_the_rows_at_its_places_alone() {
-    const PLACES: [u32; 4] = [1, 2, 5, 9];
-    // A holder and a warming row at no place, by the list's size.
-    for (size, away, warm) in [(DRAW_FROM, 12, 14), (4 * DRAW_FROM, 40, 17)] {
-        // The rows are the calling thread's own: each list is decided by a
-        // thread that has decided nothing.
-        let decided = std::thread::spawn(move || {
-            let holders = [
-                AffinityHolder {
-                    row: 9,
-                    overlap_blocks: 12,
-                    predicted_blocks: 0,
-                },
-                AffinityHolder {
-                    row: away,
-                    overlap_blocks: 30,
-                    predicted_blocks: 0,
-                },
-            ];
-            let warming = [warm];
-            let named = AffinityRows {
-                holders: &holders,
-                warming: &warming,
-                ..AffinityRows::default()
-            };
-            let document = PolicySpec::preset("cache_aware").expect("a built-in preset");
-            let (holding, writing) = (applied_of(document.clone()), applied_of(document));
-            let clock = DecisionClock::new();
-            let (workers, loads) = mixed_fleet(size);
-            let held_pool = PoolRecords::new(&workers, &holding, &clock);
-            let written_pool = PoolRecords::new(&workers, &writing, &clock);
-            let cx = Constraints {
-                places: Some(&PLACES),
-                ..Constraints::default()
-            };
-            let refused = Health {
-                healthy: false,
-                breaker_open: true,
-                stalled: true,
-                draining: true,
-                overloaded: true,
-            };
-            let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
-            for seed in 0..32u64 {
-                let now = Instant::now();
-                let request = RequestFacts {
-                    seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
-                    named: Some(named),
-                    ..single()
-                };
-                with_buffers(|buffers| {
-                    for (at, row) in (0u32..).zip(buffers.whole.iter_mut()) {
-                        if !PLACES.contains(&at) {
-                            row.health = refused;
-                            row.in_flight = u32::MAX;
-                            row.load = None;
-                        }
-                    }
-                });
-
-                let live = Live::at(holding.engine(), &clock, now, Some(&loads), None);
-                let mut facts = request;
-                let unsaid = held_pool.facts(&live, false);
-                let drawn = holding.engine().drawn_for(&facts, &unsaid, held_pool.len());
-                assert!(drawn.is_some(), "seed {seed}: a draw's but for the places");
-                RECORDS_WRITTEN.with(|written| written.set(0));
-                let held = decide(
-                    holding.engine(),
-                    &held_pool,
-                    &workers,
-                    &live,
-                    &mut facts,
-                    &cx,
-                );
-                let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-                // The thread's first decision finds no rows standing.
-                let places = if seed == 0 { size } else { PLACES.len() };
-                assert_eq!(read, places, "seed {seed}: the records written");
-
-                let live = Live::at(writing.engine(), &clock, now, Some(&loads), None);
-                let mut facts = request;
-                facts.now_micros = live.now_micros();
-                let (written, pool_facts) = written_pool.write(&workers, &live, &mut rows);
-                let whole =
-                    writing
-                        .engine()
-                        .decide(&facts, &pool_facts, written, &cx, &mut scratch);
-
-                assert!(!held.trace().drew_first(), "seed {seed}: no draw's");
-                assert!(!targets(&whole).is_empty(), "seed {seed}: a pick");
-                assert_eq!(
-                    targets(&held),
-                    targets(&whole),
-                    "seed {seed}: the whole write's targets"
-                );
-            }
-        });
-        assert!(decided.join().is_ok(), "{size} workers");
-    }
-}
-
-/// A request its binding's canary leaves is its binding's own profile's
-/// draw, by the form that asks the canary where the decision finds the
-/// binding ([`decide_by_request`]). Held to places, such a request has the
-/// records at its places written and no other, and names the targets of
-/// the engine's decision by that form over every record written first. A
-/// request the canary takes is written whole, and so is the thread's first.
-#[test]
-fn a_request_a_canary_leaves_held_to_places_reads_the_rows_at_its_places_alone() {
-    use crate::document::spec::CanarySpec;
-
-    const PLACES: [u32; 4] = [1, 2, 5, 9];
-    for size in [DRAW_FROM, 4 * DRAW_FROM] {
-        // The rows are the calling thread's own: each list is decided by a
-        // thread that has decided nothing.
-        let decided = std::thread::spawn(move || {
-            // The canary's profile is a copy of the binding's own: half
-            // the requests that carry no key are the canary's.
-            let mut document = PolicySpec::preset("power_of_two").expect("a built-in preset");
-            let own = document.bindings[0]
-                .profile
-                .as_ref()
-                .and_then(ProfileNames::one);
-            let own = own.expect("a binding of one profile");
-            let copy = document.profiles.get(own).expect("the profile it names");
-            let copy = copy.clone();
-            document.profiles.insert("next".into(), copy);
-            let share = r#"{ "profile": "next", "percent": 50 }"#;
-            let share: CanarySpec = serde_json::from_str(share).expect("a canary");
-            document.bindings[0].canary = Some(share);
-            let (holding, writing) = (applied_of(document.clone()), applied_of(document));
-            let clock = DecisionClock::new();
-            let (workers, loads) = mixed_fleet(size);
-            let held_pool = PoolRecords::new(&workers, &holding, &clock);
-            let written_pool = PoolRecords::new(&workers, &writing, &clock);
-            let cx = Constraints {
-                places: Some(&PLACES),
-                ..Constraints::default()
-            };
-            let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
-            let (mut left, mut taken) = (0, 0);
-            for seed in 0..32u64 {
-                let now = Instant::now();
-                let request = RequestFacts {
-                    seed: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
-                    ..single()
-                };
-
-                let live = Live::at(holding.engine(), &clock, now, Some(&loads), None);
-                let mut facts = request;
-                let unsaid = held_pool.facts(&live, false);
-                let leaves = holding
-                    .engine()
-                    .drawn_by_request(&facts, &unsaid, held_pool.len())
-                    .is_some();
-                RECORDS_WRITTEN.with(|written| written.set(0));
-                let held = decide_by_request(
-                    holding.engine(),
-                    &held_pool,
-                    &workers,
-                    &live,
-                    &mut facts,
-                    &cx,
-                );
-                let read = RECORDS_WRITTEN.with(Cell::get) as usize;
-                // The thread's first decision finds no rows standing.
-                let places = if leaves && seed > 0 {
-                    PLACES.len()
-                } else {
-                    size
-                };
-                assert_eq!(read, places, "seed {seed}: the records written");
-                left += usize::from(leaves);
-                taken += usize::from(!leaves);
-
-                let live = Live::at(writing.engine(), &clock, now, Some(&loads), None);
-                let mut facts = request;
-                facts.now_micros = live.now_micros();
-                let (written, pool_facts) = written_pool.write(&workers, &live, &mut rows);
-                let whole = writing.engine().decide_by_request(
-                    &facts,
-                    &pool_facts,
-                    written,
-                    &cx,
-                    &mut scratch,
-                );
-
-                assert!(!held.trace().drew_first(), "seed {seed}: no draw's");
-                assert!(!targets(&whole).is_empty(), "seed {seed}: a pick");
-                assert_eq!(
-                    targets(&held),
-                    targets(&whole),
-                    "seed {seed}: the whole write's targets"
-                );
-            }
-            assert!(
-                left > 0 && taken > 0,
-                "the canary leaves {left} requests and takes {taken}"
-            );
-        });
-        assert!(decided.join().is_ok(), "{size} workers");
-    }
-}
-
-/// A retry over nine workers that names one of them tried leads evenly
-/// among the other eight: the whole pass decides it, by its own law. The
-/// case holds that law alone: it passes with the floor of the draw and
-/// without it. The road and the pick of such a retry are held by the case
-/// of a request that refuses a row.
 #[test]
 fn a_retry_under_the_floor_leads_evenly_among_the_workers_not_tried() {
     const SEEDS: u32 = 16_384;
@@ -1171,24 +441,18 @@ fn a_retry_under_the_floor_leads_evenly_among_the_workers_not_tried() {
         leads[picked(&decision).0 as usize] += 1;
     }
     assert_eq!(leads[0], 0, "the tried worker leads no decision");
-    // An even lead is one in eight: 12.5 percent, here within 0.8.
     let band = SEEDS * 117 / 1000..=SEEDS * 133 / 1000;
     for (at, count) in leads.iter().enumerate().skip(1) {
         assert!(band.contains(count), "worker {at} leads {count} of {SEEDS}");
     }
 }
 
-/// Beside a profile of another kind a pick of two keeps the floor every
-/// profile draws from: eight workers are written whole and read by the pass
-/// under either profile, as before a pick of two drew there, and no list of
-/// that size is asked whether it stands. A document of pick-of-two profiles
-/// alone draws over them.
 #[test]
 fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() {
     let ((alone, mixed), clock) = (pair_alone_and_beside(), DecisionClock::new());
     let decided = |spec: &AppliedSpec, model: &'static str, size: usize| {
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, spec, &clock);
+        let pool = pool_records(&workers, spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         let mut facts = RequestFacts { model, ..single() };
         let cx = Constraints::default();
@@ -1205,16 +469,6 @@ fn a_pick_of_two_beside_another_profile_draws_from_the_floor_of_every_profile() 
     assert!(decided(&mixed, PAIR_MODEL, DRAW_FROM).trace().drew_first());
 }
 
-/// A pick of two whose profile holds a filter the engine does not fold into
-/// its one test of a row, here the room rule, keeps the floor every profile
-/// draws from, though every profile of its document draws two. Such a
-/// filter may refuse a row of a list that stands under a request that
-/// refuses none: the pass draws among the rows it keeps and a draw among
-/// all of them, so a draw whose two rows miss the refused one would hand
-/// out another pick than the pass. Under that floor the decision is written
-/// whole and its targets are the whole pass's for every seed, the ones the
-/// same profile hands out beside another kind, and no list of that size is
-/// asked whether it stands. From the floor on the profile draws, as before.
 #[test]
 fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_profile() {
     let rule = FilterSpec::Params(FilterStage::HasRoom(HasRoomParams {
@@ -1229,7 +483,7 @@ fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_pro
                    seed: u64,
                    workers: &Vec<Arc<dyn Worker>>,
                    loads: &Arc<LoadSnapshot>| {
-        let pool = PoolRecords::new(workers, spec, &clock);
+        let pool = pool_records(workers, spec, &clock);
         let live = Live::at(spec.engine(), &clock, Instant::now(), Some(loads), None);
         let mut facts = RequestFacts {
             model,
@@ -1270,10 +524,6 @@ fn a_pick_of_two_with_a_filter_of_another_kind_draws_from_the_floor_of_every_pro
     assert!(from_the_floor.trace().drew_first(), "{DRAW_FROM} workers");
 }
 
-/// Under the draw's floor of every profile a pick of two over a list that
-/// stands is its draw's whatever its workers report and hold in flight, and
-/// the draw hands out the targets of the whole write for every seed: the
-/// two rows drawn are compared as the pass compares them.
 #[test]
 fn a_pick_of_two_under_the_floor_hands_out_the_whole_writes_targets_over_loads_that_differ() {
     let preset = |name: &str| PolicySpec::preset(name).expect("a built-in preset");
@@ -1297,9 +547,13 @@ fn a_pick_of_two_under_the_floor_hands_out_the_whole_writes_targets_over_loads_t
             ("power-of-two-count-first", count_first.clone()),
         ] {
             for converted in [false, true] {
-                let draws =
+                let (draws, drew) =
                     assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
-                assert_eq!(draws, 400, "{name}, {size} workers, each available");
+                assert_eq!(
+                    (draws, drew),
+                    (400, 400),
+                    "{name}, {size} workers, each available"
+                );
             }
         }
     }
@@ -1323,7 +577,7 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
     let mut write = |fixed: &Candidate, row: &mut Candidate| {
         written.set(written.get() + 1);
         *row = *fixed;
-        live.write::<false>(workers[fixed.position as usize].as_ref(), row);
+        live.write::<false>(&workers[fixed.position as usize], row);
     };
     let mut rows = vec![Candidate::default(); pool.len()];
     let decision = spec.engine().decide_drawn::<false>(
@@ -1339,8 +593,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
     assert_eq!(decision.pick().expect("a pick").targets.len(), 2);
     assert_eq!(written.get(), 2, "two records of 512");
 
-    // A pick of two draws under the draw's size too, from its own floor
-    // on: such a pool's records are written as they are drawn.
     let few = fleet(DRAW_FROM - 1);
     let pool = PoolRecords::new(&few, &spec, &clock);
     let unsaid = pool.facts(&live, false);
@@ -1349,7 +601,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .drawn_for(&facts, &unsaid, pool.len())
         .is_some());
 
-    // Under that floor every record is written: the pool is small.
     let fewer = fleet(WRITTEN_PAIR_FROM - 1);
     let pool = PoolRecords::new(&fewer, &spec, &clock);
     let unsaid = pool.facts(&live, false);
@@ -1358,7 +609,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .drawn_for(&facts, &unsaid, pool.len())
         .is_none());
 
-    // A profile that scores every worker is no draw's.
     let scores = applied("least_load");
     let pool = PoolRecords::new(&workers, &scores, &clock);
     let unsaid = pool.facts(&live, false);
@@ -1368,15 +618,6 @@ fn a_pick_of_two_writes_the_records_of_the_two_workers_it_draws() {
         .is_none());
 }
 
-/// A pick of two by the fewest session keys is its draw's before the
-/// records are written, as it is behind them, under the plain picker and
-/// under the one that compares the requests in flight first. The record a
-/// draw writes of a worker carries the worker's count of session keys,
-/// read off the worker's object. So over workers whose counts differ the
-/// draw hands out the whole write's targets for every seed. Of 512 ready
-/// workers a decision writes two records under either picker, whatever
-/// the list holds of the workers' reports, and counts no other worker's
-/// keys. Of the two workers drawn the one that holds fewer keys leads.
 #[test]
 fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
     let by_sessions = |pick: &'static str| {
@@ -1387,7 +628,6 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
         }
         document
     };
-    // A worker holds as many keys as its place leaves over five.
     let keyed = |workers: &[Arc<dyn Worker>]| {
         for (at, worker) in workers.iter().enumerate() {
             for key in 0..at % 5 {
@@ -1400,17 +640,12 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
     for pick in ["power-of-two", "power-of-two-count-first"] {
         let document = by_sessions(pick);
         for converted in [false, true] {
-            let draws = assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
+            let (draws, _) =
+                assert_drawn_as_written(&document, &workers, &loads, None, 400, converted);
             assert_eq!(draws, 400, "{pick}: every decision is its draw's");
         }
     }
 
-    // Of 512 workers that are all ready, each decision writes the two
-    // records of its draw and no other, under either picker: with no
-    // report, with reports the list holds no rows of, and with reports
-    // whose rows it holds before the draws. No worker holds a request in
-    // flight, so the counts of the picker that compares them first are
-    // equal, and the scores decide there too: the fewer keys lead.
     let workers = fleet(512);
     keyed(&workers);
     let queued: Vec<i32> = (0..512).map(|at| (at * 37 + 11) % 97 * 40).collect();
@@ -1456,370 +691,6 @@ fn a_pick_of_two_by_sessions_counts_the_keys_of_the_two_workers_it_draws() {
     }
 }
 
-/// A draw that falls back to the whole pass writes each worker once, without rereading drawn rows.
-#[test]
-fn a_refused_draw_fallback_writes_each_worker_once() {
-    use crate::{
-        document::spec::{BestParams, PickStage},
-        engine::{framework::DRAWN_FALLBACK_SCANS, view::Cap},
-    };
-
-    let clock = DecisionClock::new();
-    let cx = Constraints::default();
-
-    for size in [DRAW_FROM, 33] {
-        for (label, overload) in [("not-ready", false), ("overloaded", true)] {
-            let workers = fleet(size);
-            for worker in &workers {
-                if overload {
-                    worker.set_overloaded(true);
-                } else {
-                    worker.set_status(WorkerStatus::NotReady);
-                }
-            }
-            let queued: Vec<i32> = (0..size)
-                .map(|at| ((at * 19 + 7) % 53) as i32 * 20)
-                .collect();
-            let (loads, _) = reports(&queued, Duration::from_millis(5));
-            for preset in ["power_of_two", "passthrough", "random", "round_robin"] {
-                let spec = applied(preset);
-                let pool = PoolRecords::new(&workers, &spec, &clock);
-                let whole_spec = applied(preset);
-                let whole_pool = PoolRecords::new(&workers, &whole_spec, &clock);
-                let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
-                let load_opt = (size == DRAW_FROM && overload).then_some(&loads);
-                for seed in 0..16u64 {
-                    let now = Instant::now();
-                    let live = Live::at(spec.engine(), &clock, now, load_opt, None);
-                    let mut facts = RequestFacts { seed, ..single() };
-                    RECORDS_WRITTEN.with(|written| written.set(0));
-                    let got = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
-                    let written = RECORDS_WRITTEN.with(Cell::get);
-                    assert!(
-                        !got.trace().drew_first(),
-                        "{preset} {size} {label} seed {seed}"
-                    );
-                    assert_eq!(
-                        written, size as u32,
-                        "{preset} {size} {label} seed {seed}: wrote {written} records for {size} workers"
-                    );
-
-                    let live = Live::at(whole_spec.engine(), &clock, now, load_opt, None);
-                    let mut facts = RequestFacts { seed, ..single() };
-                    facts.now_micros = live.now_micros();
-                    let (buf, pool_facts) = whole_pool.write(&workers, &live, &mut rows);
-                    let expected =
-                        whole_spec
-                            .engine()
-                            .decide(&facts, &pool_facts, buf, &cx, &mut scratch);
-                    assert_eq!(
-                        answer(&got),
-                        answer(&expected),
-                        "{preset} {size} {label} seed {seed}"
-                    );
-                }
-            }
-        }
-    }
-
-    // Masked and retried fallback arms also write each worker once.
-    let masked_workers = fleet(DRAW_FROM);
-    let stalled_all: Vec<u32> = (0..DRAW_FROM as u32).collect();
-    let masked_cx = Constraints {
-        stalled: &stalled_all,
-        ..Constraints::default()
-    };
-    let spec = applied("power_of_two");
-    let pool = PoolRecords::new(&masked_workers, &spec, &clock);
-    for seed in 0..8u64 {
-        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-        let mut facts = RequestFacts { seed, ..single() };
-        RECORDS_WRITTEN.with(|written| written.set(0));
-        let got = decide(
-            spec.engine(),
-            &pool,
-            &masked_workers,
-            &live,
-            &mut facts,
-            &masked_cx,
-        );
-        let written = RECORDS_WRITTEN.with(Cell::get);
-        assert!(!got.trace().drew_first(), "masked seed {seed}");
-        assert_eq!(written, DRAW_FROM as u32, "masked seed {seed}");
-    }
-    let excluded: Vec<WorkerId> = pool.fixed().iter().map(|c| c.id).collect();
-    let excluded_cx = Constraints {
-        excluded: &excluded,
-        ..Constraints::default()
-    };
-    for seed in 0..8u64 {
-        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-        let mut facts = RequestFacts { seed, ..single() };
-        RECORDS_WRITTEN.with(|written| written.set(0));
-        let got = decide(
-            spec.engine(),
-            &pool,
-            &masked_workers,
-            &live,
-            &mut facts,
-            &excluded_cx,
-        );
-        let written = RECORDS_WRITTEN.with(Cell::get);
-        assert!(!got.trace().drew_first(), "excluded seed {seed}");
-        assert_eq!(written, DRAW_FROM as u32, "excluded seed {seed}");
-    }
-
-    // One ready worker in 16: `power_of_two` keeps worker 0 as first, then falls back on second.
-    let sparse = fleet(DRAW_FROM);
-    for worker in &sparse[1..] {
-        worker.set_status(WorkerStatus::NotReady);
-    }
-    let pool = PoolRecords::new(&sparse, &spec, &clock);
-    let mut widened = 0u32;
-    for seed in 0..64u64 {
-        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-        let mut facts = RequestFacts { seed, ..single() };
-        RECORDS_WRITTEN.with(|written| written.set(0));
-        let got = decide(spec.engine(), &pool, &sparse, &live, &mut facts, &cx);
-        let written = RECORDS_WRITTEN.with(Cell::get);
-        assert!(!got.trace().drew_first(), "sparse seed {seed}");
-        assert_eq!(
-            written, DRAW_FROM as u32,
-            "sparse seed {seed}: wrote {written} records for {DRAW_FROM} workers"
-        );
-        assert_eq!(targets(&got).first().map(|&(pos, _)| pos), Some(0));
-        widened += 1;
-    }
-    assert_eq!(widened, 64);
-
-    // Sampled `best` draws up to `2 * sample` rows and falls back when none pass.
-    let best_doc: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","profiles":{"p":{"filter":["healthy"],"pick":{"best":{"sample":2}}}},"bindings":[{"match":{"model":"*"},"profile":"p"}]}"#,
-    )
-    .expect("valid policy json");
-    let best_spec = applied_of(best_doc);
-    let best_pool = PoolRecords::new(&sparse, &best_spec, &clock);
-    let mut best_fallbacks = 0u32;
-    for seed in 0..32u64 {
-        let live = Live::at(best_spec.engine(), &clock, Instant::now(), None, None);
-        let mut facts = RequestFacts { seed, ..single() };
-        RECORDS_WRITTEN.with(|written| written.set(0));
-        DRAWN_FALLBACK_SCANS.with(|scans| scans.set(0));
-        let got = decide(
-            best_spec.engine(),
-            &best_pool,
-            &sparse,
-            &live,
-            &mut facts,
-            &cx,
-        );
-        let written = RECORDS_WRITTEN.with(Cell::get);
-        let scans = DRAWN_FALLBACK_SCANS.with(Cell::get);
-        assert_eq!(targets(&got).first().map(|&(pos, _)| pos), Some(0));
-        if seed == 0 {
-            assert!(!got.trace().drew_first(), "sampled best sparse seed 0");
-            assert_eq!(
-                scans, 1,
-                "sampled best sparse seed 0 must take draw fallback"
-            );
-        }
-        if scans == 1 {
-            assert!(!got.trace().drew_first(), "sampled best sparse seed {seed}");
-            assert_eq!(
-                written, DRAW_FROM as u32,
-                "sampled best sparse seed {seed}: wrote {written} records for {DRAW_FROM} workers"
-            );
-            best_fallbacks += 1;
-        } else {
-            assert_eq!(scans, 0, "sampled best sparse seed {seed}");
-            assert!(got.trace().drew_first(), "sampled best sparse seed {seed}");
-            assert!(
-                written <= 4,
-                "sampled best sparse seed {seed}: wrote {written} records for sample 2"
-            );
-        }
-    }
-    assert!(best_fallbacks > 0, "expected sampled best draw fallbacks");
-
-    // Taken-up `decide_or_again` draw writes each worker at most once across both asks.
-    let mut cache_doc = PolicySpec::preset("cache_aware").expect("a built-in preset");
-    cache_doc
-        .profiles
-        .get_mut("cache_aware")
-        .expect("preset profile")
-        .pick = PickStage::Best(BestParams { sample: 2 }).into();
-    let cache_spec = applied_of(cache_doc);
-    let overloaded = fleet(24);
-    for worker in &overloaded {
-        worker.set_overloaded(true);
-    }
-    let cache_pool = PoolRecords::new(&overloaded, &cache_spec, &clock);
-    let full = [
-        AffinityHolder {
-            row: 0,
-            overlap_blocks: 4,
-            predicted_blocks: 0,
-        },
-        AffinityHolder {
-            row: 1,
-            overlap_blocks: 4,
-            predicted_blocks: 0,
-        },
-    ];
-    let behind = [AffinityHolder {
-        row: 5,
-        overlap_blocks: 2,
-        predicted_blocks: 0,
-    }];
-    for seed in 0..16u64 {
-        let now = Instant::now();
-        let live = Live::at(cache_spec.engine(), &clock, now, None, None);
-        let mut first_facts = RequestFacts {
-            seed,
-            named: Some(AffinityRows {
-                holders: &full,
-                cap: Cap::Filled,
-                ..AffinityRows::default()
-            }),
-            ..single()
-        };
-        let mut second_facts = RequestFacts {
-            seed,
-            named: Some(AffinityRows {
-                holders: &behind,
-                cap: Cap::ReadPast,
-                ..AffinityRows::default()
-            }),
-            ..single()
-        };
-        RECORDS_WRITTEN.with(|written| written.set(0));
-        let first = decide_or_again(
-            cache_spec.engine(),
-            &cache_pool,
-            &overloaded,
-            &live,
-            &mut first_facts,
-            &cx,
-        );
-        assert_eq!(first.asks_again(), Some(true), "again seed {seed}");
-        let second = decide_or_again(
-            cache_spec.engine(),
-            &cache_pool,
-            &overloaded,
-            &live,
-            &mut second_facts,
-            &cx,
-        );
-        let written = RECORDS_WRITTEN.with(Cell::get);
-        assert!(!second.trace().drew_first(), "again seed {seed}");
-        assert_eq!(
-            written, 24,
-            "again seed {seed}: wrote {written} records across both asks of 24 workers"
-        );
-    }
-}
-
-/// A worker whose state flips after the draw is still observed once in the decision.
-#[test]
-fn a_row_written_during_a_refused_draw_is_observed_once_in_the_decision() {
-    let clock = DecisionClock::new();
-    let workers = fleet(DRAW_FROM);
-    let cx = Constraints::default();
-
-    for preset in ["power_of_two", "passthrough", "random", "round_robin"] {
-        let spec = applied(preset);
-        let pool = PoolRecords::new(&workers, &spec, &clock);
-        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-        let unsaid = pool.facts(&live, false);
-        for seed in 0..16u64 {
-            let mut facts = RequestFacts { seed, ..single() };
-            facts.now_micros = live.now_micros();
-            let drawn = spec
-                .engine()
-                .drawn_for(&facts, &unsaid, pool.len())
-                .expect("a draw's decision");
-            let mut seen = [0u32; DRAW_FROM];
-            let mut rows = vec![Candidate::default(); DRAW_FROM];
-            let mut write = |fixed: &Candidate, row: &mut Candidate| {
-                let at = fixed.position as usize;
-                seen[at] += 1;
-                *row = *fixed;
-                row.health = Health {
-                    healthy: true,
-                    // A reread would clear overload and bypass the all-overloaded lift.
-                    overloaded: seen[at] == 1,
-                    ..Health::default()
-                };
-            };
-            let decision = spec.engine().decide_drawn::<false>(
-                drawn,
-                &facts,
-                &unsaid,
-                pool.fixed(),
-                &mut rows,
-                &mut write,
-                &cx,
-                &mut Scratch::default(),
-            );
-            assert!(!decision.trace().drew_first(), "{preset} seed {seed}");
-            assert_eq!(
-                seen, [1; DRAW_FROM],
-                "{preset} seed {seed}: each row observed once"
-            );
-            assert_eq!(
-                decision.trace().lifted,
-                LiftedVeto::Overload,
-                "{preset} seed {seed}: fallback kept the draw's observation"
-            );
-        }
-    }
-
-    // Sparse pool: worker 0 passes on first write and would flip NotReady if reread on fallback.
-    let spec = applied("power_of_two");
-    let pool = PoolRecords::new(&workers, &spec, &clock);
-    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
-    let unsaid = pool.facts(&live, false);
-    for seed in 0..64u64 {
-        let mut facts = RequestFacts { seed, ..single() };
-        facts.now_micros = live.now_micros();
-        let drawn = spec
-            .engine()
-            .drawn_for(&facts, &unsaid, pool.len())
-            .expect("a draw's decision");
-        let mut seen = [0u32; DRAW_FROM];
-        let mut rows = vec![Candidate::default(); DRAW_FROM];
-        let mut write = |fixed: &Candidate, row: &mut Candidate| {
-            let at = fixed.position as usize;
-            seen[at] += 1;
-            *row = *fixed;
-            row.health = Health {
-                healthy: at == 0 && seen[at] == 1,
-                overloaded: at != 0,
-                ..Health::default()
-            };
-        };
-        let decision = spec.engine().decide_drawn::<false>(
-            drawn,
-            &facts,
-            &unsaid,
-            pool.fixed(),
-            &mut rows,
-            &mut write,
-            &cx,
-            &mut Scratch::default(),
-        );
-        assert!(!decision.trace().drew_first(), "sparse seed {seed}");
-        assert_eq!(
-            seen, [1; DRAW_FROM],
-            "sparse seed {seed}: each row observed once"
-        );
-        assert_eq!(decision.trace().lifted, LiftedVeto::None);
-        assert_eq!(targets(&decision).first().map(|&(pos, _)| pos), Some(0));
-    }
-}
-
-/// Adds a second profile `next` to `document` and wires it as binding 0's canary (`percent`)
-/// or single shadow (`None`).
 fn with_second(
     mut document: PolicySpec,
     next: ProfileSpec,
@@ -1838,7 +709,6 @@ fn with_second(
     document
 }
 
-/// Two identical `power_of_two` profiles, wired as a 100% canary or as a twin shadow.
 fn twin_power_of_two(canary_percent: Option<u8>) -> PolicySpec {
     let document = PolicySpec::preset("power_of_two").expect("a built-in preset");
     let own = document
@@ -1849,8 +719,6 @@ fn twin_power_of_two(canary_percent: Option<u8>) -> PolicySpec {
     with_second(document, own, canary_percent)
 }
 
-/// Under a draw-first canary, a decision over a ready fleet from [`DRAW_FROM`] up writes only
-/// the drawn workers' records across 16, 64 and 512 workers.
 #[test]
 fn canary_draw_writes_only_the_drawn_workers_records() {
     let canary_spec = applied_of(twin_power_of_two(Some(100)));
@@ -1885,8 +753,6 @@ fn canary_draw_writes_only_the_drawn_workers_records() {
     }
 }
 
-/// Under a draw-first shadow, a decision over a ready fleet from [`DRAW_FROM`] up writes only
-/// the drawn workers' records across 16, 64 and 512 workers, and never reads a worker twice.
 #[test]
 fn shadow_draw_writes_only_the_drawn_workers_records() {
     use crate::engine::{decision::ShadowKind, explain::shadow::Shadow};
@@ -1945,8 +811,6 @@ fn shadow_draw_writes_only_the_drawn_workers_records() {
         }
     }
 
-    // Distinct draw-first shadow (`power_of_two` live + `random` shadow) writes only the union
-    // of the rows the two draws touch (at most 2 + 4 = 6 of 64).
     let random_profile = PolicySpec::preset("random")
         .expect("preset")
         .profiles
@@ -1986,9 +850,6 @@ fn shadow_draw_writes_only_the_drawn_workers_records() {
     }
 }
 
-/// Seed-for-seed parity of `decide_by_canary` and `with_shadow::decide` against whole writes,
-/// including ties, `DRAW_BOUND` refusal fallbacks, `first_alone` takeback, `ShadowRows::Unnamed`,
-/// `ShadowKind::Skipped`, and non-draw-first shadows (best/ranked, assignment, session rule).
 #[test]
 fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
     use crate::engine::{
@@ -2153,7 +1014,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         (saw_fallback, saw_differ)
     };
 
-    // 1. Mixed fleets across pool sizes (below and above DRAW_FROM), including ties.
     for size in [7, 8, 16, 64] {
         let (workers, loads) = mixed_fleet(size);
         let cx = Constraints::default();
@@ -2180,7 +1040,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         );
     }
 
-    // 2. Heavy refusal fleet: 56 of 64 workers NotReady forces DRAW_BOUND (8) fallbacks and ties.
     let sparse = fleet(64);
     for (at, worker) in sparse.iter().enumerate() {
         if at % 8 != 0 {
@@ -2214,7 +1073,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         "sparse fleet must exercise DRAW_BOUND fallback"
     );
 
-    // 3. Distinct draw-first shadow (power-of-two live + random shadow): writes few rows, produces Agree & Differ.
     let random_profile = PolicySpec::preset("random")
         .expect("preset")
         .profiles
@@ -2242,7 +1100,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         saw_differ,
         "distinct draw-first shadow must exercise AnotherTarget"
     );
-    // Same distinct shadow on the sparse fleet (both live and shadow hit DRAW_BOUND fallback).
     let (saw_fallback, _) = check_shadow(
         "shadow-random-fallback",
         p2_with_random,
@@ -2259,7 +1116,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         "sparse fleet under distinct shadow must exercise fallback"
     );
 
-    // 4. Canary with first_alone = true still returns up to 4 targets (round-robin canary).
     let rr_profile = PolicySpec::preset("round_robin")
         .expect("preset")
         .profiles
@@ -2293,7 +1149,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         "canary takes back first_alone"
     );
 
-    // 5. Round-robin shadow does not advance the pool's turn word and matches whole write.
     let p2_rr_shadow = with_second(
         PolicySpec::preset("power_of_two").expect("preset"),
         rr_profile,
@@ -2311,7 +1166,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         32,
     );
 
-    // 6. Whole-pass shadows (best/ranked, assignment, session rule) and skipped budget keep whole write.
     let best_profile = PolicySpec::preset("least_load")
         .expect("preset")
         .profiles
@@ -2393,8 +1247,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         16,
     );
 
-    // 7. Unnamed canary and shadow (`named` rows present for live profile that reads affinity,
-    // while canary/shadow profile reads none).
     let cache_doc = PolicySpec::preset("cache_aware").expect("preset");
     let p2_profile = PolicySpec::preset("power_of_two")
         .expect("preset")
@@ -2422,7 +1274,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         &cx,
         32,
     );
-    // With `named` rows within sample, `cache_aware` draws too: both live and shadow draw.
     check_shadow(
         "shadow-unnamed-drawn",
         with_second(cache_doc.clone(), p2_profile.clone(), None),
@@ -2434,7 +1285,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         false,
         32,
     );
-    // Without `named` rows, `cache_aware` takes the whole pass: shadow must keep whole write.
     check_shadow(
         "shadow-unnamed-whole",
         with_second(cache_doc, p2_profile, None),
@@ -2447,7 +1297,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
         16,
     );
 
-    // 8. Canary held to places (`cx.places`) matches whole write seed-for-seed.
     let places = [1u32, 3, 7, 15];
     let held_cx = Constraints {
         places: Some(&places),
@@ -2465,9 +1314,6 @@ fn canary_and_shadow_draws_match_the_whole_write_seed_for_seed() {
     );
 }
 
-/// Round-robin retries (`attempt != 0` or nonempty `tried`) must not enter the canary or shadow
-/// draw-first path: `RoundRobin::draw_first` declines retries, which would otherwise fall back
-/// without `PoolRecords::say_whole`.
 #[test]
 fn round_robin_retries_skip_canary_and_shadow_draws() {
     use crate::engine::{decision::ShadowKind, explain::shadow::Shadow};
@@ -2571,9 +1417,6 @@ fn round_robin_retries_skip_canary_and_shadow_draws() {
     }
 }
 
-/// A delegated round-robin canary with a session key and pool rotation word claims its worker on
-/// the first request via `PoolRecords::claim` and follows that pin on the next without advancing
-/// the rotation again.
 #[test]
 fn canary_round_robin_session_claim_pins_and_follows() {
     use std::sync::atomic::Ordering;
@@ -2626,7 +1469,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
         .expect("delegated round-robin canary claims");
     assert!(drawn.claims() && !unnamed);
 
-    // First request claims its worker via PoolRecords::claim and advances the rotation word once.
     RECORDS_WRITTEN.with(|w| w.set(0));
     let mut facts = first_facts;
     let first = decide_by_canary(
@@ -2648,7 +1490,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
     );
     assert_eq!(draw_word.load(Ordering::Relaxed), 1);
 
-    // Second request with the same key follows the standing pin without advancing the rotation.
     let mut facts = first_facts;
     let second = decide_by_canary(
         drawing.engine(),
@@ -2670,7 +1511,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
         "following the pin must not advance rotation"
     );
 
-    // Parity against the whole-write canary path for both requests.
     let (mut rows, mut scratch) = (Vec::new(), Scratch::default());
     let live = Live::at(writing.engine(), &clock, now, None, None).turning(&whole_word);
     for (label, got) in [("first", &first), ("second", &second)] {
@@ -2695,8 +1535,6 @@ fn canary_round_robin_session_claim_pins_and_follows() {
     );
 }
 
-/// When live's draw falls back to the whole pass, the shadow reuses live's populated rows and
-/// `reported` flag instead of running the candidate-list fallback scan a second time.
 #[test]
 fn shadow_fallback_reuses_live_written_rows_without_rescanning() {
     use crate::engine::{
@@ -2779,8 +1617,6 @@ fn shadow_fallback_reuses_live_written_rows_without_rescanning() {
     }
 }
 
-/// A canary draw that exhausts `DRAW_BOUND` over unavailable workers writes each worker once,
-/// without rereading workers already drawn before widening to the whole pass.
 #[test]
 fn canary_draw_fallback_writes_each_worker_once() {
     let spec = applied_of(twin_power_of_two(Some(100)));
@@ -2806,5 +1642,171 @@ fn canary_draw_fallback_writes_each_worker_once() {
             written, DRAW_FROM as u32,
             "canary fallback seed {seed}: expected {DRAW_FROM} writes, got {written}"
         );
+    }
+}
+
+#[test]
+fn plain_draw_through_pool_records_writes_an_overlapping_holder_and_warming_row_once() {
+    use crate::engine::view::Cap;
+
+    let spec = applied("cache_aware");
+    let workers = fleet(64);
+    let clock = DecisionClock::new();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let cx = Constraints::default();
+
+    let single_holder = [AffinityHolder {
+        row: 0,
+        overlap_blocks: 8,
+        predicted_blocks: 0,
+    }];
+    let mixed_holders = [
+        AffinityHolder {
+            row: 0,
+            overlap_blocks: 12,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 3,
+            overlap_blocks: 8,
+            predicted_blocks: 0,
+        },
+        AffinityHolder {
+            row: 7,
+            overlap_blocks: 4,
+            predicted_blocks: 0,
+        },
+    ];
+    struct Case<'a> {
+        label: &'a str,
+        holders: &'a [AffinityHolder],
+        overlapping_warming: &'a [u32],
+        disjoint_warming: &'a [u32],
+    }
+    let cases = [
+        Case {
+            label: "same-row",
+            holders: &single_holder,
+            overlapping_warming: &[0],
+            disjoint_warming: &[],
+        },
+        Case {
+            label: "mixed-overlap",
+            holders: &mixed_holders,
+            overlapping_warming: &[0, 2, 7, 12],
+            disjoint_warming: &[2, 12],
+        },
+    ];
+
+    let mut rows = Vec::new();
+    let mut scratch = Scratch::default();
+    for Case {
+        label,
+        holders,
+        overlapping_warming,
+        disjoint_warming,
+    } in cases
+    {
+        for seed in [7u64, 0, 1, 2, 3, 4, 5, 6] {
+            let now = Instant::now();
+            let live = Live::at(spec.engine(), &clock, now, None, None);
+            for (again, cap) in [
+                (false, Cap::Unsaid),
+                (true, Cap::Filled),
+                (true, Cap::ReadPast),
+            ] {
+                let mut overlap_facts = RequestFacts {
+                    seed,
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: overlapping_warming,
+                        cap,
+                        ..AffinityRows::default()
+                    }),
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|w| w.set(0));
+                let overlap = if again {
+                    decide_or_again(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut overlap_facts,
+                        &cx,
+                    )
+                } else {
+                    decide(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut overlap_facts,
+                        &cx,
+                    )
+                };
+                let overlap_writes = RECORDS_WRITTEN.with(Cell::get);
+
+                let mut disjoint_facts = RequestFacts {
+                    seed,
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: disjoint_warming,
+                        cap,
+                        ..AffinityRows::default()
+                    }),
+                    ..single()
+                };
+                RECORDS_WRITTEN.with(|w| w.set(0));
+                let disjoint = if again {
+                    decide_or_again(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut disjoint_facts,
+                        &cx,
+                    )
+                } else {
+                    decide(
+                        spec.engine(),
+                        &pool,
+                        &workers,
+                        &live,
+                        &mut disjoint_facts,
+                        &cx,
+                    )
+                };
+                let disjoint_writes = RECORDS_WRITTEN.with(Cell::get);
+
+                assert!(
+                    overlap.trace().drew_first() && disjoint.trace().drew_first(),
+                    "{label} again={again} cap={cap:?} seed {seed}: must draw"
+                );
+                assert_eq!(
+                    overlap_writes, disjoint_writes,
+                    "{label} again={again} cap={cap:?} seed {seed}: overlapping row wrote twice"
+                );
+
+                let whole_facts = RequestFacts {
+                    named: Some(AffinityRows {
+                        holders,
+                        warming: overlapping_warming,
+                        cap: Cap::Unsaid,
+                        ..AffinityRows::default()
+                    }),
+                    ..overlap_facts
+                };
+                let (whole_rows, pool_facts) = pool.write(&workers, &live, &mut rows);
+                let whole =
+                    spec.engine()
+                        .decide(&whole_facts, &pool_facts, whole_rows, &cx, &mut scratch);
+                assert_eq!(
+                    targets(&overlap),
+                    targets(&whole),
+                    "{label} again={again} cap={cap:?} seed {seed}: drawn targets match whole pass"
+                );
+            }
+        }
     }
 }

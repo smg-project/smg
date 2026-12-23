@@ -1,13 +1,9 @@
-//! A list's places by worker id.
-
 use rustc_hash::FxHashMap;
 
 use crate::engine::view::WorkerId;
 
-/// Each id of a list with its first worker place, and under the controller the unique list in
-/// rising order of id. When two rows carry one id, `unique` is false so [`Self::of_id`],
-/// [`Self::by_id`] and [`Self::ascending`] stay empty while [`Self::first_of_id`] still resolves
-/// in O(1).
+/// When two rows carry one id, `unique` is false so [`Self::of_id`], [`Self::by_id`] and
+/// [`Self::ascending`] stay empty while [`Self::first_of_id`] still resolves.
 #[derive(Debug, Default)]
 pub(super) struct Places {
     by_id: FxHashMap<WorkerId, u32>,
@@ -21,7 +17,6 @@ impl Places {
         let mut by_id = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
         let mut unique = true;
         for (&id, place) in ids.iter().zip(0u32..) {
-            // Keep the first row per id; a duplicate disables unique-id lookup.
             by_id
                 .entry(id)
                 .and_modify(|_| unique = false)
@@ -47,7 +42,6 @@ impl Places {
         self.unique.then(|| self.by_id.get(&id).copied()).flatten()
     }
 
-    /// The first row carrying `id`, even when two rows of the list share an id.
     pub(super) fn first_of_id(&self, id: WorkerId) -> Option<u32> {
         self.by_id.get(&id).copied()
     }
@@ -62,7 +56,6 @@ impl Places {
         &self.ascending
     }
 
-    /// Prebuilt id-to-row index, or `None` when two rows carry one id.
     pub(super) fn by_id(&self) -> Option<&FxHashMap<WorkerId, u32>> {
         self.unique.then_some(&self.by_id)
     }

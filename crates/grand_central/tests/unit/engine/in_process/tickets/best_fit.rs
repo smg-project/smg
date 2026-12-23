@@ -1,40 +1,29 @@
-//! The order inside a band under an entry that says `best-fit`: at every turn the ticket of the
-//! band's first 32 whose part leaves the least room on the measure load limit goes, and a tie goes
-//! to the earliest. Each turn reads those tickets again. Nobody passes a starved ticket, and behind
-//! a booking that lost its room the pass goes on.
-//!
-//! Each filing takes one look at its own part ([`File::fits_behind`]). A case that counts the looks
+//! Each filing takes one look at its own part ([`File::fits_behind`]); a case that counts the looks
 //! of a turn sets the count to 0 after its filings.
 
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
-/// Age the cases' entry states: 500 ms.
 const AGE: Duration = Duration::from_millis(500);
 
 const BAND: i32 = -100;
 
-/// A spec whose one room counts tokens, has none free and holds 64 tickets. Its one entry names the
-/// cases' band, ages at 500 ms and says `best-fit`.
 fn packing() -> Spec {
     packing_queues(&[(BAND, BAND)])
 }
 
-/// [`packing`] whose entry names every band from `lowest` to the cases' band. Requests from all
-/// those bands share one `best-fit` queue.
 fn packing_over(lowest: i32) -> Spec {
     packing_queues(&[(lowest, BAND)])
 }
 
-/// [`packing`] with one aging `best-fit` queue for each range of `ranges`.
 fn packing_queues(ranges: &[(i32, i32)]) -> Spec {
     let entry = |&bands: &(i32, i32)| BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::BestFit,
-        reserved_share: 0.0,
+        limit_percent: 100,
     };
     let pool = Pool {
         by_tokens: Cell::new(true),
@@ -48,8 +37,6 @@ fn packing_queues(ranges: &[(i32, i32)]) -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The tickets of new arrivals of the cases' band under `spec`, filed at `now` in the order of
-/// `sizes`: each one's part states its tokens.
 fn filed<const N: usize>(
     tickets: &Tickets,
     spec: &Spec,
@@ -63,12 +50,11 @@ fn filed<const N: usize>(
     })
 }
 
-/// The ticket of one new arrival of the cases' band under `spec`, whose part states `tokens`, filed
-/// at `at` under `seed`.
 fn filed_at(tickets: &Tickets, spec: &Spec, tokens: u32, seed: u64, at: Instant) -> u64 {
     let part = Part {
         tokens,
         uncached: 0,
+        output: 0,
     };
     let asked = Asked {
         part,
@@ -77,8 +63,6 @@ fn filed_at(tickets: &Tickets, spec: &Spec, tokens: u32, seed: u64, at: Instant)
     held(tickets.admit(&asked, spec.pool(), spec, at))
 }
 
-/// Room opens that every waiting ticket fits: the one whose part leaves the least room takes the
-/// turn, ahead of the band's earliest ticket, which fits too and waits on.
 #[test]
 fn the_ticket_that_leaves_the_least_room_goes() {
     let spec = packing();
@@ -94,7 +78,6 @@ fn the_ticket_that_leaves_the_least_room_goes() {
     assert!(spec.pool().waits.get(), "tickets wait still");
 }
 
-/// Two tickets leave the same room: the earlier one goes.
 #[test]
 fn a_tie_goes_to_the_earliest() {
     let spec = packing();
@@ -108,8 +91,6 @@ fn a_tie_goes_to_the_earliest() {
     assert_eq!(stands(&tickets, small), None);
 }
 
-/// Each turn reads the reach again against the room the turn ahead left: of 64 tokens the first
-/// takes the 48, the second the 16 over the 8, and the earliest, of 8, waits behind both.
 #[test]
 fn each_turn_reads_the_reach_again() {
     let spec = packing();
@@ -124,8 +105,6 @@ fn each_turn_reads_the_reach_again() {
     assert_eq!(spec.pool().booked.get(), 64);
 }
 
-/// A turn looks only at a ticket that would leave less room than its choice so far, since a tie
-/// stays with the earlier one. A turn that finds the measure at its ceiling ends with no look.
 #[test]
 fn a_turn_looks_only_at_a_ticket_that_would_leave_less() {
     let spec = packing();
@@ -142,8 +121,6 @@ fn a_turn_looks_only_at_a_ticket_that_would_leave_less() {
     assert_eq!(spec.pool().looks.get(), 2, "two looks, and then none");
 }
 
-/// A ticket asking more than the room left, and no more than the whole ceiling, gets no look: of 64
-/// tokens 32 are booked, 48 and 40 are not looked at, and the 16 goes.
 #[test]
 fn a_ticket_that_cannot_fit_on_the_measure_gets_no_look() {
     let spec = packing();
@@ -160,8 +137,6 @@ fn a_ticket_that_cannot_fit_on_the_measure_gets_no_look() {
     assert_eq!(spec.pool().looks.get(), 1, "one look, at the one that fits");
 }
 
-/// An order of one ticket runs no pass, with nothing to choose among: its ticket goes by arrival,
-/// as the pass would give it, and no look is taken.
 #[test]
 fn an_order_of_one_ticket_goes_by_arrival() {
     let spec = packing();
@@ -176,8 +151,6 @@ fn an_order_of_one_ticket_goes_by_arrival() {
     assert_eq!(spec.pool().booked.get(), 16, "the turn books its part");
 }
 
-/// A turn that booked reads the band's next ticket into its reach: the ticket that fills the room
-/// stands behind 32 smaller ones, so the first turn does not read it and the second takes it.
 #[test]
 fn a_turn_that_booked_reads_the_bands_next_ticket_in() {
     let spec = packing();
@@ -194,8 +167,6 @@ fn a_turn_that_booked_reads_the_bands_next_ticket_in() {
     assert_eq!(spec.pool().booked.get(), 32);
 }
 
-/// A turn reads the band's first 32 tickets and no more: a ticket that would fill the room, behind
-/// 32 smaller ones, is not read, and once the earliest goes the room left no longer fits it.
 #[test]
 fn a_turn_reads_the_first_32_tickets_of_the_band_and_no_more() {
     let spec = packing();
@@ -216,8 +187,6 @@ fn a_turn_reads_the_first_32_tickets_of_the_band_and_no_more() {
     assert_eq!(spec.pool().booked.get(), 16);
 }
 
-/// A fill ends at its queue's last ticket: a lower queue's ticket behind it is not read in, though
-/// it would fill the room left, so the turns go to the queue's own tickets.
 #[test]
 fn a_later_fill_ends_at_the_queues_last_ticket() {
     let spec = packing();
@@ -227,6 +196,7 @@ fn a_later_fill_ends_at_the_queues_last_ticket() {
         part: Part {
             tokens: 16,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 40)
     };
@@ -246,8 +216,6 @@ fn a_later_fill_ends_at_the_queues_last_ticket() {
     assert_eq!(spec.pool().booked.get(), 24);
 }
 
-/// One fill reads its queue's tickets whatever bands their requests state:
-/// a later ticket of a lower band that fills the room takes the turn.
 #[test]
 fn a_fill_reads_its_queues_tickets_of_every_band() {
     let spec = packing_over(BAND - 100);
@@ -257,6 +225,7 @@ fn a_fill_reads_its_queues_tickets_of_every_band() {
         part: Part {
             tokens: 16,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 40)
     };
@@ -274,8 +243,6 @@ fn a_fill_reads_its_queues_tickets_of_every_band() {
     assert_eq!(spec.pool().booked.get(), 16);
 }
 
-/// Nobody passes a starved ticket: at its threshold the band's earliest is tried first, and where
-/// it does not fit the band is `fifo` again, no look; a millisecond under, the order chooses.
 #[test]
 fn nobody_passes_a_starved_ticket() {
     let spec = packing();
@@ -294,8 +261,6 @@ fn nobody_passes_a_starved_ticket() {
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
 }
 
-/// The reach ends at a starved ticket wherever it stands: tickets ahead of it are read, none behind
-/// it. Here the second is starved and fits no room, the third would fill it, and the first goes.
 #[test]
 fn the_reach_ends_at_a_starved_ticket_inside_it() {
     let spec = packing();
@@ -316,8 +281,6 @@ fn the_reach_ends_at_a_starved_ticket_inside_it() {
     assert_eq!(spec.pool().booked.get(), 8);
 }
 
-/// A ticket a millisecond under its entry's threshold ends no reach: the pass reads on behind it,
-/// and the third ticket, which fills the room, takes the turn ahead of the two earlier ones.
 #[test]
 fn a_ticket_under_its_threshold_ends_no_reach() {
     let spec = packing();
@@ -339,8 +302,6 @@ fn a_ticket_under_its_threshold_ends_no_reach() {
     assert_eq!(spec.pool().booked.get(), 32);
 }
 
-/// A look whose room went to another request books nothing, and the pass goes on: it passes that
-/// ticket and chooses again among the others, and the ticket that lost its room waits on.
 #[test]
 fn behind_a_booking_that_lost_its_room_the_pass_chooses_again() {
     let spec = packing();
@@ -356,8 +317,6 @@ fn behind_a_booking_that_lost_its_room_the_pass_chooses_again() {
     assert_eq!(spec.pool().booked.get(), 40);
 }
 
-/// A ticket that lost its room is tried no more in that pass, in whatever order the bookings were
-/// lost: the third turn reads neither of the two that lost theirs, and the last ticket goes.
 #[test]
 fn the_pass_tries_no_ticket_again_that_lost_its_room() {
     let spec = packing();
@@ -374,8 +333,6 @@ fn the_pass_tries_no_ticket_again_that_lost_its_room() {
     assert_eq!(spec.pool().booked.get(), 8);
 }
 
-/// The pass ends once 32 bookings lost their room, whatever still fits: each costs one more reading
-/// of the reach, so a pass reads it 33 times at most and tries no ticket twice.
 #[test]
 fn thirty_two_lost_bookings_end_the_pass() {
     let spec = packing();
@@ -392,8 +349,6 @@ fn thirty_two_lost_bookings_end_the_pass() {
     }
 }
 
-/// Bands stay strict. Where no ticket of the order's first band fits, no
-/// ticket of a lower band goes, whatever fits there.
 #[test]
 fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     let spec = packing();
@@ -403,6 +358,7 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
         part: Part {
             tokens: 8,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND - 100, 9)
     };
@@ -414,8 +370,6 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     assert_eq!(stands(&tickets, lower), None, "and nobody passes its band");
 }
 
-/// A lower queue takes its turns by its own order behind the queue over it: its pass gives the turn
-/// to the ticket that fills the room, though by arrival its two earlier tickets would go first.
 #[test]
 fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
     let spec = packing_queues(&[(BAND, BAND), (BAND - 100, BAND - 100)]);
@@ -427,6 +381,7 @@ fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -437,8 +392,6 @@ fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
     let (first, second, filling) = (lower(8), lower(8), lower(40));
 
     spec.pool().free.set(104);
-    // The upper queue's one ticket loses the booking of its pass, and takes its turn by arrival
-    // behind that pass.
     spec.pool().loses.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, upper), Some(Wait::Now), "by arrival");
@@ -448,21 +401,18 @@ fn behind_a_turn_by_arrival_the_next_queue_goes_by_its_own_order() {
     assert_eq!(spec.pool().booked.get(), 104);
 }
 
-/// A request that arrives passes no waiting ticket of its band: it takes a ticket, and if its part
-/// would fit the band's pass runs behind the filing; the new ticket goes where it leaves least.
 #[test]
 fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     let spec = packing();
     let (tickets, now) = (Tickets::default(), Instant::now());
     let [first, second] = filed(&tickets, &spec, now, [64, 8]);
 
-    // Room for 40 tokens opens with no wake: the arrival's own pass finds
-    // it. Its part of 32 leaves 8, and the ticket of 8 then leaves none.
     spec.pool().free.set(40);
     let arrival = Asked {
         part: Part {
             tokens: 32,
             uncached: 0,
+            output: 0,
         },
         ..asked(BAND, 3)
     };
@@ -474,5 +424,43 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     );
     assert_eq!(stands(&tickets, second), Some(Wait::Now), "the next turn");
     assert_eq!(stands(&tickets, first), None, "it does not fit");
+    assert_eq!(spec.pool().booked.get(), 40);
+}
+
+#[test]
+fn the_order_chooses_again_behind_a_ticket_that_is_passed_no_more() {
+    let own = BandTerms {
+        bands: (BAND, BAND),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
+        queue_size: 64,
+        queue_order: QueueOrder::BestFit,
+        limit_percent: 100,
+    };
+    let pool = Pool {
+        by_tokens: Cell::new(true),
+        entries: BandEntries::of([own]),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let half = Duration::from_millis(500);
+    let first = filed_at(&tickets, &spec, 8, 1, now);
+    let second = filed_at(&tickets, &spec, 8, 2, now + half);
+    let third = filed_at(&tickets, &spec, 32, 3, now + half);
+
+    spec.pool().free.set(40);
+    tickets.reported(&spec, now + half);
+    assert_eq!(stands(&tickets, first), Some(Wait::Now), "first by arrival");
+    assert_eq!(
+        stands(&tickets, third),
+        Some(Wait::Now),
+        "best-fit chooses again behind the first ticket in the same turn"
+    );
+    assert_eq!(stands(&tickets, second), None, "passed by best-fit");
     assert_eq!(spec.pool().booked.get(), 40);
 }

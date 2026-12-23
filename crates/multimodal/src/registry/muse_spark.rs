@@ -1,23 +1,6 @@
-//! Muse Spark: the family's chat template writes one `<|patch|>` per image
-//! part, one `<|video|>` per video part and one `<|audio|>` per audio part,
-//! and the reference processor rewrites each in place:
-//!
-//! - an image as `<|image_start|>`, one `<|patch|>` per merged token,
-//!   `<|image_end|>`;
-//! - a video as `<|vid_start|>`, then per temporal group its stamp (the video
-//!   processor's `frame_timestamp_format`, `Time: {timestamp:.2f}s` on the
-//!   released checkpoints, of the group's first sampled frame's time) and one
-//!   `<|video|>` per merged token of the group, the groups separated by
-//!   `<|vid_frame_separator|>` and the last closed by `<|vid_end|>`;
-//! - an audio clip as `<|soft_audio_start|>`, one `<|audio|>` per token of
-//!   the clip (its padded samples over the samples per token), and
-//!   `<|soft_audio_end|>`.
-//!
-//! The anchor token of each modality is also its fill token, so every
-//! replacement declares its feature ranges. Images and frames travel as patch
-//! rows with per-item grids (see [`crate::vision::processors::muse_spark`]);
-//! audio as the clip's padded samples, `[samples, 1]` rows flat over the
-//! batch (see [`crate::audio::processors::MuseSparkAudioProcessor`]).
+//! Muse Spark: the reference processor rewrites each `<|patch|>`, `<|video|>` and `<|audio|>`
+//! anchor in place, and the anchor is also the fill token, so every replacement declares its
+//! feature ranges.
 
 use std::collections::HashMap;
 
@@ -59,7 +42,6 @@ const AUDIO_END: &str = "<|soft_audio_end|>";
 /// The reference video processor class's frame budget (`num_frames`); the
 /// released checkpoints raise it in their processor config.
 const DEFAULT_VIDEO_FRAMES: usize = 96;
-/// The reference video processor class's sampling rate (`fps`).
 const DEFAULT_VIDEO_FPS: f64 = 2.0;
 /// The reference video processor class's stamp (`frame_timestamp_format`);
 /// the released checkpoints write two decimals.
@@ -68,7 +50,6 @@ const DEFAULT_FRAME_TIMESTAMP_FORMAT: &str = "Time: {timestamp:.1f}s";
 pub(super) struct MuseSparkSpec;
 
 impl MuseSparkSpec {
-    /// The vocabulary's spelling of a config-declared token id.
     fn token_for(metadata: &ModelMetadata, field: &str) -> RegistryResult<String> {
         let id = metadata.config_token_id(field)?;
         metadata
@@ -92,8 +73,6 @@ impl MuseSparkSpec {
         Ok(&preprocessed.feature_token_counts)
     }
 
-    /// The checkpoint ships the audio tower: an `audio_config` and the token
-    /// its prompts carry per audio sample run.
     fn has_audio_tower(config: &Value) -> bool {
         config.get("audio_config").is_some_and(|c| !c.is_null())
             && config.get("audio_token_id").is_some_and(|c| !c.is_null())
@@ -107,9 +86,6 @@ impl MuseSparkSpec {
         }
     }
 
-    /// One replacement per clip: `<|soft_audio_start|>`, one `<|audio|>` per
-    /// token, `<|soft_audio_end|>`, the tokens between them as the feature
-    /// span.
     fn audio_replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
@@ -138,9 +114,6 @@ impl MuseSparkSpec {
             .collect()
     }
 
-    /// One replacement per image: `<|image_start|>`, one `<|patch|>` per
-    /// merged token, `<|image_end|>`, the tokens between them as the feature
-    /// span.
     fn image_replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
@@ -169,7 +142,6 @@ impl MuseSparkSpec {
             .collect()
     }
 
-    /// The `[t, h, w]` row of item `item` in `video_grid_thw`.
     fn video_grid(
         preprocessed: &PreprocessedEncoderInputs,
         item: usize,
@@ -189,17 +161,15 @@ impl MuseSparkSpec {
         }
     }
 
-    /// The seconds stamped on each of `groups` temporal groups, as the
-    /// reference computes them from the sampled frames: the time of the
-    /// group's first frame (`source index / source fps`, the decoder's
-    /// record), the last stamp repeated for a group the sampled frames did
-    /// not fill. Without the decoder's record the frames are taken as evenly
+    /// Each group is stamped with its first frame's time (`source index / source fps`), the last
+    /// stamp repeated for unfilled groups; without the decoder's record frames are taken as evenly
     /// spaced at `sample_fps`.
     fn group_timestamps(
         sampling: Option<&VideoSamplingInfo>,
         groups: usize,
         temporal_patch_size: usize,
         sample_fps: f64,
+        frame_count: Option<usize>,
     ) -> Vec<f64> {
         let step = temporal_patch_size.max(1);
         let mut stamps: Vec<f64> = match sampling.filter(|sampling| {
@@ -214,9 +184,16 @@ impl MuseSparkSpec {
                 .take(groups)
                 .map(|&index| index as f64 / sampling.source_fps)
                 .collect(),
-            None => (0..groups)
-                .map(|group| (group * step) as f64 / sample_fps)
-                .collect(),
+            None => {
+                let last = frame_count.and_then(|count| count.checked_sub(1));
+                (0..groups)
+                    .map(|group| {
+                        let frame = group * step;
+                        let frame = last.map_or(frame, |last| frame.min(last));
+                        frame as f64 / sample_fps
+                    })
+                    .collect()
+            }
         };
         while stamps.len() < groups {
             stamps.push(stamps.last().copied().unwrap_or(0.0));
@@ -224,10 +201,8 @@ impl MuseSparkSpec {
         stamps
     }
 
-    /// `seconds` written as the Python format string `format` writes it:
-    /// `{timestamp:.Nf}` (half to even on the exact binary value, as the
-    /// interpreter rounds) or a bare `{timestamp}` (the float's shortest
-    /// repr), with the literal text around it.
+    /// `{timestamp:.Nf}` rounds half to even on the exact binary value, as Python does; a bare
+    /// `{timestamp}` writes the float's shortest repr.
     fn format_timestamp(format: &str, seconds: f64) -> RegistryResult<String> {
         let invalid = |reason: &str| ModelRegistryError::InvalidConfigField {
             field: "frame_timestamp_format".to_string(),
@@ -255,11 +230,6 @@ impl MuseSparkSpec {
         Ok(format!("{prefix}{rendered}{suffix}"))
     }
 
-    /// One replacement per clip: `<|vid_start|>`, then per temporal group its
-    /// stamp and one `<|video|>` per merged token, `<|vid_frame_separator|>`
-    /// between groups and `<|vid_end|>` after the last; the token runs are
-    /// the feature ranges. Stamps come from the clip's sampled frames
-    /// (`media`) and the video config's format, grouping and rate.
     fn video_replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
@@ -294,13 +264,19 @@ impl MuseSparkSpec {
                         field: "video_grid_thw".to_string(),
                     });
                 }
+                let item_fps = media
+                    .get(item)
+                    .and_then(|info| info.video_sample_fps)
+                    .filter(|fps| fps.is_finite() && *fps > 0.0)
+                    .unwrap_or(sample_fps);
                 let stamps = Self::group_timestamps(
                     media
                         .get(item)
                         .and_then(|info| info.video_sampling.as_ref()),
                     groups,
                     temporal,
-                    sample_fps,
+                    item_fps,
+                    media.get(item).and_then(|info| info.video_frame_count),
                 );
                 let mut tokens = vec![start];
                 let mut ranges = Vec::with_capacity(groups);
@@ -351,22 +327,17 @@ impl ModelProcessorSpec for MuseSparkSpec {
         id.contains("muse-spark") || id.contains("muse_spark")
     }
 
-    /// The family's renderer is positional: a string template of it gets the
-    /// media parts where the request put them. Its own template takes the
-    /// parts and places them itself, whatever this says.
+    /// The family's renderer is positional: a string template gets the media parts where the
+    /// request put them.
     fn media_part_order(&self) -> MediaPartOrder {
         MediaPartOrder::Authored
     }
 
-    /// Patch rows with per-item grids, which the engine reads item by item.
     fn encoder_input_format(&self) -> EncoderInputFormat {
         EncoderInputFormat::Packed
     }
 
-    /// Images and frames travel as `[patches, features]` rows flat over the
-    /// batch, sliced per item by `patches_per_image` / `patches_per_video`,
-    /// with one `[t, h, w]` grid row per item, kept on the CPU; audio as the
-    /// clip's padded samples, `[samples, 1]` rows flat over the batch and
+    /// Audio travels as the clip's padded samples, `[samples, 1]` rows flat over the batch and
     /// sliced per clip by `samples_per_audio`.
     fn hooks(&self, modality: Modality) -> Option<ModalityHooks> {
         match modality {
@@ -437,26 +408,8 @@ impl ModelProcessorSpec for MuseSparkSpec {
         self.placeholder_token_id_for(metadata, Modality::Image)
     }
 
-    /// The family sets no per-request media count of its own for any
-    /// modality: its reference serving stack has no per-request media count,
-    /// the checkpoint's processor config bounds an image's tokens and a clip's
-    /// frames, not how many of either, and the context length is the
-    /// practical bound. Each modality the checkpoint carries stays declared
-    /// (an undeclared modality is refused as unsupported) without a bound of
-    /// the spec's, so the effective limit is the engine's advertised one,
-    /// else the deployment's `--mm-per-request-image-limit` /
-    /// `SMG_IMAGE_MAX_COUNT`, `SMG_VIDEO_MAX_COUNT` or `SMG_AUDIO_MAX_COUNT`.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// `usize::MAX` declares the modality without a bound of the spec's, so the effective limit is
+    /// the engine's advertised one, else the deployment's.
     fn modality_limits(
         &self,
         metadata: &ModelMetadata,
@@ -474,8 +427,6 @@ impl ModelProcessorSpec for MuseSparkSpec {
         Ok(limits)
     }
 
-    /// No audio tower is a model without audio; a tower whose geometry the
-    /// processor cannot serve is an error naming the field.
     fn vision_processor(
         &self,
         _model_config: &Value,
@@ -525,7 +476,46 @@ impl ModelProcessorSpec for MuseSparkSpec {
         }
     }
 
-    /// The reference video processor's `fps`.
+    fn video_timestamps(
+        &self,
+        _metadata: &ModelMetadata,
+        preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<Option<Vec<Option<Vec<f64>>>>> {
+        let counts = Self::token_counts(preprocessed)?;
+        let temporal = preprocessor_config
+            .temporal_patch_size
+            .unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE)
+            .max(1);
+        let default_fps = preprocessor_config
+            .get_extra::<f64>("fps")
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+            .unwrap_or(DEFAULT_VIDEO_FPS);
+        let mut timestamps = Vec::with_capacity(counts.len());
+        for item in 0..counts.len() {
+            let [groups, _, _] = Self::video_grid(preprocessed, item)?;
+            if groups == 0 {
+                return Err(ModelRegistryError::InvalidPreprocessedField {
+                    field: "video_grid_thw".to_string(),
+                });
+            }
+            let info = media.get(item);
+            let sample_fps = info
+                .and_then(|info| info.video_sample_fps)
+                .filter(|fps| fps.is_finite() && *fps > 0.0)
+                .unwrap_or(default_fps);
+            timestamps.push(Some(Self::group_timestamps(
+                info.and_then(|info| info.video_sampling.as_ref()),
+                groups,
+                temporal,
+                sample_fps,
+                info.and_then(|info| info.video_frame_count),
+            )));
+        }
+        Ok(Some(timestamps))
+    }
+
     fn default_video_sample_fps(&self) -> Option<f64> {
         Some(DEFAULT_VIDEO_FPS)
     }
@@ -539,9 +529,8 @@ impl ModelProcessorSpec for MuseSparkSpec {
         )
     }
 
-    /// The reference video processor's `sample_frames`: `trunc(duration x
-    /// fps)` frames, at most `num_frames`, in temporal groups, at torch's
-    /// linspace positions.
+    /// The reference video processor's `sample_frames`: `trunc(duration x fps)` frames, at most
+    /// `num_frames`, in temporal groups, at torch's linspace positions.
     fn video_frame_sampling(&self) -> FrameSampling {
         FrameSampling::TemporalGroups {
             frame_factor: DEFAULT_TEMPORAL_PATCH_SIZE,
@@ -583,7 +572,6 @@ mod tests {
     const AUDIO_ID: u32 = 200_038;
     const AUDIO_START_ID: u32 = 201_463;
     const AUDIO_END_ID: u32 = 201_464;
-    /// Where the byte-encoding test tokenizer puts plain text.
     const TEXT_BASE: u32 = 1000;
 
     fn tokenizer() -> TestTokenizer {
@@ -627,7 +615,6 @@ mod tests {
             .collect()
     }
 
-    /// The stamps of a replacement, decoded from the byte-encoding tokenizer.
     fn stamps(replacement: &PromptReplacement) -> String {
         let text: Vec<u8> = replacement
             .tokens
@@ -637,8 +624,6 @@ mod tests {
         String::from_utf8(text).unwrap()
     }
 
-    /// The released checkpoints' `video_processor` section, with the clip's
-    /// sampling rate the gateway adds.
     fn video_config() -> PreProcessorConfig {
         PreProcessorConfig::from_json(
             r#"{"patch_size": 14, "merge_size": 2, "temporal_patch_size": 2, "fps": 2.0,
@@ -661,6 +646,7 @@ mod tests {
                 source_fps,
                 frame_indices,
             }),
+            ..MediaItemInfo::default()
         }]
     }
 
@@ -756,11 +742,6 @@ mod tests {
         assert_eq!(spec.encoder_input_key_for(Modality::Image), None);
     }
 
-    /// The family bounds its images by context, not by count: the spec
-    /// declares the modality without a limit of its own (the ten it carried
-    /// was the registry's default for other families, never a count of the
-    /// family's), so a deployment knob is the only router-side bound and a
-    /// text-and-image checkpoint keeps video unsupported.
     #[test]
     fn muse_spark_declares_images_without_a_count_of_its_own() {
         let tokenizer = tokenizer();
@@ -776,8 +757,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Image, count)])
                 .unwrap_or_else(|error| panic!("{count} images: {error}"));
         }
-        // A deployment's own cap (the flag, else the environment override)
-        // still binds.
         let capped = HashMap::from([(Modality::Image, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Image, 11)], &capped),
@@ -797,11 +776,6 @@ mod tests {
         ));
     }
 
-    /// The family bounds its video and audio by context, not by count: the
-    /// spec declares both without a limit of its own (the one clip and ten
-    /// recordings it carried were declared defaults, never counts of the
-    /// family's), so a deployment knob or the engine's advertised limit is
-    /// the only router-side bound for each.
     #[test]
     fn muse_spark_declares_video_and_audio_without_a_count_of_its_own() {
         let tokenizer = tokenizer();
@@ -822,8 +796,6 @@ mod tests {
                 spec.validate_media_request(&metadata, &[(modality, count)])
                     .unwrap_or_else(|error| panic!("{count} {modality} items: {error}"));
             }
-            // A deployment's own cap (the environment override, or the
-            // engine's advertised limit the gateway passes in) still binds.
             let capped = HashMap::from([(modality, cap)]);
             assert_eq!(
                 spec.validate_media_request_with_limits(&metadata, &[(modality, cap + 1)], &capped),
@@ -929,9 +901,6 @@ mod tests {
         ));
     }
 
-    /// Two temporal groups of 4 tokens from frames 0, 15, 30, 45 of a 30 fps
-    /// clip: stamps at 0.00 s and 1.00 s, the separator between the groups,
-    /// the end marker after the last, the token runs as the feature ranges.
     #[test]
     fn video_replacement_stamps_each_group_from_the_sampled_frames() {
         let tokenizer = tokenizer();
@@ -973,10 +942,6 @@ mod tests {
         assert_eq!(replacements[0].placeholder_token, "<|video|>");
     }
 
-    /// Three sampled frames of a 24 fps clip: the second group holds frame 2
-    /// alone (the processor repeats it) and is stamped with its time; a
-    /// single sampled frame gives one stamped group closed by the end marker;
-    /// without the decoder's record the stamps assume the sampling rate.
     #[test]
     fn video_stamps_pad_like_the_reference() {
         let tokenizer = tokenizer();
@@ -1008,7 +973,6 @@ mod tests {
         expected.push(VIDEO_END_ID as TokenId);
         assert_eq!(one_group[0].tokens, expected);
 
-        // More groups than sampled frames: the last stamp repeats.
         let padded = MuseSparkSpec
             .prompt_replacements_with_media(
                 &metadata,
@@ -1031,7 +995,6 @@ mod tests {
             .unwrap();
         assert_eq!(stamps(&assumed[0]), "Time: 0.00sTime: 1.00s");
 
-        // Without a video config the reference class's one-decimal stamp.
         let class_default = MuseSparkSpec
             .prompt_replacements_for(&metadata, &video(2, 8), Modality::Video)
             .unwrap();
@@ -1230,5 +1193,42 @@ mod tests {
             Err(other) => panic!("unexpected error: {other}"),
             Ok(_) => panic!("a disagreeing samples_per_token must be refused"),
         }
+    }
+
+    #[test]
+    fn muse_spark_video_timestamps_follow_sampled_groups() {
+        let tokenizer = tokenizer();
+        let config = config();
+        let spec = MuseSparkSpec;
+        let pre = PreProcessorConfig::default();
+        let batch = test_preprocessed_with_tokens(&[ImageSize::new(32, 32)], &[8]).with_extra(
+            "video_grid_thw",
+            ModelSpecificValue::int_2d(vec![2, 4, 4], 1, 3),
+        );
+        let media = [MediaItemInfo {
+            video_sampling: Some(VideoSamplingInfo {
+                source_fps: 20.0,
+                frame_indices: vec![0, 10, 20, 30],
+            }),
+            ..MediaItemInfo::default()
+        }];
+
+        let timestamps = spec
+            .video_timestamps(&metadata(&tokenizer, &config), &batch, &media, &pre)
+            .unwrap()
+            .expect("Muse Spark emits per-group video timestamps");
+        assert_eq!(timestamps, vec![Some(vec![0.0, 1.0])]);
+
+        // Rate-resampled fallback clip uses clip's effective video_sample_fps.
+        let resampled = [MediaItemInfo {
+            video_sampling: None,
+            video_sample_fps: Some(4.0),
+            video_frame_count: Some(4),
+        }];
+        assert_eq!(
+            spec.video_timestamps(&metadata(&tokenizer, &config), &batch, &resampled, &pre)
+                .unwrap(),
+            Some(vec![Some(vec![0.0, 0.5])])
+        );
     }
 }

@@ -3,8 +3,6 @@
 # for the warm-up request. A joined worker starts with an idle record, so the
 # pool has room immediately without a warm-up request.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     filter: [healthy]
@@ -14,7 +12,7 @@ admissions:
     load_limits:
       single:
         - limit: 1
-          metrics: [{ name: load.queued }, { name: sent.in_flight }]
+          metrics: [{ name: load.queued }, { name: candidate.in_flight }]
     scheduler:
       mode: enforce
       retry_after_s: { min: 1, max: 5 }

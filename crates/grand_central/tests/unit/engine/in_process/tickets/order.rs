@@ -1,36 +1,25 @@
-//! The order inside a queue, in the file of tickets. Under `first-fit`, the earliest ticket that
-//! fits in the highest waiting queue takes its turn where the first one does not. Nobody passes a
-//! starved ticket, and queues stay strict among themselves.
-//!
-//! Where an entry says an order other than `fifo`, each filing takes one look at its own part
-//! ([`File::fits_behind`]). A case that counts the looks of a turn sets the count to 0 after its
-//! filings.
-
 use super::*;
 use crate::engine::{framework::admission::BandTerms, in_process::tickets::order::Starved};
 
-/// Age the cases' entries state: 500 ms.
 const AGE: Duration = Duration::from_millis(500);
 
-/// A part too large for the cases' rooms, which take one of eight tokens at the most ([`fitting`]).
 const LARGE: Part = Part {
     tokens: 64,
     uncached: 0,
+    output: 0,
 };
 
-/// One entry for the bands `bands.0` to `bands.1`: ages at 500 ms, reserves nothing, is `fifo`.
 fn entry(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         bands,
-        queue_timeout_ms: 10_000,
-        starvation_threshold_ms: 500,
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 0,
         queue_size: 64,
         queue_order: QueueOrder::Fifo,
-        reserved_share: 0.0,
+        limit_percent: 100,
     }
 }
 
-/// [`entry`] with the order `first-fit`.
 fn first_fit(bands: (i32, i32)) -> BandTerms {
     BandTerms {
         queue_order: QueueOrder::FirstFit,
@@ -38,8 +27,6 @@ fn first_fit(bands: (i32, i32)) -> BandTerms {
     }
 }
 
-/// A spec whose one room has no free place, takes a part of eight tokens at the most and holds 64
-/// tickets. It lists an entry for each range of `entries`, `first-fit` where the flag says so.
 fn fitting(entries: &[((i32, i32), bool)]) -> Spec {
     let listed = entries.iter().map(|&(bands, chooses)| {
         if chooses {
@@ -67,7 +54,6 @@ fn large(band: i32, seed: u64) -> Asked<'static> {
     }
 }
 
-/// The request of `band` that was issued the ticket `id`, asking again with it.
 fn again(band: i32, id: u64) -> Asked<'static> {
     Asked {
         ticket: Some(id),
@@ -75,9 +61,6 @@ fn again(band: i32, id: u64) -> Asked<'static> {
     }
 }
 
-/// A spec whose one room counts tokens and holds 64 tickets, under one entry for band -100 that
-/// says `first-fit`: a part fits by its size, and the room's measure states the tokens that are
-/// left.
 fn sized() -> Spec {
     let pool = Pool {
         by_tokens: Cell::new(true),
@@ -91,8 +74,6 @@ fn sized() -> Spec {
     Spec::default().with(ADMISSION, MODEL, pool)
 }
 
-/// The tickets of new arrivals of band -100 under `spec`, filed at `now` in the order of `sizes`:
-/// each one's part states its tokens.
 fn of_sizes<const N: usize>(
     tickets: &Tickets,
     spec: &Spec,
@@ -105,6 +86,7 @@ fn of_sizes<const N: usize>(
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -114,8 +96,6 @@ fn of_sizes<const N: usize>(
     })
 }
 
-/// Where room opens that the band's first ticket does not fit, the earliest ticket behind it that
-/// fits takes its turn and the first waits on; its request takes up that booking as a turn.
 #[test]
 fn the_earliest_ticket_that_fits_goes_where_the_first_does_not() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -145,8 +125,6 @@ fn the_earliest_ticket_that_fits_goes_where_the_first_does_not() {
     );
 }
 
-/// An entry that states no order is `fifo`, whatever another entry says of its own bands: no ticket
-/// passes the band's first one, and no look is taken at any.
 #[test]
 fn under_fifo_no_ticket_passes_the_first() {
     let spec = fitting(&[((-100, -100), false), ((-50, -50), true)]);
@@ -162,8 +140,6 @@ fn under_fifo_no_ticket_passes_the_first() {
     assert_eq!(spec.pool().looks.get(), 0, "`fifo` takes no look");
 }
 
-/// A pass reads the band's first 32 tickets and no more: a ticket that fits behind 32 that do not
-/// waits until one of them leaves, and then the room is its own.
 #[test]
 fn a_pass_reads_the_first_32_tickets_of_the_band_and_no_more() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -184,8 +160,6 @@ fn a_pass_reads_the_first_32_tickets_of_the_band_and_no_more() {
     assert_eq!(spec.pool().looks.get(), 64);
 }
 
-/// Behind its first look a pass sets each part against the room's measure: a part that asks more
-/// than that room fits nowhere and gets no look, and the next that can fit goes.
 #[test]
 fn a_part_over_the_measures_room_gets_no_look() {
     let spec = sized();
@@ -203,8 +177,6 @@ fn a_part_over_the_measures_room_gets_no_look() {
     assert_eq!(looks, 2, "the first ticket's, and the one that fits");
 }
 
-/// A measure at its ceiling holds no part of the band: behind its first look the pass ends and
-/// reads no more, not even a part over the whole ceiling, which the measure leaves to the look.
 #[test]
 fn a_pass_ends_at_a_full_measure() {
     let spec = sized();
@@ -221,8 +193,6 @@ fn a_pass_ends_at_a_full_measure() {
     assert_eq!(spec.pool().looks.get(), 1, "the first ticket's alone");
 }
 
-/// An order of one ticket runs no pass, with nothing to choose among: where it does not fit, the
-/// turns try it by arrival alone with no look; once room opens it goes by arrival.
 #[test]
 fn an_order_of_one_ticket_runs_no_pass() {
     let spec = sized();
@@ -246,8 +216,6 @@ fn an_order_of_one_ticket_runs_no_pass() {
     );
 }
 
-/// The pass reads the measure again behind each ticket it gave: of 16 tokens left, the second
-/// ticket takes 8, the third asks 16 and gets no look, and the fourth takes the 8 left.
 #[test]
 fn the_measure_is_read_again_behind_a_turn() {
     let spec = sized();
@@ -266,8 +234,6 @@ fn the_measure_is_read_again_behind_a_turn() {
     assert_eq!(spec.pool().booked.get(), 64);
 }
 
-/// A look that meets a full load limit marks it crossed; the measure marks nothing. Where a turn
-/// fills the room, the next ticket still takes the first look at it, and the pass ends there.
 #[test]
 fn a_turn_that_fills_the_room_leaves_one_look_behind_it() {
     let spec = sized();
@@ -290,8 +256,6 @@ fn a_turn_that_fills_the_room_leaves_one_look_behind_it() {
     assert_eq!(spec.pool().booked.get(), 64);
 }
 
-/// Nobody passes a starved ticket: at its threshold the band's first ticket is tried first, and
-/// where it does not fit the band is `fifo` again; a millisecond under that age a ticket passes it.
 #[test]
 fn nobody_passes_a_starved_ticket() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -311,14 +275,10 @@ fn nobody_passes_a_starved_ticket() {
     assert_eq!(stands(&tickets, small), Some(Wait::Now), "not starved yet");
 }
 
-/// A pass ends at a starved ticket wherever it stands in the reach: the
-/// tickets ahead of it are read, and none behind it.
 #[test]
 fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
     let spec = fitting(&[((-100, -100), true)]);
     let (tickets, now) = (Tickets::default(), Instant::now());
-    // The first ticket was filed half a second behind the second one's
-    // clock: an older leader's number stands so in a new leader's file.
     let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now + AGE));
     let starved = held(tickets.admit(&large(-100, 2), spec.pool(), &spec, now));
     let small = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now + AGE));
@@ -332,8 +292,6 @@ fn a_pass_ends_at_a_starved_ticket_inside_the_reach() {
     }
 }
 
-/// A starved ticket whose part asks more than the measure's room ends the pass as any starved one
-/// does: a ticket is asked its age ahead of the measure, which would let the ticket behind pass.
 #[test]
 fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
     let spec = sized();
@@ -342,6 +300,7 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         let asked = Asked {
             part,
@@ -349,7 +308,6 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
         };
         held(tickets.admit(&asked, spec.pool(), &spec, at))
     };
-    // The first ticket was filed half a second behind the second one's clock, as in the case above.
     let first = file(64, 1, now + AGE);
     let starved = file(32, 2, now);
     let small = file(8, 3, now + AGE);
@@ -364,8 +322,6 @@ fn a_starved_ticket_over_the_measures_room_ends_the_pass() {
     }
 }
 
-/// Whether a ticket is starved answers as the clock's own subtraction does: at the threshold and a
-/// step either side, with none, with one the clock has no time for, and issued after the instant.
 #[test]
 fn a_tickets_age_is_one_compare_of_two_times() {
     let now = Instant::now() + Duration::from_secs(3600);
@@ -385,8 +341,6 @@ fn a_tickets_age_is_one_compare_of_two_times() {
     }
 }
 
-/// Bands stay strict: no ticket of a lower band goes where none of the first band's fits, and only
-/// the first band's order counts: a lower `first-fit` band passes nobody behind a `fifo` one.
 #[test]
 fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     let spec = fitting(&[((-50, -50), true)]);
@@ -413,7 +367,6 @@ fn no_lower_band_goes_where_no_ticket_of_the_first_band_fits() {
     assert_eq!(spec.pool().looks.get(), 0);
 }
 
-/// A pass reads its queue's tickets whatever bands their requests state.
 #[test]
 fn a_pass_reads_its_queues_tickets_of_every_band() {
     let spec = fitting(&[((-100, -91), true)]);
@@ -427,8 +380,6 @@ fn a_pass_reads_its_queues_tickets_of_every_band() {
     assert_eq!(stands(&tickets, first), None, "the queue's first waits on");
 }
 
-/// The pass is the band's where the order stops, whichever band stood first as the turn began:
-/// higher bands' tickets go first, each while it fits, then the band whose first ticket does not.
 #[test]
 fn a_pass_reads_the_band_where_the_order_stops() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -446,8 +397,6 @@ fn a_pass_reads_the_band_where_the_order_stops() {
     assert_eq!(spec.pool().looks.get(), 2, "the lower band alone is read");
 }
 
-/// An arrival passes no waiting ticket of its band: it takes a ticket. Where its part would fit,
-/// the order's pass runs behind its filing and its turn comes at once: ticket read, then turn.
 #[test]
 fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -471,26 +420,20 @@ fn an_arrival_that_fits_is_chosen_behind_its_filing() {
     );
 }
 
-/// The pass behind a filing is the order's own: it passes no starved ticket, reaches no further,
-/// reads no band but the order's first, and runs on the room of the spec in force alone.
 #[test]
 fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     let now = Instant::now();
-    // Each call returns what became of the ticket filed, and the looks its filing took: its own
-    // first.
     let filed = |spec: &Spec, tickets: &Tickets, seed: u64, at: Instant| {
         spec.pool().looks.set(0);
         let id = held(tickets.admit(&asked(-100, seed), spec.pool(), spec, at));
         (stands(tickets, id), spec.pool().looks.get())
     };
 
-    // Behind a starved ticket: the pass ends there.
     let (spec, tickets) = (fitting(&[((-100, -100), true)]), Tickets::default());
     let _first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
     spec.pool().free.set(1);
     assert_eq!(filed(&spec, &tickets, 2, now + AGE), (None, 1));
 
-    // Behind 32 tickets of its band: each of them is read, and no more.
     let (spec, tickets) = (fitting(&[((-100, -100), true)]), Tickets::default());
     for seed in 1..=32 {
         let _ahead = held(tickets.admit(&large(-100, seed), spec.pool(), &spec, now));
@@ -498,13 +441,11 @@ fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     spec.pool().free.set(1);
     assert_eq!(filed(&spec, &tickets, 33, now), (None, 33));
 
-    // Behind a ticket of a higher band, which is `fifo`.
     let (spec, tickets) = (fitting(&[((-100, -100), true)]), Tickets::default());
     let _higher = held(tickets.admit(&large(-50, 1), spec.pool(), &spec, now));
     spec.pool().free.set(1);
     assert_eq!(filed(&spec, &tickets, 2, now), (None, 1));
 
-    // Under a spec that the file has not heard put in force.
     let later = fitting(&[((-100, -100), true)]).later();
     let tickets = Tickets::default();
     let _first = held(tickets.admit(&large(-100, 1), later.pool(), &later, now));
@@ -512,8 +453,6 @@ fn the_pass_behind_a_filing_keeps_the_rules_of_a_pass() {
     assert_eq!(filed(&later, &tickets, 2, now), (None, 0));
 }
 
-/// The pass behind a filing gives the earliest ticket that fits its turn, whichever one was filed:
-/// the ticket that waited ahead of the new one goes, and the new one waits where the room went.
 #[test]
 fn the_pass_behind_a_filing_takes_the_earliest_ticket_that_fits() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -528,8 +467,6 @@ fn the_pass_behind_a_filing_takes_the_earliest_ticket_that_fits() {
     assert_eq!(stands(&tickets, first), None);
 }
 
-/// A ticket whose part would not fit asks no pass: one look, at its own
-/// part, and no ticket on file is read, whatever fits there.
 #[test]
 fn a_filing_that_would_not_fit_asks_no_pass() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -544,18 +481,14 @@ fn a_filing_that_would_not_fit_asks_no_pass() {
     assert_eq!(spec.pool().looks.get(), 1);
 }
 
-/// A look judges a part under its band's own ceiling, as the booking does: no pass runs while the
-/// free places lie outside it, and once a band place frees the small ticket passes the large one.
 #[test]
 fn a_look_judges_a_part_under_its_bands_ceiling() {
-    // An entry over the band reserves half of the room, so the band reads two of the room's four
-    // places, and two requests hold them.
-    let reserving = BandTerms {
-        reserved_share: 0.5,
-        ..entry((-10, -1))
+    let half = BandTerms {
+        limit_percent: 50,
+        ..first_fit((-100, -100))
     };
     let pool = Pool {
-        entries: BandEntries::of([first_fit((-100, -100)), reserving]),
+        entries: BandEntries::of([half, entry((-10, -1))]),
         largest: Cell::new(PART.tokens),
         terms: Terms {
             queue_size: 64,
@@ -578,8 +511,6 @@ fn a_look_judges_a_part_under_its_bands_ceiling() {
     assert_eq!(stands(&tickets, first), None, "the large one waits on");
 }
 
-/// The pass behind a filing is a filing's alone: an ask that states its
-/// waiting ticket again files nothing, and runs none.
 #[test]
 fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -595,27 +526,24 @@ fn an_ask_that_states_its_waiting_ticket_runs_no_pass() {
     assert_eq!(spec.pool().looks.get(), 0);
 }
 
-/// The room's entries say `first-fit` where one of them does, the one word an order and a filing
-/// read. A band reads its own entry's order and threshold; a band no entry names is `fifo`.
 #[test]
 fn the_entries_say_first_fit_where_one_of_them_does() {
     let (low, high) = ((-100, -100), (-50, -50));
     assert!(!BandEntries::NONE.chooses());
     let plain = BandEntries::of([entry(low), entry(high)]);
-    assert!(!plain.chooses() && !plain.walks());
+    assert!(!plain.chooses() && !plain.walks() && !plain.passes());
 
     let second = BandEntries::of([entry(low), first_fit(high)]);
     assert!(second.chooses());
+    assert!(second.passes() && !second.ages());
     assert!(second.walks(), "its first tickets go by arrival");
     assert!(!second.every_turn());
-    let threshold = 500;
-    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, threshold));
-    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, threshold));
+    let until = 500;
+    assert_eq!(second.order_of(-50), (QueueOrder::FirstFit, until));
+    assert_eq!(second.order_of(-100), (QueueOrder::Fifo, until));
     assert_eq!(second.order_of(0), (QueueOrder::Fifo, 0), "no entry");
 }
 
-/// A look writes no sum, so its room may go to another request ahead of the booking. That booking
-/// judges again and books nothing, and the pass goes on to the next ticket that fits.
 #[test]
 fn a_look_whose_room_went_books_nothing_and_the_pass_goes_on() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -625,7 +553,6 @@ fn a_look_whose_room_went_books_nothing_and_the_pass_goes_on() {
     let next = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
 
     spec.pool().free.set(1);
-    // Two bookings fail: the first ticket's own try, and the one behind the look.
     spec.pool().loses.set(2);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(stands(&tickets, lost), None, "its booking found no room");
@@ -634,8 +561,6 @@ fn a_look_whose_room_went_books_nothing_and_the_pass_goes_on() {
     assert_eq!(spec.pool().booked.get(), 1);
 }
 
-/// A pushed spec that says `fifo` again puts no ticket out: each one stays on file, and the next
-/// pass reads the later word. A later spec that says `first-fit` lets the ticket that fits pass.
 #[test]
 fn a_pushed_spec_changes_the_order_and_puts_no_ticket_out() {
     let before = fitting(&[((-100, -100), true)]);
@@ -657,8 +582,6 @@ fn a_pushed_spec_changes_the_order_and_puts_no_ticket_out() {
     assert_eq!(stands(&tickets, first), None);
 }
 
-/// A controller's file runs the same pass: a gateway's ticket that passes the first one is listed
-/// for that gateway's session, and the first one is not.
 #[test]
 fn a_gateways_ticket_that_passes_is_listed_for_its_session() {
     let spec = fitting(&[((-100, -100), true)]);
@@ -675,4 +598,861 @@ fn a_gateways_ticket_that_passes_is_listed_for_its_session() {
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     assert_eq!(turns.take(), [small], "the turn of the ticket that fits");
+}
+
+#[test]
+fn wake_all_respects_first_fit_reach_when_another_order_needs_refresh() {
+    struct OneUnobservable {
+        spec: Spec,
+        unobs_room: u64,
+        refreshes: Cell<u32>,
+    }
+
+    impl Rooms for OneUnobservable {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.spec.room(admission, model, pools)
+        }
+
+        fn needs_unobservable_refresh(&self, room: &Self::Room<'_>) -> bool {
+            room.number() == self.unobs_room
+        }
+
+        fn refresh_unobservable(&self, _room: &Self::Room<'_>) {
+            self.refreshes.set(self.refreshes.get() + 1);
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let models = ["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"];
+    let mut spec = Spec::default();
+    for model in models {
+        let pool = Pool {
+            entries: BandEntries::of([first_fit((-100, -100))]),
+            largest: Cell::new(PART.tokens),
+            terms: Terms {
+                queue_size: 64,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        };
+        spec = spec.with(model, model, pool);
+    }
+    let unobs_pool = Pool {
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let unobs_room = unobs_pool.number();
+    spec = spec.with("unobs", "unobs", unobs_pool);
+
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let mut seed = 1_u64;
+    let mut pairs = Vec::new();
+    for model in models {
+        let pool = &spec.0[&(model, model)];
+        for _ in 0..31 {
+            let ask = Asked {
+                admission: model,
+                model,
+                ..large(-100, seed)
+            };
+            seed += 1;
+            let _ = held(tickets.admit(&ask, pool, &spec, now));
+        }
+        let fit_32 = held(tickets.admit(
+            &Asked {
+                admission: model,
+                model,
+                ..asked(-100, seed)
+            },
+            pool,
+            &spec,
+            now,
+        ));
+        seed += 1;
+        let fit_33 = held(tickets.admit(
+            &Asked {
+                admission: model,
+                model,
+                ..asked(-100, seed)
+            },
+            pool,
+            &spec,
+            now,
+        ));
+        seed += 1;
+        pairs.push((model, fit_32, fit_33));
+    }
+    let _unobs = held(tickets.admit(
+        &Asked {
+            admission: "unobs",
+            model: "unobs",
+            ..asked(-100, seed)
+        },
+        &spec.0[&("unobs", "unobs")],
+        &spec,
+        now,
+    ));
+
+    for model in models {
+        spec.0[&(model, model)].free.set(2);
+    }
+    let wrapped = OneUnobservable {
+        spec,
+        unobs_room,
+        refreshes: Cell::new(0),
+    };
+    tickets.reported(&wrapped, now);
+    assert_eq!(wrapped.refreshes.get(), 1);
+    for (model, fit_32, fit_33) in pairs {
+        assert_eq!(
+            stands(&tickets, fit_32),
+            Some(Wait::Now),
+            "{model}: ticket 32 must wake within REACH"
+        );
+        assert_eq!(
+            stands(&tickets, fit_33),
+            None,
+            "{model}: ticket 33 must not wake in the same report (beyond REACH=32)"
+        );
+    }
+}
+
+#[test]
+fn wake_all_resolves_observable_orders_in_one_pass() {
+    struct CountingRooms {
+        spec: Spec,
+        lookups: Cell<u32>,
+    }
+
+    impl Rooms for CountingRooms {
+        type Room<'a>
+            = &'a Pool
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, pools: u8) -> Option<&'a Pool> {
+            self.lookups.set(self.lookups.get() + 1);
+            self.spec.room(admission, model, pools)
+        }
+
+        fn number(&self) -> u64 {
+            self.spec.number()
+        }
+
+        fn unheld(&self, admission: &str, band: i32, end: TicketEnd, waited: Duration) {
+            self.spec.unheld(admission, band, end, waited);
+        }
+    }
+
+    let make_pool = || Pool {
+        terms: Terms {
+            queue_size: 8,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default()
+        .with("m0", "m0", make_pool())
+        .with("m1", "m1", make_pool());
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let t0 = held(tickets.admit(
+        &Asked {
+            admission: "m0",
+            model: "m0",
+            ..asked(-100, 1)
+        },
+        &spec.0[&("m0", "m0")],
+        &spec,
+        now,
+    ));
+    let t1 = held(tickets.admit(
+        &Asked {
+            admission: "m1",
+            model: "m1",
+            ..asked(-100, 2)
+        },
+        &spec.0[&("m1", "m1")],
+        &spec,
+        now,
+    ));
+
+    spec.0[&("m0", "m0")].free.set(1);
+    spec.0[&("m1", "m1")].free.set(1);
+    let wrapped = CountingRooms {
+        spec,
+        lookups: Cell::new(0),
+    };
+    tickets.reported(&wrapped, now);
+    assert_eq!(
+        wrapped.lookups.get(),
+        2,
+        "observable wake_all must resolve each waiting order once, not twice"
+    );
+    assert_eq!(stands(&tickets, t0), Some(Wait::Now));
+    assert_eq!(stands(&tickets, t1), Some(Wait::Now));
+}
+
+#[test]
+fn a_threshold_ends_no_pass_and_half_wait_bounds_passing() {
+    let aged = BandTerms {
+        bands: (-100, -100),
+        queue_timeout_ms: 1_000,
+        starvation_threshold_ms: 100,
+        queue_size: 64,
+        queue_order: QueueOrder::FirstFit,
+        limit_percent: 100,
+    };
+    let pool = Pool {
+        entries: BandEntries::of([aged]),
+        largest: Cell::new(PART.tokens),
+        terms: Terms {
+            queue_size: 64,
+            ..TERMS
+        },
+        ..Pool::with_room(0)
+    };
+    let spec = Spec::default().with(ADMISSION, MODEL, pool);
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let first = held(tickets.admit(&large(-100, 1), spec.pool(), &spec, now));
+    let at_threshold = held(tickets.admit(&asked(-100, 2), spec.pool(), &spec, now));
+    let under_half = held(tickets.admit(&asked(-100, 3), spec.pool(), &spec, now));
+    let at_half = held(tickets.admit(&asked(-100, 4), spec.pool(), &spec, now));
+
+    // At starvation_threshold_ms (100 ms < 500 ms), `first` is starved but still cannot fit;
+    // passing continues until half of timeout_ms (500 ms).
+    spec.pool().free.set(1);
+    tickets.reported(&spec, now + Duration::from_millis(100));
+    assert_eq!(
+        stands(&tickets, at_threshold),
+        Some(Wait::Now),
+        "a threshold alone does not stop passing under half of timeout_ms"
+    );
+    assert_eq!(stands(&tickets, first), None);
+
+    spec.pool().free.set(2);
+    tickets.reported(&spec, now + Duration::from_millis(499));
+    assert_eq!(
+        stands(&tickets, under_half),
+        Some(Wait::Now),
+        "a millisecond under half of timeout_ms still passes"
+    );
+
+    spec.pool().free.set(3);
+    tickets.reported(&spec, now + Duration::from_millis(500));
+    assert_eq!(
+        stands(&tickets, at_half),
+        None,
+        "at half of timeout_ms no ticket passes"
+    );
+}
+
+#[test]
+fn half_a_wait_is_rounded_up_to_a_whole_millisecond() {
+    for (wait_ms, expected) in [
+        (1, 1),
+        (2, 1),
+        (3, 2),
+        (1_000, 500),
+        (1_001, 501),
+        (3_599_999, 1_800_000),
+    ] {
+        let own = BandTerms {
+            bands: (-100, -100),
+            queue_timeout_ms: wait_ms,
+            starvation_threshold_ms: 0,
+            queue_size: 4,
+            queue_order: QueueOrder::FirstFit,
+            limit_percent: 100,
+        };
+        let entries = BandEntries::of([own]);
+        assert_eq!(
+            entries.order_of(-100),
+            (QueueOrder::FirstFit, expected),
+            "timeout_ms={wait_ms}"
+        );
+    }
+}
+
+struct AgedRoom(Pool);
+
+impl Room for AgedRoom {
+    fn holds(&self, band: i32) -> bool {
+        self.0.holds(band)
+    }
+
+    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
+        if band.is_none() {
+            if self.0.booked.get() < self.0.free.get() {
+                self.0.booked.set(self.0.booked.get() + 1);
+                return true;
+            }
+            return false;
+        }
+        self.0.book(part, pools, band)
+    }
+
+    fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.0.candidate(part, pools, band)
+    }
+
+    fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.0.arrives(part, pools, band)
+    }
+
+    fn measure(&self, band: i32) -> Measure {
+        self.0.measure(band)
+    }
+
+    fn unbook(&self, part: Part, pools: u8) {
+        self.0.unbook(part, pools);
+    }
+
+    fn unstaffed(&self) -> bool {
+        self.0.unstaffed()
+    }
+
+    fn unlisted(&self) -> bool {
+        self.0.unlisted()
+    }
+
+    fn number(&self) -> u64 {
+        self.0.number()
+    }
+
+    fn waits(&self, any: bool) {
+        self.0.waits(any);
+    }
+
+    fn terms(&self) -> Terms {
+        self.0.terms()
+    }
+
+    fn entries(&self) -> &BandEntries {
+        self.0.entries()
+    }
+
+    fn ended(&self, band: i32, end: TicketEnd, waited: Duration) {
+        self.0.ended(band, end, waited);
+    }
+
+    fn put_out(&self, part: Part, pools: u8, band: i32) -> bool {
+        self.0.put_out(part, pools, band)
+    }
+
+    fn sought(&self, band: i32) -> (bool, bool) {
+        self.0.sought(band)
+    }
+
+    fn took_turn(&self, part: Part, pools: u8, band: i32, carried: Carried) {
+        self.0.took_turn(part, pools, band, carried);
+    }
+
+    fn owing(&self) -> Option<&LoadLimits> {
+        self.0.owing()
+    }
+}
+
+#[test]
+fn a_starved_promotion_schedules_an_off_request_wake_without_measuring_another_band() {
+    struct AgedSpec(AgedRoom);
+
+    impl Rooms for AgedSpec {
+        type Room<'a>
+            = &'a AgedRoom
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a AgedRoom> {
+            (admission == ADMISSION && model == MODEL).then_some(&self.0)
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    for queue_order in [QueueOrder::FirstFit, QueueOrder::BestFit] {
+        let high = BandTerms {
+            bands: (-10, -10),
+            queue_timeout_ms: 100,
+            starvation_threshold_ms: 60,
+            queue_size: 64,
+            queue_order,
+            limit_percent: 100,
+        };
+        let low = entry((-100, -100));
+        let spec = AgedSpec(AgedRoom(Pool {
+            entries: BandEntries::of([high, low]),
+            largest: Cell::new(0),
+            terms: Terms {
+                queue_size: 64,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        }));
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let wake_orders = tickets.orders_wake();
+        let sized_ask = |band: i32, tokens: u32, seed: u64| Asked {
+            part: Part {
+                tokens,
+                uncached: 0,
+                output: 0,
+            },
+            ..asked(band, seed)
+        };
+
+        let head_8 = held(tickets.admit(&sized_ask(-10, 8, 1), &spec.0, &spec, now));
+        let follower_2 = held(tickets.admit(
+            &sized_ask(-10, 2, 2),
+            &spec.0,
+            &spec,
+            now + Duration::from_millis(40),
+        ));
+
+        spec.0 .0.free.set(2);
+        spec.0 .0.largest.set(5);
+        wake(
+            &tickets,
+            ADMISSION,
+            MODEL,
+            &spec.0,
+            now + Duration::from_millis(55),
+        );
+        assert_eq!(stands(&tickets, head_8), None, "{queue_order:?}: 8 > 5");
+        assert_eq!(
+            stands(&tickets, follower_2),
+            None,
+            "{queue_order:?}: passing stopped at 50 ms"
+        );
+        assert!(!take_wake(&wake_orders));
+
+        spec.0 .0.measures.set(0);
+        let _unpromoted = held(tickets.admit(
+            &sized_ask(-100, 2, 3),
+            &spec.0,
+            &spec,
+            now + Duration::from_millis(59),
+        ));
+        assert_eq!(
+            stands(&tickets, head_8),
+            None,
+            "{queue_order:?}: under 60 ms"
+        );
+        assert_eq!(
+            spec.0 .0.measures.get(),
+            0,
+            "{queue_order:?}: unpromoted lower arrival must not measure higher band"
+        );
+        assert!(
+            !take_wake(&wake_orders),
+            "{queue_order:?}: unpromoted lower arrival must not schedule an owed wake"
+        );
+
+        let _promoted_by = held(tickets.admit(
+            &sized_ask(-100, 2, 4),
+            &spec.0,
+            &spec,
+            now + Duration::from_millis(60),
+        ));
+        assert_eq!(
+            stands(&tickets, head_8),
+            Some(Wait::Now),
+            "{queue_order:?}: head promoted at 60 ms"
+        );
+        assert_eq!(
+            stands(&tickets, follower_2),
+            None,
+            "{queue_order:?}: follower deferred off-request"
+        );
+        assert_eq!(
+            spec.0 .0.measures.get(),
+            0,
+            "{queue_order:?}: lower arrival must not measure higher band on request path"
+        );
+        assert!(
+            take_wake(&wake_orders),
+            "{queue_order:?}: promotion exposing work must schedule an off-request wake"
+        );
+
+        tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
+        assert_eq!(
+            stands(&tickets, follower_2),
+            Some(Wait::Now),
+            "{queue_order:?}: off-request wake grants runnable follower"
+        );
+    }
+}
+
+#[test]
+fn a_deferred_order_wake_scans_only_the_owed_model_and_falls_back_over_cap() {
+    struct MultiModelSpec {
+        rooms: HashMap<String, AgedRoom>,
+    }
+
+    impl Rooms for MultiModelSpec {
+        type Room<'a>
+            = &'a AgedRoom
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a AgedRoom> {
+            (admission == ADMISSION)
+                .then(|| self.rooms.get(model))
+                .flatten()
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    const OTHER: &str = "model-b";
+    let make_room = |queue_timeout_ms, starvation_threshold_ms| {
+        let high = BandTerms {
+            bands: (-10, -10),
+            queue_timeout_ms,
+            starvation_threshold_ms,
+            queue_size: 512,
+            queue_order: QueueOrder::BestFit,
+            limit_percent: 100,
+        };
+        let low = BandTerms {
+            queue_size: 512,
+            ..entry((-100, -100))
+        };
+        AgedRoom(Pool {
+            entries: BandEntries::of([high, low]),
+            largest: Cell::new(0),
+            terms: Terms {
+                queue_size: 512,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        })
+    };
+
+    let mut rooms = HashMap::new();
+    rooms.insert(MODEL.to_owned(), make_room(100, 60));
+    rooms.insert(OTHER.to_owned(), make_room(1000, 0));
+    for idx in 0..OWED_ORDERS_CAP {
+        rooms.insert(format!("model-exact-{idx}"), make_room(100, 60));
+    }
+    for idx in 0..=OWED_ORDERS_CAP {
+        rooms.insert(format!("model-cap-{idx}"), make_room(100, 60));
+    }
+    let spec = MultiModelSpec { rooms };
+    let (tickets, now) = (Tickets::default(), Instant::now());
+    let wake_orders = tickets.orders_wake();
+    let ask_for = |model: &'static str, band: i32, tokens: u32, seed: u64| Asked {
+        model,
+        part: Part {
+            tokens,
+            uncached: 0,
+            output: 0,
+        },
+        ..asked(band, seed)
+    };
+
+    // Queue an unrelated best-fit model with room available for its follower.
+    let other_room = spec.rooms.get(OTHER).unwrap();
+    let _other_head = held(tickets.admit(&ask_for(OTHER, -10, 8, 1), other_room, &spec, now));
+    let other_follower = held(tickets.admit(
+        &ask_for(OTHER, -10, 2, 2),
+        other_room,
+        &spec,
+        now + Duration::from_millis(10),
+    ));
+    other_room.0.free.set(2);
+    other_room.0.largest.set(5);
+    other_room.0.measures.set(0);
+
+    // Promote a starved head on MODEL; only MODEL should be scanned on wake_deferred_orders.
+    let model_room = spec.rooms.get(MODEL).unwrap();
+    let head = held(tickets.admit(&ask_for(MODEL, -10, 8, 3), model_room, &spec, now));
+    let follower = held(tickets.admit(
+        &ask_for(MODEL, -10, 2, 4),
+        model_room,
+        &spec,
+        now + Duration::from_millis(40),
+    ));
+    model_room.0.free.set(2);
+    model_room.0.largest.set(5);
+    model_room.0.measures.set(0);
+
+    let _promoted_by = held(tickets.admit(
+        &ask_for(MODEL, -100, 2, 5),
+        model_room,
+        &spec,
+        now + Duration::from_millis(60),
+    ));
+    assert_eq!(stands(&tickets, head), Some(Wait::Now));
+    assert_eq!(stands(&tickets, follower), None);
+    assert!(take_wake(&wake_orders));
+
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
+    assert_eq!(
+        stands(&tickets, follower),
+        Some(Wait::Now),
+        "owed model's follower wakes on deferred wake"
+    );
+    assert_eq!(
+        other_room.0.measures.get(),
+        0,
+        "unrelated model's best-fit queue must not be measured by another model's deferred wake"
+    );
+    assert_eq!(
+        stands(&tickets, other_follower),
+        None,
+        "unrelated model's queue must remain untouched by another model's deferred wake"
+    );
+
+    // A second wake_deferred_orders with nothing owed must also leave the unrelated model untouched.
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
+    assert_eq!(other_room.0.measures.get(), 0);
+    assert_eq!(stands(&tickets, other_follower), None);
+
+    let mut seed = 100_u64;
+    let mut queue_promoted = |prefix: &str, count: usize| {
+        let mut followers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let name = format!("{prefix}-{idx}");
+            let room = spec.rooms.get(&name).unwrap();
+            let make_ask = |band: i32, tokens: u32, s: u64| Asked {
+                model: &name,
+                part: Part {
+                    tokens,
+                    uncached: 0,
+                    output: 0,
+                },
+                ..asked(band, s)
+            };
+            let _h = held(tickets.admit(&make_ask(-10, 8, seed), room, &spec, now));
+            let f = held(tickets.admit(
+                &make_ask(-10, 2, seed + 1),
+                room,
+                &spec,
+                now + Duration::from_millis(40),
+            ));
+            room.0.free.set(2);
+            room.0.largest.set(5);
+            let _p = held(tickets.admit(
+                &make_ask(-100, 2, seed + 2),
+                room,
+                &spec,
+                now + Duration::from_millis(60),
+            ));
+            followers.push(f);
+            seed += 3;
+        }
+        followers
+    };
+
+    // Exactly OWED_ORDERS_CAP distinct models stays on the selective path and wakes every follower.
+    let exact_followers = queue_promoted("model-exact", OWED_ORDERS_CAP);
+    assert!(take_wake(&wake_orders));
+    assert_eq!(other_room.0.measures.get(), 0);
+
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
+    for (idx, f) in exact_followers.into_iter().enumerate() {
+        assert_eq!(
+            stands(&tickets, f),
+            Some(Wait::Now),
+            "selective wake at exact OWED_ORDERS_CAP must grant follower {idx}"
+        );
+    }
+    assert_eq!(
+        other_room.0.measures.get(),
+        0,
+        "exact OWED_ORDERS_CAP batch must stay selective without measuring unrelated model"
+    );
+    assert_eq!(
+        stands(&tickets, other_follower),
+        None,
+        "exact OWED_ORDERS_CAP batch must leave unrelated model untouched"
+    );
+
+    // Exceeding OWED_ORDERS_CAP distinct models falls back to scanning all held orders.
+    let cap_followers = queue_promoted("model-cap", OWED_ORDERS_CAP + 1);
+    assert!(take_wake(&wake_orders));
+    assert_eq!(
+        other_room.0.measures.get(),
+        0,
+        "cap overflow has not scanned unrelated model yet"
+    );
+
+    tickets.wake_deferred_orders(&spec, now + Duration::from_millis(60));
+    assert!(
+        other_room.0.measures.get() > 0,
+        "overflowing OWED_ORDERS_CAP falls back to full scan"
+    );
+    assert_eq!(
+        stands(&tickets, other_follower),
+        Some(Wait::Now),
+        "fallback full scan wakes unrelated model too"
+    );
+    for (idx, f) in cap_followers.into_iter().enumerate() {
+        assert_eq!(
+            stands(&tickets, f),
+            Some(Wait::Now),
+            "fallback full scan must grant follower {idx}"
+        );
+    }
+}
+
+#[test]
+fn woken_without_refresh_preserves_deferred_orders_and_cap_overflow_for_wake_deferred_orders() {
+    struct UnobsMultiModelSpec {
+        rooms: HashMap<String, AgedRoom>,
+        unobs: FxHashSet<u64>,
+        refreshes: Cell<usize>,
+    }
+
+    impl Rooms for UnobsMultiModelSpec {
+        type Room<'a>
+            = &'a AgedRoom
+        where
+            Self: 'a;
+
+        fn room<'a>(&'a self, admission: &str, model: &str, _: u8) -> Option<&'a AgedRoom> {
+            (admission == ADMISSION)
+                .then(|| self.rooms.get(model))
+                .flatten()
+        }
+
+        fn needs_unobservable_refresh(&self, room: &Self::Room<'_>) -> bool {
+            self.unobs.contains(&room.number())
+        }
+
+        fn refresh_unobservable(&self, room: &Self::Room<'_>) {
+            self.refreshes.set(self.refreshes.get() + 1);
+            room.0.free.set(4);
+            room.0.largest.set(u32::MAX);
+        }
+
+        fn number(&self) -> u64 {
+            0
+        }
+
+        fn unheld(&self, _: &str, _: i32, _: TicketEnd, _: Duration) {}
+    }
+
+    let make_room = || {
+        let high = BandTerms {
+            bands: (-10, -10),
+            queue_timeout_ms: 100,
+            starvation_threshold_ms: 60,
+            queue_size: 512,
+            queue_order: QueueOrder::Fifo,
+            limit_percent: 50,
+        };
+        let low = BandTerms {
+            queue_size: 512,
+            limit_percent: high.limit_percent,
+            ..entry((-100, -100))
+        };
+        AgedRoom(Pool {
+            entries: BandEntries::of([high, low]),
+            largest: Cell::new(0),
+            terms: Terms {
+                queue_size: 512,
+                ..TERMS
+            },
+            ..Pool::with_room(0)
+        })
+    };
+
+    for overflow in [false, true] {
+        let count = if overflow { OWED_ORDERS_CAP + 1 } else { 1 };
+        let mut rooms = HashMap::new();
+        let mut unobs = FxHashSet::default();
+        for idx in 0..count {
+            let room = make_room();
+            unobs.insert(room.number());
+            rooms.insert(format!("model-unobs-{idx}"), room);
+        }
+        let spec = UnobsMultiModelSpec {
+            rooms,
+            unobs,
+            refreshes: Cell::new(0),
+        };
+        let (tickets, now) = (Tickets::default(), Instant::now());
+        let wake_orders = tickets.orders_wake();
+        let mut followers = Vec::with_capacity(count);
+        let mut seed = 1_u64;
+        for idx in 0..count {
+            let name = format!("model-unobs-{idx}");
+            let room = spec.rooms.get(&name).unwrap();
+            let make_ask = |band: i32, s: u64| Asked {
+                model: &name,
+                ..asked(band, s)
+            };
+            let head = held(tickets.admit(&make_ask(-10, seed), room, &spec, now));
+            let follower = held(tickets.admit(
+                &make_ask(-10, seed + 1),
+                room,
+                &spec,
+                now + Duration::from_millis(40),
+            ));
+            room.0.free.set(1);
+            let _low = held(tickets.admit(
+                &make_ask(-100, seed + 2),
+                room,
+                &spec,
+                now + Duration::from_millis(60),
+            ));
+            assert_eq!(stands(&tickets, head), Some(Wait::Now));
+            assert_eq!(stands(&tickets, follower), None);
+            followers.push(follower);
+            seed += 3;
+        }
+        assert!(take_wake(&wake_orders));
+
+        let at = now + Duration::from_millis(60);
+        tickets.woken(&spec, at);
+        assert_eq!(
+            spec.refreshes.get(),
+            0,
+            "overflow={overflow}: woken must not refresh unobservable rooms"
+        );
+        for (idx, &f) in followers.iter().enumerate() {
+            assert_eq!(
+                stands(&tickets, f),
+                None,
+                "overflow={overflow}: follower {idx} waits until unobservable refresh runs"
+            );
+        }
+
+        tickets.wake_deferred_orders(&spec, at);
+        assert_eq!(
+            spec.refreshes.get(),
+            count,
+            "overflow={overflow}: wake_deferred_orders must still refresh every deferred room after woken"
+        );
+        for (idx, f) in followers.into_iter().enumerate() {
+            assert_eq!(
+                stands(&tickets, f),
+                Some(Wait::Now),
+                "overflow={overflow}: follower {idx} must wake after woken preserved deferred keys"
+            );
+        }
+    }
 }

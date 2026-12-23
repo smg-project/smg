@@ -1,9 +1,3 @@
-//! One event into the index: which tiers, localities and owners are indexed,
-//! which cache groups go to the index and which to the worker's group view
-//! beside it, content hashing under the event's namespace, and the physical
-//! copies of a block counted per worker so a removal evicts the block only
-//! when its last copy goes.
-
 use std::{
     collections::{hash_map::Entry, HashMap},
     sync::Arc,
@@ -14,6 +8,7 @@ use kv_index::{
     salt::{content_hash_with_seed, namespace_seed},
     ApplyError, ContentHash, GroupKind, SequenceHash, StoredBlock, WorkerGroups,
 };
+use rustc_hash::FxHashSet;
 use tracing::warn;
 
 use crate::{
@@ -129,12 +124,8 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
-/// Apply a batch's events in their order, except that the stores of cache groups other than
-/// main attention come last: the engines publish them ahead of the main group's store of the same
-/// blocks, and the worker's view places them through the main blocks the index holds. A batch
-/// carrying one gives the worker its view before anything is applied, so the batch's main stores
-/// are named in it whichever came first on the wire, and shows the batch's groups first, so a
-/// kind-less event of a group earlier in the batch than the group's first store is the group's.
+/// Stores of cache groups other than main attention come last: the engines publish them ahead of
+/// the main group's store of the same blocks.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
@@ -171,8 +162,7 @@ pub fn apply_events<I: BlockIndex>(
         apply_event(event, worker_id, indexer, worker_blocks);
     }
 }
-/// Outcome counts of one batch from [`apply_batch_measured`], so a caller emits every per-batch
-/// metric through a single handle lookup.
+/// The time, stored and removed block counts, and age of one batch from [`apply_batch_measured`].
 #[derive(Debug, Clone, Copy)]
 pub struct AppliedBatchStats {
     pub took: Duration,
@@ -181,8 +171,8 @@ pub struct AppliedBatchStats {
     pub lag: Option<f64>,
 }
 
-/// Apply a batch's events, record any non-indexed store anomalies, and return the timing and
-/// block counts. A snapshot chunk reports no delivery lag.
+/// Applies a batch's events, records metrics for the stores the index did not take, and returns
+/// the batch's time, block counts and age.
 pub fn apply_batch_measured<I: BlockIndex>(
     batch: &KvEventBatch,
     worker_url: &str,
@@ -218,12 +208,8 @@ pub fn apply_batch_measured<I: BlockIndex>(
     }
 }
 
-/// Apply a batch a worker's index takes and account for it: the blocks it stored (under
-/// `stored_op`) and removed, the stores the index did not take as is, the batch's age (none for a
-/// snapshot chunk), and the batch itself under `disposition`. The series are the worker's, under
-/// `worker_url`. Returns how long the apply took: a live stream publishes it as its pace, a
-/// snapshot chunk does not. The worker's index-blocks gauge is its host's to set, since each host
-/// reads that count where its index keeps it.
+/// Applies a batch to a worker's index, records its metrics under `stored_op` and `disposition`,
+/// and returns the time it took.
 pub fn apply_counted<I: BlockIndex>(
     batch: &KvEventBatch,
     worker_url: &str,
@@ -245,8 +231,6 @@ pub fn apply_counted<I: BlockIndex>(
     stats.took
 }
 
-/// Publish the stores a batch placed without their parent, left out as sub-block, or declined
-/// at an arena cap, if any.
 fn record_not_indexed(worker_url: &str, after: &WorkerIndexCounters, before: &WorkerIndexCounters) {
     let (stores, blocks) = after.parentless_since(before);
     if stores > 0 {
@@ -262,8 +246,7 @@ fn record_not_indexed(worker_url: &str, after: &WorkerIndexCounters, before: &Wo
     }
 }
 
-/// Age of a batch when applied, from the publisher's wall-clock stamp; none
-/// for an unstamped batch or a stamp ahead of this clock.
+/// None for an unstamped batch or a stamp ahead of this clock.
 fn batch_lag(published_at: f64) -> Option<f64> {
     if published_at <= 0.0 {
         return None;
@@ -276,11 +259,6 @@ fn batch_lag(published_at: f64) -> Option<f64> {
     (lag.is_finite() && lag >= 0.0).then_some(lag)
 }
 
-/// Blocks on the disk and external tiers are counted and skipped, as is a store of blocks
-/// narrower than the worker's block of record ([`WorkerIndexState::sub_block`]). Content hashes
-/// use the event's LoRA name and cache salt, so a salted block matches only a request hashed under
-/// the same namespace. A worker with a group view learns the blocks' names there too, as the index
-/// placed them.
 fn apply_stored<I: BlockIndex>(
     stored: &KvBlocksStored,
     worker_id: u32,
@@ -294,10 +272,23 @@ fn apply_stored<I: BlockIndex>(
     if worker_blocks.sub_block(worker_id, &stored.blocks) {
         return;
     }
+    if stored.blocks.is_empty() {
+        return;
+    }
     if stored.blocks.iter().any(|block| block.token_ids.is_empty()) {
-        // A main block without tokens has no content hash to index under;
-        // a group's hashes-only store that lost its group reads so too.
         worker_blocks.counters.tokenless_stores += 1;
+        return;
+    }
+
+    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    if parent_seq_hash.is_some_and(|parent| !worker_blocks.blocks.contains_key(parent)) {
+        worker_blocks.counters.parentless_stores += 1;
+        worker_blocks.counters.parentless_blocks += stored.blocks.len() as u64;
+        let hashes = stored
+            .blocks
+            .iter()
+            .map(|b| SequenceHash::from(b.block_hash));
+        worker_blocks.note_held_copies(hashes, tier);
         return;
     }
 
@@ -310,9 +301,14 @@ fn apply_stored<I: BlockIndex>(
             .iter()
             .map(|block| convert_kv_block(block, seed)),
     );
-    worker_blocks.note_stored(&blocks, tier);
-
-    let parent_seq_hash = stored.parent_block_hash.map(SequenceHash::from);
+    let had_blocks = worker_blocks.blocks.len() > 0;
+    let mut indexed = std::mem::take(&mut worker_blocks.scratch_indexed);
+    indexed.clear();
+    indexed.extend(
+        blocks
+            .iter()
+            .map(|b| worker_blocks.blocks.contains_key(b.seq_hash)),
+    );
 
     let placed_after = match indexer.apply_stored(
         worker_id,
@@ -320,36 +316,41 @@ fn apply_stored<I: BlockIndex>(
         parent_seq_hash,
         &mut worker_blocks.blocks,
     ) {
-        Ok(()) => Some((parent_seq_hash, blocks.len())),
+        Ok(()) => {
+            worker_blocks.note_stored(
+                blocks.iter().map(|b| b.seq_hash),
+                &indexed,
+                blocks.len(),
+                tier,
+            );
+            Some((parent_seq_hash, blocks.len()))
+        }
         Err(ApplyError::WorkerNotTracked | ApplyError::ParentBlockNotFound) => {
-            // Cold start or parent evicted — retry without parent to start a new chain.
             worker_blocks.counters.parentless_stores += 1;
             worker_blocks.counters.parentless_blocks += blocks.len() as u64;
-            match indexer.apply_stored(worker_id, &blocks, None, &mut worker_blocks.blocks) {
-                Ok(()) => Some((None, blocks.len())),
-                Err(ApplyError::ArenaCapReached { placed }) => {
-                    note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-                    worker_blocks.note_declined(&blocks, placed, tier);
-                    Some((None, placed))
-                }
-                Err(e) => {
-                    warn!(
-                        worker_id = worker_id,
-                        error = %e,
-                        "Failed to apply stored event after fallback"
-                    );
-                    None
-                }
-            }
+            worker_blocks.note_held_copies(blocks.iter().map(|b| b.seq_hash), tier);
+            None
         }
         Err(ApplyError::ArenaCapReached { placed }) => {
             note_cap_refusal(worker_blocks, worker_id, blocks.len() - placed);
-            worker_blocks.note_declined(&blocks, placed, tier);
-            Some((parent_seq_hash, placed))
+            if had_blocks && worker_blocks.blocks.len() == 0 {
+                worker_blocks.copies.clear();
+                if let Some(view) = &worker_blocks.groups {
+                    view.restarted();
+                    worker_blocks.counters.group_dropped = view.dropped_blocks();
+                }
+                None
+            } else {
+                worker_blocks.note_stored(
+                    blocks.iter().map(|b| b.seq_hash),
+                    &indexed,
+                    placed,
+                    tier,
+                );
+                (placed > 0).then_some((parent_seq_hash, placed))
+            }
         }
     };
-    // A store the index declined at an arena cap placed its leading
-    // blocks alone: the group view records those, as the index holds them.
     if let (Some((parent, placed)), Some(view)) = (placed_after, &worker_blocks.groups) {
         let named: Vec<(SequenceHash, ContentHash)> = blocks
             .iter()
@@ -363,12 +364,14 @@ fn apply_stored<I: BlockIndex>(
         blocks.clear();
         blocks.shrink_to(SCRATCH_CAP);
     }
+    if indexed.capacity() > SCRATCH_CAP {
+        indexed.clear();
+        indexed.shrink_to(SCRATCH_CAP);
+    }
     worker_blocks.scratch_stored = blocks;
+    worker_blocks.scratch_indexed = indexed;
 }
 
-/// A store the index declined at an arena cap (a run's fan-out or length) from its `refused`
-/// last blocks on: the engine keeps them, the index does not route by them. Counted per worker
-/// (published beside the parent-less counters), logged once per worker.
 fn note_cap_refusal<H: HeldBlocks>(
     worker_blocks: &mut WorkerIndexState<H>,
     worker_id: u32,
@@ -386,11 +389,6 @@ fn note_cap_refusal<H: HeldBlocks>(
     }
 }
 
-/// A store of cache groups other than main attention. `mask` has one bit per group index: one
-/// bit for an engine that publishes per group, the groups keeping a boundary's hashes for one
-/// that publishes them once. Its blocks are placed in the worker's view, through the main blocks
-/// the index holds ([`WorkerGroups::stored`]). A store narrower than the block of record is a
-/// prefix entry at the engine's hash granularity, counted with the main group's.
 fn apply_group_stored<I: BlockIndex>(
     stored: &KvBlocksStored,
     mask: u16,
@@ -413,8 +411,6 @@ fn apply_group_stored<I: BlockIndex>(
         return;
     }
     let view = worker_blocks.view(indexer, worker_id);
-    // A store of one group names its kind; a masked store names the
-    // groups alone (their kinds come with their own stores).
     let kind = (mask.count_ones() == 1)
         .then(|| {
             group_kind(
@@ -438,8 +434,6 @@ fn apply_group_stored<I: BlockIndex>(
     worker_blocks.counters.group_dropped = view.dropped_blocks();
 }
 
-/// A removal from cache groups other than main attention (`mask` as in [`apply_group_stored`]):
-/// the groups let go of the blocks in the worker's view.
 fn apply_group_removed<H: HeldBlocks>(
     removed: &KvBlocksRemoved,
     mask: u16,
@@ -493,18 +487,6 @@ fn apply_removed<I: BlockIndex>(
     worker_blocks.scratch_removed = seq_hashes;
 }
 
-/// A main-attention store, or a plain worker's, in the batch: the worker has a main group. The
-/// first on a worker whose main signal was a window group restarts it:
-/// - the index lets the signal's blocks go (counted); the main group's stores rebuild it, in this
-///   very batch for an engine whose group lane merely ran ahead of its main lane;
-/// - the worker's view restarts with it (made now when the worker has none; a hashes-only store
-///   of the group gave it one before, created late and incomplete): its names go, its
-///   memberships and the signal's own blocks, every one of them the signal group's, wait under
-///   the worker's hashes for the main group's names ([`WorkerGroups::restarted`],
-///   [`WorkerGroups::waiting`]), and it is complete from here; with two signal groups, whose
-///   block is whose stays unknown and the view incomplete, the overlap standing until a clear,
-///   counted and logged as a late view is;
-/// - the signal's groups move to the view, whose events they publish from here on.
 fn main_group_shown<I: BlockIndex>(
     worker_id: u32,
     indexer: &I,
@@ -523,9 +505,6 @@ fn main_group_shown<I: BlockIndex>(
             view.waiting(group_mask(group), &signal);
             worker_blocks.counters.group_dropped = view.dropped_blocks();
         }
-        // Whose block is whose is unknown (or the one group is past the
-        // rule's reach): the rule stays off, on the record as a late
-        // view is.
         _ => {
             if !signal.is_empty() {
                 worker_blocks.counters.group_view_late += 1;
@@ -541,11 +520,7 @@ fn main_group_shown<I: BlockIndex>(
     }
 }
 
-/// Drop every block of a worker from the indexer and forget its copies and its block of record:
-/// a clear is the worker's new cache incarnation (its publisher restarted or resynced), and a
-/// worker that comes back with a narrower block than before must index its stores as they come,
-/// not count each as a sub-block store. The dropped record is kept until that first store, which
-/// is logged when it is narrower (`WorkerIndexState::sub_block`).
+/// Drops every block of a worker from the index and forgets its copies and its block of record.
 pub fn apply_cleared<I: BlockIndex>(
     worker_id: u32,
     indexer: &I,
@@ -555,7 +530,7 @@ pub fn apply_cleared<I: BlockIndex>(
     worker_blocks.index_emptied();
 }
 
-/// Hashes the block's tokens under `seed` (see [`namespace_seed`]).
+/// Turns a wire block into a stored block, hashing its tokens under `seed`.
 #[inline]
 pub fn convert_kv_block(block: &KvBlock, seed: u64) -> StoredBlock {
     StoredBlock {
@@ -564,20 +539,15 @@ pub fn convert_kv_block(block: &KvBlock, seed: u64) -> StoredBlock {
     }
 }
 
-/// The residency tiers the index tracks: the device, and the host cache the
-/// engine restores from without recompute. Disk and external copies are not
-/// indexed; a hit there costs an engine-side fetch the router cannot price.
+/// Disk and external copies are not indexed; a hit there costs an engine-side fetch the router
+/// cannot price.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexedTier {
-    /// Blocks in device memory.
     Device,
-    /// Blocks in the host cache.
     Host,
 }
 
-/// The tier an event names: its `tier` when set, else a block's
-/// `cache_level` (absent means the device). `None` when the index does not
-/// track that tier.
+/// Absent `cache_level` means the device; `None` when the index does not track that tier.
 #[inline]
 pub fn indexed_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<IndexedTier> {
     let tier = match tier.and_then(|tier| KvCacheTier::try_from(tier).ok()) {
@@ -596,17 +566,15 @@ pub fn indexed_tier(tier: Option<i32>, cache_level: Option<i32>) -> Option<Index
     }
 }
 
-/// The tier a store's blocks are on, when the index tracks it: the store's
-/// `tier`, else its first block's `cache_level`.
+/// The tier a store's blocks are on, when the index tracks it: the store's `tier`, else its first
+/// block's `cache_level`.
 #[inline]
 pub fn stored_tier(stored: &KvBlocksStored) -> Option<IndexedTier> {
     let first_level = stored.blocks.first().and_then(|block| block.cache_level);
     indexed_tier(stored.tier, first_level)
 }
 
-/// The width a store names for its blocks, in tokens: its first block's,
-/// since an engine writes one width per store. A width of zero or less is
-/// unknown, and names none.
+/// A width of zero or less is unknown, and names none.
 #[inline]
 pub fn store_width(stored: &KvBlocksStored) -> Option<u32> {
     stored
@@ -616,35 +584,28 @@ pub fn store_width(stored: &KvBlocksStored) -> Option<u32> {
         .filter(|&width| width > 0)
 }
 
-/// Cache-group kinds whose blocks hold the main attention KV, which the prefix index is built
-/// from; every other kind goes to the worker's group view, where the sliding-window and state
-/// kinds bound a hit the way the engine does ([`WorkerGroups::cap`]).
 const MAIN_ATTENTION_KINDS: [&str; 3] = ["full_attention", "mla_attention", "sink_full_attention"];
 
-/// A store or removal a residency agent (`kvcr`) owns: skipped by
-/// [`GroupsShown::admit`], counted where its verdict is read, and read by
-/// neither batch pre-scan.
+/// `kvcr` is a residency agent; its events are skipped.
 #[inline]
 fn foreign_owner(ownership: Option<&str>) -> bool {
     ownership.is_some_and(|owner| owner.eq_ignore_ascii_case("kvcr"))
 }
 
-/// An event about blocks on a remote tier: skipped like a foreign owner's.
 #[inline]
 fn remote(locality: Option<i32>) -> bool {
     locality.is_some_and(|locality| locality == KvCacheLocality::Remote as i32)
 }
 
-/// Whether [`GroupsShown::admit`] skips a store before it reads the
-/// store's group: the batch pre-scans skip it too, so a foreign store shows
-/// neither a main group nor a window group.
+/// [`GroupsShown::admit`] and the batch pre-scans skip it, so a foreign store shows neither a main
+/// group nor a window group.
 #[inline]
 fn foreign(stored: &KvBlocksStored) -> bool {
     foreign_owner(stored.ownership.as_deref()) || remote(stored.locality)
 }
 
-/// Whether every block of a store carries its tokens: a main-lane store
-/// does, a group lane's store (hashes only) does not.
+/// Whether every block of a store carries its tokens: a main-lane store does, a group lane's store
+/// (hashes only) does not.
 #[inline]
 pub fn tokenful(stored: &KvBlocksStored) -> bool {
     !stored.blocks.is_empty()
@@ -654,14 +615,10 @@ pub fn tokenful(stored: &KvBlocksStored) -> bool {
             .all(|block| !block.token_ids.is_empty())
 }
 
-/// Cache-group kinds that keep a sliding window of the sequence.
 const WINDOW_KINDS: [&str; 2] = ["sliding_window", "sliding_window_mla"];
 
-/// The cache-group kind that keeps a recurrent state per block.
 const STATE_KIND: &str = "mamba";
 
-/// What a store's group kind means to the reuse rule; `None` when the store
-/// names no kind. A sliding-window group's window comes with its kind.
 fn group_kind(kind: Option<&str>, window: Option<u32>) -> Option<GroupKind> {
     let kind = kind?;
     Some(if MAIN_ATTENTION_KINDS.contains(&kind) {
@@ -680,114 +637,60 @@ fn group_kind(kind: Option<&str>, window: Option<u32>) -> Option<GroupKind> {
 /// Where a cache event goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
-    /// An event for the main index.
     Main,
-    /// A tokenful store that feeds the main index until a main group shows.
     MainSignal,
-    /// An event for the named group in the worker's view.
     Group(u32),
-    /// A removal for both the main index and the named group in the view.
     MainAndGroup(u32),
-    /// An event owned by a residency agent.
     ForeignOwner,
-    /// An event about blocks on a remote tier.
     Remote,
-    /// A store of a group kind that supplies no group index.
     GroupNameless,
 }
 
-/// Where the index applies an event, under the view's group mask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
-    /// The prefix index's: a main-attention store, a plain worker's event,
-    /// or the main signal of a worker without a main group.
     Main,
-    /// The worker's view's, under the groups' mask.
     Group(u16),
-    /// A removal of a group that is the worker's main signal and that the view knows too (a
-    /// hashes-only store of it came before any main group): both hold its blocks, both let go.
     MainAndGroup(u16),
-    /// Counted, not applied.
     Skip,
 }
 
-/// The mask bit of a group index; a group past the view's last bit is
-/// counted as unplaced there.
 fn group_mask(group: u32) -> u16 {
     1u16.checked_shl(group).unwrap_or(0)
 }
 
-/// The most physical copies of one block counted per tier: an engine's full report mode
-/// re-announces whole hit chains without removals, so the cap bounds the extra removals needed
-/// before the block leaves the index.
+/// An engine's full report mode re-announces whole hit chains without removals, so the cap bounds
+/// the extra removals needed before the block leaves the index.
 const COPIES_CAP: u8 = 8;
 
-/// What the index did not take at face value, by reason; logged
-/// when the worker's subscription ends.
+/// What the index did not take at face value, by reason; logged when the worker's subscription
+/// ends.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerIndexCounters {
-    /// Stores and removals on tiers the index does not track.
     untracked_tier: u64,
-    /// Stores of cache groups other than main attention, placed in the worker's group view
-    /// beside the index.
     pub group_stores: u64,
-    /// Group blocks placed in the view, including ones that waited for their main block.
     pub group_blocks: u64,
-    /// Group blocks whose main block was missing when the store came.
     pub group_unplaced: u64,
-    /// Removals from the worker's group view.
     pub group_removals: u64,
-    /// Stores of a kind other than main attention that name no group.
     pub group_nameless: u64,
-    /// Group blocks the view's wait refused, and main blocks it could not
-    /// name under a parent it did not know (the view's own counts, copied).
     group_dropped: u64,
-    /// Main blocks the view could not name under an unknown parent.
     pub group_unnamed: u64,
-    /// Views whose rule went off: made after the worker's main blocks were indexed (off until
-    /// its next clear or a restart that completes the view), or restarted over the blocks of more
-    /// than one main-signal group or of one the rule cannot read (off until its next clear).
     pub group_view_late: u64,
-    /// Main stores with a block that carried no tokens: nothing to index under.
     tokenless_stores: u64,
-    /// Tokenful stores of a group other than main attention on a worker that has shown no main
-    /// group: its main signal, taken by the prefix index.
     window_only_stores: u64,
-    /// Kind-less removals of such a group: they leave the prefix index.
     window_only_removals: u64,
-    /// Blocks the prefix index let go when such a worker showed a main
-    /// group: the main group's stores rebuild it.
     pub main_signal_dropped: u64,
-    /// Events for blocks not local to the worker.
     remote: u64,
-    /// Events owned by a residency agent rather than the engine.
     foreign_owner: u64,
-    /// Removals on a tier that held no counted copy of the block.
     unknown_copy: u64,
-    /// Stores of a block already indexed on that tier (a second physical copy).
     duplicate_copies: u64,
-    /// Copy counts that hit [`COPIES_CAP`].
     capped_copies: u64,
-    /// Stores whose parent the index did not hold, placed as a new chain from the root instead.
-    /// Every one duplicates content the chain may already hold further down, so a rising count is
-    /// where fragmentation of the chain index is looked for first.
     pub parentless_stores: u64,
-    /// Blocks placed in chains started over without their parent.
     pub parentless_blocks: u64,
-    /// Stores the index declined because a run's child table or hash array would outgrow an arena
-    /// chunk or the arena or the run slab is at its end. Per worker; `smg_kv_index_cap_refusals`
-    /// counts them over the index.
     pub cap_refused_stores: u64,
-    /// Blocks left out of a store that reached an arena cap, not counting the leading blocks it
-    /// placed.
     pub cap_refused_blocks: u64,
-    /// Stores of blocks narrower than the worker's block of record: a hybrid engine's prefix
-    /// entries at its hash granularity, or an engine's last short page. Not indexed: a request is
-    /// chunked at the block of record and never matches one, and their parents are intermediate
-    /// hashes the engine does not publish, so they would read as parent-less stores and seed root
-    /// chains that only collide.
+    /// Not indexed: a request is chunked at the block of record and never matches one, and their
+    /// parents are never published.
     pub sub_block_stores: u64,
-    /// Blocks left out because the store was narrower than the block of record.
     pub sub_block_blocks: u64,
 }
 
@@ -814,9 +717,6 @@ impl WorkerIndexCounters {
     }
 }
 
-/// Physical copies of one block per tier, all of the worker's ranks pooled:
-/// the worker URL is the routing target and its copies are interchangeable
-/// for a prefix hit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Copies {
     device: u8,
@@ -836,35 +736,33 @@ impl Copies {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OverflowGroups {
+    non_main: FxHashSet<u32>,
+    main_signal: FxHashSet<u32>,
+}
+
+#[inline]
+fn shown_bit(group: u32) -> u64 {
+    1u64.checked_shl(group).unwrap_or(0)
+}
+
 /// What a worker's stream has shown about its cache groups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GroupsShown {
-    /// The cache groups other than main attention the worker has shown, by index, independent of
-    /// the view and its bit limit: a kind-less event of one (a removal never names its kind) is
-    /// the group's, never the main group's.
-    non_main_groups: Vec<u32>,
-    /// Whether the worker has shown a main-attention group: a store with a main-attention kind,
-    /// or one naming no kind and no group (an engine with one group names nothing). Until it has,
-    /// a store of another group that carries tokens is the worker's main signal, the shape the
-    /// relay gives a rank whose attention is all sliding window (a group lane's store carries no
-    /// tokens): the prefix index takes it as a plain worker's. Learned per batch ahead of its
-    /// events and kept across clears, like the groups, so a snapshot replay reads as the stream
-    /// did.
+    /// A removal never names its kind, so a kind-less event of a group here is the group's, never
+    /// the main group's.
+    non_main_groups: u64,
+    /// Kept across clears, like the groups, so a snapshot replay reads as the stream did.
     main_shown: bool,
-    /// The groups whose tokenful stores are the worker's main signal: a kind-less removal of one
-    /// leaves the prefix index (and the view, when a hashes-only store of the group gave the
-    /// worker a view before any main group). Drained into the view's groups when a main group
-    /// shows ([`Self::main_group_shown`]).
-    main_signal_groups: Vec<u32>,
+    main_signal_groups: u64,
+    main_signal_first: u32,
+    overflow: Option<Box<OverflowGroups>>,
 }
 
 impl GroupsShown {
-    /// Where an event with these attributes goes. A store names its group's kind; later events
-    /// for that group may omit it, so the groups learned from the stream decide for them, and an
-    /// unlearned group without a kind is the main group (an engine with one group names nothing).
-    /// A store of a group other than main attention that carries tokens, on a worker that has
-    /// shown no main group, is the worker's main signal for the index, and its group's kind-less
-    /// removals follow it there.
+    /// Later events for a group may omit its kind; an unlearned group without a kind is the main
+    /// group, since an engine with one group names nothing.
     #[inline]
     pub fn admit(
         &mut self,
@@ -884,7 +782,7 @@ impl GroupsShown {
             (Some(kind), group) if MAIN_ATTENTION_KINDS.contains(&kind) => {
                 self.main_shown = true;
                 if let Some(group) = group {
-                    self.non_main_groups.retain(|&known| known != group);
+                    self.unshow_group(group);
                 }
                 Admission::Main
             }
@@ -907,24 +805,71 @@ impl GroupsShown {
     }
 
     fn knows_group(&self, group: u32) -> bool {
-        self.non_main_groups.contains(&group)
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups & bit != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .is_some_and(|ov| ov.non_main.contains(&group))
+        }
     }
 
-    /// A store named `group` with a kind other than main attention.
     fn show_group(&mut self, group: u32) {
-        if !self.non_main_groups.contains(&group) {
-            self.non_main_groups.push(group);
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups |= bit;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .non_main
+                .insert(group);
+        }
+    }
+
+    fn unshow_group(&mut self, group: u32) {
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.non_main_groups &= !bit;
+        } else if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.non_main.remove(&group);
+            if ov.non_main.is_empty() && ov.main_signal.is_empty() {
+                self.overflow = None;
+            }
         }
     }
 
     fn is_main_signal(&self, group: u32) -> bool {
-        self.main_signal_groups.contains(&group)
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.main_signal_groups & bit != 0
+        } else {
+            self.overflow
+                .as_deref()
+                .is_some_and(|ov| ov.main_signal.contains(&group))
+        }
     }
 
-    /// A tokenful store of `group` on a worker that has shown no main group.
+    fn has_main_signal(&self) -> bool {
+        self.main_signal_groups != 0
+            || self
+                .overflow
+                .as_deref()
+                .is_some_and(|ov| !ov.main_signal.is_empty())
+    }
+
     fn main_signal(&mut self, group: u32) {
-        if !self.main_signal_groups.contains(&group) {
-            self.main_signal_groups.push(group);
+        if !self.has_main_signal() {
+            self.main_signal_first = group;
+        }
+        let bit = shown_bit(group);
+        if bit != 0 {
+            self.main_signal_groups |= bit;
+        } else {
+            self.overflow
+                .get_or_insert_with(Default::default)
+                .main_signal
+                .insert(group);
         }
     }
 
@@ -941,31 +886,33 @@ impl GroupsShown {
         }
     }
 
-    /// A main group shows. The first on a worker whose main signal was a window group restarts
-    /// it: `true`, and the index lets the signal's blocks go, the main group's stores rebuild it,
-    /// and the signal's groups are groups of another kind from here.
-    fn main_group_shown(&mut self) -> bool {
+    /// First signal group and count when this first main group restarts a window-only worker.
+    fn main_group_shown(&mut self) -> Option<(u32, usize)> {
         if self.main_shown {
-            return false;
+            return None;
         }
         self.main_shown = true;
-        if self.main_signal_groups.is_empty() {
-            return false;
+        let overflow_count = self
+            .overflow
+            .as_deref()
+            .map_or(0, |ov| ov.main_signal.len());
+        let count = self.main_signal_groups.count_ones() as usize + overflow_count;
+        if count == 0 {
+            return None;
         }
-        for group in std::mem::take(&mut self.main_signal_groups) {
-            self.show_group(group);
+        self.non_main_groups |= std::mem::take(&mut self.main_signal_groups);
+        if let Some(ov) = self.overflow.as_deref_mut() {
+            ov.non_main.extend(ov.main_signal.drain());
         }
-        true
+        Some((std::mem::take(&mut self.main_signal_first), count))
     }
 
-    /// Read the groups a batch shows before applying any event. On restart,
-    /// return the first group and group count of the old main signal. The
-    /// flag says whether the worker needs a group view.
+    /// On restart, returns the first group and group count of the old main signal; the flag says
+    /// whether the worker needs a group view.
     #[inline]
     pub fn show_batch(&mut self, events: &[KvCacheEvent]) -> (Option<(u32, usize)>, bool) {
         // The main group first, so a window group's store ahead of it in the batch reads as a
-        // group's, not as the worker's main signal. A store the index skips (a residency agent's,
-        // a remote tier's) shows no group here either.
+        // group's, not as the worker's main signal.
         let mut restarted = None;
         let mut hybrid = false;
         for event in events {
@@ -979,12 +926,8 @@ impl GroupsShown {
                     (None, Some(_)) => false,
                 };
                 if main && !self.main_shown {
-                    let signal_groups = &self.main_signal_groups;
-                    let signal = signal_groups
-                        .first()
-                        .map(|&group| (group, signal_groups.len()));
-                    if self.main_group_shown() {
-                        restarted = signal;
+                    if let Some(signal) = self.main_group_shown() {
+                        restarted = Some(signal);
                         hybrid = true;
                     }
                 }
@@ -1014,57 +957,31 @@ impl GroupsShown {
     }
 }
 
-/// A worker's share of the index: its reverse map plus the physical copies of each block per
-/// tier, once the worker reports more than one copy or a tier other than the device.
-///
-/// The engines do not deduplicate physical blocks: one recomputes the last block of an exact
-/// resend into a second copy with the same hash and emits a removal per copy, and another's host
-/// cache keeps a host copy next to the device one. The relay forwards every store and removal, so
-/// this state counts copies and lets a removal evict the block only when none remains.
-///
-/// Counting is sparse. A block gets an entry in `copies` only on a host store or on a second
-/// store of an indexed hash; an indexed block without an entry is a single device copy. A worker
-/// that never duplicates and never offloads pays one lookup per stored block and no memory.
-///
-/// Where the index declines a store at a size cap, the copy the store announced for each block it
-/// left out is forgotten, on the host tier too, unless the worker holds the block from an earlier
-/// store. A later device store of a forgotten block counts its device copy alone, and the removal
-/// of that copy evicts the block while the engine may still hold the host one: the index then
-/// names the worker for fewer blocks than it holds, never for one it does not hold.
+/// The engines do not deduplicate physical blocks, so copies are counted per tier and a removal
+/// evicts a block only when none remains; an indexed block without a `copies` entry is a single
+/// device copy.
 #[derive(Default)]
 pub struct WorkerIndexState<H: HeldBlocks> {
-    /// The indexer's caller-owned reverse map for this worker.
     pub blocks: H,
-    /// Copies per tier of blocks with a host copy or more than one copy.
     copies: HashMap<SequenceHash, Copies>,
-    /// The worker's cache groups other than main attention, in the index's registry: created at
-    /// the worker's first batch carrying a store of one.
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
-    /// Tokens per block of the widest block the worker's stores carried so
-    /// far, 0 until a store names a width: the worker's block of record.
+    /// 0 until a store names a width.
     block_of_record: i32,
-    /// The block of record a clear dropped, until the worker's first store after it names a
-    /// width: a narrower one is logged, since the model-level size that chunks requests keeps
-    /// the old width.
+    /// A narrower width after a clear is logged, since the model-level size that chunks requests
+    /// keeps the old width.
     record_before_clear: i32,
-    /// What happened to the worker's events as the index applied them.
     pub counters: WorkerIndexCounters,
-    /// Reusable per-event scratch buffers (capped at [`SCRATCH_CAP`] elements)
-    /// so steady-state batches avoid per-event heap allocations.
     scratch_stored: Vec<StoredBlock>,
+    scratch_indexed: Vec<bool>,
     scratch_removed: Vec<SequenceHash>,
 }
 
-/// Maximum capacity retained in per-worker event scratch buffers after a large
-/// snapshot chunk, keeping per-worker idle RSS bounded.
 const SCRATCH_CAP: usize = 1024;
 
 impl<H: HeldBlocks> WorkerIndexState<H> {
-    /// The index dropped every block of the worker: at a clear of its stream
-    /// ([`apply_cleared`]), or by itself, where an index empties a worker's blocks in its own
-    /// turn and says so here before the worker's next event. The worker's group view is emptied,
-    /// and its copies and its block of record are forgotten, as a clear leaves them.
+    /// Resets the worker's copies, group view and block of record after the index dropped all its
+    /// blocks, at a clear of its stream or on its own.
     pub fn index_emptied(&mut self) {
         if let Some(view) = &self.groups {
             view.clear();
@@ -1074,10 +991,8 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         self.block_of_record = 0;
     }
 
-    /// [`Self::index_emptied`], for an index that may hold another group view for the worker
-    /// since it emptied the worker's blocks. A state that holds a view takes the index's view of
-    /// `worker_id`: the rules write that one from here on. A state that holds none takes none: it
-    /// asks the index for one where the rules first need it.
+    /// Runs [`Self::index_emptied`] and takes the worker's group view anew from `indexer`, which
+    /// may hold a new one since it emptied the worker's blocks.
     pub fn index_emptied_in<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) {
         self.index_emptied();
         if self.groups.is_some() {
@@ -1085,19 +1000,9 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         }
     }
 
-    /// Run `apply` with `lent` as the worker's reverse map, for a caller that keeps that map
-    /// elsewhere between its calls.
-    ///
-    /// For the call the state holds the lent map in `blocks`, and `lent` holds the state's own
-    /// map, its value at rest. At the call's end the two are exchanged again, behind an `apply`
-    /// that unwinds too: the lender gets what stands in `blocks` then. That is the lent map as
-    /// `apply` left it, or the map `apply` put in its place: an index's clear may leave a new,
-    /// empty one. What the state keeps beside the map stands as far as `apply` got.
-    ///
-    /// Returns `apply`'s answer and the number of blocks `blocks` held at the call's end.
+    /// At the call's end the lender gets what stands in `blocks`, which may be a new, empty map an
+    /// index's clear left; returns `apply`'s answer and the block count then.
     pub fn holding<R>(&mut self, lent: &mut H, apply: impl FnOnce(&mut Self) -> R) -> (R, usize) {
-        /// The state with a lent map in it. Dropped, it exchanges the state's map and the
-        /// lender's again, behind an `apply` that unwound too.
         struct Held<'a, H: HeldBlocks> {
             state: &'a mut WorkerIndexState<H>,
             lent: &'a mut H,
@@ -1116,15 +1021,14 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         (answer, blocks)
     }
 
-    /// The worker's block of record: tokens per block of the widest block its stores carried
-    /// since its last clear, and none until a store names a width.
+    /// The worker's block of record: tokens per block of the widest block its stores carried since
+    /// its last clear, and none until a store names a width.
     pub fn block_of_record(&self) -> Option<u32> {
         u32::try_from(self.block_of_record)
             .ok()
             .filter(|&width| width > 0)
     }
 
-    /// Count the verdict and place any group under its view mask.
     fn admit(
         &mut self,
         kind: Option<&str>,
@@ -1159,18 +1063,10 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         }
     }
 
-    /// The worker's group view, created in the index's registry on the first call.
     fn view<I: BlockIndex<Held = H>>(&mut self, indexer: &I, worker_id: u32) -> Arc<WorkerGroups> {
         Arc::clone(self.groups.get_or_insert_with(|| indexer.groups(worker_id)))
     }
 
-    /// Whether a store names blocks narrower than the worker's block of record, the widest block
-    /// its stores carried so far; a wider store raises the record first. Hybrid engines publish,
-    /// beside the blocks of their cache group, prefix entries at their hash granularity (a
-    /// fraction of the block) under parents they never publish; the index can neither match them
-    /// (requests are chunked at the block of record) nor hang them on the chain, so they are
-    /// counted and left out. The engines write one width per store, so the first block's width is
-    /// the store's; a width of zero is unknown and neither raises nor trips the record.
     fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock]) -> bool {
         let Some(width) = blocks
             .first()
@@ -1202,18 +1098,32 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         false
     }
 
-    /// Count a store on `tier`, before the indexer applies it. A second copy of an indexed block,
-    /// or any host copy, opens the block's entry; the implicit single device copy is credited
-    /// when it does.
-    fn note_stored(&mut self, blocks: &[StoredBlock], tier: IndexedTier) {
-        for block in blocks {
-            let indexed = self.blocks.contains_key(block.seq_hash);
-            // With no entry open, a device copy of a block the index lacks opens none: the
-            // look-up is skipped, as a removal skips it.
-            if tier == IndexedTier::Device && !indexed && self.copies.is_empty() {
+    fn note_held_copies(&mut self, hashes: impl Iterator<Item = SequenceHash>, tier: IndexedTier) {
+        if self.blocks.len() == 0 {
+            return;
+        }
+        for seq_hash in hashes {
+            if self.blocks.contains_key(seq_hash) {
+                self.note_stored(std::iter::once(seq_hash), &[true], 0, tier);
+            }
+        }
+    }
+
+    fn note_stored(
+        &mut self,
+        hashes: impl Iterator<Item = SequenceHash>,
+        was_indexed: &[bool],
+        placed: usize,
+        tier: IndexedTier,
+    ) {
+        if tier == IndexedTier::Device && self.copies.is_empty() && !was_indexed.contains(&true) {
+            return;
+        }
+        for (idx, (seq_hash, &indexed)) in hashes.zip(was_indexed).enumerate() {
+            if idx >= placed && !indexed {
                 continue;
             }
-            let entry = match self.copies.entry(block.seq_hash) {
+            let entry = match self.copies.entry(seq_hash) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(vacant) => match tier {
                     IndexedTier::Device if !indexed => continue,
@@ -1235,28 +1145,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         }
     }
 
-    /// Take back the copy [`Self::note_stored`] counted on `tier` for each block the index left
-    /// out of a store, the ones past the `placed` it took: such a block stands in no index and
-    /// counts no copy, and an entry with no copy left goes. One copy goes a listing, also where
-    /// the count stood at its cap and took none. A block the worker holds from an earlier store
-    /// keeps the copy the store announces.
-    fn note_declined(&mut self, blocks: &[StoredBlock], placed: usize, tier: IndexedTier) {
-        for block in blocks.iter().skip(placed) {
-            if self.blocks.contains_key(block.seq_hash) {
-                continue;
-            }
-            if let Entry::Occupied(mut entry) = self.copies.entry(block.seq_hash) {
-                let count = entry.get_mut().on(tier);
-                *count = count.saturating_sub(1);
-                if entry.get().none() {
-                    entry.remove();
-                }
-            }
-        }
-    }
-
-    /// Drop one copy of a block on `tier`; `true` when no counted copy
-    /// remains and the block should leave the index.
+    /// `true` when no counted copy remains and the block should leave the index.
     fn release(&mut self, seq_hash: SequenceHash, tier: IndexedTier) -> bool {
         match self.copies.entry(seq_hash) {
             Entry::Occupied(mut entry) => {

@@ -1,24 +1,12 @@
-//! The push handoff of an encode-prefill-decode request: the plan the encode
-//! stage makes for it, the encode call that runs it at dispatch (the encoder's
-//! copy of the built prompt, its completion applied to the prefill request),
-//! the consumer's destination, and the release of pushed transfers the
-//! prefill side never took.
-//!
-//! An encode worker under this handoff answers first, with the prompt's
-//! expanded identity and one transfer handle per media hash; the prefill side
-//! consumes a pixel-less prompt that names them. A push connector reserves
-//! buffers on the consumer replica for gateway-minted transfer ids, which the
-//! gateway cancels when the prefill/decode dispatch never takes them
-//! ([`PushCleanup`]). The wire: the engine's generate call with its
-//! encoder-cache fields, the consumer's `ec_zmq_addrs` label by DP rank, and
-//! the consumer's JSON control protocol over ZMQ REQ sockets.
+//! Push handoff of an encode-prefill-decode request: the encoder answers first with the expanded
+//! prompt and one transfer handle per media hash, then prefill consumes them.
 
 use std::sync::Arc;
 
 use axum::response::Response;
 use serde_json::json;
 use smg_grpc_client::vllm_proto as vllm;
-use smg_worker::identity::basic::Worker;
+use smg_worker::{health::liveness, identity::basic::Worker};
 use uuid::Uuid;
 
 use crate::routers::{
@@ -34,33 +22,18 @@ use crate::routers::{
 
 mod images;
 
-/// The push handoff planned for one prompt: the encoder that takes the built
-/// prompt first, the consumer destination its transfers go to (`None` for a
-/// pull connector, whose handles come back from the encoder), and the fan-out
-/// of an image-only prompt whose images spread over several encoders.
 pub(crate) struct PushEncodePlan {
     pub(crate) encoder: Arc<dyn Worker>,
     pub(crate) destination: Option<String>,
     pub(crate) fanout: Option<ImageFanout>,
 }
 
-/// An image-only prompt's fan-out: the anchor token its images sit behind and
-/// the encoder each image goes to; the groups split and merge on the anchor
-/// (see `images`).
 pub(crate) struct ImageFanout {
     pub(crate) anchor: u32,
     pub(crate) assignments: Vec<EncodeWorkerAssignment>,
 }
 
 impl PushEncodePlan {
-    /// Encode the built prompt, then rewrite it for the prefill side from the
-    /// completion: the identity replaces the media, the handles name the
-    /// transfers. Under a fan-out each image group goes to its encoder and the
-    /// groups' prompts merge back on the anchor; a processor that edits tokens
-    /// outside the anchors declines the merge, and the whole prompt goes to the
-    /// one encoder instead. The returned guards own the pushed reservations
-    /// until the prefill/decode dispatch takes them. The first encoder
-    /// called makes `count`.
     pub(crate) async fn encode(
         self,
         request: &mut ProtoGenerateRequest,
@@ -71,9 +44,7 @@ impl PushEncodePlan {
             .as_ref()
             .and_then(|fanout| images::split(request, &fanout.assignments, fanout.anchor))
         else {
-            let cleanup = self
-                .encode_on(self.encoder.as_ref(), request, count)
-                .await?;
+            let cleanup = self.encode_on(&self.encoder, request, count).await?;
             return Ok(vec![cleanup]);
         };
         // One leg per group, and one for the whole prompt below.
@@ -81,7 +52,7 @@ impl PushEncodePlan {
         let calls = groups
             .iter_mut()
             .zip(legs.by_ref())
-            .map(|(group, count)| self.encode_on(group.worker.as_ref(), &mut group.request, count));
+            .map(|(group, count)| self.encode_on(&group.worker, &mut group.request, count));
         let cleanups = futures::future::try_join_all(calls).await?;
         if let Some(merged) = images::merge(
             request,
@@ -96,17 +67,13 @@ impl PushEncodePlan {
         tracing::debug!("Encoder prompt updates require single-worker encoding");
         drop(cleanups);
         let count = legs.next().unwrap_or_default();
-        let cleanup = self
-            .encode_on(self.encoder.as_ref(), request, count)
-            .await?;
+        let cleanup = self.encode_on(&self.encoder, request, count).await?;
         Ok(vec![cleanup])
     }
 
-    /// Encode `request` (the built prompt, or one image group's share of it)
-    /// on `worker` and apply the completion to it. The call makes `count`.
     async fn encode_on(
         &self,
-        worker: &dyn Worker,
+        worker: &Arc<dyn Worker>,
         request: &mut ProtoGenerateRequest,
         count: CountAtSend,
     ) -> Result<PushCleanup, Response> {
@@ -116,9 +83,10 @@ impl PushEncodePlan {
                 "Expected a vLLM request",
             ));
         };
-        let (encoder, mut params) = encoder_request(original, worker, self.destination.as_deref());
+        let (encoder, mut params) =
+            encoder_request(original, worker.as_ref(), self.destination.as_deref());
         let cleanup = PushCleanup::new(&params);
-        let backend = get_backend_client(worker)
+        let backend = get_backend_client(worker.as_ref())
             .await
             .map_err(|e| error::service_unavailable("ec_encoder_connection", e.to_string()))?
             .ok_or_else(|| {
@@ -154,6 +122,7 @@ impl PushEncodePlan {
                 .unwrap_or("");
             apply_completion(request, complete, &mut params, connector)?;
             stream.mark_completed();
+            liveness::on_decoded_contact(worker);
             return Ok(cleanup);
         }
         Err(error::bad_gateway(
@@ -163,9 +132,7 @@ impl PushEncodePlan {
     }
 }
 
-/// The answer for an encode call the encoder did not start. The status of a
-/// dial that failed names the encoder's address, for the line here; the
-/// client's answer is the same failure without it.
+/// A failed dial's status names the encoder's address for the log; the client's answer omits it.
 fn encode_start_failure(status: &tonic::Status) -> Response {
     tracing::warn!(error = %status, "The encoder did not start the encode call");
     status.to_http_error("ec_encode_failed", status.client_message().to_string())
@@ -211,14 +178,7 @@ fn consumer_address(addrs: &[String], rank: Option<usize>) -> Option<&str> {
     managed.next().is_none().then_some(addr.as_str())
 }
 
-/// The encoder's copy of the built prompt: its own request id, no stream, no
-/// KV transfer, the encoder's DP rank, one token of sampling, and the transfer
-/// params (a push destination reserves one gateway-minted transfer id per
-/// media item; a pull connector gets an empty object and returns its handles).
-/// The prompt's ids and media move into the copy: the encoder's answer
-/// replaces them on `original` (see [`apply_completion`]) and a failed encode
-/// drops the request. The sampling and KV transfer params the copy replaces
-/// stay on `original`, uncopied.
+/// Moves the prompt's ids and media out of `original`: after a failed encode it has none.
 fn encoder_request(
     original: &mut vllm::GenerateRequest,
     worker: &dyn Worker,
@@ -279,7 +239,6 @@ fn encoder_request(
     (encoder, params)
 }
 
-/// Validate the completion atomically before replacing the request's pixels or refs.
 pub(crate) fn apply_completion(
     request: &mut ProtoGenerateRequest,
     complete: vllm::GenerateComplete,
@@ -369,7 +328,6 @@ pub(crate) fn apply_completion(
     Ok(())
 }
 
-/// Own unconsumed PUSH ids until a validated handoff can reach prefill.
 pub(crate) struct PushCleanup(Option<(String, Vec<String>)>);
 
 impl PushCleanup {
@@ -378,7 +336,6 @@ impl PushCleanup {
         self.0 = None;
     }
 
-    /// PULL has no destination reservation to release.
     pub(crate) fn new(params: &serde_json::Value) -> Self {
         Self(params["consumer_zmq"].as_str().map(|addr| {
             (
@@ -395,7 +352,6 @@ impl PushCleanup {
 }
 
 impl Drop for PushCleanup {
-    /// Cancellation and malformed completions both release every TP shard.
     #[expect(
         clippy::disallowed_methods,
         reason = "Bounded best-effort EC cleanup must outlive a cancelled request, like abort-on-drop."
@@ -425,8 +381,6 @@ async fn release_push(addr: &str, ids: &[String]) -> anyhow::Result<()> {
     let (host, _) = addr
         .rsplit_once(':')
         .ok_or_else(|| anyhow::anyhow!("Invalid EC address"))?;
-    // Independent shards progress even when one is unreachable. Each shard
-    // reuses its REQ connection, replacing it after a failed exchange.
     let failures = futures::future::join_all(ports.iter().map(|port| async move {
         let Some(port) = port.as_u64().filter(|port| (1..=65535).contains(port)) else {
             return vec![format!("Invalid EC peer port: {port}")];

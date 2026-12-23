@@ -51,12 +51,9 @@ const REPORT_FILE: &str = "bellwether_render_parity.txt";
 /// In nonverbose mode, limit unlisted differences per model and lines per failure after its header.
 const SHOWN: usize = 20;
 const KINDS: [&str; 1] = ["render"];
-/// Bellwether includes this hand-written set for every model, even when sampling benchmarks.
 const HAND_WRITTEN_SET: &str = "common";
 const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/v1";
 
-/// Give the cause and tracking reference for each known difference. See [`Listed`] for key
-/// formats and [`Report::healed`] and [`Report::gone`] for when to remove an entry.
 const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
     (
         "deepseek-v3.1/render/bfcl-*",
@@ -116,12 +113,26 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          of smg-project/smg#4280)",
     ),
     (
+        "deepseek-v3.2-exp/render/tools-history-results-reordered",
+        "the vendor `encoding_dsv32.py` reference renders tool messages in request order without \
+         call IDs; the gateway aligns consecutive tool results to the preceding assistant turn's \
+         `tool_calls` order by `tool_call_id` so out-of-order results pair with the right calls \
+         (smg-project/smg#13104)",
+    ),
+    (
         "deepseek-v3.2/render/continue-final-message",
         "the checkpoint's own prompt encoder, which the gateway ports (smg-project/smg#1373), \
          reads no `continue_final_message`: the vendor-code reference renders the final \
          assistant message closed (the thought's closer, the response, the end of the \
          message), while the gateway appends the prefill after the generation prompt as the \
          serving engine's prefill path does; the same class as kimi-k3's entry",
+    ),
+    (
+        "deepseek-v3.2/render/tools-history-results-reordered",
+        "the vendor `encoding_dsv32.py` reference renders tool messages in request order without \
+         call IDs; the gateway aligns consecutive tool results to the preceding assistant turn's \
+         `tool_calls` order by `tool_call_id` so out-of-order results pair with the right calls \
+         (smg-project/smg#13104)",
     ),
     (
         "deepseek-v4-flash/render/continue-final-message",
@@ -488,8 +499,6 @@ const KNOWN_DIFFERENCES: &[(&str, &str)] = &[
          as nothing in the reference (smg-project/smg#13180)",
     ),
 ];
-/// List tokenizer load failures with their cause and tracking reference. An unlisted failure
-/// or a listed model whose tokenizer loads fails the run.
 const KNOWN_UNLOADED: &[(&str, &str)] = &[
     (
         "c4ai-command-a-03-2025",
@@ -625,7 +634,6 @@ const KNOWN_UNLOADED: &[(&str, &str)] = &[
     ),
 ];
 
-/// For display, prefer the exact ID, then the first covering entry in key order.
 fn known_reason<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> Option<&'a str> {
     known.get(id).copied().or_else(|| {
         known
@@ -635,9 +643,7 @@ fn known_reason<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> 
     })
 }
 
-/// A difference counts for its exact ID if listed, otherwise for the sole covering entry.
 /// If several entries overlap without an exact ID, the difference keeps none of them live.
-/// [`known_reason`] can pick a reason to display, but the case cannot tell which cause remains.
 fn counting_entry<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -> Option<&'a str> {
     if let Some((entry, _)) = known.get_key_value(id) {
         return Some(*entry);
@@ -650,11 +656,6 @@ fn counting_entry<'a>(known: &BTreeMap<&'a str, &'a str>, id: &str, set: &str) -
     covering.next().is_none().then_some(first)
 }
 
-/// Choose a key that matches the scope of one cause.
-/// - `<slug>/render/<name>` names one case.
-/// - A trailing `*` covers a model or family of sets by ID prefix.
-/// - A leading `*` covers a hand-written case across models, e.g. `*/render/no-generation-prompt`.
-/// - `<slug>/render/<set>.jsonl` covers a benchmark set whose IDs need not start with its name.
 #[derive(Clone, Copy)]
 enum Listed<'e> {
     Id(&'e str),
@@ -676,7 +677,6 @@ impl<'e> Listed<'e> {
         }
     }
 
-    /// Pass `set` as `<slug>/<kind>/<set>`, without the file extension.
     fn covers(self, id: &str, set: &str) -> bool {
         match self {
             Self::Id(entry) => id == entry,
@@ -687,14 +687,12 @@ impl<'e> Listed<'e> {
     }
 }
 
-/// `<slug>/manifest.toml` pins the model and revision for its fixtures.
 #[derive(Deserialize)]
 struct Manifest {
     model: String,
     revision: String,
 }
 
-/// One line of `<slug>/render/<set>.jsonl` per bellwether's `case.schema.json`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fixture {
@@ -716,7 +714,6 @@ struct Reference {
     provenance: Value,
 }
 
-/// Only the case count matters here in each `[<kind>.<set>]` table of `sets.toml`.
 #[derive(Deserialize)]
 struct SetTable {
     cases: usize,
@@ -732,7 +729,6 @@ struct Tally {
     cases: usize,
     differ: usize,
     listed: usize,
-    /// Model-specific entries flagged by `Report::healed` or `Report::gone`.
     stale: usize,
     witnessed: usize,
 }
@@ -780,7 +776,6 @@ impl Shown {
     }
 }
 
-/// Use `print!` so the test harness captures output unless run with `--nocapture`.
 struct Stdout;
 
 impl Write for Stdout {
@@ -842,18 +837,13 @@ impl Output<'_> {
 
 #[derive(Default)]
 struct Report {
-    /// Each model whose render sets were read.
     loaded_slugs: BTreeSet<String>,
-    /// `<slug>/render/<set>` of each set read.
     sets_read: BTreeSet<String>,
     set_of_difference: BTreeMap<String, String>,
-    /// The id of every case compared.
     seen: BTreeSet<String>,
     differences: BTreeMap<String, String>,
     witnessed: usize,
     unloaded: Vec<(String, String)>,
-    /// Each mismatch is (`<slug>/render/<set>`, count read, count listed).
-    /// `None` means a missing file or a missing `sets.toml` entry, respectively.
     mismatches: Vec<(String, Option<usize>, Option<usize>)>,
     /// Keep each model's first unlisted differences separate when merging reports.
     shown: Shown,
@@ -1003,7 +993,6 @@ impl Report {
         failures
     }
 
-    /// A set entry counts as seen even for an empty file. Other entries need a compared case.
     fn seen_listed(&self, listed: Listed<'_>) -> bool {
         match listed {
             Listed::Id(id) => self.seen.contains(id),
@@ -1017,8 +1006,6 @@ impl Report {
         }
     }
 
-    /// A seen entry heals when no difference counts for it under [`counting_entry`],
-    /// even if some cases it covers still differ.
     fn healed<'k>(&self, known: &BTreeMap<&'k str, &'k str>) -> Vec<&'k str> {
         let live: BTreeSet<&str> = self
             .differences
@@ -1032,7 +1019,6 @@ impl Report {
             .collect()
     }
 
-    /// An unseen entry is stale only if [`Self::holds`] puts it in scope for this run.
     fn gone<'k>(&self, known: &BTreeMap<&'k str, &'k str>) -> Vec<&'k str> {
         known
             .keys()
@@ -1044,11 +1030,6 @@ impl Report {
             .collect()
     }
 
-    /// Sampling (`bellwether unpack --sample-sets`) keeps one benchmark set in N by ID.
-    /// An unseen entry may belong to an omitted set. Check suffixes if any model loaded and
-    /// set entries if the file was read. Within the same model and kind, check a prefix if it
-    /// starts with a read set name or vice versa. Check an ID if its case name starts with a
-    /// read set name or if it looks hand-written and we read `common`.
     fn holds(&self, listed: Listed<'_>) -> bool {
         let entry = match listed {
             Listed::Suffix(_) => return !self.loaded_slugs.is_empty(),
@@ -1074,8 +1055,6 @@ impl Report {
     }
 }
 
-/// Treat a case name ending in `-<n>` as a benchmark case. Hand-written names lack this
-/// suffix, so a missing name can still be checked against [`HAND_WRITTEN_SET`].
 fn is_benchmark_case(name: &str) -> bool {
     name.rsplit_once('-')
         .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -1176,7 +1155,6 @@ fn capped(failure: &str, shown: usize, report: &Path) -> String {
     )
 }
 
-/// Write results in manifest order via [`in_order`] so parallel comparisons read like a serial run.
 fn compare(
     root: &Path,
     manifests: &[(String, Manifest)],
@@ -1330,9 +1308,6 @@ where
     })
 }
 
-/// Deliver results to `then` in manifest order as soon as each and its predecessors finish.
-/// An `each` error or worker panic signals the others to stop taking work. The scope waits
-/// for work in flight before returning an error or propagating a panic.
 fn in_order<T: Send>(
     manifests: &[(String, Manifest)],
     each: impl Fn(&str, &Manifest) -> Result<T, String> + Sync,
@@ -1455,7 +1430,6 @@ fn describe(got: &Rendered, want: &Reference) -> String {
     )
 }
 
-/// Allow up to 40 bytes before `at` and 60 after, then round outward to UTF-8 boundaries.
 fn window(text: &str, at: usize) -> &str {
     let mut start = at.saturating_sub(40);
     while !text.is_char_boundary(start) {
@@ -1487,8 +1461,6 @@ fn read_manifests(root: &Path) -> Result<Vec<(String, Manifest)>, String> {
     Ok(manifests)
 }
 
-/// Bellwether stores compressed benchmark sets in Git LFS. Check all fixture kinds for
-/// packed sets and unfetched pointers, even those outside [`KINDS`].
 fn packed_sets(root: &Path, manifests: &[(String, Manifest)]) -> Result<Vec<PathBuf>, String> {
     let mut packed = Vec::new();
     for (slug, _) in manifests {
@@ -1517,7 +1489,6 @@ fn starts_with_lfs_pointer(path: &Path) -> Result<bool, String> {
     Ok(start == LFS_POINTER)
 }
 
-/// Return (kind, `<kind>/<set>`, file) in `KINDS` order, sorted by filename within each kind.
 fn set_files(model_dir: &Path) -> Result<Vec<(&'static str, String, PathBuf)>, String> {
     let mut sets = Vec::new();
     for kind in KINDS {
@@ -1536,7 +1507,6 @@ fn set_files(model_dir: &Path) -> Result<Vec<(&'static str, String, PathBuf)>, S
     Ok(sets)
 }
 
-/// Use the same `<kind>/<set>` keys as [`set_files`]. A missing table file gives `None`.
 fn read_set_table(model_dir: &Path) -> Result<Option<BTreeMap<String, usize>>, String> {
     let path = model_dir.join("sets.toml");
     if !path.is_file() {
@@ -1557,7 +1527,6 @@ fn read_set_table(model_dir: &Path) -> Result<Option<BTreeMap<String, usize>>, S
     Ok(Some(listed))
 }
 
-/// Check both directions so a missing file or an unlisted set fails even at zero cases.
 fn set_mismatches(
     slug: &str,
     read: &BTreeMap<String, usize>,
@@ -1622,7 +1591,6 @@ fn load_tokenizer(slug: &str, manifest: &Manifest) -> Result<(Arc<dyn Tokenizer>
     Ok((tok, dir))
 }
 
-/// Use the first case's provenance for the set's transformers version, if recorded.
 fn recorded_with(provenance: &Value) -> String {
     provenance
         .get("transformers")
@@ -1711,9 +1679,6 @@ fn vocabularies() -> String {
 
 const HUB: &str = "https://huggingface.co";
 
-/// Trust existing files without a size check. A pinned commit makes a 404 final, so cache
-/// it as `<file>.absent` and return `Ok(None)` for that marker. Other failures and newly
-/// downloaded bodies shorter than `min_bytes` are errors.
 fn download(
     client: &reqwest::blocking::Client,
     hub: &str,
@@ -1814,7 +1779,6 @@ fn sets_toml(sets: &[(&str, usize)]) -> String {
     text
 }
 
-/// The reference text and IDs must match `MockTokenizer` for this request.
 fn render_line(id: &str, model: &str) -> String {
     format!(
         "{{\"id\":\"{id}\",\"kind\":\"render\",\"model\":\"{model}\",\
@@ -1903,8 +1867,6 @@ fn a_prefix_entry_heals_when_only_cases_listed_by_their_own_id_still_differ() {
     );
 }
 
-/// In these tests, `m/render/*` and `*/render/common-0` overlap on `m`'s differing `common-0`.
-/// Only `m_common_2` can keep the prefix live and only `n_common_0` can keep the suffix live.
 fn two_models(
     m_common_2: fn(&str, &str) -> String,
     n_common_0: fn(&str, &str) -> String,
@@ -2281,7 +2243,6 @@ fn a_set_entry_covers_the_set_whole_and_must_cover_a_difference() {
             "m/render/common.jsonl",
             &render_line("m/render/common-1", model),
         ),
-        // The set's ids carry the sample's numbers, not the set's name.
         (
             "m/render/glaive-v2-05.jsonl",
             &(differing_line("m/render/glaive-v2-8174-3", model)
@@ -2524,7 +2485,6 @@ fn a_failure_shows_its_first_lines_and_counts_the_rest() {
 
 #[test]
 fn the_fan_out_hands_the_items_over_in_their_order_however_they_finish() {
-    // Item 0 waits for item 1's signal. Items 2 and 3 may also finish before item 0.
     let item_1_done = AtomicBool::new(false);
     let items = [0, 1, 2, 3];
     let mut handed = Vec::new();
@@ -2552,8 +2512,6 @@ fn the_fan_out_hands_the_items_over_in_their_order_however_they_finish() {
 
 #[test]
 fn an_error_in_the_fan_out_leaves_the_other_threads_their_item_in_flight_and_no_more() {
-    // Item 0 signals before returning its error. The extra wait gives the failing thread
-    // time to set the stop flag before the other thread checks for more work.
     let item_0_failed = AtomicBool::new(false);
     let started = AtomicUsize::new(0);
     let items: Vec<usize> = (0..8).collect();
@@ -2571,6 +2529,7 @@ fn an_error_in_the_fan_out_leaves_the_other_threads_their_item_in_flight_and_no_
                 assert!(Instant::now() < deadline, "item 0 never failed");
                 std::thread::yield_now();
             }
+            // Item 0 sets `stop` only after it returns: give it time before this thread asks again.
             std::thread::sleep(Duration::from_millis(200));
             Ok(item)
         },
@@ -2584,8 +2543,6 @@ fn an_error_in_the_fan_out_leaves_the_other_threads_their_item_in_flight_and_no_
     );
 }
 
-/// `NoAnswer` drops the connection before replying (`error sending request`).
-/// `CutBody` truncates the response body (`error decoding response body`).
 #[derive(Clone, Copy)]
 enum Reply {
     Head(&'static str),
@@ -2593,9 +2550,6 @@ enum Reply {
     CutBody,
 }
 
-/// Count requests before replying, even for a dropped connection. Serve replies in order,
-/// then stop so further connections are refused. An accept or write failure stops the server
-/// early and may show up as a short count or a refused connection.
 fn loopback(replies: &'static [Reply]) -> io::Result<(String, Arc<AtomicUsize>)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -2654,8 +2608,6 @@ fn a_rate_limited_get_is_sent_again_after_the_retry_after_wait() {
     assert_eq!(served.load(Ordering::SeqCst), RATE_LIMITED_TRIES as usize);
 }
 
-/// Use `Retry-After` seconds (ignore HTTP dates), else `ratelimit` seconds left plus one
-/// to clear the boundary, else 10 seconds. Cap the wait at one window.
 #[test]
 fn the_wait_after_a_rate_limit_is_what_the_answer_says_and_a_window_at_most() {
     let headers = |pairs: &[(&'static str, &str)]| {
@@ -2694,7 +2646,6 @@ fn the_wait_after_a_rate_limit_is_what_the_answer_says_and_a_window_at_most() {
     );
 }
 
-/// Exhausting rate-limit retries under the download lock must leave the lock usable.
 #[test]
 fn a_cached_download_outlives_a_rate_limit_and_a_failed_download_before_it() {
     const LIMITED: Reply = Reply::Head("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0");
@@ -2789,7 +2740,6 @@ fn a_download_whose_body_breaks_is_sent_again_and_lands_on_the_second_try() {
     println!("a whole first answer: 1 request, the file landed after {elapsed:?}");
 }
 
-/// Keep the first answered error so a later connection failure cannot make the loader skip.
 #[test]
 fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
     const TRIES: usize = TRANSPORT_ERROR_RETRIES as usize + 1;
@@ -2807,7 +2757,6 @@ fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
         assert_eq!(served.load(Ordering::SeqCst), replies.len());
         error
     };
-    // Each fetch waits out every retry: the three run at once.
     let [cut, no_answer, answered_then_not] = std::thread::scope(|scope| {
         [CUT_EVERY_TIME, NO_ANSWER_EVER, ANSWERED_THEN_NOT]
             .map(|replies| scope.spawn(move || fetch_error(replies)))
@@ -2821,7 +2770,6 @@ fn a_broken_body_reads_as_answered_and_no_answer_does_not() {
     );
 }
 
-/// Bound retries so the loader can report the model as unloaded instead of hanging.
 #[test]
 #[expect(
     clippy::print_stdout,

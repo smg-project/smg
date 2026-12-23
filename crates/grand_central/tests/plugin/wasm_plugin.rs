@@ -1,8 +1,3 @@
-//! Each decider keeps its own WebAssembly instances. Stages in one binding share a resource per
-//! decision and per pair side. Profiles using one binder share one lifecycle observer per build.
-//! A decline keeps the instance. Traps and invalid answers drop it and count against the breaker.
-//! A run-out also drops it, but counts only if the call got a full frame or the plugin's own
-//! prior spend plus the call's grant reaches the decision budget.
 #![cfg(feature = "wasm")]
 #![expect(
     clippy::expect_used,
@@ -67,15 +62,11 @@ mod unwinding;
 
 const FRAME_MICROS: u32 = 10_000;
 /// Untimed cases allow a minute because elapsed time counts against the decision.
-/// With just one frame, a 10 ms delay in one call could force all later stages to fall back.
 const UNTIMED_BUDGET_MICROS: u32 = 60_000_000;
-/// At roughly a thousandth of this host's speed, one burn costs about 118 ms of fuel
-/// time. Fuel sets the charge unless the call takes longer on the wall clock.
+/// At roughly a thousandth of this host's speed, one burn costs about 118 ms of fuel time.
 const SLOW_CALIBRATION: u64 = 1;
-/// One second of fuel time leaves ample room for a single burn.
 const SLOW_FRAME_MICROS: u32 = 1_000_000;
 /// At slow calibration, six burns exceed half the pair budget and leave about 600 ms.
-/// The decode case halves the budget and uses three burns, leaving about 300 ms.
 const PAIR_BUDGET_MICROS: u32 = 1_300_000;
 const COUNTERS: [&str; 6] = [
     "observed",
@@ -95,7 +86,6 @@ fn spec(name: &str, component: Vec<u8>, mode: u8) -> PluginSpec {
     spec.config = vec![mode];
     spec.budget_micros = FRAME_MICROS;
     spec.metrics = COUNTERS.iter().map(|s| s.to_string()).collect();
-    // Lifecycle tests send these events. Decisions read none of them.
     spec.observes = EventSet::ALL;
     spec
 }
@@ -103,21 +93,15 @@ fn spec(name: &str, component: Vec<u8>, mode: u8) -> PluginSpec {
 /// Match the host's wall-clock deadline for `init`, which includes time off CPU.
 const INIT_FRAME: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Attempt limit for cases sensitive to runner delays. The last try must assert even after a delay.
-/// `loaded` and `warmed` use `LOADS`. Windows of repeated short holds use `WINDOWS`.
 const TRIES: u32 = 3;
 
 const LOADS: u32 = 10;
 
-/// Use when the load must succeed and the case makes no claim about `init` time.
-/// Retry an interrupted `init` up to [`LOADS`] attempts in all, even without evidence
-/// of time off CPU. A thread can also slow down on CPU. The last attempt must succeed.
 fn loaded(runtime: &Arc<Runtime>, spec: PluginSpec) -> Arc<Plugin> {
     loaded_by(|| Plugin::load(runtime, spec.clone()))
 }
 
 fn loaded_by(mut load: impl FnMut() -> Result<Arc<Plugin>, LoadError>) -> Arc<Plugin> {
-    // Capture rebuild warnings from the first load onward.
     said();
     let mut loads = 0;
     loop {
@@ -138,12 +122,9 @@ fn the_frame_ended_the_init<T>(made: &Result<T, LoadError>) -> bool {
 }
 
 thread_local! {
-    /// Each retry in `warmed` adds an instantiation to this thread's count.
     static WARMED_AGAIN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// Like [`loaded`], require success without testing `init` time. See [`the_last_warm_up`]
-/// for the extra deadline check.
 fn warmed(plugin: &Plugin) {
     let (made, again) = the_last_warm_up(plugin);
     WARMED_AGAIN.set(WARMED_AGAIN.get() + again);
@@ -151,9 +132,8 @@ fn warmed(plugin: &Plugin) {
     made.expect("it warms");
 }
 
-/// Retry only an interrupt after at least [`INIT_FRAME`] of wall time. An earlier
-/// interrupt cannot be the host's deadline. Return the last result and retry count
-/// so the caller can release waiting threads before reporting retries or asserting.
+/// Retry only an interrupt after at least `INIT_FRAME` of wall time; an earlier interrupt cannot be
+/// the host's deadline.
 fn the_last_warm_up(plugin: &Plugin) -> (Result<(), LoadError>, u64) {
     let mut again = 0;
     loop {
@@ -188,7 +168,6 @@ fn load_slow(runtime: &Arc<Runtime>, name: &str, component: Vec<u8>, mode: u8) -
     loaded(runtime, spec)
 }
 
-/// Each call creates a separate binder. To share one across profiles, use [`bound_profile`].
 fn plugin_profile(
     plugin: &Arc<Plugin>,
     filter_fallback: Option<Box<dyn smg_grand_central::engine::Filter>>,
@@ -263,7 +242,6 @@ fn pool(n: u32) -> Vec<Candidate> {
         .collect()
 }
 
-/// To test the decision budget, override the untimed default with `timed` or set the field.
 fn facts(seed: u64) -> RequestFacts<'static> {
     let mut facts = RequestFacts::default();
     facts.model = "m";
@@ -296,7 +274,6 @@ fn decide_with(engine: &Engine, candidates: &[Candidate], facts: &RequestFacts<'
     )
 }
 
-/// The targets' ids; a shed or a queue has none, so an assert reads `[]`.
 fn pick_ids(decision: &Decision) -> Vec<u64> {
     decision
         .pick()
@@ -313,7 +290,6 @@ fn counter_value(plugin: &Plugin, id: u32) -> u64 {
         .expect("a declared counter")
 }
 
-/// The guest scores all candidates once. The host reads the two scores in picker order.
 #[test]
 fn a_plugin_scorer_under_a_two_draw_picker_scores_the_two_drawn() {
     let runtime = runtime();
@@ -329,7 +305,6 @@ fn a_plugin_scorer_under_a_two_draw_picker_scores_the_two_drawn() {
             1.0,
         )];
         let engine = single_engine(profile);
-        // Later rows have fewer requests in flight and score higher.
         let candidates = pool(8);
         let score = |id: u64| 1.0 - (108 - id) as f32 / 100.0;
         let mut leads = std::collections::BTreeSet::new();
@@ -387,13 +362,9 @@ fn a_plugin_scorer_under_a_two_draw_picker_scores_the_two_drawn() {
 /// a hold or panic on the logging thread without entering the warning buffer.
 struct Said(Arc<std::sync::Mutex<Vec<String>>>);
 
-/// The holds the cases asked: a plugin's name, how long, how many lines.
 static HOLDS: std::sync::Mutex<Vec<(String, std::time::Duration, u32)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Each of `plugin`'s next `lines` INFO messages holds the thread for `nap` inside
-/// a guest call because logging calls the host. These tests need a thread clock.
-/// Without one, the wall-clock deadline includes the sleep.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn hold(plugin: &str, nap: std::time::Duration, lines: u32) {
     said();
@@ -440,7 +411,6 @@ impl tracing::Subscriber for Said {
                 .map(|at| asked.swap_remove(at))
         };
         if panics.is_some() {
-            // A panic with a payload of the case's own; the hook stays quiet.
             std::panic::resume_unwind(Box::new("the host panics inside a guest's log line"));
         }
         let nap = HOLDS
@@ -460,9 +430,8 @@ impl tracing::Subscriber for Said {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// Install one subscriber on first use. The callsite cache is process-wide, so a
-/// thread-local subscriber could miss a site another test thread reached first.
-/// Cases must select their plugin's lines from the shared buffer.
+/// The callsite cache is process-wide, so a thread-local subscriber could miss a site another test
+/// thread reached first.
 fn said() -> Arc<std::sync::Mutex<Vec<String>>> {
     static SAID: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<String>>>> =
         std::sync::OnceLock::new();
@@ -526,8 +495,6 @@ fn pair_decide_under(engine: &Engine, budget_micros: u32) -> Decision {
     )
 }
 
-/// At slow calibration, the estimate in microseconds includes one third of the
-/// decision's other fuel costs per stage burn.
 fn one_burn_micros(runtime: &Arc<Runtime>) -> u32 {
     let mut gauge = spec("burn-gauge", guest::record_guest(), mode::BURN_IN_STAGES);
     gauge.fuel_per_micro = SLOW_CALIBRATION;
@@ -555,17 +522,13 @@ fn four() -> PoolFacts<'static> {
     pool
 }
 
-/// Take `wall` and `cpu` together on the calling thread, using [`bound_clock`] for `cpu`.
 fn off_cpu_since(wall: std::time::Instant, cpu: std::time::Duration) -> std::time::Duration {
     wall.elapsed()
         .saturating_sub(bound_clock().saturating_sub(cpu))
 }
 
-/// Roughly a quarter of a burn fits within each case's slack. A delay can raise
-/// a cheap call's charge sooner than a full burn's at [`SLOW_CALIBRATION`].
 const A_HOLD_THAT_MOVES_A_CHARGE: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// `worst` is the longest time off CPU in any one decision of the try.
 fn held_counts_are_made_again(
     case: &str,
     stood: bool,
@@ -582,11 +545,6 @@ fn held_counts_are_made_again(
     true
 }
 
-/// Retry before the last try if `paid < begun` (fewer instances than attempts) and
-/// `took >= INIT_FRAME`. Lazy `init` timeouts go unreported, so a slow failure can look like one.
-/// For a try or search pair, `took` is the shortest wall time among decisions missing an
-/// instance, or the longest timed decision if they cannot be distinguished. If an event
-/// failed to create an instance, pass the combined time of the events timed together.
 fn a_slow_try_an_instance_short_is_made_again(
     case: &str,
     (begun, paid): (u64, u64),
@@ -615,8 +573,6 @@ fn thread_ticks_outside_and_inside_the_kernel() -> Option<(u64, u64)> {
     Some((outside, inside))
 }
 
-/// `once` gets a one-based try number. Report suspected delays with [`made_again`] and
-/// return false to retry within the limit set by [`TRIES`]. See [`warnings`].
 fn tried(once: impl Fn(u32) -> bool) {
     assert!(
         (1..=TRIES).any(|made| {
@@ -631,9 +587,6 @@ thread_local! {
     static TRY_BEGAN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The load succeeded under the same `init` deadline. Retry a failed close rebuild
-/// only on deadline evidence from [`the_frame_ended_the_rebuild`] and before the last try.
-/// As in [`loaded`], a slowdown on CPU can spend the frame, so `held` is diagnostic only.
 fn the_close_rebuilt(case: &str, plugin: &Plugin, held: std::time::Duration, made: u32) -> bool {
     if !plugin.is_warm() && the_frame_ended_the_rebuild(plugin.name()) && made < TRIES {
         made_again(
@@ -652,8 +605,6 @@ fn the_close_rebuilt(case: &str, plugin: &Plugin, held: std::time::Duration, mad
     true
 }
 
-/// At least one rebuild failure must appear, and all such warnings for this plugin
-/// must report interrupts. Tries reuse names, so [`warnings`] must exclude earlier tries.
 fn the_frame_ended_the_rebuild(plugin: &str) -> bool {
     let rebuilds: Vec<String> = warnings(plugin)
         .into_iter()
@@ -665,8 +616,6 @@ fn the_frame_ended_the_rebuild(plugin: &str) -> bool {
             .all(|line| line.contains("wasm trap: interrupt"))
 }
 
-/// Only warnings captured after [`said`] installed the subscriber are available.
-/// Read this plugin's lines since the thread's try began, or all its lines without a try.
 fn warnings(plugin: &str) -> Vec<String> {
     let named = format!("plugin=\"{plugin}\"");
     said()
@@ -679,8 +628,6 @@ fn warnings(plugin: &str) -> Vec<String> {
         .collect()
 }
 
-/// Allow less than a quarter frame off CPU. Without a thread clock, both readings
-/// use wall time and cannot detect a hold.
 fn decide_on_the_cpu(decide: impl FnOnce() -> Decision) -> (Decision, bool) {
     let hold = std::time::Duration::from_micros(u64::from(FRAME_MICROS) / 4);
     let (wall, cpu) = (std::time::Instant::now(), bound_clock());
@@ -688,10 +635,6 @@ fn decide_on_the_cpu(decide: impl FnOnce() -> Decision) -> (Decision, bool) {
     (decision, off_cpu_since(wall, cpu) < hold)
 }
 
-/// The window counts 64 samples. A decision that charges the plugin nothing adds none.
-/// A delay in an earlier call can spend the 10 ms budget before the plugin runs.
-/// In these cases a hold under a quarter frame leaves room for the plugin's call and
-/// a sample above half the budget. Check [`no_hold`] before asserting timing-sensitive counts.
 fn decide_until_open(plugin: &Plugin, decide: impl Fn(u64) -> Decision) -> (u64, bool) {
     let (mut decisions, mut on_the_cpu) = (0, true);
     while plugin.stats().breaker_opens == 0 {
@@ -711,7 +654,6 @@ fn decide_until_open(plugin: &Plugin, decide: impl Fn(u64) -> Decision) -> (u64,
     (decisions, on_the_cpu)
 }
 
-/// Report skipped count assertions so affected runs can be counted with `--nocapture`.
 #[expect(
     clippy::print_stdout,
     reason = "a run that excuses a count reports it on stdout under --nocapture"
@@ -720,7 +662,6 @@ fn excused(case: &str, why: &str) {
     println!("{case}: a count is not asserted in this run: {why}");
 }
 
-/// Report each retry separately from skipped counts.
 #[expect(
     clippy::print_stdout,
     reason = "a try that is made again reports it on stdout under --nocapture"
@@ -729,14 +670,9 @@ fn made_again(case: &str, why: &str) {
     println!("{case}: made again in this run: {why}");
 }
 
-/// Without a thread clock, holds count as plugin time. A window of holds within
-/// the neighbour's calls can open its breaker even when the calls finish on time.
 const A_HOLD_OPENED_THE_NEIGHBOUR: &str =
     "on a host with no thread clock a hold opened the honest neighbour's breaker";
 
-/// With a thread clock, the first sample slow from unread time alone arms the thread
-/// to measure later holds. Assert the neighbour stays closed even under delays.
-/// Without that clock, assert only on quiet runs and report openings on the others.
 fn the_neighbour_stays(case: &str, quiet: bool, neighbour: &Plugin) {
     let stats = neighbour.stats();
     if quiet || cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -749,10 +685,6 @@ fn the_neighbour_stays(case: &str, quiet: bool, neighbour: &Plugin) {
     }
 }
 
-/// Require every decision to pass [`decide_on_the_cpu`] and no stalls on these plugins.
-/// Counters can miss a hold during an unmeasured call that finishes on time but spends
-/// a later call's budget. A spinner's first slow sample can itself count as `unread`
-/// and arm the thread, as a late call would. That count alone cannot identify a hold.
 fn no_hold(case: &str, on_the_cpu: bool, plugins: &[&Plugin]) -> bool {
     let held: u64 = plugins.iter().map(|plugin| plugin.stats().stalls).sum();
     if !on_the_cpu {
@@ -766,8 +698,7 @@ fn no_hold(case: &str, on_the_cpu: bool, plugins: &[&Plugin]) -> bool {
     on_the_cpu && held == 0
 }
 
-/// Match the host's call clock, using thread CPU time where available and wall time
-/// elsewhere. The origin is local to this clock.
+/// Match the host's call clock: thread CPU time where available, wall time elsewhere.
 fn bound_clock() -> std::time::Duration {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
@@ -788,9 +719,6 @@ fn steered_runtime(steer: &Arc<AtomicU8>, nap: std::time::Duration) -> Arc<Runti
     steered_runtime_counting(steer, nap).0
 }
 
-/// A zero setting returns zero immediately. Otherwise the clock sleeps and returns
-/// the setting minus one. The sleep costs the guest no fuel. Subtract the counted
-/// naps from time off CPU to isolate runner delays.
 fn steered_runtime_counting(
     steer: &Arc<AtomicU8>,
     nap: std::time::Duration,
@@ -812,7 +740,6 @@ fn steered_runtime_counting(
     (Arc::new(runtime), naps)
 }
 
-/// Load while the guest's single `init` clock query still returns immediately.
 fn plugin_whose_init_asks(
     nap_millis: u64,
     tweak: impl FnOnce(&mut PluginSpec),
@@ -831,7 +758,6 @@ enum Inside {
     WarmsAs(DecisionSlot),
     TellsUnderNoName,
     HandsAMember(WorkerId),
-    /// Moves the case's own clock to a time, in microseconds.
     MovesTheClock(&'static AtomicU64, u64),
     TurnsElsewhereAs(DecisionSlot),
 }
@@ -841,7 +767,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Runs on the deciding thread even when the open breaker bypasses the plugin.
 struct ActsInside {
     plugin: Arc<Plugin>,
     tells: Arc<Engine>,
@@ -905,7 +830,6 @@ impl smg_grand_central::engine::DecisionScope for ActsInside {
     fn close(&self) {}
 }
 
-/// The plugin's profile with a scope of the host opened after the plugin's.
 fn profile_that(plugin: &Arc<Plugin>, tells: &Arc<Engine>, does: Inside) -> Profile {
     let mut profile = plugin_profile(plugin, None, None, None);
     profile.filters.push(Box::new(ActsInside {

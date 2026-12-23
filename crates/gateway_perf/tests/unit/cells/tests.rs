@@ -1,11 +1,9 @@
 use super::*;
 use crate::{
-    bed::Fleet,
-    paths::{path_named, DEFAULT_GW_ARGS},
+    bed::{Fleet, DEFAULT_GW_ARGS},
+    paths::path_named,
 };
 
-/// A results file from per-id samples: run i holds the i-th value of every id that
-/// has one.
 pub(crate) fn results_of(base: &[(&str, &[f64])], pr: &[(&str, &[f64])]) -> Results {
     fn runs(values: &[(&str, &[f64])]) -> Vec<BTreeMap<String, f64>> {
         let n = values.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
@@ -129,7 +127,6 @@ fn the_resident_set_is_reported_whole_and_in_its_anonymous_and_file_parts() {
     assert_eq!(r["rss_mb_after_window"], 100.0);
     assert_eq!(r["rss_anon_mb_after_window"], 40.0);
     assert_eq!(r["rss_file_mb_after_window"], 60.0);
-    // One part alone is reported alone: a missing part is no zero.
     cell.status_1.remove("RssFile");
     let r = per_request(&cell, None);
     assert_eq!(r["rss_anon_mb_after_window"], 40.0);
@@ -380,7 +377,6 @@ fn the_base_runs_under_gateway_flags_of_its_own_where_it_has_any() {
              gateway flags before `--tool-call-parser json`, after `--tool-call-parser json --trust-tenant-header`"
     );
 
-    // Flags of its own that equal the head's are no difference to state.
     settings.base_gw_args = Some(settings.bed.gw_args.clone());
     assert_eq!(settings.flags_text(), "");
 }

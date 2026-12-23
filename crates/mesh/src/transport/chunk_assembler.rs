@@ -1,7 +1,5 @@
-//! Reassemble oversized values for the at-most-once stream path.
-//!
-//! The assembler has no retries or watermarks. After a lost chunk, the application must
-//! regenerate the value on retry. Gossip GC expires partials at least 30 s old.
+//! No retries: after a lost chunk the application must regenerate the value. Gossip GC expires
+//! partials at least 30 s old.
 
 use std::{
     cmp::Ordering,
@@ -12,10 +10,11 @@ use std::{
 use bytes::Bytes;
 use dashmap::DashMap;
 
-/// Bound partials across all peers even if a sender keeps using new keys.
+/// Default cap on partial assemblies held at once across all peers, so a sender that keeps using
+/// new keys cannot grow them without bound.
 pub const DEFAULT_MAX_CONCURRENT_ASSEMBLIES: usize = 20;
 
-/// Receiver budget across partial assemblies, independent of sender payload limits.
+/// Default byte budget across all partial assemblies, independent of sender payload limits.
 pub const DEFAULT_MAX_ASSEMBLER_BYTES: usize = 512 * 1024 * 1024;
 
 /// Check the advertised count before allocating slots. Otherwise a single header could
@@ -34,7 +33,6 @@ pub struct ChunkAssembler {
 struct AssemblyState {
     generation: u64,
     received_count: u32,
-    /// Maintained on fill so `bytes_held` never has to scan the slots.
     payload_bytes: usize,
     chunks: Vec<Option<Bytes>>,
     created_at: Instant,
@@ -42,8 +40,6 @@ struct AssemblyState {
 
 #[cfg(test)]
 thread_local! {
-    /// Slots whose payload length was read on this thread, for the tests
-    /// that count them.
     static SLOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -65,7 +61,6 @@ impl AssemblyState {
         }
     }
 
-    /// A duplicate index replaces its payload without double-counting the slot or its bytes.
     fn fill(&mut self, index: usize, data: Bytes) {
         let slot = &mut self.chunks[index];
         if slot.is_none() {
@@ -85,7 +80,6 @@ impl AssemblyState {
         self.payload_bytes + overhead
     }
 
-    /// Keep each `Bytes` allocation to avoid doubling peak payload memory on completion.
     fn assemble(self) -> Vec<Bytes> {
         self.chunks.into_iter().flatten().collect()
     }
@@ -107,10 +101,8 @@ impl ChunkAssembler {
         }
     }
 
-    /// Return fragments only if the generation is still complete when removed, otherwise `None`.
-    /// For an existing `(peer_id, key)`, replace the assembly on a newer generation and ignore
-    /// older ones. Chunks in the same generation must agree on `total`. Silently drop chunks
-    /// with `total` outside `1..=MAX_TOTAL_CHUNKS` or `index >= total`.
+    /// Returns fragments only if the generation is still complete when removed; newer generations
+    /// replace, older ones are ignored.
     pub fn receive_chunk(
         &self,
         peer_id: &str,
@@ -126,7 +118,6 @@ impl ChunkAssembler {
 
         let asm_key: AssemblyKey = (peer_id.to_string(), key.to_string());
 
-        // Record under the shard lock, then build the fragment vector outside the guard.
         let completed = {
             let mut entry = self
                 .assemblies
@@ -165,9 +156,8 @@ impl ChunkAssembler {
             .map(|(_, state)| state.assemble())
     }
 
-    /// After a fill that leaves a partial, evict the oldest by creation time for the count cap
-    /// and the largest by bytes for the byte cap. Exclude complete entries from the checks and
-    /// evictions here while `receive_chunk` takes them.
+    /// Exclude complete entries from the bound checks and evictions here while `receive_chunk`
+    /// takes them.
     fn enforce_bounds(&self) {
         while self.incomplete_count() > self.max_concurrent {
             let Some((k, gen)) = self.oldest_incomplete() else {
@@ -219,9 +209,9 @@ impl ChunkAssembler {
             .map(|e| (e.key().clone(), e.value().generation))
     }
 
-    /// Collect keys before mutation to release the iterator's shard locks. On removal, recheck
-    /// that the assembly is at least `timeout` old and incomplete. A concurrent receive may
-    /// have started a fresh generation or completed one that `receive_chunk` is about to take.
+    /// Keys are collected first: removing during `DashMap` iteration can deadlock on a shard lock.
+    /// Recheck on removal: a concurrent receive may have started a fresh generation or completed
+    /// one that `receive_chunk` is about to take.
     pub fn gc(&self, timeout: Duration) {
         let expired = self.collect_expired(timeout);
         self.remove_stale(&expired, timeout);
@@ -235,8 +225,8 @@ impl ChunkAssembler {
             .collect()
     }
 
-    /// A single-chunk value supersedes any pending assembly for this peer and key without
-    /// waiting for GC. Does nothing if the entry is absent.
+    /// Discard any partial assembly for `peer_id` and `key` at once, as when a single-chunk value
+    /// supersedes it.
     pub fn drop_pending(&self, peer_id: &str, key: &str) {
         let asm_key: AssemblyKey = (peer_id.to_string(), key.to_string());
         self.assemblies.remove(&asm_key);

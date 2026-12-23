@@ -1,10 +1,3 @@
-//! The WebAssembly world's side of the wire contracts. Each record of the
-//! table below carries its crate record's fields in the crate's order, less
-//! the host's fields, with what the table names before and beside them. A
-//! field of the crate stands under the name the crate's list spells for the
-//! contracts, its underscores written as hyphens. The packed request block
-//! keeps its u64 sections 8-byte aligned, as the world's comment states.
-
 use crate::{
     affinity_record, candidate_record, contracts_dir, enum_mirrors, health_record, kebab_case,
     lease_record, load_row_record, media_record, outcome_record, pair_record, parse_world,
@@ -12,16 +5,11 @@ use crate::{
     WIT_PACKAGE, WIT_VERSION, WORLD_WIT,
 };
 
-/// How a record of the world's `types` interface relates to the crate's.
 struct WitMirror {
     record: &'static str,
     crate_record: &'static [&'static str],
     host_only: &'static [&'static str],
-    /// Fields the WIT record carries before the crate's (an event's lease).
     before: &'static [&'static str],
-    /// The fields of a record the crate keeps beside this one and the WIT
-    /// record carries inside it, in that record's order (a candidate's
-    /// affinity facts).
     beside: &'static [&'static str],
 }
 
@@ -37,7 +25,13 @@ fn wit_mirrors() -> Vec<WitMirror> {
         WitMirror {
             record: "candidate",
             crate_record: candidate_record(),
-            host_only: &["position", "load_sampled_at_micros", "engine"],
+            host_only: &[
+                "position",
+                "load_sampled_at_micros",
+                "engine",
+                "decode_slot",
+                "load_publication",
+            ],
             before: &[],
             beside: affinity_record(),
         },
@@ -65,7 +59,8 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "ring_positions",
                 "decode_ring_positions",
                 "session_key_from_rid",
-                "held_blocks",
+                "held_tokens",
+                "decode_kv",
             ],
             before: &[],
             beside: &[],
@@ -123,7 +118,6 @@ fn wit_mirrors() -> Vec<WitMirror> {
     ]
 }
 
-/// `wire_modes` to `wire-modes`.
 fn kebab_field(snake: &str) -> String {
     snake.replace('_', "-")
 }
@@ -154,8 +148,6 @@ fn the_wasm_world_resolves_and_mirrors_the_engine_record() {
         let found = world
             .record_fields(record_name)
             .unwrap_or_else(|| panic!("record {record_name} is missing from types"));
-        // The fields of a record the crate keeps beside this one are in the
-        // world's record in their own order; the rest is the crate's record.
         let beside: Vec<String> = mirror.beside.iter().map(|name| kebab_field(name)).collect();
         let (inside, found): (Vec<String>, Vec<String>) =
             found.into_iter().partition(|name| beside.contains(name));
@@ -222,10 +214,8 @@ fn the_wasm_world_resolves_and_mirrors_the_engine_record() {
     );
 }
 
-/// The packed request block's layout as the world's comment states it: an
-/// 80-byte header, the model bytes, zero bytes to the next multiple of 8,
-/// then the u64 sections. The arithmetic is mirrored here so the alignment
-/// rule is pinned beside the sentence that states it.
+/// Packed request block: an 80-byte header, the model bytes, zero padding to the next multiple of
+/// 8, then the u64 sections.
 const PACKED_REQUEST_HEADER: usize = 80;
 
 fn packed_hashes_offset(model_len: usize) -> usize {

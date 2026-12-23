@@ -14,8 +14,6 @@ use crate::{
     },
 };
 
-/// What the crate adds to one tool call: an ignored measurement, run in
-/// release by its name.
 #[path = "tool_call_cost.rs"]
 mod tool_call_cost;
 
@@ -28,10 +26,17 @@ fn create_test_tool(name: &str) -> McpTool {
         Arc::new(serde_json::Map::new()),
     )
 }
-/// The tools of the request's servers come in the request's server order,
-/// then each server's listing order (the position the listing recorded),
-/// an entry without a position last, however the inventory's maps hash
-/// them.
+
+fn streamable(name: &str, url: &str) -> McpServerConfig {
+    McpServerConfig {
+        transport: McpTransport::Streamable {
+            url: url.to_string(),
+            token: None,
+            headers: HashMap::new(),
+        },
+        ..sse_server(name, url)
+    }
+}
 #[test]
 fn tools_are_listed_in_the_servers_listing_order() {
     let orchestrator = McpOrchestrator::new_test();
@@ -50,7 +55,6 @@ fn tools_are_listed_in_the_servers_listing_order() {
             ToolEntry::from_server_tool("s1", create_test_tool(name)).with_position(position),
         );
     }
-    // made otherwise than by the listing (no position): last, whatever its name
     orchestrator
         .tool_inventory()
         .insert_entry(ToolEntry::from_server_tool("s1", create_test_tool("aaa")));
@@ -101,8 +105,6 @@ fn only_side_effect_free_tools_are_replayed() {
     );
     assert!(!McpOrchestrator::replayable(&entry));
 
-    // Read-only tools rarely carry the idempotency hint; they cannot
-    // double-execute anything, so they are replayed.
     entry.annotations.read_only = true;
     assert!(McpOrchestrator::replayable(&entry));
 
@@ -111,10 +113,6 @@ fn only_side_effect_free_tools_are_replayed() {
     assert!(McpOrchestrator::replayable(&entry));
 }
 
-/// A string argument whose schema says integer or number is sent as the
-/// number it spells: an integer text within 64 bits as that integer, any
-/// other text as a float where it is finite. A text that spells no finite
-/// number stays the string it was.
 #[test]
 fn a_string_argument_becomes_the_number_it_spells() {
     let schema = serde_json::json!({
@@ -133,14 +131,11 @@ fn a_string_argument_becomes_the_number_it_spells() {
     let json = |text: &str| serde_json::from_str::<Value>(text).expect("a JSON value");
 
     for key in ["count", "ratio"] {
-        // An integer text is that integer, not a float, to its last digit.
         for text in ["42", "-7", "9007199254740993", "18446744073709551615"] {
             assert_eq!(sent(key, text).to_string(), text, "{key}");
         }
-        // A float text is a float.
         assert_eq!(sent(key, "4.5"), json("4.5"));
         assert_eq!(sent(key, "1e3"), json("1000.0"));
-        // No finite number: the string stays.
         for text in [
             "NaN",
             "inf",
@@ -154,15 +149,11 @@ fn a_string_argument_becomes_the_number_it_spells() {
             assert_eq!(sent(key, text), Value::String(text.to_string()), "{key}");
         }
     }
-    // What the schema calls a string is not read as a number.
     assert_eq!(sent("label", "42"), json("\"42\""));
 }
 
 #[test]
 fn a_tool_listed_read_only_or_idempotent_is_replayable() {
-    // The server's own hints, as tools/list carries them, decide replay
-    // without any hand-set annotation; a listing that declares neither
-    // (a title alone, or read-only false) is no declaration.
     let listed = |hints: rmcp::model::ToolAnnotations| {
         let mut tool = create_test_tool("lookup");
         tool.annotations = Some(hints);
@@ -188,8 +179,6 @@ fn a_tool_listed_read_only_or_idempotent_is_replayable() {
 
 #[test]
 fn a_server_is_rebuilt_from_what_it_was_connected_with() {
-    // A server registered after start-up is not in the configuration's
-    // list; its entry's settings are what recovery reads first.
     let late = sse_server("late", "http://localhost:1/sse");
     let configured = vec![sse_server("listed", "http://localhost:2/sse")];
     let found = McpOrchestrator::recovery_config(Some(late), &[], "late");
@@ -200,9 +189,6 @@ fn a_server_is_rebuilt_from_what_it_was_connected_with() {
         McpOrchestrator::recovery_config(None, &configured, "late"),
         Err(McpError::ServerNotFound(name)) if name == "late"
     ));
-    // Both hold the name: the settings the entry was connected with win
-    // (a configured server that failed its optional connect at start-up
-    // and was registered later with other settings recovers the live one).
     let connected = sse_server("listed", "http://localhost:3/sse");
     let found = McpOrchestrator::recovery_config(Some(connected), &configured, "listed")
         .expect("the entry's settings");
@@ -214,9 +200,6 @@ fn a_server_is_rebuilt_from_what_it_was_connected_with() {
 
 #[tokio::test]
 async fn a_failed_connection_attempt_leaves_the_server_map_as_it_was() {
-    // The entry is written last, by a connection that came up: an attempt
-    // that fails (nothing listens on the port) leaves the map, and the
-    // visibility it answers for, as they were.
     let orchestrator = McpOrchestrator::new_test();
     let mut late = sse_server("late", "http://127.0.0.1:1/mcp");
     late.transport = McpTransport::Streamable {
@@ -246,8 +229,6 @@ fn a_non_replayable_call_is_unknown_whether_or_not_recovery_succeeds() {
         Err(McpError::OutcomeUnknown { .. })
     ));
 
-    // A replayable call surfaces the recovery error itself, and proceeds
-    // to the replay once the connection is back.
     assert!(matches!(
         McpOrchestrator::after_recovery(true, failed(), "srv", "order"),
         Err(McpError::ConnectionFailed(_))
@@ -297,7 +278,6 @@ async fn test_orchestrator_graceful_shutdown_flow() {
         tenant_ctx: &ctx.tenant_ctx,
     };
 
-    // Use the approval manager directly to simulate a real pending state
     let outcome = orchestrator
         .approval_manager()
         .handle_approval(ApprovalMode::Interactive, params)
@@ -443,15 +423,7 @@ async fn request_context_add_dynamic_server_registers_tools_and_client() {
         TenantContext::new("tenant-1"),
         ApprovalMode::PolicyOnly,
     );
-    let config = McpServerConfig {
-        transport: McpTransport::Streamable {
-            url: server.url.clone(),
-            token: None,
-            headers: HashMap::new(),
-        },
-        ..sse_server("dyn-late", &server.url)
-    };
-    ctx.add_dynamic_server(&config)
+    ctx.add_dynamic_server(&streamable("dyn-late", &server.url))
         .await
         .expect("adding dynamic server succeeds");
 
@@ -484,7 +456,6 @@ fn test_handler_context() {
 fn test_tool_inventory_access() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // Insert a test tool
     let tool = create_test_tool("test_tool");
     let entry = ToolEntry::from_server_tool("test_server", tool);
     orchestrator.tool_inventory.insert_entry(entry);
@@ -497,12 +468,10 @@ fn test_tool_inventory_access() {
 fn test_alias_registration() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // Insert target tool
     let tool = create_test_tool("brave_web_search");
     let entry = ToolEntry::from_server_tool("brave", tool);
     orchestrator.tool_inventory.insert_entry(entry);
 
-    // Register alias
     let result = orchestrator.register_alias("web_search", "brave", "brave_web_search", None);
 
     assert!(result.is_ok());
@@ -659,8 +628,6 @@ fn an_aliased_tool_keeps_its_arg_mapping_on_the_alias() {
     );
 }
 
-/// A tool listing that ends after its connection left the pool puts no
-/// tool into the inventory: no pooled connection is left to clear it.
 #[tokio::test]
 async fn a_listing_that_ends_after_its_connection_left_the_pool_lists_nothing() {
     use rmcp::{
@@ -670,7 +637,6 @@ async fn a_listing_that_ends_after_its_connection_left_the_pool_lists_nothing() 
     };
     use tokio::sync::Notify;
 
-    /// A server whose listing says it was asked, then waits to be let go.
     struct Slow {
         asked: Arc<Notify>,
         go: Arc<Notify>,
@@ -720,7 +686,6 @@ async fn a_listing_that_ends_after_its_connection_left_the_pool_lists_nothing() 
     let (_server, client) = tokio::join!(slow.serve(server_io), ().serve(client_io));
     let url = "http://slow.example/mcp";
     pool(url, client.unwrap()).await.unwrap();
-    // The connection that takes the pool's one place is never asked.
     let (_idle_io, client_io) = tokio::io::duplex(64);
     let other = pool(
         "http://other.example/mcp",
@@ -745,8 +710,6 @@ async fn a_listing_that_ends_after_its_connection_left_the_pool_lists_nothing() 
         .is_none());
 }
 
-/// A request's own server whose connection left the pool before the
-/// session is built lists with an error, not as a server of no tools.
 #[tokio::test]
 async fn a_server_whose_connection_left_the_pool_lists_with_an_error() {
     use crate::core::session::{McpServerBinding, McpToolSession};
@@ -754,7 +717,6 @@ async fn a_server_whose_connection_left_the_pool_lists_with_an_error() {
     let mut config = McpConfig::default();
     config.pool.max_connections = 1;
     let orchestrator = &McpOrchestrator::new(config).await.unwrap();
-    // Pools a connection that is never asked and answers its key.
     let pool = |url: &str| {
         let config = McpServerConfig {
             transport: McpTransport::Streamable {
@@ -789,7 +751,6 @@ async fn a_server_whose_connection_left_the_pool_lists_with_an_error() {
     };
     assert_eq!(list_error(&binding), None);
 
-    // Another server's connection takes the pool's one place.
     pool("http://other.example/mcp").await;
     assert_eq!(
         list_error(&binding).as_deref(),
@@ -800,7 +761,6 @@ async fn a_server_whose_connection_left_the_pool_lists_with_an_error() {
         list_error(&binding).as_deref(),
         Some("Server not found: unnamed")
     );
-    // A listing that failed keeps its own error.
     binding.list_error = Some("boom".to_string());
     assert_eq!(list_error(&binding).as_deref(), Some("boom"));
 }
@@ -816,13 +776,11 @@ fn test_metrics_access() {
 
 #[test]
 fn test_determine_approval_mode() {
-    // OpenAI Responses API supports MCP approval
     assert_eq!(
         McpOrchestrator::determine_approval_mode(true),
         ApprovalMode::Interactive
     );
 
-    // Other APIs don't support MCP approval
     assert_eq!(
         McpOrchestrator::determine_approval_mode(false),
         ApprovalMode::PolicyOnly
@@ -839,12 +797,10 @@ fn test_pending_approval_count() {
 fn test_call_tool_by_name_finds_unique_tool() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // Insert a tool on server1
     let tool = create_test_tool("unique_tool");
     let entry = ToolEntry::from_server_tool("server1", tool);
     orchestrator.tool_inventory.insert_entry(entry);
 
-    // Check that the tool is found in inventory
     let tools = orchestrator.tool_inventory.list_tools();
     let matching: Vec<_> = tools
         .into_iter()
@@ -859,7 +815,6 @@ fn test_call_tool_by_name_finds_unique_tool() {
 fn test_call_tool_by_name_collision_detection() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // Insert same tool name on two different servers
     let tool1 = create_test_tool("shared_tool");
     let entry1 = ToolEntry::from_server_tool("server1", tool1);
     orchestrator.tool_inventory.insert_entry(entry1);
@@ -868,7 +823,6 @@ fn test_call_tool_by_name_collision_detection() {
     let entry2 = ToolEntry::from_server_tool("server2", tool2);
     orchestrator.tool_inventory.insert_entry(entry2);
 
-    // Check collision: both servers allowed
     let tools = orchestrator.tool_inventory.list_tools();
     let allowed_servers = ["server1", "server2"];
     let matching: Vec<_> = tools
@@ -878,7 +832,6 @@ fn test_call_tool_by_name_collision_detection() {
         })
         .collect();
 
-    // Should find 2 matches (collision)
     assert_eq!(matching.len(), 2);
 }
 
@@ -886,7 +839,6 @@ fn test_call_tool_by_name_collision_detection() {
 fn test_call_tool_by_name_no_collision_with_single_server() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // Insert same tool name on two different servers
     let tool1 = create_test_tool("shared_tool");
     let entry1 = ToolEntry::from_server_tool("server1", tool1);
     orchestrator.tool_inventory.insert_entry(entry1);
@@ -895,7 +847,6 @@ fn test_call_tool_by_name_no_collision_with_single_server() {
     let entry2 = ToolEntry::from_server_tool("server2", tool2);
     orchestrator.tool_inventory.insert_entry(entry2);
 
-    // Check no collision: only one server allowed
     let tools = orchestrator.tool_inventory.list_tools();
     let allowed_servers = ["server1"];
     let matching: Vec<_> = tools
@@ -905,14 +856,10 @@ fn test_call_tool_by_name_no_collision_with_single_server() {
         })
         .collect();
 
-    // Should find only 1 match (no collision)
     assert_eq!(matching.len(), 1);
     assert_eq!(matching[0].1, "server1");
 }
 
-/// A dynamic server (no static entry, none configured) whose transport
-/// dropped is answered as the disconnect it is, not the configured-server
-/// lookup's "not found", and no reconnection lock is kept under its key.
 #[tokio::test]
 async fn a_dynamic_servers_dropped_transport_is_a_disconnect_and_leaves_no_lock() {
     let orchestrator = McpOrchestrator::new_test();
@@ -928,13 +875,9 @@ async fn a_dynamic_servers_dropped_transport_is_a_disconnect_and_leaves_no_lock(
     assert!(orchestrator.reconnection_locks.is_empty());
 }
 
-/// A pooled connection whose transport closed is no hit at the connect:
-/// it leaves the pool with its address's tools, and the caller connects
-/// anew.
 #[tokio::test]
 async fn a_closed_pooled_connection_leaves_the_pool_at_the_next_connect() {
     let orchestrator = McpOrchestrator::new(McpConfig::default()).await.unwrap();
-    // A dead local port: a new connect fails at once.
     let url = "http://127.0.0.1:1/mcp";
     let config = McpServerConfig {
         transport: McpTransport::Streamable {
@@ -963,7 +906,6 @@ async fn a_closed_pooled_connection_leaves_the_pool_at_the_next_connect() {
         || orchestrator.tool_inventory.insert_entry(find),
     );
 
-    // The server's end closes.
     drop(server_io);
     timeout(Duration::from_secs(5), async {
         while !client.is_transport_closed() {
@@ -978,16 +920,9 @@ async fn a_closed_pooled_connection_leaves_the_pool_at_the_next_connect() {
         .unwrap_err();
     assert!(matches!(err, McpError::ConnectionFailed(_)), "{err:?}");
     assert!(pool.is_empty());
-    // No other pooled connection holds the address: its tools left too.
     assert!(orchestrator.tool_inventory.get_entry(url, "find").is_none());
 }
 
-/// A dynamic server's tool call uses the connection pooled under its own
-/// key, through a session and made directly with the key on the caller's
-/// context; while its address is pooled under two keys it stays refused;
-/// a call whose key the pool holds no more reads the server as not found
-/// while its tool is still listed; a pooled connection that drops starts
-/// no reconnection.
 #[tokio::test]
 async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
     use rmcp::{
@@ -998,7 +933,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
 
     use crate::core::session::{McpServerBinding, McpToolSession};
 
-    /// A server that answers every call with its own name.
     struct Named(&'static str);
     impl ServerHandler for Named {
         fn get_info(&self) -> ServerConfig {
@@ -1018,9 +952,8 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
     let mut config = McpConfig::default();
     config.pool.max_connections = 2;
     let orchestrator = &McpOrchestrator::new(config).await.unwrap();
-    // Not read-only here, read-only as the connections list it: a dropped
-    // call reads the disconnect where the listed entry ran, and an unknown
-    // outcome where this one ran.
+    // Not read-only here, read-only as the connections list it: a dropped call reads the disconnect
+    // where the listed entry ran, and an unknown outcome where this one ran.
     orchestrator
         .tool_inventory()
         .insert_entry(ToolEntry::from_server_tool(url, create_test_tool("whoami")));
@@ -1037,7 +970,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
         .register_alias("who", "conf", "whoami", None)
         .unwrap();
 
-    // One connection for each token; its server answers with the token.
     let mut servers = Vec::new();
     let mut clients = Vec::new();
     for token in ["three", "two", "one"] {
@@ -1046,9 +978,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
         servers.push(server.unwrap());
         clients.push(client.unwrap());
     }
-    // A configured server held under the address as its name, and under a
-    // name of its own: a call made for a binding with a pool key still
-    // uses its own connection.
     let handler = Arc::new(SmgClientHandler::new(
         url,
         Arc::clone(&orchestrator.approval_manager),
@@ -1071,8 +1000,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
             },
         );
     }
-    // Pools the next connection as the one `token` made to `url`; the
-    // binding holds that connection's key.
     let mut connect = |url: &str, token: &str| {
         let config = McpServerConfig {
             transport: McpTransport::Streamable {
@@ -1087,7 +1014,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
         let pooling = orchestrator
             .connection_pool
             .get_or_create(key.clone(), config, |_, _| std::future::ready(Ok(client)));
-        // The connection lists the tools the inventory holds for `url`.
         let mut whoami = ToolEntry::from_server_tool(url, create_test_tool("whoami"));
         whoami.annotations.read_only = true;
         let write = ToolEntry::from_server_tool(url, create_test_tool("write"));
@@ -1113,7 +1039,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
         tool_name: "whoami".to_string(),
         arguments: serde_json::json!({}),
     };
-    // What a call reads: the text of its answer, or its error.
     let read = |output: ToolExecutionOutput| match output.error_message {
         Some(error) => error,
         None => output.output[0]["text"].as_str().unwrap().to_string(),
@@ -1123,7 +1048,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
     let first = session(vec![one.clone()]);
     assert_eq!(read(first.execute_tool(input()).await), "one");
 
-    // The address pooled under a second key: a call on it is refused.
     let two = connect(url, "two").await;
     assert_eq!(
         first.execute_tool(input()).await.error_message.as_deref(),
@@ -1132,22 +1056,18 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
                  multiple credentials or tenants are pooled for this URL"
         )
     );
-    // Two bindings of the label, of which only the second admits the
-    // tool: the call uses the second's connection.
     let narrowed = McpServerBinding {
         allowed_tools: Some(vec!["other".to_string()]),
         ..one
     };
     let second = session(vec![narrowed, two.clone()]);
 
-    // A third connection takes the first one's place in the pool of two.
     connect("http://other.example/mcp", "three").await;
     assert_eq!(
         first.execute_tool(input()).await.error_message.as_deref(),
         Some("Tool call failed: Server not found: tools")
     );
     assert_eq!(read(second.execute_tool(input()).await), "two");
-    // The same call made directly: the key goes on the caller's context.
     let mut ctx = orchestrator.create_request_context(
         "request",
         TenantContext::new("tenant"),
@@ -1180,8 +1100,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
             Some(format!("Tool 'missing' not found on server '{named}'"))
         );
     }
-    // A key serves its own address alone: an alias whose target is
-    // another server is called there, without the key.
     let who = ToolExecutionInput {
         tool_name: "who".to_string(),
         ..input()
@@ -1195,7 +1113,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
         "configured"
     );
 
-    // The second one's server goes away.
     servers.remove(1).cancel().await.unwrap();
     assert_eq!(
         second.execute_tool(input()).await.error_message.as_deref(),
@@ -1227,11 +1144,6 @@ async fn a_dynamic_call_uses_the_connection_its_own_caller_made() {
     );
 }
 
-/// A request's own server lists to each binding what the binding's own
-/// connection listed: two connections to one address with other headers
-/// list their own tools, a tool of one name with its own description, and
-/// a connection that leaves the pool takes its tools along while the other
-/// keeps its own.
 #[tokio::test]
 async fn each_connection_to_an_address_lists_its_own_tools() {
     use crate::core::session::{McpServerBinding, McpToolSession};
@@ -1262,7 +1174,6 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
             }
         }
     };
-    // Each tool's name and description.
     let described = |tools: Vec<ToolEntry>| {
         tools
             .iter()
@@ -1272,7 +1183,6 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
             })
             .collect::<Vec<_>>()
     };
-    // What a binding lists in a session of its own.
     let listed = |binding: &McpServerBinding| {
         described(
             McpToolSession::new(orchestrator, vec![binding.clone()], "request")
@@ -1285,10 +1195,6 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
     assert_eq!(one.server_key, two.server_key);
     assert_eq!(listed(&one), ["one=one", "lookup=one"]);
     assert_eq!(listed(&two), ["two=two", "lookup=two"]);
-    // One session binding the address under two labels, a connection each:
-    // each one's own tools, the first binding's entry for a shared name; a
-    // label lists the address's tools its allowlist admits, and each tool
-    // goes with the binding whose connection listed it.
     let more = McpServerBinding {
         label: "more".to_string(),
         ..two.clone()
@@ -1301,8 +1207,6 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
     assert_eq!(both.resolve_tool_server_label("one"), "tools");
     assert_eq!(both.resolve_tool_server_label("lookup"), "tools");
     assert_eq!(both.resolve_tool_server_label("two"), "more");
-    // The first binding admits its own tool alone: the shared name is the
-    // second binding's, with the entry its connection listed.
     let narrow = McpServerBinding {
         allowed_tools: Some(vec!["one".to_string()]),
         ..one.clone()
@@ -1313,19 +1217,15 @@ async fn each_connection_to_an_address_lists_its_own_tools() {
         ["one=one", "two=two", "lookup=two"]
     );
     assert_eq!(split.resolve_tool_server_label("lookup"), "more");
-    // The same headers again: the pooled connection, with its own tools.
     let again = connect(&server.url, "one").await;
     assert_eq!(again.pool_key, one.pool_key);
     assert_eq!(listed(&again), ["one=one", "lookup=one"]);
 
-    // A connection to another address takes the place of the least recently
-    // used one, `two`: its tools leave with it, and `one` keeps its own.
     connect(&other.url, "three").await;
     assert_eq!(listed(&two), Vec::<String>::new());
     assert_eq!(listed(&one), ["one=one", "lookup=one"]);
 }
 
-/// A server of a request, pooled with its own account's headers.
 async fn connect_account(orchestrator: &McpOrchestrator, url: &str) -> ConnectedServer {
     let config = McpServerConfig {
         transport: McpTransport::Streamable {
@@ -1338,9 +1238,6 @@ async fn connect_account(orchestrator: &McpOrchestrator, url: &str) -> Connected
     orchestrator.connect_dynamic_server(config).await.unwrap()
 }
 
-/// A caller that came while the opener was still listing lists on the same
-/// connection: its failed listing leaves the tools the opener's listing
-/// recorded.
 #[tokio::test]
 async fn a_failed_listing_leaves_what_its_connection_listed() {
     let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
@@ -1367,8 +1264,6 @@ async fn a_failed_listing_leaves_what_its_connection_listed() {
     assert_eq!(names(), ["one", "lookup"]);
 }
 
-/// An alias of a tool that a pooled connection listed is read in the
-/// inventory: registered again with another target, it is refused.
 #[tokio::test]
 async fn an_alias_of_a_pooled_tool_registered_again_with_another_target_is_not_called() {
     use crate::core::session::{McpServerBinding, McpToolSession};
@@ -1414,10 +1309,6 @@ async fn an_alias_of_a_pooled_tool_registered_again_with_another_target_is_not_c
     );
 }
 
-/// A static server's reconnection lock leaves the map with the last
-/// lease out: a lease waiting on the first keeps the entry, the last one
-/// removes it, and a waiter dropped before it acquires (a cancelled
-/// request) leaves nothing behind.
 #[tokio::test]
 async fn a_reconnection_lock_leaves_the_map_with_its_last_holder() {
     let orchestrator = McpOrchestrator::new_test();
@@ -1440,10 +1331,6 @@ async fn a_reconnection_lock_leaves_the_map_with_its_last_holder() {
     assert!(locks.is_empty(), "a cancelled waiter leaves nothing behind");
 }
 
-/// The callers that dropped during one outage are one wave: the first
-/// runs the recovery cycle, the ones queued behind it read the cycle
-/// that ran while they waited and answer the disconnect without a cycle
-/// of their own.
 #[tokio::test]
 async fn one_recovery_cycle_serves_every_caller_queued_behind_it() {
     let mut config = McpConfig::default();
@@ -1456,8 +1343,6 @@ async fn one_recovery_cycle_serves_every_caller_queued_behind_it() {
     config.servers.push(listed);
     let orchestrator = Arc::new(McpOrchestrator::new_test_with_config(config));
 
-    // The test holds the lock while the wave queues up behind it; its own
-    // clone of the entry outlives the leases, so the count can be read.
     let held = ReconnectionLockLease::take(&orchestrator.reconnection_locks, "listed").await;
     let state = Arc::clone(
         orchestrator
@@ -1496,8 +1381,6 @@ async fn one_recovery_cycle_serves_every_caller_queued_behind_it() {
         "one cycle for the wave"
     );
 
-    // The wave has drained: the next caller starts a cycle of its own, so a
-    // server whose first recovery failed is still retried.
     assert!(orchestrator
         .recover_after_disconnect("listed", None)
         .await
@@ -1509,11 +1392,8 @@ async fn one_recovery_cycle_serves_every_caller_queued_behind_it() {
     );
 }
 
-/// Where nothing listens: a recovery that looks there fails at once.
 const NO_LISTENER: &str = "http://127.0.0.1:1/mcp";
 
-/// A configured server whose connection closed; a recovery looks for it
-/// at `url`.
 async fn closed_server(orchestrator: &McpOrchestrator, name: &str, url: &str) {
     let handler = Arc::new(SmgClientHandler::new(
         name,
@@ -1551,8 +1431,6 @@ async fn closed_server(orchestrator: &McpOrchestrator, name: &str, url: &str) {
     assert!(client.is_transport_closed(), "the server's end closed");
 }
 
-/// A call under a guard, which only turns a call that waits behind the
-/// recovery into a failure.
 async fn guarded_call(
     orchestrator: &McpOrchestrator,
     server: &str,
@@ -1566,18 +1444,38 @@ async fn guarded_call(
     .expect("the call answers at its own deadline, not behind the recovery")
 }
 
-/// A tool of `server` whose call may be replayed.
 fn read_only_tool(server: &str) -> ToolEntry {
     let mut tool = create_test_tool("lookup");
     tool.annotations = Some(rmcp::model::ToolAnnotations::new().read_only(true));
     ToolEntry::from_server_tool(server, tool)
 }
 
-/// A streamable HTTP server of one tool, on a socket of this host. It
-/// answers the handshake, the three listings and every call, each answer
-/// `late` behind its request and none before `silent` has passed since its
-/// start; the first `unanswered` handshakes get no answer at all. It counts
-/// the handshakes it is sent: one a connection attempt.
+fn read_http_request(socket: &mut std::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    use std::io::Read;
+
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut buf).unwrap_or(0);
+        if n == 0 {
+            return None;
+        }
+        request.extend_from_slice(&buf[..n]);
+        let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if request.len() >= end + 4 + length {
+            return Some((head, request.split_off(end + 4)));
+        }
+    }
+}
+
 struct LateServer {
     url: String,
     handshakes: Arc<AtomicUsize>,
@@ -1613,8 +1511,6 @@ impl LateServer {
         }
     }
 
-    /// One request a connection: its head, the body its length names, then
-    /// the answer.
     fn answer(
         mut socket: std::net::TcpStream,
         handshakes: &AtomicUsize,
@@ -1627,29 +1523,10 @@ impl LateServer {
             thread,
         };
 
-        let mut request = Vec::new();
-        let mut buf = [0u8; 4096];
-        let (head, body) = loop {
-            let n = socket.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                return;
-            }
-            request.extend_from_slice(&buf[..n]);
-            let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-                continue;
-            };
-            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-            let length = head
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .and_then(|length| length.trim().parse::<usize>().ok())
-                .unwrap_or(0);
-            if request.len() >= end + 4 + length {
-                break (head, request.split_off(end + 4));
-            }
+        let Some((head, body)) = read_http_request(&mut socket) else {
+            return;
         };
         if !head.starts_with("post ") {
-            // No event stream beside the answers.
             let _ = socket.write_all(
                 b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
@@ -1658,7 +1535,7 @@ impl LateServer {
         let request: Value = serde_json::from_slice(&body).unwrap_or_default();
         let method = request["method"].as_str().unwrap_or_default();
         if method == "initialize" && handshakes.fetch_add(1, Ordering::AcqRel) < unanswered {
-            // No answer: the connection stays open until the client leaves.
+            let mut buf = [0u8; 4096];
             let _ = socket.read(&mut buf);
             return;
         }
@@ -1674,8 +1551,6 @@ impl LateServer {
                 .lines()
                 .find_map(|line| line.strip_prefix("x-account:"))
             {
-                // An account lists a tool of its own beside the shared one,
-                // each described by the account.
                 Some(account) => {
                     let account = account.trim();
                     let tools: Vec<Value> = [account, "lookup"]
@@ -1722,29 +1597,17 @@ impl LateServer {
 
 impl Drop for LateServer {
     fn drop(&mut self) {
-        // Wake the acceptor, so its thread ends with the case.
         self.stop.store(true, Ordering::Release);
         let _ = std::net::TcpStream::connect(self.addr);
     }
 }
 
-/// A call bounds the recovery it waits for: where its server is not back
-/// by the call's deadline, a replayable call ends with its timeout and a
-/// call that must not be replayed with the unknown outcome, whether it
-/// queued behind another call's cycle or started the cycle itself. A cut
-/// ends a wait, not a cycle: the cycle goes on behind the call that
-/// started it, holding its server's lock, and the entry stays; a wait cut
-/// while it queued leaves no lock entry. Shutdown ends the cycle: its lock
-/// goes, and a call behind it answers the disconnect with no cycle.
-/// The three calls wait out the smallest bound the configuration takes,
-/// side by side: the case costs one second a run.
 #[tokio::test]
 async fn a_call_answers_at_its_deadline_while_its_server_recovers() {
     let mut config = McpConfig::default();
     config.pool.call_timeout = 1;
     let mut orchestrator = McpOrchestrator::new_test_with_config(config);
-    // The production budget: the waits between a cycle's connection
-    // attempts outlast the bound.
+    // The production budget: the waits between a cycle's connection attempts outlast the bound.
     orchestrator.reconnection = ReconnectionManager::default();
     closed_server(&orchestrator, "queued", NO_LISTENER).await;
     closed_server(&orchestrator, "running", NO_LISTENER).await;
@@ -1752,8 +1615,6 @@ async fn a_call_answers_at_its_deadline_while_its_server_recovers() {
     let (queued, running) = (read_only_tool("queued"), read_only_tool("running"));
     let order = ToolEntry::from_server_tool("queued", create_test_tool("order"));
 
-    // Two calls queue behind another call's cycle (the test holds that
-    // server's lock); the third runs its server's cycle itself.
     let held = ReconnectionLockLease::take(&orchestrator.reconnection_locks, "queued").await;
     let (replayable, not_replayable, ran_the_cycle) = tokio::join!(
         guarded_call(&orchestrator, "queued", &queued),
@@ -1787,8 +1648,6 @@ async fn a_call_answers_at_its_deadline_while_its_server_recovers() {
         "the entry stays while its cycle runs"
     );
 
-    // Shutdown ends the cycle, which releases its lock; a call behind it
-    // answers the disconnect at once and starts no cycle.
     orchestrator.shutdown_token.cancel();
     timeout(Duration::from_secs(5), async {
         while !orchestrator.reconnection_locks.is_empty() {
@@ -1810,11 +1669,6 @@ async fn a_call_answers_at_its_deadline_while_its_server_recovers() {
     assert!(orchestrator.reconnection_locks.is_empty());
 }
 
-/// A cut ends a wait, never the cycle. The first call is cut while the
-/// cycle still runs; that one cycle reconnects the server, a call it does
-/// not serve reads the call timeout, and the calls that begin behind its
-/// end are served: one connection attempt in all.
-/// The case costs six seconds a run: fifty calls, one every 100 ms.
 #[tokio::test]
 async fn a_recovery_cycle_goes_on_behind_the_calls_cut_at_their_deadlines() {
     let server = LateServer::start(Duration::from_secs(2), Duration::from_millis(300), 0);
@@ -1825,7 +1679,6 @@ async fn a_recovery_cycle_goes_on_behind_the_calls_cut_at_their_deadlines() {
     let dropped = Arc::clone(&orchestrator.static_servers.get("late").unwrap().client);
     let lookup = read_only_tool("late");
 
-    // Whether the cycle has put the server's new connection in its entry.
     let back = || {
         orchestrator
             .static_servers
@@ -1833,8 +1686,6 @@ async fn a_recovery_cycle_goes_on_behind_the_calls_cut_at_their_deadlines() {
             .is_some_and(|entry| !Arc::ptr_eq(&dropped, &entry.client))
     };
 
-    // Each call notes whether its server was back when it began and when
-    // it answered.
     let calls = futures::future::join_all((0..50).map(|nth| {
         let (orchestrator, lookup, back) = (&orchestrator, &lookup, &back);
         async move {
@@ -1846,9 +1697,6 @@ async fn a_recovery_cycle_goes_on_behind_the_calls_cut_at_their_deadlines() {
     }))
     .await;
 
-    // The server answers nothing for two seconds and the bound of a call
-    // is one: the first call is cut while its cycle still runs, and a cut
-    // reads the call timeout.
     let first = calls.first();
     assert!(
         matches!(
@@ -1878,11 +1726,6 @@ async fn a_recovery_cycle_goes_on_behind_the_calls_cut_at_their_deadlines() {
     );
 }
 
-/// Shutdown ends a recovery cycle for every caller behind it. The cancelled
-/// cycle counts itself before it releases its lock, so a caller queued
-/// behind it reads that its wave had a cycle and answers the disconnect
-/// with no cycle of its own; a recovery asked for behind the shutdown
-/// answers at its first poll, so it started no task.
 #[tokio::test]
 async fn shutdown_ends_a_recovery_cycle_for_the_callers_queued_behind_it() {
     use futures::FutureExt;
@@ -1895,7 +1738,6 @@ async fn shutdown_ends_a_recovery_cycle_for_the_callers_queued_behind_it() {
     let dropped = Arc::clone(&orchestrator.static_servers.get("down").unwrap().client);
     let lookup = read_only_tool("down");
 
-    // A lease that queues behind the running cycle, as a caller's does.
     let queued_lease = async {
         timeout(Duration::from_secs(5), async {
             while !orchestrator.reconnection_locks.contains_key("down") {
@@ -1942,9 +1784,6 @@ async fn shutdown_ends_a_recovery_cycle_for_the_callers_queued_behind_it() {
     assert!(orchestrator.reconnection_locks.is_empty());
 }
 
-/// An attempt of a cycle ends at its bound as a failed attempt, and the
-/// cycle's next attempt connects. No call owns a cycle, so its attempts
-/// have a bound of their own.
 #[tokio::test]
 async fn a_recovery_attempt_ends_at_its_bound() {
     let server = LateServer::start(Duration::ZERO, Duration::ZERO, 1);
@@ -1972,10 +1811,6 @@ async fn a_recovery_attempt_ends_at_its_bound() {
     );
 }
 
-/// `shutdown()` returns behind the end of a recovery cycle in flight. The
-/// cycle outlives the call that started it, so no execution counts it;
-/// it holds its server's reconnection lock to its own end, and a cycle
-/// that is gone puts no entry back behind the clears of the shutdown.
 #[tokio::test]
 async fn shutdown_returns_behind_the_end_of_a_recovery_cycle_in_flight() {
     let mut orchestrator = McpOrchestrator::new_test();
@@ -1985,7 +1820,6 @@ async fn shutdown_returns_behind_the_end_of_a_recovery_cycle_in_flight() {
     closed_server(&orchestrator, "down", NO_LISTENER).await;
     let dropped = Arc::clone(&orchestrator.static_servers.get("down").unwrap().client);
 
-    // The call that started the cycle is cut at its deadline.
     let cut = timeout(
         Duration::from_millis(50),
         orchestrator.recover_after_disconnect("down", Some(dropped)),
@@ -2007,9 +1841,6 @@ async fn shutdown_returns_behind_the_end_of_a_recovery_cycle_in_flight() {
     assert!(orchestrator.static_servers.is_empty());
 }
 
-/// The bound of an attempt is the call bound and no less than its default:
-/// a call bound that is disabled or shorter leaves an attempt the default.
-/// Both constructors read it from the config.
 #[tokio::test]
 async fn a_recovery_attempt_is_bound_by_the_call_bound_and_no_less_than_its_default() {
     let default = McpConfig::default().pool.call_timeout;
@@ -2035,9 +1866,6 @@ async fn a_recovery_attempt_is_bound_by_the_call_bound_and_no_less_than_its_defa
     }
 }
 
-/// The client captured before a call, and the recovery after its drop,
-/// are keyed by the server the call reaches: an alias's target, else
-/// the entry's own server, as the disconnect error names it.
 #[test]
 fn a_calls_recovery_is_keyed_by_the_server_it_reaches() {
     let plain = ToolEntry::new(
@@ -2061,12 +1889,10 @@ fn a_calls_recovery_is_keyed_by_the_server_it_reaches() {
 fn test_call_tool_by_name_tool_not_found() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // Insert a tool
     let tool = create_test_tool("existing_tool");
     let entry = ToolEntry::from_server_tool("server1", tool);
     orchestrator.tool_inventory.insert_entry(entry);
 
-    // Search for non-existent tool
     let tools = orchestrator.tool_inventory.list_tools();
     let allowed_servers = ["server1"];
     let matching: Vec<_> = tools
@@ -2076,13 +1902,9 @@ fn test_call_tool_by_name_tool_not_found() {
         })
         .collect();
 
-    // Should find 0 matches
     assert_eq!(matching.len(), 0);
 }
 
-/// The index of connected builtin servers: the first server registered for a type keeps it,
-/// the same settings put back (what a recovery does) change nothing, a connected server
-/// answers before a configured one, and a shutdown leaves the configured one.
 #[tokio::test]
 async fn the_first_connected_server_of_a_builtin_type_answers_until_shutdown() {
     let search = |name: &str, tool: &str| McpServerConfig {
@@ -2119,7 +1941,6 @@ async fn the_first_connected_server_of_a_builtin_type_answers_until_shutdown() {
 
 #[test]
 fn test_find_builtin_server_web_search() {
-    // Create config with a server configured for web_search_preview
     let config = McpConfig {
         servers: vec![McpServerConfig {
             builtin_type: Some(BuiltinToolType::WebSearchPreview),
@@ -2131,7 +1952,6 @@ fn test_find_builtin_server_web_search() {
 
     let orchestrator = McpOrchestrator::new_test_with_config(config);
 
-    // Should find the brave server for web_search_preview
     let result = orchestrator.find_builtin_server(BuiltinToolType::WebSearchPreview);
     assert!(result.is_some());
 
@@ -2139,14 +1959,12 @@ fn test_find_builtin_server_web_search() {
     assert_eq!(server_key, "brave");
     assert_eq!(tool_name, "brave_web_search");
 
-    // Should NOT find a server for code_interpreter
     let result = orchestrator.find_builtin_server(BuiltinToolType::CodeInterpreter);
     assert!(result.is_none());
 }
 
 #[test]
 fn test_find_builtin_server_with_custom_response_format() {
-    // Create config with custom response_format for the tool
     let mut tools = HashMap::new();
     tools.insert(
         "my_search".to_string(),
@@ -2181,7 +1999,6 @@ fn test_find_builtin_server_with_custom_response_format() {
 fn test_find_builtin_server_no_config() {
     let orchestrator = McpOrchestrator::new_test();
 
-    // No servers configured for any builtin type
     assert!(orchestrator
         .find_builtin_server(BuiltinToolType::WebSearchPreview)
         .is_none());
@@ -2193,11 +2010,6 @@ fn test_find_builtin_server_no_config() {
         .is_none());
 }
 
-/// Every client of the crate names `identity` as the content coding it
-/// accepts, so a server that compresses every request naming no coding
-/// answers this one in the clear and the body parses. Without the header
-/// the server sends a gzip body, which the client, built without decoders,
-/// cannot read.
 #[tokio::test]
 async fn every_client_names_identity_so_a_server_compressing_unasked_answers_in_the_clear() {
     use std::{
@@ -2262,9 +2074,8 @@ async fn every_client_names_identity_so_a_server_compressing_unasked_answers_in_
     );
 }
 
-/// Reads one request, its head and as many body bytes as its length names, so
-/// no byte stays unread when the socket closes (a close with unread bytes
-/// resets the connection under the answer). Returns the head.
+/// A close with unread bytes resets the connection under the answer, so the whole request body is
+/// read.
 fn read_request(socket: &mut std::net::TcpStream) -> String {
     use std::io::Read;
     let mut seen = Vec::new();
@@ -2289,11 +2100,6 @@ fn read_request(socket: &mut std::net::TcpStream) -> String {
     }
 }
 
-/// The connect of a server entry whose server answers a redirect to another
-/// address fails with one fixed sentence that names no address, and no header
-/// of the entry reaches the address the redirect names (a 308 keeps the
-/// method, the body and every header but the authorization and cookie ones on
-/// a hop to another address).
 #[tokio::test]
 async fn a_redirect_to_another_address_fails_the_connect_and_no_entry_header_reaches_it() {
     use std::{
@@ -2306,8 +2112,6 @@ async fn a_redirect_to_another_address_fails_the_connect_and_no_entry_header_rea
         thread,
     };
 
-    // The address the redirect names: it counts the requests that carry the
-    // entry's header.
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     let target_addr = target.local_addr().unwrap();
     let keyed = Arc::new(AtomicUsize::new(0));
@@ -2364,9 +2168,6 @@ async fn a_redirect_to_another_address_fails_the_connect_and_no_entry_header_rea
     assert_eq!(keyed.load(Ordering::SeqCst), 0);
 }
 
-/// A server that answers its first `redirects` requests with a 307 to the
-/// location `location` writes from its own address and every later one with
-/// a 200, and counts the connections it takes.
 fn redirecting_server(
     location: impl Fn(std::net::SocketAddr) -> String,
     redirects: usize,
@@ -2404,8 +2205,6 @@ fn redirecting_server(
     (addr, taken)
 }
 
-/// A redirect inside the origin of the entry (its scheme, host and port, as
-/// a server mounted under a path answers the slash form) is followed.
 #[tokio::test]
 async fn a_redirect_inside_the_origin_of_the_entry_is_followed() {
     let (addr, taken) = redirecting_server(|addr| format!("http://{addr}/mcp/"), 1);
@@ -2422,8 +2221,6 @@ async fn a_redirect_inside_the_origin_of_the_entry_is_followed() {
     assert_eq!(taken.load(Ordering::SeqCst), 2);
 }
 
-/// A redirect loop inside the origin of the entry ends in an error at the hop
-/// limit: the first request and ten followed hops reach the server.
 #[tokio::test]
 async fn a_redirect_loop_inside_the_origin_ends_in_an_error_at_the_hop_limit() {
     let (addr, taken) = redirecting_server(|addr| format!("http://{addr}/mcp/"), usize::MAX);
@@ -2439,8 +2236,6 @@ async fn a_redirect_loop_inside_the_origin_ends_in_an_error_at_the_hop_limit() {
     assert_eq!(taken.load(Ordering::SeqCst), 11);
 }
 
-/// A redirect to another host on the same port is an error that reads the
-/// fixed sentence, and the server takes one connection.
 #[tokio::test]
 async fn a_redirect_to_another_host_on_the_same_port_is_an_error() {
     let (addr, taken) =
@@ -2458,8 +2253,6 @@ async fn a_redirect_to_another_host_on_the_same_port_is_an_error() {
     assert_eq!(taken.load(Ordering::SeqCst), 1);
 }
 
-/// A redirect to another scheme on the same host and port is an error that
-/// reads the fixed sentence, and the server takes one connection.
 #[tokio::test]
 async fn a_redirect_to_another_scheme_on_the_same_host_and_port_is_an_error() {
     let (addr, taken) = redirecting_server(|addr| format!("https://{addr}/mcp/"), 1);
@@ -2476,8 +2269,6 @@ async fn a_redirect_to_another_scheme_on_the_same_host_and_port_is_an_error() {
     assert_eq!(taken.load(Ordering::SeqCst), 1);
 }
 
-/// A server that answers every call. With a gate it first says that the call
-/// reached it and then waits to be released.
 struct Whoami(Option<[Arc<tokio::sync::Notify>; 2]>);
 
 impl rmcp::ServerHandler for Whoami {
@@ -2502,10 +2293,6 @@ impl rmcp::ServerHandler for Whoami {
     }
 }
 
-/// Lists `whoami` under `category` for the server at `url` and pools a
-/// connection to `server`, served in memory, as the one a request made to
-/// that address. Returns a session bound to that connection and the served
-/// end, which answers while it is held.
 async fn pooled_whoami<'a>(
     orchestrator: &'a McpOrchestrator,
     url: &str,
@@ -2555,9 +2342,6 @@ fn whoami_call() -> ToolExecutionInput {
     }
 }
 
-/// The latency stats of a dynamic server's tools leave with its last pooled
-/// connection: three addresses called in turn through a pool of one leave
-/// the stats of the one still pooled.
 #[tokio::test]
 async fn a_dynamic_servers_latency_stats_leave_with_its_pooled_connection() {
     let mut config = McpConfig::default();
@@ -2570,7 +2354,6 @@ async fn a_dynamic_servers_latency_stats_leave_with_its_pooled_connection() {
     ];
 
     for url in urls {
-        // Pooling this address evicts the one before it.
         let (session, _served) =
             pooled_whoami(orchestrator, url, ToolCategory::Dynamic, Whoami(None)).await;
         let output = session.execute_tool(whoami_call()).await;
@@ -2586,10 +2369,6 @@ async fn a_dynamic_servers_latency_stats_leave_with_its_pooled_connection() {
     assert_eq!(held, [urls[2]]);
 }
 
-/// A call still in flight when its dynamic server's last pooled connection
-/// is evicted ends behind the eviction and keeps no latency stats. A tool
-/// listed as a configured server's keeps them: it has no pooled connection
-/// to leave with.
 #[tokio::test]
 async fn a_call_ending_behind_its_servers_eviction_keeps_no_latency_stats() {
     let url = "http://slow.example/mcp";
@@ -2606,7 +2385,6 @@ async fn a_call_ending_behind_its_servers_eviction_keeps_no_latency_stats() {
             timeout(Duration::from_secs(10), reached.notified())
                 .await
                 .expect("the call reached its server");
-            // A second address takes the one place of the pool.
             let other = "http://other.example/mcp";
             let pooled = pooled_whoami(orchestrator, other, category, Whoami(None)).await;
             assert!(!orchestrator
@@ -2624,8 +2402,6 @@ async fn a_call_ending_behind_its_servers_eviction_keeps_no_latency_stats() {
     }
 }
 
-/// A server that answers one tool a page, its description `description_len`
-/// bytes long, and names a next page until page `last`, or always.
 struct Paging {
     pages: Arc<AtomicUsize>,
     last: Option<usize>,
@@ -2657,8 +2433,6 @@ impl rmcp::ServerHandler for Paging {
     }
 }
 
-/// The tool listing of a [`Paging`] server through an in-process client,
-/// with the count of the pages it was asked.
 async fn list_paging(
     last: Option<usize>,
     description_len: usize,
@@ -2674,7 +2448,7 @@ async fn list_paging(
     let (server_io, client_io) = tokio::io::duplex(4096);
     let (server, client) = tokio::join!(server.serve(server_io), ().serve(client_io));
     let (_server, client) = (server.unwrap(), client.unwrap());
-    let listing = tools_of(&client, "paging", ToolCategory::Dynamic);
+    let listing = tools_of(&client, "paging", "paging", ToolCategory::Dynamic);
     let listed = timeout(Duration::from_secs(20), listing)
         .await
         .expect("the listing ends");
@@ -2709,7 +2483,6 @@ async fn a_tool_listing_past_the_bytes_of_one_message_fails() {
     assert_eq!(pages, 4);
 }
 
-/// A listing whose items pass the byte bound by a single byte fails.
 #[tokio::test]
 async fn a_listing_one_byte_past_the_byte_bound_fails() {
     // A text serializes to its letters and two quotes.
@@ -2730,8 +2503,6 @@ async fn a_listing_one_byte_past_the_byte_bound_fails() {
     assert!(error.contains("bytes"), "{error}");
 }
 
-/// A listing of one page is taken as the server sent it, whatever its bytes;
-/// once a listing names a second page its bytes count from its first page.
 #[tokio::test]
 async fn a_listing_counts_its_bytes_once_it_names_a_second_page() {
     let item = "x".repeat(MAX_LISTING_BYTES);
@@ -2754,8 +2525,6 @@ async fn a_listing_counts_its_bytes_once_it_names_a_second_page() {
     assert!(error.contains("bytes"), "{error}");
 }
 
-/// A listing whose items fill the byte bound to its last byte is taken: the
-/// bound is the most bytes the items of a listing hold.
 #[tokio::test]
 async fn a_listing_whose_items_fill_the_byte_bound_is_taken() {
     // A text serializes to its letters and two quotes.
@@ -2773,8 +2542,6 @@ async fn a_listing_whose_items_fill_the_byte_bound_is_taken() {
     assert_eq!(listed.map(|items| items.len()), Ok(2));
 }
 
-/// An item that cannot be serialized counts past the byte bound, so a
-/// listing that names a second page fails on it.
 #[tokio::test]
 async fn a_listing_fails_on_an_item_that_cannot_be_serialized() {
     struct Unserializable;
@@ -2796,8 +2563,6 @@ async fn a_listing_fails_on_an_item_that_cannot_be_serialized() {
     assert!(error.contains("bytes"), "{error}");
 }
 
-/// The refresh of a configured server whose tool listing never ends gives
-/// way, at the attempt bound, to the refresh asked behind it.
 #[tokio::test]
 async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
     use rmcp::{
@@ -2806,7 +2571,6 @@ async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
         RoleServer, ServerHandler, ServiceExt,
     };
 
-    /// A server whose tool listing never answers.
     struct Silent;
     impl ServerHandler for Silent {
         fn get_info(&self) -> ServerConfig {
@@ -2885,11 +2649,61 @@ async fn a_refresh_whose_tool_listing_never_ends_gives_way_to_the_next() {
     assert!(refreshed.is_ok(), "the refresh behind never ran");
 }
 
-/// The messages of the warnings written on the thread it is the default of.
-#[derive(Clone, Default)]
-struct Warnings(Arc<parking_lot::Mutex<Vec<String>>>);
+struct CapturedEvent {
+    level: tracing::Level,
+    target: &'static str,
+    message: String,
+}
 
-impl tracing::Subscriber for Warnings {
+#[derive(Clone, Default)]
+struct LogCapture(Arc<parking_lot::Mutex<Vec<CapturedEvent>>>);
+
+struct LogCaptureGuard {
+    _default: tracing::subscriber::DefaultGuard,
+    // A second live dispatcher prevents tracing's single-dispatcher callsite cache from disabling
+    // events when parallel unsubscribed tests reach the same callsite first.
+    _second: tracing::Dispatch,
+}
+
+impl LogCapture {
+    fn install(&self) -> LogCaptureGuard {
+        use tracing::subscriber::NoSubscriber;
+
+        let second = tracing::Dispatch::new(NoSubscriber::default());
+        let default = tracing::subscriber::set_default(self.clone());
+        LogCaptureGuard {
+            _default: default,
+            _second: second,
+        }
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .map(|event| event.message.clone())
+            .collect()
+    }
+
+    fn smg_mcp_events(&self) -> Vec<(tracing::Level, String)> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|event| {
+                matches!(event.level, tracing::Level::INFO | tracing::Level::WARN)
+                    && event.target.starts_with("smg_mcp")
+            })
+            .map(|event| (event.level, event.message.clone()))
+            .collect()
+    }
+
+    fn clear(&self) {
+        self.0.lock().clear();
+    }
+}
+
+impl tracing::Subscriber for LogCapture {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
         true
     }
@@ -2913,11 +2727,13 @@ impl tracing::Subscriber for Warnings {
             }
         }
 
-        if *event.metadata().level() == tracing::Level::WARN {
-            let mut message = String::new();
-            event.record(&mut Message(&mut message));
-            self.0.lock().push(message);
-        }
+        let mut message = String::new();
+        event.record(&mut Message(&mut message));
+        self.0.lock().push(CapturedEvent {
+            level: *event.metadata().level(),
+            target: event.metadata().target(),
+            message,
+        });
     }
 
     fn enter(&self, _: &tracing::span::Id) {}
@@ -2927,8 +2743,8 @@ impl tracing::Subscriber for Warnings {
 
 #[tokio::test]
 async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
-    let warnings = Warnings::default();
-    let _default = tracing::subscriber::set_default(warnings.clone());
+    let logs = LogCapture::default();
+    let _guard = logs.install();
 
     let listed = listed_within(
         Duration::from_millis(1),
@@ -2940,7 +2756,846 @@ async fn a_listing_that_does_not_end_in_time_gives_way_with_a_warning() {
 
     assert!(listed.is_none());
     assert_eq!(
-        *warnings.0.lock(),
+        logs.warnings(),
         ["Listing prompts from 'slow' did not end in time"]
     );
+}
+
+#[derive(Clone, Copy)]
+enum ListToolsOutcome {
+    Empty,
+    Error(&'static str),
+    Stall,
+    StallOnce,
+    DropConnection,
+    HttpStatus(u16),
+}
+
+struct DynamicListServer {
+    url: String,
+    deletes: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    addr: std::net::SocketAddr,
+}
+
+impl DynamicListServer {
+    fn start(outcome: ListToolsOutcome) -> Self {
+        use std::{net::TcpListener, thread};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let list_calls = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (counted, calls, stopped) = (
+            Arc::clone(&deletes),
+            Arc::clone(&list_calls),
+            Arc::clone(&stop),
+        );
+        thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(socket) = socket else { break };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let counted = Arc::clone(&counted);
+                let calls = Arc::clone(&calls);
+                let stopped = Arc::clone(&stopped);
+                thread::spawn(move || Self::answer(socket, &counted, &calls, &stopped, outcome));
+            }
+        });
+        Self {
+            url: format!("http://{addr}/mcp"),
+            deletes,
+            stop,
+            addr,
+        }
+    }
+
+    fn hold_until_closed(socket: &mut std::net::TcpStream, stop: &AtomicBool) {
+        use std::io::{ErrorKind, Read};
+
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+        let mut buf = [0u8; 64];
+        while !stop.load(Ordering::Acquire) {
+            match socket.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn answer(
+        mut socket: std::net::TcpStream,
+        deletes: &AtomicUsize,
+        list_calls: &AtomicUsize,
+        stop: &AtomicBool,
+        outcome: ListToolsOutcome,
+    ) {
+        use std::io::Write;
+
+        let Some((head, body)) = read_http_request(&mut socket) else {
+            return;
+        };
+        if head.starts_with("delete ") {
+            deletes.fetch_add(1, Ordering::AcqRel);
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if !head.starts_with("post ") {
+            let _ = socket.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let request: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if request.get("id").is_none() {
+            let _ = socket.write_all(
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return;
+        }
+        let method = request["method"].as_str().unwrap_or_default();
+        let (extra_header, payload) = match method {
+            "initialize" => (
+                "Mcp-Session-Id: dyn-session\r\n",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "dyn-list", "version": "0" },
+                    },
+                }),
+            ),
+            "tools/list" => match outcome {
+                ListToolsOutcome::Empty => (
+                    "",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": { "tools": [] },
+                    }),
+                ),
+                ListToolsOutcome::Error(message) => (
+                    "",
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "error": { "code": -32603, "message": message },
+                    }),
+                ),
+                ListToolsOutcome::Stall => {
+                    Self::hold_until_closed(&mut socket, stop);
+                    return;
+                }
+                ListToolsOutcome::StallOnce => {
+                    if list_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                        Self::hold_until_closed(&mut socket, stop);
+                        return;
+                    }
+                    (
+                        "",
+                        serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": {
+                                "tools": [{
+                                    "name": "lookup",
+                                    "description": "Dynamic lookup tool",
+                                    "inputSchema": { "type": "object" },
+                                }],
+                            },
+                        }),
+                    )
+                }
+                ListToolsOutcome::DropConnection => return,
+                ListToolsOutcome::HttpStatus(status) => {
+                    let answer = format!(
+                        "HTTP/1.1 {status} Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(answer.as_bytes());
+                    return;
+                }
+            },
+            _ => (
+                "",
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {},
+                }),
+            ),
+        };
+        let body = payload.to_string();
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(answer.as_bytes());
+    }
+}
+
+impl Drop for DynamicListServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+    }
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_propagates_list_tools_error_and_does_not_register() {
+    let server = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-fail",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+
+    let err = ctx
+        .add_dynamic_server(&streamable("dyn-failing", &server.url))
+        .await
+        .expect_err("failed tools/list must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-failing") && message.contains("catalog unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(ctx.dynamic_server_keys().is_empty());
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(server.deletes.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_allows_empty_tool_list() {
+    let server = DynamicListServer::start(ListToolsOutcome::Empty);
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-empty",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+
+    ctx.add_dynamic_server(&streamable("dyn-empty", &server.url))
+        .await
+        .expect("empty tools/list must succeed");
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-empty".to_string()]);
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(server.deletes.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_replaces_stale_tools_when_reregistered_empty() {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let empty_server = DynamicListServer::start(ListToolsOutcome::Empty);
+    let orchestrator = McpOrchestrator::new_test();
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-rereg-empty",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    ctx.add_dynamic_server(&streamable("dyn-other", &with_tools.url))
+        .await
+        .expect("other server registration succeeds");
+
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &empty_server.url))
+        .await
+        .expect("re-registration with empty tools succeeds");
+
+    let mut listed: Vec<(String, String)> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.server_key().to_string(),
+                entry.tool_name().to_string(),
+            )
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        vec![
+            ("dyn-other".to_string(), "lookup".to_string()),
+            ("static".to_string(), "base_tool".to_string()),
+        ]
+    );
+    let mut keys = ctx.dynamic_server_keys();
+    keys.sort();
+    assert_eq!(keys, vec!["dyn-other".to_string(), "dyn-rereg".to_string()]);
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_preserves_existing_tools_and_client_when_reregistration_fails(
+) {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let failing = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
+    let orchestrator = McpOrchestrator::new_test();
+
+    let ctx = orchestrator.create_request_context(
+        "req-rereg-fail",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    ctx.add_dynamic_server(&streamable("dyn-rereg", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    let before_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-rereg").unwrap());
+
+    let err = ctx
+        .add_dynamic_server(&streamable("dyn-rereg", &failing.url))
+        .await
+        .expect_err("failed re-registration must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-rereg") && message.contains("catalog unavailable")
+        ),
+        "unexpected error: {err:?}"
+    );
+    let after_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-rereg").unwrap());
+    assert!(Arc::ptr_eq(&before_client, &after_client));
+    let listed: Vec<(String, String)> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| {
+            (
+                entry.server_key().to_string(),
+                entry.tool_name().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![("dyn-rereg".to_string(), "lookup".to_string())]
+    );
+    assert_eq!(failing.deletes.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_context_add_dynamic_server_holds_tools_lock_across_client_insert() {
+    let server = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let orchestrator = McpOrchestrator::new_test();
+    let ctx = orchestrator.create_request_context(
+        "req-lock-order",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+    let config = streamable("dyn-lock", &server.url);
+
+    let handle = tokio::runtime::Handle::current();
+    let (writer_queued, held_across_client_lock, result) = std::thread::scope(|scope| {
+        let clients_guard = ctx.dynamic_clients.read();
+        let waiter = scope.spawn(|| handle.block_on(ctx.add_dynamic_server(&config)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut writer_queued = false;
+        while Instant::now() < deadline && !waiter.is_finished() {
+            if ctx.dynamic_clients.try_read().is_none() {
+                writer_queued = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let held_across_client_lock = writer_queued && ctx.dynamic_tools.try_read().is_none();
+        drop(clients_guard);
+        (
+            writer_queued,
+            held_across_client_lock,
+            waiter.join().unwrap(),
+        )
+    });
+    result.expect("adding dynamic server succeeds");
+    assert!(writer_queued, "timed out waiting for dynamic_clients write");
+    assert!(
+        held_across_client_lock,
+        "dynamic_tools lock was released before dynamic_clients was updated"
+    );
+    assert_eq!(ctx.dynamic_server_keys(), vec!["dyn-lock".to_string()]);
+}
+
+#[tokio::test]
+async fn connect_dynamic_server_times_out_when_tool_listing_stalls() {
+    let server = DynamicListServer::start(ListToolsOutcome::StallOnce);
+    let mut orchestrator = McpOrchestrator::new_test();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(100);
+
+    let first = timeout(
+        Duration::from_secs(5),
+        orchestrator.connect_dynamic_server(streamable("dyn-stalled", &server.url)),
+    )
+    .await
+    .expect("stalled tools/list must time out at listing bound")
+    .expect("stalled listing returns ConnectedServer with list_error");
+    assert_eq!(
+        first.list_error.as_deref(),
+        Some("the tool listing did not end in time")
+    );
+    assert!(!orchestrator.connection_pool.is_listed(&first.pool_key));
+    assert_eq!(
+        orchestrator
+            .pooled_tools(&first.pool_key)
+            .expect("pooled entry exists after timeout")
+            .len(),
+        0
+    );
+    assert!(orchestrator
+        .list_tools_for_servers(std::slice::from_ref(&first.server_key))
+        .is_empty());
+
+    orchestrator.reconnect_attempt_bound = Duration::from_secs(5);
+    let second = timeout(
+        Duration::from_secs(5),
+        orchestrator.connect_dynamic_server(streamable("dyn-stalled", &server.url)),
+    )
+    .await
+    .expect("subsequent connect retries listing")
+    .expect("second listing succeeds");
+    assert_eq!(second.list_error, None);
+    assert!(orchestrator.connection_pool.is_listed(&second.pool_key));
+    let pooled = orchestrator
+        .pooled_tools(&second.pool_key)
+        .expect("pooled entry exists after retry");
+    assert_eq!(pooled.len(), 1);
+    assert_eq!(pooled[0].tool_name(), "lookup");
+    assert_eq!(pooled[0].category, ToolCategory::Dynamic);
+    let listed = orchestrator.list_tools_for_servers(std::slice::from_ref(&second.server_key));
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].tool_name(), "lookup");
+    assert_eq!(listed[0].category, ToolCategory::Dynamic);
+}
+
+#[tokio::test]
+async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes() {
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+
+    let cases = [
+        (ListToolsOutcome::Stall, tracing::Level::WARN),
+        (ListToolsOutcome::Empty, tracing::Level::INFO),
+        (
+            ListToolsOutcome::Error("catalog unavailable"),
+            tracing::Level::WARN,
+        ),
+        (ListToolsOutcome::DropConnection, tracing::Level::WARN),
+        (ListToolsOutcome::HttpStatus(503), tracing::Level::WARN),
+    ];
+
+    for (outcome, expected_level) in cases {
+        let server = DynamicListServer::start(outcome);
+        let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+
+        for (name, expected_label) in [
+            ("dyn-secret", "dyn-secret"),
+            (secret_url.as_str(), "unnamed"),
+        ] {
+            let mut orchestrator = McpOrchestrator::new_test();
+            orchestrator.reconnect_attempt_bound = match outcome {
+                ListToolsOutcome::Stall => Duration::from_millis(100),
+                _ => Duration::from_secs(5),
+            };
+            logs.clear();
+
+            let connected = timeout(
+                Duration::from_secs(5),
+                orchestrator.connect_dynamic_server(streamable(name, &secret_url)),
+            )
+            .await
+            .expect("dynamic tools/list must complete within timeout")
+            .expect("connect_dynamic_server returns ConnectedServer");
+            assert_eq!(connected.server_key, secret_url);
+
+            let logged = logs.smg_mcp_events();
+            assert_eq!(logged.len(), 1, "unexpected logs: {logged:?}");
+            assert_eq!(logged[0].0, expected_level);
+            match outcome {
+                ListToolsOutcome::Stall => {
+                    assert_eq!(
+                        connected.list_error.as_deref(),
+                        Some("the tool listing did not end in time")
+                    );
+                    assert_eq!(
+                        logged[0].1,
+                        format!("Listing tools from '{expected_label}' did not end in time")
+                    );
+                }
+                ListToolsOutcome::Empty => {
+                    assert_eq!(connected.list_error, None);
+                    assert_eq!(
+                        logged[0].1,
+                        format!("Discovered 0 tools from '{expected_label}'")
+                    );
+                }
+                ListToolsOutcome::Error(message) => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    assert!(list_err.contains(message), "unexpected error: {list_err}");
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::DropConnection => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    assert!(!list_err.is_empty(), "dropped connection must fail listing");
+                    assert!(
+                        !list_err.contains("s3cr3t")
+                            && !list_err.contains("tok123")
+                            && !list_err.contains("api_key"),
+                        "list_error leaked URL secrets: {list_err}"
+                    );
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::HttpStatus(status) => {
+                    let list_err = connected.list_error.as_deref().unwrap_or_default();
+                    let status_text = status.to_string();
+                    assert!(
+                        list_err.contains(&status_text),
+                        "list_error dropped HTTP status {status}: {list_err}"
+                    );
+                    assert!(
+                        !list_err.contains("s3cr3t")
+                            && !list_err.contains("tok123")
+                            && !list_err.contains("api_key"),
+                        "list_error leaked URL secrets: {list_err}"
+                    );
+                    assert!(
+                        logged[0].1.starts_with(&format!(
+                            "Failed to list tools from '{expected_label}': "
+                        )) && logged[0].1.contains(&status_text),
+                        "unexpected warning: {}",
+                        logged[0].1
+                    );
+                }
+                ListToolsOutcome::StallOnce => panic!("unexpected outcome"),
+            }
+            assert!(
+                !logged[0].1.contains("s3cr3t")
+                    && !logged[0].1.contains("tok123")
+                    && !logged[0].1.contains("api_key"),
+                "log leaked URL secrets: {}",
+                logged[0].1
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn listing_error_message_redacts_reqwest_status_url() {
+    use std::any::TypeId;
+
+    use rmcp::transport::DynamicTransportError;
+
+    let server = DynamicListServer::start(ListToolsOutcome::HttpStatus(503));
+    let secret_url = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+    let err = build_http_client(None, None, &HashMap::new())
+        .expect("HTTP client builds")
+        .post(&secret_url)
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        }))
+        .send()
+        .await
+        .expect("503 response arrives")
+        .error_for_status()
+        .expect_err("503 is an HTTP status error");
+    let raw = err.to_string();
+    assert!(
+        raw.contains("api_key=tok123"),
+        "expected reqwest Display to include query string: {raw}"
+    );
+    let service_err = ServiceError::TransportSend(DynamicTransportError::from_parts(
+        "streamable",
+        TypeId::of::<()>(),
+        Box::new(StreamableHttpError::Client(err)),
+    ));
+    let redacted = listing_error_message(&service_err);
+    assert_eq!(
+        redacted,
+        "Transport send error: HTTP status 503 Service Unavailable"
+    );
+}
+
+#[tokio::test]
+async fn request_context_add_dynamic_server_times_out_when_tool_listing_stalls() {
+    let with_tools = LateServer::start(Duration::ZERO, Duration::ZERO, 0);
+    let stalled = DynamicListServer::start(ListToolsOutcome::Stall);
+    let mut orchestrator = McpOrchestrator::new_test();
+    orchestrator.reconnect_attempt_bound = Duration::from_millis(300);
+    orchestrator
+        .tool_inventory
+        .insert_entry(ToolEntry::from_server_tool(
+            "static",
+            create_test_tool("base_tool"),
+        ));
+
+    let ctx = orchestrator.create_request_context(
+        "req-add-dyn-timeout",
+        TenantContext::new("tenant-1"),
+        ApprovalMode::PolicyOnly,
+    );
+
+    let err = timeout(
+        Duration::from_secs(5),
+        ctx.add_dynamic_server(&streamable("dyn-stalled", &stalled.url)),
+    )
+    .await
+    .expect("stalled tools/list must time out at listing bound")
+    .expect_err("stalled tools/list must propagate an error");
+    assert!(
+        matches!(
+            &err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-stalled")
+                    && message.contains("the tool listing did not end in time")
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert!(ctx.dynamic_server_keys().is_empty());
+    let listed: Vec<String> = ctx
+        .list_tools()
+        .into_iter()
+        .map(|entry| entry.tool_name().to_string())
+        .collect();
+    assert_eq!(listed, vec!["base_tool".to_string()]);
+    assert_eq!(stalled.deletes.load(Ordering::Acquire), 1);
+
+    ctx.add_dynamic_server(&streamable("dyn-existing", &with_tools.url))
+        .await
+        .expect("initial registration succeeds");
+    let before_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-existing").unwrap());
+    let existing_tool = ctx
+        .list_tools()
+        .into_iter()
+        .find(|entry| entry.server_key() == "dyn-existing")
+        .expect("registered dynamic tool present");
+    assert_eq!(existing_tool.category, ToolCategory::Dynamic);
+
+    let rereg_err = timeout(
+        Duration::from_secs(5),
+        ctx.add_dynamic_server(&streamable("dyn-existing", &stalled.url)),
+    )
+    .await
+    .expect("stalled re-registration must time out at listing bound")
+    .expect_err("stalled re-registration must propagate an error");
+    assert!(
+        matches!(
+            &rereg_err,
+            McpError::ConnectionFailed(message)
+                if message.contains("dyn-existing")
+                    && message.contains("the tool listing did not end in time")
+        ),
+        "unexpected error: {rereg_err:?}"
+    );
+    let after_client = Arc::clone(ctx.dynamic_clients.read().get("dyn-existing").unwrap());
+    assert!(Arc::ptr_eq(&before_client, &after_client));
+    assert!(ctx
+        .list_tools()
+        .iter()
+        .any(|entry| entry.server_key() == "dyn-existing" && entry.tool_name() == "lookup"));
+    assert_eq!(stalled.deletes.load(Ordering::Acquire), 2);
+}
+
+#[tokio::test]
+async fn tools_within_times_out_at_bound_and_tags_category() {
+    use rmcp::{
+        model::{ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig},
+        service::RequestContext,
+        RoleServer, ServerHandler, ServiceExt,
+    };
+
+    struct Silent;
+    impl ServerHandler for Silent {
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, rmcp::ErrorData> {
+            std::future::pending().await
+        }
+    }
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (silent_server, silent_client) = tokio::join!(Silent.serve(server_io), ().serve(client_io));
+    let (_silent_server, silent_client) = (silent_server.unwrap(), silent_client.unwrap());
+
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+    let bound = Duration::from_millis(20);
+    let err = timeout(
+        Duration::from_secs(5),
+        tools_within(
+            bound,
+            &silent_client,
+            "http://user:secret@slow.example/mcp?k=1",
+            "slow-dyn",
+            ToolCategory::Dynamic,
+        ),
+    )
+    .await
+    .expect("tools_within must end at its bound")
+    .expect_err("stalled tools/list must time out");
+    assert_eq!(err, "the tool listing did not end in time");
+    assert_eq!(
+        logs.warnings(),
+        ["Listing tools from 'slow-dyn' did not end in time"]
+    );
+
+    let pages = Arc::new(AtomicUsize::new(0));
+    let paging = Paging {
+        pages: Arc::clone(&pages),
+        last: Some(1),
+        description_len: 1,
+    };
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let (fast_server, fast_client) = tokio::join!(paging.serve(server_io), ().serve(client_io));
+    let (_fast_server, fast_client) = (fast_server.unwrap(), fast_client.unwrap());
+    for category in [ToolCategory::Static, ToolCategory::Dynamic] {
+        pages.store(0, Ordering::SeqCst);
+        let entries = tools_within(
+            Duration::from_secs(5),
+            &fast_client,
+            "http://fast.example/mcp",
+            "fast",
+            category,
+        )
+        .await
+        .expect("fast tools/list succeeds");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].server_key(), "http://fast.example/mcp");
+        assert_eq!(entries[0].category, category);
+    }
+}
+
+#[tokio::test]
+async fn configured_static_servers_track_unconnected_and_retrying_labels() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let port = listener.local_addr().expect("listener addr").port();
+    let unreachable = |name: &str| McpServerConfig {
+        name: name.to_string(),
+        transport: McpTransport::Streamable {
+            url: format!("http://127.0.0.1:{port}/mcp"),
+            token: None,
+            headers: HashMap::new(),
+        },
+        proxy: None,
+        required: false,
+        tools: None,
+        builtin_type: None,
+        builtin_tool_name: None,
+        internal: false,
+    };
+    let accept = async {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let config = McpConfig {
+        servers: vec![unreachable("from-config")],
+        ..Default::default()
+    };
+    let orchestrator = tokio::select! {
+        res = McpOrchestrator::new(config) => res,
+        res = accept => res,
+    }
+    .expect("optional failure initializes orchestrator");
+
+    assert!(!orchestrator.has_static_server("from-config"));
+    assert!(orchestrator.has_configured_static_server("from-config"));
+    assert!(!orchestrator.has_configured_static_server("unknown"));
+
+    orchestrator.note_configured_static_servers(["queued".to_string()]);
+    assert!(!orchestrator.has_static_server("queued"));
+    assert!(orchestrator.has_configured_static_server("queued"));
+
+    let retry_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind retry listener");
+    let retry_port = retry_listener.local_addr().expect("retry addr").port();
+    let retry_cfg = McpServerConfig {
+        name: "retrying".to_string(),
+        transport: McpTransport::Streamable {
+            url: format!("http://127.0.0.1:{retry_port}/mcp"),
+            token: None,
+            headers: HashMap::new(),
+        },
+        proxy: None,
+        required: false,
+        tools: None,
+        builtin_type: None,
+        builtin_tool_name: None,
+        internal: false,
+    };
+    let retry_accept = async {
+        while let Ok((stream, _)) = retry_listener.accept().await {
+            drop(stream);
+        }
+        std::future::pending().await
+    };
+    let res = tokio::select! {
+        res = orchestrator.connect_static_server(&retry_cfg) => res,
+        res = retry_accept => res,
+    };
+    assert!(res.is_err());
+    assert!(!orchestrator.has_static_server("retrying"));
+    assert!(orchestrator.has_configured_static_server("retrying"));
 }

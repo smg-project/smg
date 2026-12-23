@@ -1,6 +1,6 @@
 //! What crosses the link between a gateway and its controller: bytes and HTTP/2 frames each
 //! way, counted by a TCP proxy between the two. The measurements run by name:
-//! `cargo test -p smg-grand-central --features client --test fleet wire:: -- --ignored --nocapture --test-threads=1`.
+//! `cargo test -p smg-grand-central --features follower,controller --test fleet wire:: -- --ignored --nocapture --test-threads=1`.
 
 use std::{
     future::Future,
@@ -46,10 +46,8 @@ const DATA: u8 = 0x0;
 
 const HEADERS: u8 = 0x1;
 
-/// Each measured case's bound.
 const CASE: Duration = Duration::from_secs(60);
 
-/// A request's bytes above this mean the proxy counted something twice.
 const MOST_A_REQUEST: u64 = 64 * 1024;
 
 const ASKER: &str = "wire-gateway";
@@ -77,7 +75,6 @@ const PAIR_PLAN: &str = r#"{
   "bindings": [ { "plan": "pd-pair", "profile": { "prefill": "side", "decode": "side" } } ]
 }"#;
 
-/// 1,024 prompt tokens at 16 tokens a block.
 const PROMPT_TOKENS: u32 = 1_024;
 
 const BLOCK_TOKENS: u32 = 16;
@@ -86,7 +83,6 @@ const OUTPUT_TOKENS: u32 = 128;
 
 const DURATION_MICROS: u32 = 100_000;
 
-/// One direction's bytes and its frames by type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     bytes: u64,
@@ -114,7 +110,6 @@ impl Sub for Counts {
     }
 }
 
-/// One direction's counters, shared by every connection through the proxy.
 #[derive(Debug, Default)]
 struct Tally {
     bytes: AtomicU64,
@@ -143,14 +138,11 @@ impl Tally {
     }
 }
 
-/// Finds each frame's header in one direction's bytes, wherever the reads cut them.
 #[derive(Debug)]
 struct FrameReader {
-    /// Preface bytes still to pass.
     preface: usize,
     header: [u8; FRAME_HEADER],
     filled: usize,
-    /// Payload bytes still to pass.
     payload: usize,
 }
 
@@ -201,8 +193,6 @@ impl FrameReader {
     }
 }
 
-/// Forwards each connection made to `address` to the controller's gateway listener, counting
-/// what the gateway sent and what it was told. Its drop ends every connection.
 struct Proxy {
     address: SocketAddr,
     sent: Arc<Tally>,
@@ -230,7 +220,6 @@ impl Proxy {
         })
     }
 
-    /// Each way's counts, or why they no longer hold all the link's traffic.
     fn counts(&mut self) -> Result<(Counts, Counts), String> {
         match self.serving.try_join_next() {
             None => Ok((self.sent.counts(), self.told.counts())),
@@ -305,7 +294,6 @@ async fn pump(
     }
 }
 
-/// The asks before the first count and before the second; `WIRE_FAST=1` asks fewer.
 fn asks() -> (u64, u64, &'static str) {
     if std::env::var("WIRE_FAST").is_ok_and(|fast| fast == "1") {
         (50, 250, "fast")
@@ -331,7 +319,6 @@ impl Kind {
     }
 }
 
-/// A harness whose workers are healthy, and a link to its controller through a proxy.
 async fn proxied(kind: Kind) -> Result<(Harness, Proxy, Link), String> {
     let mut harness = Harness::start().await?;
     let (shapes, sides): (&[Shape], &[(&str, Role)]) = match kind {
@@ -363,9 +350,6 @@ async fn proxied(kind: Kind) -> Result<(Harness, Proxy, Link), String> {
     Ok((harness, proxy, link))
 }
 
-/// What the gateway's placing call states of the `n`th request of a prompt of [`PROMPT_TOKENS`]
-/// tokens: a seed, the prompt's size and partition, and the hashes and their block size under a
-/// document that reads them.
 fn facts(kind: Kind, n: u64, hashes: &[u64]) -> RequestFacts<'_> {
     let mut facts = RequestFacts::default();
     facts.budget_micros = 5_000_000;
@@ -387,7 +371,6 @@ fn facts(kind: Kind, n: u64, hashes: &[u64]) -> RequestFacts<'_> {
     facts
 }
 
-/// Polls `check` until it holds before `started + span`, or fails naming `what`.
 async fn before_expiry(
     what: &str,
     started: Instant,
@@ -406,8 +389,6 @@ async fn before_expiry(
     Ok(())
 }
 
-/// One request's whole exchange as the gateway has it: its decision, its dispatch (waited on so
-/// the end crosses in its own frame, as behind a worker) and its end with representative usage.
 async fn request(
     harness: &Harness,
     link: &Link,
@@ -454,7 +435,6 @@ async fn request(
     .await
 }
 
-/// Each way's counts once `asks` requests ended and their ends reached the controller.
 async fn after_asks(
     harness: &Harness,
     proxy: &mut Proxy,
@@ -470,7 +450,6 @@ async fn after_asks(
     proxy.counts()
 }
 
-/// Each way's counts over the requests between the first and the second count.
 async fn a_request(kind: Kind) -> Result<(Counts, Counts), String> {
     let (first, second, _) = asks();
     let (harness, mut proxy, link) = Box::pin(proxied(kind)).await?;
@@ -486,10 +465,8 @@ async fn a_request(kind: Kind) -> Result<(Counts, Counts), String> {
     Ok(window)
 }
 
-/// Each way's counts over one keepalive interval with the link standing and nothing asked. Both
-/// ends ping, the link's channel and the controller's listener, each an interval after the last
-/// bytes it read. So a window opened half an interval after the link's setup holds two pings and
-/// their two answers (four 17-byte frames), far from both edges.
+/// Both ends ping, each an interval after the last bytes it read, so a window opened half an
+/// interval after setup holds two pings and their two answers (four 17-byte frames).
 async fn idle() -> Result<(Counts, Counts), String> {
     let (harness, mut proxy, link) = Box::pin(proxied(Kind::RoundRobin)).await?;
     tokio::time::sleep(KEEPALIVE / 2).await;
@@ -501,7 +478,6 @@ async fn idle() -> Result<(Counts, Counts), String> {
     Ok((after.0 - before.0, after.1 - before.1))
 }
 
-/// A figure measured twice, each run a total over `per`.
 #[derive(Clone, Copy, Debug)]
 struct Figure {
     runs: [u64; 2],
@@ -509,7 +485,6 @@ struct Figure {
 }
 
 impl Figure {
-    /// The smaller run, and the larger minus the smaller, each over `per` to the hundredth.
     fn value_and_spread(self) -> (String, String) {
         let [one, two] = self.runs;
         (self.each(one.min(two)), self.each(one.abs_diff(two)))
@@ -521,7 +496,6 @@ impl Figure {
     }
 }
 
-/// Writes each figure's `RESULT` line, and the table of `rows` to a file whose path it writes.
 fn report(
     out: &mut impl Write,
     figures: &[(&str, &str, Figure)],
@@ -539,8 +513,6 @@ fn report(
     writeln!(out, "TABLE path={}", path.display())
 }
 
-/// Writes each run's counts over its window by direction and frame type to a new file, and
-/// returns the file's path.
 fn table(name: &str, rows: &[(&str, [(Counts, Counts); 2])]) -> io::Result<PathBuf> {
     let (mut file, path) = tempfile::Builder::new()
         .prefix(&format!("gc-wire-{name}-"))
@@ -568,14 +540,12 @@ fn table(name: &str, rows: &[(&str, [(Counts, Counts); 2])]) -> io::Result<PathB
     Ok(path)
 }
 
-/// Each run's bytes both ways, and its frames both ways.
 fn both_ways(runs: [(Counts, Counts); 2]) -> ([u64; 2], [u64; 2]) {
     let bytes = runs.map(|(sent, told)| sent.bytes + told.bytes);
     let frames = runs.map(|(sent, told)| sent.frames() + told.frames());
     (bytes, frames)
 }
 
-/// Each run's total under one policy plus the same run's under the other.
 fn plus(one: [u64; 2], other: [u64; 2]) -> [u64; 2] {
     let ([first, second], [other_first, other_second]) = (one, other);
     [first + other_first, second + other_second]
@@ -614,7 +584,6 @@ async fn the_bytes_and_frames_a_request_sends_each_way() -> Result<(), String> {
         runs,
         per: second - first,
     };
-    // The goals' two figures are each one request under each policy, summed.
     let figures = [
         (
             "bytes_a_request",
@@ -686,7 +655,6 @@ mod changes {
 
     const JOINS: u64 = 10;
 
-    /// Two documents that differ in one profile's picker.
     fn spec(pick: &str) -> String {
         format!(
             r#"{{ "apiVersion": "smg.policy/v1",
@@ -721,8 +689,6 @@ mod changes {
         Ok(())
     }
 
-    /// What a worker that joins and turns ready, and then a spec push, tell a gateway that
-    /// stands with a watch open: each way's counts, a join's and the push's.
     async fn told() -> Result<[(Counts, Counts); 2], String> {
         let folder = tempfile::tempdir().map_err(|error| error.to_string())?;
         let file = folder.path().join("policy.json");
@@ -808,8 +774,6 @@ mod changes {
     }
 }
 
-/// The reader finds each frame whatever the reads cut: a read of every size from one byte, so
-/// inside the preface, a header and a payload, to the whole.
 #[test]
 fn the_frame_reader_counts_frames_cut_across_reads() {
     const PRISM: &[u8; PREFACE] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";

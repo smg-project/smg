@@ -11,8 +11,6 @@ fn an_insert_numbers_one_placeholder_per_column() {
     );
 }
 
-/// The link table is read from the schema: its owner qualifies the
-/// table, its column overrides rename the key columns.
 #[test]
 fn the_link_table_comes_from_the_schema_with_its_key_columns() {
     let mut schema = SchemaConfig::default();
@@ -34,11 +32,8 @@ fn the_link_table_comes_from_the_schema_with_its_key_columns() {
     );
 }
 
-/// The replacement's literals are dollar-quoted, so the index expression,
-/// the sweep and the lookup read the same under
-/// `standard_conforming_strings = off` as under `on`: an ordinary literal
-/// with a backslash in it is re-read under `off` (the pattern refused, the
-/// replacement a space).
+/// The literals are dollar-quoted because an ordinary literal with a backslash is re-read under
+/// `standard_conforming_strings = off`.
 #[test]
 fn the_nul_replacement_s_literals_read_the_same_under_either_string_setting() {
     let document = nul_safe_json_document("raw_response");
@@ -49,11 +44,6 @@ fn the_nul_replacement_s_literals_read_the_same_under_either_string_setting() {
     assert!(!document.contains("'\\"), "{document}");
 }
 
-/// The sweep's statement reads `store` and `status` through the very
-/// expressions its index is built on (a drift between the two would leave
-/// the planner without the index, and the sweep scanning the table), and
-/// the lookup by output item reads the document through the same NUL-safe
-/// form.
 #[test]
 fn the_sweep_s_predicate_is_the_index_s_expressions() {
     let schema = SchemaConfig::default();
@@ -80,10 +70,8 @@ fn the_sweep_s_predicate_is_the_index_s_expressions() {
     );
 }
 
-/// The earlier index is dropped concurrently (a plain drop holds an
-/// ACCESS EXCLUSIVE lock on the live table to the end of its
-/// transaction), under the schema's owner when it has one, as are the
-/// indexes a start looks up before asking for them.
+/// A plain index drop holds an ACCESS EXCLUSIVE lock on the live table until the end of its
+/// transaction, so the drop is concurrent.
 #[test]
 fn the_earlier_index_is_dropped_concurrently() {
     let schema = SchemaConfig::default();
@@ -138,13 +126,8 @@ fn parse_metadata_non_object_is_error() {
     assert!(PostgresConversationStorage::parse_metadata(Some(json!("not an object"))).is_err());
 }
 
-/// The start-up contact's failure carries its cause chain: the driver's
-/// kind alone (`error connecting to server`) says nothing of why.
 #[tokio::test]
 async fn the_start_up_contact_keeps_the_cause_of_a_refused_connection() {
-    // A port nothing listens on: bound and never listening, held for the
-    // case, so the OS picked it, no service of the host is assumed absent,
-    // and no other test's bind can take it meanwhile.
     let refused = RefusedAddress::reserve();
     let store = PostgresStore::new(PostgresConfig {
         db_url: format!("postgres://u:p@127.0.0.1:{}/db", refused.port()),
@@ -167,9 +150,6 @@ async fn the_start_up_contact_keeps_the_cause_of_a_refused_connection() {
     }
 }
 
-/// The bootstrap creates every table `IF NOT EXISTS`, in the schema's
-/// names, and the index on its own so a legacy table can gain the column
-/// first.
 #[test]
 fn bootstrap_ddl_creates_the_tables_if_they_do_not_exist() {
     let schema = SchemaConfig::default();
@@ -191,7 +171,6 @@ fn bootstrap_ddl_creates_the_tables_if_they_do_not_exist() {
         .skip_columns
         .insert("safety_identifier".to_string());
     assert!(PostgresResponseStorage::index_ddl(&skipped).is_none());
-    // The links index is a statement of its own, run after the migrations.
     assert_eq!(
         PostgresConversationItemStorage::index_ddl(&schema),
         "CREATE INDEX IF NOT EXISTS conv_item_links_conv_idx ON conversation_item_links (conversation_id, added_at);"
@@ -213,7 +192,6 @@ fn link_sql_moves_an_item_the_conversation_already_has() {
              VALUES ($1, $2, $3, $4) ON CONFLICT (conversation_id, item_id) \
              DO UPDATE SET added_at = EXCLUDED.added_at, tenant = EXCLUDED.tenant"
     );
-    // The key alone leaves nothing to move.
     assert_eq!(
         link_sql("l", &["conversation_id", "item_id"]),
         "INSERT INTO l (conversation_id, item_id) VALUES ($1, $2) \
@@ -258,8 +236,6 @@ fn upsert_sql_replaces_the_row_under_its_id_in_one_statement() {
         "INSERT INTO responses (id, input, raw_response) VALUES ($1, $2, $3) \
              ON CONFLICT (id) DO UPDATE SET input = EXCLUDED.input, raw_response = EXCLUDED.raw_response"
     );
-    // The mapped id is the first column; with no other column there is
-    // nothing to replace.
     assert_eq!(
         upsert_sql("r", &["response_key"], None),
         "INSERT INTO r (response_key) VALUES ($1) ON CONFLICT (response_key) DO NOTHING"
@@ -268,9 +244,6 @@ fn upsert_sql_replaces_the_row_under_its_id_in_one_statement() {
 
 #[test]
 fn upsert_sql_replaces_a_row_of_the_tenant_of_the_write_alone() {
-    // The row under the id moves only while its tenant is the tenant of the
-    // write (no tenant equal to no tenant): for an id another tenant holds,
-    // the statement moves no row and the store refuses the write.
     assert_eq!(
         upsert_sql(
             "responses",
@@ -281,7 +254,6 @@ fn upsert_sql_replaces_a_row_of_the_tenant_of_the_write_alone() {
              ON CONFLICT (id) DO UPDATE SET raw_response = EXCLUDED.raw_response, \
              tenant = EXCLUDED.tenant WHERE responses.tenant IS NOT DISTINCT FROM EXCLUDED.tenant"
     );
-    // A schema that skips the column writes none: no condition.
     assert!(!upsert_sql("responses", &["id", "raw_response"], Some("tenant")).contains("WHERE"));
 }
 
@@ -296,10 +268,7 @@ fn locked_merge_sql_updates_the_rows_under_the_id_and_inserts_when_none_moved() 
              WHERE NOT EXISTS (SELECT 1 FROM responses WHERE id = $1) RETURNING 1) \
              SELECT 1 FROM upd UNION ALL SELECT 1 FROM ins"
     );
-    // One statement, and nothing in it needs a unique index on the id
-    // column (a configured table that pre-exists may have none).
     assert!(!sql.contains("ON CONFLICT"));
-    // The SET list is never empty: the id is assigned to itself.
     assert_eq!(
         locked_merge_sql("r", &["response_key"], None),
         "WITH upd AS (UPDATE r SET response_key = $1 WHERE response_key = $1 RETURNING 1), \
@@ -307,8 +276,6 @@ fn locked_merge_sql_updates_the_rows_under_the_id_and_inserts_when_none_moved() 
              WHERE NOT EXISTS (SELECT 1 FROM r WHERE response_key = $1) RETURNING 1) \
              SELECT 1 FROM upd UNION ALL SELECT 1 FROM ins"
     );
-    // The rows of another tenant are not updated, and their id takes no
-    // second row: the statement selects no row, and the store refuses.
     assert_eq!(
         locked_merge_sql("r", &["id", "tenant"], Some("tenant")),
         "WITH upd AS (UPDATE r SET id = $1, tenant = $2 \
@@ -342,12 +309,6 @@ fn store_lock_key_is_stable_and_tells_ids_apart() {
     assert_eq!(store_lock_key("a"), 0xaf63_dc4c_8601_ec8c_u64 as i64);
 }
 
-/// The two answers that mean the statement the server was handed is
-/// stale (its cached plan no longer fits, raised by the server's
-/// cached-plan revalidation; it no longer exists, whatever raised it),
-/// and no other, make a helper prepare the statement afresh and call
-/// again: `0A000` from any other routine is the broad class it is (a
-/// feature the server does not support) and is answered as it came.
 #[test]
 fn a_stale_plan_and_a_missing_statement_are_the_stale_states() {
     assert!(is_stale_statement_state(

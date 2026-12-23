@@ -1,13 +1,3 @@
-//! For these in-process pairs, call `Placement::decode_again` while `decode_chosen` is true,
-//! after reporting the prefill send and before reporting its end. The same prefill object
-//! must still be listed, though its position may change.
-//! A successful call issues the decode. Sending a pending choice directly issues it at send
-//! time. Ending prefill with the choice still pending discards it without issuing it.
-//! In sequential dispatch, report prefill completion when it answers, then decode dispatch
-//! at its own send and completion on the worker that took it.
-//! Classic sequential dispatch sends the original decode after adding the prefill answer
-//! (`model_gateway/src/routers/grpc/sequential_pd.rs`).
-
 use super::*;
 use crate::{
     engine::{
@@ -25,7 +15,6 @@ fn later(pair: PairLists<'_>) -> PlaceRequest<'_> {
     }
 }
 
-/// The placement fills in the actual side and worker.
 const SERVED: Outcome = Outcome {
     side: Side::Single,
     served: WorkerId(0),
@@ -46,7 +35,6 @@ fn asked_again() -> (&'static InProcess, HeardBy) {
     paired_picking(false, DecodePick::AfterPrefill)
 }
 
-/// A failed call must preserve the decision, workers, IDs, pending choice and events still owed.
 fn untaken(lists: &Lists, placement: &mut Placement<'_>, request: &PlaceRequest<'_>) -> Unplaced {
     let read = |placement: &Placement<'_>| {
         let ids = (placement.id(), placement.decode_id());
@@ -123,7 +111,6 @@ fn a_decode_decided_again_is_picked_on_the_records_of_its_own_call() {
     }
 }
 
-/// Issue names the top pick. Dispatch names the first ready decode its circuit breaker allows.
 #[test]
 fn a_decode_decided_again_passes_over_a_decode_that_cannot_be_sent_to() {
     for by_breaker in [false, true] {
@@ -166,7 +153,6 @@ fn a_decode_decided_again_passes_over_a_decode_that_cannot_be_sent_to() {
     }
 }
 
-/// After release on `NoWorkers`, callers may retry, send the original decode or end prefill.
 #[test]
 fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_again() {
     let (engine, heard) = asked_again();
@@ -228,7 +214,6 @@ fn a_decode_call_none_of_whose_decodes_holds_gives_its_side_up_and_may_be_asked_
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// After issue and release at the failed call's size, a direct send uses the original token count.
 #[test]
 fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_size_stated() {
     let sizes = Arc::new(Mutex::new(Vec::new()));
@@ -277,7 +262,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_size_stated() {
     );
 }
 
-/// Issue and release use the later ID's session. A direct send reverts to the first session.
 #[test]
 fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
     let sessions = Arc::new(Mutex::new(Vec::new()));
@@ -324,7 +308,6 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
             .map(|&(word, (_, session))| (word, session))
             .collect()
     };
-    // Use a direct send to identify each request's original decode session.
     let stated = |id: &'static str| {
         let from = sessions.lock().len();
         let mut placement = engine.place(&keyed(id)).expect("a placement");
@@ -354,10 +337,8 @@ fn a_decode_call_that_takes_no_decode_leaves_the_first_calls_session_stated() {
     );
 }
 
-/// `decode_again_keyed` borrows a new or changed key from the request only if it's in the clear.
 #[test]
 fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none() {
-    /// The two request IDs and whether the later call supplies `x-hid`.
     type Row = (Option<&'static str>, Option<&'static str>, bool);
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
@@ -375,8 +356,6 @@ fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none
         strip_lineage: false,
     });
     let hid = [("x-hid", "h-2")];
-    // `x-hid` takes precedence over the request ID but stays hidden because the view omits it.
-    // The keyed and plain calls must agree on refusal and placement.
     let order = |(first, again, by_header): Row, keyed: bool, sent: bool| {
         let engine = hosted(engine_of(&document));
         let lists = Lists::of(1, 2);
@@ -430,7 +409,6 @@ fn a_decode_call_names_its_key_row_by_row_and_places_as_the_call_that_names_none
     }
 }
 
-/// A rule panic during the walk propagates after one release and leaves the original choice open.
 #[test]
 fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
     let (engine, heard) = asked_again();
@@ -500,7 +478,6 @@ fn a_rule_that_panics_inside_a_decode_decided_again_loses_no_lease() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The engine catches this admission panic before issue, so the refusal produces no lease event.
 #[test]
 fn a_decode_decision_that_panics_is_refused_and_leaves_the_first_decode_chosen() {
     let (engine, heard) = asked_again();
@@ -526,7 +503,6 @@ fn a_decode_decision_that_panics_is_refused_and_leaves_the_first_decode_chosen()
     );
 }
 
-/// A shed on the later call refuses no new request, so it leaves the refusal count unchanged.
 #[test]
 fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chosen() {
     let (engine, heard) = asked_again();
@@ -541,7 +517,6 @@ fn a_decode_call_that_sheds_is_answered_by_name_and_leaves_the_first_decode_chos
         word("dispatched at 0", prefill),
     ];
 
-    // The later call uses its own partner classes.
     let alone = PartnerClasses::number(1, [&[0_u32; 0][..]]);
     let again = later(lists.under(&alone, &Open));
     let answer = untaken(&lists, &mut placement, &again);
@@ -588,7 +563,6 @@ fn prefill_at(url: &str) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// Republish both lists while preserving the decode objects.
 fn relisted(first: &Lists, prefills: Vec<Arc<dyn Worker>>) -> Lists {
     let prefills: Arc<[Arc<dyn Worker>]> = prefills.into();
     let decodes = Arc::clone(&first.decodes);
@@ -600,7 +574,6 @@ fn relisted(first: &Lists, prefills: Vec<Arc<dyn Worker>>) -> Lists {
     }
 }
 
-/// Reuse the address and ID with a fresh worker object.
 fn registered_again(first: &Lists) -> Lists {
     relisted(first, vec![prefill_at(first.prefills[0].url())])
 }
@@ -617,7 +590,6 @@ fn prefill_gone(answer: Unplaced) -> bool {
     )
 }
 
-/// A replacement prefill has its own pairing facts even if its partner happens to match.
 #[test]
 fn a_decode_call_behind_a_prefill_registered_again_takes_no_worker() {
     for partner in [1_u32, 0] {
@@ -686,7 +658,6 @@ fn a_decode_call_behind_a_prefill_that_left_its_list_names_it_gone() {
     assert!(prefill_gone(answer), "{answer:?}");
 }
 
-/// Identity checks match the engine's held-prefill order: the held slot first, then the first ID match.
 #[test]
 fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_reads() {
     let (engine, _) = asked_again();
@@ -715,7 +686,6 @@ fn a_decode_call_over_a_list_that_holds_an_id_twice_reads_the_row_its_decision_r
     assert_eq!(lists.places(&placement), (0, 1));
 }
 
-/// If a replacement with the same ID takes the held slot while the original moves, shed instead of using the replacement's partners.
 #[test]
 fn a_decode_call_sheds_when_a_replacement_takes_the_held_prefills_slot_while_the_original_moves() {
     let (engine, _) = asked_again();
@@ -739,7 +709,6 @@ fn a_decode_call_sheds_when_a_replacement_takes_the_held_prefills_slot_while_the
     let answer = untaken(&lists, &mut placement, &call);
     assert!(prefill_gone(answer), "{answer:?}");
 
-    // Mirror case: `[P0', P0]` leaves `P0` at held slot 1, so decode uses `P0`'s partners.
     lists.decodes[0].set_status(WorkerStatus::NotReady);
     let ahead = relisted(&lists, vec![replacement, original]);
     let mirror = PartnerClasses::number(3, [&[2u32][..], &[0u32, 1][..]]);
@@ -748,7 +717,6 @@ fn a_decode_call_sheds_when_a_replacement_takes_the_held_prefills_slot_while_the
     assert_eq!(lists.places(&placement), (1, 1));
 }
 
-/// The turn check precedes the prefill identity check, even on a list with a replacement.
 #[test]
 fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
     let (engine, _) = asked_again();
@@ -798,7 +766,6 @@ fn every_decode_call_of_a_placement_is_held_to_its_prefills_object() {
     assert!(prefill_gone(answer), "the decode side's call: {answer:?}");
 }
 
-/// `decode_chosen` alone cannot rule out an early call. Out-of-turn calls make no decision.
 #[test]
 fn a_decode_call_out_of_turn_is_refused_by_name_and_says_nothing() {
     let (engine, heard) = asked_again();
@@ -839,7 +806,6 @@ fn a_decode_call_out_of_turn_is_refused_by_name_and_says_nothing() {
     refused(&mut ended, DecodeRefused::NoLease);
 }
 
-/// Dropping between sends cancels an outstanding prefill and releases the decode only if issued.
 #[test]
 fn the_stages_hear_a_decode_decided_again_at_its_call_its_send_and_its_end() {
     let (engine, heard) = asked_again();
@@ -899,7 +865,6 @@ fn the_stages_hear_a_decode_decided_again_at_its_call_its_send_and_its_end() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// A decode booked with prefill never stands chosen. A single has no decode even with a lease.
 #[test]
 fn a_decode_that_never_stood_chosen_takes_no_decode_call() {
     let not_chosen = Unplaced::Refused(DecisionRefused::Decode(DecodeRefused::NotChosen));
@@ -955,7 +920,6 @@ fn a_decode_that_never_stood_chosen_takes_no_decode_call() {
     }
 }
 
-/// The soft filter avoids tried decodes only while an untried one remains.
 #[test]
 fn a_decode_decided_again_reads_what_its_request_tried() {
     for tries in [false, true] {
@@ -1020,7 +984,6 @@ fn a_chosen_decode_sent_behind_its_prefills_end_stops_a_debug_build() {
     placement.sent(Side::Decode);
 }
 
-/// A repeated send is harmless here because booking both sides left no pending choice to lose.
 #[test]
 fn a_decode_send_said_again_behind_both_ends_of_a_pair_booked_whole_says_nothing() {
     for (pick, asks) in [
@@ -1069,7 +1032,6 @@ fn a_decode_list_that_states_worker_ids_is_told_at_its_decode_call_in_a_debug_bu
     let _ = placement.decode_again(&again);
 }
 
-/// The sent-prefix record must include the decode reached after the rule rejected the first choice.
 #[test]
 fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     let mut document = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("presets");
@@ -1139,7 +1101,6 @@ fn a_prompt_whose_decode_was_decided_past_a_refused_decode_goes_to_it_again() {
     let to = (0, usize::from(!Arc::ptr_eq(&rest.decodes[0], &sent)));
     assert_eq!(went, [to; 16], "the decode the prompt was sent to");
 
-    // A panic inside the decision must reach the caller even though a second check would admit.
     let mut placement = engine.place(&first).expect("a placement");
     let stood = lists.places(&placement);
     placement.sent(Side::Prefill);

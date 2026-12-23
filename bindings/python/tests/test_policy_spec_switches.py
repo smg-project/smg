@@ -30,8 +30,6 @@ ROUND_ROBIN_ROW = (
 
 # A spec with a hold: an admission under ``enforce``. A gateway takes it.
 HOLDING = """apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 15000
 profiles:
   default:
     filter: [healthy, not-overloaded, not-tried]
@@ -121,13 +119,13 @@ def test_the_print_is_the_document_alone(printed):
 
 
 @pytest.mark.parametrize("interval_ms", [None, 1, 250, 30_000])
-def test_printed_load_limits_have_no_report_age(capfd, interval_ms):
+def test_printed_load_limits_use_default_reopen_at_any_poll_interval(capfd, interval_ms):
     router = _Router(worker_urls=[], print_policy_spec=True, load_monitor_interval_ms=interval_ms)
     router.start()
     document = yaml.safe_load(capfd.readouterr().out)
     limits = document["admissions"]["worker_load_single"]["load_limits"]["single"]
-    assert [limit["reopen_at_percent"] for limit in limits] == [100, 100]
-    assert "max_report_age_ms" not in document.get("view", {})
+    assert len(limits) == 2
+    assert all("reopen_at_percent" not in limit for limit in limits)
 
 
 def test_printing_without_thresholds_switches_off_controller_defaults(capfd):

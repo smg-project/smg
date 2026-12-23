@@ -43,8 +43,6 @@ impl QuestionKind {
     }
 }
 
-/// Share the HTTP adapter's supported-input validation and native question
-/// mapping. After encoding, only the response mapping survives in `scoring`.
 pub(crate) async fn prepare_decisions(
     request: &DecisionsRequest,
     tokenizer: Arc<dyn Tokenizer>,
@@ -59,9 +57,8 @@ pub(crate) async fn prepare_decisions(
     let mut prompts = Vec::with_capacity(questions.len());
     let mut kinds = Vec::with_capacity(questions.len());
     let mut pair_labels = None;
-    // The request's encodes are one call's: they run in place up to the bound
-    // and on the pool past it (a probe of a few bytes yields the worker
-    // instead), so no worker holds the request for longer.
+    // One budget for all the request's encodes: one per question would let the request hold a
+    // worker past the bound.
     let mut budget = InPlaceBudget::default();
     for (name, question) in questions {
         let kind = match question["type"].as_str() {
@@ -111,9 +108,8 @@ pub(crate) async fn prepare_decisions(
                 (text.as_str(), ids.as_slice())
             });
         let mut label_ids = Vec::with_capacity(labels.len());
-        // Check labels at this prompt's answer position, never in isolation.
-        // A verified added-token boundary permits the same bounded suffix
-        // check as native SGLang, avoiding repeated encoding of the evidence.
+        // Check labels at this prompt's answer position, never in isolation, since tokenization
+        // depends on the preceding text.
         for label in labels {
             let Some(id) =
                 label_token_id(&tokenizer, label_text, label_prefix, &label, &mut budget).await?
@@ -204,11 +200,6 @@ fn render_prompt(tokenizer: &Arc<dyn Tokenizer>, content: &str) -> Result<String
     if !matches!(rendered.encoding, PromptEncoding::FromText)
         || rendered.unbilled_prompt_tokens != 0
     {
-        // A renderer that prepared the encode itself: a template rendered by
-        // segments, or a control-token spelling inside the request text that
-        // the renderer keeps as text. Decisions encodes its prompt and the
-        // answer labels from the text, so it needs a text that encodes to
-        // the prompt's ids.
         return Err(
             "Decisions requires a prompt whose text encodes to its ids: this renderer \
                     prepared a deferred encode (a template rendered by segments, or a \
@@ -219,9 +210,8 @@ fn render_prompt(tokenizer: &Arc<dyn Tokenizer>, content: &str) -> Result<String
     Ok(rendered.text)
 }
 
-/// These checkpoints can generate a thought before the answer even when the
-/// template writes no marker and omits reasoning from completed turns. Decisions
-/// scores the first generated token, independent of the format used to read chat.
+/// The checkpoints matched here can generate a thought before the answer even when the template
+/// writes no marker; Decisions scores the first generated token.
 fn starts_with_reasoning(model: &str) -> bool {
     let checkpoint = model
         .rsplit('/')
@@ -266,9 +256,8 @@ fn reject_reasoning(
             ..Default::default()
         },
     );
-    // HyV4 templates use a model-specific suffix on their think tags. Include
-    // either opening or closing tags, since a reasoning-first checkpoint may
-    // need only an explicit closing tag at the answer position.
+    // HyV4 templates use a model-specific suffix on their think tags; a reasoning-first checkpoint
+    // may need only a closing tag at the answer position.
     let suffixed: Vec<_> = [suffix, reply.as_deref().unwrap_or_default()]
         .into_iter()
         .flat_map(suffixed_reasoning_markers)
@@ -299,8 +288,7 @@ fn reject_reasoning(
                     .into(),
             );
         }
-        // An auxiliary completed-reply render is allowed to fail, matching
-        // native SGLang; the generation prompt check above still applies.
+        // An auxiliary completed-reply render is allowed to fail, matching native SGLang.
         if let Ok(reply) = &reply {
             if let Some(begin) = reply.rfind(closing) {
                 if let Some(answer) = reply[begin..].find("DECISION_ANSWER") {
@@ -330,9 +318,6 @@ fn suffixed_reasoning_markers(text: &str) -> impl Iterator<Item = (String, Strin
     })
 }
 
-/// The ids of `text`, charged to the call's `budget`: a request's prompts,
-/// answer boundaries and label probes encode in place up to the bound and on
-/// the pool past it, a probe of a few bytes yielding the worker instead.
 async fn encode_ids(
     tokenizer: &Arc<dyn Tokenizer>,
     text: &str,
@@ -383,9 +368,6 @@ async fn label_suffix(
     Ok(None)
 }
 
-/// The two-letter labels the tokenizer keeps as one token behind the answer
-/// boundary, probed through the call's `budget` like every other encode of
-/// the request.
 async fn encode_pair_labels(
     tokenizer: &Arc<dyn Tokenizer>,
     budget: &mut InPlaceBudget,

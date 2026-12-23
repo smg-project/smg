@@ -1,7 +1,5 @@
 use super::*;
 
-/// A cell of these words of its topology, read without the check: it
-/// refuses the ones no cell may write yet.
 fn stating(words: &str) -> Cell {
     let text = format!(
         "shows: A cell.\n{words}\nscript: [{{ send: {{ as: one }} }}]\n\
@@ -10,7 +8,6 @@ fn stating(words: &str) -> Cell {
     serde_yaml::from_str(&text).unwrap()
 }
 
-/// Each place's program and ports.
 fn placed(workers: &[WorkerPlace]) -> Vec<(String, (u16, u16))> {
     let placed = |place: &WorkerPlace| (place.program(), place.ports);
     workers.iter().map(placed).collect()
@@ -22,7 +19,6 @@ fn a_topology_places_two_gateways_and_keeps_a_later_worker_apart() {
     assert_eq!(Topology::ports(&cell), 8);
     let numbers: Vec<u16> = (7000..7008).collect();
     let topology = Topology::of(&cell, &numbers).unwrap();
-    // The gateways in the cell's order: the first is the default.
     let gateways = topology.gateways.iter();
     let gateways: Vec<_> = gateways
         .map(|place| (place.name.as_str(), place.ports))
@@ -37,12 +33,10 @@ fn a_topology_places_two_gateways_and_keeps_a_later_worker_apart() {
         [("worker-c".to_string(), (7006, 7007))]
     );
     assert_eq!(topology.controller, None);
-    // A log for every program, the later worker's among them.
     assert_eq!(
         cell.programs().unwrap(),
         ["g1", "g2", "worker-a", "worker-c"]
     );
-    // One port short of the count places no topology.
     let short = Topology::of(&cell, &numbers[..7]).unwrap_err();
     assert_eq!(short.to_string(), "too few free ports");
 }
@@ -87,8 +81,6 @@ fn a_topology_places_the_leading_replica_first_on_four_ports() {
     assert_eq!(cell.programs().unwrap(), ["lead", "gateway", "worker-a"]);
 }
 
-/// A program's name is its log's in the run folder: the check refuses it
-/// before a run folder is touched.
 #[test]
 fn a_program_whose_name_is_no_log_name_of_its_own_gets_no_place() {
     let plain =
@@ -129,7 +121,6 @@ fn a_program_whose_name_is_no_log_name_of_its_own_gets_no_place() {
             "`gateways` names no gateway".to_string(),
         ),
     ];
-    // The rest of the cell passes the check: a row is refused for its names.
     stating("workers: [{ name: a }]").check().unwrap();
     let numbers: Vec<u16> = (7000..7008).collect();
     for (words, refusal) in cases {
@@ -142,4 +133,56 @@ fn a_program_whose_name_is_no_log_name_of_its_own_gets_no_place() {
             assert_eq!(refused.as_ref(), Some(&refusal), "{words}");
         }
     }
+}
+
+#[test]
+fn a_pair_topology_gives_each_prefill_a_bootstrap_port_and_each_decode_none() {
+    let cell = stating(
+        "workers: [{ name: p1, role: prefill }, { name: d1, role: decode }, { name: p2, role: prefill, joins: later }]",
+    );
+    // 1 gateway (2) + 2 prefills (2*3) + 1 decode (2) = 10 ports.
+    assert_eq!(Topology::ports(&cell), 10);
+    let numbers: Vec<u16> = (7000..7010).collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    assert_eq!(topology.workers.len(), 2);
+    assert_eq!(topology.workers[0].ports, (7002, 7003));
+    assert_eq!(topology.workers[0].bootstrap_port, Some(7004));
+    assert_eq!(topology.workers[1].ports, (7005, 7006));
+    assert_eq!(topology.workers[1].bootstrap_port, None);
+    assert_eq!(topology.later.len(), 1);
+    assert_eq!(topology.later[0].ports, (7007, 7008));
+    assert_eq!(topology.later[0].bootstrap_port, Some(7009));
+    assert_eq!(
+        Topology::of(&cell, &numbers[..9]).unwrap_err().to_string(),
+        "too few free ports"
+    );
+}
+
+#[test]
+fn an_epd_topology_gives_each_encode_and_prefill_a_bootstrap_port_and_each_decode_none() {
+    let cell = stating(
+        "workers: [\
+         { name: e1, wire: grpc, role: encode }, \
+         { name: p1, wire: grpc, role: prefill }, \
+         { name: d1, wire: grpc, role: decode }, \
+         { name: e2, wire: grpc, role: encode, joins: later }]",
+    );
+    // 1 gateway (2) + 2 encodes (2*3) + 1 prefill (3) + 1 decode (2) = 13 ports.
+    assert_eq!(Topology::ports(&cell), 13);
+    let numbers: Vec<u16> = (7000..7013).collect();
+    let topology = Topology::of(&cell, &numbers).unwrap();
+    assert_eq!(topology.workers.len(), 3);
+    assert_eq!(topology.workers[0].ports, (7002, 7003));
+    assert_eq!(topology.workers[0].bootstrap_port, Some(7004));
+    assert_eq!(topology.workers[1].ports, (7005, 7006));
+    assert_eq!(topology.workers[1].bootstrap_port, Some(7007));
+    assert_eq!(topology.workers[2].ports, (7008, 7009));
+    assert_eq!(topology.workers[2].bootstrap_port, None);
+    assert_eq!(topology.later.len(), 1);
+    assert_eq!(topology.later[0].ports, (7010, 7011));
+    assert_eq!(topology.later[0].bootstrap_port, Some(7012));
+    assert_eq!(
+        Topology::of(&cell, &numbers[..12]).unwrap_err().to_string(),
+        "too few free ports"
+    );
 }

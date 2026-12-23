@@ -92,7 +92,6 @@ fn single_engine(profile: Profile) -> Engine {
     )
 }
 
-/// Reference implementation of main's exact filter/combine/pick/trace arithmetic.
 fn reference_decide(
     profile: &Profile,
     facts: &RequestFacts<'_>,
@@ -219,7 +218,6 @@ fn assert_decisions_bit_identical(actual: &Decision, expected: &Decision, label:
     }
 }
 
-/// Soft filters over an intact pool copy no rows, and a non-unit lone scorer leaves `stage` empty.
 #[test]
 fn soft_filter_over_intact_pool_copies_no_rows_as_pool_grows() {
     let mut filters: Vec<Box<dyn Filter>> = Vec::new();
@@ -288,7 +286,6 @@ fn soft_filter_over_intact_pool_copies_no_rows_as_pool_grows() {
     );
 }
 
-/// Corpus parity: mixed weights, soft/hard filters, sparse scorers, edge floats and ties.
 #[test]
 fn profile_corpus_matches_reference_decisions_traces_sheds_and_draws() {
     let make_scorer =
@@ -536,7 +533,6 @@ fn profile_corpus_matches_reference_decisions_traces_sheds_and_draws() {
     }
 }
 
-/// Default `Filter::retain` matches `keep` for iota, subset, reordered, duplicate and empty lists.
 #[test]
 fn default_filter_retain_matches_keep_across_kept_shapes() {
     let candidates = pool_of(32);
@@ -575,7 +571,6 @@ fn default_filter_retain_matches_keep_across_kept_shapes() {
     }
 }
 
-/// Out-of-bounds indices in `kept` still panic in default `Filter::retain`.
 #[test]
 #[should_panic(expected = "index out of bounds")]
 fn default_filter_retain_panics_on_out_of_bounds_kept_index() {
@@ -590,7 +585,6 @@ fn default_filter_retain_panics_on_out_of_bounds_kept_index() {
     );
 }
 
-/// Pools crossing chunked-zeroing and batching thresholds match reference bitwise with reused nonzero scratch.
 #[test]
 fn large_pool_above_batch_ceiling_matches_reference() {
     let profile = Profile {
@@ -598,7 +592,6 @@ fn large_pool_above_batch_ceiling_matches_reference() {
         filters: vec![Box::new(CountingFilter::new("h1", false))],
         scorers: (0..6)
             .map(|k| {
-                // Rotate the skipped slot so every position is written by other scorers and skipped by one.
                 let values = (0..6)
                     .map(|slot| {
                         if slot == k {
@@ -628,7 +621,6 @@ fn large_pool_above_batch_ceiling_matches_reference() {
     let built = &engine.profiles()[0];
     let cx = Constraints::default();
 
-    // Exercise both batched (> ZERO_CHUNK, <= STAGE_BATCH_MAX_ROWS) and one-column (> STAGE_BATCH_MAX_ROWS).
     for size in [529usize, STAGE_BATCH_MAX_ROWS + 7] {
         let candidates = pool_of(size);
         let kept: Vec<u32> = (0..size as u32).collect();
@@ -649,7 +641,14 @@ fn large_pool_above_batch_ceiling_matches_reference() {
         let mut scores = vec![0.875f32; size];
         let stage_len = size.max(size.min(STAGE_BATCH_MAX_ROWS) * STAGE_BATCH);
         let mut stage = vec![0.625f32; stage_len];
-        let got_band = combine(built, &facts, &candidates, &kept, &mut scores, &mut stage);
+        let got_band = combine(
+            engine.planned_at(0),
+            &facts,
+            &candidates,
+            &kept,
+            &mut scores,
+            &mut stage,
+        );
         assert_eq!(
             got_band.0.to_bits(),
             expected_band.0.to_bits(),

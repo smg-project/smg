@@ -1,34 +1,18 @@
-//! Kimi-K2 / K2.5 / K2.6 detection and special-token helpers.
-//!
-//! Kimi models use the tiktoken BPE engine with a Han-aware regex and a 256-slot
-//! reserved-special-token range starting at `len(mergeable_ranks)`. The generic
-//! `TiktokenTokenizer` loader calls these helpers to specialize itself for a Kimi directory.
-//!
-//! Upstream reference (identical across all three variants), `tokenization_kimi.py` in:
-//!   - moonshotai/Kimi-K2-Thinking
-//!   - moonshotai/Kimi-K2.5
-//!   - moonshotai/Kimi-K2.6
-
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
 
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::traits::TokenIdType;
 
 const NUM_RESERVED_SPECIAL_TOKENS: usize = 256;
 
-/// Han-aware tokenization regex used by Kimi K2/K2.5/K2.6. Byte-identical to
-/// the `pat_str` in upstream `tokenization_kimi.py`.
+/// Byte-identical to the `pat_str` in upstream `tokenization_kimi.py`.
 pub(crate) const KIMI_K2_PATTERN: &str = r"[\p{Han}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// Returns true if `dir` looks like a Kimi K2/K2.5/K2.6 model directory.
-///
-/// Primary signal: the parsed `tokenizer_config.json` (passed in, so the file is not read
-/// again) references `tokenization_kimi`. Fallback: sibling `config.json` has `model_type` in
-/// `{kimi_k2, kimi_k25, kimi_k3, kimi_k31}`.
 pub(crate) fn matches(tokenizer_config: Option<&Value>, dir: &Path) -> bool {
     if tokenizer_config.is_some_and(value_mentions_kimi_tokenizer) {
         return true;
@@ -36,26 +20,33 @@ pub(crate) fn matches(tokenizer_config: Option<&Value>, dir: &Path) -> bool {
     read_json(&dir.join("config.json")).is_some_and(|config| model_config_is_kimi(&config))
 }
 
-/// Fill the 256-slot reserved special-token range starting at `base_vocab_size` with
-/// `<|reserved_token_{id}|>` entries, keeping any explicit `added_tokens_decoder` entries
-/// that already occupy slots in that range.
-///
-/// Mirrors upstream `tokenization_kimi.py`:
-/// ```python
-/// {special_tokens_mapping.get(i, f"<|reserved_token_{i}|>"): i
-///  for i in range(num_base_tokens, num_base_tokens + 256)}
-/// ```
-/// where `num_base_tokens = len(mergeable_ranks)` — i.e., `encoder.len()`.
+/// Fill the 256-slot reserved range after the ranks (`len(mergeable_ranks)`, as upstream) with
+/// `<|reserved_token_{id}|>`, keeping explicit entries already there.
 pub(crate) fn apply_reserved_special_tokens(
     added_tokens: &mut HashMap<String, TokenIdType>,
-    base_vocab_size: usize,
+    ranks: &FxHashMap<&[u8], TokenIdType>,
 ) {
-    let Ok(start) = TokenIdType::try_from(base_vocab_size) else {
+    fill_reserved_special_tokens(added_tokens, ranks, NUM_RESERVED_SPECIAL_TOKENS);
+}
+
+/// Name `<|reserved_token_{id}|>` each of the `count` ids from `ranks.len()` that neither an
+/// added token nor a rank (in a file whose ids skip some) holds.
+pub(crate) fn fill_reserved_special_tokens(
+    added_tokens: &mut HashMap<String, TokenIdType>,
+    ranks: &FxHashMap<&[u8], TokenIdType>,
+    count: usize,
+) {
+    let Ok(start) = TokenIdType::try_from(ranks.len()) else {
         return;
     };
 
-    let occupied_ids: HashSet<TokenIdType> = added_tokens.values().copied().collect();
-    for offset in 0..NUM_RESERVED_SPECIAL_TOKENS {
+    let occupied_ids: HashSet<TokenIdType> = added_tokens
+        .values()
+        .chain(ranks.values())
+        .copied()
+        .filter(|&id| id >= start)
+        .collect();
+    for offset in 0..count {
         let id = start + offset as TokenIdType;
         if occupied_ids.contains(&id) {
             continue;
@@ -89,8 +80,7 @@ fn value_mentions_kimi_tokenizer(value: &Value) -> bool {
     }
 }
 
-/// Matches `tokenization_kimi` as a whole dotted-path segment, not a substring:
-/// `tokenization_kimi.TikTokenTokenizer` matches, `tokenization_kimi_v2` does not.
+/// Matches `tokenization_kimi` as a whole dotted-path segment, not a substring.
 fn mentions_kimi_tokenizer_module(s: &str) -> bool {
     s.split('.').any(|seg| seg == "tokenization_kimi")
 }
@@ -105,13 +95,10 @@ mod tests {
         traits::{Decoder, Encoder, Tokenizer},
     };
 
-    // Minimal BPE: bytes 'a' (rank 0), 'b' (rank 1); only for decoding synthetic special tokens.
     const MINIMAL_TIKTOKEN_MODEL: &str = "YQ== 0\nYg== 1\n";
-    // Minimal BPE: "hello's" (rank 0), "hello" (rank 1), "'s" (rank 2).
     const CONTRACTION_TIKTOKEN_MODEL: &str = "aGVsbG8ncw== 0\naGVsbG8= 1\nJ3M= 2\n";
 
-    /// Build a tiktoken model with all 256 single-byte tokens (ranks 0..256) plus `extra`
-    /// at ranks from 256: tiktoken's BPE needs a rank for every input byte.
+    /// tiktoken's BPE needs a rank for every input byte.
     fn full_byte_bpe(extra: &[&[u8]]) -> String {
         let mut out = String::new();
         for b in 0u32..256 {
@@ -137,7 +124,6 @@ mod tests {
         }
     }"#;
 
-    /// Read `tokenizer_config.json` from `dir`, as the real loader passes it to `matches`.
     fn tokenizer_config(dir: &Path) -> Option<Value> {
         read_json(&dir.join("tokenizer_config.json"))
     }
@@ -173,6 +159,50 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_reserved_special_tokens_are_synthesized() {
+        let dir = write_kimi_dir(
+            MINIMAL_TIKTOKEN_MODEL,
+            r#"{
+                "tokenizer_class": "Qwen4Tokenizer",
+                "added_tokens_decoder": {
+                    "2": { "content": "<|endoftext|>", "special": true }
+                }
+            }"#,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+
+        assert_eq!(tokenizer.vocab_size(), 278);
+        assert_eq!(tokenizer.id_to_token(2).as_deref(), Some("<|endoftext|>"));
+        assert_eq!(
+            tokenizer.id_to_token(277).as_deref(),
+            Some("<|reserved_token_277|>")
+        );
+        assert_eq!(tokenizer.id_to_token(278), None);
+        assert_eq!(
+            tokenizer.decode(&[277], false).unwrap(),
+            "<|reserved_token_277|>"
+        );
+    }
+
+    /// A rank past a gap in the file's ids keeps its id: no reserved name takes it.
+    #[test]
+    fn a_reserved_slot_a_rank_holds_keeps_the_rank() {
+        let dir = write_kimi_dir(
+            "YQ== 0\nYg== 1\nYWI= 3\n",
+            r#"{ "tokenizer_class": "Qwen4Tokenizer" }"#,
+        );
+        let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+
+        assert_eq!(tokenizer.token_bytes(3).as_deref(), Some(&b"ab"[..]));
+        assert_eq!(tokenizer.id_to_token(3).as_deref(), Some("ab"));
+        assert_eq!(tokenizer.decode(&[3], false).unwrap(), "ab");
+        assert_eq!(
+            tokenizer.id_to_token(4).as_deref(),
+            Some("<|reserved_token_4|>")
+        );
+    }
+
+    #[test]
     fn matches_via_model_type_kimi_k2() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("tiktoken.model"), MINIMAL_TIKTOKEN_MODEL).unwrap();
@@ -188,7 +218,6 @@ mod tests {
         .unwrap();
 
         assert!(matches(tokenizer_config(dir.path()).as_ref(), dir.path()));
-        // Confirms the Kimi load path was taken.
         let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();
         assert_eq!(
             tokenizer.decode(&[42], false).unwrap(),
@@ -239,7 +268,6 @@ mod tests {
 
     #[test]
     fn substring_does_not_falsely_match_kimi() {
-        // Names that contain "tokenization_kimi" only as a substring must not match.
         assert!(!mentions_kimi_tokenizer_module("tokenization_kimi_v2"));
         assert!(!mentions_kimi_tokenizer_module(
             "my_tokenization_kimi_helper"
@@ -266,9 +294,6 @@ mod tests {
 
     #[test]
     fn han_input_round_trips_through_kimi_pattern() {
-        // Guards against (a) the `[X&&[^\p{Han}]]` class failing to compile under tiktoken-rs's
-        // fancy-regex backend and (b) Han input rejected at the pre-tokenizer. A synthetic BPE
-        // cannot reproduce a real Kimi vocab, so assert byte-level round-trip, not token IDs.
         let model = full_byte_bpe(&[]);
         let dir = write_kimi_dir(&model, KIMI_AUTO_MAP_CONFIG);
         let tokenizer = TiktokenTokenizer::from_dir(dir.path()).unwrap();

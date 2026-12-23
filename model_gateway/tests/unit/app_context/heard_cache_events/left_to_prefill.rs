@@ -1,16 +1,9 @@
-//! With four of eight blocks cached, the in-flight send costs four blocks and leaves room
-//! for another request. A cold send costs all eight, so the controller counts the next
-//! request as `would-hold` under `count-only`.
-
 use super::*;
 
-/// Per-worker limit in uncached tokens.
 const ROOM: usize = 8 * BLOCK;
 
-/// Tokens after the cached prefix.
 const MORE: usize = 4 * BLOCK;
 
-/// Output tokens requested to keep the generation in flight for the round.
 const LONG: u32 = 4_000;
 
 const ROUNDS: u32 = 8;
@@ -22,7 +15,6 @@ const PASSED: &[&str] = &[r#"admission="batch""#, r#"result="passed""#];
 const WOULD_HOLD: &[&str] = &[r#"admission="batch""#, r#"result="would-hold""#];
 
 /// Keep sends counted across cache events by delaying report credit for a minute.
-/// The least-load floor is one block.
 fn sizing_by_the_tokens_left() -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -39,8 +31,6 @@ fn sizing_by_the_tokens_left() -> PolicySpec {
     serde_json::from_str(&text).expect("a policy spec")
 }
 
-/// Use distinct numbers below 64. Two mock token ids encode each number so the prompts
-/// share no cached block past the prefix.
 fn held_then(number: u32) -> Vec<u32> {
     let mut prompt = held_with(9, MORE);
     prompt[HELD] = 2 + number % 8;
@@ -74,9 +64,8 @@ impl Heard {
         (passed, self.counted(JUDGED, WOULD_HOLD).await)
     }
 
-    /// Wait for the kept generation's dispatched lease alone before sending the next request.
-    /// If the gateway decides locally, the kept generation may lack a controller lease
-    /// or the next request may move neither counter. Both make the round inconclusive.
+    /// If the gateway decides locally, the kept generation may lack a controller lease or the next
+    /// request may move neither counter; both make the round inconclusive.
     async fn judged_beside_the_kept_one(&self, number: u32) -> Option<bool> {
         let alone = |rows: &[LeaseRow]| matches!(rows, [row] if row.dispatched).then_some(());
         let what = "the kept generation's lease";
@@ -93,7 +82,6 @@ impl Heard {
     }
 }
 
-/// A fresh cache entry can take a publication to reach the controller's lookup table.
 async fn judged_beside_a_kept_one(
     heard: &Heard,
     kept: impl Fn(u32) -> Vec<u32>,

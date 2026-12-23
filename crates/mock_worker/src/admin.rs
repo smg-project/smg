@@ -1,32 +1,8 @@
-//! Process-wide admin API for routing benchmarks and fault tests. See the mock-worker README
-//! under “Admin API”, “Fault hooks”, “Truth endpoints” and “Scripted output” for wire formats.
-//! Worker names are `grpc:<port>`, `http:<port>` or `zmq:<index>`. Where supported, `all`
-//! addresses the fleet, including on the receipt, operations and load routes.
-//! Otherwise valid script and fault requests for unknown workers return 404.
-//!
-//! - `/admin/fleet` lists engines with cache size and load, plus listeners without engines
-//!   in canned mode. HTTP and gRPC canned rows include generation request counts. With
-//!   `--global-l3-blocks` enabled, `global_l3` reports shared blocks and tokens restored.
-//! - `/admin/received/{worker}` tracks generation requests before admission.
-//!   `/admin/requests` tracks admissions. Both page oldest first with `seq > since`, up to `limit`.
-//! - `POST /admin/truth/{worker}` checks the current cache for `{"token_ids": [...]}`.
-//!   `GET /admin/truth` totals retained admissions and reports fault refusals and cuts per
-//!   worker. With the shared tier enabled, `restored_tokens` counts cached tokens from
-//!   that tier on both routes and `/admin/requests`.
-//! - `POST /admin/reset` and `POST /admin/reset/{worker}` request cache clears and
-//!   `AllBlocksCleared` events so the index sees a restart.
-//!   HTTP peaks reset to `in_flight` while `requests` stays cumulative. A named reset returns
-//!   200 even for a canned HTTP worker without a cache.
-//! - `/admin/ops/{worker}` reports flushes, profiling runs, the last trace, requests and aborts.
-//!   HTTP rows include open admitted requests (`in_flight`) and their peak (`peak_in_flight`).
-//! - `/admin/serving/{port}` controls HTTP or gRPC health. With `{"serving":false}`,
-//!   `/health` and `/health_generate` return 503 instead of 200.
-
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -37,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::Instant};
 
 use crate::{
     admin_ops::AdminOps,
@@ -116,8 +92,6 @@ async fn info_get(Path(port): Path<u16>) -> Json<Value> {
     Json(Value::Object(for_port(port).info().into_iter().collect()))
 }
 
-/// Merge overrides into gRPC `server_args` and model info's `supports_vision`.
-/// A JSON `null` removes a key. Return the updated overrides.
 async fn info_patch(Path(port): Path<u16>, Json(body): Json<Value>) -> Response {
     match body.as_object() {
         Some(patch) => {
@@ -129,9 +103,6 @@ async fn info_patch(Path(port): Path<u16>, Json(body): Json<Value>) -> Response 
     }
 }
 
-/// Accept one answer or an array (see [`script::Answer::parse`]) and return the script state.
-/// Unkeyed answers queue in order or match `prompt_contains`. For these, `all` is the shared
-/// fallback. A `key` or `input_ids` applies across workers.
 async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
     let items: Vec<&Value> = match &body {
         Value::Array(items) => items.iter().collect(),
@@ -149,12 +120,10 @@ async fn script_enqueue(Path(worker): Path<String>, Json(body): Json<Value>) -> 
     worker_state(script::enqueue(&worker, answers))
 }
 
-/// See [`script::status`] for shared and per-worker counts.
 async fn script_status(Path(worker): Path<String>) -> Response {
     worker_state(script::status(&worker))
 }
 
-/// Clear queues and text matches for this worker or `all`. [`script::clear`] keeps keyed answers.
 async fn script_clear(Path(worker): Path<String>) -> Response {
     worker_state(script::clear(&worker))
 }
@@ -166,18 +135,14 @@ fn worker_state(state: Option<Value>) -> Response {
     }
 }
 
-/// Report each selected worker's name and current override body, or `null` for an unset body.
 async fn load_status(Path(worker): Path<String>) -> Response {
     worker_state(stated_load::status(&worker))
 }
 
-/// Replace the override for subsequent reports. Only named fields override worker counts.
-/// If [`stated_load`] rejects the body, return 400 with the reason and keep the old override.
 async fn load_set(Path(worker): Path<String>, Json(body): Json<Value>) -> Response {
     replace_load(&worker, Some(body))
 }
 
-/// The worker reports its own counts again (`all`: every worker).
 async fn load_clear(Path(worker): Path<String>) -> Response {
     replace_load(&worker, None)
 }
@@ -189,13 +154,10 @@ fn replace_load(worker: &str, body: Option<Value>) -> Response {
     }
 }
 
-/// Serve the admin API on `port` until the process exits.
 pub async fn serve(cfg: Arc<Config>, host: String, port: u16) {
     serve_until(cfg, host, port, pending()).await;
 }
 
-/// When `shutdown` resolves, stop accepting requests and drain those in flight.
-/// If binding fails, log the error and return before serving.
 pub async fn serve_until(
     cfg: Arc<Config>,
     host: String,
@@ -212,13 +174,10 @@ pub async fn serve_until(
     serve_with_listener_until(cfg, listener, shutdown).await;
 }
 
-/// Serve on a bound listener until process exit. Tests can bind port 0 and read the port
-/// back without risking another listener taking it between probe and bind.
 pub async fn serve_with_listener(cfg: Arc<Config>, listener: TcpListener) {
     serve_with_listener_until(cfg, listener, pending()).await;
 }
 
-/// [`serve_with_listener`] with the shutdown of [`serve_until`].
 pub async fn serve_with_listener_until(
     cfg: Arc<Config>,
     listener: TcpListener,
@@ -249,7 +208,6 @@ fn is_engine_of(worker: &str, engine: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(":r"))
 }
 
-/// A worker name selects all its ranks. A rank name (`<worker>:r<k>`) selects just that rank.
 fn select(worker: &str) -> Result<Vec<Engine>, Response> {
     let mut engines = engine::fleet_engines();
     if worker != "all" {
@@ -337,11 +295,6 @@ fn check_status(status: u16) -> Result<(), String> {
     ))
 }
 
-/// Arm for the next `count` requests or for `secs` seconds, otherwise until cleared.
-/// After any `stall_ms` delay, fail with status 400–599 (422 signals a gRPC constraint failure).
-/// `after_tokens=K` arms a stream cut with that status after K tokens. `finish=error` needs
-/// no status. On gRPC it selects `Complete` with reason `error` after K tokens (default 0).
-/// `status=0` alone clears the fault. With only a stall, serve after the delay.
 fn fail_query(q: &HashMap<String, String>) -> Result<Option<RequestFault>, String> {
     let status: u16 = optional(q, "status")?.unwrap_or(0);
     let count: Option<u32> = optional(q, "count")?;
@@ -392,9 +345,6 @@ async fn fleet(State(state): State<Arc<AdminState>>) -> Json<Value> {
     Json(fleet)
 }
 
-/// List workers in name order, one row per engine or rank, then unclaimed engines.
-/// Listeners register before spawning engines (ZMQ engines start after the handshake),
-/// so only a canned process lists listeners that lack engines.
 fn fleet_rows(cfg: &Config) -> Vec<Value> {
     let engines = engine::fleet_engines();
     let mut listed = vec![false; engines.len()];
@@ -421,7 +371,6 @@ fn fleet_rows(cfg: &Config) -> Vec<Value> {
         }
         if !found && !cfg.realistic {
             let mut row = json!({ "worker": worker, "engine": "canned" });
-            // A ZMQ rank keeps no such count: its row stays without the key.
             if let Some(requests) = received.get(&worker) {
                 row["requests"] = json!(requests);
             }
@@ -454,7 +403,6 @@ fn engine_row(e: &Engine, cfg: &Config) -> Value {
     })
 }
 
-/// `since` and `limit` of a paged list: 0 and 100,000 where unset.
 fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     let since = q.get("since").and_then(|v| v.parse().ok()).unwrap_or(0u64);
     let limit = q
@@ -464,7 +412,6 @@ fn page_params(q: &HashMap<String, String>) -> (u64, usize) {
     (since, limit)
 }
 
-/// A ZMQ rank is a known worker with no request count or receipts.
 async fn received(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -507,7 +454,6 @@ async fn requests(Query(q): Query<HashMap<String, String>>) -> Json<Value> {
     }))
 }
 
-/// Count fault refusals before admission (no admission record) separately from cuts after output.
 fn injected_failures() -> Value {
     let workers: serde_json::Map<String, Value> = engine::fleet_engines()
         .iter()
@@ -523,9 +469,6 @@ fn injected_failures() -> Value {
 }
 
 /// A rank name is required (`all` is invalid). Counts start at connection and survive resets.
-/// Compare `batch_messages` carrying outputs with `outputs` to distinguish batching from
-/// one message per token. For lockstep ranks, `parks` counts waves drained and parked,
-/// `wakes` counts accepted starts and `wave` is the current wave.
 async fn zmq_rank(Path(worker): Path<String>) -> Response {
     match rank_output_counts(&worker) {
         Some(counts) => {
@@ -647,7 +590,6 @@ async fn fault_swap(
     apply(&worker, |e| e.fault_swap(pairs))
 }
 
-/// The worker's open event streams end with `UNAVAILABLE`.
 async fn fault_cut_streams(Path(worker): Path<String>) -> Response {
     apply(&worker, Engine::fault_cut_streams)
 }
@@ -696,7 +638,6 @@ async fn fault_load_lag(
     apply(&worker, |e| e.fault_load_lag_ms(ms))
 }
 
-/// `on=true` freezes reported engine counts at their current values. `false` resumes updates.
 async fn fault_load_freeze(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -747,7 +688,6 @@ async fn fault_fail(
     apply(&worker, |e| e.fault_fail(fault))
 }
 
-/// Fail load polls with status 400–599. Status 0 clears the fault.
 async fn fault_load_fail(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -762,7 +702,6 @@ async fn fault_load_fail(
     apply(&worker, |e| e.fault_load_fail(status))
 }
 
-/// `on=true` suppresses pushed load reports. `false` allows them again.
 async fn fault_load_mute(
     Path(worker): Path<String>,
     Query(q): Query<HashMap<String, String>>,
@@ -1199,5 +1138,75 @@ mod tests {
         ] {
             assert!(fail_query(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_advances_admin_fail_until_expiry() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "10")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault));
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let mid = status_json(&engine);
+        let left = mid["fail_secs_left"].as_f64().expect("remaining seconds");
+        assert!(
+            (5.5..=6.5).contains(&left),
+            "expected ~6s left after 4s advance, got {left}"
+        );
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let expired = status_json(&engine);
+        assert_eq!(expired["fail_status"], 0);
+        assert!(expired["fail_secs_left"].is_null());
+        assert_eq!(engine.inject(), None);
+    }
+
+    #[test]
+    fn admin_and_engine_clocks_do_not_panic_outside_tokio_runtime() {
+        let engine = std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                let engine = Engine::spawn(engine::EngineParams::default());
+                engine.pause();
+                let (tx, _rx) = mpsc::unbounded_channel();
+                engine.submit(NewRequest {
+                    request_id: "sync-probe".to_string(),
+                    prompt_token_ids: vec![1; 16],
+                    max_new: 2,
+                    choice: 0,
+                    events: tx,
+                });
+                tokio::task::yield_now().await;
+                engine
+            })
+        })
+        .join()
+        .expect("paused runtime thread");
+
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "5")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault));
+        let status = status_json(&engine);
+        assert_eq!(status["fail_status"], 503);
+        let left = status["fail_secs_left"]
+            .as_f64()
+            .expect("remaining seconds");
+        assert!((0.0..=5.0).contains(&left), "unexpected left: {left}");
+        assert!(engine.inject().is_some());
+        assert!(engine.fault_status().fail.is_some());
+        assert!(engine.output_silence().is_some());
+        engine.fault_load_lag_ms(100);
+        let _ = engine.load();
+        let _ = engine.load_truth();
+        engine.fault_load_freeze(true);
+        let _ = engine.load();
     }
 }

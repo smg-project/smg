@@ -1,7 +1,3 @@
-//! A list normally reuses its table for one second without asking the host again. If an
-//! index number changes hands during lookup, neither named rows nor a pair side's column
-//! can use that lookup. The next decision refreshes the table to find the new owner.
-
 use smg_worker::test_support::without_runtime_state;
 
 use super::*;
@@ -9,8 +5,6 @@ use super::*;
 #[test]
 fn a_lists_table_stands_for_a_second() {
     let (affinity, host, _) = hosted(true);
-    // Without a string tree, text can use the token tree even with a nonempty index.
-    // This table also asks for the token tree if the host withholds an empty index.
     let index = host.index.as_ref().expect("the index");
     store(index, 3, &hashes_of(&prompt(9_000, 1)));
     let bed = Bed::new(affinity, preset("cache_aware"), 4);
@@ -46,7 +40,6 @@ fn a_number_that_changed_hands_names_its_new_worker() {
 
 #[test]
 fn a_number_handed_on_under_a_lookup_names_nobody() {
-    /// Transfer worker 0's number to worker 1 during the first lookup.
     struct HandedOn {
         index: ChainIndex,
         handoff: Mutex<Option<(u32, ChainBlockMap, Vec<u64>)>>,
@@ -131,8 +124,6 @@ fn a_number_handed_on_under_a_lookup_names_nobody() {
     );
 }
 
-/// Warm-up catches new workers up to the cache-event index. The classic gateway policy
-/// only runs it on the event path, which requires a nonempty index (`event_index_for`).
 #[test]
 fn a_models_first_block_names_a_single_request_its_young_worker() {
     let (affinity, index, _tree) = lending_whenever();
@@ -149,14 +140,10 @@ fn a_models_first_block_names_a_single_request_its_young_worker() {
         named.map_or_else(Vec::new, |rows| rows.warming)
     };
     assert!(warming().is_empty(), "under an index that holds no block");
-    // As in the gateway, the host lends the index from the model's first enrolment.
-    // Even a first block from outside the list triggers refresh on the next decision.
     store(&index, 9, &hashes_of(&prompt(1_000, 8)));
     assert_eq!(warming(), [7], "from the model's first block");
 }
 
-/// If the host withholds an empty index and uses the default `holds_a_block`, switching
-/// can lag the first block's arrival or last block's removal by up to a second.
 #[test]
 fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
     /// The default `holds_a_block` stays true after the last block leaves.
@@ -229,7 +216,6 @@ fn a_host_that_hands_no_empty_index_learns_of_a_block_with_the_next_table() {
     let (number, mut map) = stored(&index, 2, &hashes_of(&hashes));
     assert_eq!(named_at(NOW + SECOND - 1), [(1, 0, 4)]);
     assert_eq!(named_at(NOW + SECOND), [(2, 4, 0)]);
-    // Until refresh, the empty index returns no holders and the tree stays unused.
     index.apply_cleared(number, &mut map);
     assert_eq!(named_at(NOW + 2 * SECOND - 1), []);
     assert_eq!(named_at(NOW + 2 * SECOND), [(1, 0, 4)]);
@@ -259,4 +245,59 @@ fn a_profile_that_reads_affinity_is_named_its_rows_beside_one_that_reads_none() 
     assert_eq!(bed.decide(&other, Some(1)), None);
     assert!(bed.pool.table.load().is_some(), "the list's table says so");
     assert_eq!(bed.holders(&asked, NOW), [(2, 4, 0)]);
+}
+
+#[test]
+fn a_cached_table_is_reread_when_its_hosts_tree_generation_moves() {
+    use parking_lot::Mutex;
+
+    struct Rotating {
+        tree: Mutex<Arc<TokenTree>>,
+        generation: AtomicU64,
+    }
+
+    impl CacheIndexes for Rotating {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(BLOCK)
+        }
+
+        fn token_tree(&self, _: &str, _: Phase) -> Option<Arc<TokenTree>> {
+            Some(Arc::clone(&self.tree.lock()))
+        }
+
+        fn tree_generation(&self) -> u64 {
+            self.generation.load(Ordering::Acquire)
+        }
+    }
+
+    let first = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
+    let second = Arc::new(TokenTree::with_config(BLOCK as usize, Default::default()));
+    let host = Arc::new(Rotating {
+        tree: Mutex::new(Arc::clone(&first)),
+        generation: AtomicU64::new(0),
+    });
+    let bed = Bed::new(Affinity::default(), preset("cache_aware"), 4);
+    bed.affinity
+        .set_indexes(Arc::clone(&host) as Arc<dyn CacheIndexes>);
+
+    let asked = tokens(1_000, 4);
+    let hashes = hashed(&asked);
+    let key = || TokenKey::of(Cow::Borrowed(&asked[..]), 0);
+    let _ = bed.decide_keyed(&request(&hashes, 7, NOW), Some(key()), Some(1));
+    assert!(first.total_token_size() > 0);
+    assert_eq!(second.total_token_size(), 0);
+
+    *host.tree.lock() = Arc::clone(&second);
+    host.generation.fetch_add(1, Ordering::Release);
+
+    let named = bed.decide_keyed(&request(&hashes, 8, NOW + 1), Some(key()), Some(2));
+    assert!(
+        named.expect("rows named").holders.is_empty(),
+        "stale table from the old tree generation must not be reused within TABLE_STANDS_MICROS"
+    );
+    assert!(second.total_token_size() > 0);
 }

@@ -1,7 +1,3 @@
-//! The list of the placed requests that an arrival may put out: who is
-//! listed, who is put out, and what the list holds of the requests that
-//! left it.
-
 use std::{cell::Cell, sync::atomic::AtomicBool, task::Wake};
 
 use super::*;
@@ -14,8 +10,6 @@ fn entry(lowest: i32, highest: i32) -> BandTerms {
     }
 }
 
-/// Three entries, highest first: the bands 100 and over, 0 to 99, and -100 to -1. The first two
-/// may put a request out. The lower two let theirs be put out as far as `reach` says.
 fn list_reaching(reach: QueuePreemptible) -> Box<List> {
     let entries = BandEntries::of([entry(100, i32::MAX), entry(0, 99), entry(-100, -1)]);
     let entries = entries.putting_out([
@@ -26,7 +20,6 @@ fn list_reaching(reach: QueuePreemptible) -> Box<List> {
     List::of(&entries, "model").expect("an entry states the right")
 }
 
-/// [`list_reaching`] with `BeforeFirstByte`: a request leaves the list at its first byte.
 fn list() -> Box<List> {
     list_reaching(QueuePreemptible::BeforeFirstByte)
 }
@@ -34,10 +27,10 @@ fn list() -> Box<List> {
 const PART: Part = Part {
     tokens: 10,
     uncached: 0,
+    output: 0,
 };
 
 impl List {
-    /// Lists a request that stands on no member: the list's own rules read none.
     fn list(&self, part: Part, pools: u8, band: i32, carried: Carried) -> Option<Arc<Listed>> {
         self.list_as(
             (part, pools, band),
@@ -67,8 +60,6 @@ fn entries_that_state_no_right_keep_no_list() {
     assert!(List::of(&entries, "model").is_none());
 }
 
-/// Under `never` none of a queue's requests is listed, whatever right stands over them, and an
-/// arrival finds nobody.
 #[test]
 fn a_queue_that_says_never_has_no_request_listed() {
     let list = list_reaching(QueuePreemptible::Never);
@@ -81,8 +72,6 @@ fn a_queue_that_says_never_has_no_request_listed() {
     assert!(list.put_out(100, 150, |_| true).is_none());
 }
 
-/// Under `always` a request stays listed behind its first byte. An arrival that puts it out there
-/// ends it instead of putting it back, and its room is handed on once.
 #[test]
 fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
     let list = list_reaching(QueuePreemptible::Always);
@@ -108,14 +97,11 @@ fn under_always_a_request_is_put_out_behind_its_first_byte_to_end() {
     assert!(list.ended(&sent), "the end hands the room on");
     assert!(!list.ended(&sent), "one room, once");
     assert!(!sent.sent_none(), "and it is put back at no later word");
-    // Ahead of its first byte such a request is put out as under
-    // `before_first_byte`: no byte may go, and its host puts it back.
     let unsent = list.list(PART, 1, -50, Carried::default());
     let unsent = unsent.expect("listed");
     assert!(list.put_out(100, 150, |_| true).is_some());
     assert!(unsent.sent_none());
     assert!(!list.first_byte(&unsent), "no byte may go");
-    // An end behind the byte, with no put-out: the request leaves the list.
     let ended = list.list(PART, 1, -50, Carried::default());
     let ended = ended.expect("listed");
     assert!(list.first_byte(&ended));
@@ -155,8 +141,6 @@ fn a_host_that_commits_leaves_no_request_to_evict_even_under_always() {
     }
 }
 
-/// A request that sent nothing goes ahead of one that sent a byte, though the second is of a lower
-/// class: the walk goes on past a class whose requests all sent a byte.
 #[test]
 fn a_request_that_sent_nothing_goes_ahead_of_one_that_sent_a_byte() {
     let list = list_reaching(QueuePreemptible::Always);
@@ -178,26 +162,69 @@ fn a_request_that_sent_nothing_goes_ahead_of_one_that_sent_a_byte() {
 #[test]
 fn a_band_is_listed_under_an_entry_with_the_right_alone() {
     let list = list();
-    // The highest entry with the right begins at 100: its own bands and
-    // the bands over it lie under no such entry.
     assert!(list.list(PART, 1, 100, Carried::default()).is_none());
     assert!(list.list(PART, 1, i32::MAX, Carried::default()).is_none());
-    // The middle entry's bands lie under the highest, though it states the right too.
     let middle = list.list(PART, 1, 99, Carried::default());
     assert_eq!(middle.map(|listed| listed.band), Some(99));
-    // A band that no entry names is of a queue that states no word of a
-    // put-out: none of its requests is listed.
     assert!(list.list(PART, 1, -500, Carried::default()).is_none());
     assert_eq!(list.held(), (1, 1));
+}
+
+#[test]
+fn a_queue_with_a_ceiling_of_its_own_keeps_its_class() {
+    let reach = QueuePreemptible::BeforeFirstByte;
+    let entries = BandEntries::of([
+        BandTerms {
+            limit_percent: 100,
+            ..entry(100, i32::MAX)
+        },
+        BandTerms {
+            limit_percent: 75,
+            ..entry(0, 99)
+        },
+        BandTerms {
+            limit_percent: 50,
+            ..entry(-100, -1)
+        },
+    ])
+    .putting_out([
+        (true, QueuePreemptible::Never),
+        (false, reach),
+        (false, reach),
+    ]);
+    let (ranges, stated) = entries.ranges();
+    assert_eq!(stated, 3);
+    assert_eq!(
+        ranges[..3],
+        [
+            (-100, -1, reach),
+            (0, 99, reach),
+            (100, i32::MAX, QueuePreemptible::Never),
+        ]
+    );
+    let list = List::of(&entries, "model").expect("an entry states the right");
+    let large = Part {
+        tokens: 40,
+        uncached: 0,
+        output: 0,
+    };
+    let only = list
+        .list(large, 1, -50, Carried::default())
+        .expect("listed");
+    for _ in 0..32 {
+        list.list(PART, 1, 50, Carried::default()).expect("listed");
+    }
+    let out = list
+        .put_out(100, 100, |listed| listed.part.tokens >= 22)
+        .expect("put out");
+    assert!(Arc::ptr_eq(&out, &only), "the band {}", out.band);
 }
 
 #[test]
 fn an_arrival_puts_out_a_band_under_its_own_entry_alone() {
     let list = list();
     let own = list.list(PART, 1, 50, Carried::default()).expect("listed");
-    // The middle entry begins at 0: a request of its own band stands.
     assert!(list.put_out(0, 0, |_| true).is_none());
-    // The highest entry begins at 100: the same request goes.
     let out = list.put_out(100, 0, |_| true).expect("put out");
     assert!(Arc::ptr_eq(&out, &own));
     assert!(
@@ -219,8 +246,6 @@ fn the_lowest_class_goes_first_and_in_it_the_request_placed_last() {
     assert!(list.put_out(100, 0, |_| true).is_none());
 }
 
-/// Inside a queue the band number plays no part (it only picked the queue): of two requests of one
-/// queue the one placed last goes, though the other's number is lower.
 #[test]
 fn inside_a_queue_the_request_placed_last_goes_whatever_its_number() {
     let list = list();
@@ -242,11 +267,11 @@ fn a_request_whose_part_does_not_serve_stays() {
     let large = Part {
         tokens: 30,
         uncached: 0,
+        output: 0,
     };
     let large = list.list(large, 1, 50, Carried::default()).expect("listed");
-    // No request of the lowest class serves: the walk goes on to the next.
     let out = list
-        .put_out(100, 0, |listed| listed.part_on(0).tokens >= 20)
+        .put_out(100, 0, |listed| listed.first_part().tokens >= 20)
         .expect("put out");
     assert!(Arc::ptr_eq(&out, &large));
     assert!(!list.ended(&small), "the small one was never put out");
@@ -255,13 +280,11 @@ fn a_request_whose_part_does_not_serve_stays() {
 #[test]
 fn the_first_byte_and_a_put_out_take_one_mark() {
     let list = list();
-    // The first byte first: nobody puts the request out behind it.
     let sent = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(list.first_byte(&sent));
     assert!(list.put_out(100, 0, |_| true).is_none());
     assert!(list.first_byte(&sent), "told again, the same answer");
     assert!(!list.ended(&sent));
-    // The put-out first: the first byte may not go.
     let out = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(list.put_out(100, 0, |_| true).is_some());
     assert!(!list.first_byte(&out));
@@ -270,12 +293,10 @@ fn the_first_byte_and_a_put_out_take_one_mark() {
     assert!(!list.ended(&out), "one room, once");
     assert!(!list.let_go(&out), "nothing is left to hand on");
     assert!(!list.first_byte(&out), "it was put out all the same");
-    // An end ahead of both: nobody put it out, and its first byte may go.
     let ended = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(!list.ended(&ended));
     assert!(list.put_out(100, 0, |_| true).is_none());
     assert!(list.first_byte(&ended), "an ended listing passes");
-    // A wait let go ahead of both takes the request off the list too.
     let gone = list.list(PART, 1, 0, Carried::default()).expect("listed");
     assert!(!list.let_go(&gone));
     assert!(list.put_out(100, 0, |_| true).is_none());
@@ -315,7 +336,6 @@ fn an_arrival_that_finds_every_count_at_zero_reads_no_entry() {
     let list = list();
     let ended = list.list(PART, 1, -50, Carried::default()).expect("listed");
     assert!(!list.ended(&ended));
-    // The entry stays in its shard, ended; the counts read zero.
     assert_eq!(list.held(), (1, 0));
     let serves = |_: &Listed| panic!("no entry is read");
     assert!(list.put_out(100, 0, serves).is_none());
@@ -324,19 +344,15 @@ fn an_arrival_that_finds_every_count_at_zero_reads_no_entry() {
 #[test]
 fn a_listing_drops_the_ended_entries_that_outnumber_the_live_ones() {
     let list = list();
-    // Three requests a shard, all of one class.
     let listed: Vec<_> = (0..3 * SHARDS)
         .map(|_| list.list(PART, 1, -50, Carried::default()).expect("listed"))
         .collect();
     for listed in &listed {
         assert!(!list.ended(listed));
     }
-    // No listing came since: every ended entry stands.
     assert_eq!(list.held(), (3 * SHARDS, 0));
-    // The next listing drops the three ended entries of its own shard.
     list.list(PART, 1, -50, Carried::default()).expect("listed");
     assert_eq!(list.held(), (3 * SHARDS - 3 + 1, 1));
-    // The upkeep's pass drops the rest.
     list.sweep();
     assert_eq!(list.held(), (1, 1));
 }
@@ -347,7 +363,6 @@ fn ended_entries_that_do_not_outnumber_the_live_ones_stand_until_the_sweep() {
     let listed: Vec<_> = (0..4 * SHARDS)
         .map(|_| list.list(PART, 1, -50, Carried::default()).expect("listed"))
         .collect();
-    // Half of each shard's entries end: as many ended as live.
     for listed in listed.iter().take(2 * SHARDS) {
         assert!(!list.ended(listed));
     }
@@ -373,8 +388,6 @@ fn a_room_that_is_owed_is_taken_once_and_forgiven_whole() {
     assert!(!list.take_owed(), "no ticket waits: nothing is owed more");
 }
 
-/// A lease that one arrival named is put out by no other: the second arrival to choose the entry
-/// gives up, and the first arrival's swap of the mark ends the request under its band.
 #[cfg(feature = "controller")]
 #[test]
 fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
@@ -411,4 +424,283 @@ fn a_lease_that_one_arrival_named_is_put_out_by_no_other() {
     assert!(listed.take(PUT_OUT), "the first arrival's swap");
     assert!(list.ended(&listed), "the request was put out");
     assert_eq!(listed.named_by(), Some(150), "by the arrival that named it");
+}
+
+#[test]
+fn decode_membership_and_credit_moves_stay_atomic_to_single_gives_reads() {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use smg_worker::{
+        identity::basic::Worker,
+        load::state::{one_rank_load_reqs_only, LoadSnapshot},
+        test_support::ready_worker,
+        worker::WorkerStatus,
+    };
+
+    use super::super::Hold;
+    use crate::{
+        engine::{
+            decision::{Pair, Target},
+            records::{worker_id, DecisionClock},
+        },
+        stages::cost_terms::{Coefficients, CostTerm},
+        tracking::{
+            dispatch_credit::{DispatchCredit, SentSettings},
+            lease::Lease,
+        },
+    };
+
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const MODEL: &str = "model-a";
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = LoadLimitRule {
+        role: "decode",
+        index: 0,
+        pool: 1,
+        terms: Coefficients::of(&[(CostTerm::SentTokens, 1.0)]),
+        request_terms: Default::default(),
+        loads: false,
+        bound: 100.0,
+        rest: 100,
+        reopen: 50,
+        sent: Some(Arc::clone(&tally)),
+        untold: None,
+        uncached: 0.0,
+        left: None,
+        signals: Box::default(),
+        capacity: None,
+    };
+    let hold = Hold {
+        enforce: true,
+        entries: BandEntries::of([entry(0, 99), entry(-100, -1)]).putting_out([
+            (true, QueuePreemptible::Never),
+            (false, QueuePreemptible::BeforeFirstByte),
+        ]),
+        ..Hold::NONE
+    };
+    let mut admitted = Admitted::new(1);
+    admitted.admit("batch", (i32::MIN, -1), vec![rule], hold, [0]);
+    let limits = admitted.load_limits(0, MODEL).expect("load limits");
+    let workers: Arc<[Arc<dyn Worker>]> = [
+        ready_worker("http://worker-0:8000", MODEL),
+        ready_worker("http://worker-1:8000", MODEL),
+    ]
+    .into();
+    let ids: Vec<_> = workers.iter().map(|w| worker_id(&**w)).collect();
+    let clock = DecisionClock::new();
+    let start = Instant::now();
+    let loads = LoadSnapshot::from_loads_for_test(
+        workers
+            .iter()
+            .map(|worker| {
+                let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+                report.sampled_at = Some(start);
+                (worker.url().to_owned(), report)
+            })
+            .collect(),
+    );
+    admitted.staffed(
+        &limits,
+        1,
+        (&workers, &ids, None),
+        Some(&loads),
+        &clock,
+        start,
+    );
+
+    let decode_target = |id| Target {
+        pair: Some(Pair {
+            decode_id: id,
+            ..Pair::default()
+        }),
+        ..Target::default()
+    };
+    let target_a = decode_target(ids[0]);
+    let target_b = decode_target(ids[1]);
+    let sent = start + Duration::from_secs(1);
+    let lease = Lease {
+        issued_micros: clock.micros(sent),
+        tokens: 105,
+        ..Lease::default()
+    };
+    let b_target = Target {
+        id: ids[1],
+        ..Target::default()
+    };
+    tally.dispatched(&lease, &b_target, Side::Single, 0, || true);
+    admitted.sent(
+        ids[1],
+        0,
+        Part {
+            tokens: 105,
+            uncached: 0,
+            output: 0,
+        },
+    );
+    workers[0].set_status(WorkerStatus::NotReady);
+    admitted.swept(&clock, sent);
+
+    let listed = admitted
+        .list_placed(
+            &limits,
+            (
+                Part {
+                    tokens: 90,
+                    uncached: 0,
+                    output: 0,
+                },
+                DECODES,
+                -50,
+            ),
+            &target_a,
+            Carried::default(),
+        )
+        .expect("listed");
+    let level = limits.hold.entries.level_of(0);
+    assert!(
+        !limits.gives(&listed, (DECODES, 0), level, None),
+        "initial (A, 90) listing cannot reopen B"
+    );
+
+    let [_, on_a] = admitted.members_of(&limits, DECODES, &target_a);
+    let [_, on_b] = admitted.members_of(&limits, DECODES, &target_b);
+    let worker_a = on_a.as_ref().and_then(Weak::upgrade).expect("worker A");
+    let worker_b = on_b.as_ref().and_then(Weak::upgrade).expect("worker B");
+    let assert_decode = |item: &Listed, expected: &Arc<WorkerLoad>, tokens: i64, msg: &str| {
+        let (frees, on) = limits.frees_on(item, 1);
+        assert_eq!(frees, [1, tokens, 0], "{msg}");
+        assert!(
+            on.as_ref().is_some_and(|on| Arc::ptr_eq(on, expected)),
+            "{msg}"
+        );
+    };
+    *listed.decode.lock() = DecodeState {
+        on: on_b,
+        tokens: Some(90),
+    };
+    assert!(
+        limits.gives(&listed, (DECODES, 0), level, None),
+        "mismatched (B, 90) state must reopen B at the 50-token mark"
+    );
+    listed.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert!(!limits.gives(&listed, (DECODES, 0), level, None));
+    assert_decode(&listed, &worker_a, 90, "set_decode returns to (A, 90)");
+
+    listed.set_decode(Some(&admitted), &limits, &target_b, 20);
+    assert_decode(
+        &listed,
+        &worker_b,
+        20,
+        "set_decode moves listing to worker B with 20-token credit",
+    );
+    assert!(
+        !limits.gives(&listed, (DECODES, 0), level, None),
+        "consistent (B, 20) leaves 85 > 50 tokens on B"
+    );
+    listed.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert_decode(&listed, &worker_a, 90, "set_decode restores (A, 90)");
+
+    let mirror = admitted
+        .list_placed(
+            &limits,
+            (
+                Part {
+                    tokens: 20,
+                    uncached: 0,
+                    output: 0,
+                },
+                DECODES,
+                -50,
+            ),
+            &target_b,
+            Carried::default(),
+        )
+        .expect("mirror listed");
+    assert!(
+        !limits.gives(&mirror, (DECODES, 0), level, None),
+        "initial (B, 20) listing leaves 85 > 50 tokens on B"
+    );
+    mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
+    assert_decode(
+        &mirror,
+        &worker_a,
+        90,
+        "mirror set_decode moves listing to worker A with 90-token credit",
+    );
+    assert!(
+        !limits.gives(&mirror, (DECODES, 0), level, None),
+        "moved (A, 90) listing cannot reopen B"
+    );
+    mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
+    assert_decode(&mirror, &worker_b, 20, "mirror set_decode restores (B, 20)");
+
+    let stop = AtomicBool::new(false);
+    let saw_bad = AtomicBool::new(false);
+    let reads = AtomicUsize::new(0);
+    let started = Barrier::new(2);
+    thread::scope(|scope| {
+        let _stop = Stop(&stop);
+        scope.spawn(|| {
+            started.wait();
+            while !stop.load(Acquire) {
+                if limits.gives(&listed, (DECODES, 0), level, None)
+                    || limits.gives(&mirror, (DECODES, 0), level, None)
+                {
+                    saw_bad.store(true, Ordering::Release);
+                    break;
+                }
+                reads.fetch_add(1, Ordering::Release);
+            }
+        });
+        started.wait();
+        for round in 0..20_000 {
+            if saw_bad.load(Acquire) {
+                break;
+            }
+            listed.set_decode(Some(&admitted), &limits, &target_b, 20);
+            listed.set_decode(Some(&admitted), &limits, &target_a, 90);
+            mirror.set_decode(Some(&admitted), &limits, &target_a, 90);
+            mirror.set_decode(Some(&admitted), &limits, &target_b, 20);
+            if round == 0 || round == 10_000 {
+                let seen = reads.load(Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while reads.load(Acquire) < seen + 2 && !saw_bad.load(Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "reader must complete a gives check between writer iterations"
+                    );
+                    thread::yield_now();
+                }
+            }
+        }
+    });
+    assert!(
+        !saw_bad.load(Acquire),
+        "single gives reads never observe (B, 90) across concurrent set_decode updates"
+    );
+    assert_decode(
+        &listed,
+        &worker_a,
+        90,
+        "set_decode keeps original (A, 90) state",
+    );
+    assert_decode(
+        &mirror,
+        &worker_b,
+        20,
+        "mirror set_decode keeps original (B, 20) state",
+    );
 }

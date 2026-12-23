@@ -17,6 +17,15 @@ use serde_json::json;
 use super::*;
 use crate::observability::logging::test_support::TestSubscriber;
 
+/// The door as these tests ask it: under the profile the request's own model name selects.
+fn validate_chat_template_content_parts(
+    request: &ChatCompletionRequest,
+    media: MediaListing,
+) -> Result<(), String> {
+    let provider = ProviderProfile::for_model(&request.model);
+    super::validate_chat_template_content_parts(request, provider, media)
+}
+
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
 #[tokio::test]
@@ -4061,8 +4070,10 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             None,
             MediaPartOrder::MediaFirst,
             &key,
+            None,
         )
         .expect("the message as a template value")
+        .0
         .remove(0)
     };
     let thought = "I will look it up.";
@@ -4110,7 +4121,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             ..CallTurns::default()
         }
     };
-    let values = process_content_format_keyed(
+    let (values, _) = process_content_format_keyed(
         &[
             turn(Value::Null, Some(thought), true),
             turn(Value::Null, Some(thought), true),
@@ -4119,6 +4130,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         None,
         MediaPartOrder::MediaFirst,
         &key,
+        None,
     )
     .expect("the messages as template values");
     assert!(
@@ -4151,8 +4163,16 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
                 one_call_a_message,
             }
         };
-        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
-            .expect("the messages as template values")
+        process_content_format_keyed(
+            messages,
+            format,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+            None,
+        )
+        .expect("the messages as template values")
+        .0
     };
     // A message in short: its role, its thought, the ids of its calls, the id a result names.
     let read = |values: &[Value]| -> Vec<String> {
@@ -4285,8 +4305,10 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             None,
             MediaPartOrder::MediaFirst,
             &table,
+            None,
         )
         .expect("the messages as template values")
+        .0
     };
 
     // One id named by two calls and by two results.
@@ -4329,6 +4351,42 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
         assert_eq!(pair[0]["tool_calls"][0]["id"], id(at));
         assert_eq!(pair[1]["tool_call_id"], id(at));
     }
+}
+
+#[test]
+fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_results() {
+    let call = |id: &str| {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"}
+        })
+    };
+    let values = vec![
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+        json!({"role": "tool", "tool_call_id": "x", "content": "unmatched"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "res_b"}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "res_a"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let orig_map = [Some(0), Some(1), Some(3), Some(4), Some(5), Some(6)];
+    let (split, mapped) =
+        one_call_a_message_mapped(values, ChatTemplateContentFormat::String, Some(&orig_map));
+    let mapped = mapped.expect("split index map");
+    assert_eq!(split.len(), mapped.len());
+    assert_eq!(
+        mapped,
+        vec![
+            Some(0),
+            Some(1),
+            Some(5),
+            Some(1),
+            Some(4),
+            Some(3),
+            Some(6)
+        ]
+    );
 }
 
 /// The arguments of an assistant turn's tool calls are parsed wherever the
@@ -4683,6 +4741,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4745,6 +4804,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            None,
             &CallTurns::default,
             &|| false,
             &|| false,
@@ -4817,6 +4877,7 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -4885,6 +4946,7 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4958,6 +5020,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5111,6 +5174,7 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5204,7 +5268,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
 /// two cases that take many at once can wait for each other with no end, and
 /// a render of another case takes a permit the moment one comes back, which
 /// hides a permit that came back too early from the case that counts them.
-static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// A render on the blocking pool holds one of the [`encode_permits`] for as
 /// long as it runs: with all but one of them taken, the render reads none
@@ -5235,6 +5299,7 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5275,6 +5340,7 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5320,6 +5386,7 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5406,6 +5473,7 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5547,6 +5615,7 @@ fn rendered_with_told_askers(
             None,
             MediaPartOrder::MediaFirst,
             ProviderProfile::for_model("m"),
+            None,
             &|| {
                 tell(&told, "borrowed call turns");
                 turns()

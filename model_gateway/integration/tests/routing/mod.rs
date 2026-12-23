@@ -1,5 +1,3 @@
-//! Routing integration tests, and the streaming chat request two of them send.
-
 use openai_protocol::chat::ChatCompletionRequest;
 use serde_json::json;
 
@@ -27,7 +25,6 @@ pub mod upstream_effort_alias_test;
 pub mod upstream_http2_test;
 pub mod worker_management_test;
 
-/// A streaming chat request for the mock model.
 #[expect(clippy::unwrap_used, reason = "test helper")]
 fn streaming_chat_request() -> ChatCompletionRequest {
     serde_json::from_value(json!({

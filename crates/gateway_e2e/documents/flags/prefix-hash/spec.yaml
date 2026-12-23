@@ -3,7 +3,7 @@ generation: 1
 view:
   headers: []
   boundaries: []
-  max_block_hashes: 256
+  max_block_hashes: 4096
   routing_key:
     sources: [{ header: x-smg-routing-key }]
 profiles:
@@ -20,8 +20,8 @@ admissions:
   worker_load_single:
     load_limits:
       single:
-        - { limit: 8.0, metrics: [{ name: load.queued }], reopen_at_percent: 100.0 }
-        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }], reopen_at_percent: 100.0 }
+        - { limit: 8.0, metrics: [{ name: load.queued }] }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }] }
 bindings:
   - match: { model: "*" }
     profile: prefix_hash

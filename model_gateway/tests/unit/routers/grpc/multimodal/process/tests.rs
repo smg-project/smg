@@ -7,8 +7,6 @@ use llm_multimodal::{
 use super::*;
 use crate::observability::metrics::test_support::global_recorder;
 
-/// A tokenizer with no vocabulary, for a spec lookup that reads the model's
-/// config alone.
 struct NoTokenizer;
 impl Tokenizer for NoTokenizer {
     fn token_to_id(&self, _token: &str) -> Option<u32> {
@@ -22,14 +20,6 @@ impl Tokenizer for NoTokenizer {
     }
 }
 
-/// The queue wait is measured on the pool thread before the work and
-/// recorded there: a task behind the one held thread records at least
-/// the time from its queueing to the hold's release and at most the time
-/// from just before its queueing to the drain's end, once every record is
-/// in (the test's own instants bracket each wait from both sides, so a
-/// wait measured from an instant taken too early fails too), a task whose
-/// awaiting future was dropped while it queued records its wait all the
-/// same, and the record is taken before the work runs.
 #[test]
 fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
     use std::{
@@ -50,10 +40,7 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
         .build()
         .expect("a runtime");
     runtime.block_on(async {
-        // Each record: who, the wait, and whether the work had run.
         let (tx, mut rx) = mpsc::unbounded_channel::<(&'static str, f64, bool)>();
-        // The hold takes the pool's one thread, says so, and keeps it
-        // until the test releases it once both tasks are queued behind.
         let (taken_tx, taken_rx) = oneshot::channel();
         let (release_tx, release_rx) = std_mpsc::channel::<()>();
         let hold = tokio::task::spawn_blocking(move || {
@@ -62,7 +49,6 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
         });
         taken_rx.await.expect("the hold took the thread");
 
-        // Polled once, so its task is queued behind the hold, then dropped.
         let dropped_tx = tx.clone();
         let mut dropped = Box::pin(on_pool_recording(
             || (),
@@ -70,19 +56,15 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
                 let _ = dropped_tx.send(("dropped", waited, false));
             },
         ));
-        // Stamped before the poll, so the task's own clock starts after it.
         let dropped_before = Instant::now();
         std::future::poll_fn(|cx| {
             let _ = dropped.as_mut().poll(cx);
             Poll::Ready(())
         })
         .await;
-        // Stamped after the poll, so the task's own clock started first.
         let dropped_queued = Instant::now();
         drop(dropped);
 
-        // Queued behind both, then awaited; its work sets a flag the
-        // record closure reads, so the order of the two is recorded.
         let worked = Arc::new(AtomicBool::new(false));
         let worked_by_work = Arc::clone(&worked);
         let worked_by_record = Arc::clone(&worked);
@@ -108,7 +90,6 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
         .await;
         let awaited_queued = Instant::now();
 
-        // Stamped before the release, so no record can precede it.
         let released = Instant::now();
         release_tx.send(()).expect("the hold is waiting");
         let value = awaited.await.expect("the work ran");
@@ -120,8 +101,6 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
         while let Some((who, waited, worked_first)) = rx.recv().await {
             seen.insert(who, (waited, worked_first));
         }
-        // Stamped once every sender is gone: each record was sent before
-        // its sender dropped, whatever order the pool ran the tasks in.
         let done = Instant::now();
         for (who, before, queued) in [
             ("dropped", dropped_before, dropped_queued),
@@ -146,9 +125,6 @@ fn the_pool_queue_wait_is_recorded_on_the_pool_thread() {
     });
 }
 
-/// A request dropped while its task queues behind a busy pool withdraws its
-/// work: at the drop the closure and what it owns are freed, and once the
-/// pool has drained every task has recorded its wait and none ran its work.
 #[test]
 fn a_dropped_request_withdraws_its_queued_pool_work() {
     use std::{
@@ -163,7 +139,6 @@ fn a_dropped_request_withdraws_its_queued_pool_work() {
     use tokio::sync::oneshot;
 
     const PAYLOAD: usize = 65_536;
-    /// Bytes a queued closure owns, taken off the count when they are freed.
     struct Held(Vec<u8>, Arc<AtomicUsize>);
     impl Drop for Held {
         fn drop(&mut self) {
@@ -181,7 +156,6 @@ fn a_dropped_request_withdraws_its_queued_pool_work() {
         let recorded = Arc::new(AtomicUsize::new(0));
         let held = Arc::new(AtomicUsize::new(0));
         runtime.block_on(async {
-            // The pool's one thread is held, so every task below queues.
             let (taken_tx, taken_rx) = oneshot::channel();
             let (release_tx, release_rx) = std_mpsc::channel::<()>();
             let hold = tokio::task::spawn_blocking(move || {
@@ -204,7 +178,6 @@ fn a_dropped_request_withdraws_its_queued_pool_work() {
                         recorded.fetch_add(1, Ordering::SeqCst);
                     },
                 ));
-                // Polled once, so its task is queued behind the hold, then dropped.
                 std::future::poll_fn(|cx| {
                     let _ = request.as_mut().poll(cx);
                     Poll::Ready(())
@@ -220,7 +193,6 @@ fn a_dropped_request_withdraws_its_queued_pool_work() {
 
             release_tx.send(()).expect("the hold is waiting");
             hold.await.expect("the hold ran");
-            // One thread and a queue in order: this task runs behind every one above.
             tokio::task::spawn_blocking(|| ())
                 .await
                 .expect("the marker ran");
@@ -234,11 +206,9 @@ fn a_dropped_request_withdraws_its_queued_pool_work() {
     }
 }
 
-/// The production wiring: `on_pool` records the wait as the `pool_queue`
-/// stage of the model's histogram. The record happens on the pool thread,
-/// so the test reads the binary's one process-wide recorder
-/// (`test_support::global_recorder`), which the local recorders of the
-/// other tests take precedence over on their threads.
+/// The record happens on the pool thread, so the test reads the process-wide
+/// `test_support::global_recorder`, which other tests' local recorders override on their own
+/// threads.
 #[test]
 fn the_pool_queue_stage_is_recorded_under_the_models_label() {
     let handle = global_recorder();
@@ -263,8 +233,6 @@ fn the_pool_queue_stage_is_recorded_under_the_models_label() {
     );
 }
 
-/// A processor whose RGB path refuses the clip with the error it holds; its
-/// frame path must not run.
 struct RefusedRgb(fn() -> TransformError);
 
 impl VisionPreProcessor for RefusedRgb {
@@ -302,8 +270,6 @@ impl VisionPreProcessor for RefusedRgb {
     }
 }
 
-/// What the Qwen frame plan answers for a one-pixel frame under a pixel floor
-/// (2^28) that sizes it past the allocation limit of the image decoder.
 fn qwen_frame_plan_refusal() -> TransformError {
     let config =
         PreProcessorConfig::from_json(r#"{"min_pixels":268435456,"max_pixels":268435456}"#)
@@ -364,7 +330,6 @@ fn a_refused_rgb_clip_is_answered_without_the_frame_path() {
     }
 }
 
-/// A processor with neither video path of its own: both trait defaults.
 struct NoVideoPath;
 
 impl VisionPreProcessor for NoVideoPath {
@@ -411,8 +376,6 @@ fn a_clip_for_a_processor_with_no_video_path_reads_the_frame_path_refusal() {
     );
 }
 
-/// A processor whose outputs carry the source index of each frame: it refuses
-/// a clip handed no sampling and keeps the indices it was handed.
 struct NeedsSampling(std::sync::Mutex<Vec<usize>>);
 
 impl VisionPreProcessor for NeedsSampling {
@@ -534,19 +497,45 @@ fn media_item_infos_carry_video_sampling_per_clip() {
         VideoSource::InlineBytes,
         "unsampled".to_string(),
     );
+    let rgb_frames = (0..5)
+        .map(|index| llm_multimodal::types::DecodedRgbFrame {
+            width: 1,
+            height: 1,
+            offset: index * 3,
+            len: 3,
+        })
+        .collect();
+    let rgb_clip = VideoClip::new_rgb(
+        llm_multimodal::types::DecodedRgbVideo::new(Bytes::from(vec![0u8; 15]), rgb_frames),
+        Bytes::new(),
+        VideoSource::InlineBytes,
+        "rgb".to_string(),
+    );
 
     let infos = media_item_infos(&MediaBatch::Videos(vec![
         Arc::new(sampled),
         Arc::new(unsampled),
+        Arc::new(rgb_clip),
     ]));
 
     assert_eq!(
         infos,
         vec![
             MediaItemInfo {
-                video_sampling: Some(sampling)
+                video_sampling: Some(sampling),
+                video_sample_fps: Some(2.0),
+                video_frame_count: None,
             },
-            MediaItemInfo::default()
+            MediaItemInfo {
+                video_sampling: None,
+                video_sample_fps: Some(2.0),
+                video_frame_count: None,
+            },
+            MediaItemInfo {
+                video_sampling: None,
+                video_sample_fps: Some(2.0),
+                video_frame_count: Some(5),
+            },
         ]
     );
 }
@@ -594,10 +583,6 @@ fn preprocessor_config_for_video_is_the_video_config_when_shipped() {
     assert_eq!(temporal(&without_video, Modality::Video), Some(2));
 }
 
-/// The samplers read the config the video processor is built from: the
-/// checkpoint's video config when it ships one, else its shared one, so a
-/// family whose reference reads its rate and frame budget from that config
-/// samples a clip the way its processor groups it.
 #[test]
 fn video_sampling_reads_the_processors_config() {
     let model = serde_json::json!({
@@ -642,8 +627,6 @@ fn video_sampling_reads_the_processors_config() {
             }
         )
     );
-    // A rate the engine's start states goes ahead of the config's, and a rate
-    // the request states ahead of both.
     assert_eq!(
         video_sampling(spec, &with_video, None, Some(4.0), None, None).0,
         Some(4.0)
@@ -656,10 +639,6 @@ fn video_sampling_reads_the_processors_config() {
     }
 }
 
-/// A rate the request states outside the range a part's own rate is held to
-/// is read by [`FrameSampling::UpTo`] alone, whose loader holds a rate to no
-/// range; under every other placement it is no rate, and the rate of the
-/// start or of the family stands, as for a request that states none.
 #[test]
 fn a_requests_rate_outside_a_parts_range_is_the_budget_loaders_alone() {
     let registry = ModelRegistry::new();
@@ -695,7 +674,6 @@ fn a_requests_rate_outside_a_parts_range_is_the_budget_loaders_alone() {
                 );
             }
         }
-        // Both ends of the range are a rate under every placement.
         for edge in [0.2, 5.0] {
             assert_eq!(read(Some(4.0), Some(edge)).0, Some(edge), "{name}: {edge}");
         }
@@ -703,9 +681,6 @@ fn a_requests_rate_outside_a_parts_range_is_the_budget_loaders_alone() {
     assert!(budgeted > 0, "no family's placement reads a frame budget");
 }
 
-/// A count of frames the request states lowers the frame budget in force (the
-/// engine start's, else the family's own) for every family sampled as
-/// [`FrameSampling::UpTo`], never raises it, and moves no other placement.
 #[test]
 fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
     let registry = ModelRegistry::new();
@@ -730,7 +705,6 @@ fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
             max_frames: own_budget,
         } = own
         else {
-            // No budget a count lowers: no count moves the placement.
             let started = placement(Some(16), None);
             for request in [Some(1), Some(60_000)] {
                 assert_eq!(placement(Some(16), request), started, "{name}: {request:?}");
@@ -738,15 +712,12 @@ fn a_requests_frame_count_lowers_the_frame_budget_in_force() {
             continue;
         };
         budgeted += 1;
-        // The rate handed to the clips is the loader's under this placement:
-        // a default of the family's own would bound every clip by it.
         assert_eq!(
             video_sampling(spec, &config, None, None, None, None).0,
             None,
             "{name}"
         );
 
-        // (the start's budget, the request's count, the budget in force)
         for (start, request, budget) in [
             (Some(16), None, 16),
             (Some(16), Some(8), 8),
@@ -847,11 +818,8 @@ fn test_expand_tokens_basic() {
 
 #[test]
 fn test_expand_tokens_structural_prefix_folds_leading_marker() {
-    // Qwen video: the chat template emits <VS><video_pad><VE> (777, 100, 778).
-    // The replacement declares structural_prefix=1, so the reported range must
-    // start on the leading <VS> (offset 2, not 3) and grow by one, letting a
-    // backend that scans the range for <VS> (vLLM's per-frame video mrope) find
-    // it. The token stream is unchanged — the marker is not re-emitted.
+    // The range must start on the leading <VS> (offset 2, not 3) and grow by one, so a backend that
+    // scans the range for <VS> finds it.
     let token_ids = vec![1, 2, 777, 100, 778, 3]; // 100 is the placeholder
     let replacements = vec![PromptReplacement {
         modality: Modality::Video,
@@ -871,7 +839,6 @@ fn test_expand_tokens_structural_prefix_folds_leading_marker() {
 
     assert_eq!(result.token_ids, vec![1, 2, 777, 50, 50, 50, 778, 3]);
     assert_eq!(result.bindings[0].len(), 1);
-    // Range starts on <VS> (index 2) and covers it + the 3 video tokens.
     assert_eq!(result.bindings[0][0].structural.offset, 2);
     assert_eq!(result.bindings[0][0].structural.length, 4);
 }
@@ -947,9 +914,6 @@ fn image_prompt_tokens_are_the_image_replacements_alone() {
     assert_eq!(image_prompt_tokens(std::iter::empty()), None);
 }
 
-/// The intermediate takes the spec's answer to whether the language model
-/// reads the grid tensors: MiniMax M3's grids feed only its vision tower,
-/// and Qwen2-VL keeps the default, that its positions read them.
 #[test]
 fn the_intermediate_carries_the_specs_answer_on_the_grids() {
     let registry = ModelRegistry::new();
@@ -982,6 +946,7 @@ fn the_intermediate_carries_the_specs_answer_on_the_grids() {
             field_layouts: spec.encoder_field_layouts_for(Modality::Image),
             keep_on_cpu_keys: Vec::new(),
             encoder_input_key: None,
+            video_timestamps: None,
         };
         intermediate_of(vec![part], vec![Vec::new()], spec).expect("one image batch")
     };
@@ -990,9 +955,6 @@ fn the_intermediate_carries_the_specs_answer_on_the_grids() {
     assert!(intermediate("Qwen2-VL-7B-Instruct", "qwen2_vl").language_model_reads_grids());
 }
 
-/// Assembly reads an audio clip for its hash alone: a clip the batch alone
-/// holds reaches the intermediate with no upload and no samples, its hash,
-/// source and sample rate kept; a clip held elsewhere too stays whole.
 #[test]
 fn an_audio_clip_reaches_the_intermediate_without_its_upload_and_samples() {
     let registry = ModelRegistry::new();
@@ -1029,6 +991,7 @@ fn an_audio_clip_reaches_the_intermediate_without_its_upload_and_samples() {
         field_layouts: spec.encoder_field_layouts_for(Modality::Audio),
         keep_on_cpu_keys: Vec::new(),
         encoder_input_key: None,
+        video_timestamps: None,
     };
 
     let intermediate =
@@ -1050,8 +1013,6 @@ fn an_audio_clip_reaches_the_intermediate_without_its_upload_and_samples() {
 
 #[test]
 fn test_expand_tokens_patch_offsets_with_structural() {
-    // Simulates Llama-4: placeholder expands to structural + patch tokens
-    // 88=image_start, 92=patch(im_token_id), 93=separator, 89=image_end
     let token_ids = vec![1, 100, 2]; // 100 is the placeholder
     let replacements = vec![PromptReplacement {
         modality: Modality::Image,
@@ -1069,12 +1030,10 @@ fn test_expand_tokens_patch_offsets_with_structural() {
     };
     let result = expand_tokens_for_modalities(&token_ids, &[expansion]).unwrap();
 
-    // Full structural range
     assert_eq!(result.bindings[0].len(), 1);
     assert_eq!(result.bindings[0][0].structural.offset, 1);
     assert_eq!(result.bindings[0][0].structural.length, 9);
 
-    // Patch-only offsets: two runs of token 92
     let patch = &result.bindings[0][0].patches;
     assert_eq!(patch.len(), 2);
     assert_eq!((patch[0].offset, patch[0].length), (2, 3));
@@ -1125,8 +1084,6 @@ fn test_explicit_feature_range_must_fit_replacement() {
 
 #[test]
 fn test_expand_tokens_preserves_template_owned_audio_end() {
-    // The template owns the audio end marker. Expansion preserves the
-    // anchor, adds feature tokens, and must not inject another end marker.
     let audio_anchor: u32 = 100;
     let audio_placeholder: u32 = 101;
     let audio_end: u32 = 102;
@@ -1325,8 +1282,6 @@ fn test_expand_tokens_three_modalities_follow_final_prompt() {
 
 #[test]
 fn test_expand_tokens_more_placeholders_than_replacements() {
-    // Two prompt anchors for one replacement must fail instead of silently
-    // binding user/template text to the wrong media item.
     let token_ids = vec![1, 100, 2, 100, 3];
     let replacements = vec![PromptReplacement {
         modality: Modality::Image,
@@ -1401,9 +1356,6 @@ fn test_expand_tokens_rejects_shared_anchor_id() {
     assert!(error.to_string().contains("anchors must be unique"));
 }
 
-/// Every anchor expands the next replacement of its own modality; an anchor
-/// past its replacements and an anchor two modalities share are refused, the
-/// shared one naming its first holder.
 #[test]
 fn three_anchors_expand_apart_and_an_extra_or_shared_one_is_refused() {
     let replacement = |modality, tokens| PromptReplacement {
@@ -1514,10 +1466,6 @@ fn test_expand_tokens_rejects_negative_replacement_token() {
     assert!(error.to_string().contains("Invalid negative token ID"));
 }
 
-/// A long-side cap the request states reaches the part the gateway's own
-/// pipeline fetches under the family that sizes a part by a cap, and under no
-/// other: the frame the tracker hands back is sized by the aligned rule under
-/// the cap there, and keeps its source size elsewhere.
 #[tokio::test]
 async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -1539,7 +1487,6 @@ async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() 
         &MultimodalSettings::default(),
     )
     .unwrap();
-    // (model type, the size of the frame the tracker hands back)
     for (model_type, sized) in [("minimax_m3_vl", (224, 112)), ("qwen2_vl", (448, 224))] {
         let config = MultimodalModelConfig::new(
             serde_json::json!({"model_type": model_type}),
@@ -1581,12 +1528,6 @@ async fn a_requests_cap_sizes_the_part_fetched_under_the_family_that_reads_it() 
     }
 }
 
-/// A count of frames the request states reaches the clips the gateway's own
-/// pipeline fetches: under every family sampled as [`FrameSampling::UpTo`]
-/// the one-second clip of eight frames comes back as the two frames the
-/// request asks for, where the family's own budget keeps all eight. A rate
-/// the request states bounds them as the engine's loader counts, and clips
-/// of different frames share no hash.
 #[tokio::test]
 #[expect(
     clippy::print_stderr,
@@ -1602,8 +1543,6 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
         config::MultimodalConfigRegistry, settings::MultimodalSettings,
     };
 
-    // A clip decodes only where this process has a decoder: without one a
-    // failure where the video tools are required, else a skip said on stderr.
     if let Some(why) = llm_multimodal::missing_video_decoder() {
         let required =
             std::env::var_os("SMG_REQUIRE_VIDEO_TOOLS").is_some_and(|value| !value.is_empty());
@@ -1655,13 +1594,9 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
             transparency: TransparencyPolicy::KeepAlpha,
             encoder_budget: None,
         };
-        // (the rate and the count the request states, the frames of the clip
-        // fetched): the clip is one second long, so a rate of 5 gives five of
-        // its eight frames, as the engine's loader takes the smaller of its
-        // count and `floor(duration x rate)`. A rate of 2 is the rate a clip
-        // is sampled at when none is stated. The loader holds a rate to no
-        // range: 0.1 gives no whole frame, so the one frame at least, and 7.5
-        // gives seven, both outside the range a part's own rate is held to.
+        // The clip is one second long, and the engine's loader takes the smaller of the count and
+        // `floor(duration x rate)`, with at least one frame, so a rate of 0.1 gives one frame and
+        // 7.5 gives seven.
         let mut identities = HashMap::new();
         for (rate, count, frames) in [
             (None, None, 8),
@@ -1687,12 +1622,270 @@ async fn a_requests_frame_count_samples_the_clip_the_gateway_fetches() {
                 frames,
                 "{name}: {rate:?} {count:?}"
             );
-            // Clips of different frames never share the identity the caches
-            // and the engine key off.
             if let Some(seen) = identities.insert(fetched.videos[0].hash.clone(), frames) {
                 assert_eq!(seen, frames, "{name}: {rate:?} {count:?} shares a hash");
             }
         }
     }
     assert!(budgeted > 0, "no family's placement reads a frame budget");
+}
+
+#[test]
+fn prepared_video_part_propagates_timestamps_to_compact_sglang_batches() {
+    use llm_multimodal::VideoClip;
+    use llm_tokenizer::MockTokenizer;
+
+    use crate::routers::grpc::multimodal::{
+        assemble::assemble_sglang_compact_batches, MultimodalConfigRegistry, MultimodalSettings,
+        RegistryTokenizer,
+    };
+
+    let frames: Vec<image::DynamicImage> = (0..4u8)
+        .map(|t| {
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(64, 64, |x, y| {
+                image::Rgb([x as u8 * 4, y as u8 * 4, t * 60])
+            }))
+        })
+        .collect();
+    let sampling = VideoSamplingInfo {
+        source_fps: 8.0,
+        frame_indices: vec![0, 2, 4, 6],
+    };
+    let clip = Arc::new(
+        VideoClip::new(
+            frames.clone(),
+            Bytes::from_static(b"clip"),
+            VideoSource::InlineBytes,
+            "video-hash-0".to_string(),
+        )
+        .with_sampling(Some(sampling)),
+    );
+    let components = MultimodalComponents::new(
+        Arc::new(MultimodalConfigRegistry::new()),
+        None,
+        None,
+        &MultimodalSettings::default(),
+    )
+    .unwrap();
+
+    struct Case<'a> {
+        label: &'a str,
+        raw_config: serde_json::Value,
+        tokens: &'a [(&'a str, u32)],
+        clips: Vec<Arc<VideoClip>>,
+        expected_timestamps: Option<Vec<Option<Vec<f64>>>>,
+        expected_placeholder_lengths: &'a [u32],
+        expected_embedding_tokens: u64,
+    }
+
+    let rate_fallback_clip = Arc::new(VideoClip::new_with_sample_fps(
+        frames.clone(),
+        Bytes::from_static(b"clip-fallback"),
+        VideoSource::InlineBytes,
+        "video-hash-fallback".to_string(),
+        4.0,
+    ));
+    let mut odd_frames = frames.clone();
+    odd_frames.push(frames[0].clone());
+    let odd_rate_fallback_clip = Arc::new(VideoClip::new_with_sample_fps(
+        odd_frames,
+        Bytes::from_static(b"clip-odd-fallback"),
+        VideoSource::InlineBytes,
+        "video-hash-odd-fallback".to_string(),
+        5.0 / 2.7,
+    ));
+
+    let qwen3_tokens: &[(&str, u32)] = &[
+        ("<|image_pad|>", 32000),
+        ("<|vision_start|>", 32001),
+        ("<|vision_end|>", 32002),
+        ("<|video_pad|>", 32003),
+        ("seconds>", 32005),
+    ];
+    let qwen3_cfg = |model_type: &str| {
+        serde_json::json!({
+            "model_type": model_type,
+            "image_token_id": 32000,
+            "video_token_id": 32003,
+            "vision_start_token_id": 32001,
+            "vision_end_token_id": 32002,
+            "vision_config": {"patch_size": 16, "temporal_patch_size": 2, "spatial_merge_size": 2}
+        })
+    };
+    let qwen3_sampled = vec![(0.0 + 2.0 / 8.0) / 2.0, (4.0 / 8.0 + 6.0 / 8.0) / 2.0];
+    let qwen3_odd_fallback = vec![0.5 / (5.0 / 2.7), 2.5 / (5.0 / 2.7), 4.0 / (5.0 / 2.7)];
+
+    let cases = [
+        Case {
+            label: "qwen3_vl",
+            raw_config: qwen3_cfg("qwen3_vl"),
+            tokens: qwen3_tokens,
+            clips: vec![Arc::clone(&clip), Arc::clone(&rate_fallback_clip)],
+            expected_timestamps: Some(vec![Some(qwen3_sampled.clone()), Some(vec![0.125, 0.625])]),
+            expected_placeholder_lengths: &[4, 4, 4, 4],
+            expected_embedding_tokens: 16,
+        },
+        Case {
+            label: "qwen3_vl_moe",
+            raw_config: qwen3_cfg("qwen3_vl_moe"),
+            tokens: qwen3_tokens,
+            clips: vec![Arc::clone(&clip)],
+            expected_timestamps: Some(vec![Some(qwen3_sampled.clone())]),
+            expected_placeholder_lengths: &[4, 4],
+            expected_embedding_tokens: 8,
+        },
+        Case {
+            label: "qwen3_5",
+            raw_config: qwen3_cfg("qwen3_5"),
+            tokens: qwen3_tokens,
+            clips: vec![Arc::clone(&clip), Arc::clone(&odd_rate_fallback_clip)],
+            expected_timestamps: Some(vec![Some(qwen3_sampled), Some(qwen3_odd_fallback)]),
+            expected_placeholder_lengths: &[4, 4, 4, 4, 4],
+            expected_embedding_tokens: 20,
+        },
+        Case {
+            label: "minimax_m3_vl",
+            raw_config: serde_json::json!({
+                "model_type": "minimax_m3_vl",
+                "image_token_index": 32000,
+                "video_token_index": 32003
+            }),
+            tokens: &[
+                ("]<]image[>[", 32000),
+                ("]<]start of image[>[", 32001),
+                ("]<]end of image[>[", 32002),
+                ("]<]video[>[", 32003),
+                ("seconds[>[", 32005),
+            ],
+            clips: vec![Arc::clone(&clip), Arc::clone(&rate_fallback_clip)],
+            expected_timestamps: Some(vec![Some(vec![0.0, 4.0 / 8.0]), None]),
+            expected_placeholder_lengths: &[36, 36, 36, 36],
+            expected_embedding_tokens: 144,
+        },
+        Case {
+            label: "qwen2_5_vl",
+            raw_config: serde_json::json!({
+                "model_type": "qwen2_5_vl",
+                "image_token_id": 32000,
+                "video_token_id": 32003,
+                "vision_config": {"patch_size": 14, "temporal_patch_size": 2, "spatial_merge_size": 2}
+            }),
+            tokens: &[("<|image_pad|>", 32000), ("<|video_pad|>", 32003)],
+            clips: vec![Arc::clone(&clip)],
+            expected_timestamps: None,
+            expected_placeholder_lengths: &[288],
+            expected_embedding_tokens: 288,
+        },
+    ];
+
+    for Case {
+        label,
+        raw_config,
+        tokens,
+        clips,
+        expected_timestamps,
+        expected_placeholder_lengths,
+        expected_embedding_tokens,
+    } in cases
+    {
+        let tokenizer = MockTokenizer::new().with_tokens(tokens);
+        let adapter = RegistryTokenizer(&tokenizer);
+        let preprocessor_config = PreProcessorConfig::default();
+        let model_config =
+            MultimodalModelConfig::new(raw_config, preprocessor_config.clone(), None);
+        let metadata = ModelMetadata {
+            model_id: label,
+            tokenizer: &adapter,
+            config: &model_config.config,
+        };
+        let spec = components
+            .model_registry
+            .lookup(&metadata)
+            .unwrap_or_else(|| panic!("missing spec for {label}"));
+        let ctx = PlanContext {
+            components: &components,
+            model_id: label,
+            model_type: Some(label),
+            spec,
+            tokenizer_id: "tok",
+            model_config: &model_config,
+            vision_processors: model_config.vision_processors(spec),
+            image_wire_dtype: None,
+            image_wire_cap: None,
+            transparency: TransparencyPolicy::KeepAlpha,
+            encoder_budget: None,
+        };
+        let processor = ctx.vision_processors.video().unwrap();
+        let parts = clips
+            .iter()
+            .map(|video| preprocess_clip(processor.as_ref(), video).unwrap())
+            .collect();
+        let preprocessed = PreprocessedEncoderInputs::concat(
+            parts,
+            &spec
+                .encoder_field_layouts_for(Modality::Video)
+                .model_specific,
+        )
+        .unwrap();
+        let clip_count = clips.len();
+        let part = prepared_part(
+            MediaBatch::Videos(clips),
+            preprocessed,
+            &ctx,
+            &metadata,
+            &tokenizer,
+        )
+        .unwrap_or_else(|err| panic!("{label}: prepared_part failed: {err:#}"));
+        let mut prompt_tokens = Vec::with_capacity(clip_count * 2 + 1);
+        let anchor = part
+            .search_token_id
+            .or(part.placeholder_token_id)
+            .expect("video prompt anchor token");
+        for _ in 0..clip_count {
+            prompt_tokens.push(1);
+            prompt_tokens.push(anchor);
+        }
+        prompt_tokens.push(2);
+        let prepared_parts = vec![part];
+        let expanded = expand_prompt(&prompt_tokens, &prepared_parts)
+            .unwrap_or_else(|err| panic!("{label}: expand_prompt failed: {err:#}"));
+        let intermediate = intermediate_of(prepared_parts, expanded.bindings, spec)
+            .unwrap_or_else(|err| panic!("{label}: intermediate_of failed: {err:#}"));
+        let compact = assemble_sglang_compact_batches(
+            intermediate,
+            "bfloat16",
+            spec.name(),
+            &[],
+            32 * 1024 * 1024,
+            |_| Ok(()),
+        )
+        .unwrap_or_else(|err| panic!("{label}: compact assembly failed: {err:#}"));
+        assert_eq!(compact.batches.len(), 1, "{label}");
+        assert_eq!(
+            compact.embedding_tokens, expected_embedding_tokens,
+            "{label}"
+        );
+        let batch = &compact.batches[0];
+        assert_eq!(batch.modality, "video", "{label}");
+        assert_eq!(
+            batch.placeholder_lengths, expected_placeholder_lengths,
+            "{label}"
+        );
+        match expected_timestamps {
+            Some(expected) => {
+                assert_eq!(batch.video_timestamps.as_ref(), Some(&expected), "{label}");
+                assert!(
+                    batch.second_per_grid_ts.is_none(),
+                    "{label}: second_per_grid_ts must be suppressed alongside video_timestamps"
+                );
+            }
+            None => {
+                assert_eq!(batch.video_timestamps, None, "{label}");
+                assert!(
+                    batch.second_per_grid_ts.is_some(),
+                    "{label}: expected second_per_grid_ts"
+                );
+            }
+        }
+    }
 }

@@ -1,12 +1,14 @@
-//! SGLang's OpenAI `base:adapter` selector, resolved before family routing.
-//! Exact registered model names and aliases always take precedence. The
-//! request body then carries the base model and the existing LoRA extension
-//! through tokenization, cache routing, and the scheduler request builder.
+//! SGLang's OpenAI `base:adapter` selector; exact registered model names and aliases always take
+//! precedence.
 
 use axum::response::Response;
 use smg_worker::inference_pool::InferencePoolKey;
 
 use crate::routers::{common::snapshot::WorkerRegistry, error};
+
+/// Set only when Chat stripped `:adapter`, never for a client-supplied `lora_path` alone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NormalizedChatBase;
 
 pub(crate) fn has_sglang_grpc(
     registry: &WorkerRegistry,

@@ -31,7 +31,6 @@ use crate::{
     },
 };
 
-/// Counts how often any span is entered on this thread's subscriber.
 struct EnterCounter(Arc<AtomicUsize>);
 
 impl<S: tracing::Subscriber> Layer<S> for EnterCounter {
@@ -82,7 +81,6 @@ async fn a_streamed_body_does_not_enter_the_request_span_per_frame() {
     );
 }
 
-/// Counts the events of one level on this thread's subscriber.
 struct LevelCounter(Level, Arc<AtomicUsize>);
 
 impl<S: tracing::Subscriber> Layer<S> for LevelCounter {
@@ -97,8 +95,6 @@ impl<S: tracing::Subscriber> Layer<S> for LevelCounter {
     }
 }
 
-/// A 503 the refusing stage reported itself is not logged again at ERROR
-/// by the access log; an unmarked 503 still is.
 #[tokio::test]
 async fn a_reported_refusal_is_not_logged_again_at_error() {
     let errors = Arc::new(AtomicUsize::new(0));
@@ -140,9 +136,6 @@ async fn a_reported_refusal_is_not_logged_again_at_error() {
     }
 }
 
-/// A policy refusal or preemption with a 5xx is one WARN line naming its code
-/// and leaves the span's status unset; any other 5xx, a worker's own included,
-/// is still the server's failure.
 #[tokio::test]
 async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
     let reported = || async {
@@ -151,7 +144,6 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
         response.extensions_mut().insert(ReportedRefusal);
         response
     };
-    // A worker's 503 under a policy code, kept as the Decisions adapter keeps it.
     let worker_hold_full = || async {
         let mut response = service_unavailable(HOLD_FULL_CODE, "full");
         mark_upstream_answer(&mut response);
@@ -267,8 +259,6 @@ async fn a_policy_refusal_with_a_server_error_status_is_logged_as_a_refusal() {
     }
 }
 
-/// Every field a span is opened with, recorded later, or carried by an
-/// event on this thread's subscriber, as `name=value`.
 #[derive(Clone, Default)]
 struct Fields(Arc<Mutex<Vec<String>>>);
 
@@ -312,9 +302,8 @@ impl<S: tracing::Subscriber> Layer<S> for Fields {
     }
 }
 
-/// The access log keeps the request's path and never its query string: a
-/// credential a client mistakenly puts in the URL stays out of the logs,
-/// even though the request itself is refused.
+/// The access log keeps the request's path and never its query string, so a credential put in the
+/// URL stays out of the logs.
 #[tokio::test]
 async fn the_access_log_carries_the_path_without_the_query_string() {
     let fields = Fields::default();

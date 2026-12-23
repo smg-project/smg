@@ -1,5 +1,6 @@
 mod gauges;
 mod joined;
+mod placeholder;
 mod prom_scrape;
 mod worker_load_manager;
 
@@ -26,8 +27,6 @@ use crate::{
     },
 };
 
-/// Build an isolated monitor and registry beside a routing side that reads
-/// no loads.
 fn build_monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
@@ -40,7 +39,6 @@ fn build_monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     (registry, monitor)
 }
 
-/// A record whose every reader fails the case that calls it.
 struct Unread;
 
 impl LoadRecord for Unread {
@@ -73,13 +71,6 @@ impl LoadRecord for Unread {
     }
 }
 
-/// A pushed record as plain data: the six readings the monitor takes of a
-/// [`LoadRecord`], so a case states what the monitor is told and names no
-/// wire message. The setters keep the entry's own relations: its total is
-/// the running and the waiting summed, its utilization is its token usage,
-/// and a figure the record carries sets that figure's flag. The wire
-/// message's reader holds the same relations, by its own cases in the gRPC
-/// client crate (`crates/grpc_client/src/engine_load.rs`).
 #[derive(Clone)]
 pub(super) struct PushedRecord {
     pub(super) age: Duration,
@@ -104,12 +95,10 @@ impl Default for PushedRecord {
 }
 
 impl PushedRecord {
-    /// A record whose core reports `running` and `waiting` requests.
     pub(super) fn requests(running: i32, waiting: i32) -> Self {
         Self::default().with_requests(running, waiting)
     }
 
-    /// The record with another count of running and waiting requests.
     pub(super) fn with_requests(mut self, running: i32, waiting: i32) -> Self {
         self.snapshot.num_running_reqs = running;
         self.snapshot.num_waiting_reqs = waiting;
@@ -117,35 +106,30 @@ impl PushedRecord {
         self
     }
 
-    /// The record with `usage` as its KV usage.
     pub(super) fn token_usage(mut self, usage: f64) -> Self {
         self.snapshot.token_usage = usage;
         self.snapshot.utilization = usage;
         self
     }
 
-    /// The record carrying `rate` as its cache hit rate.
     pub(super) fn cache_hit_rate(mut self, rate: f64) -> Self {
         self.snapshot.cache_hit_rate = rate;
         self.telemetry |= LoadTelemetry::CACHE_HIT_RATE;
         self
     }
 
-    /// The record carrying `used` as its count of used tokens.
     pub(super) fn used_tokens(mut self, used: i32) -> Self {
         self.snapshot.num_used_tokens = used;
         self.telemetry |= LoadTelemetry::USED_TOKENS;
         self
     }
 
-    /// The record carrying `total` as its token capacity.
     pub(super) fn total_tokens(mut self, total: i32) -> Self {
         self.snapshot.max_total_num_tokens = total;
         self.telemetry |= LoadTelemetry::TOTAL_TOKENS;
         self
     }
 
-    /// The record carrying a queues section of `waiting` waiting requests.
     pub(super) fn queues_waiting(mut self, waiting: i32) -> Self {
         self.snapshot.queues = Some(EngineQueueMetricsSnapshot {
             waiting,
@@ -155,15 +139,12 @@ impl PushedRecord {
         self
     }
 
-    /// The record carrying `memory` as its memory section.
     pub(super) fn memory(mut self, memory: EngineMemoryMetricsSnapshot) -> Self {
         self.snapshot.memory = Some(memory);
         self.telemetry |= LoadTelemetry::MEMORY;
         self
     }
 
-    /// The record carrying a disaggregation section: the KV transfer's
-    /// latency and speed, the prefill and decode queue depths and the mode.
     pub(super) fn disaggregation(
         mut self,
         latency_ms: f64,
@@ -212,9 +193,6 @@ impl LoadRecord for PushedRecord {
     }
 }
 
-/// A record of a negative rank, or of a rank that is another virtual
-/// worker's, is dropped before any reader of it is called: the monitor
-/// builds no snapshot for a record it ignores.
 #[tokio::test]
 async fn an_ignored_record_is_never_read() {
     let (registry, monitor) = build_monitor();
@@ -233,7 +211,6 @@ async fn an_ignored_record_is_never_read() {
     assert!(!worker.runtime_state().unwrap().pushes_load_records());
 }
 
-/// Backend-wide pushes only refresh the matching virtual rank; quiet ranks keep polling.
 #[tokio::test]
 async fn dp8_pushes_cannot_redirect_virtual_workers_to_active_ranks() {
     let (registry, monitor) = build_monitor();
@@ -250,7 +227,6 @@ async fn dp8_pushes_cannot_redirect_virtual_workers_to_active_ranks() {
         );
         worker.set_status(WorkerStatus::Ready);
         registry.register(Arc::clone(&worker)).unwrap();
-        // Every subscription receives the same backend-wide stream.
         for pushing_rank in [0, 2] {
             monitor.apply_pushed_load(&worker, pushing_rank, &active, now);
         }
@@ -277,8 +253,6 @@ async fn dp8_pushes_cannot_redirect_virtual_workers_to_active_ranks() {
             assert!(snapshot.get(worker.url()).is_none());
         }
 
-        // A poll supplies each quiet rank's real idle sample. A later
-        // foreign push must neither overwrite it nor redirect selection.
         let loads = vec![(&worker, HashMap::from([(rank as isize, 0)]))];
         monitor.worker_load_manager.update_dp_loads(loads);
         for pushing_rank in [0, 2] {
@@ -292,7 +266,6 @@ async fn dp8_pushes_cannot_redirect_virtual_workers_to_active_ranks() {
     }
 }
 
-/// Foreign cached ranks cannot redirect a pinned worker or invent missing telemetry.
 #[test]
 fn virtual_rank_selection_rejects_foreign_cached_ranks() {
     let worker: Arc<dyn Worker> = Arc::new(
@@ -314,10 +287,6 @@ fn virtual_rank_selection_rejects_foreign_cached_ranks() {
     );
 }
 
-/// A pushed record is a poll of its worker: the rank's entry is replaced
-/// (other ranks kept), `sampled_at` is the receipt less the record's age
-/// and the one-way margin, and the shared snapshot sees it at the next
-/// coalesced publish.
 #[tokio::test]
 async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
     let (registry, monitor) = build_monitor();
@@ -373,7 +342,6 @@ async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
     );
     assert_eq!(monitor.pending_pushed_len(), 0);
 
-    // A second rank joins the report; a later record replaces only its rank.
     let mut second = record.clone().with_requests(1, 2);
     second.snapshot.num_waiting_uncached_tokens = 0;
     monitor.apply_pushed_load(&worker, 1, &second, Instant::now());
@@ -401,8 +369,6 @@ async fn a_pushed_load_record_becomes_the_workers_report_at_the_next_publish() {
     assert_eq!(report.dp_rank_count, 2);
 }
 
-/// A record for a worker the registry no longer holds as this incarnation
-/// is dropped at publish by the fence, like a late poll.
 #[tokio::test]
 async fn a_pushed_record_from_a_replaced_worker_is_fenced_at_publish() {
     let (registry, monitor) = build_monitor();
@@ -433,7 +399,6 @@ async fn bootstrap_reconcile_starts_loops_for_existing_workers() {
 
     monitor.start_event_loop();
 
-    // Two model groups should now have polling loops.
     let handles = monitor.group_handles.lock();
     assert_eq!(handles.len(), 2);
     let keys: Vec<&WorkerGroupKey> = handles.keys().collect();
@@ -446,14 +411,12 @@ async fn registered_event_starts_a_new_group() {
     let (registry, monitor) = build_monitor();
     monitor.start_event_loop();
 
-    // Registry was empty at bootstrap, so no groups yet.
     assert!(monitor.group_handles.lock().is_empty());
 
     registry
         .register(ready_worker("http://w:8080", "llama-3"))
         .unwrap();
 
-    // Give the event loop a moment to process the broadcast.
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -482,10 +445,6 @@ async fn removed_event_stops_empty_group() {
 
 #[tokio::test]
 async fn removed_event_evicts_cached_loads() {
-    // Regression test for the bug where a removed worker's last
-    // known load would persist forever in `load_tx` and the DP
-    // cache because the polling loop that pruned it had been
-    // stopped by the same removal.
     let (registry, monitor) = build_monitor();
     let worker = ready_worker("http://w:8080", "llama-3");
     let url = worker.url().to_string();
@@ -512,8 +471,6 @@ async fn removed_event_evicts_cached_loads() {
     registry.remove(&id);
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // The event loop has queued the eviction; apply it deterministically
-    // instead of racing the debounced flusher.
     monitor.flush_pending_evictions();
 
     let snapshot = monitor.load_state.snapshot();
@@ -534,8 +491,6 @@ async fn removed_event_evicts_cached_loads() {
 
 #[tokio::test]
 async fn stop_all_groups_clears_native_probe_memo() {
-    // A worker removed during a `RecvError::Lagged` window never
-    // fires an eviction, so the reset path must drop the memo too.
     let (_registry, monitor) = build_monitor();
     let worker = ready_worker("http://w1:8080", "llama-3");
     let file = NativeLoadsFile {
@@ -554,9 +509,6 @@ async fn stop_all_groups_clears_native_probe_memo() {
 
 #[tokio::test]
 async fn stop_all_groups_clears_dp_cache() {
-    // Regression test for the bug where a `RecvError::Lagged`
-    // rebuild would leave stale DP cache entries because
-    // stop_all_groups only cleared the watch snapshot.
     let (registry, monitor) = build_monitor();
     registry
         .register(ready_worker("http://w1:8080", "llama-3"))
@@ -587,7 +539,6 @@ async fn status_changed_away_from_ready_evicts_worker() {
     let id = registry.register(Arc::clone(&worker)).unwrap();
     monitor.start_event_loop();
 
-    // Seed the load snapshot + DP cache as if a poll had succeeded.
     let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
     monitor
         .load_state
@@ -602,41 +553,25 @@ async fn status_changed_away_from_ready_evicts_worker() {
     registry.transition_status(&id, WorkerStatus::NotReady);
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    // The event loop has queued the eviction; apply it deterministically
-    // instead of racing the debounced flusher.
     monitor.flush_pending_evictions();
 
-    // Load snapshot entry pruned.
     let snapshot = monitor.load_state.snapshot();
     assert!(!snapshot.contains(&url));
 
-    // DP cache entry pruned.
     let cached = monitor.worker_load_manager.dp_cached_loads.read();
     assert!(!cached.contains_key(&url));
 }
 
 #[tokio::test]
 async fn spawned_tasks_use_weak_references() {
-    // Regression test for the Arc cycle bug: the spawned event
-    // loop and the per-group polling loops must hold
-    // `Weak<WorkerMonitor>` rather than `Arc<WorkerMonitor>`. If
-    // they held strong references, the cycle through
-    // `event_task` / `group_handles` would keep the strong count
-    // pinned and `Drop` would never fire outside of full runtime
-    // shutdown.
     let (registry, monitor) = build_monitor();
     registry
         .register(ready_worker("http://w:8080", "llama-3"))
         .unwrap();
     monitor.start_event_loop();
 
-    // Bootstrap should have started a polling loop for the
-    // worker's group, on top of the event task itself.
     assert_eq!(monitor.group_handles.lock().len(), 1);
 
-    // After spawning, only the test's `Arc` should be strong:
-    // both the event task and the group loop downgraded to
-    // `Weak<Self>`.
     assert_eq!(
         Arc::strong_count(&monitor),
         1,
@@ -648,13 +583,6 @@ async fn spawned_tasks_use_weak_references() {
     );
 }
 
-/// A host that reads its workers' loads for a part of its life stops the
-/// monitor and starts it again. The stop ends every task the start made
-/// and the publisher a pushed record started, each awaited, so none holds
-/// the monitor behind it. The monitor's receivers stay subscribed and read
-/// the empty snapshot, and the sink's reset takes the overload veto off. A
-/// later start polls the registry as it stands then, a worker registered
-/// while the monitor was stopped among it.
 #[tokio::test]
 async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     let (registry, monitor) = build_monitor();
@@ -664,12 +592,9 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     monitor.start_event_loop();
     assert_eq!(monitor.group_handles.lock().len(), 1);
 
-    // A pushed record starts the publisher of pushed reports, the one task
-    // of the monitor that its start does not make.
     monitor.apply_pushed_load(&worker, 0, &pushed(1), Instant::now());
     assert!(monitor.pushed_flush_task.lock().is_some());
 
-    // What a tick leaves: a published report and a veto.
     let report = LoadOutcome::report(Arc::new(WorkerLoadResponse::default()));
     monitor
         .load_state
@@ -699,10 +624,8 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     );
     assert!(!worker.is_overloaded(), "the reset takes the veto off");
 
-    // A second stop finds nothing to end.
     monitor.stop().await;
 
-    // A worker registered while the monitor is stopped starts no group.
     registry
         .register(ready_worker("http://w2:8080", "gpt-4"))
         .unwrap();
@@ -714,7 +637,6 @@ async fn a_stopped_monitor_ends_its_tasks_and_starts_again_over_the_registry() {
     assert!(monitor.event_task.lock().is_some());
 }
 
-/// A ready HTTP worker at one URL that serves `models`.
 fn serving(models: &[&str]) -> Arc<dyn Worker> {
     let cards: Vec<ModelCard> = models.iter().copied().map(ModelCard::new).collect();
     let worker = BasicWorkerBuilder::new("http://w:1")
@@ -727,7 +649,6 @@ fn serving(models: &[&str]) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// Poll a stop once: whether it ended.
 async fn polled_once(stop: std::pin::Pin<&mut impl std::future::Future<Output = ()>>) -> bool {
     tokio::select! {
         biased;
@@ -736,11 +657,6 @@ async fn polled_once(stop: std::pin::Pin<&mut impl std::future::Future<Output = 
     }
 }
 
-/// A start keeps the eviction flusher that stands. The flusher may have
-/// taken the one wakeup of an eviction and not applied it yet: a start
-/// that ended it there would leave that eviction queued until the next
-/// one. Behind a stop dropped at its first wait and a second start, the
-/// slot's task is the one the first start spawned.
 #[tokio::test]
 async fn a_start_keeps_the_eviction_flusher_that_stands() {
     let (registry, monitor) = build_monitor();
@@ -768,11 +684,6 @@ async fn a_start_keeps_the_eviction_flusher_that_stands() {
     monitor.stop().await;
 }
 
-/// A group's loop that another is spawned over is told to end. Two
-/// reconciles of one group can each find no loop and each spawn one, and
-/// the second handle goes over the first: a loop with no handle would
-/// poll on behind every stop. Here the stop ends the loop that holds the
-/// handle, and no loop holds the monitor.
 #[tokio::test]
 async fn a_group_loop_another_is_spawned_over_is_told_to_end() {
     let (_registry, monitor) = build_monitor();
@@ -792,12 +703,6 @@ async fn a_group_loop_another_is_spawned_over_is_told_to_end() {
     );
 }
 
-/// A start behind a stop that was dropped at its first wait ends what it
-/// replaces of the tasks that stop left standing: the first start's
-/// liveness sweep, whose handle it writes over, and the event task whose
-/// handle the stop put back. The next stop ends every task that stands,
-/// the first start's eviction flusher among them, and no task of either
-/// start holds the monitor.
 #[tokio::test]
 async fn a_start_behind_a_dropped_stop_ends_the_tasks_it_replaces() {
     let (registry, monitor) = build_monitor();
@@ -820,10 +725,6 @@ async fn a_start_behind_a_dropped_stop_ends_the_tasks_it_replaces() {
     );
 }
 
-/// A start made while a stop waits writes its event task's handle into the
-/// slot, and the stop, dropped then, leaves it there: the next stop ends
-/// the task that start made. The stop is polled once: the event task is
-/// told to end, and ends at its next turn.
 #[tokio::test]
 async fn a_stop_dropped_behind_a_start_leaves_the_starts_event_task_its_slot() {
     let (registry, monitor) = build_monitor();
@@ -849,14 +750,6 @@ async fn a_stop_dropped_behind_a_start_leaves_the_starts_event_task_its_slot() {
     );
 }
 
-/// A stop dropped at its first wait keeps the event task's handle, so the
-/// stop behind it waits for that task's end too. The event task's poll of
-/// a replacement is held inside the sink while both stops are polled:
-/// neither takes a group's loop while that poll runs. The poll then starts
-/// the loop of the group the replacement adds, and the second stop ends it
-/// with every other task. While the poll is held the case waits on its
-/// own thread alone, and the sink lets no poll of a worker run: no timer
-/// of the runtime is needed, and no task waits for the reports.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_behind_one_dropped_at_its_first_wait_waits_for_the_event_task() {
     let (entered, in_forget) = mpsc::channel();
@@ -883,7 +776,6 @@ async fn a_stop_behind_one_dropped_at_its_first_wait_waits_for_the_event_task() 
     let groups = || monitor.group_handles.lock().len();
     assert_eq!(groups(), 1);
 
-    // The event task's poll of the replacement stands inside the sink.
     assert!(registry.replace(&id, serving(&["a", "b"])));
     in_forget.recv_timeout(Duration::from_secs(5)).unwrap();
 
@@ -903,8 +795,6 @@ async fn a_stop_behind_one_dropped_at_its_first_wait_waits_for_the_event_task() 
         "the stop took a group's loop ahead of the event task's end"
     );
 
-    // The poll goes on, and starts the loop of the group the replacement
-    // adds.
     resume.send(()).unwrap();
     assert!(within_two_seconds(|| groups() == 2).await);
 
@@ -930,9 +820,6 @@ fn pushed(running: i32) -> PushedRecord {
     .token_usage(0.2)
 }
 
-/// A pushed record that carries the engine's own silence past the wedge
-/// threshold vetoes the worker with nothing of this gateway's in flight
-/// on it; the record that shows the engine producing again lifts it.
 #[tokio::test]
 async fn a_pushed_record_with_the_engines_silence_vetoes_the_worker() {
     let (registry, monitor) = build_monitor();
@@ -951,11 +838,6 @@ async fn a_pushed_record_with_the_engines_silence_vetoes_the_worker() {
     assert!(worker.stall_reason().is_none(), "the engine produces again");
 }
 
-/// A pushed record from a step-reporting wire whose silence is past the
-/// threshold while the servicer reports a long prefill in hand (the step
-/// that starts a long multimodal prompt, or a kernel built for it) is no
-/// veto until twice that prefill's time has passed; the same silence
-/// with nothing pending, a frozen engine, is the veto it was.
 #[tokio::test]
 async fn a_pushed_record_with_a_long_pending_prefill_behind_the_engines_silence_is_no_veto() {
     let (registry, monitor) = build_monitor();
@@ -983,7 +865,6 @@ async fn a_pushed_record_with_a_long_pending_prefill_behind_the_engines_silence_
     record.prefill_pending = Some(0);
     monitor.apply_pushed_load(&worker, 0, &record, Instant::now());
     assert!(worker.stall_reason().is_none(), "the engine produces again");
-    // Nothing pending: the threshold, as before.
     record.engine_silence = Some(Duration::from_millis(3_000));
     monitor.apply_pushed_load(&worker, 0, &record, Instant::now());
     assert_eq!(
@@ -993,10 +874,6 @@ async fn a_pushed_record_with_a_long_pending_prefill_behind_the_engines_silence_
     );
 }
 
-/// The overload veto's edges are INFO lines with the report's figures:
-/// a record at the waiting threshold sets it, the next under it clears
-/// it, and a record that re-asserts the verdict the worker carries
-/// writes nothing new.
 #[tokio::test]
 #[tracing_test::traced_test]
 async fn the_overload_vetos_edges_are_logged_with_their_figures() {
@@ -1047,12 +924,6 @@ async fn the_overload_vetos_edges_are_logged_with_their_figures() {
     assert!(logs_contain("Worker overload veto cleared"));
 }
 
-/// A worker's first pushed record may be a `load_only` one the servicer
-/// sends before the engine's first batch (from the subscription on, to
-/// a gateway that asks for them): with the engine's silence on it, it
-/// vetoes the worker like any later record, so an engine frozen on the
-/// first request it ever receives leaves routing within the threshold
-/// rather than never.
 #[tokio::test]
 async fn the_first_record_a_worker_pushes_is_judged_before_any_event_batch() {
     let (registry, monitor) = build_monitor();
@@ -1069,18 +940,11 @@ async fn the_first_record_a_worker_pushes_is_judged_before_any_event_batch() {
     assert!(!worker.is_healthy_and_eligible());
 }
 
-/// A record's telemetry feeds the `smg_engine_*` gauges, the PD gauges
-/// included, as a poll's does; a core-only record after it (an event
-/// batch between heartbeats) keeps the telemetry the worker last sent
-/// and updates the core, so suppression blanks no gauge and `GET /loads`
-/// shows the engine's sections between heartbeats.
 #[tokio::test]
 async fn a_pushed_records_telemetry_feeds_the_gauges_and_outlives_core_only_records() {
     let (registry, monitor) = build_monitor();
     let worker = ready_worker("grpc://w1:9000", "llama-3");
     registry.register(Arc::clone(&worker)).unwrap();
-    // The memory section and the disaggregation section, each whole: what a
-    // section leaves at zero reads as zero.
     let full = pushed(7)
         .cache_hit_rate(0.75)
         .used_tokens(2_048)
@@ -1121,7 +985,6 @@ async fn a_pushed_records_telemetry_feeds_the_gauges_and_outlives_core_only_reco
     assert_eq!(rank0.prefill_queue_reqs, Some(9));
 }
 
-/// A memory section of `token_capacity` tokens.
 fn memory_of(token_capacity: i32) -> EngineMemoryMetricsSnapshot {
     EngineMemoryMetricsSnapshot {
         token_capacity,
@@ -1129,15 +992,12 @@ fn memory_of(token_capacity: i32) -> EngineMemoryMetricsSnapshot {
     }
 }
 
-/// Rank 0 of `url` as published once the pushed records are flushed.
 fn published_rank0(monitor: &WorkerMonitor, url: &str) -> SchedulerLoadSnapshot {
     monitor.flush_pushed();
     let snapshot = monitor.load_state.snapshot();
     snapshot.get(url).expect("published").loads[0].clone()
 }
 
-/// A record that carries other telemetry and neither its memory section nor
-/// its queues section keeps both as the last record that carried them said.
 #[tokio::test]
 async fn a_record_keeps_the_memory_and_queues_sections_it_does_not_carry() {
     let (registry, monitor) = build_monitor();
@@ -1155,8 +1015,6 @@ async fn a_record_keeps_the_memory_and_queues_sections_it_does_not_carry() {
     assert_eq!(rank0.queues.map(|q| q.waiting), Some(4));
 }
 
-/// A record that carries its memory section or its queues section replaces
-/// the last one, each by its own flag: the section it does not carry stays.
 #[tokio::test]
 async fn a_record_replaces_the_memory_or_queues_section_it_carries() {
     let (registry, monitor) = build_monitor();
@@ -1178,10 +1036,6 @@ async fn a_record_replaces_the_memory_or_queues_section_it_carries() {
     assert_eq!(rank0.queues.map(|q| q.waiting), Some(6));
 }
 
-/// A record's named values are that record's alone. The next record's list
-/// takes their place in the rank's entry, where the fixed telemetry a record
-/// leaves out stays: a reader that wants a value across records keeps it
-/// itself.
 #[tokio::test]
 async fn a_records_named_values_take_the_place_of_the_ranks_last() {
     let (registry, monitor) = build_monitor();
@@ -1199,7 +1053,6 @@ async fn a_records_named_values_take_the_place_of_the_ranks_last() {
     let rank0 = published_rank0(&monitor, "grpc://w1:9000");
     assert_eq!(rank0.values, heartbeat.snapshot.values);
 
-    // A record that names one of the two: its list stands whole.
     let mut other = pushed(8);
     other.snapshot.values = vec![named("ready", 0.0)];
     monitor.apply_pushed_load(&worker, 0, &other, Instant::now());
@@ -1207,8 +1060,6 @@ async fn a_records_named_values_take_the_place_of_the_ranks_last() {
     assert_eq!(rank0.values, other.snapshot.values);
     assert_eq!(rank0.num_used_tokens, 2_048);
 
-    // A core-only record names none: the entry holds none, and the fixed
-    // telemetry of the heartbeat stays.
     monitor.apply_pushed_load(&worker, 0, &pushed(9), Instant::now());
     let rank0 = published_rank0(&monitor, "grpc://w1:9000");
     assert!(rank0.values.is_empty());
@@ -1216,9 +1067,6 @@ async fn a_records_named_values_take_the_place_of_the_ranks_last() {
     assert_eq!(rank0.num_running_reqs, 9);
 }
 
-/// The named values a pushed record's snapshot drops at a bound are counted
-/// by the worker: the record's list less the snapshot's. A record whose
-/// values all stand writes no series.
 #[tokio::test]
 async fn a_pushed_record_counts_the_named_values_its_snapshot_drops() {
     let (registry, monitor) = build_monitor();
@@ -1243,8 +1091,6 @@ async fn a_pushed_record_counts_the_named_values_its_snapshot_drops() {
         "{rendered}"
     );
 
-    // One stands. An empty name, a value that is not finite and a name the
-    // record states again are dropped: three of each record's four.
     let dropping = common::EngineLoad {
         running_requests: 8,
         values: vec![
@@ -1273,14 +1119,6 @@ async fn a_pushed_record_counts_the_named_values_its_snapshot_drops() {
     );
 }
 
-/// A record that leaves a token count out keeps the count of the last
-/// record that stated it, and the rank's entry offers it by name as old as
-/// that record is at the fresh one's sample. A heartbeat, a record that is
-/// the core alone, a second one, a record that states the used count alone,
-/// one more core record and the next heartbeat: each count is offered at
-/// its own record's age, the whole time since that record's sample, and
-/// with no age where its own record states it. The entry's two figures, which `GET /loads` and the
-/// gauges read, are the kept ones throughout.
 #[tokio::test]
 async fn a_kept_token_count_is_offered_by_name_as_old_as_the_record_that_stated_it() {
     let (registry, monitor) = build_monitor();
@@ -1312,10 +1150,8 @@ async fn a_kept_token_count_is_offered_by_name_as_old_as_the_record_that_stated_
         (2_048, 8_192),
     );
     assert_eq!(push(&pushed(8), 100), again);
-    // The used count alone: the capacity is as old as its own record.
     let mixed = (vec![used(300.0, None), capacity(Some(150))], (300, 8_192));
     assert_eq!(push(&pushed(9).used_tokens(300), 150), mixed);
-    // Behind it each count is as old as its own record.
     let each = (
         vec![used(300.0, Some(30)), capacity(Some(180))],
         (300, 8_192),
@@ -1325,10 +1161,6 @@ async fn a_kept_token_count_is_offered_by_name_as_old_as_the_record_that_stated_
     assert_eq!(push(&heartbeat(500), 200), stated);
 }
 
-/// A kept count nothing has stated is not offered. A rank whose records
-/// have stated no used count keeps a zero no record said: here the first
-/// record states the capacity alone, and no record behind it offers the
-/// used count.
 #[tokio::test]
 async fn a_kept_token_count_of_no_known_age_is_not_offered_by_name() {
     let start = Instant::now();
@@ -1355,13 +1187,6 @@ async fn a_kept_token_count_of_no_known_age_is_not_offered_by_name() {
     }
 }
 
-/// Each rank's entry of a report of several ranks states its own sample
-/// instant, and its two kept counts are as old as their statement at that
-/// instant, whatever the other ranks' records do. The report's one instant
-/// is its last record's, of whatever rank. Here rank 0's heartbeat, rank
-/// 1's, a core record of rank 0 and then one of rank 1: each rank's counts
-/// are offered at their age behind that rank's own heartbeat, and a rank
-/// whose own record states a count offers it with no age.
 #[tokio::test]
 async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_ages() {
     let (registry, monitor) = build_monitor();
@@ -1395,7 +1220,7 @@ async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_a
     assert_eq!(
         report,
         sampled(40),
-        "the report's instant is its last record's"
+        "the report's instant is its newest reported rank's"
     );
     let kept = (Some(40), Some(40));
     assert_eq!(
@@ -1405,7 +1230,6 @@ async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_a
             (1, sampled(10), stated, vec![None, None]),
         ]
     );
-    // Rank 1's core record moves the report's instant and not rank 0's.
     monitor.apply_pushed_load(&worker, 1, &pushed(8), at(100));
     let (report, rows) = on_file(&monitor);
     assert_eq!(report, sampled(100));
@@ -1419,12 +1243,6 @@ async fn each_rank_of_a_report_of_several_states_its_own_sample_and_its_counts_a
     );
 }
 
-/// The tick's own poll dates the row it lays at the instant its report is
-/// dated at, the read, and not at the tick's instant: the row states that
-/// sample, and its two counts are stated then. Here the tick's instant
-/// stands ten seconds ahead of the read. A record that is the core alone,
-/// sampled 500 ms behind the read, offers the poll's counts 500 ms old.
-/// The clock is the real one: the slack is the time the call itself took.
 #[tokio::test]
 async fn the_ticks_own_poll_dates_the_row_it_lays_at_its_read() {
     let (registry, monitor, _sink) =
@@ -1478,12 +1296,6 @@ async fn the_ticks_own_poll_dates_the_row_it_lays_at_its_read() {
     assert!(wanted.contains(&total), "{total} ms, wanted {wanted:?}");
 }
 
-/// A kept count's age is the whole time since its statement, taken at each
-/// record and rounded up to a millisecond. Gaps that are no whole number of
-/// milliseconds do not shorten it, however many records stand between: four
-/// hundred records 1.5 ms apart leave the count 600 ms old. And a record
-/// 0.3 ms behind the statement reads the count one millisecond old: a count
-/// never reads younger than it is.
 #[tokio::test]
 async fn a_kept_token_counts_age_is_not_shortened_by_gaps_of_no_whole_millisecond() {
     let (registry, monitor) = build_monitor();
@@ -1513,12 +1325,6 @@ async fn a_kept_token_counts_age_is_not_shortened_by_gaps_of_no_whole_millisecon
     assert_eq!(ages(&pushed(8), 701_200), (Some(2), Some(2)));
 }
 
-/// A count a poll's answer stated is as old as that poll behind the records
-/// that follow it. The stream goes quiet, a poll's answer is laid on the
-/// file, and a record that is the core alone comes: it keeps the poll's
-/// counts and offers them at the time since the poll, not at the time since
-/// the stream's last record. A record's sample stands a one-way margin
-/// ahead of its receipt, and a poll's at the instant its report is dated.
 #[tokio::test]
 async fn a_token_count_a_polls_answer_stated_is_as_old_as_that_poll() {
     let (registry, monitor) = build_monitor();
@@ -1561,15 +1367,6 @@ async fn a_token_count_a_polls_answer_stated_is_as_old_as_that_poll() {
     assert_eq!(offered(&monitor), polled(Some(300 - margin)));
 }
 
-/// The instants of the two counts' statements are each rank's own, and a
-/// report that lists another rank keeps them: a second rank's record
-/// moves nothing of the first's, and a poll's answer laid on one rank's
-/// row states that row's counts alone. So once the second rank has left
-/// the file, a record of the first that is the core alone offers each
-/// count as old as the first's own last statement. A statement leaves
-/// the file with its row: a rank that comes behind one that left offers
-/// no count of the other's, and a rank that left and comes again has had
-/// nothing stated.
 #[tokio::test]
 async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
     let start = Instant::now();
@@ -1586,8 +1383,6 @@ async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
     };
     let heartbeat = pushed(7).used_tokens(2_048).total_tokens(8_192);
 
-    // Rank 0's stream is the newer at each poll. Rank 1 takes the first
-    // answer's entry, and leaves at the second, which does not name it.
     let ranks = PolledRanks {
         newer: vec![0],
         leaving: vec![1],
@@ -1612,7 +1407,6 @@ async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
     assert_eq!((laid.dp_rank, laid.num_used_tokens), (1, 4_096));
     let mut engine = vec![(Arc::clone(&worker), Some(answer_of(0, 3)))];
     monitor.reconcile_engine(&mut engine, at(70));
-    // Rank 0's own heartbeat of 50 ms stated both: 50 ms old at 100.
     monitor.apply_pushed_load(&worker, 0, &pushed(8), at(100));
     let own = vec![
         ("kv_tokens_used".to_owned(), Some(50)),
@@ -1627,7 +1421,6 @@ async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
     ];
     assert_eq!(on_file(&monitor), (0, (Some(40), Some(40)), kept));
 
-    // Rank 0 leaves, and rank 1 comes with a record of the capacity alone.
     let ranks = PolledRanks {
         newer: Vec::new(),
         leaving: vec![0],
@@ -1641,13 +1434,9 @@ async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
     monitor.apply_pushed_load(&worker, 1, &pushed(3).total_tokens(8_192), at(100));
     let stated = vec![("kv_tokens_capacity".to_owned(), None)];
     assert_eq!(on_file(&monitor), (1, (None, None), stated));
-    // Rank 0 comes again with a record that is the core alone: the
-    // heartbeat it sent before it left states nothing of this row.
     monitor.apply_pushed_load(&worker, 0, &pushed(8), at(200));
     assert_eq!(on_file(&monitor), (0, (None, None), Vec::new()));
 
-    // Rank 0 leaves a file of two ranks. Rank 1 keeps its own statement,
-    // of 30 ms, and takes none of rank 0's place.
     let ranks = PolledRanks {
         newer: Vec::new(),
         leaving: vec![0],
@@ -1667,12 +1456,6 @@ async fn a_token_counts_statement_is_its_own_ranks_and_leaves_with_its_row() {
     assert_eq!(on_file(&monitor), (1, (Some(70), Some(70)), own));
 }
 
-/// A poll's answer laid on one rank of a file of two dates that rank's row
-/// at the poll and states its counts then, and leaves the other rank's row
-/// and statement as they were. The answer here names rank 1 alone and
-/// counts two ranks. A core record of rank 1 behind it offers the poll's
-/// counts as old as the poll, and one of rank 0 offers rank 0's own, as
-/// old as its heartbeat.
 #[tokio::test]
 async fn a_polls_answer_laid_on_one_rank_of_two_states_that_ranks_counts() {
     let (registry, monitor) = build_monitor();
@@ -1730,10 +1513,6 @@ async fn a_polls_answer_laid_on_one_rank_of_two_states_that_ranks_counts() {
     );
 }
 
-/// A count its record states is offered, zero included: an engine that
-/// goes idle states zero tokens held. A rank's first record that states no
-/// count offers none. A record that leaves a stated count out offers the
-/// last record's, the zero too.
 #[tokio::test]
 async fn a_stated_zero_is_offered_and_a_first_record_that_states_no_count_offers_none() {
     let (registry, monitor) = build_monitor();
@@ -1751,7 +1530,6 @@ async fn a_stated_zero_is_offered_and_a_first_record_that_states_no_count_offers
             ("kv_tokens_capacity".to_owned(), 8_192.0),
         ]
     };
-    // The rank's first record states no count: none is offered as a zero.
     monitor.apply_pushed_load(&worker, 0, &pushed(6), Instant::now());
     assert!(offered(&monitor).is_empty());
 
@@ -1759,13 +1537,10 @@ async fn a_stated_zero_is_offered_and_a_first_record_that_states_no_count_offers
     monitor.apply_pushed_load(&worker, 0, &busy, Instant::now());
     assert_eq!(offered(&monitor), counts(2_048.0));
 
-    // Idle: the record states zero held.
     let idle = pushed(8).used_tokens(0).total_tokens(8_192);
     monitor.apply_pushed_load(&worker, 0, &idle, Instant::now());
     assert_eq!(offered(&monitor), counts(0.0));
 
-    // Left out: the entry keeps the last counts and offers them, the zero
-    // too.
     monitor.apply_pushed_load(&worker, 0, &pushed(9), Instant::now());
     assert_eq!(offered(&monitor), counts(0.0));
     let rank0 = published_rank0(&monitor, "grpc://w1:9000");
@@ -1775,11 +1550,6 @@ async fn a_stated_zero_is_offered_and_a_first_record_that_states_no_count_offers
     );
 }
 
-/// A rank with no token capacity states neither fixed count, pushed as
-/// polled. An engine that keeps no such size fills both counts with zero on
-/// every heartbeat: under load its record offers neither, where a zero of
-/// tokens held would read the engine idle. The entry stores what the record
-/// said.
 #[tokio::test]
 async fn a_pushed_heartbeat_with_no_capacity_offers_neither_fixed_count() {
     let (registry, monitor) = build_monitor();
@@ -1795,19 +1565,16 @@ async fn a_pushed_heartbeat_with_no_capacity_offers_neither_fixed_count() {
         let rank0 = published_rank0(monitor, "grpc://w1:9000");
         (rank0.num_used_tokens, rank0.max_total_num_tokens)
     };
-    // The rank's first record, then the one that replaces it: both arms.
     for running in [6, 7] {
         let loaded = pushed(running).used_tokens(0).total_tokens(0);
         monitor.apply_pushed_load(&worker, 0, &loaded, Instant::now());
         assert!(offered(&monitor).is_empty(), "{running} running");
     }
-    // A held count beside a capacity of zero is no statement either.
     let held = pushed(8).used_tokens(211).total_tokens(0);
     monitor.apply_pushed_load(&worker, 0, &held, Instant::now());
     assert!(offered(&monitor).is_empty());
     assert_eq!(figures(&monitor), (211, 0));
 
-    // A capacity states both counts, the zero held too.
     let idle = pushed(9).used_tokens(0).total_tokens(8_192);
     monitor.apply_pushed_load(&worker, 0, &idle, Instant::now());
     assert_eq!(
@@ -1818,10 +1585,6 @@ async fn a_pushed_heartbeat_with_no_capacity_offers_neither_fixed_count() {
         ]
     );
 
-    // A record that carries a held count and leaves its capacity out: the
-    // entry keeps the capacity of the record before, so the rank has one.
-    // The count the record carried is offered, and the kept capacity
-    // beside it.
     monitor.apply_pushed_load(&worker, 0, &pushed(10).used_tokens(211), Instant::now());
     assert_eq!(
         offered(&monitor),
@@ -1833,11 +1596,6 @@ async fn a_pushed_heartbeat_with_no_capacity_offers_neither_fixed_count() {
     assert_eq!(figures(&monitor), (211, 8_192));
 }
 
-/// The poll decision reads the receipt of the worker's pushed records
-/// against the tick interval: none on file polls as always, a record
-/// within the interval on every pushing rank suppresses the poll, and a
-/// rank whose newest record is older falls back to the poll; the
-/// record's own age (its `sampled_at`) plays no part.
 #[tokio::test]
 async fn the_poll_decision_follows_the_receipt_of_pushed_records() {
     let (registry, monitor) = build_monitor();
@@ -1846,21 +1604,16 @@ async fn the_poll_decision_follows_the_receipt_of_pushed_records() {
     let url = "grpc://w1:9000";
     let interval = Duration::from_secs(10);
     let t0 = Instant::now();
-    // An old servicer: no record, ever.
     assert_eq!(monitor.poll_mode(url, t0, interval), PollMode::Poll);
-    // Heartbeats flowing: no poll while the newest record is younger
-    // than the interval.
     monitor.apply_pushed_load(&worker, 0, &pushed(3), t0);
     assert_eq!(
         monitor.poll_mode(url, t0 + interval / 2, interval),
         PollMode::Suppressed
     );
-    // Heartbeats stopped: the poll is back within one interval.
     assert_eq!(
         monitor.poll_mode(url, t0 + interval, interval),
         PollMode::Fallback
     );
-    // A second rank pushes; the oldest pushing rank decides.
     monitor.apply_pushed_load(&worker, 1, &pushed(4), t0 + interval);
     assert_eq!(
         monitor.poll_mode(url, t0 + interval + interval / 2, interval),
@@ -1871,7 +1624,6 @@ async fn the_poll_decision_follows_the_receipt_of_pushed_records() {
         monitor.poll_mode(url, t0 + interval + interval / 2, interval),
         PollMode::Suppressed
     );
-    // A stale sample in a fresh record is still a fresh record.
     let late = t0 + 2 * interval;
     monitor.apply_pushed_load(
         &worker,
@@ -1887,15 +1639,10 @@ async fn the_poll_decision_follows_the_receipt_of_pushed_records() {
         monitor.poll_mode(url, late + Duration::from_millis(1), interval),
         PollMode::Suppressed
     );
-    // A worker that leaves takes its records with it.
     monitor.evict_worker_loads(&worker);
     assert_eq!(monitor.poll_mode(url, late, interval), PollMode::Poll);
 }
 
-/// A worker's first record files its receipt under the record's own rank.
-/// Under another rank the receipt would age with no record to renew it,
-/// and one interval later the worker would fall back to the poll with its
-/// stream at work.
 #[tokio::test]
 async fn a_workers_first_record_files_its_receipt_under_its_own_rank() {
     let (registry, monitor) = build_monitor();
@@ -1914,15 +1661,6 @@ async fn a_workers_first_record_files_its_receipt_under_its_own_rank() {
     );
 }
 
-/// Under data parallelism a quiet rank's record stops arriving while
-/// the other rank's heartbeats keep the stream alive, and the tick
-/// falls back to the poll for the worker. The poll's figure for the
-/// quiet rank replaces its entry in the pushed report: a heartbeat
-/// naming the busy rank no longer publishes a report with the quiet
-/// rank's last pushed record, the rank follows the poll from then on,
-/// a rank whose own record arrived since the poll began keeps it, and
-/// the poll decision is unchanged (the worker stays polled until the
-/// rank's records resume).
 #[tokio::test]
 async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_record() {
     let (registry, monitor) = build_monitor();
@@ -1958,8 +1696,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
             .collect()
     };
 
-    // Both ranks push during the first passes; then rank 1's working
-    // set is cached and its records stop, while rank 0 keeps pushing.
     monitor.apply_pushed_load(&worker, 0, &record(3, 0.5), t0);
     monitor.apply_pushed_load(&worker, 1, &record(8, 0.65), t0);
     let polled_at = t0 + interval;
@@ -1967,8 +1703,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
         monitor.poll_mode(url, polled_at, interval),
         PollMode::Fallback
     );
-    // Rank 0 pushed while the poll was in flight: its own record is the
-    // newer; rank 1 pushed nothing since the poll began.
     monitor.apply_pushed_load(
         &worker,
         0,
@@ -1976,9 +1710,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
         polled_at + Duration::from_millis(1),
     );
     monitor.apply_polled_load(url, &poll(0.91), polled_at);
-    // The next heartbeat names rank 0 only: the report it publishes carries
-    // rank 1 at the poll's figure and rank 0 at its own, and the gauges
-    // mirror that published snapshot.
     let rendered = render_with_recorder(|| {
         monitor.apply_pushed_load(
             &worker,
@@ -2005,11 +1736,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
     assert_eq!(hit_rate_of("0").as_deref(), Some("0.5"), "{rendered}");
     assert_eq!(hit_rate_of("1").as_deref(), Some("0.91"), "{rendered}");
 
-    // The receipts are the stream's: rank 1 is still quiet, the worker
-    // stays polled, and each poll's figure replaces the last. A rank
-    // the stream never named (here a rank 2 the poll reports) stays
-    // out of the pushed report: nothing would refresh it once the
-    // pushing ranks are fresh again.
     let next = polled_at + interval;
     assert_eq!(monitor.poll_mode(url, next, interval), PollMode::Fallback);
     let mut with_a_third_rank = poll(0.93);
@@ -2028,9 +1754,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
         ranks_of(snapshot.get(url).expect("published")),
         vec![(0, 6, 0.5), (1, 8, 0.93)]
     );
-    // A rollup keyed by downstream worker rather than by rank is
-    // ignored: its entries both say rank 0, and rank 0's slot keeps
-    // the record the stream pushed before the rollup was asked.
     let rollup = WorkerLoadResponse {
         dp_rank_count: 2,
         loads: vec![
@@ -2066,9 +1789,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
         (rank0.num_running_reqs, rank0.cache_hit_rate, rank0.worker),
         (6, 0.5, None)
     );
-    // Rank 1's own record, once it pushes again, is the newer figure
-    // and suppresses the poll again; the report it publishes carries
-    // rank 0 as the stream left it.
     monitor.apply_pushed_load(&worker, 1, &record(7, 0.7), next + Duration::from_millis(3));
     monitor.flush_pushed();
     let snapshot = monitor.load_state.snapshot();
@@ -2081,9 +1801,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
         PollMode::Suppressed
     );
 
-    // A worker with no pushed record on file has no report to merge
-    // into: the poll's report stands on its own and the worker is
-    // polled as always.
     let other = ready_worker("grpc://w2:9000", "llama-3");
     registry.register(Arc::clone(&other)).unwrap();
     monitor.apply_polled_load("grpc://w2:9000", &poll(0.1), t0);
@@ -2098,12 +1815,6 @@ async fn a_quiet_ranks_figures_follow_the_poll_rather_than_its_last_pushed_recor
     );
 }
 
-/// A tick does not poll a worker whose stream pushed within the
-/// interval, leaves the pushed report in the shared snapshot, and
-/// counts the skip; the record fed the `smg_engine_*` gauges on its
-/// way in, so suppression blanks nothing. Once the records are older
-/// than the interval the tick polls again (here a URL nobody serves:
-/// the failed poll removes the report from the live view).
 #[test]
 fn a_tick_skips_a_worker_whose_stream_pushed_within_the_interval() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2170,11 +1881,6 @@ fn a_tick_skips_a_worker_whose_stream_pushed_within_the_interval() {
     );
 }
 
-/// The quarter-second sweep visits the registry's membership as it stands at
-/// each tick: a worker registered after the loop started is swept on the next
-/// tick, a removed one no longer. A sweep is observed through the load sample
-/// it stores on the worker (`swap_load_sample`), which every sweep writes
-/// before it judges anything.
 #[tokio::test(start_paused = true)]
 async fn the_liveness_sweep_follows_the_registrys_membership_tick_by_tick() {
     let (registry, monitor) = build_monitor();
@@ -2228,8 +1934,6 @@ async fn the_liveness_sweep_follows_the_registrys_membership_tick_by_tick() {
     sweep.abort();
 }
 
-/// What a recording sink was told, in order, with whether the monitor's
-/// reports were locked at the call.
 #[derive(Clone, Debug, PartialEq)]
 enum Said {
     Record {
@@ -2241,25 +1945,18 @@ enum Said {
         locked: bool,
     },
     PollMode(String),
-    /// Each member's URL, the rows of its answer and the rows on file.
     Report(Vec<(String, Option<usize>, Option<usize>)>, bool),
     ReportEmpty(Vec<(String, Option<usize>, Option<usize>)>, bool),
     FetchFailed(Vec<String>, bool),
-    /// The worker's URL, and whether the lock of the reports was held.
     Forget(String, bool),
     Reset,
-    /// The Ready workers of the group, then each report's URL, its rows and
-    /// whether its answer carried rank capacity.
     Tick(usize, Vec<(String, usize, bool)>),
 }
 
-/// Records calls in order and which ones hold the reports lock.
 struct RecordingLoadSink {
     said: Mutex<Vec<Said>>,
-    /// The workers the sink was told to forget, in order.
     forgotten: Mutex<Vec<Arc<dyn Worker>>>,
     polled_values: Mutex<Vec<NamedValue>>,
-    /// The instant the last failed fetch was said with.
     failed_at: Mutex<Option<Instant>>,
     on_tick: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     on_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -2398,8 +2095,6 @@ impl LoadSink for RecordingLoadSink {
     }
 }
 
-/// A monitor over a recording sink that answers `mode` to the poll question
-/// and `ranks` to a poll's answer, with the sink and the registry.
 fn build_recording(
     mode: PollMode,
     ranks: PolledRanks,
@@ -2435,7 +2130,6 @@ fn build_recording(
     (registry, monitor, sink)
 }
 
-/// The rank and the running requests of each row, in order.
 fn rows(load: &WorkerLoadResponse) -> Vec<(i32, i32)> {
     load.loads
         .iter()
@@ -2443,7 +2137,6 @@ fn rows(load: &WorkerLoadResponse) -> Vec<(i32, i32)> {
         .collect()
 }
 
-/// An answer that names `rank` alone, with `running` requests.
 fn answer_of(rank: i32, running: i32) -> WorkerLoadResponse {
     WorkerLoadResponse {
         dp_rank_count: 1,
@@ -2493,24 +2186,39 @@ async fn a_connections_named_values_reach_the_load_sink_and_fleet_response() {
     poll_group_once(&monitor, &group, Duration::from_secs(5), Instant::now()).await;
     assert_eq!(*sink.polled_values.lock(), expected);
 
-    let fleet = WorkerManager::fleet_loads(&registry, &monitor.load_snapshot(), None, "test");
-    assert_eq!(fleet.loads[0].values, expected);
+    let snapshot = monitor.load_snapshot();
+    let report = snapshot
+        .get("grpc://worker:9132")
+        .expect("polled worker load report");
+    let sampled_at = report.loads[0]
+        .sampled_at
+        .or(report.sampled_at)
+        .expect("polled sample timestamp");
+    let fleet = WorkerManager::fleet_loads(&registry, &snapshot, None, "test");
+    let fleet_now = fleet.sampled_at.expect("fleet response timestamp");
+    let elapsed_ms = u32::try_from(
+        fleet_now
+            .saturating_duration_since(sampled_at)
+            .as_nanos()
+            .div_ceil(1_000_000),
+    )
+    .unwrap_or(u32::MAX);
+    let expected_age = 29u32.saturating_add(elapsed_ms);
+    let mut republished = expected.clone();
+    republished[0].age_ms = Some(expected_age);
+    assert_eq!(fleet.loads[0].values, republished);
     let json = serde_json::to_value(fleet).unwrap();
     assert_eq!(
         json["loads"][0]["values"],
         serde_json::json!([
-            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": 29},
+            {"name": "blocked_cycles", "unit": "cycles", "value": 17.0, "age_ms": expected_age},
             {"name": "wait_time", "unit": "ms", "value": 2.75},
         ])
     );
     let decoded: WorkerLoadResponse = serde_json::from_value(json).unwrap();
-    assert_eq!(decoded.loads[0].values, expected);
+    assert_eq!(decoded.loads[0].values, republished);
 }
 
-/// A pushed record crosses the port once, after the monitor laid it in the
-/// worker's report and under the lock of the reports. The sink is told the
-/// worker, the rank, the report as it stands, the receipt, and a sample
-/// instant that is the receipt less the record's age and the one-way margin.
 #[tokio::test]
 async fn a_pushed_record_crosses_the_port_under_the_lock_of_the_reports() {
     let (registry, monitor, sink) =
@@ -2547,11 +2255,6 @@ async fn a_pushed_record_crosses_the_port_under_the_lock_of_the_reports() {
     );
 }
 
-/// One engine's answer crosses whole and under the lock of the reports: the
-/// member with its answer's rows and the rows on file. The file is then laid
-/// by the ranks the sink names: the rank whose stream is the newer keeps its
-/// row and hands it to the answer, the rank that leaves loses its row, and
-/// the other takes the answer's entry.
 #[tokio::test]
 async fn an_engines_answer_crosses_whole_and_the_file_is_laid_by_the_sinks_ranks() {
     let ranks = PolledRanks {
@@ -2592,16 +2295,9 @@ async fn an_engines_answer_crosses_whole_and_the_file_is_laid_by_the_sinks_ranks
     );
 }
 
-/// A worker can leave, and another take its URL, while its engine's answer
-/// is open. An answer that comes then is not told to the sink, as an answer
-/// or as a failed fetch. A fetch that fails then is said as a failed fetch
-/// for the worker it was asked for, as where no worker took the URL. The
-/// batch holds no report either way.
 #[tokio::test]
 async fn a_late_answer_is_not_said_and_a_late_failed_fetch_is_said_as_one() {
     for late in [StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE] {
-        // The engine says when it is asked and holds its answer until it is
-        // let go.
         let (asked, let_go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let app = axum::Router::new().route(
             "/v1/loads",
@@ -2684,9 +2380,6 @@ async fn a_late_answer_is_not_said_and_a_late_failed_fetch_is_said_as_one() {
     }
 }
 
-/// An answer that brought no row and a fetch that failed are said apart: the
-/// first under the lock of the reports, with the file laid by the ranks the
-/// sink says leave; the second with no lock held and nothing laid.
 #[tokio::test]
 async fn an_answer_with_no_row_and_a_failed_fetch_are_said_apart() {
     let ranks = PolledRanks {
@@ -2730,9 +2423,6 @@ async fn an_answer_with_no_row_and_a_failed_fetch_are_said_apart() {
     );
 }
 
-/// A tick that polled nobody still ends at the sink, with every Ready worker
-/// of the group and no report: a sink that trims what its readers booked
-/// does it on every tick. Nothing is fetched and nothing is published.
 #[tokio::test]
 async fn a_tick_that_polled_nobody_ends_at_the_sink_with_every_ready_worker() {
     let (registry, monitor, sink) =
@@ -2757,8 +2447,6 @@ async fn a_tick_that_polled_nobody_ends_at_the_sink_with_every_ready_worker() {
     assert!(monitor.load_state.snapshot().is_empty());
 }
 
-/// Under the conditional poll gate the monitor asks its sink whether a
-/// reader wants loads, and takes the answer.
 #[tokio::test]
 async fn the_conditional_gate_asks_the_sink_whether_loads_are_wanted() {
     let worker = ready_worker("http://w:1", "m");
@@ -2773,8 +2461,6 @@ async fn the_conditional_gate_asks_the_sink_whether_loads_are_wanted() {
     }
 }
 
-/// A sink that writes the seven calls with no default and keeps the port's
-/// answer at the two that have one.
 struct BareSink;
 
 impl LoadSink for BareSink {
@@ -2799,9 +2485,6 @@ impl LoadSink for BareSink {
     fn reset(&self) {}
 }
 
-/// A sink that does not say whether its readers want loads is fed: the
-/// port's own answer is that they do, so a collector told to fetch on
-/// demand alone still polls for it.
 #[test]
 fn a_sink_that_keeps_the_ports_answer_is_fed_under_the_conditional_gate() {
     let monitor = WorkerMonitor::with_sink(
@@ -2815,8 +2498,6 @@ fn a_sink_that_keeps_the_ports_answer_is_fed_under_the_conditional_gate() {
     assert!(monitor.loads_wanted(std::slice::from_ref(&worker)));
 }
 
-/// The monitor running over a recording sink, with one Ready worker
-/// registered and the event loop started.
 fn recording_with_a_worker() -> (
     Arc<WorkerRegistry>,
     Arc<WorkerMonitor>,
@@ -2830,7 +2511,6 @@ fn recording_with_a_worker() -> (
     (registry, monitor, sink, id)
 }
 
-/// Whether the sink has been told to forget the worker at `url`.
 fn told_to_forget(sink: &RecordingLoadSink, url: &str) -> bool {
     sink.said
         .lock()
@@ -2838,14 +2518,11 @@ fn told_to_forget(sink: &RecordingLoadSink, url: &str) -> bool {
         .any(|said| matches!(said, Said::Forget(told, _) if told == url))
 }
 
-/// The event loop's turn: it runs on its own task.
 async fn settle() {
     tokio::task::yield_now().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
 
-/// Wait, up to two seconds, until `done` holds: what the event loop does
-/// arrives on its own task.
 async fn within_two_seconds(mut done: impl FnMut() -> bool) -> bool {
     for _ in 0..200 {
         if done() {
@@ -2856,7 +2533,6 @@ async fn within_two_seconds(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
-/// A worker's removal forgets its loads at the sink.
 #[tokio::test]
 async fn a_removal_forgets_the_workers_loads_at_the_sink() {
     let (registry, _monitor, sink, id) = recording_with_a_worker();
@@ -2866,7 +2542,6 @@ async fn a_removal_forgets_the_workers_loads_at_the_sink() {
     assert!(within_two_seconds(|| told_to_forget(&sink, "http://w:1")).await);
 }
 
-/// A worker's replacement forgets the old worker's loads at the sink.
 #[tokio::test]
 async fn a_replacement_forgets_the_old_workers_loads_at_the_sink() {
     let (registry, _monitor, sink, id) = recording_with_a_worker();
@@ -2876,7 +2551,6 @@ async fn a_replacement_forgets_the_old_workers_loads_at_the_sink() {
     assert!(within_two_seconds(|| told_to_forget(&sink, "http://w:1")).await);
 }
 
-/// A status that leaves `Ready` forgets the worker's loads at the sink.
 #[tokio::test]
 async fn a_status_that_leaves_ready_forgets_the_workers_loads_at_the_sink() {
     let (registry, _monitor, sink, id) = recording_with_a_worker();
@@ -2886,14 +2560,10 @@ async fn a_status_that_leaves_ready_forgets_the_workers_loads_at_the_sink() {
     assert!(within_two_seconds(|| told_to_forget(&sink, "http://w:1")).await);
 }
 
-/// A Ready worker under overload thresholds: eight waiting requests, or a
-/// token usage of 0.8.
 fn overload_worker(url: &str) -> Arc<dyn Worker> {
     overload_member(url, None)
 }
 
-/// [`overload_worker`]. With a `rank` it builds that rank worker of a
-/// data-parallel engine of two at `url`.
 fn overload_member(url: &str, rank: Option<usize>) -> Arc<dyn Worker> {
     let mut builder = BasicWorkerBuilder::new(url)
         .worker_type(WorkerType::Regular)
@@ -2915,18 +2585,13 @@ fn overload_member(url: &str, rank: Option<usize>) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// A worker whose status leaves `Ready` has no load feed and so no verdict:
-/// the monitor's own sink clears the overload flag, which nothing else
-/// clears on that path. A record comes before the event loop starts, so the
-/// first tick finds a fresh receipt and polls nobody, and no failed fetch
-/// clears the flag in the eviction's place. The loop's start resets every
-/// flag, so the record that sets this one comes after it.
 #[tokio::test]
 async fn a_status_that_leaves_ready_clears_the_overload_flag_at_the_monitors_own_sink() {
     let (registry, monitor) = build_monitor();
     let worker = overload_worker("http://w:1");
     let id = registry.register(Arc::clone(&worker)).unwrap();
     let record = pushed(1).with_requests(1, 8);
+    // Pushed before the start: the first tick polls nobody, so no failed fetch clears the flag.
     monitor.apply_pushed_load(&worker, 0, &record, Instant::now());
     monitor.start_event_loop();
     settle().await;
@@ -2939,9 +2604,6 @@ async fn a_status_that_leaves_ready_clears_the_overload_flag_at_the_monitors_own
     );
 }
 
-/// The collector's reset crosses the port: the sink is told, and the
-/// collector itself clears no overload flag. The flag here was set by
-/// another hand and the recording sink writes nothing, so it still stands.
 #[test]
 fn a_reset_is_said_to_the_sink_and_the_collector_clears_no_flag_itself() {
     let (registry, monitor, sink) =
@@ -2956,8 +2618,6 @@ fn a_reset_is_said_to_the_sink_and_the_collector_clears_no_flag_itself() {
     assert!(worker.is_overloaded(), "the flag is the sink's to clear");
 }
 
-/// At a reset the monitor's own sink fails every overload veto open and
-/// says so, under the monitor's log target as before the port.
 #[test]
 #[tracing_test::traced_test]
 fn the_monitors_own_sink_fails_the_vetoes_open_at_a_reset_and_says_so() {
@@ -2974,9 +2634,6 @@ fn the_monitors_own_sink_fails_the_vetoes_open_at_a_reset_and_says_so() {
     ));
 }
 
-/// The receipts of a pusher that stays outlive a reset, with its pushed
-/// report: the collector stops its polls, not the workers' streams. A
-/// worker whose stream pushed within the interval is still not polled.
 #[tokio::test]
 async fn a_reset_keeps_the_receipts_at_the_monitors_own_sink() {
     let (registry, monitor) = build_monitor();
@@ -2994,12 +2651,6 @@ async fn a_reset_keeps_the_receipts_at_the_monitors_own_sink() {
     );
 }
 
-/// A dropped collector says nothing to its sink: its drop aborts its tasks
-/// and makes no call. A sink's code inside a drop would run on whatever
-/// thread lets the last handle go, under the locks that thread holds. The
-/// host that drops a collector owns the sink too: it voids its store when
-/// it chooses, or it starts the next collector over the same sink, whose
-/// start says the reset.
 #[tokio::test]
 async fn a_dropped_collector_says_nothing_to_its_sink() {
     let (_registry, monitor, sink, _id) = recording_with_a_worker();
@@ -3021,8 +2672,6 @@ async fn a_dropped_collector_says_nothing_to_its_sink() {
     assert_eq!(*sink.said.lock(), said_before, "the drop says nothing");
 }
 
-/// Dropping a collector stops the lazy pushed-report flusher after it has
-/// published a record and returned to waiting for another notification.
 #[tokio::test(start_paused = true)]
 async fn dropping_a_monitor_stops_its_parked_pushed_flusher() {
     let (registry, monitor) = build_monitor();
@@ -3046,15 +2695,11 @@ async fn dropping_a_monitor_stops_its_parked_pushed_flusher() {
     assert!(flusher.is_finished(), "drop stopped the pushed flusher");
 }
 
-/// Register `worker` and put it under the overload veto by another hand.
 fn veto(registry: &WorkerRegistry, worker: &Arc<dyn Worker>) {
     registry.register(Arc::clone(worker)).unwrap();
     assert!(registry.set_worker_overloaded(worker, true));
 }
 
-/// Absent means no opinion. An engine whose fetch failed for every member
-/// brought none, and the monitor's own sink clears the overload veto: a
-/// worker whose feed went away is not left out of routing.
 #[test]
 fn a_fetch_that_failed_whole_clears_the_veto_at_the_monitors_own_sink() {
     let (registry, monitor) = build_monitor();
@@ -3066,7 +2711,6 @@ fn a_fetch_that_failed_whole_clears_the_veto_at_the_monitors_own_sink() {
     assert!(!worker.is_overloaded());
 }
 
-/// An answer with no row is no opinion either: the veto is cleared.
 #[test]
 fn an_answer_with_no_row_clears_the_veto_at_the_monitors_own_sink() {
     let (registry, monitor) = build_monitor();
@@ -3079,8 +2723,6 @@ fn an_answer_with_no_row_clears_the_veto_at_the_monitors_own_sink() {
     assert!(!worker.is_overloaded());
 }
 
-/// A rank worker whose own fetch failed beside one that answered has no
-/// opinion of its own: its veto is cleared, whatever the other's rows say.
 #[test]
 fn a_members_failed_fetch_beside_an_answer_clears_its_veto_at_the_monitors_own_sink() {
     let (registry, monitor) = build_monitor();
@@ -3098,9 +2740,6 @@ fn a_members_failed_fetch_beside_an_answer_clears_its_veto_at_the_monitors_own_s
     assert!(!failed.is_overloaded());
 }
 
-/// A registered worker whose stream pushed a record of rank 0 and one of
-/// rank 1, under the monitor's own sink and with no event loop: no registry
-/// event reaches the monitor, as when the events are lost.
 fn a_pusher_no_event_reaches() -> (
     Arc<WorkerRegistry>,
     Arc<WorkerMonitor>,
@@ -3115,8 +2754,6 @@ fn a_pusher_no_event_reaches() -> (
     (registry, monitor, id)
 }
 
-/// Whether the worker at `http://w:1` has a pushed report on file, and a
-/// receipt of rank 1.
 fn on_file(monitor: &WorkerMonitor) -> (bool, bool) {
     (
         monitor.pushed_reports.lock().contains_key("http://w:1"),
@@ -3124,9 +2761,6 @@ fn on_file(monitor: &WorkerMonitor) -> (bool, bool) {
     )
 }
 
-/// A pusher removed while registry events were lost was never evicted. The
-/// reset evicts it: its pushed report and its receipts go, which nothing
-/// else drops.
 #[tokio::test]
 async fn a_reset_evicts_a_pusher_that_left_while_events_were_lost() {
     let (registry, monitor, id) = a_pusher_no_event_reaches();
@@ -3138,8 +2772,6 @@ async fn a_reset_evicts_a_pusher_that_left_while_events_were_lost() {
     assert_eq!(on_file(&monitor), (false, false));
 }
 
-/// A pusher whose status left `Ready` while registry events were lost is
-/// evicted at the reset, as its event would have.
 #[tokio::test]
 async fn a_reset_evicts_a_pusher_that_left_ready_while_events_were_lost() {
     let (registry, monitor, id) = a_pusher_no_event_reaches();
@@ -3150,8 +2782,6 @@ async fn a_reset_evicts_a_pusher_that_left_ready_while_events_were_lost() {
     assert_eq!(on_file(&monitor), (false, false));
 }
 
-/// A pusher replaced while registry events were lost is evicted at the
-/// reset: the replacement is polled until its own stream pushes.
 #[tokio::test]
 async fn a_reset_evicts_a_pusher_that_was_replaced_while_events_were_lost() {
     let (registry, monitor, id) = a_pusher_no_event_reaches();
@@ -3166,9 +2796,6 @@ async fn a_reset_evicts_a_pusher_that_was_replaced_while_events_were_lost() {
     );
 }
 
-/// A worker registered at the address of a pusher that left while registry
-/// events were lost starts a report of its own after the reset: its first
-/// record publishes no rank of its predecessor.
 #[tokio::test]
 async fn a_worker_at_a_lost_pushers_address_starts_a_report_of_its_own() {
     let (registry, monitor, id) = a_pusher_no_event_reaches();
@@ -3187,9 +2814,6 @@ async fn a_worker_at_a_lost_pushers_address_starts_a_report_of_its_own() {
     assert!(!monitor.has_receipt("http://w:1", 1));
 }
 
-/// A worker registered at a lost pusher's address that pushes before the
-/// reset starts a report of its own with that record: the predecessor's
-/// rank and receipts are gone at once, and the reset keeps the report.
 #[tokio::test]
 async fn a_record_ahead_of_the_reset_starts_the_successors_own_report() {
     let (registry, monitor, id) = a_pusher_no_event_reaches();
@@ -3209,8 +2833,6 @@ async fn a_record_ahead_of_the_reset_starts_the_successors_own_report() {
     );
 }
 
-/// A pusher of ranks 0 and 1 that was replaced, with its event still to
-/// come: the monitor, the replaced worker and its replacement.
 fn a_replaced_pusher_ahead_of_its_event() -> (Arc<WorkerMonitor>, Arc<dyn Worker>, Arc<dyn Worker>)
 {
     let (registry, monitor, id) = a_pusher_no_event_reaches();
@@ -3220,10 +2842,6 @@ fn a_replaced_pusher_ahead_of_its_event() -> (Arc<WorkerMonitor>, Arc<dyn Worker
     (monitor, replaced, next)
 }
 
-/// A successor's stream can push before the monitor handles its
-/// predecessor's event. Its first record starts a report of its own: it
-/// holds and publishes its own rank alone, and the predecessor's receipts
-/// are gone.
 #[tokio::test]
 async fn a_successors_record_ahead_of_its_predecessors_event_starts_its_own_report() {
     let (monitor, _replaced, next) = a_replaced_pusher_ahead_of_its_event();
@@ -3234,8 +2852,6 @@ async fn a_successors_record_ahead_of_its_predecessors_event_starts_its_own_repo
     assert_eq!(published_rows(&monitor), vec![(0, 9)]);
 }
 
-/// A record of the replaced worker that lands behind its successor's
-/// report is dropped: a report holds its pusher's records alone.
 #[tokio::test]
 async fn a_replaced_workers_record_behind_its_successors_report_is_dropped() {
     let (monitor, replaced, next) = a_replaced_pusher_ahead_of_its_event();
@@ -3250,10 +2866,6 @@ async fn a_replaced_workers_record_behind_its_successors_report_is_dropped() {
     assert!(!monitor.has_receipt("http://w:1", 1));
 }
 
-/// The sink is told to forget the worker whose report a successor's record
-/// replaces: that worker and no other, ahead of that record and under the
-/// same hold of the reports. The replaced worker's own eviction comes
-/// later and says nothing more: the URL holds its successor's report.
 #[tokio::test]
 async fn the_sink_forgets_a_replaced_pusher_ahead_of_its_successors_record() {
     let (registry, monitor, sink) =
@@ -3292,9 +2904,6 @@ async fn the_sink_forgets_a_replaced_pusher_ahead_of_its_successors_record() {
     assert_eq!(sink.said.lock().len(), 2, "nothing at the late eviction");
 }
 
-/// A replaced worker's event can come behind its successor's first record.
-/// Its eviction takes what is its own: the report at the URL is its
-/// successor's and stays, with its receipt and its published row.
 #[tokio::test]
 async fn a_replaced_workers_late_eviction_leaves_its_successors_report() {
     let (monitor, replaced, next) = a_replaced_pusher_ahead_of_its_event();
@@ -3307,10 +2916,6 @@ async fn a_replaced_workers_late_eviction_leaves_its_successors_report() {
     assert_eq!(published_rows(&monitor), vec![(0, 9)]);
 }
 
-/// The monitor's own sink with a stop inside `forget`: a case holds the
-/// collector there while another thread pushes a record. It asks no
-/// worker for its load, so a monitor started over it runs no poll: a poll
-/// that ends while the stop stands would wait for the reports it holds.
 struct StoppedAtForget {
     classic: ClassicLoadSink<crate::test_support::Members>,
     entered: mpsc::Sender<()>,
@@ -3364,10 +2969,6 @@ impl LoadSink for StoppedAtForget {
     }
 }
 
-/// A reset's eviction and the first record of the next worker at the URL
-/// can cross. The sink forgets under the lock of the reports, so the
-/// record waits for it and its receipt is kept: no poll runs beside the
-/// next worker's stream.
 #[tokio::test]
 async fn a_record_that_crosses_a_resets_eviction_keeps_its_receipt() {
     let (entered, in_forget) = mpsc::channel();
@@ -3423,9 +3024,6 @@ async fn a_record_that_crosses_a_resets_eviction_keeps_its_receipt() {
     );
 }
 
-/// A removed worker's late record that lands behind the next worker's
-/// report is dropped: the next flush still publishes the next worker's
-/// rank, and its predecessor's rank never joins it.
 #[tokio::test]
 async fn a_removed_workers_late_record_behind_the_next_workers_report_is_dropped() {
     let (registry, monitor, gone) = a_pusher_its_event_evicted();
@@ -3440,8 +3038,6 @@ async fn a_removed_workers_late_record_behind_the_next_workers_report_is_dropped
     assert_eq!(published_rows(&monitor), vec![(0, 9)]);
 }
 
-/// A pusher that was removed and that its event evicted: nothing of it is
-/// on file. The removed worker is handed back, as its stream holds it.
 fn a_pusher_its_event_evicted() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>, Arc<dyn Worker>) {
     let (registry, monitor, id) = a_pusher_no_event_reaches();
     monitor.flush_pushed();
@@ -3451,23 +3047,17 @@ fn a_pusher_its_event_evicted() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>, Arc
     (registry, monitor, gone)
 }
 
-/// Whether anything still holds `worker`, which is let go here.
 fn held(worker: Arc<dyn Worker>) -> bool {
     let weak = Arc::downgrade(&worker);
     drop(worker);
     weak.upgrade().is_some()
 }
 
-/// The rows the worker at `http://w:1` publishes at the next flush.
 fn published_rows(monitor: &Arc<WorkerMonitor>) -> Vec<(i32, i32)> {
     monitor.flush_pushed();
     rows(monitor.load_state.snapshot().get("http://w:1").unwrap())
 }
 
-/// A host ends a worker's stream after the registry let the worker go, so
-/// a record can land behind the worker's eviction. It starts no report:
-/// nothing holds the worker that is gone, and the next worker at the
-/// address publishes its own rank alone.
 #[tokio::test]
 async fn a_record_behind_its_workers_eviction_starts_no_report() {
     let (registry, monitor, gone) = a_pusher_its_event_evicted();
@@ -3482,10 +3072,6 @@ async fn a_record_behind_its_workers_eviction_starts_no_report() {
     assert_eq!(published_rows(&monitor), vec![(0, 9)]);
 }
 
-/// The start test reads the worker, not its address alone: with the next
-/// worker registered there, a record of the removed worker still starts no
-/// report, nothing holds the removed worker, and the next worker publishes
-/// its own rank alone.
 #[tokio::test]
 async fn a_removed_workers_record_behind_the_next_registration_starts_no_report() {
     let (registry, monitor, gone) = a_pusher_its_event_evicted();
@@ -3500,9 +3086,6 @@ async fn a_removed_workers_record_behind_the_next_registration_starts_no_report(
     assert_eq!(published_rows(&monitor), vec![(0, 9)]);
 }
 
-/// A record that is dropped still marks its worker as one whose stream
-/// pushes, as any record does: a worker the registry does not hold starts
-/// no report, and nothing of it reaches the sink.
 #[tokio::test]
 async fn a_dropped_record_still_marks_its_worker_as_one_whose_stream_pushes() {
     let (_registry, monitor, sink) =
@@ -3521,10 +3104,6 @@ async fn a_dropped_record_still_marks_its_worker_as_one_whose_stream_pushes() {
     );
 }
 
-/// A report is on file for the registry's worker at its URL, `Ready` or
-/// not: the record of a registered worker that is not `Ready` starts its
-/// report and reaches the sink, and the publish fence holds its rows back.
-/// Its next record once it is `Ready` publishes them.
 #[tokio::test]
 async fn a_record_of_a_worker_that_is_not_ready_is_filed_and_not_published() {
     let (registry, monitor, sink) =
@@ -3555,10 +3134,6 @@ async fn a_record_of_a_worker_that_is_not_ready_is_filed_and_not_published() {
     assert_eq!(published_rows(&monitor), vec![(0, 1)]);
 }
 
-/// A worker the wedged rule vetoed can leave `Ready` and produce again
-/// before health takes it back. Its record is heard while the registry
-/// holds it, whatever its status: the veto is lifted, and nothing keeps
-/// the worker out of routing once it is `Ready`.
 #[tokio::test]
 async fn a_record_of_a_worker_that_is_not_ready_lifts_its_wedge_veto() {
     let (registry, monitor) = build_monitor();
@@ -3579,9 +3154,6 @@ async fn a_record_of_a_worker_that_is_not_ready_lifts_its_wedge_veto() {
     assert!(worker.stall_reason().is_none(), "the engine produces again");
 }
 
-/// A pusher that left `Ready` and came back, with the eviction its leave
-/// queued still to be applied: it reported 7 running before it left and 9
-/// since its return, and published both.
 fn a_pusher_back_ahead_of_its_queued_eviction() -> Arc<WorkerMonitor> {
     let (registry, monitor) = build_monitor();
     let worker = ready_worker("http://w:1", "m");
@@ -3596,14 +3168,10 @@ fn a_pusher_back_ahead_of_its_queued_eviction() -> Arc<WorkerMonitor> {
     monitor
 }
 
-/// The running-requests series of rank 0 of the worker at `http://w:1`, as
-/// rendered.
 fn running_series(rendered: &str) -> &str {
     running_series_of(rendered, 0)
 }
 
-/// The running-requests series of `rank` of the worker at `http://w:1`, as
-/// rendered.
 fn running_series_of(rendered: &str, rank: i32) -> &str {
     let rank = format!("dp_rank=\"{rank}\"");
     rendered
@@ -3616,9 +3184,6 @@ fn running_series_of(rendered: &str, rank: i32) -> &str {
         .unwrap_or_else(|| panic!("no running series with {rank}:\n{rendered}"))
 }
 
-/// The flush that applies the queue evicts no worker that is the
-/// registry's `Ready` worker again. The row it published since its return
-/// stands, and no sentinel lands over its series.
 #[tokio::test]
 async fn a_queued_eviction_leaves_the_row_its_worker_published_since() {
     let rendered = render_with_recorder(|| {
@@ -3631,8 +3196,6 @@ async fn a_queued_eviction_leaves_the_row_its_worker_published_since() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A stop clears the load snapshot and its engine gauges while keeping
-/// the receipt of a worker that stayed `Ready`.
 #[tokio::test]
 async fn a_reset_clears_series_and_keeps_receipt_of_a_returned_worker() {
     let rendered = render_with_recorder(|| {
@@ -3645,9 +3208,6 @@ async fn a_reset_clears_series_and_keeps_receipt_of_a_returned_worker() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// The series is held back with the rows. A record of a worker that is not
-/// `Ready` leaves the sentinel its eviction wrote, and so does the flush
-/// behind it: a stream that ends there leaves no load that reads as live.
 #[tokio::test]
 async fn a_record_of_a_worker_that_is_not_ready_leaves_the_sentinel_on_its_series() {
     let rendered = render_with_recorder(|| {
@@ -3666,10 +3226,6 @@ async fn a_record_of_a_worker_that_is_not_ready_leaves_the_sentinel_on_its_serie
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// A worker that left `Ready` and still pushes starts its report again,
-/// and the fence refuses its publish. That publish prunes nothing: the row
-/// from before the leave is the eviction's to remove, and the eviction
-/// writes the sentinel of the series with it.
 #[tokio::test]
 async fn a_refused_publish_leaves_the_old_row_to_the_eviction() {
     let rendered = render_with_recorder(|| {
@@ -3690,10 +3246,6 @@ async fn a_refused_publish_leaves_the_old_row_to_the_eviction() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// A queued eviction can be applied between a returned worker's first
-/// record and its publish. It evicts nothing and writes no sentinel: the
-/// worker is the registry's `Ready` worker again, and its series reads the
-/// record made since.
 #[tokio::test]
 async fn a_batch_ahead_of_a_returned_workers_publish_writes_no_sentinel() {
     let rendered = render_with_recorder(|| {
@@ -3714,9 +3266,6 @@ async fn a_batch_ahead_of_a_returned_workers_publish_writes_no_sentinel() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A leave can be handled behind the worker's return. A worker that is the
-/// registry's `Ready` worker again keeps its loads: the sink hears no
-/// `forget`.
 #[tokio::test]
 async fn a_leave_handled_behind_the_workers_return_forgets_nothing() {
     let (registry, _monitor, sink, id) = recording_with_a_worker();
@@ -3729,10 +3278,6 @@ async fn a_leave_handled_behind_the_workers_return_forgets_nothing() {
     assert!(!told_to_forget(&sink, "http://w:1"));
 }
 
-/// A worker can leave `Ready`, come back ahead of the batch and leave
-/// again before it reports. The batch evicts no worker that is `Ready`
-/// again, so the row from before the first leave stands for the second
-/// eviction, which removes it and writes the sentinel of the series.
 #[tokio::test]
 async fn a_second_leave_ahead_of_any_report_still_writes_the_sentinel() {
     let rendered = render_with_recorder(|| {
@@ -3756,11 +3301,6 @@ async fn a_second_leave_ahead_of_any_report_still_writes_the_sentinel() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// A record that comes while its worker is not `Ready` is held: its rank
-/// is on file and its series keeps the sentinel. The mark outlives a flush
-/// that finds the worker not `Ready`. The flush behind the worker's next
-/// record once it is `Ready` writes every held rank's series with the
-/// report's row.
 #[tokio::test]
 async fn a_held_reports_series_is_written_with_its_row() {
     let rendered = render_with_recorder(|| {
@@ -3788,10 +3328,6 @@ async fn a_held_reports_series_is_written_with_its_row() {
     );
 }
 
-/// A worker can come back ahead of the batch with a held record on file.
-/// The eviction wrote the sentinel with the report it removed, and the
-/// flush that publishes the held record writes its series: the series
-/// does not keep the load from before the leave.
 #[tokio::test]
 async fn a_held_series_is_written_for_a_worker_back_ahead_of_the_batch() {
     let rendered = render_with_recorder(|| {
@@ -3811,8 +3347,6 @@ async fn a_held_series_is_written_for_a_worker_back_ahead_of_the_batch() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A worker that leaves `Ready` ahead of its first publish never wrote an
-/// engine gauge, so eviction leaves no stale series behind.
 #[tokio::test]
 async fn an_eviction_ahead_of_the_first_publish_leaves_no_stale_series() {
     let rendered = render_with_recorder(|| {
@@ -3831,8 +3365,6 @@ async fn an_eviction_ahead_of_the_first_publish_leaves_no_stale_series() {
     );
 }
 
-/// The same for a worker replaced ahead of its first publish: no gauge was
-/// written before scoring saw it.
 #[tokio::test]
 async fn a_replaced_workers_eviction_ahead_of_its_first_publish_leaves_no_stale_series() {
     let rendered = render_with_recorder(|| {
@@ -3851,8 +3383,6 @@ async fn a_replaced_workers_eviction_ahead_of_its_first_publish_leaves_no_stale_
     );
 }
 
-/// A replaced worker's eviction clears its series while its successor has not
-/// published yet, and leaves its successor's series untouched once published.
 #[tokio::test]
 async fn a_replaced_workers_sentinel_leaves_its_successors_series() {
     let rendered = render_with_recorder(|| {
@@ -3874,9 +3404,6 @@ async fn a_replaced_workers_sentinel_leaves_its_successors_series() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A load series carries its worker's registered role. A successor
-/// registered in another role writes other series, so its report keeps no
-/// sentinel from its predecessor's: those end, and the successor's stand.
 #[tokio::test]
 async fn a_successor_registered_in_another_role_keeps_no_sentinel_from_its_predecessors_load_series(
 ) {
@@ -3914,8 +3441,6 @@ async fn a_successor_registered_in_another_role_keeps_no_sentinel_from_its_prede
     assert!(running_under("decode").ends_with(" 9"), "{rendered}");
 }
 
-/// A worker with no data-parallel width can report more than one rank.
-/// The eviction's sentinel covers every rank its report spanned.
 #[tokio::test]
 async fn the_evictions_sentinel_covers_every_rank_of_the_report() {
     let rendered = render_with_recorder(|| {
@@ -3937,9 +3462,6 @@ async fn the_evictions_sentinel_covers_every_rank_of_the_report() {
     );
 }
 
-/// A leave's eviction can take the lock behind the worker's return. The
-/// report goes, and the series keep what the worker published: it is the
-/// registry's `Ready` worker again.
 #[tokio::test]
 async fn an_eviction_behind_the_workers_return_writes_no_sentinel() {
     let rendered = render_with_recorder(|| {
@@ -3955,9 +3477,6 @@ async fn an_eviction_behind_the_workers_return_writes_no_sentinel() {
     assert!(running_series(&rendered).ends_with(" 7"), "{rendered}");
 }
 
-/// A successor inherits its predecessor's status. One that is not `Ready`
-/// has its records held and has written no series: its report on file
-/// does not keep its predecessor's sentinel away.
 #[tokio::test]
 async fn a_held_successor_does_not_keep_its_predecessors_sentinel_away() {
     let rendered = render_with_recorder(|| {
@@ -3987,8 +3506,6 @@ fn a_flushed_replaced_pusher() -> (Arc<WorkerMonitor>, Arc<dyn Worker>, Arc<dyn 
     (monitor, replaced, next)
 }
 
-/// A successor's first publish replaces its predecessor's snapshot row, so
-/// the rank the successor holds reads its load and the dropped rank reads `-1`.
 #[tokio::test]
 async fn a_successors_first_record_clears_the_ranks_its_predecessor_reported() {
     let rendered = render_with_recorder(|| {
@@ -4004,9 +3521,6 @@ async fn a_successors_first_record_clears_the_ranks_its_predecessor_reported() {
     );
 }
 
-/// A polled worker's row can hold more ranks than its worker's width, as
-/// a pushed report can. The batch that removes the row sets every rank it
-/// held to the sentinel.
 #[tokio::test]
 async fn the_batchs_sentinel_covers_every_rank_of_the_row() {
     let rendered = render_with_recorder(|| {
@@ -4044,10 +3558,6 @@ fn polled(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>, answer: WorkerLoadR
     ));
 }
 
-/// A polled row can go under its successor's ahead of its own worker's
-/// eviction: the successor's tick published first. The row ends there,
-/// with the ranks it held past its worker's width, which the eviction can
-/// no longer name. The series the successor writes stay.
 #[tokio::test]
 async fn a_row_that_went_under_its_successors_ends_with_its_far_ranks() {
     let rendered = render_with_recorder(|| {
@@ -4077,7 +3587,6 @@ async fn a_row_that_went_under_its_successors_ends_with_its_far_ranks() {
     );
 }
 
-/// A late answer leaves the departed worker's row for eviction to end its series.
 #[tokio::test]
 async fn a_late_empty_answer_leaves_the_row_and_its_series_to_eviction() {
     let rendered = render_with_recorder(|| {
@@ -4097,11 +3606,6 @@ async fn a_late_empty_answer_leaves_the_row_and_its_series_to_eviction() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// A pushed successor's flush takes a polled predecessor's row the same
-/// way. The predecessor holds no file, so the successor's first record
-/// clears nothing of it, and its eviction finds the successor's row. The
-/// row ends at the flush with its far rank, and the rank the successor's
-/// file holds stays.
 #[tokio::test]
 async fn a_row_a_pushed_successor_takes_ends_with_its_far_ranks() {
     let rendered = render_with_recorder(|| {
@@ -4132,9 +3636,6 @@ async fn a_row_a_pushed_successor_takes_ends_with_its_far_ranks() {
     );
 }
 
-/// A successor can be polled ahead of its predecessor's eviction: the
-/// tick wrote its series and published its row. The predecessor's
-/// eviction writes no sentinel over them.
 #[tokio::test]
 async fn an_eviction_leaves_the_series_a_polled_successor_wrote() {
     let rendered = render_with_recorder(|| {
@@ -4155,8 +3656,6 @@ async fn an_eviction_leaves_the_series_a_polled_successor_wrote() {
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A successor's poll replaces its predecessor's series, and an unpublished
-/// push leaves the polled snapshot's series standing until it flushes.
 #[tokio::test]
 async fn a_polled_successors_first_record_leaves_the_series_its_poll_wrote() {
     let rendered = render_with_recorder(|| {
@@ -4178,9 +3677,6 @@ async fn a_polled_successors_first_record_leaves_the_series_its_poll_wrote() {
     );
 }
 
-/// A polled worker has no report for its successor's record to replace,
-/// so nothing clears its series there. Its successor's held report is no
-/// live owner: the batch that removes the polled row writes the sentinel.
 #[tokio::test]
 async fn a_held_successor_does_not_keep_a_polled_predecessors_sentinel_away() {
     let rendered = render_with_recorder(|| {
@@ -4199,9 +3695,6 @@ async fn a_held_successor_does_not_keep_a_polled_predecessors_sentinel_away() {
     assert!(running_series(&rendered).ends_with(" -1"), "{rendered}");
 }
 
-/// The diff is by rank. A polled successor's row keeps the ranks it
-/// holds, and a rank of the predecessor's report that the row does not
-/// hold reads `-1`.
 #[tokio::test]
 async fn an_eviction_clears_the_ranks_a_polled_successor_does_not_hold() {
     let rendered = render_with_recorder(|| {
@@ -4218,8 +3711,6 @@ async fn an_eviction_clears_the_ranks_a_polled_successor_does_not_hold() {
     );
 }
 
-/// The same at the successor's first publish: a rank of the replaced
-/// report that the successor's row does not hold reads `-1`.
 #[tokio::test]
 async fn a_first_record_clears_the_ranks_its_workers_row_does_not_hold() {
     let rendered = render_with_recorder(|| {
@@ -4236,8 +3727,6 @@ async fn a_first_record_clears_the_ranks_its_workers_row_does_not_hold() {
     );
 }
 
-/// An answer of a pair engine in the prefill role that names rank 0 alone:
-/// `running` requests, and `queued` in its prefill queue.
 fn a_pair_answer(running: i32, queued: i32) -> WorkerLoadResponse {
     let mut answer = answer_of(0, running);
     answer.loads[0].disagg_mode = Some("prefill".to_string());
@@ -4245,8 +3734,6 @@ fn a_pair_answer(running: i32, queued: i32) -> WorkerLoadResponse {
     answer
 }
 
-/// The prefill-queue series of rank 0 of the worker at `http://w:1` under
-/// the prefill role, as rendered.
 fn prefill_queue_series(rendered: &str) -> &str {
     rendered
         .lines()
@@ -4258,8 +3745,6 @@ fn prefill_queue_series(rendered: &str) -> &str {
         .unwrap_or_else(|| panic!("no prefill-queue series:\n{rendered}"))
 }
 
-/// The running-requests series of rank 0 of the worker at `http://w:1`
-/// under `model`, as rendered.
 fn running_series_under<'a>(rendered: &'a str, model: &str) -> &'a str {
     let model = format!("model=\"{model}\"");
     rendered
@@ -4273,10 +3758,6 @@ fn running_series_under<'a>(rendered: &'a str, model: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no running series with {model}:\n{rendered}"))
 }
 
-/// The guard is by model too. A successor that serves another model has
-/// written none of its predecessor's load series, and its row keeps no
-/// sentinel away from them. The pair series carry no model: the
-/// successor's stand, for its row holds the rank.
 #[tokio::test]
 async fn an_eviction_clears_the_series_of_a_model_its_successor_does_not_serve() {
     let rendered = render_with_recorder(|| {
@@ -4306,10 +3787,6 @@ async fn an_eviction_clears_the_series_of_a_model_its_successor_does_not_serve()
     );
 }
 
-/// Past the cap of model labels two models share the label `other`, and
-/// so one series a worker and rank. A successor of one such model keeps
-/// the series it writes at the eviction of a predecessor of another: the
-/// guard matches a live writer's model by the series' label.
 #[tokio::test]
 async fn an_eviction_leaves_the_series_its_successor_shares_past_the_label_cap() {
     use crate::metrics::labels_full;
@@ -4334,8 +3811,6 @@ async fn an_eviction_leaves_the_series_its_successor_shares_past_the_label_cap()
     );
 }
 
-/// The pair series are a family apart from the load series. An eviction
-/// with no live writer at the URL sets both to the sentinel.
 #[tokio::test]
 async fn an_eviction_clears_the_pair_series_with_the_load_series() {
     let rendered = render_with_recorder(|| {
@@ -4355,8 +3830,6 @@ async fn an_eviction_clears_the_pair_series_with_the_load_series() {
     );
 }
 
-/// An answer of a pair engine in the decode role that names rank 0 alone:
-/// `running` requests, and `queued` in its decode queue.
 fn a_decode_answer(running: i32, queued: i32) -> WorkerLoadResponse {
     let mut answer = answer_of(0, running);
     answer.loads[0].disagg_mode = Some("decode".to_string());
@@ -4364,8 +3837,6 @@ fn a_decode_answer(running: i32, queued: i32) -> WorkerLoadResponse {
     answer
 }
 
-/// The series `name` of rank 0 of the worker at `http://w:1` whose labels
-/// hold `label`, as rendered.
 fn series_with<'a>(rendered: &'a str, name: &str, label: &str) -> &'a str {
     rendered
         .lines()
@@ -4379,8 +3850,6 @@ fn series_with<'a>(rendered: &'a str, name: &str, label: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no {name} series with {label}:\n{rendered}"))
 }
 
-/// The decode-queue series of rank 0 of the worker at `http://w:1` under
-/// the decode role, as rendered.
 fn decode_queue_series(rendered: &str) -> &str {
     series_with(
         rendered,
@@ -4389,11 +3858,6 @@ fn decode_queue_series(rendered: &str) -> &str {
     )
 }
 
-/// The pair series carry the engine's role. A polled successor that
-/// reports another role has written none of its predecessor's: its row
-/// keeps no sentinel away from them, and its own stand. The predecessor
-/// was polled too, so its row went under its successor's: its series end
-/// at the batch all the same.
 #[tokio::test]
 async fn an_eviction_clears_the_pair_series_of_a_role_its_successor_does_not_report() {
     let rendered = render_with_recorder(|| {
@@ -4419,9 +3883,6 @@ async fn an_eviction_clears_the_pair_series_of_a_role_its_successor_does_not_rep
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// The same for a predecessor whose stream pushed: the eviction takes
-/// its report off the file and clears the role its polled successor does
-/// not report.
 #[tokio::test]
 async fn a_pushers_eviction_clears_the_role_its_polled_successor_does_not_report() {
     let rendered = render_with_recorder(|| {
@@ -4449,9 +3910,6 @@ async fn a_pushers_eviction_clears_the_role_its_polled_successor_does_not_report
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A successor with no pair section writes no pair series at all, and
-/// one that serves another model writes none of its predecessor's load
-/// series: the polled predecessor's read the sentinel.
 #[tokio::test]
 async fn an_eviction_clears_the_pair_series_a_successor_without_a_pair_section_leaves() {
     let rendered = render_with_recorder(|| {
@@ -4480,10 +3938,6 @@ async fn an_eviction_clears_the_pair_series_a_successor_without_a_pair_section_l
     );
 }
 
-/// A series is its writer's where its load carries the figure. A
-/// successor in the same role and under the same model that reports no
-/// transfer latency and no capacity has written neither series: both
-/// read the sentinel, and the series it does write stand.
 #[tokio::test]
 async fn an_eviction_clears_the_series_of_a_figure_its_successor_does_not_report() {
     let rendered = render_with_recorder(|| {
@@ -4516,11 +3970,6 @@ async fn an_eviction_clears_the_series_of_a_figure_its_successor_does_not_report
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// The guard reads a successor's report as it reads its row. A polled
-/// predecessor in the decode role is replaced by a worker whose stream
-/// pushes in the prefill role, and the batch runs ahead of the
-/// successor's row: the decode series read the sentinel and the
-/// successor's stand.
 #[tokio::test]
 async fn a_pushing_successor_of_another_role_keeps_no_sentinel_from_its_predecessors() {
     let rendered = render_with_recorder(|| {
@@ -4548,11 +3997,6 @@ async fn a_pushing_successor_of_another_role_keeps_no_sentinel_from_its_predeces
     assert!(running_series(&rendered).ends_with(" 9"), "{rendered}");
 }
 
-/// A row can name a rank more than once: a rollup's entries keep their
-/// downstream workers' ranks, and a poll writes every one. The guard
-/// reads each entry of the rank: a successor's prefill entry and its
-/// decode entry both keep their series, and the capacity that only the
-/// second carries stands.
 #[tokio::test]
 async fn an_eviction_leaves_every_series_of_a_rank_its_successors_row_names_twice() {
     let rendered = render_with_recorder(|| {
@@ -4725,8 +4169,6 @@ async fn a_partial_poll_never_exports_an_excluded_pushed_rank_after_not_ready_tr
     }
 }
 
-/// A rollup with repeated rank IDs clears each written rank without
-/// creating series for unseen ranks.
 #[test]
 fn a_rollup_with_repeated_ranks_clears_each_written_rank_without_unseen_ranks() {
     let rendered = render_with_recorder(|| {
@@ -4759,8 +4201,6 @@ fn a_rollup_with_repeated_ranks_clears_each_written_rank_without_unseen_ranks() 
     assert!(!rendered.contains("dp_rank=\"3\""), "{rendered}");
 }
 
-/// A grouped HTTP worker with a large `dp_size` clears only the ranks it
-/// actually published and creates no phantom series for unseen ranks.
 #[test]
 fn a_grouped_http_worker_clears_only_the_ranks_it_published() {
     let limit = i32::try_from(value_bounds::MAX_RANKS).unwrap();
@@ -4787,9 +4227,6 @@ fn a_grouped_http_worker_clears_only_the_ranks_it_published() {
     assert!(!rendered.contains("dp_rank=\"0\""), "{rendered}");
 }
 
-/// A poll's series and its rows go out under one hold of the lock of the
-/// reports, where a record and the sentinel write theirs: nothing runs
-/// between a tick's series and its row.
 #[test]
 fn a_polls_rows_wait_for_the_lock_of_the_reports() {
     let (registry, monitor) = build_monitor();
@@ -4815,9 +4252,6 @@ fn a_polls_rows_wait_for_the_lock_of_the_reports() {
     );
 }
 
-/// A poll's answer for a worker that left during the fetch writes no
-/// series: the publish's fence holds them back with the row, and the
-/// sentinel of the leave's eviction stands.
 #[test]
 fn a_polls_answer_for_a_worker_that_left_writes_no_series() {
     let (registry, monitor) = build_monitor();
@@ -4836,9 +4270,6 @@ fn a_polls_answer_for_a_worker_that_left_writes_no_series() {
     assert!(monitor.load_state.snapshot().get("http://w:1").is_none());
 }
 
-/// A report can hold a rank far past its worker's width. The eviction's
-/// sentinel covers that rank by itself: no series is made for a rank
-/// between, and the cost does not grow with the rank.
 #[tokio::test]
 async fn a_far_rank_has_its_own_sentinel_and_no_rank_between() {
     let rendered = render_with_recorder(|| {
@@ -4861,10 +4292,6 @@ async fn a_far_rank_has_its_own_sentinel_and_no_rank_between() {
     assert!(!rendered.contains("dp_rank=\"62\""), "a rank between");
 }
 
-/// A report held through a flush: the worker at `http://w:1` reported 7,
-/// left `Ready`, reported 9 while it was not `Ready`, and the window's
-/// flush came ahead of its return. `applied` says whether the eviction's
-/// batch was applied ahead of the held record.
 fn a_report_held_through_a_flush(applied: bool) -> Arc<WorkerMonitor> {
     let (registry, monitor) = build_monitor();
     let worker = ready_worker("http://w:1", "m");
@@ -4882,9 +4309,6 @@ fn a_report_held_through_a_flush(applied: bool) -> Arc<WorkerMonitor> {
     monitor
 }
 
-/// A report held through a flush stays queued. The first flush that finds
-/// its worker `Ready` publishes it and writes its series, with no record
-/// since the return and whether or not the eviction's batch was applied.
 #[tokio::test]
 async fn a_report_held_through_a_flush_is_published_once_its_worker_is_ready() {
     for applied in [true, false] {
@@ -4903,8 +4327,6 @@ async fn a_report_held_through_a_flush_is_published_once_its_worker_is_ready() {
     }
 }
 
-/// A worker's return wakes the flusher: a report held through a flush is
-/// published a window later, with no record since the return.
 #[tokio::test]
 async fn a_workers_return_publishes_the_report_held_through_a_flush() {
     let (registry, monitor, _sink, id) = recording_with_a_worker();
@@ -4934,8 +4356,6 @@ async fn a_workers_return_publishes_the_report_held_through_a_flush() {
     );
 }
 
-/// An eviction takes its worker out of the flush's queue with the report:
-/// the queue keeps no worker that is gone, held report or not.
 #[tokio::test]
 async fn an_eviction_takes_a_held_report_out_of_the_queue() {
     let (registry, monitor) = build_monitor();
@@ -4954,9 +4374,6 @@ async fn an_eviction_takes_a_held_report_out_of_the_queue() {
     assert!(!held(gone), "nothing holds the worker that is gone");
 }
 
-/// A pusher that left `Ready` while registry events were lost stays
-/// registered, so its engine series would read its last load as live. The
-/// reset's eviction writes the series' sentinel, as its event's would.
 #[test]
 fn a_reset_writes_the_sentinel_of_a_lost_pushers_engine_series() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4981,8 +4398,6 @@ fn a_reset_writes_the_sentinel_of_a_lost_pushers_engine_series() {
     assert!(running.ends_with(" -1"), "{rendered}");
 }
 
-/// At a reset the collector says `forget` for a pusher an event it lost
-/// would have evicted, under the lock of the reports, and then the reset.
 #[tokio::test]
 async fn a_reset_says_forget_for_a_lost_pusher_and_then_the_reset() {
     let (registry, monitor, sink) =
@@ -5235,7 +4650,6 @@ async fn replayed_predecessor_events_over_snapshot_do_not_corrupt_group() {
         )
     };
 
-    // Replace replay over a snapshot already holding successor B.
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),
@@ -5306,7 +4720,6 @@ async fn replayed_predecessor_events_over_snapshot_do_not_corrupt_group() {
     );
     monitor.stop().await;
 
-    // Re-import replay over a snapshot already holding successor B.
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),
@@ -5425,7 +4838,6 @@ async fn refresh_before_replace_keeps_indexed_group_polled() {
         "unindexed refreshed model m-refreshed must not start a polling loop"
     );
 
-    // Also cover a replacement whose indexed model came from pre-replace set_models.
     let worker_c = make("http://ref-rep:8000", "m-spec", Some(4));
     worker_c.set_models(vec![ModelCard::new("m-alt")]);
     assert!(registry.replace(&id, Arc::clone(&worker_c)));
@@ -5910,7 +5322,6 @@ async fn rebuild_during_removal_and_replacement_stops_pre_register_model_group()
         )
     };
 
-    // Removal gap: worker left `workers`, rebuild sees `m-alt` in `load_group_keys`.
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),
@@ -5955,7 +5366,6 @@ async fn rebuild_during_removal_and_replacement_stops_pre_register_model_group()
     );
     monitor.stop().await;
 
-    // Replacement gap: old left `workers`, rebuild sees `m-alt` before deindex.
     let registry = Arc::new(WorkerRegistry::new());
     let monitor = Arc::new(WorkerMonitor::new(
         Arc::clone(&registry),
@@ -6060,8 +5470,6 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         .lock()
         .contains_key(&key("m-orig", WorkerType::Regular)));
 
-    // Refresh regular's cards to a new model so only the pre-unlink snapshot
-    // knows its original indexed model `m-orig`.
     assert!(registry.refresh_models(&regular, vec![ModelCard::new("m-refreshed")]));
 
     let mut events_rx = registry.subscribe_monitor_events();
@@ -6074,10 +5482,21 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         .recv_timeout(Duration::from_secs(5))
         .expect("removal paused right after leaving workers");
 
-    // A concurrent failed registration frees the URL as soon as `workers` drops
-    // the ID; a same-URL prefill registration for `m-orig` then evicts `regular`
-    // from `worker_indexed_models` before removal reaches its deindex loop.
-    registry.release_reservation(url);
+    let base_refs = registry.mutation_lock_strong_count(&regular_id);
+    let (step_tx, step_rx) = mpsc::channel();
+    registry.arm_reservation_lock_contended(step_tx.clone());
+    let reg_release = Arc::clone(&registry);
+    let release_handle = std::thread::spawn(move || {
+        reg_release.release_reservation(url);
+        let _ = step_tx.send(false);
+    });
+    assert!(
+        step_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release_reservation either contended on the lock or finished"),
+        "release_reservation must contend on global_routing_update while remove_inner tears down"
+    );
+
     let prefill_polls = Arc::new(AtomicUsize::new(0));
     let prefill = make(
         url,
@@ -6086,10 +5505,34 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         Some(6),
         Arc::clone(&prefill_polls),
     );
-    let prefill_id = registry.register(Arc::clone(&prefill)).unwrap();
+    let reg_prefill = Arc::clone(&registry);
+    let prefill_thread = Arc::clone(&prefill);
+    let prefill_handle = std::thread::spawn(move || reg_prefill.register(prefill_thread).unwrap());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while registry.mutation_lock_strong_count(&regular_id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "concurrent registration did not queue behind departing worker lock"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(regular_id.clone()),
+        "release_reservation must not unbind the URL while remove_inner is still tearing down"
+    );
 
     resume_tx.send(()).expect("resume removal");
     handle.join().expect("removal completes");
+    release_handle
+        .join()
+        .expect("release_reservation completes");
+    let prefill_id = prefill_handle.join().expect("registration completes");
+    assert_ne!(
+        prefill_id, regular_id,
+        "concurrent registration must receive a fresh id after removal finishes"
+    );
 
     let (tx, rx) = broadcast::channel(8);
     while let Ok(ev) = events_rx.try_recv() {
@@ -6103,7 +5546,7 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
             .group_handles
             .lock()
             .contains_key(&key("m-orig", WorkerType::Regular)),
-        "Removed must stop (m-orig, Regular) even when release_reservation + same-URL prefill evicted its reverse index first"
+        "Removed must stop (m-orig, Regular) even when a same-URL prefill successor has already reserved its URL"
     );
     assert_eq!(
         monitor
@@ -6114,8 +5557,6 @@ async fn release_reservation_same_url_prefill_race_stops_regular_group() {
         Some(Duration::from_secs(6))
     );
 
-    // Promote the surviving successor to Ready and run a tick: the old removal
-    // must not have erased its URL binding or excluded it from polling.
     registry.transition_status(&prefill_id, WorkerStatus::Ready);
     poll_group_once(
         &monitor,
@@ -6272,8 +5713,6 @@ async fn rebuild_during_grpc_replacement_gap_does_not_poll_retired_worker() {
         .recv_timeout(Duration::from_secs(5))
         .expect("replacement paused before model deindex");
 
-    // Rebuild starts the still-indexed `m-alt` loop while `new_worker` is
-    // already the current handle sharing `old_worker`'s Ready runtime.
     monitor.reconcile_from_registry();
     assert!(monitor.group_handles.lock().contains_key(&key("m-alt")));
 
@@ -6358,15 +5797,12 @@ async fn ask_joined_wakes_indexed_group_after_refresh_models_on_ready_promotion(
     let id = registry.register(Arc::clone(&worker)).unwrap();
 
     monitor.start_event_loop();
-    // Let the initial beat complete while the worker is still Pending.
     tokio::time::advance(Duration::from_millis(10)).await;
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
     assert_eq!(polls.load(Ordering::SeqCst), 0);
 
-    // Refresh cards away from the indexed group, then promote to Ready well
-    // before the 60s beat: `ask_joined` must wake `m-orig` from the index.
     assert!(registry.refresh_models(&worker, vec![ModelCard::new("m-refreshed")]));
     registry.transition_status(&id, WorkerStatus::Ready);
 
@@ -6440,10 +5876,6 @@ async fn batched_removal_and_replacement_of_refreshed_workers_reconcile_original
     );
     assert!(monitor.group_handles.lock().contains_key(&key("m-other")));
 
-    // Queue a refreshed worker's removal ahead of a refreshed worker's
-    // replacement in a two-write batch: replace forces publication of the
-    // queued event and then emits Replaced, both with pre-unlink model IDs,
-    // before the batch closure returns.
     let worker_d = make("http://batch-d:8000", "m-queued");
     let id_d = registry.register(Arc::clone(&worker_d)).unwrap();
     let reg_d = events_rx.try_recv().expect("Registered event for worker_d");
@@ -6513,4 +5945,120 @@ async fn batched_removal_and_replacement_of_refreshed_workers_reconcile_original
     assert!(!monitor.group_handles.lock().contains_key(&key("m-stale")));
     assert!(monitor.group_handles.lock().contains_key(&key("m-next")));
     monitor.stop().await;
+}
+
+#[test]
+fn incompatible_replacement_sweep_during_pre_deindex_pause_does_not_readmit_wedged_predecessor() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::{test_support::no_health_check, worker::RuntimeType};
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let old_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-old"))
+            .build(),
+    );
+    old_worker.set_status(WorkerStatus::Ready);
+    assert!(old_worker.is_available());
+    let id = registry.register(Arc::clone(&old_worker)).unwrap();
+    let old_rt = old_worker.runtime_state().unwrap();
+    old_rt.note_load_record();
+    liveness::on_load_report(
+        &old_worker,
+        Some(&old_rt),
+        0,
+        Some(liveness::budgets().wedge),
+        true,
+        None,
+    );
+    assert_eq!(old_worker.stall_reason(), Some(StallReason::Wedged));
+    assert!(old_rt.engine_stalled());
+    assert_eq!(old_rt.tracked_load(), 0);
+    assert!(!old_worker.is_available());
+
+    let new_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://wedge-deindex:9100")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .health_config(no_health_check())
+            .model(ModelCard::new("m-new"))
+            .build(),
+    );
+
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+    let reg_replace = Arc::clone(&registry);
+    let id_replace = id.clone();
+    let new_replace = Arc::clone(&new_worker);
+    let replace_thread =
+        std::thread::spawn(move || assert!(reg_replace.replace(&id_replace, new_replace)));
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before model deindex");
+
+    assert!(!old_rt.engine_stalled());
+    assert_eq!(
+        registry
+            .get_workers_filtered(Some("m-old"), None, None, None, false)
+            .len(),
+        1,
+        "predecessor is still indexed under m-old during pre-deindex pause"
+    );
+
+    let base_refs = registry.mutation_lock_strong_count(&id);
+    let swept = Arc::new(AtomicBool::new(false));
+    let reg_sweep = Arc::clone(&registry);
+    let swept_flag = Arc::clone(&swept);
+    let sweep_thread = std::thread::spawn(move || {
+        sweep_liveness_once(&reg_sweep);
+        swept_flag.store(true, Ordering::Release);
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !swept.load(Ordering::Acquire) && registry.mutation_lock_strong_count(&id) <= base_refs {
+        assert!(
+            Instant::now() < deadline,
+            "liveness sweep did not queue behind paused replacement lock"
+        );
+        std::thread::yield_now();
+    }
+
+    let pre_deindex_swept = swept.load(Ordering::Acquire);
+    let pre_deindex_stall = old_worker.stall_reason();
+    let pre_deindex_available = old_worker.is_available();
+
+    resume_tx.send(()).expect("resume replacement");
+    replace_thread.join().expect("replacement completes");
+    sweep_thread.join().expect("sweep completes");
+
+    assert_eq!(
+        pre_deindex_stall,
+        Some(StallReason::Wedged),
+        "sweep during pre-deindex pause must not clear Wedged on still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_available,
+        "sweep during pre-deindex pause must not readmit still-indexed predecessor"
+    );
+    assert!(
+        !pre_deindex_swept,
+        "liveness sweep must serialize behind replacement during pre-deindex pause"
+    );
+    assert_eq!(
+        new_worker.stall_reason(),
+        Some(StallReason::Wedged),
+        "retired predecessor skipped by with_current_worker must not clear shared Wedged"
+    );
+
+    sweep_liveness_once(&registry);
+    assert_eq!(
+        new_worker.stall_reason(),
+        None,
+        "subsequent sweep on live drained MLX replacement clears inherited Wedged"
+    );
 }

@@ -1,5 +1,3 @@
-//! Routing-key verdicts and the source kind a placement guard may record for each side.
-
 use std::cell::Cell;
 
 use super::{PlaceRequest, SessionVerdict};
@@ -13,8 +11,6 @@ use crate::{
     tracking::{placement::KeyReads, DecisionGuard, KeyRead},
 };
 
-/// `None` without a pick. Otherwise, return the profile if the first side has a key verdict
-/// and whether the first target's decode has one.
 #[inline(always)]
 pub(super) fn key_verdicts(decision: &Decision) -> Option<(Option<u16>, bool)> {
     let pick = decision.pick()?;
@@ -24,10 +20,8 @@ pub(super) fn key_verdicts(decision: &Decision) -> Option<(Option<u16>, bool)> {
     Some((first, decode))
 }
 
-/// For pairs and encode requests, read the maker's cell after the walk so [`key_read_into`]
-/// sees the source kind from the last derivation. The maker keeps none when no sessions
-/// rule in the spec can override a picker. Single requests use `DecisionGuard::tell_key_from`
-/// and read the verdict on demand.
+/// Read the maker's cell after the walk so [`key_read_into`] sees the source kind from the last
+/// derivation; the maker keeps none when no sessions rule can override a picker.
 #[inline(always)]
 pub(super) fn states_key_read(
     engine: Loaded<'_, '_>,
@@ -41,9 +35,8 @@ pub(super) fn states_key_read(
     }
 }
 
-/// A side's key verdict shows that its sessions rule read the key. Record the source kind
-/// only for an override of the profile's own picker. A picker that leaves placement to
-/// the rule has no override. A guard without a pick already has no source recorded.
+/// Record the source kind only for an override of the profile's own picker; a picker that leaves
+/// placement to the rule has no override.
 #[inline(never)]
 fn key_read_into(
     engine: Loaded<'_, '_>,
@@ -63,11 +56,9 @@ fn key_read_into(
     held.set_key_read(KeyReads::of([first, KeyRead::NONE]));
 }
 
-/// Call for a pair with a decode key verdict. Preserve `first` and use the same model
-/// lookup as `pair::decode_label_under`, including the canary profile if it decided the
-/// pair. If that lookup finds no profile, leave decode unset here. The request-based
-/// lookup after the walk can record the source when it labels the side, subject to the
-/// same override rule.
+/// Looks the profile up as `pair::decode_label_under` does, canary included. Where it finds none,
+/// decode stays unset: the request-based lookup after the walk can record the source when it
+/// labels the side.
 #[inline(never)]
 pub(super) fn decode_key_read_into(
     engine: Loaded<'_, '_>,

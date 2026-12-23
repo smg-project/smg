@@ -1,5 +1,3 @@
-//! An `answers` entry: what the answers to one send must be.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -7,15 +5,21 @@ use std::{
 
 use super::{broken, tally};
 use crate::{
-    cell::{Answers, Bound, EndOrder, HeaderRule, Statuses},
+    cell::{media_item_count, Answers, Bound, Cell, EndOrder, HeaderRule, Role, Statuses, Step},
+    receipts::Receipts,
     script::{Answer, Seen},
 };
 
-/// One send's answers against what the cell expects of them.
-pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mut Vec<String>) {
+pub(super) fn answers(
+    want: &Answers,
+    got: &[Answer],
+    path: &str,
+    cell: &Cell,
+    seen: &Seen,
+    findings: &mut Vec<String>,
+) {
+    let workers = &cell.workers;
     let of = want.of.as_str();
-    // The rules below read the answers that came: a request that got none
-    // is a finding of its own.
     match &want.status {
         Statuses::Every(status) => findings.extend(broken(
             of,
@@ -64,6 +68,11 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             },
         ));
     }
+    let prefill: BTreeSet<&str> = workers
+        .iter()
+        .filter(|worker| worker.role() == Role::Prefill)
+        .map(|worker| worker.name.as_str())
+        .collect();
     let served = tally(got.iter().map(|answer| answer.worker.as_deref()));
     let by_worker = || {
         let parts: Vec<String> = served
@@ -72,7 +81,29 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             .collect();
         parts.join(", ")
     };
+    let encoded = tally(got.iter().flat_map(|a| {
+        a.encodes
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+    }));
     for (worker, bound) in &want.worker {
+        if prefill.contains(worker.as_str()) {
+            continue;
+        }
+        if workers
+            .iter()
+            .any(|w| w.name == *worker && w.role() == Role::Encode)
+        {
+            let count = encoded.get(worker.as_str()).copied().unwrap_or(0);
+            if !bound.holds(count) {
+                findings.push(format!(
+                    "`{of}`: `{worker}` encoded {count} of the {} answers, where the cell expects {bound} (by worker: {encoded:?})",
+                    got.len(),
+                ));
+            }
+            continue;
+        }
         let count = served.get(&Some(worker.as_str())).copied().unwrap_or(0);
         if !bound.holds(count) {
             findings.push(format!(
@@ -89,13 +120,15 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             by_worker()
         ));
     }
+    let named: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
     match want.in_turn.flatten() {
         Some(true) => {
-            if let Some(answer) = out_of_turn(got) {
+            if let Some(answer) = out_of_turn(&named) {
                 findings.push(format!(
                     "`{of}`: the workers did not serve in turn from answer {answer}"
                 ));
             }
+            findings.extend(encode_out_of_turn(of, got, cell));
         }
         Some(false) => {
             if let Some(missing) = got.iter().position(|answer| answer.worker.is_none()) {
@@ -103,7 +136,7 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
                     "`{of}`: answer {} names no worker, so the turn order cannot be read",
                     missing + 1
                 ));
-            } else if out_of_turn(got).is_none() {
+            } else if out_of_turn(&named).is_none() {
                 findings.push(format!(
                     "`{of}`: the workers served in turn, where the cell expects the turns broken"
                 ));
@@ -111,6 +144,7 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
         }
         None => {}
     }
+    prefill_side(of, want, got, &prefill, &seen.receipts, findings);
     if let Some(bound) = &want.took_ms {
         findings.extend(broken(
             of,
@@ -140,6 +174,25 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
                 index + 1,
                 first.id
             ));
+        } else if let Some((index, answer, receipt)) = got
+            .iter()
+            .enumerate()
+            .filter(|(_, answer)| answer.came())
+            .find_map(|(index, answer)| {
+                let receipt = receipts.unowned_for(&answer.id).next()?;
+                Some((index, answer, receipt))
+            })
+        {
+            findings.push(format!(
+                "`{of}`: answer {} (id `{}`) has no receipts while a receipt of `{}` matches no \
+                 request (x-request-id {:?}, id {:?}), so `attempts` cannot tell its receipts \
+                 apart",
+                index + 1,
+                answer.id,
+                receipt.worker,
+                receipt.x_request_id,
+                receipt.request_id
+            ));
         } else {
             let mut breaking = got.iter().enumerate().filter(|(_, answer)| {
                 answer.came() && !bound.holds(receipts.attempts(&answer.id) as u64)
@@ -159,6 +212,12 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
             }
         }
     }
+    if let Some(stream) = &want.stream {
+        match stream {
+            Some(rule) => super::stream::check(of, *rule, got, path, findings),
+            None => findings.push(format!("`{of}`: `answers.stream` is null")),
+        }
+    }
     if let Some(order) = &want.ended_before {
         end_order(of, got, seen, order.as_ref(), true, findings);
     }
@@ -167,8 +226,6 @@ pub(super) fn answers(want: &Answers, got: &[Answer], seen: &Seen, findings: &mu
     }
 }
 
-/// Checks `ended_before` (`before == true`) or `ended_after` (`before == false`)
-/// against the target send's recorded end instants.
 fn end_order(
     of: &str,
     got: &[Answer],
@@ -220,7 +277,6 @@ fn end_order(
     }
 }
 
-/// Recorded end instants of the send or status subset `target` names.
 /// `None` inside the list means an open request stood open until the script ended.
 fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, String> {
     match target {
@@ -261,13 +317,161 @@ fn end_times(target: &EndOrder, seen: &Seen) -> Result<Vec<Option<Duration>>, St
     }
 }
 
-/// The first answer, counted from 1, that breaks the turns, in request
-/// order. With n the number of distinct workers the answers name: the first
-/// n answers each name a different worker; every later answer names the
-/// worker of the answer n before it; an answer that names no worker breaks
-/// the turns at its own place.
-fn out_of_turn(got: &[Answer]) -> Option<usize> {
-    let workers: Vec<Option<&str>> = got.iter().map(|answer| answer.worker.as_deref()).collect();
+/// A pair's prefill side: answers naming a prefill worker are read by header;
+/// others by receipts. Fails where an answer's ID is ambiguous or lacks a
+/// receipt while an unowned prefill receipt exists.
+fn prefill_side(
+    of: &str,
+    want: &Answers,
+    got: &[Answer],
+    prefill: &BTreeSet<&str>,
+    receipts: &Receipts,
+    findings: &mut Vec<String>,
+) {
+    let counted: Vec<_> = want
+        .worker
+        .iter()
+        .filter(|(worker, _)| prefill.contains(worker.as_str()))
+        .collect();
+    let one_worker = want.one_worker && !prefill.is_empty();
+    let in_turn = want.in_turn == Some(Some(true)) && !prefill.is_empty();
+    let word = if !counted.is_empty() {
+        "worker"
+    } else if one_worker {
+        "one_worker"
+    } else if in_turn {
+        "in_turn"
+    } else {
+        return;
+    };
+    let named = |answer: &Answer| prefill.get(answer.worker.as_deref()?).copied();
+    for (index, answer) in got.iter().enumerate() {
+        if named(answer).is_some() {
+            continue;
+        }
+        if let Some(why) = receipts.ambiguity(&answer.id) {
+            findings.push(format!(
+                "`{of}`: answer {} has an ambiguous request id, so `{word}` cannot tell its \
+                 prefill receipts apart (id `{}`: {why})",
+                index + 1,
+                answer.id
+            ));
+            return;
+        }
+        if let Some(lost) = receipts
+            .unowned_for(&answer.id)
+            .find(|receipt| prefill.contains(receipt.worker.as_str()))
+        {
+            findings.push(format!(
+                "`{of}`: answer {} (id `{}`) has no receipts while a receipt of `{}` matches no \
+                 request (x-request-id {:?}, id {:?}), so `{word}` cannot tell its prefill \
+                 receipts apart",
+                index + 1,
+                answer.id,
+                lost.worker,
+                lost.x_request_id,
+                lost.request_id
+            ));
+            return;
+        }
+    }
+    let by_answer: Vec<Vec<&str>> = got
+        .iter()
+        .map(|answer| match named(answer) {
+            Some(name) => vec![name],
+            None => receipts
+                .workers_of(&answer.id)
+                .into_iter()
+                .filter(|worker| prefill.contains(worker))
+                .collect(),
+        })
+        .collect();
+    let share = |name: &str| by_answer.iter().filter(|by| by.contains(&name)).count();
+    let by_prefill = || {
+        let none = by_answer.iter().filter(|by| by.is_empty()).count();
+        let each = prefill.iter().map(|name| format!("{name} {}", share(name)));
+        each.chain([format!("none {none}")])
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (worker, bound) in counted {
+        let count = share(worker) as u64;
+        if !bound.holds(count) {
+            findings.push(format!(
+                "`{of}`: `{worker}` received the request of {count} of the {} answers, where \
+                 the cell expects {bound} (by prefill worker: {})",
+                got.len(),
+                by_prefill()
+            ));
+        }
+    }
+    let by_receipt = got.iter().any(|answer| named(answer).is_none());
+    if !by_receipt {
+        return;
+    }
+    if one_worker {
+        let one = by_answer.first().and_then(|by| by.first()).copied();
+        let holds = one.is_some_and(|first| {
+            by_answer
+                .iter()
+                .all(|by| !by.is_empty() && by.iter().all(|&worker| worker == first))
+        });
+        if !holds {
+            findings.push(format!(
+                "`{of}`: one prefill worker was to receive every request (by prefill worker: {})",
+                by_prefill()
+            ));
+        }
+    }
+    if !in_turn {
+        return;
+    }
+    let served: Vec<Option<&str>> = by_answer
+        .iter()
+        .map(|by| match by[..] {
+            [one] => Some(one),
+            _ => None,
+        })
+        .collect();
+    let Some(at) = out_of_turn(&served) else {
+        return;
+    };
+    let first = &got[at - 1];
+    findings.push(format!(
+        "`{of}`: the prefill workers did not serve in turn from answer {at} (request `{}`, \
+         prefill receipts of {:?})",
+        first.id,
+        by_answer[at - 1]
+    ));
+}
+
+fn encode_out_of_turn(of: &str, got: &[Answer], cell: &Cell) -> Option<String> {
+    if !cell.workers.iter().any(|w| w.role() == Role::Encode) {
+        return None;
+    }
+    let has_media = cell.script.iter().any(|s| {
+        matches!(
+            s,
+            Step::Send(s) if s.name == of && media_item_count(s.path.as_deref(), s.body.as_ref()) > 0
+        )
+    });
+    if !has_media {
+        return broken(of, got, "ran an encode for a text request", |a| {
+            a.came() && !a.encodes.is_empty()
+        });
+    }
+    let served: Vec<_> = got
+        .iter()
+        .map(|a| (a.encodes.len() == 1).then(|| a.encodes[0].as_str()))
+        .collect();
+    let at = out_of_turn(&served)?;
+    Some(format!(
+        "`{of}`: the encode workers did not serve in turn from answer {at} (encodes of {:?})",
+        got[at - 1].encodes
+    ))
+}
+
+fn out_of_turn(workers: &[Option<&str>]) -> Option<usize> {
     let round = tally(workers.iter().flatten()).len();
     let mut served = BTreeSet::new();
     for (at, worker) in workers.iter().enumerate() {
@@ -283,7 +487,6 @@ fn out_of_turn(got: &[Answer]) -> Option<usize> {
     None
 }
 
-/// A send's answers against a count for each status.
 fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &mut Vec<String>) {
     let carried = tally(got.iter().map(|answer| answer.status));
     for (status, bound) in counts {
@@ -309,13 +512,11 @@ fn statuses(of: &str, counts: &BTreeMap<u16, Bound>, got: &[Answer], findings: &
     }
 }
 
-/// Whole seconds elapsed from `mark` to `ended_at`, rounded up.
 fn whole_seconds_since(ended_at: Duration, mark: Duration) -> u64 {
     let elapsed = ended_at.saturating_sub(mark);
     elapsed.as_secs() + u64::from(elapsed.subsec_nanos() > 0)
 }
 
-/// Whether a header of an answer meets its rule.
 fn header_holds(
     rule: &HeaderRule,
     value: Option<&String>,
@@ -343,7 +544,6 @@ fn header_holds(
     }
 }
 
-/// A header's rule in words, for a finding.
 fn in_words(rule: &HeaderRule) -> String {
     let loose = match rule {
         HeaderRule::Is(value) => return format!("it is `{value}`"),

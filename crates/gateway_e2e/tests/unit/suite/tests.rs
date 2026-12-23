@@ -1,7 +1,6 @@
 use super::*;
 use crate::cell::{self, CELL_FILE, SPEC_FILE};
 
-/// A cells folder under `root` that holds one cell, `plans/only`.
 fn cells_under(root: &Path) -> PathBuf {
     let cells = root.join("cells");
     let only = cells.join("plans/only");
@@ -17,8 +16,6 @@ expect: [{ answers: { of: one, status: 200 } }]
     cells
 }
 
-/// A run into `out` with stand-in programs that end at once: no worker ever
-/// answers.
 fn stand_ins(out: PathBuf) -> Settings {
     Settings {
         programs: Programs {
@@ -48,12 +45,10 @@ async fn a_cell_whose_bed_does_not_come_up_fails_and_fails_the_run() {
         "{:?}",
         failed.findings
     );
-    // The cell's logs stand in the run folder, under the cell's name.
     let out = whole(&root.path().join("out")).unwrap();
     assert_eq!(failed.dir, out.join("plans/only"));
     assert!(failed.dir.join("worker-only.log").is_file());
 
-    // One failed cell fails the run, whatever passed beside it.
     assert_eq!(exit_code(&outcomes), A_CELL_FAILED);
     let passed = Outcome {
         findings: Vec::new(),
@@ -70,15 +65,10 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
     let cells = cells_under(root.path());
     let spec = cells.join("plans/only").join(SPEC_FILE);
 
-    // Apart: a folder beside the cells folder, whether it stands yet or not.
     apart(&root.path().join("out"), &cells).unwrap();
     apart(&root.path().join("not/yet/there"), &cells).unwrap();
     apart(&root.path().join("not-there/../out"), &cells).unwrap();
 
-    // The cells folder itself, by two spellings: a cell's run folder would
-    // be the cell's own, and its spec would be copied onto itself. A folder
-    // inside the cells folder, whether it stands yet or not. A folder that
-    // holds the cells folder.
     for out in [
         cells.clone(),
         cells.join("plans/.."),
@@ -97,16 +87,12 @@ fn a_run_folder_that_meets_the_cells_folder_is_refused() {
             out.display()
         );
     }
-    // A refusal wrote nothing: the cell's spec is whole.
     assert_eq!(
         fs::read_to_string(spec).unwrap(),
         "apiVersion: smg.policy/v1\n"
     );
 }
 
-/// A new run folder is made by the run itself: a folder that stands at a
-/// name already, of another user or an earlier run, is passed over and kept
-/// as it is. The folder is open to its owner alone.
 #[test]
 fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
     let root = tempfile::tempdir().unwrap();
@@ -121,7 +107,6 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
         root.path().join("run-2")
     );
     assert_eq!(fs::read_to_string(taken.join(SEEN_FILE)).unwrap(), "kept");
-    // With every name taken, no folder is made and the run is refused.
     let refused = format!("{:#}", new_folder(root.path(), names()).unwrap_err());
     assert_eq!(
         refused,
@@ -136,8 +121,6 @@ fn a_new_run_folder_is_made_where_nothing_stood_and_for_its_owner_alone() {
         assert_eq!(mode & 0o077, 0);
     }
 
-    // The default stands under the system's temporary folder, and two runs
-    // get two folders.
     let one = new_run_folder().unwrap();
     let other = new_run_folder().unwrap();
     assert_ne!(one.0, other.0);
@@ -158,20 +141,13 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
     let cells = cells_under(root.path());
     let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
     let out = root.path().join("out");
-    // A name that no cell carries, and no cell at all: either run would run
-    // nothing and pass.
     let unknown = ["plans/absent".to_string()];
     let refused = run(vec![only.clone()], &unknown, stand_ins(out.clone())).await;
     let refused = format!("{:#}", refused.unwrap_err());
     assert_eq!(refused, "no cell is named `plans/absent`");
     let refused = run(Vec::new(), &[], stand_ins(out.clone())).await;
     assert_eq!(format!("{:#}", refused.unwrap_err()), "no cell to run");
-    // No run was made: its folder does not stand.
     assert!(!out.exists());
-    // Two cells whose names are one folder in the run folder, by the same
-    // letters or by another spelling of the path: both would run in it. The
-    // folder is known by what it is once it stands, so a file system that
-    // holds two names for one, as one that folds case does, says so too.
     for twin in ["plans/only", "plans//only", "plans/./only", "plans/only/"] {
         let twin = Loaded {
             name: twin.to_string(),
@@ -182,8 +158,6 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.starts_with(&said), "{refused}");
     }
-    // The folder was made to be read, and no cell ran in it: it holds the
-    // marker of a run folder alone.
     let made: Vec<_> = fs::read_dir(out.join("plans/only"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -191,8 +165,6 @@ async fn a_run_of_no_cell_or_of_two_cells_in_one_folder_is_refused() {
     assert_eq!(made, [bed::RUN_MARKER]);
 }
 
-// On a unix alone: there a file is known by its device and file number
-// under each of its names, and a path through a file is a read that fails.
 #[test]
 fn a_run_folder_is_one_by_what_it_is_and_a_read_that_fails_is_no_answer() {
     let root = tempfile::tempdir().unwrap();
@@ -200,12 +172,7 @@ fn a_run_folder_is_one_by_what_it_is_and_a_read_that_fails_is_no_answer() {
     let (one, other) = (at("one"), at("other"));
     fs::create_dir(&one).unwrap();
     fs::create_dir(&other).unwrap();
-    // Two folders are two cells' own.
     unshared(&[("plans/one", one.clone()), ("plans/other", other)]).unwrap();
-    // One thing under two names that no spelling holds together. A folder
-    // has two such names only on a file system that folds them, which not
-    // every host of these cases has; a file has two by a hard link, and the
-    // read of what stands is the same read.
     let (first, second) = (at("first"), at("second"));
     fs::write(&first, "").unwrap();
     fs::hard_link(&first, &second).unwrap();
@@ -214,10 +181,6 @@ fn a_run_folder_is_one_by_what_it_is_and_a_read_that_fails_is_no_answer() {
     let refused = format!("{:#}", unshared(&twins).unwrap_err());
     let said = "the cells `plans/only` and `plans/ONLY` have one run folder, ";
     assert!(refused.starts_with(said), "{refused}");
-    // A read that fails says nothing of what stands there: it ends the run,
-    // and is taken neither for a folder of the cell's own nor for no link.
-    // Here the path leads through a file. Nor is a folder that does not
-    // stand a cell's own.
     let unread = first.join("beneath");
     let failed = unshared(&[("plans/one", one.clone()), ("plans/other", unread.clone())]);
     let failed = format!("{:#}", failed.unwrap_err());
@@ -239,25 +202,18 @@ async fn two_names_that_differ_by_case_run_as_two_cells_or_refuse_the_run() {
         name: "plans/ONLY".to_string(),
         ..only.clone()
     };
-    // What an earlier run of the cell saw stands in the run folder, which
-    // that run made.
     let out = root.path().join("out");
     let kept = out.join("plans/only").join(SEEN_FILE);
     bed::own_run_folder(&out.join("plans/only")).unwrap();
     fs::write(&kept, "kept").unwrap();
-    // A file system that folds case holds that file under the other name too.
     let folds = out.join("plans/ONLY").join(SEEN_FILE).exists();
     let ran = run(vec![only, upper], &[], stand_ins(out.clone())).await;
     if folds {
-        // Both names are one folder: the run is refused ahead of every
-        // cell, and the earlier run's file reads as it did.
         let refused = format!("{:#}", ran.unwrap_err());
         let said = "the cells `plans/only` and `plans/ONLY` have one run folder, ";
         assert!(refused.starts_with(said), "{refused}");
         assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
     } else {
-        // Two folders: each cell runs in its own, and the earlier run's
-        // file made way for this run's.
         let out = whole(&out).unwrap();
         let dirs: Vec<PathBuf> = ran.unwrap().into_iter().map(|ran| ran.dir).collect();
         assert_eq!(dirs, [out.join("plans/only"), out.join("plans/ONLY")]);
@@ -273,10 +229,9 @@ async fn a_run_folder_through_a_link_that_leads_to_nothing_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let cells = cells_under(root.path());
     let only = cell::load(&cells, &cells.join("plans/only")).unwrap();
-    // A link that leads to nothing, and beside it a folder with what an
-    // earlier run saw. The system reads no path through such a link. With
-    // the link folded away by the `..` behind it, the path would name the
-    // folder beside it, and a run would write over that folder's files.
+    // The system reads no path through a link that leads to nothing; with the link folded away by
+    // the `..` behind it, the path would name the folder beside it and a run would write over its
+    // files.
     let kept = root.path().join("results/plans/only").join(SEEN_FILE);
     fs::create_dir_all(root.path().join("results/plans/only")).unwrap();
     fs::write(&kept, "kept").unwrap();
@@ -289,13 +244,9 @@ async fn a_run_folder_through_a_link_that_leads_to_nothing_is_refused() {
         let refused = format!("{:#}", refused.unwrap_err());
         assert!(refused.ends_with("leads to nothing"), "{refused}");
     }
-    // No run was made: the file reads as it did, and nothing stands behind
-    // the link.
     assert_eq!(fs::read_to_string(&kept).unwrap(), "kept");
     assert!(!root.path().join("nowhere").exists());
 
-    // A link that leads to a folder is followed as the system follows it:
-    // a `..` behind it is the parent of that folder, not of the link.
     fs::create_dir_all(root.path().join("deep/real")).unwrap();
     symlink(root.path().join("deep/real"), root.path().join("linked")).unwrap();
     let deep = whole(&root.path().join("deep")).unwrap();
@@ -311,18 +262,10 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     let cells = cells_under(root.path());
     let own = cells.join("plans/only");
     let only = cell::load(&cells, &own).unwrap();
-    // A run folder that is apart from the cells folder, and in which the
-    // cell's group is a link into the cells: the cell's run folder would be
-    // the cell's own folder.
     let out = root.path().join("out");
     fs::create_dir_all(&out).unwrap();
     symlink(cells.join("plans"), out.join("plans")).unwrap();
     apart(&out, &cells).unwrap();
-    // The run folder is read as the folder its path will name: by its own
-    // path, and by one through a folder that does not stand yet, which a
-    // run would make on its way.
-    // A cell is named ahead of it whose own run folder would stand: no
-    // folder is made for that cell either, since the run is refused.
     let beside = Loaded {
         name: "beside/only".to_string(),
         ..only.clone()
@@ -339,23 +282,17 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
     }
     assert!(!root.path().join("not-there").exists());
     assert!(!root.path().join("out/beside").exists());
-    // No cell ran: its spec is whole, and no log stands beside it.
     assert_eq!(
         fs::read_to_string(own.join(SPEC_FILE)).unwrap(),
         "apiVersion: smg.policy/v1\n"
     );
     assert!(!own.join("worker-only.log").exists());
 
-    // A run folder that is a link itself is the folder it leads to, and a
-    // cell's run folder stands in it, whether it stands yet or not.
     let (real, linked) = (root.path().join("real"), root.path().join("linked"));
     fs::create_dir_all(real.join("others")).unwrap();
     symlink(&real, &linked).unwrap();
     inside("plans/only", &linked).unwrap();
     inside("plans/only", &root.path().join("new")).unwrap();
-    // A link there on the cell's path is refused, whether it leads to
-    // another folder of the run folder or to none yet: the cell would write
-    // over the files of the cell whose own folder that is, or will be.
     for to in ["others", "not-yet"] {
         symlink(real.join(to), real.join("plans")).unwrap();
         let refusal = format!("{:#}", inside("plans/only", &linked).unwrap_err());
@@ -365,8 +302,6 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
         );
         fs::remove_file(real.join("plans")).unwrap();
     }
-    // So is a name that is no path of plain names: joined to the run
-    // folder, it names a folder elsewhere.
     for name in ["", "/tmp/elsewhere", "../beside", "plans/../.."] {
         let refusal = format!("{:#}", inside(name, &linked).unwrap_err());
         assert!(
@@ -380,20 +315,10 @@ async fn a_cell_whose_run_folder_leads_out_of_the_run_folder_does_not_run() {
 async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
     use std::os::unix::fs::symlink;
 
-    // What stands at `from` is moved to `to`, and `from` is a link to it.
     let linked = |from: &Path, to: &Path| {
         fs::rename(from, to).unwrap();
         symlink(to, from).unwrap();
     };
-    // The links that a run would remove a cell's file by, or the link that
-    // leads to it. The cell's folder is its own run folder. The spec alone
-    // is the copy in that folder. Both: the folder is the run folder, and
-    // the spec there is a link to a file elsewhere. A chain: the spec leads
-    // to a link of the run folder, which leads elsewhere. The cell file is
-    // a file of the run folder. Another cell's spec is the copy in this
-    // cell's run folder. The last two are none of them: a spec that is a
-    // link to a file elsewhere, and cells that are named by a path through
-    // the run folder and back out of it.
     for links in [
         "folder",
         "spec",
@@ -432,9 +357,6 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
             "none" => linked(&spec, &shared),
             _ => {}
         }
-        // The run is handed its folder by another name than the links spell:
-        // a link to it, behind a folder that does not stand yet. The folder
-        // is known by what it is, and is read as the path will name it.
         let cells = match links {
             "spelled" => out.join("../cells"),
             _ => cells,
@@ -449,8 +371,6 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
             outside(&loaded, &whole(&out).unwrap()).unwrap();
             continue;
         }
-        // The run names the one cell: the cell beside it, whose spec that
-        // cell's run would write over, is read though no name names it.
         let names = ["plans/only".to_string()];
         let refused = run(loaded.clone(), &names, stand_ins(out)).await;
         let refused = format!("{:#}", refused.unwrap_err());
@@ -458,7 +378,6 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
             refused.contains("leads into the run folder"),
             "{links}: {refused}"
         );
-        // No cell ran: no program left a log, and every spec reads as it did.
         assert!(!kept.join("worker-only.log").exists(), "{links}");
         for cell in &loaded {
             let text = fs::read_to_string(cell.spec()).unwrap();
@@ -467,10 +386,8 @@ async fn a_run_is_refused_where_a_cells_file_leads_into_the_run_folder() {
     }
 }
 
-/// A cell's run folder may stand inside another cell's, as `A/leaf` and
-/// `a` do on a file system that folds case. Each is taken as the harness's
-/// own from the shallower down, whatever order the cells come in: the
-/// shallower folder, taken first, is empty yet.
+/// Nested run folders are taken as the harness's own from the shallower down, whatever order the
+/// cells come in: the shallower folder, taken first, is empty yet.
 #[tokio::test]
 async fn a_cells_run_folder_inside_another_cells_is_taken_after_that_one() {
     let root = tempfile::tempdir().unwrap();
@@ -489,8 +406,6 @@ async fn a_cells_run_folder_inside_another_cells_is_taken_after_that_one() {
     assert_eq!(dirs, [out.join("plans/only/leaf"), out.join("plans/only")]);
 }
 
-/// What a run saw is written into a file of its own: a link that stands
-/// where the file goes takes no write, and the file takes its place.
 #[test]
 fn what_a_run_saw_is_written_through_no_link() {
     use std::os::unix::fs::symlink;
@@ -507,7 +422,6 @@ fn what_a_run_saw_is_written_through_no_link() {
     }
 }
 
-/// What a run saw is written open to its owner alone, whatever the umask.
 #[test]
 fn what_a_run_saw_is_open_to_its_owner_alone() {
     use std::os::unix::fs::PermissionsExt;
@@ -521,7 +435,6 @@ fn what_a_run_saw_is_open_to_its_owner_alone() {
     assert_eq!(mode & 0o077, 0);
 }
 
-/// Any number of jobs runs: more than there are cells runs them all at once.
 #[tokio::test]
 async fn a_run_of_more_jobs_than_a_semaphore_holds_runs() {
     let root = tempfile::tempdir().unwrap();
@@ -533,8 +446,6 @@ async fn a_run_of_more_jobs_than_a_semaphore_holds_runs() {
     assert_eq!(outcomes.len(), 1);
 }
 
-/// A cell's run reads no file of the cell: a spec that is a link to the
-/// `seen.json` an earlier run left, which the run removes, is copied whole.
 #[tokio::test]
 async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
     use std::os::unix::fs::symlink;
@@ -565,8 +476,6 @@ async fn a_spec_that_leads_to_what_an_earlier_run_saw_is_copied_whole() {
     assert!(!dir.join(SEEN_FILE).exists());
 }
 
-/// A run folder the harness made goes once every cell passed. It stays, and
-/// the last line names it, once a cell failed. A folder the user named stays.
 #[test]
 fn a_made_run_folder_goes_when_every_cell_passed_and_a_named_one_stays() {
     use std::os::unix::fs::symlink;
@@ -658,12 +567,10 @@ async fn when_a_script_fails_open_requests_are_drained_and_seen_is_still_written
     let dir = root.path().join("cell");
     bed::own_run_folder(&dir).unwrap();
 
-    // First request (closed) gets 200; second request (open) blocks until client disconnects.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let gateway_url = format!("http://{}", listener.local_addr().unwrap());
     let (closed_tx, closed_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        // Request 1: closed send `first`.
         let (mut stream, _) = listener.accept().unwrap();
         let mut buf = [0_u8; 4096];
         let _ = stream.read(&mut buf);
@@ -676,7 +583,6 @@ async fn when_a_script_fails_open_requests_are_drained_and_seen_is_still_written
         let _ = stream.write_all(reply.as_bytes());
         drop(stream);
 
-        // Request 2: open send `held`; wait until the harness aborts and closes the socket.
         let (mut open_stream, _) = listener.accept().unwrap();
         let _ = open_stream.read(&mut buf);
         loop {
@@ -746,12 +652,10 @@ expect:
         .unwrap_err();
     assert!(format!("{failed:#}").contains("step 3"), "{failed:#}");
 
-    // The open request was drained and closed before `run_on_bed` returned.
     closed_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("open request connection closed when script failed");
 
-    // `seen.json` was still written with step 1's answer and per-id receipts.
     let seen_text = fs::read_to_string(dir.join(SEEN_FILE)).expect("seen.json written on failure");
     let seen: Value = serde_json::from_str(&seen_text).unwrap();
     assert_eq!(seen["answers"]["first"][0]["status"], 200);
@@ -1287,7 +1191,6 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
         }
     };
 
-    // Neighbor routes to `a`, violating `worker: { b: 1 }`: required failure -> empty findings.
     let fail_dir = root.path().join("out-fail");
     let res = run_with_routed("a", fail_dir.clone()).await.unwrap();
     assert!(res.is_empty(), "{res:?}");
@@ -1299,7 +1202,6 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
         "{recorded:?}"
     );
 
-    // Neighbor routes to `b`, satisfying every expectation: caught -> finding naming `pass_dir`.
     let pass_dir = root.path().join("out-pass");
     let findings = run_with_routed("b", pass_dir.clone()).await.unwrap();
     assert_eq!(findings.len(), 1, "{findings:?}");
@@ -1313,7 +1215,6 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
     assert!(pass_dir.join(SEEN_FILE).is_file());
     assert!(pass_dir.join(FINDINGS_FILE).is_file());
 
-    // Script/harness error does not count as an expected failure: returns Err, writes no seen.json.
     let err_dir = root.path().join("out-err");
     bed::own_run_folder(&err_dir).unwrap();
     let mut broken_bed = bed_of(&[
@@ -1356,7 +1257,6 @@ expect: [{ answers: { of: probe, status: 200, worker: { b: 1 } } }]
     let neighbor = neighbor_cell(&loaded, "other.yaml").unwrap();
     let client = http::client().unwrap();
 
-    // Disconnected probe (no answer) must return Err, not count as expected failure.
     let no_ans_dir = root.path().join("out-no-ans");
     bed::own_run_folder(&no_ans_dir).unwrap();
     let admin_a = idle_admin("a", 0);
@@ -1478,4 +1378,556 @@ expect: [{ answers: { of: one, status: 200 } }]
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec![".gateway-e2e-run"]);
+}
+
+#[tokio::test]
+async fn a_restarted_gateway_preserves_prior_local_decision_evidence() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::bed::tests::{
+        bed_of, gateway_of, idle_admin, metrics_of, with_admin, with_controller,
+        with_standing_gateway, writing,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 0);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let gw_http = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
+    });
+    let restarted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&restarted);
+    let gw_metrics = writing(move |_| {
+        let body = if flag.load(Ordering::SeqCst) {
+            "smg_policy_spec_generation 1\nsmg_http_responses_total{path=\"/v1/chat/completions\",status_code=\"200\"} 0\n"
+        } else {
+            "smg_policy_spec_generation 1\nsmg_policy_placed_without_controller_total{reason=\"late\"} 1\n"
+        };
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let ctl_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    *gateway_of(&mut bed) = gw_http;
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        &format!("{ctl_metrics}/metrics"),
+    );
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let loaded = Loaded {
+        name: "controller/local-fallback-before-restart".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Local fallback before gateway restart is still caught.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - kill: gateway\n\
+               - restart: gateway\n\
+               - send: { as: after }\n\
+             expect:\n\
+               - answers: { of: after, status: 200 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let client = http::client().unwrap();
+    let kill_only = cell::Cell {
+        script: loaded.cell.script[0..1].to_vec(),
+        ..loaded.cell.clone()
+    };
+    let (mut seen, ran) = script::run_to_end(&kill_only, &mut bed, &client).await;
+    ran.unwrap();
+    restarted.store(true, Ordering::SeqCst);
+    let clean_page = vec![];
+    let (_, trace_findings) = trace::check_with_stopped(
+        &loaded,
+        &seen.receipts,
+        &seen.stopped_gateways,
+        &bed,
+        &client,
+        &[("gateway", &clean_page)],
+        &seen.mark_metrics,
+    )
+    .await;
+    seen.trace = None;
+    assert!(
+        trace_findings
+            .iter()
+            .any(|f| f.contains("decision origin: the gateway placed 1 request(s)")),
+        "expected prior local fallback finding, got: {trace_findings:?}"
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn a_restarted_gateway_preserves_prior_explain_records() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use crate::bed::tests::{
+        bed_of, gateway_of, idle_admin, metrics_of, with_admin, with_controller,
+        with_standing_gateway, writing,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let admin = idle_admin("http:7001", 0);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    let restarted = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&restarted);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let gw_addr = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let first = req.lines().next().unwrap_or_default();
+            let reply = if first.starts_with("GET /policy/explain/") && !flag.load(Ordering::SeqCst)
+            {
+                let body = r#"{"outcome":"pick"}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else if first.starts_with("GET /policy/explain/") {
+                let body = r#"{"error":"missing","code":"DECISION_NOT_KEPT"}"#;
+                format!(
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}".to_string()
+            };
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    let gw_metrics = writing(|_| {
+        let body = "smg_policy_spec_generation 1\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let ctl_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    *gateway_of(&mut bed) = gw_addr;
+    *metrics_of(&mut bed) = format!("{gw_metrics}/metrics");
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        &format!("{ctl_metrics}/metrics"),
+    );
+    bed.explain_sample = true;
+    with_standing_gateway(&mut bed, root.path()).await;
+
+    let loaded = Loaded {
+        name: "controller/local-explain-before-restart".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Explain records before gateway restart are preserved.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - send: { as: before }\n\
+               - kill: gateway\n\
+               - restart: gateway\n\
+             expect:\n\
+               - answers: { of: before, status: 200 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\nexplain: { sample: 1 }\n".to_vec(),
+        specs: Default::default(),
+    };
+    let client = http::client().unwrap();
+    let before_and_kill = cell::Cell {
+        script: loaded.cell.script[0..2].to_vec(),
+        ..loaded.cell.clone()
+    };
+    let (seen, ran) = script::run_to_end(&before_and_kill, &mut bed, &client).await;
+    ran.unwrap();
+    restarted.store(true, Ordering::SeqCst);
+    let (_, trace_findings) = trace::check_with_stopped(
+        &loaded,
+        &seen.receipts,
+        &seen.stopped_gateways,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+        &seen.mark_metrics,
+    )
+    .await;
+    assert!(
+        trace_findings
+            .iter()
+            .any(|f| f.contains("explain ring holds 1 local decision(s)")),
+        "expected prior explain finding, got: {trace_findings:?}"
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn final_process_metric_expectation_does_not_hide_pre_restart_local_decisions() {
+    use crate::{bed::tests::bed_of, metrics::Sample, script::StoppedGateway, trace::Explained};
+
+    let root = tempfile::tempdir().unwrap();
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let loaded = Loaded {
+        name: "controller/pre-restart-hidden".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Final expectation does not exempt stopped process local placements.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - kill: gateway\n\
+               - restart: gateway\n\
+               - send: { as: after }\n\
+             expect:\n\
+               - answers: { of: after, status: 200 }\n\
+               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, is: 1 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let sample_late = |v: f64| Sample {
+        name: "smg_policy_placed_without_controller_total".to_string(),
+        labels: [("reason".to_string(), "late".to_string())].into(),
+        value: v,
+    };
+    let stopped = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 0,
+        sent_end: 0,
+        scraped_at: Duration::ZERO,
+        page: vec![sample_late(2.0)],
+        explained: Explained {
+            locally: std::collections::BTreeSet::from(["req-before".to_string()]),
+            ambiguous: std::collections::BTreeSet::new(),
+        },
+        ..StoppedGateway::default()
+    }];
+    let final_page = vec![sample_late(1.0)];
+    let client = http::client().unwrap();
+    let (_, findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped,
+        &bed,
+        &client,
+        &[("gateway", &final_page)],
+        &Default::default(),
+    )
+    .await;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("placed 2 request(s) without its controller")),
+        "expected pre-restart late count finding, got: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("explain ring holds 1 local decision(s)")),
+        "expected pre-restart explain finding, got: {findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn stopped_gateway_rate_limit_uses_its_own_lifetime_duration() {
+    use crate::{
+        bed::tests::{
+            bed_of, idle_admin, setup_gateway_restart_bed, with_admin, with_controller,
+            with_standing_gateway, writing,
+        },
+        invariants::rate_limit,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let worker_url = "http://127.0.0.1:7001";
+    let admin = idle_admin("http:7001", 0);
+    let ok_workers =
+        serde_json::json!({ "workers": [{ "url": worker_url, "is_healthy": true }] }).to_string();
+    let gw_http = writing(move |_| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{ok_workers}",
+            ok_workers.len()
+        )
+    });
+    let gw_metrics = writing(|_| {
+        let body =
+            "smg_policy_spec_generation 1\nsmg_http_rate_limit_total{result=\"allowed\"} 2\n";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    });
+    let ctl_metrics = writing(|_| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+    });
+    let metrics_port: u16 = gw_metrics.rsplit(':').next().unwrap().parse().unwrap();
+
+    let cell = cell::parse(
+        "shows: Stopped gateway uses its own elapsed time for refill.\n\
+         controller: { replicas: [lead] }\n\
+         gateway: { args: [--max-concurrent-requests, \"1\", --rate-limit-tokens-per-second, \"1\"] }\n\
+         workers: [{ name: a }]\n\
+         script:\n\
+           - kill: gateway\n\
+           - restart: gateway\n\
+           - wait: { ms: 1500 }\n\
+         expect:\n\
+           - received: { a: 0 }\n",
+    )
+    .unwrap();
+    let mut bed = bed_of(&[("a", worker_url)]);
+    with_admin(&mut bed, "a", &admin, "http:7001");
+    with_controller(
+        &mut bed,
+        "lead",
+        "127.0.0.1:7200",
+        &format!("{ctl_metrics}/metrics"),
+    );
+    with_standing_gateway(&mut bed, root.path()).await;
+    setup_gateway_restart_bed(
+        &mut bed,
+        root.path(),
+        cell.clone(),
+        &gw_http,
+        &gw_http,
+        metrics_port,
+    );
+
+    let client = http::client().unwrap();
+    let (seen, ran) = script::run_to_end(&cell, &mut bed, &client).await;
+    ran.unwrap();
+    let spec = serde_json::json!({
+        "profiles": { "default": { "pick": "round-robin" } },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default" }]
+    });
+    let fill = |text: &str, _: u32| text.to_string();
+    let findings = rate_limit::check(
+        &cell,
+        &spec,
+        &seen,
+        &[("gateway", &[])],
+        seen.duration,
+        Some(("lead", &[])),
+        &fill,
+    );
+    assert!(
+        findings.iter().any(|f| f.contains("allowed 2")),
+        "expected stopped-process lifetime cap violation, got: {findings:?}"
+    );
+    bed.stop().await;
+}
+
+#[tokio::test]
+async fn marked_pre_restart_expectation_exempts_only_its_stopped_process() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::{bed::tests::bed_of, metrics::Sample, script::StoppedGateway, trace::Explained};
+
+    let root = tempfile::tempdir().unwrap();
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let loaded = Loaded {
+        name: "controller/marked-pre-restart-fallback".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: Marked pre-restart fallback is exempted on that stopped process only.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - pause: lead\n\
+               - send: { as: early }\n\
+               - resume: lead\n\
+               - mark: before\n\
+               - restart: gateway\n\
+               - send: { as: after }\n\
+             expect:\n\
+               - answers: { of: early, status: 200 }\n\
+               - answers: { of: after, status: 200 }\n\
+               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, until: before, is: 1 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let late = |v: f64| Sample {
+        name: "smg_policy_placed_without_controller_total".to_string(),
+        labels: [("reason".to_string(), "late".to_string())].into(),
+        value: v,
+    };
+    let marks = BTreeMap::from([(
+        "before".to_string(),
+        BTreeMap::from([("gateway".to_string(), vec![late(1.0)])]),
+    )]);
+    let stopped_exact = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 4,
+        page: vec![late(1.0)],
+        explained: Explained {
+            locally: BTreeSet::from(["req-early".to_string()]),
+            ambiguous: BTreeSet::new(),
+        },
+        local_hits: vec![("req-early".to_string(), "early".to_string())],
+        ..StoppedGateway::default()
+    }];
+    let client = http::client().unwrap();
+    let (_, ok_findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped_exact,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+        &marks,
+    )
+    .await;
+    assert!(
+        ok_findings.is_empty(),
+        "declared until: before fallback on stopped process must pass: {ok_findings:?}"
+    );
+
+    // An extra undeclared fallback between `before` and `restart` must still fail.
+    let stopped_extra = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 4,
+        page: vec![late(2.0)],
+        explained: Explained {
+            locally: BTreeSet::from(["req-after-mark".to_string()]),
+            ambiguous: BTreeSet::new(),
+        },
+        ..StoppedGateway::default()
+    }];
+    let (_, extra_findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped_extra,
+        &bed,
+        &client,
+        &[("gateway", &[])],
+        &marks,
+    )
+    .await;
+    assert!(
+        extra_findings
+            .iter()
+            .any(|f| f.contains("placed 1 request(s) without its controller")),
+        "undeclared post-mark pre-restart fallback must fail: {extra_findings:?}"
+    );
+
+    // A fallback on the surviving process after restart must NOT be exempted by `until: before`.
+    let survivor_late = vec![late(1.0)];
+    let (_, survivor_findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped_exact,
+        &bed,
+        &client,
+        &[("gateway", &survivor_late)],
+        &marks,
+    )
+    .await;
+    assert!(
+        survivor_findings
+            .iter()
+            .any(|f| f.contains("placed 1 request(s) without its controller")),
+        "post-restart fallback must not be exempted by pre-restart `until: before`: {survivor_findings:?}"
+    );
+}
+
+#[tokio::test]
+async fn post_restart_until_mark_does_not_exempt_stopped_process() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::{bed::tests::bed_of, metrics::Sample, script::StoppedGateway, trace::Explained};
+
+    let root = tempfile::tempdir().unwrap();
+    let bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    let loaded = Loaded {
+        name: "controller/post-restart-mark-isolation".to_string(),
+        dir: root.path().to_path_buf(),
+        cell: cell::parse(
+            "shows: A post-restart `until` mark must not exempt a stopped process's fallback or explain hit.\n\
+             controller: { replicas: [lead] }\n\
+             workers: [{ name: a }]\n\
+             script:\n\
+               - pause: lead\n\
+               - send: { as: early }\n\
+               - resume: lead\n\
+               - restart: gateway\n\
+               - pause: lead\n\
+               - send: { as: later, count: 2 }\n\
+               - resume: lead\n\
+               - mark: m\n\
+             expect:\n\
+               - answers: { of: early, status: 200 }\n\
+               - answers: { of: later, status: 200 }\n\
+               - metric: { name: smg_policy_placed_without_controller_total, labels: { reason: late }, until: m, is: 2 }\n",
+        )
+        .unwrap(),
+        spec_text: b"apiVersion: smg.policy/v1\n".to_vec(),
+        specs: Default::default(),
+    };
+    let late = |v: f64| Sample {
+        name: "smg_policy_placed_without_controller_total".to_string(),
+        labels: [("reason".to_string(), "late".to_string())].into(),
+        value: v,
+    };
+    let marks = BTreeMap::from([(
+        "m".to_string(),
+        BTreeMap::from([("gateway".to_string(), vec![late(2.0)])]),
+    )]);
+    let stopped = vec![StoppedGateway {
+        name: "gateway".to_string(),
+        step: 3,
+        page: vec![late(1.0)],
+        explained: Explained {
+            locally: BTreeSet::from(["req-early".to_string()]),
+            ambiguous: BTreeSet::new(),
+        },
+        local_hits: vec![("req-early".to_string(), "early".to_string())],
+        ..StoppedGateway::default()
+    }];
+    let final_page = vec![late(2.0)];
+    let client = http::client().unwrap();
+    let (_, findings) = trace::check_with_stopped(
+        &loaded,
+        &Default::default(),
+        &stopped,
+        &bed,
+        &client,
+        &[("gateway", &final_page)],
+        &marks,
+    )
+    .await;
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("placed 1 request(s) without its controller")),
+        "post-restart `until: m` must not exempt stopped process's late placement: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.contains("explain ring holds 1 local decision(s)")),
+        "post-restart `until: m` must not exempt stopped process's explain hit: {findings:?}"
+    );
 }

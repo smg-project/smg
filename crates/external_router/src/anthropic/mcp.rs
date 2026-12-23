@@ -1,9 +1,3 @@
-//! MCP tool processing layer for Anthropic Messages API
-//!
-//! Provides tool injection, tool execution, and the standard
-//! `process_iteration` interface used by both streaming and
-//! non-streaming processors.
-
 use std::collections::{hash_map::Entry, HashMap};
 
 use openai_protocol::messages::{
@@ -22,13 +16,10 @@ use crate::{
     metrics::{metrics_labels, Metrics},
 };
 
-/// The error of a call the loop did not run because the request's tool-call
-/// allowance was spent before it. The loop goes on: the model reads it as
-/// that call's result and answers again.
+/// The model reads this as that call's result and answers again; the loop goes on.
 const NOT_EXECUTED_AT_TOOL_CALL_LIMIT: &str =
     "Not executed - the tool call limit of this request was reached";
 
-/// What processors extract from an LLM response (streaming or non-streaming).
 pub(crate) struct IterationResult {
     pub content_blocks: Vec<ContentBlock>,
     pub tool_use_blocks: Vec<ToolUseBlock>,
@@ -36,9 +27,6 @@ pub(crate) struct IterationResult {
 }
 
 impl IterationResult {
-    /// Takes the message's content, leaving it empty: the caller owns the blocks from here.
-    /// Still copied: the conversion into the next request's input blocks, and the id, name and
-    /// input of the calls `extract_tool_calls` reads, which the executor copies once more.
     pub(crate) fn take_from(message: &mut Message) -> Self {
         let content_blocks = std::mem::take(&mut message.content);
         let tool_use_blocks = extract_tool_calls(&content_blocks);
@@ -50,21 +38,18 @@ impl IterationResult {
     }
 }
 
-/// Continuation data when the tool loop should proceed.
 pub(crate) struct ToolLoopContinuation {
     pub mcp_calls: Vec<McpToolCall>,
     pub assistant_blocks: Vec<InputContentBlock>,
     pub tool_result_blocks: Vec<InputContentBlock>,
 }
 
-/// Decision from `process_iteration`: stop, continue, or error.
 pub(crate) enum ToolLoopAction {
     Done,
     Continue(ToolLoopContinuation),
     Error(String),
 }
 
-/// Tracked MCP tool call for response reconstruction and SSE emission.
 pub(crate) struct McpToolCall {
     pub original_id: String,
     pub mcp_id: String,
@@ -75,12 +60,8 @@ pub(crate) struct McpToolCall {
     pub is_error: bool,
 }
 
-/// Evaluate one iteration of the MCP tool loop.
-///
-/// Returns `Done` if there are no tool calls or the stop reason is not `ToolUse`.
-/// Returns `Continue` with executed tool results when the loop should proceed.
-/// `calls_run` counts the calls the request ran over its turns: a call past
-/// [`DEFAULT_MAX_ITERATIONS`] is not run and comes back as not executed.
+/// `calls_run` counts calls run over the request's turns; a call past [`DEFAULT_MAX_ITERATIONS`] is
+/// not run and comes back as not executed.
 pub(crate) async fn process_iteration(
     result: &IterationResult,
     session: &McpToolSession<'_>,
@@ -147,10 +128,7 @@ pub(crate) fn extract_tool_calls(content: &[ContentBlock]) -> Vec<ToolUseBlock> 
         .collect()
 }
 
-/// Strip `mcp_servers` from request and inject MCP tools as regular tools.
-///
 /// Does not filter: `McpServerBinding.allowed_tools` is applied at session creation.
-/// Respects `defer_loading` settings from `McpToolset` entries.
 pub(crate) fn inject_mcp_tools_into_request(
     request: &mut CreateMessageRequest,
     session: &McpToolSession<'_>,
@@ -196,14 +174,8 @@ pub(crate) fn inject_mcp_tools_into_request(
     }
 }
 
-/// Rewrites a replayed MCP exchange (`mcp_tool_use` / `mcp_tool_result` blocks a client sends
-/// back) into the plain `tool_use` / `tool_result` pair this loop sent upstream, under the
-/// answer's ids: the upstream runs no MCP and refuses a result inside an assistant turn.
-/// An assistant message is split at its results: the results open a user turn, and a block of
-/// another kind after them opens the next assistant turn (the public API combines consecutive
-/// turns of one role). A call right after a result joins the turn's calls: a non-streamed
-/// answer writes parallel calls as sequential pairs. A request without an MCP block is left
-/// as it came, without an allocation.
+/// Rewrites replayed mcp_tool_use/mcp_tool_result blocks into plain tool_use/tool_result pairs: the
+/// upstream runs no MCP and refuses a result inside an assistant turn.
 fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
     if !messages.iter().any(carries_mcp_block) {
         return;
@@ -232,7 +204,6 @@ fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
     *messages = plain;
 }
 
-/// Whether a block is one of a replayed MCP exchange.
 fn is_mcp_block(block: &InputContentBlock) -> bool {
     matches!(
         block,
@@ -240,7 +211,6 @@ fn is_mcp_block(block: &InputContentBlock) -> bool {
     )
 }
 
-/// Whether a message carries a block of a replayed MCP exchange.
 fn carries_mcp_block(message: &InputMessage) -> bool {
     match &message.content {
         InputContent::Blocks(blocks) => blocks.iter().any(is_mcp_block),
@@ -248,7 +218,6 @@ fn carries_mcp_block(message: &InputMessage) -> bool {
     }
 }
 
-/// The plain block of a replayed MCP block; any other block as it came.
 fn plain_block(block: InputContentBlock) -> InputContentBlock {
     match block {
         InputContentBlock::McpToolUse(mcp) => InputContentBlock::ToolUse(ToolUseBlock {
@@ -267,8 +236,6 @@ fn plain_block(block: InputContentBlock) -> InputContentBlock {
     }
 }
 
-/// One replayed assistant turn, split so that every result sits in a user
-/// turn right after the calls it answers, parallel calls kept in one turn.
 fn split_assistant_turn(blocks: Vec<InputContentBlock>, out: &mut Vec<InputMessage>) {
     let turn = |role: Role, blocks: Vec<InputContentBlock>| InputMessage {
         role,
@@ -299,9 +266,6 @@ fn split_assistant_turn(blocks: Vec<InputContentBlock>, out: &mut Vec<InputMessa
     }
 }
 
-/// Execute MCP tool calls and return `(mcp_calls, assistant_blocks, tool_result_blocks)`.
-/// A call past the request's [`DEFAULT_MAX_ITERATIONS`] runs (`calls_run`
-/// counts them) is answered as not executed, an error result.
 async fn execute_mcp_tool_calls(
     content: &[ContentBlock],
     tool_calls: &[ToolUseBlock],
@@ -385,10 +349,8 @@ async fn execute_mcp_tool_calls(
     Ok((mcp_calls, assistant_content_blocks, tool_result_blocks))
 }
 
-/// Replace tool_use blocks with mcp_tool_use/mcp_tool_result pairs in the response.
-///
-/// Order: prior iteration blocks (ToolUse replaced by its MCP pair), then MCP pairs for calls
-/// not covered by them, then the final message's blocks with covered ToolUse skipped.
+/// Order: prior iteration blocks with ToolUse replaced by its MCP pair, then MCP pairs for
+/// uncovered calls, then the final message's blocks with covered ToolUse skipped.
 pub(crate) fn rebuild_response_with_mcp_blocks(
     mut message: Message,
     mcp_calls: &[McpToolCall],
@@ -433,11 +395,7 @@ pub(crate) fn rebuild_response_with_mcp_blocks(
     message
 }
 
-/// Extract per-server allowed tool names from `McpToolset` entries.
-///
-/// Returns a map of `mcp_server_name` → `Option<Vec<String>>`:
-/// - `None` → all tools allowed for that server
-/// - `Some(names)` → only these tools allowed
+/// `None` means all tools are allowed for that server.
 pub(crate) fn collect_allowed_tools_per_server(
     tools: Option<&Vec<Tool>>,
 ) -> HashMap<String, Option<Vec<String>>> {
@@ -484,17 +442,11 @@ pub(crate) fn collect_allowed_tools_per_server(
     result
 }
 
-/// Per-server defer loading configuration.
 pub(crate) struct DeferConfig {
-    /// Default defer_loading for all tools from this server.
     pub default_defer: bool,
-    /// Per-tool overrides: tool name → defer_loading.
     pub per_tool_overrides: HashMap<String, bool>,
 }
 
-/// Extract per-server defer loading configuration from `McpToolset` entries.
-///
-/// Same `default_config` / per-tool `configs` pattern as `collect_allowed_tools_per_server()`.
 pub(crate) fn collect_defer_loading_per_server(
     tools: Option<&Vec<Tool>>,
 ) -> HashMap<String, DeferConfig> {
@@ -538,7 +490,6 @@ pub(crate) fn collect_defer_loading_per_server(
     result
 }
 
-/// Convert an MCP `ToolEntry` to an Anthropic `CustomTool`.
 fn convert_tool_entry_to_anthropic_tool(entry: &ToolEntry, defer_loading: bool) -> CustomTool {
     let schema_map = (*entry.tool.input_schema).clone();
     let schema_type = schema_map
@@ -584,11 +535,8 @@ fn convert_tool_entry_to_anthropic_tool(entry: &ToolEntry, defer_loading: bool) 
     }
 }
 
-/// The answer's blocks as the assistant turn of the next round's request, each in input form.
-/// A block of a kind this build does not read goes back in the input form the request reads it
-/// into, so a field the crate does not model is dropped; one the request cannot carry is the
-/// error, naming its type, so the loop stops before it runs a tool rather than send the
-/// upstream an incomplete history.
+/// A block the request cannot carry is an error, so the loop stops before running a tool rather
+/// than send the upstream an incomplete history.
 fn build_assistant_content_blocks(
     content: &[ContentBlock],
 ) -> Result<Vec<InputContentBlock>, String> {
@@ -706,7 +654,6 @@ fn push_mcp_blocks(content: &mut Vec<ContentBlock>, call: &McpToolCall) {
     });
 }
 
-/// Extract output content string from a `ToolExecutionOutput` value.
 fn extract_output_from_value(output: &Value) -> String {
     if let Some(text) = output.as_str() {
         text.to_string()

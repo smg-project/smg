@@ -1,0 +1,13 @@
+# Prefill and decode each rotate through their workers in turn under strict pairing.
+apiVersion: smg.policy/v1
+plans:
+  pd-pair: { pairing: strict, decode: with-prefill }
+profiles:
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }

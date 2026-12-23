@@ -1,7 +1,3 @@
-//! The engine may give no answer when a booking ends. Check both the load limit and the
-//! profile's send count after upkeep. Dispatch replaces a booking with a send, while release
-//! before dispatch cancels the booking.
-
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -26,12 +22,10 @@ use crate::{
     },
 };
 
-/// This limit counts only local sends and includes workers without reports.
 fn sends() -> Value {
     json!({ "single": [{ "limit": 8, "metrics": [{ "name": "sent.requests" }] }] })
 }
 
-/// The `least_load` profile counts dispatches it hears about.
 fn admitted_at(share: f64, mode: AdmissionMode) -> PolicySpec {
     let mut document = admitting(stock("least_load"), 1, sends());
     for admission in document.admissions.values_mut() {
@@ -64,7 +58,6 @@ fn keeping(share: f64, mode: AdmissionMode) -> Hosted {
     hosting(&admitted_at(share, mode), mode)
 }
 
-/// Returns load limit use and the profile's send count across the list after upkeep.
 fn told(engine: &InProcess, list: &[Arc<dyn Worker>]) -> (f64, u32) {
     swept(engine);
     let used = load_limits_of(engine)[0].0;
@@ -146,7 +139,6 @@ fn a_dispatch_and_a_release_of_a_booked_request_end_its_part() {
     assert_eq!(told(engine, &list).0, 0.0);
 }
 
-/// Priority zero books nothing at either share. Only the half-share spec keeps bookings here.
 #[test]
 fn a_request_that_booked_no_part_is_told_alike_beside_a_booking_and_beside_none() {
     let read = |share: f64| {
@@ -174,14 +166,16 @@ fn a_request_that_booked_no_part_is_told_alike_beside_a_booking_and_beside_none(
     assert_eq!(used, [0.0, 1.0, 2.0, 1.0, 1.0, 0.0], "the load limit's use");
 }
 
-/// The profile counts the first send for the key. Admission alone counts sends following the pin.
 #[test]
 fn a_send_kept_from_the_profile_that_booked_no_part_is_told_alike_beside_a_booking_and_beside_none()
 {
     let read = |share: f64| {
         let mut document = admitted_at(share, AdmissionMode::CountOnly);
         document.view.headers = vec!["x-talk".to_owned()];
-        let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+        document.view.routing_key = Some(
+            serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"),
+        );
+        let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
         document.set_rule(0, Some(rule.expect("a sessions rule")));
         let (engine, list, members) = hosting(&document, AdmissionMode::CountOnly);
         let talks = [("x-talk", "talk-1")];

@@ -1,20 +1,10 @@
-//! The byte a placement keeps of the words its sides read of a request's
-//! routing key: the kind of source the key came from, per side, and
-//! whether a call stated them or the decision's picker is read for them.
-//! The bits are this module's own; callers name words and sides alone.
-
 use crate::{
-    document::KeySource,
+    document::SessionSource,
     engine::{decision::Decision, SessionVerdict},
 };
 
-/// What a placement states of one side's routing key
-/// ([`Placement::key_read`](super::Placement::key_read)): the kind of source the key came from,
-/// where that side's sessions rule read it as an override of the profile's own picker.
-///
-/// A byte with a name for each word, not an enum, as a pair keeps its decode side's verdict
-/// ([`DecodeVerdict`](crate::engine::DecodeVerdict)): every value of the byte is a word's or reads
-/// as none. It names the kind of source alone, and no header.
+/// The kind of source one side's routing key came from, where that side's sessions rule read it as
+/// an override of the profile's own picker ([`Placement::key_read`](super::Placement::key_read)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyRead(u8);
 
@@ -27,26 +17,18 @@ impl KeyRead {
     pub const REQUEST_ID: Self = Self(2);
 
     #[must_use]
-    pub(crate) const fn of(source: KeySource<'_>) -> Self {
+    pub(crate) const fn of(source: SessionSource) -> Self {
         match source {
-            KeySource::Header(_) => Self::HEADER,
-            KeySource::Rid => Self::REQUEST_ID,
+            SessionSource::Header(_) => Self::HEADER,
+            SessionSource::Rid => Self::REQUEST_ID,
         }
     }
 }
 
-/// A placement's two words on its routing key in one byte, the first side's low
-/// ([`Placement::key_read`](super::Placement::key_read)): what the call that places a pair or an
-/// encode request states where its walk makes the placement's guard
-/// ([`Placement::taken`](super::Placement::taken)). The guard keeps them in the byte it is told
-/// ([`Told`]). A request with no key states nothing, and the guard of a single request is made with
-/// no word either: it is told its key's source alone, and the placement reads its word off that
-/// byte and its decision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct KeyReads(u8);
 
 impl KeyReads {
-    /// Neither side states a word.
     pub(crate) const NONE: Self = Self(0);
 
     #[must_use]
@@ -61,40 +43,18 @@ impl KeyReads {
     }
 }
 
-/// What the call that places a request states of its leased placement in one byte, where its walk
-/// makes the placement's guard ([`Placement::taken`](super::Placement::taken)), and what that guard
-/// keeps.
-///
-/// Two words are the deciding profile's own, kept beside its label
-/// ([`Loaded::told_at`](crate::engine::in_process::Loaded::told_at)): whether the document takes an
-/// end, and whether the profile's picker picks by itself. The call joins its word on the routing
-/// key. For a single request that is the kind of source the key came from
-/// ([`DecisionGuard::tell_key_from`](crate::tracking::DecisionGuard::tell_key_from)), which the
-/// placement reads with its decision's verdict
-/// ([`Placement::key_read`](super::Placement::key_read)). A call that judges its sides, a pair's or
-/// an encode request's, states both sides' words
-/// ([`DecisionGuard::set_key_read`](crate::tracking::DecisionGuard::set_key_read)).
-///
-/// Layout: the sides' words lie as in [`KeyReads`], the first side's low and the decode side's
-/// high; the profile's two words lie between them, and the mark of stated words ([`Self::STATED`])
-/// above.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Told(u8);
 
 impl Told {
     /// Both sides' words on the key ([`KeyReads`]'s own bits).
     const SIDES: u8 = 0x33;
-    /// The document takes an end.
     const ENDS: u8 = 0x04;
-    /// The profile's picker picks by itself: a sessions rule that read a
-    /// key stood over it as an override.
     const PICKS: u8 = 0x08;
     /// The sides' words are a call's own judgement ([`Self::stating`]). Unset, the first side's
     /// bits are the kind of source a single request's key came from ([`Self::keyed`]).
     const STATED: u8 = 0x40;
 
-    /// The word of a profile: whether the document takes an end (`ends`), and whether its picker
-    /// picks by itself or leaves the placement to its sessions rule (`picks`).
     #[must_use]
     pub(crate) const fn of(ends: bool, picks: bool) -> Self {
         let ends = if ends { Self::ENDS } else { 0 };
@@ -102,24 +62,19 @@ impl Told {
         Self(ends | picks)
     }
 
-    /// The word with the kind of source a single request's key came
-    /// `from`, in the first side's bits.
     #[inline]
     #[must_use]
     pub(crate) const fn keyed(self, from: KeyRead) -> Self {
         Self(self.0 | from.0)
     }
 
-    /// The word with both sides' words as a call that judged them states
-    /// them (`read`), in place of any stated before.
     #[inline]
     #[must_use]
     pub(crate) const fn stating(self, read: KeyReads) -> Self {
         Self((self.0 & !Self::SIDES) | read.0 | Self::STATED)
     }
 
-    /// Both sides' words as a call stated them ([`Self::stating`]), and
-    /// none where no call did: a single request's kind is no such word.
+    /// None where no call stated words: a single request's kind is no such word.
     #[inline]
     #[must_use]
     pub(crate) const fn stated(self) -> KeyReads {
@@ -136,15 +91,8 @@ impl Told {
         self.0 & Self::ENDS != 0
     }
 
-    /// What a placement states of its routing key
-    /// ([`Placement::key_read`](super::Placement::key_read)), by the `decision` its guard holds.
-    ///
-    /// The words a call stated stand as they are. A single request states the kind of source its
-    /// call joined, where the decision carries a verdict of the key and the profile's picker picks
-    /// by itself. Nothing replaces the decision of a single request behind its placement, so the
-    /// verdict read here is the one its walk met. A request with no key, or a side that states
-    /// none, is answered by one test of the byte: the decision is read for a single request's kind
-    /// alone.
+    /// Stated words stand as they are; a single request's kind counts only where the decision
+    /// carries a key verdict and the profile's picker picks by itself.
     #[inline]
     #[must_use]
     pub(crate) fn key_read(self, decision: &Decision) -> [KeyRead; 2] {

@@ -1,33 +1,23 @@
-//! The `Generate` RPC: the one request path. Validates, registers the request
-//! (so `Abort` can end it), submits the per-choice engine streams and merges
-//! them into one response stream. The engine keeps its tokenizer on this
-//! wire, so string stops ride the request and the engine matches them
-//! itself; the servicer has no stop matcher of its own.
-
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, sync::Arc};
 
 use engine_zmq_adapter::{to_trtllm_response, TrtllmGenerateStream};
 use smg_grpc_client::{trtllm_proto as trt, vllm_proto as vllm};
+use tokio::time::Instant;
 use tonic::Status;
 
 use super::State;
 use crate::{
     choice::{Plain, Shape},
-    load_tracker::{rank_of, ChoiceLoad, PendingGuard, Submission},
+    load_tracker::{ChoiceLoad, PendingGuard, Submission},
     stream::{Choices, RequestStream},
     BoxStream,
 };
 
-/// Handle one `Generate` request against the connected engine.
-/// `trace_headers` is the caller's W3C trace context (see
-/// [`crate::trace_context::trace_headers`]), carried to the engine beside
-/// each choice's request so the engine's spans join the Router's trace.
 pub(super) async fn generate(
     state: &Arc<State>,
     req: trt::GenerateRequest,
     trace_headers: Option<BTreeMap<String, String>>,
 ) -> Result<BoxStream<trt::GenerateResponse>, Status> {
-    // The request's arrival, the instant its latencies are measured from.
     let arrival = Instant::now();
     let client = state.shared.engine()?;
     if req.request_id.is_empty() {
@@ -47,18 +37,14 @@ pub(super) async fn generate(
         .as_ref()
         .map_or(1, |config| config.num_return_sequences.max(1));
     let subs = client.generate_trtllm_streams(req, trace_headers).await?;
-    // The load tracker's view of the request: in flight on the rank its
-    // first choice went to (the choice that reports the prompt) from here
-    // until the shim's first output (or the stream's end), each choice's
-    // prefill sampled on the servicer's clock from here to its first output
-    // (this wire carries no engine timing).
     let at = Instant::now();
-    let rank = rank_of(
-        subs.iter()
-            .find(|sub| sub.index() == 0)
-            .or_else(|| subs.first())
-            .and_then(TrtllmGenerateStream::engine_index),
-    );
+    let rank = subs
+        .iter()
+        .find(|sub| sub.index() == 0)
+        .or_else(|| subs.first())
+        .map_or(0, |sub| {
+            state.shared.engine.rank_for_engine(sub.engine_id())
+        });
     let probe = state.shared.loads.submit(Submission {
         request_id: &request_id,
         rank,
@@ -77,7 +63,11 @@ pub(super) async fn generate(
     for sub in subs {
         // Each choice's engine request went to its own rank (an unpinned
         // fan-out is placed per choice): its tokens are credited there.
-        let load = ChoiceLoad::new(rank_of(sub.engine_index()), sub.index(), probe);
+        let load = ChoiceLoad::new(
+            state.shared.engine.rank_for_engine(sub.engine_id()),
+            sub.index(),
+            probe,
+        );
         choices.push(Plain::new(
             Arc::clone(state),
             Arc::clone(&request_id),
@@ -92,8 +82,6 @@ pub(super) async fn generate(
     Ok(Box::pin(stream))
 }
 
-/// What this wire makes of a choice's items: the TensorRT-LLM-proto response
-/// under the request's id.
 struct TrtllmShape;
 
 impl Shape for TrtllmShape {

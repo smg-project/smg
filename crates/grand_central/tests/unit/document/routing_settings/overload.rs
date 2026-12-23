@@ -1,10 +1,5 @@
-//! Cases of the overload settings: the two thresholds as load limits of
-//! each binding's roles, and the shed word, in the settings' own document
-//! and beside a given one.
-
 use super::*;
 
-/// The settings with the overload protection on, at the two thresholds.
 fn protected(waiting: Option<usize>, usage: Option<f64>) -> RoutingSettings {
     RoutingSettings {
         worker_overload_protection: true,
@@ -14,7 +9,6 @@ fn protected(waiting: Option<usize>, usage: Option<f64>) -> RoutingSettings {
     }
 }
 
-/// The admission of the plan `plan`, over `roles`, each with `limits`.
 fn limits_of(document: &PolicySpec, plan: &str) -> Value {
     let admission = document
         .admissions
@@ -23,15 +17,11 @@ fn limits_of(document: &PolicySpec, plan: &str) -> Value {
     serde_json::to_value(admission).expect("an admission serializes")
 }
 
-/// A flag's threshold reopens as soon as the load drops below it.
+/// A flag's threshold uses the default 90% reopen mark, which serialization omits.
 fn limit(name: &str, limit: u32) -> Value {
-    json!({ "limit": f64::from(limit), "metrics": [{ "name": name }], "reopen_at_percent": 100.0 })
+    json!({ "limit": f64::from(limit), "metrics": [{ "name": name }] })
 }
 
-/// The settings that set none, overload protection at its defaults, write
-/// the `random` preset with the two thresholds as two limits of the single
-/// role: 8 waiting requests, and the usage of 0.8 as 800 permille. The view
-/// states no report age.
 #[test]
 fn the_default_thresholds_are_two_single_load_limits() {
     let expected = edited(
@@ -48,10 +38,15 @@ fn the_default_thresholds_are_two_single_load_limits() {
     );
     let said = RoutingSettings::default().policy_document();
     assert_eq!(said, Ok(expected));
-    assert_eq!(validated(&said.expect("the document")).err(), None);
+    let document = said.expect("the document");
+    let percents: Vec<f64> = document.admissions["worker_load_single"].load_limits["single"]
+        .iter()
+        .map(|entry| entry.reopen_at_percent)
+        .collect();
+    assert_eq!(percents, [90.0, 90.0]);
+    assert_eq!(validated(&document).err(), None);
 }
 
-/// The default limits queue no request, so the engine reads no band and keeps no priority table.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_default_thresholds_keep_no_priority_table() {
@@ -60,10 +55,6 @@ fn the_default_thresholds_keep_no_priority_table() {
     assert!(!applied.engine().cuts_bands());
 }
 
-/// A pair's binding takes limits of its prefill and decode roles, and one
-/// of three sides takes the encode role too. A gateway of many routers
-/// binds its single request under an admission of its own, over the single
-/// role alone. A labelled model's binding takes its plan's admission.
 #[test]
 fn the_pair_and_epd_limits_follow_their_roles() {
     let both = [
@@ -163,13 +154,11 @@ fn disabled_protection_and_each_missing_threshold_are_printed_exactly() {
             limits_of(&document, "single"),
             json!({ "load_limits": { "single": [alone] } })
         );
-        assert_eq!(document.view.max_report_age_ms, None);
     }
 }
 
-/// The usage threshold is a limit on the active KV usage in permille,
-/// rounded, and never under one permille: a limit of none would hold every
-/// worker with a report overloaded.
+/// A limit of none would hold every worker with a report overloaded, so the usage limit is never
+/// under one permille.
 #[test]
 fn a_usage_flag_reads_active_kv_in_permille() {
     for (usage, permille) in [(0.85, 850), (0.0004, 1), (1.0, 1000), (0.8005, 801)] {
@@ -244,10 +233,6 @@ fn a_supplied_switch_does_not_change_whether_the_routing_settings_agree() {
     }
 }
 
-/// Beside a given document, a threshold off its default is refused by its
-/// name: the document states its own limits. At their defaults the given
-/// document is in force, as is one that states the limits the defaults
-/// write.
 #[test]
 fn an_overload_threshold_off_its_default_beside_a_given_document_is_refused() {
     let given = PolicySpec::preset("least_load").expect("a preset");

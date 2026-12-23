@@ -1,9 +1,5 @@
-//! The other half of the final-artifact contract for jemalloc metrics.
-//!
-//! This integration test is a separate executable that declares no
-//! allocator, so Rust's default serves it while the library's jemalloc is
-//! linked and unused. The gateway finds that out and publishes none of the
-//! unused allocator's statistics.
+//! This test binary declares no allocator, so the library's jemalloc is linked but unused and no
+//! allocator gauges are published.
 
 #![cfg(all(
     feature = "jemalloc-stats",

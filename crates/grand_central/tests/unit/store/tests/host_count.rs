@@ -1,6 +1,3 @@
-//! A move or end frees each booking on the [`HostCount`] handle it used. Replacing the count or
-//! removing a row locally or on a follower moves neither bookings nor their session counts.
-
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
@@ -28,7 +25,6 @@ use crate::{
     },
 };
 
-/// Per-worker lease and session counts that outlive individual handles. `dropped` counts handles.
 #[derive(Default)]
 struct Kept {
     held: AtomicI64,
@@ -82,8 +78,6 @@ impl Drop for Count {
     }
 }
 
-/// Records lookups in order. Each lookup gets a fresh handle to the current count,
-/// or `None` if the host keeps no count for that worker.
 #[derive(Default)]
 struct Host {
     kept: Mutex<HashMap<WorkerId, Arc<Kept>>>,
@@ -91,7 +85,6 @@ struct Host {
 }
 
 impl Host {
-    /// A host that gave `store` its reader: the store's first.
     fn of(store: &MemoryStore) -> Arc<Self> {
         let host = Arc::new(Self::default());
         let reader = Arc::clone(&host);
@@ -105,14 +98,12 @@ impl Host {
         Some(Arc::new(Count(kept)))
     }
 
-    /// Replaces any previous count for `id`, as a new worker object would.
     fn counts(&self, id: WorkerId) -> Arc<Kept> {
         let kept = Arc::new(Kept::default());
         self.kept.lock().insert(id, Arc::clone(&kept));
         kept
     }
 
-    /// The workers the store asked for since the last call, taken.
     fn asked(&self) -> Vec<WorkerId> {
         std::mem::take(&mut *self.asked.lock())
     }
@@ -123,7 +114,6 @@ fn remove(store: &MemoryStore, id: WorkerId) {
     store.remove(id, revision).expect("removed");
 }
 
-/// A store with a host that counts each of its ready workers of `keys`.
 fn counted<const N: usize>(
     keys: [&str; N],
 ) -> (MemoryStore, Arc<Host>, [WorkerId; N], [Arc<Kept>; N]) {
@@ -183,7 +173,6 @@ fn every_door_of_the_leases_steps_a_hosts_count() {
     assert_eq!(held(), [0, 0, 0], "a gone gateway");
 }
 
-/// A chosen decode defers the lookup until an issue or a dispatch that names a target.
 #[test]
 fn a_booking_asks_the_host_once_and_an_end_asks_nothing() {
     let (store, host, [a, b, c], counts) = counted(["http://a:1", "http://b:1", "http://c:1"]);
@@ -234,7 +223,6 @@ fn a_booking_asks_the_host_once_and_an_end_asks_nothing() {
     assert!(counts.iter().all(|kept| kept.held() == 0));
 }
 
-/// Installing a count later does not backfill earlier bookings.
 #[test]
 fn a_lease_filed_where_the_host_keeps_no_count_books_none_and_frees_none() {
     let store = MemoryStore::new();
@@ -281,7 +269,6 @@ fn a_lease_ends_on_the_count_it_booked_whatever_the_host_keeps_by_then() {
     assert_eq!((first.dropped(), second.dropped()), (2, 1));
 }
 
-/// Without a reader, leases still move and end. A later reader counts no earlier bookings.
 #[test]
 fn the_first_reader_a_store_is_given_stays() {
     let store = MemoryStore::new();
@@ -350,7 +337,6 @@ fn a_workers_new_life_books_the_count_its_host_keeps_for_the_new_row() {
     assert_eq!((kept_old.held(), kept_new.held()), (1, 0));
 }
 
-/// A watch preserves bookings. A successful checkpoint restore queues each filed lease's release.
 #[test]
 fn a_snapshot_leaves_a_lease_on_the_count_it_booked() {
     let (store, _, [left, stays], [kept_left, kept_stays]) = counted(["http://a:1", "http://b:1"]);
@@ -533,7 +519,6 @@ fn a_keyed_lease_ends_its_session_on_the_count_it_booked() {
     assert_eq!((first.held(), second.held()), (0, 0));
 }
 
-/// For singles, `issue_keyed` counts a supplied session and `issue_decided` counts only the worker.
 #[test]
 fn a_lease_steps_its_sessions_count_by_its_issue() {
     let (store, _, [worker], [kept]) = counted(["http://a:1"]);
@@ -596,7 +581,6 @@ fn the_doors_of_a_chosen_decode_side_step_its_sessions_count() {
     assert!(counts.iter().all(|kept| kept.held() == 0));
 }
 
-/// One keyed lease per worker exposes stray increments or decrements even when a single moves.
 #[cfg(feature = "controller")]
 #[test]
 fn a_decided_pair_counts_each_sides_key_and_an_unkeyed_single_counts_none() {
@@ -618,7 +602,7 @@ fn a_decided_pair_counts_each_sides_key_and_an_unkeyed_single_counts_none() {
     record.lease.booked = p;
     record.lease.session = KEY;
     decode.session = KEY;
-    let lease = store.issue_decided_pair(record, decode, (false, 0), |_| ());
+    let lease = store.issue_decided_pair(record, decode, (false, 0, 0, false), |_| ());
     let lease = lease.expect(minted).id;
     assert_eq!(read(), [(2, 2), (2, 2), (1, 1)], "a pair's filing");
     assert!(leases.dispatched(gateway, lease, on(Side::Decode, 1), now));
@@ -652,7 +636,6 @@ fn a_decided_pair_counts_each_sides_key_and_an_unkeyed_single_counts_none() {
     assert_eq!(read(), [(1, 1), (1, 1), (1, 1)], "its completion");
 }
 
-/// The gateways that file at once in a case, and the leases each files.
 const WRITERS: u32 = 4;
 const LEASES: u64 = 2_000;
 
@@ -660,7 +643,6 @@ fn session_of(writer: u32) -> Session {
     Session::from_raw(u64::from(writer) + 1)
 }
 
-/// Says a writer ended, however it ended.
 struct Ended<'a>(&'a AtomicU32);
 
 impl Drop for Ended<'_> {
@@ -669,8 +651,6 @@ impl Drop for Ended<'_> {
     }
 }
 
-/// `among` runs once at least 256 leases have been filed or all writers have exited.
-/// Each writer has its own session, so the test can detect losses per writer.
 fn among_filings(store: &MemoryStore, worker: WorkerId, among: impl FnOnce()) {
     let now = Instant::now();
     let (filed, ended) = (AtomicU32::new(0), AtomicU32::new(0));
@@ -698,7 +678,6 @@ fn among_filings(store: &MemoryStore, worker: WorkerId, among: impl FnOnce()) {
     });
 }
 
-/// Together the two counts must cover each live lease and its session exactly once.
 #[test]
 fn a_count_the_host_changes_among_filings_loses_no_step() {
     for _ in 0..8 {

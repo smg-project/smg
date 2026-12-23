@@ -1,15 +1,8 @@
-//! What a host's value of a generation can count on, proved with a value
-//! that counts itself: every publish builds one, a generation has one value,
-//! a value answers the members it was built from, a replaced value falls
-//! once its write let the index go, the model-less generation carries a
-//! value like any other, and a superseded one of those falls at the next
-//! membership change.
-
 use std::{
     any::Any,
     cell::{Cell, RefCell},
     fmt,
-    sync::Weak,
+    sync::{mpsc, Weak},
 };
 
 use async_trait::async_trait;
@@ -27,20 +20,15 @@ use crate::{
     worker::{WorkerStatus, WorkerType},
 };
 
-/// The registry and the model a case watches.
 type Watched = (Weak<WorkerRegistry<Counted>>, &'static str);
 
 thread_local! {
-    /// The values built on this thread, and the values standing.
     static BUILT: Cell<usize> = const { Cell::new(0) };
     static STANDING: Cell<usize> = const { Cell::new(0) };
-    /// What a case watches, and the values that fell while the watched
-    /// model's shard of the index was locked.
     static WATCHED: RefCell<Option<Watched>> = const { RefCell::new(None) };
     static FELL_LOCKED: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A host's value that keeps the members and counts itself.
 #[derive(Debug)]
 struct Counted(Arc<[Arc<dyn Worker>]>);
 
@@ -147,7 +135,6 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
     use crate::test_support::{worker_with_model_aliases, Members};
 
     type Write = fn(&WorkerRegistry<Members>, &WorkerId);
-    // Each write, and whether the fleet shows it before the batch ends.
     let cases: [(&str, Write, bool); 4] = [
         (
             "a worker entering",
@@ -216,8 +203,6 @@ fn inside_a_batch_only_a_replacement_publishes_at_once() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// The fleet's count is the models of the published fleet and of the workers
-/// a batch holds back from it, as is a body edit; the index's count is its keys.
 #[test]
 fn each_model_count_is_the_models_of_the_state_it_counts() {
     use std::thread;
@@ -225,10 +210,7 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
     use crate::test_support::Members;
 
     type Write = fn(&WorkerRegistry<Members>, &[WorkerId]);
-    // (fleet's models, index's models, a held-back body edit)
     type Counts = (usize, usize, bool);
-    // Inside a batch, over workers `a` and `b` of `m` and `c` of `n`. Each
-    // case states its counts inside the batch and after it.
     type Case = (&'static str, Write, [Counts; 2]);
     let cases: [Case; 8] = [
         (
@@ -259,12 +241,11 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
             "another writer emptying a model the batch left",
             |registry, ids| {
                 let a = registry.get(&ids[0]).expect("a");
-                // The other writer's removal, published before the batch's.
                 thread::scope(|threads| {
                     threads.spawn(|| {
                         let update = registry.global_routing_update.lock();
                         registry.workers.remove(&ids[0]);
-                        registry.membership_changed(update, None, false);
+                        registry.membership_changed(update, false);
                     });
                 });
                 registry.remove(&ids[1]).expect("removed");
@@ -350,8 +331,6 @@ fn each_model_count_is_the_models_of_the_state_it_counts() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
-/// A refresh writes a worker's cards under the publication lock, so a fleet
-/// build that holds it reads one list for its count and its value.
 #[test]
 fn a_refresh_writes_the_cards_under_the_publication_lock() {
     use crate::test_support::Members;
@@ -359,8 +338,9 @@ fn a_refresh_writes_the_cards_under_the_publication_lock() {
     let registry = Box::leak(Box::new(WorkerRegistry::<Members>::new()));
     let watched = Arc::new(WritesCards {
         inner: ready_worker("http://a:8000", "m"),
-        registry,
+        registry: Some(registry),
         written_under_lock: parking_lot::Mutex::new(None),
+        on_models: parking_lot::Mutex::new(None),
     });
     let worker = Arc::clone(&watched) as Arc<dyn Worker>;
     registry.register(Arc::clone(&worker)).expect("registered");
@@ -370,8 +350,6 @@ fn a_refresh_writes_the_cards_under_the_publication_lock() {
     assert_eq!(registry.model_count(), 2, "primary `m` and the card `n`");
 }
 
-/// A batch publishing between the two reads leaves its body edit in the
-/// flag or in the fleet read.
 #[test]
 fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
     use std::{sync::mpsc, thread, time::Duration};
@@ -411,12 +389,11 @@ fn a_fleet_read_beside_its_flag_keeps_a_body_edit_published_between_them() {
     assert!(held_back || fleet.members().len() == 2);
 }
 
-/// A worker that records whether its registry's publication lock was held
-/// at its last card write.
 struct WritesCards {
     inner: Arc<dyn Worker>,
-    registry: &'static WorkerRegistry<crate::test_support::Members>,
+    registry: Option<&'static WorkerRegistry<crate::test_support::Members>>,
     written_under_lock: parking_lot::Mutex<Option<bool>>,
+    on_models: parking_lot::Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl fmt::Debug for WritesCards {
@@ -532,6 +509,9 @@ impl Worker for WritesCards {
     }
 
     fn models(&self) -> Vec<ModelCard> {
+        if let Some(tx) = self.on_models.lock().take() {
+            let _ = tx.send(());
+        }
         self.inner.models()
     }
 
@@ -540,7 +520,9 @@ impl Worker for WritesCards {
     }
 
     fn set_models(&self, models: Vec<ModelCard>) {
-        *self.written_under_lock.lock() = Some(self.registry.global_routing_update.is_locked());
+        if let Some(registry) = self.registry {
+            *self.written_under_lock.lock() = Some(registry.global_routing_update.is_locked());
+        }
         self.inner.set_models(models);
     }
 }
@@ -808,6 +790,486 @@ fn a_superseded_model_less_value_falls_at_the_next_membership_change() {
 }
 
 #[test]
+fn alias_self_hosted_promotion_waits_for_batch_publication() {
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let ext: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let ext_id = registry.register(ext).expect("external");
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("m"));
+    assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+
+    let kept_local: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-2:8000")
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let kept_id = registry.batch_membership(3, || {
+        let transient: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-1:8000")
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        );
+        let transient_id = registry.register(transient).expect("transient");
+        let kept_id = registry.register(Arc::clone(&kept_local)).expect("kept");
+        registry.remove(&transient_id).expect("remove transient");
+        assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+        kept_id
+    });
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("m")
+    );
+
+    assert!(registry.refresh_models(&kept_local, vec![ModelCard::new("m")]));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("m")
+    );
+
+    registry.remove(&kept_id).expect("remove kept");
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("m"));
+    assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+
+    registry.remove(&ext_id).expect("remove external");
+    assert_eq!(registry.resolve_model_alias("x"), None);
+}
+
+#[test]
+fn stale_deferred_promotion_does_not_outrank_first_surviving_claimant_in_batch() {
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    registry.batch_membership(6, || {
+        let local_a1: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a1:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        let local_a1_id = registry.register(local_a1).expect("local A1");
+        registry.remove(&ext_a_id).expect("remove ext A");
+        registry.remove(&local_a1_id).expect("remove local A1");
+
+        let local_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let local_a2: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a2:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        registry.register(local_b).expect("local B");
+        registry.register(local_a2).expect("local A2");
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+}
+
+#[test]
+fn cross_model_handoff_in_batch_waits_for_fleet_publication() {
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    let local_b_id = registry.batch_membership(2, || {
+        let local_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let local_b_id = registry.register(local_b).expect("local B");
+        registry.remove(&ext_a_id).expect("remove ext A");
+        assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+        assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+        assert!(registry.fleet_and_held_back_body_edit().1);
+        local_b_id
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+
+    let local_c: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-c:8000")
+            .model(ModelCard::new("C").with_alias("x"))
+            .build(),
+    );
+    let local_d: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-d:8000")
+            .model(ModelCard::new("D").with_alias("x"))
+            .build(),
+    );
+    let local_c_id = registry.register(local_c).expect("local C");
+    registry.register(local_d).expect("local D");
+    registry.batch_membership(2, || {
+        registry.remove(&local_b_id).expect("remove local B");
+        registry.remove(&local_c_id).expect("remove local C");
+        assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("D"));
+        assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+    });
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("D")
+    );
+}
+
+#[test]
+fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
+    use std::{thread, time::Duration};
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    // Keep an unaliased `m` peer registered so post-removal alias lookups
+    // verify alias cleanup rather than `m` leaving `model_index`.
+    let plain_peer: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://plain-m-peer:8000")
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    registry.register(plain_peer).expect("plain peer");
+
+    let url = "http://race-reimport:8000";
+    let initial: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new(url)
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let worker_id = registry.register(initial).expect("initial");
+    let stale_lock = registry
+        .worker_mutation_locks
+        .get(&worker_id)
+        .expect("mutation lock")
+        .clone();
+    registry.remove(&worker_id).expect("remove initial");
+
+    registry
+        .url_to_id
+        .insert(url.to_string(), worker_id.clone());
+    registry
+        .worker_mutation_locks
+        .insert(worker_id.clone(), Arc::clone(&stale_lock));
+    let hold_stale = stale_lock.lock();
+
+    let (models_tx, models_rx) = mpsc::channel();
+    let local_worker: Arc<dyn Worker> = Arc::new(WritesCards {
+        inner: Arc::new(
+            crate::test_support::BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        ),
+        registry: None,
+        written_under_lock: parking_lot::Mutex::new(None),
+        on_models: parking_lot::Mutex::new(Some(models_tx.clone())),
+    });
+    let mesh_worker: Arc<dyn Worker> = Arc::new(WritesCards {
+        inner: Arc::new(
+            crate::test_support::BasicWorkerBuilder::new(url)
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        ),
+        registry: None,
+        written_under_lock: parking_lot::Mutex::new(None),
+        on_models: parking_lot::Mutex::new(Some(models_tx)),
+    });
+
+    let (local_res, mesh_res) = thread::scope(|scope| {
+        let local_handle =
+            scope.spawn(|| registry.register_inner(local_worker, WorkerOrigin::Local, true));
+        while Arc::strong_count(&stale_lock) < 3 {
+            thread::yield_now();
+        }
+        registry.worker_mutation_locks.remove(&worker_id);
+
+        let hold_update = registry.global_routing_update.lock();
+        drop(hold_stale);
+        let mesh_handle =
+            scope.spawn(|| registry.register_inner(mesh_worker, WorkerOrigin::Mesh, true));
+
+        for _ in 0..2 {
+            models_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("both registrants reach the publication lock");
+        }
+        drop(hold_update);
+
+        (
+            local_handle.join().expect("local registrant"),
+            mesh_handle.join().expect("mesh registrant"),
+        )
+    });
+
+    match (&local_res, &mesh_res) {
+        (Some(id), None) => {
+            assert_eq!(id, &worker_id);
+            assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Local));
+        }
+        (None, Some(id)) => {
+            assert_eq!(id, &worker_id);
+            assert_eq!(registry.origin_of(&worker_id), Some(WorkerOrigin::Mesh));
+        }
+        other => panic!("expected exactly one registration to succeed, got {other:?}"),
+    }
+
+    assert!(registry.remove(&worker_id).is_some());
+    assert_eq!(registry.get_by_model("m").len(), 1);
+    assert_eq!(registry.resolve_model_alias("x"), None);
+    assert_eq!(registry.resolve_self_hosted_model_alias("x"), None);
+}
+
+#[test]
+fn competing_registration_during_batch_cannot_steal_deferred_alias() {
+    use std::thread;
+
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    registry.batch_membership(2, || {
+        let local_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        registry.register(local_b).expect("local B");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let local_c: Arc<dyn Worker> = Arc::new(
+                    crate::test_support::BasicWorkerBuilder::new("http://local-c:8000")
+                        .model(ModelCard::new("C").with_alias("x"))
+                        .build(),
+                );
+                registry.register(local_c).expect("local C");
+            });
+        });
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a2.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A2").with_alias("y"))
+            .build(),
+    );
+    let local_b2: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-b2:8000")
+            .model(ModelCard::new("B2").with_alias("y"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A2");
+    registry.register(local_b2).expect("local B2");
+    registry.batch_membership(2, || {
+        registry.remove(&ext_a_id).expect("remove ext A2");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let local_c2: Arc<dyn Worker> = Arc::new(
+                    crate::test_support::BasicWorkerBuilder::new("http://local-c2:8000")
+                        .model(ModelCard::new("C2").with_alias("y"))
+                        .build(),
+                );
+                registry.register(local_c2).expect("local C2");
+            });
+        });
+    });
+
+    assert_eq!(registry.resolve_model_alias("y").as_deref(), Some("B2"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("y").as_deref(),
+        Some("B2")
+    );
+}
+
+#[test]
+fn replacing_pending_claimant_in_batch_preserves_claim_order() {
+    use crate::test_support::Members;
+
+    let registry = WorkerRegistry::<Members>::new();
+    registry.batch_membership(3, || {
+        let local_a: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        let ext_b: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://ext-b.example.com")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("B").with_alias("x"))
+                .build(),
+        );
+        let local_a_id = registry.register(local_a).expect("local A");
+        registry.register(ext_b).expect("ext B");
+
+        let local_a_next: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-a:8000")
+                .model(ModelCard::new("A").with_alias("x"))
+                .build(),
+        );
+        assert!(registry.replace(&local_a_id, local_a_next));
+    });
+
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("A"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("A")
+    );
+}
+
+#[test]
+fn held_aliases_wait_until_after_fleet_swap_during_publish() {
+    use std::{thread, time::Duration};
+
+    thread_local! {
+        static PAUSE_BUILD: RefCell<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>> =
+            const { RefCell::new(None) };
+    }
+
+    #[derive(Debug)]
+    struct PausingMembers(Arc<[Arc<dyn Worker>]>);
+
+    impl Generation for PausingMembers {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            if let Some((reached, resume)) = PAUSE_BUILD.with_borrow_mut(Option::take) {
+                let _ = reached.send(());
+                let _ = resume.recv_timeout(Duration::from_secs(10));
+            }
+            Self(members)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.0
+        }
+    }
+
+    let registry = WorkerRegistry::<PausingMembers>::new();
+    let ext_a: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://ext-a.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("A").with_alias("x"))
+            .build(),
+    );
+    let ext_a_id = registry.register(ext_a).expect("ext A");
+
+    let (reached_tx, reached_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+
+    let registry_ref = &registry;
+    let during_swap = thread::scope(|scope| {
+        let observer = scope.spawn(move || {
+            reached_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("publish_global enters G::of before swapping fleet");
+            let fleet_urls: Vec<String> = registry_ref
+                .global_generation()
+                .members()
+                .iter()
+                .map(|w| w.url().to_owned())
+                .collect();
+            let observed = (
+                fleet_urls,
+                registry_ref.fleet_and_held_back_body_edit().1,
+                registry_ref.resolve_model_alias("x"),
+                registry_ref.resolve_self_hosted_model_alias("x"),
+                registry_ref.resolve_model_alias("y"),
+                registry_ref.resolve_self_hosted_model_alias("y"),
+            );
+            resume_tx.send(()).expect("resume publish_global");
+            observed
+        });
+
+        registry.batch_membership(2, || {
+            let local_b: Arc<dyn Worker> = Arc::new(
+                crate::test_support::BasicWorkerBuilder::new("http://local-b:8000")
+                    .model(ModelCard::new("B").with_alias("x").with_alias("y"))
+                    .build(),
+            );
+            registry.register(local_b).expect("local B");
+            registry.remove(&ext_a_id).expect("remove ext A");
+            // Arm only for the batch-end `publish_global` build, after the
+            // per-model index writes have finished their own `G::of` calls.
+            PAUSE_BUILD.set(Some((reached_tx, resume_rx)));
+        });
+
+        observer.join().expect("observer finished")
+    });
+
+    assert_eq!(during_swap.0, vec!["https://ext-a.example.com"]);
+    assert!(during_swap.1);
+    assert_eq!(during_swap.2.as_deref(), Some("B"));
+    assert_eq!(during_swap.3, None);
+    assert_eq!(during_swap.4, None);
+    assert_eq!(during_swap.5, None);
+
+    let after_fleet = registry.global_generation();
+    let after_urls: Vec<&str> = after_fleet.members().iter().map(|w| w.url()).collect();
+    assert_eq!(after_urls, vec!["http://local-b:8000"]);
+    assert!(!registry.fleet_and_held_back_body_edit().1);
+    assert_eq!(registry.resolve_model_alias("x").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("x").as_deref(),
+        Some("B")
+    );
+    assert_eq!(registry.resolve_model_alias("y").as_deref(), Some("B"));
+    assert_eq!(
+        registry.resolve_self_hosted_model_alias("y").as_deref(),
+        Some("B")
+    );
+}
+
+#[test]
+fn canonical_generation_ignores_model_aliases() {
+    let registry = WorkerRegistry::<Counted>::new();
+    let worker = crate::test_support::BasicWorkerBuilder::new("http://backup:8000")
+        .worker_type(WorkerType::Regular)
+        .model(ModelCard::new("backup").with_alias("prod"))
+        .build();
+    worker.set_status(WorkerStatus::Ready);
+    registry.register(Arc::new(worker)).expect("registered");
+
+    assert!(registry.model_generation("prod").is_some());
+    assert!(registry.canonical_model_generation("prod").is_none());
+    assert!(registry.canonical_generation("prod").members().is_empty());
+    assert!(registry.get_canonical_by_model("prod").is_empty());
+    assert!(!registry.contains_canonical_model("prod"));
+
+    assert!(registry.canonical_model_generation("backup").is_some());
+    assert_eq!(registry.canonical_generation("backup").members().len(), 1);
+    assert_eq!(registry.get_canonical_by_model("backup").len(), 1);
+    assert!(registry.contains_canonical_model("backup"));
+}
+
+#[test]
 fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_of() {
     thread_local! {
         static OF: Cell<usize> = const { Cell::new(0) };
@@ -869,7 +1331,6 @@ fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_o
     assert!(!Arc::ptr_eq(&n1, &n2) && Arc::ptr_eq(&n1.shared, &n2.shared));
     assert!(!Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&g1.shared, &g2.shared));
 
-    // Card refresh must build via `of` so host card projections rebuild.
     let (of_before, again_before) = (OF.get(), AGAIN.get());
     assert!(registry.refresh_models(&first, a_changed_card()));
     assert_eq!(
@@ -883,7 +1344,6 @@ fn publish_again_uses_generation_again_while_membership_and_card_refreshes_use_o
     assert!(!Arc::ptr_eq(&m2.shared, &m3.shared));
     assert!(!Arc::ptr_eq(&g2.shared, &g3.shared));
 
-    // `publish_again` during an unpublished batch uses `again` on models and `of` on changed global.
     registry.batch_membership(2, || {
         registry.remove(&first_id).expect("remove first");
         let (of_before, again_before) = (OF.get(), AGAIN.get());
@@ -952,9 +1412,6 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
     assert!(registry.global_generation().several_models());
     assert_eq!(registry.model_count(), 2);
 
-    // While a card write is pending, publish_again builds the global value via `of` with
-    // model_count() already raised before the snapshot swap, then returns to `again` once
-    // the pending card write has been published.
     #[derive(Debug)]
     struct Shared {
         members: Arc<[Arc<dyn Worker>]>,
@@ -1023,7 +1480,6 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
         );
         assert_eq!(split.model_count(), 2);
 
-        // Pending card write was cleared by the publish above, so a second publish_again uses again.
         split.publish_again();
         let after = split.global_generation();
         assert!(
@@ -1035,4 +1491,792 @@ fn publish_again_during_refresh_models_updates_model_count_before_multi_model_fl
         assert!(refresh.join().expect("refresh ends"));
     });
     assert_eq!(split.model_count(), 2);
+}
+
+#[derive(Debug)]
+struct FleetWithAliases {
+    members: Arc<[Arc<dyn Worker>]>,
+    aliases: Vec<PublishedModelAlias>,
+}
+
+impl Generation for FleetWithAliases {
+    fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+        Self {
+            members,
+            aliases: Vec::new(),
+        }
+    }
+
+    fn of_fleet(
+        members: &Arc<[Arc<dyn Worker>]>,
+        aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+    ) -> Option<Self> {
+        Some(Self {
+            members: Arc::clone(members),
+            aliases: aliases(),
+        })
+    }
+
+    fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+        &self.members
+    }
+}
+
+#[test]
+fn fleet_publication_carries_alias_self_hosted_ownership_and_respects_batches() {
+    let registry = WorkerRegistry::<FleetWithAliases>::new();
+    let anchor_id = registry
+        .register(ready_worker("http://anchor:8000", "other"))
+        .expect("anchor");
+    let ext: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let ext_id = registry.register(ext).expect("external");
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: false,
+        }]
+    );
+
+    let kept_local: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://local-2:8000")
+            .model(ModelCard::new("m").with_alias("x"))
+            .build(),
+    );
+    let builds_before = registry.fleet_builds();
+    let kept_id = registry.batch_membership(3, || {
+        let transient: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-1:8000")
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        );
+        let transient_id = registry.register(transient).expect("transient");
+        let kept_id = registry.register(Arc::clone(&kept_local)).expect("kept");
+        registry.remove(&transient_id).expect("remove transient");
+        assert_eq!(registry.fleet_builds(), builds_before);
+        kept_id
+    });
+    assert_eq!(registry.fleet_builds(), builds_before + 1);
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: true,
+        }]
+    );
+
+    assert!(registry.refresh_models(&kept_local, vec![ModelCard::new("m")]));
+    assert!(registry.global_generation().aliases[0].self_hosted);
+
+    registry.remove(&kept_id).expect("remove kept");
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "x".to_string(),
+            canonical_id: Arc::from("m"),
+            self_hosted: false,
+        }]
+    );
+
+    let builds_before = registry.fleet_builds();
+    let mid_batch_local_id = registry.batch_membership(2, || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-mid:8000")
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        );
+        let id = registry.register(local).expect("mid-batch local");
+        assert_eq!(registry.fleet_builds(), builds_before);
+        assert!(registry.replace(&anchor_id, ready_worker("http://anchor:8000", "other")));
+        assert_eq!(registry.fleet_builds(), builds_before + 1);
+        assert_eq!(
+            registry.global_generation().aliases,
+            vec![PublishedModelAlias {
+                alias: "x".to_string(),
+                canonical_id: Arc::from("m"),
+                self_hosted: true,
+            }]
+        );
+        id
+    });
+    registry
+        .remove(&mid_batch_local_id)
+        .expect("remove mid-batch local");
+    registry.remove(&ext_id).expect("remove external");
+    assert!(registry.global_generation().aliases.is_empty());
+
+    let builds_before = registry.fleet_builds();
+    let vacant_id = registry.batch_membership(2, || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-3:8000")
+                .model(ModelCard::new("n").with_alias("y"))
+                .build(),
+        );
+        let id = registry.register(local).expect("local");
+        assert_eq!(registry.fleet_builds(), builds_before);
+        id
+    });
+    assert_eq!(registry.fleet_builds(), builds_before + 1);
+    assert_eq!(
+        registry.global_generation().aliases,
+        vec![PublishedModelAlias {
+            alias: "y".to_string(),
+            canonical_id: Arc::from("n"),
+            self_hosted: true,
+        }]
+    );
+    registry.remove(&vacant_id).expect("remove local");
+    assert!(registry.global_generation().aliases.is_empty());
+
+    let builds_before = registry.fleet_builds();
+    let mid_batch_vacant_id = registry.batch_membership(2, || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("http://local-4:8000")
+                .model(ModelCard::new("n").with_alias("y"))
+                .build(),
+        );
+        let id = registry.register(local).expect("mid-batch vacant");
+        assert_eq!(registry.fleet_builds(), builds_before);
+        assert!(registry.replace(&anchor_id, ready_worker("http://anchor:8000", "other")));
+        assert_eq!(registry.fleet_builds(), builds_before + 1);
+        assert_eq!(
+            registry.global_generation().aliases,
+            vec![PublishedModelAlias {
+                alias: "y".to_string(),
+                canonical_id: Arc::from("n"),
+                self_hosted: true,
+            }]
+        );
+        id
+    });
+    registry
+        .remove(&mid_batch_vacant_id)
+        .expect("remove mid-batch vacant");
+    assert!(registry.global_generation().aliases.is_empty());
+}
+
+#[test]
+fn publish_again_preserves_fleet_aliases_without_bypassing_again_overrides() {
+    let aliased_worker = || -> Arc<dyn Worker> {
+        Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("m").with_alias("x"))
+                .build(),
+        )
+    };
+    let expected = vec![PublishedModelAlias {
+        alias: "x".to_string(),
+        canonical_id: Arc::from("m"),
+        self_hosted: false,
+    }];
+    let collections = || ACTIVE_ALIASES_CALLS.with(Cell::get);
+
+    let start = collections();
+    let registry = WorkerRegistry::<FleetWithAliases>::new();
+    registry.register(aliased_worker()).expect("external");
+    let before = registry.global_generation();
+    assert_eq!(before.aliases, expected);
+
+    registry.publish_again();
+    let after = registry.global_generation();
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert_eq!(after.aliases, expected);
+    assert_eq!(collections() - start, 2, "one for each fleet build");
+
+    #[derive(Debug)]
+    struct AgainOnly {
+        members: Arc<[Arc<dyn Worker>]>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for AgainOnly {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                shared: Arc::new(()),
+            }
+        }
+
+        fn again(&self) -> Self {
+            Self {
+                members: Arc::clone(&self.members),
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let start = collections();
+    let again_only = WorkerRegistry::<AgainOnly>::new();
+    again_only.register(aliased_worker()).expect("external");
+    let g1 = again_only.global_generation();
+    again_only.publish_again();
+    let g2 = again_only.global_generation();
+    assert!(!Arc::ptr_eq(&g1, &g2) && Arc::ptr_eq(&g1.shared, &g2.shared));
+    assert_eq!(collections() - start, 0, "the host takes no aliases");
+
+    #[derive(Debug)]
+    struct CustomFleetAgain {
+        members: Arc<[Arc<dyn Worker>]>,
+        aliases: Vec<PublishedModelAlias>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for CustomFleetAgain {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                aliases: Vec::new(),
+                shared: Arc::new(()),
+            }
+        }
+
+        fn of_fleet(
+            members: &Arc<[Arc<dyn Worker>]>,
+            aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+        ) -> Option<Self> {
+            Some(Self {
+                members: Arc::clone(members),
+                aliases: aliases(),
+                shared: Arc::new(()),
+            })
+        }
+
+        fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
+            Some(Self {
+                members: Arc::clone(&self.members),
+                aliases: self.aliases.clone(),
+                shared: Arc::clone(&self.shared),
+            })
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let start = collections();
+    let custom = WorkerRegistry::<CustomFleetAgain>::new();
+    custom.register(aliased_worker()).expect("external");
+    let c1 = custom.global_generation();
+    assert_eq!(c1.aliases, expected);
+    custom.publish_again();
+    let c2 = custom.global_generation();
+    assert!(!Arc::ptr_eq(&c1, &c2) && Arc::ptr_eq(&c1.shared, &c2.shared));
+    assert_eq!(c2.aliases, expected);
+    assert_eq!(collections() - start, 1, "one, at registration");
+}
+
+#[test]
+fn external_readiness_generation_tracks_external_readiness_edges_only() {
+    let all_scope = ExternalReadinessScope::new(None, None, false, |_| true, true);
+    let realtime_scope = ExternalReadinessScope::new(
+        Some(WorkerType::Regular),
+        Some(ConnectionMode::Http),
+        true,
+        |_| true,
+        true,
+    );
+    let anthropic_scope = ExternalReadinessScope::new(
+        None,
+        None,
+        false,
+        |p| matches!(p, Some(ProviderType::Anthropic)),
+        false,
+    );
+    let make_external = || -> Arc<dyn Worker> {
+        Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("declared-model"))
+                .health_config(crate::worker::HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let local_id = registry
+        .register(ready_worker("http://127.0.0.1:19101", "local-model"))
+        .expect("register local");
+    let external = make_external();
+    let external_id = registry
+        .register(Arc::clone(&external))
+        .expect("register external");
+
+    let g0 = registry.external_readiness_generation(all_scope);
+    assert_eq!(g0, Some(0));
+
+    registry.transition_status(&local_id, WorkerStatus::NotReady);
+    registry.transition_status(&local_id, WorkerStatus::Ready);
+    assert_eq!(registry.external_readiness_generation(all_scope), g0);
+
+    assert!(registry.refresh_models(&external, vec![ModelCard::new("listed-model")]));
+    assert_eq!(registry.external_readiness_generation(all_scope), g0);
+
+    registry.transition_status(&external_id, WorkerStatus::NotReady);
+    let g1 = registry.external_readiness_generation(all_scope);
+    assert!(g1 > g0);
+    assert_eq!(
+        registry.external_readiness_generation(realtime_scope),
+        Some(0)
+    );
+    assert_eq!(
+        registry.external_readiness_generation(anthropic_scope),
+        Some(0)
+    );
+
+    registry.transition_status(&external_id, WorkerStatus::Failed);
+    assert_eq!(registry.external_readiness_generation(all_scope), g1);
+
+    registry.transition_status(&external_id, WorkerStatus::Ready);
+    let g2 = registry.external_readiness_generation(all_scope);
+    assert!(g2 > g1);
+
+    registry.register_or_replace_starting_anew(make_external(), false);
+    let g3 = registry.external_readiness_generation(all_scope);
+    assert!(g3 > g2);
+    let rev = registry.get(&external_id).expect("present").revision();
+    assert!(registry.replace_claiming_local(&external_id, make_external(), rev));
+    let g4 = registry.external_readiness_generation(all_scope);
+    assert!(g4 > g3);
+
+    registry.remove(&external_id).expect("remove external");
+    assert!(registry.external_readiness_generation(all_scope) > g4);
+}
+
+#[test]
+fn cross_runtime_replacement_demoting_external_worker_bumps_token_before_publish() {
+    use std::time::Duration;
+
+    let ext_scope = ExternalReadinessScope::new(
+        Some(WorkerType::Regular),
+        Some(ConnectionMode::Http),
+        true,
+        |_| true,
+        true,
+    );
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    let old: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(ModelCard::new("declared-model"))
+            .health_config(crate::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry.register(Arc::clone(&old)).expect("register old");
+    let before = registry.global_generation();
+    let g0 = registry.external_readiness_generation(ext_scope);
+    let (reached_rx, resume_tx) = registry.arm_before_model_deindex_pause();
+
+    let reg = Arc::clone(&registry);
+    let handle = std::thread::spawn(move || {
+        let local: Arc<dyn Worker> = Arc::new(
+            crate::test_support::BasicWorkerBuilder::new("https://api.example.com")
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new("local-model"))
+                .build(),
+        );
+        reg.register_or_replace_starting_anew(local, false);
+    });
+
+    reached_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("replacement paused before publish");
+    assert!(Arc::ptr_eq(
+        before.members(),
+        registry.global_generation().members()
+    ));
+    assert!(!old.is_healthy());
+    assert!(registry.external_readiness_generation(ext_scope) > g0);
+
+    resume_tx.send(()).expect("resume replacement");
+    handle.join().expect("replacement thread finished");
+}
+
+#[test]
+fn cross_runtime_replacement_promoting_local_worker_keeps_external_token() {
+    use crate::{test_support::BasicWorkerBuilder, worker::HealthCheckConfig};
+
+    let ext_scope = ExternalReadinessScope::new(
+        Some(WorkerType::Regular),
+        Some(ConnectionMode::Http),
+        true,
+        |_| true,
+        true,
+    );
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(ModelCard::new("declared-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    let id = registry.register(old).expect("register old");
+    registry.transition_status(&id, WorkerStatus::Failed);
+    let g_before = registry
+        .external_readiness_generation(ext_scope)
+        .expect("settled readiness token");
+
+    let local: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("https://api.example.com")
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("local-model"))
+            .health_config(HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build(),
+    );
+    registry.register_or_replace_clearing_drain(local);
+
+    let current = registry.get(&id).expect("replaced worker");
+    assert_eq!(current.metadata().spec.runtime_type, RuntimeType::Sglang);
+    assert!(current.is_healthy());
+    assert_eq!(
+        registry.external_readiness_generation(ext_scope),
+        Some(g_before)
+    );
+}
+
+#[test]
+fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flight() {
+    use std::time::Duration;
+
+    use crate::identity::basic::BasicWorker;
+
+    #[derive(Debug)]
+    struct PausedStatusWorker {
+        inner: BasicWorker,
+        entered: mpsc::Sender<()>,
+        release: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    #[async_trait]
+    impl Worker for PausedStatusWorker {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            let _ = self.entered.send(());
+            if let Some(rx) = self.release.lock().take() {
+                rx.recv_timeout(Duration::from_secs(5))
+                    .expect("release paused status write");
+            }
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, key: &str) -> usize {
+            self.inner.routing_key_inflight(key)
+        }
+        fn increment_routing_key_load(&self, key: &str) {
+            self.inner.increment_routing_key_load(key);
+        }
+        fn decrement_routing_key_load(&self, key: &str) {
+            self.inner.decrement_routing_key_load(key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            self.inner.engine_connection().await
+        }
+    }
+
+    let make = |url: &str| {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let inner = crate::test_support::BasicWorkerBuilder::new(url)
+            .runtime_type(RuntimeType::External)
+            .model(ModelCard::new("m"))
+            .health_config(crate::worker::HealthCheckConfig {
+                disable_health_check: true,
+                ..Default::default()
+            })
+            .build();
+        let worker: Arc<dyn Worker> = Arc::new(PausedStatusWorker {
+            inner,
+            entered: entered_tx,
+            release: parking_lot::Mutex::new(Some(release_rx)),
+        });
+        (worker, entered_rx, release_tx)
+    };
+
+    let scope = ExternalReadinessScope::new(None, None, false, |_| true, true);
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    let (w1, entered1, release1) = make("https://ext-1.example.com");
+    let (w2, entered2, release2) = make("https://ext-2.example.com");
+    let id1 = registry.register(w1).expect("register w1");
+    let id2 = registry.register(w2).expect("register w2");
+    let g0 = registry.external_readiness_generation(scope);
+    assert_eq!(g0, Some(0));
+
+    let t1 = {
+        let registry = Arc::clone(&registry);
+        std::thread::spawn(move || registry.transition_status(&id1, WorkerStatus::NotReady))
+    };
+    let t2 = {
+        let registry = Arc::clone(&registry);
+        std::thread::spawn(move || registry.transition_status(&id2, WorkerStatus::NotReady))
+    };
+
+    entered1
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer 1 entered set_status");
+    entered2
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer 2 entered set_status");
+    assert_eq!(registry.external_readiness_generation(scope), None);
+
+    release1.send(()).expect("release writer 1");
+    t1.join().expect("writer 1 finished");
+    assert_eq!(registry.external_readiness_generation(scope), None);
+
+    release2.send(()).expect("release writer 2");
+    t2.join().expect("writer 2 finished");
+    let g_after = registry.external_readiness_generation(scope);
+    assert!(g_after > g0);
+}
+
+#[test]
+fn of_model_receives_exact_model_index_key() {
+    #[derive(Debug)]
+    struct Keyed {
+        members: Arc<[Arc<dyn Worker>]>,
+        key: Option<String>,
+    }
+
+    impl Generation for Keyed {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self { members, key: None }
+        }
+
+        fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+            Some(Self {
+                members: Arc::clone(members),
+                key: Some(model_id.to_owned()),
+            })
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let registry = WorkerRegistry::<Keyed>::new();
+    let w1: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://w1:8000")
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let w2: Arc<dyn Worker> = Arc::new(
+        crate::test_support::BasicWorkerBuilder::new("http://w2:8000")
+            .model(ModelCard::new("m"))
+            .build(),
+    );
+    let u1: Arc<dyn Worker> =
+        Arc::new(crate::test_support::BasicWorkerBuilder::new("http://u1:8000").build());
+    let id1 = registry.register(Arc::clone(&w1)).expect("w1");
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+    assert_eq!(registry.global_generation().key.as_deref(), None);
+
+    registry.register(Arc::clone(&w2)).expect("w2");
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+
+    registry.register(Arc::clone(&u1)).expect("u1");
+    assert_eq!(
+        registry
+            .model_generation(UNKNOWN_MODEL_ID)
+            .unwrap()
+            .key
+            .as_deref(),
+        Some(UNKNOWN_MODEL_ID)
+    );
+    assert_eq!(registry.global_generation().key.as_deref(), None);
+
+    let m_before = registry.model_generation("m").unwrap();
+    let u_before = registry.model_generation(UNKNOWN_MODEL_ID).unwrap();
+    let g_before = registry.global_generation();
+    registry.publish_again();
+    let m_after = registry.model_generation("m").unwrap();
+    let u_after = registry.model_generation(UNKNOWN_MODEL_ID).unwrap();
+    let g_after = registry.global_generation();
+    assert!(!Arc::ptr_eq(&m_before, &m_after));
+    assert!(!Arc::ptr_eq(&u_before, &u_after));
+    assert!(!Arc::ptr_eq(&g_before, &g_after));
+    assert_eq!(m_after.key.as_deref(), Some("m"));
+    assert_eq!(u_after.key.as_deref(), Some(UNKNOWN_MODEL_ID));
+    assert_eq!(g_after.key.as_deref(), None);
+
+    assert!(registry.refresh_models(&w1, vec![ModelCard::new("m"), ModelCard::new("m2")]));
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+
+    registry.remove(&id1);
+    assert_eq!(
+        registry.model_generation("m").unwrap().key.as_deref(),
+        Some("m")
+    );
+
+    #[derive(Debug)]
+    struct AgainOnlyModel {
+        members: Arc<[Arc<dyn Worker>]>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for AgainOnlyModel {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                shared: Arc::new(()),
+            }
+        }
+
+        fn again(&self) -> Self {
+            Self {
+                members: Arc::clone(&self.members),
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let again_only = WorkerRegistry::<AgainOnlyModel>::new();
+    again_only.register(Arc::clone(&w2)).expect("again_only w2");
+    let a1 = again_only.model_generation("m").unwrap();
+    again_only.publish_again();
+    let a2 = again_only.model_generation("m").unwrap();
+    assert!(!Arc::ptr_eq(&a1, &a2) && Arc::ptr_eq(&a1.shared, &a2.shared));
+
+    #[derive(Debug)]
+    struct CustomModelAgain {
+        members: Arc<[Arc<dyn Worker>]>,
+        key: Option<String>,
+        shared: Arc<()>,
+    }
+
+    impl Generation for CustomModelAgain {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self {
+                members,
+                key: None,
+                shared: Arc::new(()),
+            }
+        }
+
+        fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+            Some(Self {
+                members: Arc::clone(members),
+                key: Some(model_id.to_owned()),
+                shared: Arc::new(()),
+            })
+        }
+
+        fn again_model(&self, model_id: &str) -> Option<Self> {
+            Some(Self {
+                members: Arc::clone(&self.members),
+                key: Some(model_id.to_owned()),
+                shared: Arc::clone(&self.shared),
+            })
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            &self.members
+        }
+    }
+
+    let custom = WorkerRegistry::<CustomModelAgain>::new();
+    custom.register(Arc::clone(&w2)).expect("custom w2");
+    let c1 = custom.model_generation("m").unwrap();
+    assert_eq!(c1.key.as_deref(), Some("m"));
+    custom.publish_again();
+    let c2 = custom.model_generation("m").unwrap();
+    assert!(!Arc::ptr_eq(&c1, &c2) && Arc::ptr_eq(&c1.shared, &c2.shared));
+    assert_eq!(c2.key.as_deref(), Some("m"));
 }

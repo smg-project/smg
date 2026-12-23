@@ -1,0 +1,32 @@
+# Each side filters out workers at its load limit of 8 waiting requests.
+# The setup binding rotates over both sides with no filter, so each worker
+# takes one setup request and each load limit counts both of its workers.
+apiVersion: smg.policy/v1
+view: { headers: [x-setup] }
+plans:
+  pd-pair: { pairing: off, decode: with-prefill }
+admissions:
+  worker_load:
+    load_limits:
+      prefill:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+      decode:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  prefill_side:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+  decode_side:
+    filter: [healthy, not-overloaded]
+    pick: round-robin
+  setup:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    plan: pd-pair
+    profile: { prefill: setup, decode: setup }
+    admission: worker_load
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_side, decode: decode_side }
+    admission: worker_load

@@ -1,13 +1,5 @@
-//! This binary isolates the counting allocator. Counts exclude other threads. It installs no
-//! recorder, so `force_on_this_thread` simulates the gateway retaining handles after installation.
-//! Without retained handles, keyed hits also pay to build metric keys.
-//! - Content-blind HTTP dispatch checks whether to keep each body. The registry caches requirements
-//!   when policies are added or removed so checks stay allocation-free regardless of model count.
-//! - For eight eligible workers, a filtered list without an exact size hint grows from four entries
-//!   to eight. Least-load, prefix hash and manual each pay two allocations for it here.
-//! - Publishing before each measured least-load and power-of-two pick releases prior credit,
-//!   leaving at most one dispatch per worker in the tally.
-//! - Prefix hash uses one lookup here since the deeper boundary's owner is within its load margin.
+//! No recorder is installed, so `force_on_this_thread` simulates the gateway retaining metric
+//! handles after installation.
 
 #![expect(
     clippy::print_stderr,
@@ -85,7 +77,6 @@ fn allocations_during(work: impl FnOnce()) -> usize {
     COUNTED.with(|counted| counted.replace(None)).unwrap_or(0)
 }
 
-/// This cache-aware default needs text and starts no eviction thread.
 #[test]
 fn a_request_asks_whether_text_is_wanted_without_allocating() {
     let registry = PolicyRegistry::with_override(
@@ -127,7 +118,6 @@ fn a_request_asks_whether_text_is_wanted_without_allocating() {
     );
 }
 
-/// Only the first dispatch to each worker allocates its tally key. Later lookups borrow it.
 #[test]
 fn a_least_load_decision_allocates_its_eligible_list_and_nothing_else() {
     let policy = LeastLoadPolicy::new();
@@ -164,7 +154,6 @@ fn a_least_load_decision_allocates_its_eligible_list_and_nothing_else() {
         tokens: Some(&tokens),
         ..Default::default()
     };
-    // Every worker has been dispatched to: the tally knows each key.
     for _ in 0..64 {
         black_box(policy.select_worker(&workers, &info));
     }
@@ -184,7 +173,6 @@ fn a_least_load_decision_allocates_its_eligible_list_and_nothing_else() {
     );
 }
 
-/// Mapping a ring result to a position must allocate nothing. Prefix hash also avoids a key string.
 #[test]
 fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
     force_on_this_thread(Some(true));
@@ -202,7 +190,6 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
         })
         .collect();
     let ring = Arc::new(HashRing::new(workers.iter().map(|worker| worker.url())));
-    // A keyed lookup tracks visited workers on the stack.
     let ring_lookup = allocations_during(|| {
         black_box(ring.find_healthy_url("session-0001", |_| true));
     });
@@ -225,7 +212,6 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
         hash_ring: Some(ring.clone()),
         ..Default::default()
     };
-    // A first request of each: whatever is set up once is set up now.
     assert!(consistent.select_worker(&workers, &keyed).is_some());
     assert!(prefix.select_worker(&workers, &prompt).is_some());
 
@@ -240,7 +226,6 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
             black_box(prefix.select_worker(&workers, &prompt));
         });
     }
-    // The branch metric's record is on a kept handle: no block of its own.
     let metric_record = 0;
     assert_eq!(
         consistent_allocations,
@@ -259,7 +244,6 @@ fn a_ring_policy_request_pays_the_ring_lookup_and_nothing_besides() {
     force_on_this_thread(None);
 }
 
-/// Policy name, recorder and a branch label for that policy.
 type BranchRecord = (&'static str, fn(&'static str), &'static str);
 
 #[test]
@@ -285,7 +269,6 @@ fn a_policys_branch_is_counted_without_allocating() {
     let allocations: Vec<(&str, usize)> = records
         .iter()
         .map(|&(policy, record, branch)| {
-            // The label's first record builds the handle and keeps it.
             record(branch);
             let allocations = allocations_during(|| {
                 for _ in 0..1_000 {
@@ -302,7 +285,6 @@ fn a_policys_branch_is_counted_without_allocating() {
     );
 }
 
-/// Warm up with all workers eligible. Power-of-two credits the winner using a borrowed key.
 #[test]
 fn a_power_of_two_random_or_passthrough_pick_allocates_nothing() {
     let policies: [(&str, Box<dyn LoadBalancingPolicy>); 3] = [
@@ -366,13 +348,10 @@ fn a_power_of_two_random_or_passthrough_pick_allocates_nothing() {
     );
 }
 
-/// Per override hit without retained handles, count the model, role and key in one string plus
-/// metric records. The override builds its eligible list only for assignment.
 const OVERRIDE_HIT_BUDGET: usize = 5;
 
 const MANUAL_HIT_BUDGET: usize = 3;
 
-/// Both hits borrow the key. Manual pays for its eligible list and branch record without a handle.
 #[test]
 fn a_keyed_hit_pays_its_key_under_the_override_and_its_eligible_list_in_manual() {
     let workers: Vec<Arc<dyn Worker>> = (0..8)

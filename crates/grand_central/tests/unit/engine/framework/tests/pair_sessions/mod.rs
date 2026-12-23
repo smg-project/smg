@@ -53,7 +53,6 @@ fn side_sessions(facts: &RequestFacts<'_>) -> [Session; 2] {
     [Phase::Prefill, Phase::Decode].map(|phase| RequestFacts { phase, ..*facts }.session())
 }
 
-/// Every prefill can pair with every decode. Loads count requests in flight.
 fn two_sides(prefill_loads: &[u32], decode_loads: &[u32]) -> [Vec<Candidate>; 2] {
     let side = |loads: &[u32], first: u64| -> Vec<Candidate> {
         let mut rows = classed_rows(&vec![1; loads.len()]);
@@ -65,7 +64,6 @@ fn two_sides(prefill_loads: &[u32], decode_loads: &[u32]) -> [Vec<Candidate>; 2]
     [side(prefill_loads, 100), side(decode_loads, 200)]
 }
 
-/// Returns positions and verdicts in prefill, decode order after [`pair_committed`].
 fn pair_placed(
     engine: &Engine,
     facts: &RequestFacts<'_>,
@@ -80,7 +78,6 @@ fn pair_placed(
     pair_placed_in(engine, facts, pools, scratch)
 }
 
-/// Like [`pair_placed`], with the host's pair table and first partners.
 fn pair_placed_in(
     engine: &Engine,
     facts: &RequestFacts<'_>,
@@ -92,7 +89,6 @@ fn pair_placed_in(
     pair_committed(engine, facts, decision.pick().expect("a pair"))
 }
 
-/// Each lease needs its side's verdict, from the pick for prefill or its first pair for decode.
 fn pair_committed(
     engine: &Engine,
     facts: &RequestFacts<'_>,
@@ -129,7 +125,6 @@ fn pair_committed(
     )
 }
 
-/// The gateway's manual policy also separates a key's pins by role (`select_worker_impl`).
 #[test]
 fn each_side_of_a_pair_follows_its_keys_pin_by_its_own_session() {
     let engine = pair_session_engine(vec![least_requests_profile()], Assignment::Delegate);
@@ -159,8 +154,6 @@ fn each_side_of_a_pair_follows_its_keys_pin_by_its_own_session() {
     let (same, none) = pair_placed(&unruled, &keyed, &moved, &mut Scratch::new());
     assert_eq!(same, places);
     assert_eq!(none, (SessionVerdict::None, DecodeVerdict::NONE));
-    // With this picker, assignment applies only to new sessions. Keyless requests
-    // follow the profile even when the idle worker holds the most keys.
     let by_keys = pair_session_engine(vec![least_requests_profile()], Assignment::MinGroup);
     let mut keyed_rows = two_sides(&[0, 9, 9], &[0, 9, 9]);
     for side in &mut keyed_rows {
@@ -178,7 +171,6 @@ fn each_side_of_a_pair_follows_its_keys_pin_by_its_own_session() {
     assert_eq!(claims, (claimed, DecodeVerdict::CLAIMED));
 }
 
-/// Each side needs its own slot. A side denied one gets new-key placement but no pin on dispatch.
 #[test]
 fn a_side_of_a_pair_a_full_table_gave_no_room_says_no_verdict() {
     let engine = pair_session_engine(vec![least_requests_profile()], Assignment::Delegate);
@@ -202,8 +194,6 @@ fn a_side_of_a_pair_a_full_table_gave_no_room_says_no_verdict() {
     assert_eq!(pinned(&next), [None, None]);
 }
 
-/// Like the gateway's manual policy, a manual side uses assignment even without a key.
-/// Without a rule it takes the fewest in flight, including when only one side is manual.
 #[test]
 fn a_manual_side_of_a_pair_is_placed_by_the_rules_assignment() {
     let engine = pair_session_engine(vec![manual_profile()], Assignment::MinLoad);
@@ -251,8 +241,6 @@ fn a_manual_side_of_a_pair_is_placed_by_the_rules_assignment() {
     }
 }
 
-/// As in the gateway, a prefill policy decline names the prefill role. A request must
-/// not wait for a prefill the picker already saw.
 #[test]
 fn a_prefill_pickers_decline_passes_through_among_first_partners() {
     let declining = Profile {
@@ -292,8 +280,6 @@ fn a_prefill_pickers_decline_passes_through_among_first_partners() {
     }
 }
 
-/// First partners model the gateway's preference for pairs on a known runtime on a
-/// runtime-specific wire. Its manual policy reselects if the key's workers are absent.
 #[test]
 fn a_rule_places_a_pairs_prefill_among_first_partners_then_over_every_partner() {
     let engine = pair_session_engine(vec![least_requests_profile()], Assignment::Delegate);
@@ -301,7 +287,6 @@ fn a_rule_places_a_pairs_prefill_among_first_partners_then_over_every_partner() 
     let table = PairTable::new(&[2, 3], &[1, 2, 2]);
     let first = FirstPartners::new(&[1, 1], &[1]);
     assert_eq!(first.within(&table), Ok(()));
-    // Prefill class 1 pairs with both decode classes. Its first partner is decode class 1.
     let rows = |loads: [u32; 2], first_id: u64| -> Vec<Candidate> {
         let mut rows = classed_rows(&[1, 2]);
         for (row, load) in rows.iter_mut().zip(loads) {
@@ -310,8 +295,6 @@ fn a_rule_places_a_pairs_prefill_among_first_partners_then_over_every_partner() 
         rows
     };
     let (mut prefills, mut decodes) = (rows([5, 0], 100), rows([5, 0], 200));
-    // Prefill class 2 pairs only with 2 and has no first partner.
-    // The shadow needs the prefill classes saved in scratch by the pass that succeeded.
     let placed = |key, prefills: &[Candidate], decodes: &[Candidate], scratch: &mut Scratch| {
         let pools = PairPools {
             prefills,
@@ -325,7 +308,6 @@ fn a_rule_places_a_pairs_prefill_among_first_partners_then_over_every_partner() 
     };
     let claim = DecodeVerdict::CLAIMED;
     let claimed = |id| (SessionVerdict::Claimed(WorkerId(id)), claim);
-    // No first partner is open: decode class 1 has no healthy worker.
     decodes[0].health.healthy = false;
     let (answer, shown) = placed(7, &prefills, &decodes, &mut scratch);
     assert_eq!((answer, shown), (((1, 1), claimed(101)), vec![1, 2]));
@@ -333,7 +315,6 @@ fn a_rule_places_a_pairs_prefill_among_first_partners_then_over_every_partner() 
     decodes[0].health.healthy = true;
     let (answer, shown) = placed(7, &prefills, &decodes, &mut scratch);
     assert_eq!((answer, shown), (((0, 0), claimed(100)), vec![1]));
-    // If the first pass sheds, the rule still applies across all open partners.
     prefills[0].health.healthy = false;
     let (answer, shown) = placed(8, &prefills, &decodes, &mut scratch);
     assert_eq!((answer, shown), (((1, 1), claimed(101)), vec![1, 2]));
@@ -345,7 +326,6 @@ fn a_rule_places_a_pairs_prefill_among_first_partners_then_over_every_partner() 
 fn a_rule_places_a_pairs_prefill_among_the_classes_with_an_open_partner() {
     let engine = pair_session_engine(vec![least_requests_profile()], Assignment::Delegate);
     let mut scratch = Scratch::new();
-    // Each prefill class pairs with the decode class of its own number.
     let table = PairTable::new(&[1, 2], &[1, 2]);
     let rows = |loads: [u32; 2], first_id: u64| -> Vec<Candidate> {
         let mut rows = classed_rows(&[1, 2]);
@@ -377,8 +357,6 @@ fn a_rule_places_a_pairs_prefill_among_the_classes_with_an_open_partner() {
     assert_eq!((answer, shown), (((1, 1), claimed(101)), vec![2]));
 }
 
-/// On a pair side, keyless round robin neither draws nor takes a list turn at any pool size.
-/// As in the gateway, new sessions share that side's rotation through the survivors.
 #[test]
 fn a_new_session_on_a_pairs_side_takes_the_survivors_rotation() {
     let rows = DRAW_FROM + 4;
@@ -405,7 +383,6 @@ fn a_new_session_on_a_pairs_side_takes_the_survivors_rotation() {
     assert_eq!(places, in_turn);
 }
 
-/// Delegates new sessions with a cap of two in-flight requests per key per worker.
 fn capped_pair_engine(profiles: Vec<Profile>) -> Engine {
     let binding = Binding {
         decode_profile: Some(profiles.len() as u16 - 1),
@@ -421,8 +398,6 @@ struct Beside {
     read: Option<[WorkerId; 2]>,
 }
 
-/// On the first decline, interleave a staged request after the prefill run but before pairing.
-/// It must read the pins before moving the capped pin and dispatching to its worker.
 #[derive(Debug)]
 struct DecidesBeside(RefusesClass, Arc<Mutex<Beside>>);
 
@@ -455,7 +430,6 @@ impl Picker for DecidesBeside {
     }
 }
 
-/// The new decode leads the pins before dispatch. The capped decode cannot be an alternate.
 #[test]
 fn a_decode_side_at_its_cap_respills_among_its_partners_where_it_is_decided() {
     let profiles = vec![least_requests_profile(), least_requests_profile()];
@@ -493,8 +467,6 @@ fn a_decode_side_at_its_cap_respills_among_its_partners_where_it_is_decided() {
     assert_eq!(engine.sessions.pins(decode_session), moved);
 }
 
-/// The pair trace can show a lifted decode veto. Only a prefill lift belongs in the prefill
-/// buffer, so the prefill shadow can still run when decode alone needed the lift.
 #[test]
 fn a_decode_side_under_a_rule_leaves_the_prefills_buffer_to_the_prefill() {
     let engine = |sessions: Option<SessionRule>| {
@@ -545,8 +517,6 @@ fn a_decode_side_under_a_rule_leaves_the_prefills_buffer_to_the_prefill() {
     }
 }
 
-/// Retry follows the pin even without a supplied decode. The pick has no verdict because
-/// the call decided no prefill.
 #[test]
 fn a_later_decode_follows_its_keys_pin_and_states_it_in_its_pair() {
     let engine = pair_session_engine(vec![least_requests_profile()], Assignment::Delegate);
@@ -606,8 +576,6 @@ fn a_later_decode_follows_its_keys_pin_and_states_it_in_its_pair() {
     );
 }
 
-/// The gateway bypasses a role's policy for a valid pin below cap. `Untold` keeps rule
-/// placements from that side's profile, while the default `Told` includes them.
 #[test]
 fn each_side_of_a_pair_states_who_placed_it_under_the_rules_word() {
     use decision::PlacedBy;
@@ -671,7 +639,6 @@ fn each_side_of_a_pair_states_who_placed_it_under_the_rules_word() {
             let by = |side: usize| if down == Some(side) { stages } else { ruled };
             let (held, scratch) = ((prefills[1].id, prefills[1].position), &mut scratch);
             let (decided, prefill) = if again {
-                // The call decided no prefill: the stages' word.
                 let decided = engine.decide_decode(&keyed, &pool, pools, held, None, &cx, scratch);
                 (decided, stages)
             } else {
@@ -693,4 +660,277 @@ fn each_side_of_a_pair_states_who_placed_it_under_the_rules_word() {
         let unkeyed = engine.decide_pair(&plain, &pool, pools, &cx, &cx, &mut scratch);
         assert_eq!(words(&unkeyed), [stages; 2], "{kept:?}: no key");
     }
+}
+
+#[test]
+fn an_unhealthy_decode_does_not_strand_a_pinned_pair_without_a_healthy_filter() {
+    let unfiltered = || Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = pair_session_engine(vec![unfiltered(), unfiltered()], Assignment::Delegate);
+    let prefills = classed_rows(&[1, 2]);
+    let mut decodes = classed_rows(&[1, 2]);
+    for row in &mut decodes {
+        row.id = WorkerId(200 + u64::from(row.position));
+    }
+    let disjoint = PairTable::new(&[1, 2], &[1, 2]);
+    assert_eq!(disjoint.validate(), Ok(()));
+    let mut scratch = Scratch::new();
+    let facts = pair_request(Some(7));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: disjoint,
+        ..PairPools::default()
+    };
+    let (pinned, _) = pair_placed_in(&engine, &facts, pools, &mut scratch);
+    let (pinned_p, pinned_d) = pinned;
+    assert_eq!(pinned_p, pinned_d, "disjoint classes pin matching pair");
+    let other = 1 - pinned_p;
+    decodes[pinned_d as usize].health.healthy = false;
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: disjoint,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let next = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = next
+        .pick()
+        .expect("dead pinned decode must select viable replacement pair instead of shedding");
+    let first = pick.targets.first().expect("a pair target");
+    let pair = first.pair.expect("decode side");
+    assert_eq!((first.position, pair.decode_position), (other, other));
+    // Decode replay with preferred partner D1 down must fall back to class 2 (D2).
+    for d in &mut decodes {
+        d.health.healthy = true;
+    }
+    decodes[0].health.healthy = false;
+    let fallback_table = PairTable::new(&[2, 3], &[1, 2, 2]);
+    let prefer_class1 = FirstPartners::new(&[1, 1], &[1]);
+    assert_eq!(prefer_class1.within(&fallback_table), Ok(()));
+    let replay_pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: fallback_table,
+        first: prefer_class1,
+        ..PairPools::default()
+    };
+    let held = (prefills[0].id, prefills[0].position);
+    let replayed = engine.decide_decode(&facts, &pool, replay_pools, held, None, &cx, &mut scratch);
+    let replay_pick = replayed
+        .pick()
+        .expect("decode replay must fall back from dead preferred D1 to live D2");
+    assert_eq!(
+        replay_pick
+            .targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_position),
+        Some(1)
+    );
+    // Standing veto mask on D1 behaves identically through the AscendingMask cursor.
+    decodes[0].health.healthy = true;
+    let masked = Constraints {
+        stalled: &[0],
+        held: &[0],
+        ..Constraints::default()
+    };
+    let replay_pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table: fallback_table,
+        first: prefer_class1,
+        ..PairPools::default()
+    };
+    let masked_replay = engine.decide_decode(
+        &facts,
+        &pool,
+        replay_pools,
+        held,
+        None,
+        &masked,
+        &mut scratch,
+    );
+    assert_eq!(
+        masked_replay
+            .pick()
+            .and_then(|p| p.targets.first().and_then(|t| t.pair))
+            .map(|p| p.decode_position),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_dead_prefill_without_a_healthy_filter_is_not_reported_as_prefills_full_and_falls_back_from_first_partners(
+) {
+    let unfiltered = || Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let engine = pair_session_engine(vec![unfiltered(), unfiltered()], Assignment::Delegate);
+    let mut prefills = classed_rows(&[1]);
+    let mut decodes = classed_rows(&[1]);
+    decodes[0].id = WorkerId(200);
+    prefills[0].health.healthy = false;
+    let table = PairTable::new(&[1], &[1]);
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let mut scratch = Scratch::new();
+    let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    assert!(
+        matches!(
+            decision,
+            Decision::Shed(ref s)
+                if s.reason == ShedReason::NoEndpoints && s.emptied_by == "healthy"
+        ),
+        "dead prefill must shed NoEndpoints/healthy, not PrefillsFull; got {decision:?}"
+    );
+    // Dead prefill in preferred class 1 must fall back to live class 2 instead of PrefillsFull.
+    let mut prefills = classed_rows(&[1, 2]);
+    let mut decodes = classed_rows(&[1, 2]);
+    for row in &mut decodes {
+        row.id = WorkerId(200 + u64::from(row.position));
+    }
+    prefills[0].health.healthy = false;
+    let table = PairTable::new(&[1, 2], &[1, 2]);
+    let first = FirstPartners::new(&[1, 1], &[1]);
+    assert_eq!(first.within(&table), Ok(()));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        first,
+        ..PairPools::default()
+    };
+    let fallback = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = fallback
+        .pick()
+        .expect("dead preferred prefill P1 must fall back to live P2/D2");
+    let target = pick.targets.first().expect("a pair target");
+    assert_eq!(
+        (
+            target.position,
+            target.pair.expect("decode").decode_position
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn a_weighing_prefill_profile_without_healthy_marks_overload_lift_when_only_dead_prefill_is_unloaded(
+) {
+    use crate::{
+        document::spec::PrefixAffinityParams,
+        policies::cache_aware::{Gates, PrefixAffinity},
+        stages::{filters::NotOverloaded, pickers::Best},
+    };
+    let params = PrefixAffinityParams::default();
+    let prefill = Profile {
+        name: "weighing".into(),
+        filters: vec![Box::new(NotOverloaded)],
+        scorers: vec![WeightedScorer {
+            scorer: Box::new(PrefixAffinity::new(
+                &params,
+                Gates::of(Some(&params), None, None),
+            )),
+            weight: 1.0,
+        }],
+        picker: Box::new(Best),
+    };
+    let decode = Profile {
+        name: "rr".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let mut engine = pair_session_engine(vec![prefill, decode], Assignment::Delegate);
+    engine.set_overload_refusal(0, false, false);
+    let mut prefills = classed_rows(&[1, 1]);
+    prefills[0].health.healthy = false;
+    prefills[1].health.overloaded = true;
+    let mut decodes = classed_rows(&[1]);
+    decodes[0].id = WorkerId(200);
+    let table = PairTable::new(&[1], &[1]);
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let mut scratch = Scratch::new();
+    let decision = engine.decide_pair(&facts, &pool, pools, &cx, &cx, &mut scratch);
+    let pick = decision.pick().expect("live overloaded prefill is picked");
+    assert_eq!(pick.targets.first().map(|t| t.position), Some(1));
+    assert_eq!(
+        pick.trace.lifted,
+        LiftedVeto::Overload,
+        "dead non-overloaded prefill must not suppress LiftedVeto::Overload"
+    );
+}
+
+#[test]
+fn decode_replay_under_shed_reaches_doubted_fallback_when_preferred_decode_is_overloaded() {
+    use crate::stages::filters::NotOverloaded;
+    let prefill = Profile {
+        name: "rr-p".into(),
+        filters: Vec::new(),
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let decode = Profile {
+        name: "rr-d".into(),
+        filters: vec![Box::new(NotOverloaded)],
+        scorers: Vec::new(),
+        picker: Box::new(RoundRobin::new()),
+    };
+    let mut engine = pair_session_engine(vec![prefill, decode], Assignment::Delegate);
+    engine.shed_when_all_vetoed(0);
+    let prefills = classed_rows(&[1]);
+    let mut decodes = classed_rows(&[1, 2]);
+    for row in &mut decodes {
+        row.id = WorkerId(200 + u64::from(row.position));
+    }
+    decodes[0].health.overloaded = true;
+    decodes[1].health.stalled = true;
+    let table = PairTable::new(&[2, 3], &[1, 2, 2]);
+    let first = FirstPartners::new(&[1, 1], &[1]);
+    assert_eq!(first.within(&table), Ok(()));
+    let pools = PairPools {
+        prefills: &prefills,
+        decodes: &decodes,
+        table,
+        first,
+        ..PairPools::default()
+    };
+    let (pool, cx) = (PoolFacts::default(), Constraints::default());
+    let facts = pair_request(Some(7));
+    let held = (prefills[0].id, prefills[0].position);
+    let mut scratch = Scratch::new();
+    let replayed = engine.decide_decode(&facts, &pool, pools, held, None, &cx, &mut scratch);
+    let pick = replayed
+        .pick()
+        .expect("Shed decode replay must reach doubted non-overloaded fallback D2");
+    assert_eq!(
+        pick.targets
+            .first()
+            .and_then(|t| t.pair)
+            .map(|p| p.decode_position),
+        Some(1)
+    );
+    assert_eq!(pick.trace.lifted, LiftedVeto::Liveness);
 }

@@ -53,19 +53,16 @@ const DEFAULT_ADMIN_LISTEN: &str = "0.0.0.0:30103";
     about = "SMG Grand Central: the owner of the routing data, serving decisions to the gateways",
     after_help = "Before disabling election or replacing its records, stop all replicas and save the highest term. \
         Set SMG_GRAND_CENTRAL_LAST_SHARED_TERM to that decimal term on each replacement. \
-        A lone controller's clock must pass it before startup.",
-    group = clap::ArgGroup::new("spec_source").required(true).multiple(false).args(["spec_file", "spec_store"])
+        A lone controller's clock must pass it before startup."
 )]
 struct Cli {
-    // ==================== Identity ====================
     /// This controller's identity: the holder of the leases it takes and the
     /// name on its log lines (letters, digits, '.', '_' and '-'); under
     /// Kubernetes the pod name, read from HOSTNAME
     #[arg(long, env = "HOSTNAME", help_heading = "Identity")]
     controller_id: String,
 
-    // ==================== Listeners ====================
-    /// The gateways' listener: Session, Decide and WatchWorkers
+    /// The gateways' listener: Session, Decide, WatchWorkers and FlushWorkerCache
     #[arg(long, default_value = DEFAULT_GATEWAY_LISTEN, help_heading = "Listeners")]
     gateway_listen: SocketAddr,
 
@@ -89,8 +86,8 @@ struct Cli {
     /// Listeners (gateway, control, replication) that trust x-smg-principal
     /// without verification. Anyone who can reach one can act as any caller
     /// of its scopes. Use only on loopback or behind a mesh that verifies
-    /// callers. Omit listeners with a client CA. On an unlisted listener,
-    /// only Replicate can establish a principal from a verified client certificate
+    /// callers. Omit listeners with a client CA: those identify callers from
+    /// their verified client certificate
     #[arg(
         long,
         value_name = "LISTENER",
@@ -99,7 +96,6 @@ struct Cli {
     )]
     identity_as_told: Vec<String>,
 
-    // ==================== TLS ====================
     /// The server certificate chain (PEM) of every gRPC listener; comes with
     /// --tls-key
     #[arg(long, help_heading = "TLS")]
@@ -125,7 +121,6 @@ struct Cli {
     #[arg(long, help_heading = "TLS")]
     replication_client_ca: Option<PathBuf>,
 
-    // ==================== Election ====================
     /// The lease as a file on this host: the replicas of one host elect
     /// their leader over it; its directory must exist. Each renewal is a
     /// durable write: on a volume whose sync can take over a second the
@@ -176,7 +171,6 @@ struct Cli {
     #[arg(long, default_value_t = millis(ElectionSettings::default().renew_deadline), help_heading = "Election")]
     lease_renew_deadline_ms: u64,
 
-    // ==================== Load Monitoring ====================
     /// Seconds between two load polls of an engine whose stream is not
     /// serving it, and the freshness bound a pushed record must meet to
     /// stand in for the poll; the gateway's flag of the same name
@@ -215,52 +209,24 @@ struct Cli {
     /// the next generation, or under the number it writes, and one that
     /// does not run is rejected whole and the running generation stays.
     /// While the replica follows, nothing of the file is applied and
-    /// nothing is said of it. A start names one source of the spec, this
-    /// file or `--spec-store`: with neither it is refused.
+    /// nothing is said of it.
     ///
     /// YAML reads as JSON does: text that looks like a number or a boolean
     /// is quoted where a field takes text, and a key with no value is null,
     /// which no list or map is: write `[]` or `{}`, or leave the key out.
     #[arg(long, value_name = "PATH", help_heading = "Policy Spec")]
-    spec_file: Option<PathBuf>,
+    spec_file: PathBuf,
 
-    /// The policy spec as a directory the controller keeps: a document
-    /// comes in through the apply call, is persisted in the directory, one
-    /// file a generation, and is then applied as the next generation. The
-    /// newest generation on file that runs is applied at the start, a newer
-    /// one counted as rejected; where none runs, or a newer file cannot be
-    /// read, the start is refused. A directory with none on file is a source
-    /// too: the controller starts, reads ready and declines every decision
-    /// until the first apply. The last 8 generations stay on file, and a
-    /// rollback runs one of them again as the next generation. One replica
-    /// serves it, its lease in the process: beside a lease another
-    /// replica can take the start is refused, since a standby follows a
-    /// file's generations alone in this build. One process holds the
-    /// directory, under a lock on a file it makes there: a start that
-    /// cannot make that file is refused, and one that finds it held waits
-    /// for its holder to stop, refused where it is still held at the end
-    /// of the grace period. The directory stands on a file system that
-    /// links and locks: a generation's file is linked under its name.
-    /// Where the locks do not reach a second host, a process there that
-    /// started before another's last apply runs the generation it started
-    /// with, and refuses each apply by name until it starts again
-    #[arg(long, value_name = "DIR", help_heading = "Policy Spec")]
-    spec_store: Option<PathBuf>,
-
-    // ==================== Shutdown ====================
     /// Seconds the listeners keep accepting after readiness fails, so the
     /// probes see the change first; at most half the grace period
     #[arg(long, default_value_t = Config::DEFAULT_SHUTDOWN_SETTLE.as_secs(), help_heading = "Shutdown")]
     shutdown_settle_secs: u64,
 
     /// Seconds a shutdown may take in all, the settle window included; the
-    /// listeners close with their streams when it runs out. A start on a
-    /// spec store that another controller holds waits as long for that one
-    /// to stop
+    /// listeners close with their streams when it runs out
     #[arg(long, default_value_t = Config::DEFAULT_SHUTDOWN_GRACE.as_secs(), help_heading = "Shutdown")]
     shutdown_grace_period_secs: u64,
 
-    // ==================== Runtime ====================
     /// Explicit async runtime worker-thread count, from 1 to 4096 (a
     /// refusal names the ceiling); a count above 4 x the CPUs available to
     /// the process starts with a warning. Leave unset for tokio's default
@@ -275,7 +241,6 @@ struct Cli {
     #[arg(long, default_value_t = default_decide_shards(), value_parser = clap::value_parser!(u16).range(1..=256), help_heading = "Runtime")]
     decide_shards: u16,
 
-    // ==================== Logging ====================
     /// Set the logging level of this binary's own crates; RUST_LOG, when
     /// set, replaces it whole
     #[arg(long, default_value = "info", value_parser = ["debug", "info", "warn", "error"], help_heading = "Logging")]
@@ -392,8 +357,6 @@ impl Cli {
             }
         }
 
-        // Each listener mounts one scope, so its credential rule is that
-        // scope's authority.
         let mounts = [
             ("gateway", self.gateway_listen, Scope::Gateway),
             ("control", self.control_listen, Scope::Control),
@@ -412,11 +375,8 @@ impl Cli {
                 }),
             })
             .collect();
-        // The milliseconds, where typed, are the interval, and the seconds
-        // are not read for it. A zero of the seconds is refused beside them
-        // all the same, as the gateway refuses it: the two programs take
-        // and refuse the same lines. Typed alone, a zero of the seconds
-        // reaches the configuration, whose check refuses it.
+        // A zero of the seconds is refused even when the milliseconds are set, as the gateway
+        // refuses it: the two programs take and refuse the same lines.
         let load_poll_interval = match self.load_monitor_interval_ms {
             Some(_) if self.load_monitor_interval == 0 => {
                 return Err(ConfigError::ZeroLoadPollInterval);
@@ -598,25 +558,6 @@ fn served<F: std::future::Future>(runtime: Runtime, serve: F) -> F::Output {
     answer
 }
 
-/// The spec's source as the flags state it: one of the two.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum SpecSource {
-    /// `--spec-file`.
-    File(PathBuf),
-    /// `--spec-store`.
-    Store(PathBuf),
-}
-
-impl Cli {
-    /// The spec's source: the one flag the parser took. The parser refuses
-    /// a command line that names neither, so `None` is a state it rules
-    /// out, and a start that meets it all the same refuses in its own words.
-    fn spec_source(&self) -> Option<SpecSource> {
-        let file = self.spec_file.clone().map(SpecSource::File);
-        file.or_else(|| self.spec_store.clone().map(SpecSource::Store))
-    }
-}
-
 /// Binds the controller over `catalog`, names the listeners that take
 /// identities as told, then takes the spec's source: a refusal of any
 /// arrives before anything is served. `connector` is a host's own
@@ -626,16 +567,13 @@ async fn bind(
     catalog: StageRegistry,
     connector: Option<Arc<dyn EngineConnector>>,
     as_told: &[String],
-    spec: SpecSource,
+    spec: PathBuf,
 ) -> Result<Controller, Error> {
     let mut controller = Controller::bound(config, catalog, connector).await?;
     for listener in as_told {
         controller.identity_as_told(listener)?;
     }
-    match spec {
-        SpecSource::File(path) => controller.spec_file(path).await?,
-        SpecSource::Store(dir) => controller.spec_store(dir).await?,
-    }
+    controller.spec_file(spec).await?;
     Ok(controller)
 }
 
@@ -713,13 +651,6 @@ fn run_with(
             return ExitCode::FAILURE;
         }
     };
-    let Some(spec) = cli.spec_source() else {
-        error!(
-            error = "no spec source is named: a start takes --spec-file or --spec-store",
-            "start refused"
-        );
-        return ExitCode::FAILURE;
-    };
     let runtime = match runtime(cli.runtime_worker_threads) {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -727,6 +658,7 @@ fn run_with(
             return ExitCode::FAILURE;
         }
     };
+    let spec = cli.spec_file;
     served(runtime, async {
         let bound = bind(config, catalog, connector, &cli.identity_as_told, spec);
         let controller = match bound.await {

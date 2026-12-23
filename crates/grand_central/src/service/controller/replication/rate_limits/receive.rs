@@ -4,7 +4,7 @@ use prost::Message as _;
 use tonic::metadata::BinaryMetadataValue;
 
 use super::{
-    super::{stream_now, MESSAGE_BYTES},
+    super::{standby::Halt, stream_now, MESSAGE_BYTES},
     grouping, limits, PAGE_ROWS,
 };
 use crate::{
@@ -18,10 +18,14 @@ use crate::{
     store::{MemoryStore, Position, StoreSnapshot},
 };
 
-const LIVE: Refused = Refused {
+const LIVE: Halt = Halt::Unread(Refused {
     path: "batch.events.rate_limits",
     why: "an invalid copy or a limit outside the running policy",
-};
+});
+const UNNEGOTIATED: Halt = Halt::Unread(Refused {
+    path: "batch.events.rate_limits.base_seq",
+    why: "a delta sent without negotiated delta replication",
+});
 const PAGE: Refused = Refused {
     path: "batch.snapshot.rate_limits",
     why: "an invalid or incomplete copy of the snapshot's rate limits",
@@ -55,6 +59,7 @@ fn prepare(
         copy.refund_mask,
         copy.age_micros,
         world.micros(received),
+        copy.base_seq != 0,
     )
 }
 
@@ -66,7 +71,7 @@ fn install(ready: Replacement, limit: &Limit, world: &StoreSnapshot) -> bool {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Received {
     Missing,
-    Installed,
+    Installed(u64),
     Pointer { covered: u64, replacement: u64 },
 }
 
@@ -74,7 +79,7 @@ impl Received {
     fn through(self, applied: u64) -> u64 {
         match self {
             Self::Missing => 0,
-            Self::Installed => applied,
+            Self::Installed(_) => applied,
             Self::Pointer { covered, .. } => covered,
         }
     }
@@ -85,6 +90,7 @@ pub(crate) struct Progress {
     drained_term: u64,
     term: u64,
     generation: u64,
+    pub(in super::super) deltas: bool,
     copies: Vec<Received>,
 }
 
@@ -101,7 +107,6 @@ impl Progress {
         Some(BinaryMetadataValue::from_bytes(&report))
     }
 
-    /// Finish old refunds and decisions, including those still about to file a lease.
     pub(crate) fn can_install(&mut self, store: &MemoryStore, log: &Log) -> bool {
         let led = store.led();
         if led <= self.drained_term {
@@ -117,17 +122,17 @@ impl Progress {
         true
     }
 
-    /// Whether every limit of `spec` holds an installed copy under `term`, or `spec` limits none.
     pub(crate) fn complete(&self, term: u64, spec: &AppliedSpec) -> bool {
         if (self.term, self.generation) == (term, spec.generation()) {
-            self.copies.iter().all(|copy| *copy == Received::Installed)
+            self.copies
+                .iter()
+                .all(|c| matches!(c, Received::Installed(_)))
         } else {
             limits(spec).next().is_none()
         }
     }
 
-    /// The spending once a policy lands, which ends a leader's word that it owes no copies of the
-    /// one before.
+    /// Landing ends a leader's word that it owes no copies of the policy before.
     pub(crate) fn landed(&self) -> Self {
         let mut after = self.clone();
         if after.copies.is_empty() {
@@ -139,11 +144,10 @@ impl Progress {
     pub(crate) fn restored(&mut self, at: Position, spec: &AppliedSpec, installed: usize) -> bool {
         self.term = at.term;
         self.generation = spec.generation();
-        self.copies = vec![Received::Installed; installed];
+        self.copies = vec![Received::Installed(0); installed];
         true
     }
 
-    /// A live copy checked against the standing policy in `world`; it lands by [`Checked::land`].
     pub(crate) fn check<'w>(
         &self,
         copy: &RateLimitCopy,
@@ -151,7 +155,7 @@ impl Progress {
         head: u64,
         world: &'w StoreSnapshot,
         received: Instant,
-    ) -> Result<Checked<'w>, Refused> {
+    ) -> Result<Checked<'w>, Halt> {
         let spec = world.spec();
         let same = (self.term, self.generation) == (at.term, copy.generation);
         if copy.source_seq != at.seq || at.seq > head || copy.page != 0 || !copy.last_page {
@@ -163,10 +167,26 @@ impl Progress {
             .ok_or(LIVE)?;
         let next = copy.replacement_seq;
         let replacement = if next == 0 {
+            if copy.base_seq != 0 {
+                if !self.deltas {
+                    return Err(UNNEGOTIATED);
+                }
+                let installed = match self.copies.get(index) {
+                    Some(&Received::Installed(seq)) if same => seq,
+                    _ => 0,
+                };
+                if copy.base_seq >= at.seq || installed != copy.base_seq {
+                    return Err(Halt::DeltaBase {
+                        installed,
+                        claimed: copy.base_seq,
+                    });
+                }
+            }
             Some(prepare(copy, limit, world, received).ok_or(LIVE)?)
         } else {
             if next <= at.seq
                 || next > head
+                || copy.base_seq != 0
                 || !copy.tenant_fingerprints.is_empty()
                 || !copy.spent.is_empty()
                 || !limit.valid_refund_mask(copy.refund_mask)
@@ -197,7 +217,7 @@ impl Progress {
             after.copies = vec![Received::Missing; limits(spec).count()];
         }
         after.copies[index] = if next == 0 {
-            Received::Installed
+            Received::Installed(at.seq)
         } else {
             Received::Pointer {
                 covered: after.copies[index].through(at.seq - 1),
@@ -215,7 +235,6 @@ impl Progress {
     }
 }
 
-/// A live copy that passed [`Progress::check`], with the spending it leaves once it lands.
 pub(crate) struct Checked<'w> {
     after: Progress,
     generation: u64,
@@ -230,8 +249,7 @@ impl Checked<'_> {
         &self.after
     }
 
-    /// Journals the copy and installs its counts, a pointer's none; `progress` takes the spending
-    /// after it. False where the place did not land.
+    /// False where the place did not land.
     pub(crate) fn land(self, progress: &mut Progress, adopting: &AdoptionGuard<'_>) -> bool {
         let Self {
             after,
@@ -283,6 +301,7 @@ impl Incoming {
             || copy.source_seq == 0
             || copy.source_seq > cut.seq
             || copy.replacement_seq != 0
+            || copy.base_seq != 0
             || copy.amount_mask == 0
             || copy.amount_mask > 63
             || (part.last && !copy.last_page)
@@ -294,7 +313,8 @@ impl Incoming {
         match copy.by() {
             By::Tenant
                 if keys <= PAGE_ROWS
-                    && copy.spent.len() == keys * width
+                    && (copy.spent.len() == keys * width
+                        || (copy.last_page && copy.spent.len() == (keys + 2) * width))
                     && (keys != 0 || (copy.page == 0 && copy.last_page)) => {}
             By::Admission
                 if keys == 0

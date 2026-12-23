@@ -48,7 +48,6 @@ fn encode_request(id: &str) -> EncodeRequest {
     }
 }
 
-/// A processor that counts its calls and answers one compact batch for the items it is handed.
 fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
     Arc::new(move |_modality, items, _| {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -66,6 +65,7 @@ fn counting_compact_processor(calls: Arc<AtomicUsize>) -> EncoderProcessor {
                         placeholder_lengths: vec![4; count],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: hashes,
                     }],
                     shm_name: None,
@@ -187,7 +187,6 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
     let exec1 = recv_cmd(h.pull.as_mut().unwrap()).await;
     assert_eq!(exec1["operation"], "execute");
 
-    // Queued request cancelled before execution releases immediately and notifies Python.
     let h2 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -220,7 +219,6 @@ async fn cancel_releases_queued_immediately_and_inflight_only_after_receipt() {
     assert_eq!(h.runtime.loads().0, 1);
 }
 
-/// A cancelled encode holds its CPU budget through native release and leaves room for smaller work.
 #[tokio::test]
 async fn cpu_memory_is_shared_and_returns_on_native_release() {
     let config = EncoderConfig {
@@ -323,7 +321,6 @@ async fn cancel_receipt_timeout_quarantines_and_recovers_on_late_release() {
         .unwrap_err();
     assert_eq!(rejected.code(), tonic::Code::Unavailable);
 
-    // Late release clears quarantine and returns the slot.
     h.send_reply(
         json!({"sequence": exec["sequence"], "result": {"released": true, "error": "cancelled"}}),
     )
@@ -335,7 +332,6 @@ async fn cancel_receipt_timeout_quarantines_and_recovers_on_late_release() {
     assert_eq!(h.runtime.loads(), (0, 0));
 }
 
-/// An unsafe receipt quarantines both the native slot and the CPU bytes it may still own.
 #[tokio::test]
 async fn unconfirmed_release_receipt_marks_fatal_and_retains_slot() {
     let config = EncoderConfig {
@@ -437,8 +433,6 @@ async fn forget_unowned_protects_live_owner_and_notifies_while_draining() {
     assert!(saw_forget, "expected forget notification while draining");
 }
 
-/// Managed encoder accepts valid positional `item_options` (`low`/`high`/`auto`/`default`)
-/// for both images and videos, and rejects length, modality, or detail mismatches.
 #[tokio::test]
 async fn item_options_forward_to_processor_and_reject_mismatches() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -605,7 +599,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
     let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, Some(processor)).await;
     h.mark_ready().await;
 
-    // 1. Cold request populates PreDecodeCache via cache_resident feedback.
     let t1 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -624,7 +617,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
     .await;
     t1.await.unwrap().unwrap();
 
-    // 2. Identical data: image hits PreDecodeCache without invoking processor.
     let t2 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -642,7 +634,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
         .await;
     t2.await.unwrap().unwrap();
 
-    // 3. Different detail option must NOT collide with cached source key.
     let mut diff_opt = encode_request("diff-opt-3");
     diff_opt.item_options.push(ep::ImageOption {
         detail: "high".into(),
@@ -658,7 +649,6 @@ async fn compact_artifact_and_pre_decode_cache_hit_skips_processor() {
         .await;
     t3.await.unwrap().unwrap();
 
-    // 4. Remote HTTP URLs are never cached in PreDecodeCache.
     let mut http_req = encode_request("http-4");
     http_req.mm_items = vec!["https://example.test/img.png".into()];
     let http_req4 = http_req.clone();
@@ -720,7 +710,6 @@ async fn a_host_whose_item_cache_is_off_keeps_no_pre_decode_entry() {
 
 #[test]
 fn item_cache_bytes_reads_a_whole_number_or_null_and_refuses_the_rest() {
-    // The text is parsed as a start parses it. The launcher writes a whole number of bytes.
     let read = |key: Option<Value>| {
         let mut text = json!({
             "max_active": 4, "max_cpu": 2, "execution_capacity": 1, "max_images": 4,
@@ -763,6 +752,7 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["aa".repeat(32)],
                     }],
                     shm_name: None,
@@ -778,7 +768,6 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     h.mark_ready().await;
 
     let resident_key = "ab".repeat(32);
-    // Populate PreDecodeCache.
     let t1 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -795,8 +784,6 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     t1.await.unwrap().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    // Simulate LRU eviction race on Python: Python returns cache_miss=true; Rust falls back
-    // to full decode under the exact same rid and completes cleanly.
     let t2 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -824,7 +811,6 @@ async fn pre_decode_cache_eviction_and_race_miss_fallback_to_full_decode() {
     .await;
     t2.await.unwrap().unwrap();
 
-    // Explicit cache_evicted feedback clears PreDecodeCache before the next request.
     let t3 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -876,6 +862,7 @@ async fn shm_guard_unlinks_after_release_and_on_unsent_error() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["cc".repeat(32)],
                     }],
                     shm_name: Some("smg-epd-test-1".into()),
@@ -955,7 +942,6 @@ async fn burst_128_queues_behind_execution_capacity_without_resource_exhausted()
         }));
     }
 
-    // All 128 requests must be admitted (running <= 8, waiting >= 120), never RESOURCE_EXHAUSTED.
     h.wait_for(|| {
         let (running, waiting) = h.runtime.loads();
         running + waiting == 128
@@ -972,7 +958,6 @@ async fn burst_128_queues_behind_execution_capacity_without_resource_exhausted()
         "expected queued waiters, got waiting={waiting}"
     );
 
-    // Drain all 128 executes in waves of up to execution_capacity, verifying bounded concurrency.
     let mut completed = 0usize;
     let mut in_flight: Vec<u64> = Vec::new();
     let mut peak_inflight = 0usize;
@@ -1004,7 +989,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     let mut h = EncoderHarness::start(true, CANCEL_RECEIPT_GRACE, None).await;
     h.mark_ready().await;
 
-    // Fill max_active = 4 (1 running + 3 queued).
     let h1 = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -1039,7 +1023,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     h.wait_for(|| h.runtime.loads() == (1, 3)).await;
     assert_eq!(h.runtime.loads(), (1, 3));
 
-    // 5th request exceeds hard max_active=4 -> ResourceExhausted while all 4 owners are live.
     let overflow = h
         .runtime
         .encode(encode_request("q-5-full"), Duration::from_secs(5))
@@ -1050,7 +1033,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     assert_eq!(forget_full["operation"], "forget");
     assert_eq!(forget_full["rid"], "q-5-full");
 
-    // Cancel q-2 and q-3 while queued; both release immediately without running.
     h2.abort();
     h3.abort();
     h.wait_for(|| h.runtime.loads() == (1, 1)).await;
@@ -1064,7 +1046,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     cancel_forgets.sort();
     assert_eq!(cancel_forgets, vec!["q-2", "q-3"]);
 
-    // Submit a short-deadline queued request after overflow is checked; it expires and frees its slot.
     let h_short = tokio::spawn({
         let rt = h.runtime.clone();
         async move {
@@ -1080,7 +1061,6 @@ async fn queue_enforces_hard_bound_and_releases_on_cancel_or_deadline() {
     assert_eq!(forget_short["operation"], "forget");
     assert_eq!(forget_short["rid"], "q-3-short");
 
-    // Releasing q-1 lets live q-4 proceed directly (never stolen by cancelled/expired waiters).
     h.send_reply(json!({"sequence": exec1["sequence"], "result": {"released": true}}))
         .await;
     h1.await.unwrap().unwrap();
@@ -1114,7 +1094,6 @@ async fn admit_accepts_multi_encoder_part_counts_up_to_max_images() {
         .await;
     task.await.unwrap().unwrap();
 
-    // Exceeding max_images (4 in test_config) or part_idx >= num_parts is still rejected.
     for (rid, num_parts, part_idx) in [("zero", 0, 0), ("oob-idx", 4, 4), ("too-many", 5, 0)] {
         let mut bad = encode_request(rid);
         bad.num_parts = num_parts;
@@ -1148,12 +1127,10 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
         modality: "image".into(),
     };
     let req_len = large_req("r1").encoded_len();
-    // Allow exactly 1 large request queued while another holds the single execution slot.
     config.max_queued_control_bytes = req_len + 16;
 
     let mut h = EncoderHarness::start_with_config(config, true, Duration::from_secs(1), None).await;
     h.mark_ready().await;
-    // r1 acquires the execution permit and releases its queued-control reservation.
     let r1 = {
         let rt = h.runtime.clone();
         tokio::spawn(async move { rt.encode(large_req("r1"), Duration::from_secs(5)).await })
@@ -1167,7 +1144,6 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
     };
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    // r3 exceeds the shared queued-control byte budget even though max_active=8.
     let err = h
         .runtime
         .encode(large_req("r3"), Duration::from_secs(5))
@@ -1176,7 +1152,6 @@ async fn encoder_enforces_shared_queued_control_byte_budget() {
     assert_eq!(err.code(), tonic::Code::ResourceExhausted);
     assert!(err.message().contains("queued control"));
 
-    // Releasing r1 promotes r2 into execution (freeing r2's queued reservation), so r3 now admits.
     h.send_reply(json!({"sequence": r1_cmd["sequence"], "result": {"released": true}}))
         .await;
     r1.await.unwrap().unwrap();
@@ -1246,7 +1221,6 @@ async fn late_not_sent_after_cancel_timeout_clears_quarantine_without_draining()
     h.wait_for(|| !h.runtime.ready()).await;
     assert!(h.runtime.fatal_error().is_none());
 
-    // Once NotSent arrives, quarantine clears without setting draining and the slot returns.
     h.wait_for(|| h.runtime.ready() && h.runtime.loads() == (0, 0))
         .await;
     assert!(h.runtime.ready());
@@ -1277,8 +1251,6 @@ fn pre_decode_cache_generation_prevents_stale_eviction_after_reinsert() {
     assert!(cache.lookup_all(&[Some(k_c)]).is_some());
 }
 
-/// An encoder whose image bound is one still takes a part of a request split
-/// in two, and no part of a request split in three.
 #[tokio::test]
 async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
     let config = EncoderConfig {
@@ -1316,9 +1288,6 @@ async fn admit_takes_a_part_of_two_under_an_image_bound_of_one() {
     );
 }
 
-/// A preprocessing failure publishes the typed gRPC status (including media
-/// fault/code trailers) to the caller and still sends `forget` to wake early
-/// prefill waiters, leaving admission state clean.
 #[tokio::test]
 async fn preprocessing_media_fault_preserves_trailers_and_notifies_forget() {
     let processor: EncoderProcessor = Arc::new(|_, _, _| {
@@ -1392,6 +1361,7 @@ fn encoder_server_prepare_warmup_image_runs_before_ready_and_releases_budget() {
                         placeholder_lengths: vec![4],
                         second_per_grid_ts: None,
                         second_per_grid_shape: Vec::new(),
+                        video_timestamps: None,
                         item_hashes: vec!["aa".repeat(32)],
                     }],
                     shm_name: Some("smg-epd-warmup.bin".into()),
@@ -1527,7 +1497,6 @@ fn encoder_server_prepare_warmup_image_times_out_when_processor_stalls() {
     assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
     started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
-    // CPU permit, byte reservation, and active count stay held while the stalled processor runs.
     assert_eq!(
         server.active(),
         1,
@@ -1616,7 +1585,6 @@ fn encoder_server_prepare_warmup_image_cancels_promptly_on_drain() {
     );
     drain_thread.join().unwrap();
 
-    // Even after drain returns Cancelled promptly, in-flight capacity stays held until work finishes.
     assert_eq!(server.active(), 1);
     assert_eq!(server.runtime.cpu.available_permits(), 0);
     assert_eq!(server.runtime.cpu_budget.used.load(Ordering::Acquire), 128);
@@ -1654,7 +1622,6 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
     });
 
     let server = EncoderServer::start(cfg, processor).unwrap();
-    // Hold the sole CPU permit past the warmup deadline.
     let held_permit = server.runtime.cpu.clone().try_acquire_owned().unwrap();
     let err = server
         .prepare_warmup_image(
@@ -1665,7 +1632,6 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
         .unwrap();
     assert_eq!(err.code(), tonic::Code::DeadlineExceeded);
 
-    // Release the permit after expiry and verify the expired owner never starts the processor.
     drop(held_permit);
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
@@ -1676,4 +1642,92 @@ fn encoder_server_prepare_warmup_image_does_not_start_processor_after_deadline()
     assert_eq!(server.active(), 0);
     assert_eq!(server.runtime.cpu.available_permits(), 1);
     server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn encoder_rank_record_stamps_single_rank_mask() {
+    use crate::load_stream::RankedLoads;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config();
+    cfg.control_listen = "127.0.0.1:0".into();
+    cfg.native_commands = format!("ipc://{}/commands.sock", dir.path().display());
+    cfg.native_events = format!("ipc://{}/events.sock", dir.path().display());
+    let server = EncoderServer::start(
+        cfg,
+        Arc::new(|_, _, _| Box::pin(async { Err(Status::unimplemented("unused")) })),
+    )
+    .unwrap();
+    let service = EncoderService {
+        runtime: server.runtime.clone(),
+    };
+    let record = service.rank_record(0).expect("rank 0 record");
+    assert_eq!(record.dp_rank_count, None);
+    assert_eq!(record.dp_rank_mask, Some(0b1));
+    assert!(service.rank_record(1).is_none());
+    server.stop(Duration::from_secs(2)).unwrap();
+}
+
+#[test]
+fn compact_artifact_serializes_video_timestamps_and_omits_when_absent() {
+    let with_timestamps = NativeBatchMeta {
+        pixel_dtype: "bfloat16".into(),
+        pixel_shape: vec![24, 3],
+        pixel_offset: 0,
+        pixel_nbytes: 144,
+        grid_thw: vec![[2, 2, 2], [2, 2, 2], [3, 2, 2]],
+        placeholder_lengths: vec![2, 2, 3],
+        second_per_grid_ts: None,
+        second_per_grid_shape: Vec::new(),
+        video_timestamps: Some(vec![
+            Some(vec![0.25, 1.25]),
+            None,
+            Some(vec![0.5, 1.5, 2.5]),
+        ]),
+        item_hashes: vec!["a".repeat(64), "b".repeat(64), "c".repeat(64)],
+    };
+    let envelope = compact_artifact_v2(None, 0, &[with_timestamps]);
+    let batch_json = &envelope["batches"][0];
+    assert_eq!(
+        batch_json["video_timestamps"],
+        json!([[0.25, 1.25], null, [0.5, 1.5, 2.5]])
+    );
+    assert!(
+        batch_json.get("second_per_grid_ts").is_none(),
+        "second_per_grid_ts must be omitted when None"
+    );
+
+    let roundtrip: NativeBatchMeta = serde_json::from_value(batch_json.clone()).unwrap();
+    assert_eq!(
+        roundtrip.video_timestamps,
+        Some(vec![
+            Some(vec![0.25, 1.25]),
+            None,
+            Some(vec![0.5, 1.5, 2.5]),
+        ])
+    );
+    assert_eq!(roundtrip.second_per_grid_ts, None);
+
+    let without_timestamps = NativeBatchMeta {
+        pixel_dtype: "bfloat16".into(),
+        pixel_shape: vec![8, 3],
+        pixel_offset: 0,
+        pixel_nbytes: 48,
+        grid_thw: vec![[2, 2, 2]],
+        placeholder_lengths: vec![2],
+        second_per_grid_ts: Some(vec![1.0]),
+        second_per_grid_shape: vec![1],
+        video_timestamps: None,
+        item_hashes: vec!["c".repeat(64)],
+    };
+    let legacy_envelope = compact_artifact_v2(None, 0, &[without_timestamps]);
+    let legacy_json = &legacy_envelope["batches"][0];
+    assert!(
+        legacy_json.get("video_timestamps").is_none(),
+        "video_timestamps must be omitted when None for backward compatibility"
+    );
+    assert_eq!(legacy_json["second_per_grid_ts"], json!([1.0]));
+    let legacy_roundtrip: NativeBatchMeta = serde_json::from_value(legacy_json.clone()).unwrap();
+    assert_eq!(legacy_roundtrip.video_timestamps, None);
+    assert_eq!(legacy_roundtrip.second_per_grid_ts, Some(vec![1.0]));
 }

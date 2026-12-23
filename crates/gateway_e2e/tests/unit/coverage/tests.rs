@@ -20,7 +20,6 @@ fn every_path_and_choice_of_the_spec_is_used_by_a_cell_or_listed_as_a_known_gap(
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
 
-/// Each form the walk reads, in the shapes the spec's schema writes them.
 fn schema() -> Value {
     json!({
         "type": "object",
@@ -295,13 +294,16 @@ script:
   - resume: a
   - kill: a
   - health: { worker: a, serving: false }
+  - fault: { worker: a, status: 503 }
   - reports: { worker: a, muted: true }
   - spec: { file: other.yaml }
   - load: { as: traffic, rate: 1 }
   - load_rate: { of: traffic, rate: 2 }
   - end_load: traffic
   - together: [{ send: { as: one } }]
-expect: [{ peak: { a: 1 } }]
+expect:
+  - calls: { method: get_tokenizer, worker: { a: 0 } }
+  - peak: { a: 1 }
 ",
     )?;
     let steps = unsupported

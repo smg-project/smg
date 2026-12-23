@@ -1,52 +1,26 @@
-//! A worker's end of the encode handoff: what its runtime, labels and prepared-input capability
-//! state of how an encoder's output reaches a prefill worker.
-//!
-//! - The form of the handoff is the runtime's ([`encode_handoff`]).
-//! - Under a push, a worker states a role on an EC connector by three labels ([`ec_role`]).
-//! - Under a prepared input, an encoder and a prefill worker each state a contract, the words
-//!   the two must hold alike ([`prepared_contract`]).
-//!
-//! Each rule reads a worker's runtime, labels and type, not a worker object, so a host can
-//! apply it to a registration that has no worker object yet.
-
 use std::{collections::HashMap, fmt::Write as _};
 
 use super::prepared_input::PreparedInputCapability;
 use crate::worker::{RuntimeType, WorkerType};
 
-/// The label that says whether a worker's engine moves an encoder's output
-/// over an EC connector: `true` where it does.
+/// `true` where the worker's engine moves an encoder's output over an EC connector.
 const EC_TRANSFER_LABEL: &str = "supports_ec_transfer";
 
-/// The label of the role a worker takes on its EC connector: `ec_producer`
-/// for an encoder, `ec_consumer` for a prefill worker, or [`EC_BOTH`].
 const EC_ROLE_LABEL: &str = "ec_role";
 
-/// The label that names a worker's EC connector.
 const EC_CONNECTOR_LABEL: &str = "ec_connector";
 
-/// The [`EC_ROLE_LABEL`] value of a worker that takes both roles.
 const EC_BOTH: &str = "ec_both";
 
 /// How an encode worker's output reaches the prefill side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodeHandoff {
-    /// The encoder processes the media itself and transfers its output
-    /// natively, and the prefill worker exports the prepared layout.
     PreparedInput,
-    /// The host mints one bootstrap room per encode item and carries it in the prefill
-    /// request; the prefill side pulls the embedding at the room.
     Rendezvous,
-    /// The encoder answers first, with the transfer handles of its output,
-    /// and pushes that output to the prefill worker over an EC connector.
     Push,
 }
 
-/// The encode handoff of `runtime`: `None` for a runtime that serves no
-/// encode role beside a prefill and decode pair.
-///
-/// The match names every runtime, so a new runtime does not build until
-/// its row is decided here.
+/// The match names every runtime, so a new runtime does not build until its row is decided here.
 pub const fn encode_handoff(runtime: RuntimeType) -> Option<EncodeHandoff> {
     match runtime {
         RuntimeType::Sglang => Some(EncodeHandoff::PreparedInput),
@@ -61,24 +35,15 @@ pub const fn encode_handoff(runtime: RuntimeType) -> Option<EncodeHandoff> {
 }
 
 impl RuntimeType {
-    /// Whether a decode worker of this runtime is held to its `supports_vision` label by a
-    /// request that forwards an image to its decode. Only the runtime whose encoders push their
-    /// output ([`EncodeHandoff::Push`]) is held; a decode of any other runtime takes such a
-    /// request, whatever its label says.
-    ///
-    /// Read from this runtime's row of [`encode_handoff`], so this rule follows that row. A
-    /// decode that states no runtime is held to no label by this rule; what a host says of it is
-    /// the host's own word.
+    /// Whether a decode worker of this runtime is held to its `supports_vision` label by a request
+    /// that forwards an image to its decode.
     pub const fn decode_held_to_vision(self) -> bool {
         matches!(encode_handoff(self), Some(EncodeHandoff::Push))
     }
 }
 
-/// Whether a worker under `labels` states `role` on an EC connector, where
-/// `role` is `ec_producer` or `ec_consumer`. Three labels say so together:
-/// `supports_ec_transfer` says `true`, `ec_role` names the role or
-/// `ec_both`, and `ec_connector` names a connector. A worker that leaves
-/// one out states neither role.
+/// Whether `labels` state EC transfer over a named connector in `role` (`ec_producer` or
+/// `ec_consumer`), a worker in `ec_both` taking either.
 pub fn ec_role(labels: &HashMap<String, String>, role: &str) -> bool {
     let says = |name: &str| labels.get(name);
     says(EC_TRANSFER_LABEL).is_some_and(|value| value == "true")
@@ -86,16 +51,6 @@ pub fn ec_role(labels: &HashMap<String, String>, role: &str) -> bool {
         && says(EC_CONNECTOR_LABEL).is_some_and(|value| !value.is_empty())
 }
 
-/// The contract a worker of type `kind` states under a prepared input, of the capability
-/// `stated` that it carries: the four words the pair rule holds equal between an encoder and a
-/// prefill worker, as one text. `None` for a capability that rule takes on neither side, and
-/// for a worker that is neither an encoder nor a prefill worker.
-///
-/// Which capability the rule takes is [`PreparedInputCapability::serves`]'s answer, asked of
-/// the worker against the other side stating the worker's own words. So an encoder and a
-/// prefill worker of one runtime state one contract exactly where that rule finds the encoder
-/// to serve the prefill worker.
-///
 /// Each word is written behind its length, so two workers state one text only where their four
 /// words are the same, word for word.
 pub fn prepared_contract(stated: &PreparedInputCapability, kind: WorkerType) -> Option<String> {
@@ -120,7 +75,6 @@ pub fn prepared_contract(stated: &PreparedInputCapability, kind: WorkerType) -> 
         ];
         let mut text = String::new();
         for word in words {
-            // Writing to a `String` cannot fail.
             let _ = write!(text, "{}:{word};", word.len());
         }
         text
@@ -132,7 +86,6 @@ mod tests {
     use super::*;
     use crate::pd::prepared_input::{LAYOUT, VERSION};
 
-    /// Each runtime's row: three state a form, the other five none.
     #[test]
     fn a_runtime_states_its_form_of_the_encode_handoff() {
         use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
@@ -151,8 +104,6 @@ mod tests {
         }
     }
 
-    /// Only the runtime whose encoders push is held to its vision label. Each answer is pinned
-    /// by name, so a row of `encode_handoff` that moves into or out of `Push` fails here.
     #[test]
     fn one_runtimes_decode_is_held_to_its_vision_label() {
         use RuntimeType::{External, Generic, Mlx, Sglang, TokenSpeed, Trtllm, Unspecified, Vllm};
@@ -171,8 +122,6 @@ mod tests {
         }
     }
 
-    /// The transfer label is read as written, a role label names its role or both, and an empty
-    /// connector names none. Rows spell labels and roles as words, which pins the constants.
     #[test]
     fn a_worker_states_a_role_by_its_three_labels() {
         let rows = [
@@ -207,7 +156,6 @@ mod tests {
         }
     }
 
-    /// A capability the pair rule takes on the side `role` names.
     fn capability(role: &str) -> PreparedInputCapability {
         PreparedInputCapability {
             version: VERSION,
@@ -223,9 +171,6 @@ mod tests {
         }
     }
 
-    /// Workers the pair rule takes state one text; other types, a capability naming another
-    /// side, and one the rule takes on no side state none. A changed word, or a letter moved
-    /// between words, changes the text.
     #[test]
     fn an_encoder_and_a_prefill_state_one_contract_where_the_rule_takes_them() {
         let text = "10:revision-a;11:processor-a;7:float16;12:embeddings-a;";

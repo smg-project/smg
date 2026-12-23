@@ -35,8 +35,6 @@ async fn an_accepted_spec_publishes_its_bytes_and_waits_for_next_generation_and_
     fs::write(dir.path().join(SPEC_FILE), b"old spec\n").unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&reads);
-    // Read 0: baseline; read 1: still old; read 2: mid-apply (generation moved, applied not yet);
-    // read 3+: both advanced.
     let page = move |read: usize| {
         seen.fetch_max(read + 1, Ordering::SeqCst);
         match read {
@@ -134,7 +132,6 @@ async fn an_unexpected_refusal_or_apply_fails_immediately() {
     let client = http::client().unwrap();
     let mut open = JoinSet::new();
 
-    // Expected apply, got refusal.
     let mut bed = bed_of(&[]);
     *metrics_of(&mut bed) = format!(
         "{}/metrics",
@@ -163,7 +160,6 @@ async fn an_unexpected_refusal_or_apply_fails_immediately() {
     let text = format!("{error:#}");
     assert!(text.contains("refused `spec-2.yaml`"), "{text}");
 
-    // Expected refusal, got apply.
     let mut bed = bed_of(&[]);
     *metrics_of(&mut bed) = format!(
         "{}/metrics",
@@ -201,7 +197,6 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
     let dir = tempfile::tempdir().unwrap();
     let client = http::client().unwrap();
 
-    // Timeout when metrics never move.
     let mut bed = bed_of(&[]);
     *metrics_of(&mut bed) = format!("{}/metrics", writing(|_| spec_page(1, 1, 0)));
     with_spec(&mut bed, dir.path().to_path_buf(), "spec-2.yaml", b"same\n");
@@ -227,7 +222,6 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
         "{text}"
     );
 
-    // Missing spec metrics on the page.
     let empty = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     let mut bed = bed_of(&[]);
     *metrics_of(&mut bed) = format!("{}/metrics", writing(move |_| empty.to_string()));
@@ -245,7 +239,6 @@ async fn a_spec_change_fails_on_timeout_missing_metrics_and_failed_open_request(
     .unwrap_err();
     assert!(format!("{error:#}").contains(SPEC_GENERATION), "{error:#}");
 
-    // Failed open request interrupts the wait immediately.
     let mut bed = bed_of(&[]);
     *metrics_of(&mut bed) = format!("{}/metrics", writing(|_| spec_page(1, 1, 0)));
     with_spec(&mut bed, dir.path().to_path_buf(), "spec-2.yaml", b"new\n");
@@ -288,8 +281,6 @@ async fn an_accepted_spec_captures_a_fresh_post_apply_snapshot_for_the_same_gene
     fs::write(dir.path().join(SPEC_FILE), b"old spec\n").unwrap();
     let reads = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&reads);
-    // Read 0: baseline gen 1; read 1: gen 2 already visible while admissions still came from gen 1;
-    // read 2: fresh scrape at gen 2 containing the newly added rate-limit row.
     let page = move |read: usize| {
         seen.fetch_max(read + 1, Ordering::SeqCst);
         match read {
@@ -340,8 +331,6 @@ async fn an_accepted_spec_captures_a_fresh_post_apply_snapshot_for_the_same_gene
     );
     assert!(reads.load(Ordering::SeqCst) >= 3);
 
-    // If the generation advances again between confirmation and the fresh scrape, keep scraping
-    // until two consecutive reads agree on the same passing generation.
     let mut bed = bed_of(&[]);
     *metrics_of(&mut bed) = format!(
         "{}/metrics",

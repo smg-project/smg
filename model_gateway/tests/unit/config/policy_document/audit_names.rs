@@ -1,24 +1,17 @@
 //! A profile under the prefix `audit/`, which an audit keeps. A spec file that writes one does not
-//! start this gateway: the start refuses it by the profile's name, in the words a controller's door
-//! refuses the same file by. A spec that a controller pushes may write one, and a gateway under
-//! that controller takes it.
+//! start this gateway: the start refuses it by the profile's name.
 
 use smg_grand_central::document::operator::{dry_run_against, Format};
 use tempfile::tempdir;
 
 use super::*;
 
-/// A spec file as an audit's composed document reads: one binding of the profile `default`, and the
-/// profile `shadow` beside it as that binding's shadow.
 fn shadowed_by(shadow: &str) -> String {
     format!(
         "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n  {shadow}:\n    filter: [healthy]\n    pick: random\nbindings:\n  - match: {{ model: \"*\" }}\n    profile: default\n    shadow: {shadow}\n"
     )
 }
 
-/// What this gateway's start answers the spec file `text`: the builder reads the file as it reads
-/// the one `--policy-spec` names, and the check is the start's own, of the document in force over
-/// the gateway's table.
 fn started(text: &str) -> Result<(), SpecError> {
     let dir = tempdir().expect("a temporary directory");
     let path = dir.path().join("routing.yaml");
@@ -35,8 +28,6 @@ fn started(text: &str) -> Result<(), SpecError> {
     config.hosted_policy(&document, &stages).map(|_| ())
 }
 
-/// The words a controller's door refuses the spec file `text` in: the crate's own pass of a
-/// document an operator hands over, run dry against a stock spec that stands.
 fn refused_at_the_door(text: &str) -> String {
     let config = RouterConfig::default();
     let stages = config.stage_table(None);
@@ -49,8 +40,6 @@ fn refused_at_the_door(text: &str) -> String {
     refused.expect_err("the door refuses the file").to_string()
 }
 
-/// A spec file with a profile under `audit/` does not start a gateway: the start names the profile,
-/// as a controller's door does, even beside a fault of the document's own check.
 #[test]
 fn a_start_refuses_a_spec_file_that_writes_a_profile_under_the_audits_prefix() {
     assert_eq!(started(&shadowed_by("late")), Ok(()));
@@ -70,8 +59,6 @@ fn a_start_refuses_a_spec_file_that_writes_a_profile_under_the_audits_prefix() {
     assert_eq!(refused.to_string(), refused_at_the_door(&faulted));
 }
 
-/// A call of a controller's control scope as an operator makes it: under a
-/// principal the listener is told.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn as_operator<T>(message: T) -> tonic::Request<T> {
     let mut call = tonic::Request::new(message);
@@ -80,27 +67,18 @@ fn as_operator<T>(message: T) -> tonic::Request<T> {
     call
 }
 
-/// A spec that a controller pushes may write a profile under `audit/`, and a gateway under that
-/// controller takes it, though a start refuses the same text.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_under_the_audits_prefix(
-) {
-    use std::time::Duration;
-
+async fn a_controller_refuses_audit_apply_and_keeps_the_file_spec() {
     use smg_grand_central::service::{
         controller::{Controller, Scope, State},
         proto::{
-            grand_central_client::GrandCentralClient, ApplyMode, ApplyRequest, GatewayAckRow,
-            GetPolicySpecRequest,
+            grand_central_client::GrandCentralClient, ApplyMode, ApplyRequest, GetPolicySpecRequest,
         },
     };
     use tokio::sync::oneshot;
 
-    use crate::app_context::{
-        worker_follower_tests::{controller_config, until, PUSHED},
-        AppContext,
-    };
+    use crate::app_context::worker_follower_tests::{controller_config, PUSHED};
 
     let file = tempfile::NamedTempFile::new().expect("a spec file");
     std::fs::write(file.path(), PUSHED[1]).expect("the file's spec is written");
@@ -116,11 +94,8 @@ async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_
         .spec_file(file.path())
         .await
         .expect("the controller takes the file's spec");
-    let addresses = controller.addresses();
-    let address = addresses
-        .of(Scope::Gateway)
-        .expect("the gateway scope is mounted");
-    let control = addresses
+    let control = controller
+        .addresses()
         .of(Scope::Control)
         .expect("the control scope is mounted");
     let mut readiness = controller.readiness();
@@ -129,25 +104,8 @@ async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_
         let _ = stopped.await;
     });
 
-    let gateway = async {
+    let probe = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
-        let config = RouterConfig {
-            grand_central: true,
-            grand_central_address: Some(address.to_string()),
-            ..RouterConfig::default()
-        };
-        let app = AppContext::from_config(config, 60, None, None)
-            .await
-            .expect("the gateway starts");
-        // The digest of the spec in force on the gateway's own engine.
-        let in_force = || {
-            let engine = app.policy_registry.engine();
-            let spec = engine.expect("the gateway's own engine").spec();
-            spec.digest().map(|digest| digest.to_string())
-        };
-
-        // The audit: the controller runs the file's spec with the audited
-        // profile beside it, under the prefix.
         let mut client = GrandCentralClient::connect(format!("http://{control}"))
             .await
             .expect("the control listener accepts");
@@ -155,49 +113,20 @@ async fn a_gateway_under_a_controller_takes_a_pushed_spec_that_writes_a_profile_
         audit.document = PUSHED[0].into();
         audit.format = "yaml".to_owned();
         audit.mode = ApplyMode::Audit.into();
-        audit.expected_digest = String::new();
-        let audited = client.apply_policy_spec(as_operator(audit)).await;
-        let audited = audited.expect("the apply call").into_inner();
-        assert!(audited.accepted, "{audited:?}");
-        let read = client.get_policy_spec(as_operator(GetPolicySpecRequest::default()));
-        let composed = read.await.expect("the spec read call").into_inner();
-        assert_eq!(composed.digest, audited.digest);
-        let composed = String::from_utf8(composed.document).expect("a YAML document");
-        assert!(composed.contains("shadow: audit/default"), "{composed}");
-
-        // The gateway takes the push: its own engine runs that spec, and
-        // the controller holds its answer to that generation.
-        until("the audit's spec in force at the gateway", || {
-            in_force().as_deref() == Some(audited.digest.as_str())
-        })
-        .await;
-        let taken = |acks: &[GatewayAckRow]| match acks {
-            [row] => row.accepted && row.generation == audited.generation,
-            _ => false,
-        };
-        let answered = async {
-            loop {
-                let read = client.get_policy_spec(as_operator(GetPolicySpecRequest::default()));
-                let acks = read.await.expect("the spec read call").into_inner().acks;
-                if taken(&acks) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(20), answered)
+        let refused = client
+            .apply_policy_spec(as_operator(audit))
             .await
-            .expect("the gateway's answer reaches the controller");
-
-        // The same text as a start's own file is refused.
-        let refused = started(&composed).expect_err("a kept name");
-        assert!(
-            matches!(&refused, SpecError::Reserved { path, .. } if path == "profiles.audit/default"),
-            "{refused}"
-        );
-
+            .expect_err("audit mode refused");
+        assert_eq!(refused.code(), tonic::Code::Unimplemented, "{refused:?}");
+        let standing = client
+            .get_policy_spec(as_operator(GetPolicySpecRequest::default()))
+            .await
+            .expect("the spec read call")
+            .into_inner();
+        assert_eq!(standing.generation, 1);
+        assert_eq!(standing.document, PUSHED[1].as_bytes());
         stop.send(()).expect("the controller still serves");
     };
-    let (served, ()) = tokio::join!(served, gateway);
+    let (served, ()) = tokio::join!(served, probe);
     served.expect("the controller stops clean");
 }

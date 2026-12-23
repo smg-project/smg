@@ -1,17 +1,3 @@
-//! The Helm chart's Grafana dashboard queries only families the gateway
-//! describes.
-//!
-//! The dashboard ships as JSON inside a ConfigMap template under
-//! `deploy/helm/smg`. The test lifts that JSON out of the template (the chart
-//! escapes the braces of a legend's `{{label}}` and names the uid through an
-//! `include`), parses it, and holds every `smg_*` family a panel queries
-//! against the families the workspace describes with `describe_counter!`,
-//! `describe_gauge!` and `describe_histogram!`, named by a literal, by a
-//! constant of the same file, or by a constant path into another file
-//! (`telemetry::OUTPUTS`) whose name has one value across the sources. A
-//! panel written against a name the code never had is empty on a real
-//! scrape, and nothing else notices.
-
 #![expect(clippy::expect_used, reason = "test failures should panic")]
 
 use std::{
@@ -27,9 +13,6 @@ use super::{repo_root, rust_files};
 const DASHBOARD: &str = "deploy/helm/smg/templates/grafana-dashboard.yaml";
 const SOURCE_ROOTS: &[&str] = &["model_gateway/src", "crates"];
 
-/// The dashboard JSON as the chart renders it: the ConfigMap's
-/// `smg-dashboard.json` block, de-indented, with the brace escapes resolved
-/// and the `include` that names the uid replaced by a name.
 fn rendered_dashboard() -> String {
     let template =
         fs::read_to_string(repo_root().join(DASHBOARD)).expect("the chart ships the dashboard");
@@ -52,8 +35,6 @@ fn rendered_dashboard() -> String {
         .into_owned()
 }
 
-/// Every panel of `container`, the children of a row included: a collapsed
-/// Grafana row keeps its panels under its own `panels` key.
 fn panels(container: &Value) -> Vec<&Value> {
     container["panels"]
         .as_array()
@@ -65,13 +46,10 @@ fn panels(container: &Value) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
-/// A panel's title, or nothing.
 fn title(panel: &Value) -> &str {
     panel["title"].as_str().unwrap_or_default()
 }
 
-/// A panel's PromQL, one entry per target; a target without an `expr` is
-/// the empty string.
 fn queries(panel: &Value) -> Vec<&str> {
     panel["targets"]
         .as_array()
@@ -84,7 +62,6 @@ fn queries(panel: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// The families the workspace describes, and the histograms among them.
 #[derive(Default)]
 struct Catalogue {
     families: BTreeSet<String>,
@@ -107,9 +84,8 @@ impl Catalogue {
             .iter()
             .map(|path| fs::read_to_string(path).expect("a source file reads"))
             .collect();
-        // A constant named by path (`telemetry::OUTPUTS`) lives in another
-        // file: every source's constants by name, usable while the name has
-        // one value across the sources.
+        // A constant named by path (`telemetry::OUTPUTS`) lives in another file, so it is usable
+        // only while its name has one value across the sources.
         let mut everywhere: HashMap<&str, BTreeSet<&str>> = HashMap::new();
         for text in &texts {
             for cap in constant.captures_iter(text) {
@@ -151,8 +127,6 @@ impl Catalogue {
         catalogue
     }
 
-    /// The described family a series name belongs to: a family's own name,
-    /// or a histogram's `_bucket`, `_sum` or `_count` series.
     fn family_of<'a>(&self, series: &'a str) -> Option<&'a str> {
         if self.families.contains(series) {
             return Some(series);

@@ -1,5 +1,3 @@
-//! Chat preparation stage: Filter tools, process messages, tokenize, build constraints
-
 use std::sync::Arc;
 
 use axum::response::Response;
@@ -28,13 +26,11 @@ use crate::routers::{
     },
 };
 
-/// Chat preparation stage
-///
-/// Extracts chat-specific preparation logic from the old unified PreparationStage.
-/// This is a direct extraction without architectural changes.
+/// Only the resolved profile refused the content. The canonical profile accepted it.
+#[derive(Clone, Copy)]
+pub(crate) struct ProfileContentRefusal;
+
 pub(crate) struct ChatPreparationStage {
-    /// The pools whose workers this pipeline's requests can reach (the
-    /// mode's pools): the multimodal wire dtype is resolved over them.
     wire_pools: &'static [RoutingPool],
 }
 
@@ -45,9 +41,6 @@ impl ChatPreparationStage {
 }
 
 impl ChatPreparationStage {
-    /// The stage's work. The chat+generate dispatcher calls this directly, so
-    /// the stage's future lives inline in the dispatcher's: one box per stage
-    /// call, not a second one for a boxed trait method.
     pub(crate) async fn prepare(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         let request = ctx.chat_request_arc();
         self.prepare_chat(ctx, &request).await?;
@@ -72,35 +65,49 @@ impl ChatPreparationStage {
     }
 }
 
-/// The chat request → prepared inputs pipeline, shared by the chat endpoint
-/// and the transcription endpoint (whose backend request is chat-shaped).
-///
-/// Applies the model's chat template + multimodal expansion, tokenizes,
-/// derives `skip_special_tokens`, and builds the stop decoder — writing the
-/// intermediate/decoder/skip-special onto `ctx.state`. Returns the pieces the
-/// caller stores in its own `PreparationOutput` variant. Does NOT set
-/// `ctx.state.preparation`.
+/// On failure only, check the same content and, if planning failed, the same media order
+/// with the canonical profile's visible tools. A profile mismatch alone proves nothing.
+fn content_refusal(
+    request: &ChatCompletionRequest,
+    provider: ProviderProfile,
+    media_listing: utils::MediaListing,
+    message: String,
+    accepts_plan: impl FnOnce(&ChatCompletionRequest) -> bool,
+) -> Response {
+    let mut response = error::bad_request("unsupported_content_part", message);
+    let canonical = ProviderProfile::for_model(&request.model);
+    if canonical != provider {
+        let original = utils::request_as_rendered_for(request, canonical);
+        if utils::validate_chat_template_content_parts(&original, canonical, media_listing).is_ok()
+            && accepts_plan(&original)
+        {
+            response.extensions_mut().insert(ProfileContentRefusal);
+        }
+    }
+    response
+}
+
+/// Writes the intermediate, stop decoder and skip-special onto `ctx.state` but does not set
+/// `ctx.state.preparation`; the caller stores the returned pieces.
 pub(crate) async fn prepare_chat_like(
     ctx: &mut RequestContext,
     request: &Arc<ChatCompletionRequest>,
     wire_pools: &'static [RoutingPool],
 ) -> Result<(Vec<u32>, ProcessedMessages, symphony::PreparedConstraint), Response> {
-    // The model's provider profile, derived once for the request, before the
+    // The model's provider profile, the route's or else derived once here, before the
     // tools the prompt lists and the render that read it (the thinking the
     // prompt is rendered with); the stages after this one read it from the
     // state (the output budget, the constraint's tool-call reading, the
     // response spec).
-    let provider = ProviderProfile::for_model(&request.model);
-    ctx.state.provider = Some(provider);
+    let provider = *ctx
+        .state
+        .provider
+        .get_or_insert_with(|| ProviderProfile::for_model(&request.model));
     // Validate against the rendered tool set, which allowed_tools (or the
     // profile, `ProviderProfile::prompt_tools`) may narrow.
     let mut body_ref = utils::request_as_rendered_for(request, provider);
-    // How this request's road lists its media. The prepared-input road built
-    // its list ahead of this stage, in request order, and binds the prompt's
-    // placeholders in that order: until that list follows the rendered
-    // prompt, the stage keeps such a request to the roles and to the plan
-    // that order is right for. Every other road lists its media as the
-    // prompt holds them.
+    // The prepared-input road built its media list in request order ahead of this stage and binds
+    // the prompt's placeholders in that order.
     let media_listing = if matches!(
         ctx.state.encode_outputs,
         Some(EncodeOutputs::PreparedInput(_))
@@ -109,8 +116,8 @@ pub(crate) async fn prepare_chat_like(
     } else {
         utils::MediaListing::AsRendered
     };
-    utils::validate_chat_template_content_parts(&body_ref, media_listing)
-        .map_err(|e| error::bad_request("unsupported_content_part", e))?;
+    utils::validate_chat_template_content_parts(&body_ref, provider, media_listing)
+        .map_err(|message| content_refusal(request, provider, media_listing, message, |_| true))?;
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
         let tokenizer =
@@ -138,28 +145,27 @@ pub(crate) async fn prepare_chat_like(
         )
         .map_err(|e| error::bad_request("stop_token_ids_invalid_id", e))?;
 
-        // The plan of the request's media. A road that lists them as the
-        // prompt holds them refuses, here, a media part in a message the
-        // rendered prompt leaves out (the template takes that message as
-        // text alone): as at the door above, before anything of the request
-        // is counted, fetched or sent. The count of the declared tools tells
-        // an empty list, which renders no tools message, from one that does.
         let plan = match media_listing {
-            utils::MediaListing::AsRendered => multimodal::media_plan_chat_as_rendered(
-                &request.messages,
-                &request.other,
-                &*tokenizer,
-                body_ref.tools.as_deref().map(<[_]>::len),
-            )
-            .map_err(|e| error::bad_request("unsupported_content_part", e))?,
+            utils::MediaListing::AsRendered => {
+                let plan_for = |rendered: &ChatCompletionRequest| {
+                    multimodal::media_plan_chat_as_rendered(
+                        &request.messages,
+                        &request.other,
+                        &*tokenizer,
+                        rendered.tools.as_deref().map(<[_]>::len),
+                    )
+                };
+                plan_for(&body_ref).map_err(|message| {
+                    content_refusal(request, provider, media_listing, message, |original| {
+                        plan_for(original).is_ok()
+                    })
+                })?
+            }
             utils::MediaListing::RequestOrder => {
                 multimodal::media_plan_chat(&request.messages, &request.other)
             }
         };
 
-        // The media-part order and, for a request with media, the plan and
-        // the placeholder tokens, resolved from the registries as the
-        // Messages stage resolves them (`multimodal::resolve_media`).
         let model_id = ctx.input.model_id.as_str();
         let media = multimodal::resolve_media(
             &ctx.components,
@@ -184,13 +190,8 @@ pub(crate) async fn prepare_chat_like(
                 media.placeholders(),
                 media_order,
                 provider,
-                // Asked once at most, and only for a history that holds a
-                // thought beside calls or a turn of several calls: the table
-                // that reads the model is decided for it as
-                // `reading::prepare` decides it below.
+                ctx.input.message_index_map.as_ref(),
                 &|| reading::call_turns(&ctx.components, &ctx.input.model_id, &request.model),
-                // Asked only for a request that declares a tool with no
-                // description: the same table, by the same rule.
                 &|| {
                     reading::needs_tool_descriptions(
                         &ctx.components,
@@ -198,12 +199,7 @@ pub(crate) async fn prepare_chat_like(
                         &request.model,
                     )
                 },
-                // Asked only for a reasoning effort outside `low`, `medium`
-                // and `high`: the same table, by the same rule.
                 &|| reading::clamps_effort(&ctx.components, &ctx.input.model_id, &request.model),
-                // The same three for a render that takes the blocking pool,
-                // which borrows nothing of this task: made from the bound on
-                // alone, over handles of their own.
                 || {
                     let components = Arc::clone(&ctx.components);
                     let (model_id, asked) = (ctx.input.model_id.clone(), Arc::clone(request));
@@ -234,14 +230,8 @@ pub(crate) async fn prepare_chat_like(
             {
                 Ok(msgs) => msgs,
                 Err(e) => {
-                    // Only a refusal typed as the request's own is the
-                    // client's to fix: one WARN with the cause, the answer
-                    // marked reported. Every other failure (a tokenizer with
-                    // no chat template, a render the template did not refuse
-                    // itself) keeps ERROR and stays unmarked; among them the
-                    // failure that is the template's own whatever the request
-                    // holds is answered in the server's class
-                    // (`PromptError::answer`).
+                    // Only a refusal typed as the request's own is the client's to fix: WARN and
+                    // mark it reported; every other failure keeps ERROR and stays unmarked.
                     let refused = e.is_refusal();
                     if refused {
                         warn!(function = "ChatPreparationStage::execute", error = %e, "Failed to process chat messages");
@@ -257,9 +247,6 @@ pub(crate) async fn prepare_chat_like(
                 }
             };
 
-        // Steps 2 and 3: the prompt tokenized the way its renderer said to,
-        // the media anchors checked, the media processed or kept as
-        // references (shared with the Messages stage).
         let RenderedPrompt {
             token_ids,
             multimodal_intermediate,
@@ -275,9 +262,6 @@ pub(crate) async fn prepare_chat_like(
         )
         .await?;
 
-        // Constrain the tools this choice admits, including dynamic tools from
-        // the history. Preparation chooses both their grammar and the format
-        // that will read it on the response.
         let constraint_tools = request.callable_tools_for(provider);
         let switch = utils::chat_reasoning_starts_in_rendered_prefill_for(
             request,
@@ -355,15 +339,8 @@ pub(crate) async fn prepare_chat_like(
     }
 }
 
-/// Whether the engine drops its special tokens from the response. A reasoning
-/// parser or a table whose markers are special tokens needs them kept, whatever
-/// the request says; a JSON-schema constraint forces the call's JSON, so there
-/// are no markers to keep and the request's own setting stands; a request that
-/// offers tools the model may call (declared at the request level or on a
-/// message, see `ChatCompletionRequest::declares_tools`, the calls not switched
-/// off by `tool_choice: none`) keeps them for the tool parser's markers; any
-/// other request keeps its own setting. `provider` is the model's profile as
-/// preparation derived it once.
+/// A reasoning parser or a table whose markers are special tokens needs them kept, whatever the
+/// request says.
 fn skips_special_tokens(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
@@ -387,23 +364,15 @@ fn skips_special_tokens(
     }
 }
 
-/// Whether the body's own format fields hold the output to a grammar: a
-/// `json_object`, `json_schema` or `structural_tag` response format, a `regex`
-/// or an `ebnf`. A `text` format holds it to nothing, as request building
-/// reads it (`response_format_constraint`): its request reads as one with no
-/// format.
+/// A `text` format constrains nothing, as request building reads it (`response_format_constraint`).
 fn own_format_constrains(request: &ChatCompletionRequest) -> bool {
     !matches!(request.response_format, None | Some(ResponseFormat::Text))
         || request.regex.is_some()
         || request.ebnf.is_some()
 }
 
-/// What the prepared set of the tools the template rendered keeps for its
-/// forced calls (`kept`, `utils::prepared_tools`), for a constraint over
-/// `callable`: handed where the constraint reads the very list the template
-/// rendered (the same slice of the request, by address and length), and
-/// nothing where the choice narrows the tools or a message declares more: the
-/// tag is then of another list and is built for its request alone.
+/// Handed only when the constraint reads the very list the template rendered (the same slice, by
+/// address and length).
 fn kept_for_callable<'a>(
     kept: Option<&'a utils::ForcedCalls>,
     rendered: Option<&[Tool]>,

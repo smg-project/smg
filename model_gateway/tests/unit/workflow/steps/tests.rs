@@ -133,19 +133,16 @@ fn startup_delay(config: &RouterConfig) -> Option<Duration> {
 #[test]
 fn startup_check_interval_drives_detect_poll_cadence() {
     let retry = detect_step(&config_with(1800, 30));
-    // The dead knob now drives the retry cadence: poll every 30s.
     match retry.backoff {
         BackoffStrategy::Fixed(d) => assert_eq!(d, Duration::from_secs(30)),
         other => panic!("expected Fixed(check_interval), got {other:?}"),
     }
-    // Attempts span the timeout budget at that cadence:
-    // ceil(1800 * 0.9 / 30) = 54.
+    // Attempts span the timeout budget at that cadence: ceil(1800 * 0.9 / 30) = 54.
     assert_eq!(retry.max_attempts, 54);
 }
 
 #[test]
 fn startup_attempts_scale_with_check_interval() {
-    // Halving the interval doubles the attempt budget for the same timeout.
     let coarse = detect_step(&config_with(1800, 60));
     let fine = detect_step(&config_with(1800, 30));
     assert_eq!(coarse.max_attempts, 27);
@@ -162,13 +159,9 @@ fn startup_attempts_have_a_floor_for_tiny_timeouts() {
 
 #[test]
 fn startup_delay_defers_first_probe() {
-    // The delay knob becomes a one-time wait on the entry step, before any
-    // engine probing begins.
     let mut config = config_with(1800, 30);
     config.worker_startup_delay_secs = 120;
     assert_eq!(startup_delay(&config), Some(Duration::from_secs(120)));
-    // The detection, the worker crate's step, waits on that entry step
-    // and carries no delay of its own: the worker is left alone once.
     let workflow = create_worker_registration_workflow(&config);
     let detection = workflow
         .steps
@@ -186,7 +179,6 @@ fn startup_delay_defers_first_probe() {
 
 #[test]
 fn zero_startup_delay_leaves_probe_immediate() {
-    // Default (0) preserves the immediate-check behavior: no delay is set.
     let config = config_with(1800, 30);
     assert_eq!(config.worker_startup_delay_secs, 0);
     assert_eq!(startup_delay(&config), None);
@@ -200,7 +192,6 @@ fn step<'a>(
     workflow.steps.iter().find(|step| step.id == id).unwrap()
 }
 
-/// Each local step writes the run's data before the next one reads it.
 #[test]
 fn a_local_workers_steps_write_the_data_one_after_another() {
     let workflow = create_worker_registration_workflow(&config_with(1800, 30));
@@ -241,12 +232,10 @@ fn a_local_workers_steps_write_the_data_one_after_another() {
         dependents.sort_unstable();
         dependents
     };
-    // Classification also starts the external branch.
     for pair in line[1..].windows(2) {
         assert_eq!(dependents(pair[0]), [pair[1]], "{}", pair[0]);
     }
     assert_eq!(dependents(CHECK_LOCAL_WORKER_STEP), [REGISTER_WORKERS_STEP]);
-    // The check step as it is defined: one try of five seconds that fails the workflow.
     let check = step(&workflow, CHECK_LOCAL_WORKER_STEP);
     assert_eq!(check.id, StepId::new("check_local_worker"));
     assert_eq!(check.name, "Check Local Worker");
@@ -300,9 +289,8 @@ async fn an_unknown_parser_override_fails_the_registration_and_writes_no_worker(
         )
         .await
         .unwrap();
-    // The registration ends in a fraction of a second alone and takes
-    // seconds beside the crate's other tests: the wait is long enough
-    // for that, and ends where the workflow does.
+    // The registration can take seconds beside the crate's other tests; the wait ends with the
+    // workflow.
     let state = engine
         .wait_for_terminal_state(id, url, Duration::from_secs(60))
         .await

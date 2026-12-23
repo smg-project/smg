@@ -1,7 +1,3 @@
-//! Caller-supplied facts for [`InProcess::place`](super::InProcess::place).
-//! Placement builds the engine request because it needs the deciders' lists.
-//! [`matched_of`] and [`plain_of`] also work before that request exists.
-
 pub(crate) mod issued;
 
 use std::{cell::Cell, fmt, sync::OnceLock};
@@ -9,7 +5,7 @@ use std::{cell::Cell, fmt, sync::OnceLock};
 use smg_worker::identity::basic::Worker;
 
 use self::issued::IssuedSession;
-use super::{refusal::RefusalBlock, WorkerLists};
+use super::{refusal::RefusalBlock, short_eq, WorkerLists};
 use crate::{
     document::spec::{
         routing_key::{issued_under, KeptName, SourceRead},
@@ -19,23 +15,23 @@ use crate::{
         decision::{LiftedVeto, LimitAmount},
         decision_engine::{Plain, TextKey, TokenKey},
         demands::Demands,
-        framework::EncodeItems,
+        framework::{EncodeItems, MatchedTaker, SingleTakers},
         prompt_hashes::{prompt_bytes_of, prompt_tokens_of, HashSeeds},
-        view::{Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId},
+        view::{
+            tokens_or_text, Header, Identity, MediaCounts, Phase, RequestFacts, WireModes, WorkerId,
+        },
     },
     policies::consistent_hashing::LentRing,
 };
 
-/// The engine reads only the spec's routing, client, target, priority and view
-/// headers plus host-named headers for decision lookup and profile selection.
-/// [`IssuedSession`] reads the host's request id through its own header reader.
+/// A request's headers as the engine reads them: only the spec's routing, client, target, priority
+/// and view headers, plus host-named headers for decision lookup and profile selection.
 pub trait HeaderRead {
     /// Return the value if present. The caller supplies a lowercase name.
     fn header(&self, name: &str) -> Option<&[u8]>;
 
-    /// The engine parses HTTP header names once at spec application. Override this
-    /// to avoid parsing again per request. The default calls [`Self::header`] with
-    /// lowercase text. Non-HTTP names go directly to that method as written.
+    /// The value of the header `name`, parsed once at spec application; the default asks
+    /// [`Self::header`] with its lowercase text.
     fn header_by(&self, name: &http::HeaderName) -> Option<&[u8]> {
         self.header(name.as_str())
     }
@@ -54,13 +50,13 @@ impl HeaderRead for () {
 /// Use lowercase names. The first duplicate wins.
 impl<const N: usize> HeaderRead for [(&str, &str); N] {
     fn header(&self, name: &str) -> Option<&[u8]> {
-        let (_, value) = self.iter().find(|(held, _)| *held == name)?;
+        let (_, value) = self
+            .iter()
+            .find(|(held, _)| short_eq::outlined(held, name))?;
         Some(value.as_bytes())
     }
 }
 
-/// The map keeps lowercase names and returns the first value as bytes.
-/// Sources that need text skip non-text values.
 impl HeaderRead for http::HeaderMap {
     fn header(&self, name: &str) -> Option<&[u8]> {
         self.get(name).map(http::HeaderValue::as_bytes)
@@ -95,7 +91,37 @@ impl<'a> SourceRead<'a> for ByKeptName<'a> {
     }
 }
 
-/// A view lists real headers only, so it needs no issued-id lookup.
+pub(super) struct ShownRead<'r, 'a>(
+    pub(super) &'r AppliedSpec,
+    pub(super) Option<&'r ShownHeaders<'a>>,
+    pub(super) ByKeptName<'a>,
+);
+
+impl<'a> ShownRead<'_, 'a> {
+    #[inline]
+    fn shown(&self, name: &str) -> Option<Option<&'a [u8]>> {
+        let shown = self.1?;
+        let at = u8::try_from(self.0.view_headers().position(|n| short_eq::eq(n, name))?).ok()?;
+        let found = shown.as_slice().iter().find(|h| h.name == at);
+        Some(found.map(|h| h.value.as_bytes()).or_else(|| {
+            ((shown.1[(at >> 6) as usize] & (1 << (at & 63))) != 0).then_some(&[0xFF][..])
+        }))
+    }
+}
+
+impl<'a> SourceRead<'a> for ShownRead<'_, 'a> {
+    #[inline]
+    fn by_name(&self, name: &str) -> Option<&'a [u8]> {
+        self.shown(name).unwrap_or_else(|| self.2.by_name(name))
+    }
+
+    #[inline]
+    fn by_parsed(&self, name: &http::HeaderName) -> Option<&'a [u8]> {
+        self.shown(name.as_str())
+            .unwrap_or_else(|| self.2.by_parsed(name))
+    }
+}
+
 impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     fn by_name(&self, name: &str) -> Option<&'a [u8]> {
         self.header(name)
@@ -106,31 +132,36 @@ impl<'a> SourceRead<'a> for &'a dyn HeaderRead {
     }
 }
 
-/// Index headers by position in the view (at most 256). Use `own` first,
-/// falling back to the request header only if its value is UTF-8.
-#[inline]
+#[inline(always)]
 pub(super) fn shown<'a>(
     spec: &AppliedSpec,
     read: &'a dyn HeaderRead,
-    own: impl Fn(&str) -> Option<&'a str>,
+    own: Option<(u8, &'a str)>,
 ) -> ShownHeaders<'a> {
+    let mut bad = [0u64; 4];
     let stated = |((name, kept), at): ((&str, &KeptName), u8)| {
-        let value = match own(name) {
-            Some(text) => text,
-            None => std::str::from_utf8(kept.read(name, &read)?).ok()?,
+        let value = match own {
+            Some((from, text)) if from == at => text,
+            _ => std::str::from_utf8(kept.read(name, &read)?)
+                .ok()
+                .or_else(|| {
+                    bad[usize::from(at >> 6)] |= 1 << (at & 63);
+                    None
+                })?,
         };
         Some(Header { name: at, value })
     };
     let listed = spec.view_headers_kept().zip(0..=u8::MAX);
-    listed.filter_map(stated).collect()
+    ShownHeaders(listed.filter_map(stated).collect(), bad)
 }
 
 const HEADERS_KEPT_INLINE: usize = 4;
 
-/// Keep view order. A spill moves all headers to the heap, with room for
-/// twice [`HEADERS_KEPT_INLINE`] in the first allocation.
 #[derive(Debug)]
-pub(super) enum ShownHeaders<'a> {
+pub(super) struct ShownHeaders<'a>(ShownList<'a>, [u64; 4]);
+
+#[derive(Debug)]
+enum ShownList<'a> {
     Inline {
         len: usize,
         headers: [Header<'a>; HEADERS_KEPT_INLINE],
@@ -140,14 +171,15 @@ pub(super) enum ShownHeaders<'a> {
 
 impl<'a> ShownHeaders<'a> {
     pub(super) fn as_slice(&self) -> &[Header<'a>] {
-        match self {
-            Self::Inline { len, headers } => &headers[..*len],
-            Self::Spilled(headers) => headers,
+        match &self.0 {
+            ShownList::Inline { len, headers } => &headers[..*len],
+            ShownList::Spilled(headers) => headers,
         }
     }
 }
 
-impl<'a> FromIterator<Header<'a>> for ShownHeaders<'a> {
+impl<'a> FromIterator<Header<'a>> for ShownList<'a> {
+    #[inline(always)]
     fn from_iter<I: IntoIterator<Item = Header<'a>>>(found: I) -> Self {
         let mut found = found.into_iter();
         let mut headers = [Header::default(); HEADERS_KEPT_INLINE];
@@ -169,40 +201,39 @@ impl<'a> FromIterator<Header<'a>> for ShownHeaders<'a> {
     }
 }
 
-/// The caller's lookup keys for a borrowed tree or placement map. Use the same
-/// cache partition as [`Prompt::seeds`]. One entry serves both sides of a pair.
-/// Each decision that reads the tree or map asks once. With no stage reading
-/// either, the entry is never asked. See [`InProcess::place`](super::InProcess::place)
-/// for which target gets the prompt.
+/// The caller's lookup keys for a borrowed tree or placement map.
 pub trait PromptEntry {
-    /// Return `None` without token ids. The partition marker fills whole pages of
-    /// `page` tokens. A hash index asks for the placement map key with a one-token
-    /// page, so the marker is the partition's two ids.
+    /// The lookup key of the prompt's token ids in pages of `page` tokens; `None` without token
+    /// ids.
     fn token_key(&self, page: usize) -> Option<TokenKey<'_>>;
 
-    /// For a borrowed string tree. Keep the default `None` if you have token ids,
-    /// lack text or lend no string tree.
+    /// The lookup key of the prompt's token ids for the prefill side when it differs from
+    /// [`Self::token_key`]; `None` by default.
+    fn prefill_token_key(&self, page: usize) -> Option<TokenKey<'_>> {
+        let _ = page;
+        None
+    }
+
+    /// The lookup key of the prompt's text in a borrowed string tree; `None` by default.
     fn text_key(&self) -> Option<TextKey<'_>> {
         None
     }
 }
 
-/// Build between awaits. Even without an entry, a prompt is neither [`Send`] nor [`Sync`].
+/// A request's prompt for the engine; build it between awaits, as it is neither `Send` nor `Sync`.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct Prompt<'a> {
     pub tokens: Option<&'a [u32]>,
-    /// Token ids take precedence over text.
     pub text: Option<&'a str>,
     /// The caller must distinguish cache partitions. Use [`HashSeeds::PLAIN`] without one.
     pub seeds: HashSeeds,
-    /// Without an entry, a tree lookup can name workers only from the model's cache
-    /// events. A hash lookup names none. See [`PromptEntry`] for the caller's duties.
     pub entry: Option<&'a dyn PromptEntry>,
 }
 
 impl Prompt<'_> {
-    /// Start here outside the crate and assign the fields you have.
+    /// A prompt with no field set: code outside the crate starts here and assigns the fields it
+    /// has.
     pub const NONE: Self = Self {
         tokens: None,
         text: None,
@@ -211,7 +242,6 @@ impl Prompt<'_> {
     };
 }
 
-/// Sizes alone: a client's tokens and text reach no log line.
 impl fmt::Debug for Prompt<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Prompt")
@@ -223,194 +253,60 @@ impl fmt::Debug for Prompt<'_> {
     }
 }
 
-/// A route's per-request test. Put restrictions common to every request in the
-/// worker list. At first placement the rule must be read-only. It may see any listed
-/// worker, ready or not. Refusal at a ready pick overrides earlier approval. Only a later
-/// decode decision may take resources on approval. It tests picks alone, best first,
-/// through the first approval. Inside a decision or retry pick, never call the engine.
-/// A rule panic there reaches the caller and prevents any prompt write it was checking.
-///
-/// # Invariants
-/// - Count named pairs in list order at stated places meeting hard demands. Skip
-///   masked places except for decodes when only the prefill reads the name.
-/// - With only prefill named, check available prefills and each decode once,
-///   even masked or unready decodes.
-/// - With both named, check available workers. If no decode passes and the binding
-///   steers a wholly overloaded pool, test decodes passing every veto but overload.
-/// - With only decode named, check available decodes and available prefills through
-///   the first that opens the pair. Once open, check every stated prefill, ready or not.
-/// - If no available prefill opens a pair naming only its decode and the profile allows
-///   overloaded prefills, repeat the search ignoring only overload. This can repeat checks.
+/// At first placement the rule must be read-only; never call the engine inside a decision or retry
+/// pick, and a rule panic there reaches the caller.
 pub type WorkerRule<'a> = &'a dyn Fn(&dyn Worker) -> bool;
 
-/// Start with [`Self::of`] and set the facts you have. Build a fresh request per
-/// call between awaits. The headers, rule and prompt entry need not be [`Sync`],
-/// so the request is not [`Send`]. Lend empty refusal cells per call. Calls never
-/// clear them, so reusing a cell can expose a previous answer.
-///
-/// `PlacementSide::decode_again` holds the pair lock while calling the rule, headers,
-/// ring, list admission and workers. These callbacks must leave both sides alone.
-/// Sending or dropping either side from a callback would deadlock.
+/// Lend empty refusal cells per call; calls never clear them. `PlacementSide::decode_again` holds
+/// the pair lock during callbacks, so sending or dropping either side from one deadlocks.
 #[non_exhaustive]
 pub struct PlaceRequest<'a> {
-    /// The model the request is for, as its caller resolved it.
     pub model: &'a str,
-    /// One list, a pair with pairing classes, or three lists for an encode request.
     pub lists: WorkerLists<'a>,
     pub prompt: Prompt<'a>,
     pub headers: &'a dyn HeaderRead,
-    /// A routing source when the spec names it. First choice for sample lookup
-    /// (see [`InProcess::explained`](super::InProcess::explained)).
     pub request_id: Option<&'a str>,
-    /// Host id read only for sampling when the request id is absent or empty.
-    /// It supplies no routing value and no lease holds it.
     pub explain_id: Option<&'a str>,
-    /// Lowercase header name for sampling. Read only when sampling is enabled,
-    /// the request id is empty or absent and [`Self::explain_id`] is unset.
     pub explain_id_header: Option<&'a str>,
-    /// With `issue_session_id`, try this last when no other source supplied a key.
-    /// Without it a keyless request stays keyless. See [`IssuedSession`].
     pub issued_session: Option<&'a IssuedSession<'a>>,
     pub tenant: Option<&'a str>,
-    /// [`fingerprint`](crate::engine::fingerprint) of the tenant id, or zero for none.
-    /// Tenant text takes precedence.
     pub tenant_hash: u64,
-    /// Host band (zero for none), shown to plugins if the spec neither sets nor reads priority.
-    /// Else the tenant cap limits the first of mapped `view.priority`, host, tenant or default.
     pub priority: i32,
     pub streaming: bool,
     /// The most tokens the answer may hold. Zero states none.
     pub max_output_tokens: u32,
-    /// All prompts in the body, in tokens, for admission limits only. Zero charges
-    /// no body tokens. Stages, binding matches and send counts still use prompt size.
+    /// For admission limits only. Zero charges no body tokens.
     pub body_tokens: u32,
     pub media: MediaCounts,
     pub demands: Demands,
-    /// For [`WorkerLists::Encode`] only. With `None` place the pair. The call uses
-    /// [`Self::ring`] for items and ignores any ring set in [`EncodeItems`].
     pub encode: Option<EncodeItems<'a>>,
-    /// Zero on the first attempt. A failed pair adds two tried workers per attempt.
     pub attempt: u8,
-    /// Workers sent failed attempts, by id on each side of a pair.
     pub tried: &'a [WorkerId],
     /// Decision budget in microseconds per call. Zero is unbounded and skips the budget clock.
-    /// # Invariants
-    /// - Singles, pairs and encodes get the full budget on the first decision unless
-    ///   the call starts timing early for [`Self::admits`].
-    /// - Start before checking an unnamed request's lists. Checks to count a named
-    ///   worker precede the start. Later decisions deduct elapsed time including pick checks.
-    /// - If time runs out before a decision, shed under `budget` with no side. This
-    ///   also replaces a first `PrefillsFull` wait if rule checks exhaust the budget.
-    /// - If the pending decision is restricted to a rule's prefills because it took
-    ///   no decode, keep the rule's shed instead.
     pub budget_micros: u32,
-    /// Set for another ask on the same attempt without a ticket, e.g. after waiting
-    /// for prefill room. Skip limit charges, admission checks and counts, and holds.
     pub asked_again: bool,
-    /// Why the controller did not place this request. Count a local placement at send.
     #[cfg(feature = "follower")]
     pub without_controller: Option<super::series::ByHost>,
-    /// Ask for a new decode after prefill answers. With after-prefill selection the call
-    /// then books only prefill, subject to the exceptions below. Clear for simultaneous sends.
-    /// # Invariants
-    /// - With one list or none this flag has no effect, even on the plain request test.
-    /// - Book a named decode with prefill, whether one or both sides name workers.
-    ///   A later decision would use the pair's routing value.
-    /// - Book both if the decode must take images (`decode_images` or references with
-    ///   images or video). A later decode decision lacks image facts.
-    /// - Also book both when items leave vision or reference processing to encoders.
-    ///   A later decision would impose that demand on the decode.
     pub decode_again: bool,
-    /// Set when your guard counts this request in flight on the first decode during
-    /// a later decode decision. Otherwise the counts stand. The first decision ignores it.
-    /// # Invariants
-    /// - Subtract one in flight only from that id in the current list. Leave its
-    ///   session key count unchanged. See [`crate::engine::Constraints::counted_on_decode`].
-    /// - Subtract one from that decode's count for the key only if the key matches the
-    ///   guard's, assumed to be the first decision's key.
-    /// - If your guard uses another key, pass it to `Placed::decode_again` for that key.
-    /// - When `Placement::decode_again_keyed` returns a new key, raise its count before
-    ///   lowering the old one, even if the decode stays put.
     pub counted_on_decode: bool,
-    /// One model ring shared by both sides. See [`LentRing::head_position`] for prefix
-    /// lookups and [`RequestFacts::decode_ring_positions`] for different rules per side.
-    /// # Invariants
-    /// - Only a profile using the ring asks for positions, by key text or prefix heads.
-    ///   Without a position (including no heads for a prefix), that side uses its stage's ring.
-    /// - Keep the ring while either side has a position, even with two prefix rules.
-    /// - The encode profile alone determines whether and how to place an item's key
-    ///   text on this ring, even when the request's own profile ignores it.
     pub ring: Option<&'a dyn LentRing>,
-    /// See [`InProcess::place`](super::InProcess::place) for [`WorkerRule`] checks on
-    /// picks, prompt writes and retries. For encode requests check the pair, never encoders.
-    ///
-    /// For unnamed singles under a turn-taking picker or a scorer ordering by its rows,
-    /// check the whole list before deciding, except for the draw below. Include workers
-    /// off the request's wire. Use the matched profile when binding depends on facts.
-    /// If the rule rejects every worker on a nonempty list, shed under `admits` unless
-    /// no worker meets the demands. In that case the decision supplies the refusal.
-    /// Narrowing a list restricts turns and scores to the accepted places. Recheck the pick.
-    /// See `place::single::ruled` for when round-robin can still use one pick.
-    ///
-    /// A plain first attempt without a budget may skip that list check if every single
-    /// place draws two, the list has at least 16 workers and none has multiple ranks.
-    /// Check drawn workers even if unready. Skip refusals and use a successful pick
-    /// without rechecking. A draw that runs out falls back to the list. Earlier misses
-    /// or selective rules on that list can lead to probes or skipped draws even for
-    /// other rules. See `PoolMembers::ruled_draw_behind` and `ruled_draw_out` for the
-    /// probe and backoff rules. These thresholds can change.
-    ///
-    /// After a refused single pick, built-in `passthrough` can continue in order through
-    /// the first admitted eligible worker, checking each subsequent worker once, ready
-    /// or not. Sampling, lease notifications, held places or binding labels preclude
-    /// this shortcut (`place::asks_on`).
-    ///
-    /// For unnamed pairs, check stated prefills before decodes if any possible side
-    /// profile (including a canary) takes turns or orders that side's rows under a
-    /// picker that doesn't draw two. Respect hard demands and [`RuleCell`]. When the
-    /// rule takes workers on both lists and a prefill can pair, a first shed or wait
-    /// stands. If no first pick can be sent, recheck the accepted places.
-    ///
-    /// If the rule leaves no prefill with a partner or rejects every decode,
-    /// decide on the original lists before rechecking both. This first decision
-    /// takes no list turn, as when the rule alone leaves no prefill to count or
-    /// open a named pair. Built-in round-robin uses a separate rotation here.
-    /// A later placement among accepted workers takes a normal turn.
     pub admits: Option<WorkerRule<'a>>,
-    /// Optional [`RuleCell`] for list checks before a decision. Without one each
-    /// applicable request checks the lists afresh.
     pub admits_kept: Option<&'a RuleCell>,
-    /// After the turn, repeat the same placement call with the ticket and remaining
-    /// wait from [`RequestHold::stated`](crate::engine::RequestHold::stated).
     pub ticket: Option<Ticket>,
-    /// Internal fallback when no controller answered and either another ask cannot
-    /// help or the host keeps no ticket of its own.
-    /// # Invariants
-    /// - Judge and charge as an arrival because no controller judged it.
-    /// - The host hears no load reports, so limits requiring reports cannot hold it.
-    /// - Leave unset for the engine's own tickets. Their turns carry bookings.
     pub(crate) unjudged: bool,
-    /// A host may lend a fresh cell to read the veto lifted for the accepted
-    /// target. A later decode reports only a new fallback.
     pub lifted_veto_kept: Option<&'a Cell<LiftedVeto>>,
-    /// Optional cell for [`Self::refusal_amount`]. Only a limit refusal writes it.
     pub refusal_amount_kept: Option<&'a Cell<Option<LimitAmount>>>,
-    /// For `count-only` rate limits, keep the first insufficient amount in [`LimitAmount`]
-    /// order without refusing. Load limits and limits with room leave the cell alone.
     pub would_refuse_kept: Option<&'a Cell<Option<LimitAmount>>>,
-    /// Optional cell for [`Self::refusal_block`], including a scheduler's block on hold.
     pub refusal_block_kept: Option<&'a Cell<Option<RefusalBlock>>>,
     /// In a call that sets a capped band, copy with `made: request.made.clone()` to
     /// preserve it. Outside a call use `made: Default::default()`.
     pub(crate) made: Cell<Option<i32>>,
-    /// Internal fallback after giving up a controller pick. The controller passed
-    /// and charged it, so keep no local charge for token limits at completion.
     pub(crate) passed: bool,
 }
 
 impl<'a> PlaceRequest<'a> {
-    /// A first attempt with only the resolved model and lists. All optional facts,
-    /// flags, counters and output cells start absent, false or zero.
+    /// A first attempt with only the resolved model and lists: everything else starts absent, false
+    /// or zero.
     #[must_use]
     pub fn of(model: &'a str, lists: WorkerLists<'a>) -> Self {
         Self {
@@ -453,17 +349,7 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
-    /// Status and headers from the host engine's rate limit or scheduler. With a
-    /// fresh cell, only a refusal by either or a scheduler hold supplies a block.
     /// Without a cell this returns `None`. Reading preserves the block.
-    ///
-    /// For `Refusal::Limit`, [`Self::refusal_amount`] selects the block. Use the scheduler
-    /// block for `Refusal::Full`. For `Turn::Waited`, keep the block from the call that held
-    /// the request. A new hold under a later spec uses that spec's block.
-    ///
-    /// Controller refusals and tickets supply no local block. When the controller
-    /// doesn't answer, a host ticket or shed at the admission cap supplies the
-    /// host scheduler's block.
     #[must_use]
     pub fn refusal_block(&self) -> Option<RefusalBlock> {
         let kept = self.refusal_block_kept?;
@@ -472,17 +358,19 @@ impl<'a> PlaceRequest<'a> {
         block
     }
 
-    /// Until the call sets a band, this reads the host's number.
+    #[cfg(feature = "follower")]
+    #[inline]
+    pub(super) fn keep_refusal_block(&self, block: Option<RefusalBlock>) {
+        if let (Some(kept), Some(block)) = (self.refusal_block_kept, block) {
+            kept.set(Some(block));
+        }
+    }
+
     #[inline]
     pub(crate) fn band(&self) -> i32 {
         self.made.get().unwrap_or(self.priority)
     }
 
-    /// Read alongside `Refusal::Limit`, which carries no amount. Across refusing
-    /// limits, the first insufficient amount in [`LimitAmount`] order wins.
-    /// A controller refusal uses `Shed.amount`, absent on older controllers.
-    ///
-    /// Without a cell or with a fresh cell and no limit refusal, returns `None`.
     /// A reused cell can retain an earlier amount until another limit refusal.
     #[must_use]
     pub fn refusal_amount(&self) -> Option<LimitAmount> {
@@ -504,14 +392,12 @@ impl<'a> PlaceRequest<'a> {
         }
     }
 
-    pub(super) fn note_decode(&self, first: LiftedVeto, decode: LiftedVeto) {
-        if decode != first {
+    pub(super) fn note_decode(&self, first: LiftedVeto, encode_overload: bool, decode: LiftedVeto) {
+        if decode != first && !(encode_overload && decode == LiftedVeto::Overload) {
             self.note_lifted(decode);
         }
     }
 
-    /// If the host lent a cell, record the local `count-only` amount or the one
-    /// reported by the controller.
     #[inline]
     pub(super) fn would_refuse(&self, amount: LimitAmount) {
         if let Some(kept) = self.would_refuse_kept {
@@ -530,7 +416,6 @@ impl<'a> PlaceRequest<'a> {
         self.attempt != 0 || !self.tried.is_empty()
     }
 
-    /// Request construction and the plain test must agree on whether a later decode was requested.
     pub(super) const fn asks_decode_again(&self) -> bool {
         self.decode_again && matches!(self.lists, WorkerLists::Pair(_) | WorkerLists::Encode(_))
     }
@@ -574,10 +459,6 @@ pub(super) fn tenant_of<'a>(request: &PlaceRequest<'a>) -> Identity<'a> {
 }
 
 impl PlaceRequest<'_> {
-    /// Use this band for decisions, matches and frames. Without a priority table
-    /// use the host's number. Otherwise the placing call sets the capped band once
-    /// and removes it on exit. Without a made band, state the requested band before
-    /// the tenant cap, as on a frame asking the controller.
     #[inline(always)]
     pub(super) fn stated_band(&self, spec: &AppliedSpec) -> i32 {
         let engine = spec.engine();
@@ -590,25 +471,33 @@ impl PlaceRequest<'_> {
         }
     }
 
-    /// Call only before making the band. Resolve requested and capped bands together
-    /// so a configured header and the tenant need only one lookup each.
+    /// Call only before making the band.
     #[inline]
     pub(super) fn made_band(&self, spec: &AppliedSpec) -> (i32, i32) {
         let tenant = tenant_of(self);
         spec.engine()
             .asked_and_cut_band(tenant, self.priority, &self.headers)
     }
+
+    #[inline]
+    pub(super) fn match_single(
+        &self,
+        spec: &AppliedSpec,
+        takers: &SingleTakers,
+        headers: &[Header<'_>],
+    ) -> (Option<MatchedTaker>, usize) {
+        let (tokens, text) = (self.prompt.tokens, self.prompt.text);
+        let size = || tokens_or_text(prompt_tokens_of(tokens), prompt_bytes_of(tokens, text));
+        let band = || {
+            spec.engine()
+                .cut_band(tenant_of(self), self.stated_band(spec))
+        };
+        takers.find(size, band, || tenant_of(self), headers)
+    }
 }
 
-/// A lookup using these facts must agree with the made request. Measure prompt
-/// size in token ids, otherwise bytes. Neither character counts nor block hashes
-/// are needed for that size.
-///
-/// [`super::made::Made::matched`] adds view headers and, for uncached-token estimates,
-/// inputs from the hashed prompt. Early draws and picks require a spec without estimate
-/// matches; models whose bindings read view headers attach them on demand.
-/// When priorities apply and no call made a band, substitute [`PlaceRequest::stated_band`].
-/// Binding lookup applies the tenant cap.
+/// `priority` is the host's number until the call makes a band: a binding lookup before that
+/// takes [`PlaceRequest::stated_band`].
 #[inline]
 pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     let prompt = request.prompt;
@@ -625,16 +514,11 @@ pub(super) fn matched_of<'a>(request: &PlaceRequest<'a>) -> RequestFacts<'a> {
     }
 }
 
-/// The terms of plainness that a request's own fields decide, whatever its lists.
 #[inline(always)]
 fn states_nothing_more(request: &PlaceRequest<'_>) -> bool {
     request.attempt == 0 && request.tried.is_empty() && request.demands.is_none()
 }
 
-/// The made request and an early pick must agree on plainness and size.
-/// `missed` lists unsendable targets from earlier asks in this call. Pass
-/// `places` for restrictions on this ask, except when testing whether a request
-/// held ahead by its route rule would otherwise be plain. Pass `None` then.
 #[inline]
 pub(super) fn plain_of(
     request: &PlaceRequest<'_>,
@@ -649,8 +533,6 @@ pub(super) fn plain_of(
     plain.then(|| request.plain_facts())
 }
 
-/// Plainness for a `Single` request whose encode items `InProcess::placed` already declined,
-/// with no earlier miss or place restriction.
 #[inline]
 pub(super) fn plain_single(request: &PlaceRequest<'_>) -> Option<Plain> {
     debug_assert!(
@@ -660,11 +542,6 @@ pub(super) fn plain_single(request: &PlaceRequest<'_>) -> Option<Plain> {
     states_nothing_more(request).then(|| request.plain_facts())
 }
 
-/// On a one-pick retry the route rule checks up to `MAX_TARGETS` eligible candidates,
-/// skipping tried workers when filtered. Recheck the pick. A refusal then acts like
-/// one on the first attempt. With a rule and an in-order picker avoiding tried workers,
-/// all tried workers must precede the pick. The walk after refusal ignores the filter.
-/// See [`super::PoolMembers::pick_retry`] for when a full decision is required.
 #[derive(Clone, Copy)]
 pub(super) struct Retried<'a> {
     pub(super) tried: &'a [WorkerId],
@@ -672,13 +549,11 @@ pub(super) struct Retried<'a> {
     pub(super) admits: Option<WorkerRule<'a>>,
 }
 
-/// Only the engine issues tickets, via `Unplaced::Held`. The host may read,
-/// copy and compare them. Wait with `InProcess::turn` and return the ticket
-/// in [`PlaceRequest::ticket`] or give it up with `InProcess::give_up`.
+/// Wait with `InProcess::turn` and return the ticket in [`PlaceRequest::ticket`], or give it up
+/// with `InProcess::give_up`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Ticket {
-    /// Unique among tickets issued by this process.
     pub id: u64,
     /// Maximum remaining wait at issue, in microseconds.
     pub max_wait_micros: u32,
@@ -687,20 +562,8 @@ pub struct Ticket {
 /// `None` means the rule rejected no worker.
 pub(super) type Taken = Option<Box<[u32]>>;
 
-/// Cache places accepted by the route rule for checks before a pair
-/// or encode decision. Use only when a profile requires that check, the request
-/// names no worker and neither list specifies places. Fill each side on first use.
-/// Reuse skips the initial list checks, subject to debug assertions. It changes
-/// neither the pick checks nor the retry and turn rules in [`PlaceRequest::admits`].
-///
-/// # Invariants
-/// - Publish a fresh cell with each membership generation, one per rule and
-///   pair of lists. The rule may depend only on worker construction.
-/// - Concurrent fills may both run the rule outside the cell. Neither waits
-///   for the other's checks. One result per list stays.
-/// - Debug assertions recheck each cached list on use and panic on a mismatch.
-/// - Changing the rule can skew turns if it still admits a cached place. If
-///   it admits none, placement can shed with no endpoint despite an uncached match.
+/// Publish a fresh cell with each membership generation, one per rule and pair of lists; the rule
+/// may depend only on worker construction.
 #[derive(Default)]
 pub struct RuleCell {
     pub(super) prefills: OnceLock<Taken>,
@@ -728,3 +591,7 @@ impl fmt::Debug for RuleCell {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/engine/in_process/request/tests.rs"]
+mod tests;

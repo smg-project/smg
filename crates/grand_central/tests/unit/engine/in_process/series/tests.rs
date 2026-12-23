@@ -1,7 +1,3 @@
-//! `InProcess::render_series` appends to the gateway's existing page.
-//! The engine keeps the host count and apply counters across specs. The host gauge
-//! appears once after any admission families and before the spec families.
-
 use std::{
     num::NonZeroU32,
     sync::Arc,
@@ -141,6 +137,50 @@ fn a_page_gains_the_count_of_hosts_and_the_specs_two_families_with_no_admission_
     assert_eq!(appended(engine(false)), told);
 }
 
+#[cfg(feature = "follower")]
+#[tokio::test(start_paused = true)]
+async fn a_keepers_word_dates_the_two_gauges_of_its_controller() {
+    let engine = engine(false);
+    let gauges = || {
+        let page = appended(engine);
+        let families = [
+            "smg_policy_without_controller_seconds",
+            "smg_policy_worker_list_age_seconds",
+        ];
+        families.map(|family| {
+            let row = page
+                .lines()
+                .find_map(|line| line.strip_prefix(family)?.strip_prefix(' '));
+            let typed = times(&page, &format!("# TYPE {family} gauge"));
+            assert_eq!(typed, usize::from(row.is_some()), "{page}");
+            row.map(|seconds| seconds.parse::<f64>().expect("a gauge's seconds"))
+        })
+    };
+    assert_eq!(gauges(), [None, None], "no keeper told the engine");
+
+    engine.link_keeper_started();
+    tokio::time::advance(Duration::from_secs(90)).await;
+    assert_eq!(gauges(), [Some(90.0), None], "from the keeper's start");
+
+    let session = engine.controller_session_started();
+    engine.list_written();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_eq!(gauges(), [Some(0.0), Some(40.0)], "a session stands");
+
+    engine.controller_session_ended(session);
+    tokio::time::advance(Duration::from_millis(1500)).await;
+    assert_eq!(gauges(), [Some(1.5), Some(41.5)], "from the session's end");
+
+    let older = engine.controller_session_started();
+    let newer = engine.controller_session_started();
+    engine.controller_session_ended(older);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(gauges()[0], Some(0.0), "the newer session stands");
+    engine.controller_session_ended(newer);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(gauges()[0], Some(2.0), "from the newer session's end");
+}
+
 #[test]
 fn the_gauge_of_hosts_reads_the_count_stated_last() {
     let engine: &'static InProcess =
@@ -203,7 +243,6 @@ fn an_apply_moves_the_gauge_and_a_refused_one_counts_a_refusal_alone() {
     assert!(admissions.is_some() && admissions < spec, "{told}");
 }
 
-/// The load limit brings in the priority cut counter even before the first request.
 #[test]
 fn an_admission_that_is_on_shows_its_rows_ahead_of_any_request() {
     let told = appended(engine(true));
@@ -250,7 +289,6 @@ fn a_page_shows_what_the_engine_counted() {
     drop(placement);
 }
 
-/// Each ended ticket contributes one wait, here within the last finite histogram bound.
 #[tokio::test]
 async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     let engine = holding();
@@ -305,17 +343,14 @@ async fn a_page_shows_the_tickets_of_an_admission_that_holds_requests() {
     drop(fitted);
     engine.sweep(Instant::now());
     assert_eq!(engine.turn(turned).await, Turn::Now);
-    // A turn that stands is held no more, and is no end yet.
     shows(0, 1, 0);
     let placed = place(Some(turned)).expect("its turn came");
     shows(0, 1, 1);
     drop(placed);
 }
 
-/// With ageing enabled, each band the admission holds gets an `aged` row, even without a threshold.
 #[tokio::test]
 async fn a_page_shows_a_starved_tickets_turn_as_aged() {
-    // Only priority -100 ages here.
     let queues = json!([
         { "priority": -101, "size": 8, "timeout_ms": 1000 },
         {
@@ -372,7 +407,6 @@ async fn a_page_shows_a_starved_tickets_turn_as_aged() {
     drop((placed, fitted));
 }
 
-/// Here the same admission name keeps its counts. Request rows follow the new mode.
 #[test]
 fn a_push_to_count_only_shows_the_ticket_it_frees_as_a_turn() {
     let engine = holding();
@@ -427,7 +461,6 @@ fn a_full_session_table_counts_turned_away_keys_in_the_rendered_series() {
         );
     };
 
-    // Emitted at 0 from the first scrape before any refusal.
     assert_full(0);
 
     let list: Arc<[Arc<dyn Worker>]> = (0..2).map(|at| ready_worker(&url(at), MODEL)).collect();
@@ -444,28 +477,23 @@ fn a_full_session_table_counts_turned_away_keys_in_the_rendered_series() {
         Ok(worker_url)
     };
 
-    // Pin a held key, then fill the table to its bound with one last key.
     let held_worker = place("talk-held", &members).expect("held key places");
 
     engine.standing_spec().engine().sessions().one_room_left();
     let _ = place("talk-last", &members).expect("last key places");
     assert_full(0);
 
-    // The held key keeps its pin and is not counted as turned away.
     let again = place("talk-held", &members).expect("held key stays pinned");
     assert_eq!(again, held_worker);
     assert_full(0);
 
-    // A new key on a full table is placed without refusal and counted once.
     let fresh = place("talk-new", &members).expect("new key is placed without a pin");
     assert!(!fresh.is_empty());
     assert_full(1);
 
-    // Another new key increments the counter again.
     let _ = place("talk-new-2", &members).expect("second new key is placed");
     assert_full(2);
 
-    // A decision shed before lookup (all workers unhealthy under `manual`) is not counted.
     let empty_worker = ready_worker(&url(9), MODEL);
     empty_worker.set_status(WorkerStatus::NotReady);
     let unhealthy = PublishedList::new(Arc::from([empty_worker]));
@@ -475,7 +503,6 @@ fn a_full_session_table_counts_turned_away_keys_in_the_rendered_series() {
     ));
     assert_full(2);
 
-    // The counter survives spec changes, and a decision that reaches lookup before shedding counts.
     let kept = {
         let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
         document.generation = 2;

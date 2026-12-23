@@ -1,7 +1,3 @@
-//! Version information module
-//!
-//! Provides version information including version number, build time, and Git metadata.
-
 use crate::config::bind_socket_addr;
 
 macro_rules! build_env {
@@ -21,12 +17,13 @@ pub const CARGO_VERSION: &str = build_env!(CARGO_VERSION);
 pub const TARGET_TRIPLE: &str = build_env!(TARGET_TRIPLE);
 pub const BUILD_MODE: &str = build_env!(BUILD_MODE);
 
-/// Get simple version string (default for --version)
+/// Returns the project name and version, the line `--version` prints.
 pub fn get_version_string() -> String {
     format!("{PROJECT_NAME} {VERSION}")
 }
 
-/// Get verbose version information string with full build details (for --version-verbose)
+/// Returns the version line followed by build, git and compiler details, as `--version-verbose`
+/// prints them.
 pub fn get_verbose_version_string() -> String {
     format!(
         "{}\n\n\
@@ -53,10 +50,7 @@ Compiler:\n\
     )
 }
 
-/// Print the startup banner with braille art and key configuration info.
-///
-/// Layout inspired by a serving engine's startup banner — art on the left,
-/// useful context on the right. Shepherd with sheep motif.
+/// Prints the startup banner to stdout: braille art beside the name, version, address and mode.
 #[expect(
     clippy::print_stdout,
     reason = "startup banner is printed before tracing is initialized; stdout is intentional"

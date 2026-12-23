@@ -1,8 +1,3 @@
-//! MCP error types.
-//!
-//! Defines error variants for MCP operations including connection, tool execution,
-//! configuration errors, and approval errors.
-
 use thiserror::Error;
 
 pub type McpResult<T> = Result<T, McpError>;
@@ -83,26 +78,21 @@ pub enum McpError {
     Http(#[from] reqwest::Error),
 }
 
-/// Approval-specific errors.
 #[derive(Debug, Error)]
 pub enum ApprovalError {
     /// Approval request not found (already resolved or expired).
     #[error("Approval not found: {0}")]
     NotFound(String),
 
-    /// Approval request already pending.
     #[error("Approval already pending: {0}")]
     AlreadyPending(String),
 
-    /// Response channel was closed.
     #[error("Approval channel closed")]
     ChannelClosed,
 
-    /// Approval request timed out.
     #[error("Approval timed out: {0}")]
     Timeout(String),
 
-    /// Policy evaluation failed.
     #[error("Policy evaluation failed: {0}")]
     PolicyError(String),
 }

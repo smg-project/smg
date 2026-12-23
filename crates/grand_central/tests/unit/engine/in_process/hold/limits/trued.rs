@@ -1,11 +1,3 @@
-//! When a local request books room and retains a charge word, both share a key and lock.
-//! For a single request, sending releases the booking and the end takes the word. Giving up
-//! before sending releases both together.
-//!
-//! For a controller's single or two-list pair pick here, the booking uses the seed. The deciding
-//! thread keeps the charge word and must take it once, at filing or when counting a fault,
-//! before deciding again. A refusal by the limits leaves no word.
-
 use std::{cell::Cell, time::Duration};
 
 use smg_worker::identity::basic::Worker;
@@ -30,7 +22,6 @@ use crate::{
     tracking::lease::{Outcome, TransportClass},
 };
 
-/// At 60 tokens per minute the admission refills one token per second.
 fn sixty(document: PolicySpec, load_limits: Value, queue_size: u16) -> PolicySpec {
     let mut document = holding(document, 1, load_limits, queue_size);
     let limits = json!([{ "by": "admission", "tokens_per_minute": 60, "mode": "enforce" }]);
@@ -105,8 +96,6 @@ fn a_held_request_keeps_its_part_and_its_charge_under_one_key() {
     spent(engine, 25.0);
 }
 
-/// Neither a queued request nor a shed at the cap gets a lease to hold its charge word.
-/// Both keep the charge. The turn rebuilds the word from the size stated at the turn.
 #[tokio::test]
 async fn a_tickets_turn_is_trued_up_by_the_word_made_again() {
     let load_limits =
@@ -157,7 +146,6 @@ async fn a_tickets_turn_is_trued_up_by_the_word_made_again() {
     spent(engine, 95.0);
 }
 
-/// A push changes the generation while the ticket waits but preserves the limits and ceiling.
 async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
     let load_limits =
         json!({ "single": [{ "limit": 1, "metrics": [{ "name": "sent.requests" }] }] });
@@ -192,8 +180,6 @@ async fn turned_and_ended(pushed: bool, end: Outcome) -> &'static InProcess {
     engine
 }
 
-/// A turn under the issuing spec can refund unused tokens. A new spec may start counting
-/// tokens, so a turn across a push can only charge excess, even when the counter carries over.
 #[tokio::test]
 async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
     spent(turned_and_ended(false, good(5, 5)).await, 20.0);
@@ -201,8 +187,6 @@ async fn a_ticket_that_waited_across_a_push_is_given_nothing_back() {
     spent(turned_and_ended(true, good(20, 10)).await, 40.0);
 }
 
-/// The listing and put-back ticket must retain the generation that charged the request,
-/// even if the first ticket turns and the request is put out under the next generation.
 #[tokio::test]
 async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back() {
     let load_limits =
@@ -248,7 +232,6 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
     let (turned, turned_wait) = place(-100, 20, Some(ticket));
     let turned = turned.expect("its turn came");
     let turned_wait = turned_wait.expect("listed where it takes its turn up");
-    // The other place has no wait, leaving only the listed request subject to eviction.
     let plain = asked(-100, 5, None);
     let plain = engine.place(&plain).expect("room");
     let (arrival, _) = place(-5, 5, None);
@@ -259,7 +242,6 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
         panic!("the request that took its turn up is put back");
     };
 
-    // Get the put-back ticket's waiter before stopping the request. The arrival gets room first.
     let turn = engine.turn(back);
     drop((turned, turned_wait));
     assert_eq!(engine.turn(arrived).await, Turn::Now);
@@ -280,8 +262,6 @@ async fn a_put_back_of_a_ticket_that_waited_across_a_push_is_given_nothing_back(
     drop(plain);
 }
 
-/// After eviction before the first byte, a successful end with counts settles the charge
-/// unless a put-back ticket was filed first. A ticket filed after settlement takes no word.
 #[tokio::test]
 async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -314,7 +294,6 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
             };
             engine.preemptible(|| engine.place(&request))
         };
-        // The arrival has eviction rights and the 30-token request was placed last.
         let (stays, stays_wait) = place(-100, 5, None);
         let (out, out_wait) = place(-100, 30, None);
         let mut out = out.expect("room");
@@ -326,7 +305,6 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
         };
         spent(engine, 40.0);
 
-        // Filing first or ending without counts leaves settlement to the second run here.
         let asked = (host == Host::AsksFirst).then(|| put_out(&out_wait));
         let stated = if host == Host::EndsUncounted {
             good(0, 0)
@@ -364,7 +342,6 @@ async fn a_request_put_out_at_its_good_end_is_trued_up_once() {
     }
 }
 
-/// A closed hold refuses the put-back. Without a filed ticket there is no second run to settle.
 #[test]
 fn a_put_back_that_files_no_ticket_leaves_the_charge_to_its_own_end() {
     let load_limits =
@@ -401,8 +378,6 @@ fn a_put_back_that_files_no_ticket_leaves_the_charge_to_its_own_end() {
     drop((stays, stays_wait, out, out_wait));
 }
 
-/// Only another model has a token limit. Marking this uncharged request as settled would
-/// suppress its charge word if a later spec began limiting its admission.
 #[tokio::test]
 async fn a_put_back_that_no_limit_charged_states_the_document_that_listed_it() {
     let load_limits =
@@ -456,8 +431,6 @@ async fn a_put_back_that_no_limit_charged_states_the_document_that_listed_it() {
     drop((stays, stays_wait, out));
 }
 
-/// A full tenant table lets the new tenant pass uncounted. Even in the same generation, that
-/// shard must withhold the turn's refund to protect a later charge for the same tenant.
 #[tokio::test]
 async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_requests_charge() {
     let load_limits =
@@ -482,16 +455,15 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
             ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
         })
     };
-    // Requests without a tenant fill the load limit without using tenant counters.
-    let fitted: Vec<_> = (0..2)
-        .map(|_| place(None, -100, None).expect("room"))
+    let fitted: Vec<_> = ["fill-a", "fill-b"]
+        .into_iter()
+        .map(|who| place(Some(who), -100, None).expect("room"))
         .collect();
-    // Charge each tenant at time zero so upkeep can evict the refilled counters.
     {
         let in_force = engine.in_force();
         let admitted = in_force.spec.engine().admitted();
         let limit = &admitted.expect("an admission is on").limits_of(0)[0];
-        for other in 1..=u64::try_from(TENANTS).expect("a count that fits") {
+        for other in 1..=u64::try_from(TENANTS - 2).expect("a count that fits") {
             let other = other.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             assert_eq!(limit.charge(other, 1, 0, |_| ()), Answer::Passed);
         }
@@ -514,8 +486,6 @@ async fn a_tickets_turn_behind_an_uncounted_pass_gives_back_nothing_of_another_r
     assert!(refused.is_err(), "forty of the sixty stand: {refused:?}");
 }
 
-/// Releasing a discarded pick ends its word. Both bands rebuild it without a second charge.
-/// Only the held band books on the first ask. Four targets per decision force three asks.
 #[test]
 fn a_calls_later_ask_is_trued_up_by_the_word_made_again() {
     let load_limits =
@@ -549,8 +519,6 @@ fn a_calls_later_ask_is_trued_up_by_the_word_made_again() {
     spent(engine, 20.0);
 }
 
-/// A direct send or a call issuing the decode keeps the word past prefill for decode settlement.
-/// If the decode stays chosen or is given up unsent, prefill's end discards the word untrued.
 #[test]
 fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
     let load_limits = json!({
@@ -561,7 +529,6 @@ fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
     let mut document = sixty(presets, load_limits, 8);
     document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     let engine = hosted(&document);
-    // The sides of a split placement outlive the call that placed it.
     let sides: &'static Sides = Box::leak(Box::new(Sides::two()));
     let request = |priority: i32| PlaceRequest {
         priority,
@@ -607,7 +574,6 @@ fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
     drop(ended);
     spent(engine, 29.0);
 
-    // Dropping the chosen side reports no decode event, leaving cleanup to the prefill.
     let (mut prefill, decode) = engine.place(&held_band).expect("room").sides();
     prefill.sent();
     drop(decode.expect("a pair's second side"));
@@ -617,7 +583,6 @@ fn a_later_decodes_word_waits_for_its_own_end_or_leaves_with_its_prefill() {
     spent(engine, 34.0);
 }
 
-/// When the call takes no decode, giving up the issued side restores the chosen decode's word.
 #[test]
 fn a_decode_call_that_takes_no_decode_keeps_the_word_for_the_chosen_decode() {
     let load_limits = json!({
@@ -718,7 +683,6 @@ fn a_controllers_pair_leaves_its_word_with_its_thread() {
     let engine = hosted(&sixty(presets, load_limits, 8));
     let sides = Sides::two();
     let encoders = PublishedList::new(pool(1));
-    // A body size here identifies a controller ask.
     let decided = |seed: u64, three: bool, body_tokens: Option<u32>| {
         let asker = body_tokens.map(|body_tokens| Asker {
             ticket: None,
@@ -775,13 +739,11 @@ fn a_controllers_pair_leaves_its_word_with_its_thread() {
     assert!(take_unfiled().any(), "the word waits with this thread");
     assert!(!take_unfiled().any(), "and is taken once");
 
-    // Three lists incur a charge but leave no word because no end settles it.
     let three = decided(8, true, Some(20));
     assert!(three.pick().is_some(), "{three:?}");
     spent(engine, 40.0);
     assert!(!take_unfiled().any(), "three lists leave no word");
 
-    // A host call without an `Asker` files no lease at this entry.
     let own = decided(9, false, None);
     assert!(own.pick().is_some(), "{own:?}");
     assert!(!take_unfiled().any(), "a host's own pair leaves no word");
@@ -791,7 +753,6 @@ fn a_controllers_pair_leaves_its_word_with_its_thread() {
     assert!(!take_unfiled().any(), "a refusal leaves no word");
 }
 
-/// In debug builds a second unfiled word faults the decision without replacing the first.
 #[test]
 #[cfg(debug_assertions)]
 fn a_second_word_left_with_a_thread_that_took_none_faults_its_decision() {

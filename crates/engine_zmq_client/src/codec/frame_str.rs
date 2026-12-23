@@ -1,5 +1,3 @@
-//! A string an engine message carries, kept as a view of the message's frame.
-
 use std::{fmt, ops::Deref};
 
 use bytes::Bytes;
@@ -7,21 +5,14 @@ use serde::{de::Visitor, Deserialize, Deserializer, Serialize, Serializer};
 
 use super::tensor::frame_view_bytes;
 
-/// A string decoded from an engine message: a view of the frame it was
-/// decoded within ([`super::tensor::decode_within_frame`]), so the frame's
-/// buffer is shared and nothing is copied; a copy when the decode ran outside
-/// a frame or the string was built from a Rust string. Every constructor
-/// takes a `str`, so the bytes are UTF-8 by construction, and [`Self::as_str`]
-/// re-reads them instead of trusting them unchecked.
+/// A string decoded from an engine message: a view of the frame it was decoded within, or a copy
+/// when decoded outside a frame or built from a Rust string.
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct FrameStr(Bytes);
 
 impl FrameStr {
-    /// The string.
     pub fn as_str(&self) -> &str {
-        // UTF-8 by construction: every constructor takes a `str`. The check
-        // reads a request id's few dozen bytes, which costs less than the
-        // string the view replaces; the fallback is unreachable and named so.
+        // UTF-8 by construction: every constructor takes a `str`; the fallback is unreachable.
         let text = std::str::from_utf8(&self.0);
         debug_assert!(text.is_ok(), "a FrameStr is built from a str");
         text.unwrap_or_default()
@@ -32,7 +23,6 @@ impl FrameStr {
         self.0.len()
     }
 
-    /// Whether the string is empty.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -117,8 +107,6 @@ impl<'de> Deserialize<'de> for FrameStr {
                 f.write_str("a string, as text or as UTF-8 bytes")
             }
 
-            // A bytes-typed id is read as a `String` would read it: checked
-            // as UTF-8, then kept the same way as text.
             fn visit_borrowed_bytes<E: serde::de::Error>(
                 self,
                 bytes: &'de [u8],
@@ -161,8 +149,6 @@ mod tests {
         tensor::{decode_within_frame, lies_within},
     };
 
-    /// Decoded within its frame, a string is a view of the frame's buffer;
-    /// decoded from a plain slice, it is a copy. Both read the same text.
     #[test]
     fn a_string_decoded_within_its_frame_is_a_view_of_it() {
         let frame = Bytes::from(encode_msgpack(&"req-0123456789abcdef").unwrap());
@@ -178,8 +164,6 @@ mod tests {
         assert!(copy_range.start < frame_range.start || copy_range.start >= frame_range.end);
     }
 
-    /// A bytes-typed id reads as text, as a `String` field reads one, and
-    /// bytes that are not UTF-8 are refused.
     #[test]
     fn a_bytes_typed_id_decodes_as_text_and_refuses_other_bytes() {
         // msgpack bin8 of "req-bin", the shape a `String` field also accepts.
@@ -191,8 +175,6 @@ mod tests {
         assert!(decode_msgpack::<FrameStr>(&broken).is_err());
     }
 
-    /// The string round-trips through the encoder as a plain msgpack string
-    /// and reads as one in every comparison and format.
     #[test]
     fn a_frame_string_encodes_and_compares_as_a_string() {
         let text = FrameStr::from("req-1");

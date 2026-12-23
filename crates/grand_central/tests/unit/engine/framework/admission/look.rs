@@ -1,6 +1,3 @@
-//! The look for a request to put out: what it credits a listed request with, and what it reads
-//! of a worker whose restate is under way.
-
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -30,18 +27,15 @@ use crate::{
 };
 
 thread_local! {
-    /// A step inside a worker's restate or between the two looks at a victim.
     static AT_THE_LOOK: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
 }
 
-/// Run the step once where a case set one.
 pub(crate) fn run_the_look_step() {
     if let Some(mut step) = AT_THE_LOOK.with(RefCell::take) {
         step();
     }
 }
 
-/// Set a one-shot step to run inside the next preemption look (`run_the_look_step`).
 pub(crate) fn at_the_look(step: impl FnOnce() + 'static) {
     let mut step = Some(step);
     AT_THE_LOOK.with(|slot| {
@@ -53,7 +47,6 @@ pub(crate) fn at_the_look(step: impl FnOnce() + 'static) {
     });
 }
 
-/// Two entries, the higher first: its bands may put a request out.
 pub(super) fn putting_out() -> Hold {
     let entries = [(0, 99), (-100, -1)].map(|bands| BandTerms {
         bands,
@@ -96,6 +89,7 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let victim = Part {
             tokens: 4096,
             uncached: filed,
+            output: 0,
         };
         assert!(room.pick(1, 0, victim), "the victim");
         let listed = admitted.list_placed(
@@ -108,13 +102,20 @@ fn the_look_credits_a_sent_request_what_its_send_counts() {
         let sent = Part {
             tokens: 4096,
             uncached: 0,
+            output: 0,
         };
-        let moved = admitted.sent_booked(Key::Seed(1), FIRST, (room.ids[0], 0), (sent, Some(held)));
+        let moved = admitted.sent_booked(
+            (0, Key::Seed(1)),
+            FIRST,
+            (room.ids[0], 0),
+            (sent, Some(held)),
+        );
         assert!(moved, "the part stood on the worker it went to");
         load_limits.sent_listed(&listed, Side::Single, Some((sent.tokens, held)));
         let other = Part {
             tokens: rest,
             uncached: rest,
+            output: 0,
         };
         assert!(room.pick(2, 0, other), "the rest");
         assert_eq!(room.first().0, 8192.0, "full");
@@ -150,12 +151,12 @@ fn a_look_inside_a_restate_reads_the_send_it_moves() {
     let room: &'static Room = Box::leak(Box::new(room_holding(putting_out(), |_| vec![rule], 1)));
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 0)], start), start);
-    // Behind the report's sample: the restate keeps the send.
     let sent = start + Duration::from_secs(1);
     room.send(&tally, 0, 8, sent);
     let victim = Part {
         tokens: 2,
         uncached: 0,
+        output: 0,
     };
     let target = Target {
         id: room.ids[0],
@@ -193,6 +194,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
     let large = Part {
         tokens: 1 << 30,
         uncached: 0,
+        output: 0,
     };
     let target = Target {
         id: room.ids[0],
@@ -239,6 +241,7 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
     let estimate = Part {
         tokens: 6,
         uncached: 0,
+        output: 0,
     };
     let listed = room
         .admitted
@@ -268,9 +271,6 @@ fn the_second_look_reads_the_decodes_credit_after_its_send() {
     );
 }
 
-/// A pair's decode of 2^31 tokens fills a decode worker of 1: its count of sends holds it at
-/// 2^31 - 1, and so do the load limits' counts and the listing's credit. Its end frees the
-/// worker, both before the restate and behind it.
 #[test]
 fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
     let out = |restated: bool| {
@@ -296,6 +296,7 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         let pair = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let listed = admitted.list_placed(
             load_limits,
@@ -317,16 +318,10 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
     assert_eq!(out(true), Some(-50), "behind it");
 }
 
-/// Sets the step that runs once: inside the next restate, behind its take of
-/// the sends, or between the two looks at a victim.
 pub(super) fn on_the_look_step(step: impl FnMut() + 'static) {
     AT_THE_LOOK.with(|at| *at.borrow_mut() = Some(Box::new(step)));
 }
 
-/// A prefill worker and a decode worker, each under a load limit of ten tokens
-/// that holds it until its use falls under the limit, with one pair of one
-/// token listed on both. The bands that put out size their tickets. The
-/// prefill's count keeps a send for `ttl_ms` where it states one.
 struct Paired {
     room: &'static Room,
     tallies: [Arc<DispatchCredit>; 2],
@@ -365,7 +360,6 @@ impl Paired {
         let start = Instant::now();
         let loads = room.loads(&[(0, 0), (1, 0)], start);
         for pool in 0..2 {
-            // A pool keeps its list while the list stands.
             let workers: Arc<[Arc<dyn Worker>]> = Arc::from(&room.workers[pool..=pool]);
             let workers: &'static _ = Box::leak(Box::new(workers));
             let list = (workers, &room.ids[pool..=pool], None);
@@ -384,6 +378,7 @@ impl Paired {
         let pair = Part {
             tokens: 1,
             uncached: 0,
+            output: 0,
         };
         let pools = FIRST | DECODES;
         let limits = &room.load_limits;
@@ -402,16 +397,15 @@ impl Paired {
         }
     }
 
-    /// Sends `tokens` to the worker of `pool`.
     fn send(&self, pool: usize, tokens: u32) {
         self.room.send(&self.tallies[pool], pool, tokens, self.sent);
     }
 
-    /// The look of an arrival of band 0 whose part of `tokens` books `pools`.
     fn put_out(&self, tokens: u32, pools: u8) -> Option<i32> {
         let part = Part {
             tokens,
             uncached: 0,
+            output: 0,
         };
         self.room.load_limits.put_out(0, Some((part, pools)))
     }
@@ -453,7 +447,6 @@ fn a_worker_whose_restate_is_under_way_takes_no_arrival_for_a_put_out() {
         paired.send(0, 9);
         paired.send(1, 8);
         if under_way {
-            // The decode's restate took its sends and has not stated them yet.
             let named = (paired.room.ids[1], 0);
             let member = paired
                 .room
@@ -463,7 +456,6 @@ fn a_worker_whose_restate_is_under_way_takes_no_arrival_for_a_put_out() {
             load.restating.fetch_add(1, SeqCst);
             load.on.less(load.sent.take());
         }
-        // The decode holds 9 of 10: the pair's end leaves no room for 3 more.
         assert_eq!(paired.put_out(3, DECODES), None, "{under_way}");
     }
 }

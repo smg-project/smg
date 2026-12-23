@@ -9,7 +9,6 @@ use smg_data_connector::{
 use super::*;
 use crate::routers::common::persistence_utils::persist_conversation_items;
 
-/// The stores of one gateway, in memory, with the conversation `conv_1`.
 pub(crate) struct Stores {
     pub responses: Arc<dyn ResponseStorage>,
     pub conversations: Arc<dyn ConversationStorage>,
@@ -43,8 +42,6 @@ impl Stores {
         }
     }
 
-    /// Stores a turn as the gateway persists one: `request` answered by
-    /// a response of `output` items under `response_id`.
     pub(crate) async fn store_turn(
         &self,
         response_id: &str,
@@ -72,8 +69,6 @@ impl Stores {
     }
 }
 
-/// Turn 1 of the tests: the user's question, answered by one function
-/// call the client is to run.
 pub(crate) fn function_call_output() -> Value {
     json!([{
         "type": "function_call", "id": "fc_1", "call_id": "call_A",
@@ -81,7 +76,6 @@ pub(crate) fn function_call_output() -> Value {
     }])
 }
 
-/// Turn 2 of the tests: the client answers call_A.
 pub(crate) fn function_call_output_input() -> ResponseInput {
     ResponseInput::Items(vec![ResponseInputOutputItem::FunctionCallOutput {
         id: None,
@@ -94,8 +88,6 @@ pub(crate) fn function_call_output_input() -> ResponseInput {
     }])
 }
 
-/// The kinds of the items, with the call id of a tool item, for the
-/// order assertions.
 pub(crate) fn shape(items: &[ResponseInputOutputItem]) -> Vec<String> {
     items
         .iter()
@@ -119,7 +111,6 @@ pub(crate) fn shape(items: &[ResponseInputOutputItem]) -> Vec<String> {
         .collect()
 }
 
-/// The part types of a loaded message item, for the replay assertions.
 fn part_types(item: &ResponseInputOutputItem) -> Vec<String> {
     let ResponseInputOutputItem::Message { content, .. } = item else {
         panic!("a message item: {item:?}");
@@ -135,12 +126,6 @@ fn part_types(item: &ResponseInputOutputItem) -> Vec<String> {
         .collect()
 }
 
-/// A stored `developer` turn whose message carried an `input_image` with
-/// a URL replays without it: the developer turn
-/// folded into the system text when it was answered, and the fold refuses
-/// such a part now, so a continuation refused on a turn the client cannot
-/// edit would end the conversation. The request's own developer item keeps
-/// its parts and meets the refusal itself.
 #[tokio::test]
 async fn a_stored_developer_image_is_left_out_of_the_replay() {
     let stores = Stores::with_conversation().await;
@@ -204,11 +189,6 @@ async fn a_stored_developer_image_is_left_out_of_the_replay() {
     }
 }
 
-/// A stored turn whose message carried a part the chat conversion never took
-/// (an `input_file`; an `input_image` without a URL) replays without that
-/// part, on the chain and in the conversation alike: the turn was answered
-/// without it, and a chain cannot be edited. The request's own input is not
-/// filtered.
 #[tokio::test]
 async fn a_stored_part_the_pipeline_never_carried_is_left_out_of_the_replay() {
     let stores = Stores::with_conversation().await;
@@ -312,11 +292,6 @@ async fn a_conversation_reload_keeps_the_stored_turns_function_call_and_the_outp
     ));
 }
 
-/// A stored row of a kind no conversion replays (a hosted image
-/// generation the gateway wrote, the client's approval turn) is left out
-/// when the history loads, through `conversation` and through
-/// `previous_response_id` alike, so the continuation goes on instead of
-/// failing on the row until the client deletes it.
 #[tokio::test]
 async fn stored_kinds_no_conversion_replays_are_left_out_of_the_history() {
     let stores = Stores::with_conversation().await;
@@ -336,8 +311,6 @@ async fn stored_kinds_no_conversion_replays_are_left_out_of_the_history() {
         "type": "mcp_approval_response", "approval_request_id": "mcpr_1", "approve": true
     }))
     .expect("an approval response item");
-    // Turn 2 continues the conversation and the chain alike, so both
-    // loaders walk past the rows they do not replay.
     let turn_2 = ResponsesRequest {
         input: ResponseInput::Items(vec![approval]),
         conversation: Some(ConversationRef::Id("conv_1".to_string())),
@@ -388,9 +361,6 @@ async fn stored_kinds_no_conversion_replays_are_left_out_of_the_history() {
     assert_eq!(shape(items), expected);
 }
 
-/// A stored hosted call replays its output; failing that, its failure
-/// as text (never a successful empty result for a call that failed); a
-/// call that has not run replays no result.
 #[test]
 fn a_stored_hosted_call_replays_its_output_else_its_failure() {
     let execution = McpToolCallError::execution("wiki is down");
@@ -461,8 +431,6 @@ async fn a_previous_response_reload_keeps_the_stored_turns_function_call_and_the
     );
 }
 
-/// Turn 3 after the client's answer was stored: the whole exchange comes
-/// back, the call before its output, through both continuations.
 #[tokio::test]
 async fn a_stored_function_call_output_reloads_after_its_call() {
     let stores = Stores::with_conversation().await;
@@ -515,8 +483,6 @@ async fn a_stored_function_call_output_reloads_after_its_call() {
     }
 }
 
-/// A function call added through the conversations API is stored whole,
-/// its id on the row: it reloads under that id.
 #[tokio::test]
 async fn a_function_call_added_to_the_conversation_reloads_under_the_rows_id() {
     let stores = Stores::with_conversation().await;
@@ -547,11 +513,6 @@ async fn a_function_call_added_to_the_conversation_reloads_under_the_rows_id() {
     assert_eq!(input_item_id(&items[0]), Some(row.id.0.as_str()));
 }
 
-/// A message the client added to the conversation itself (no response
-/// wrote it) keeps every part when the history loads, so a generation
-/// over that conversation meets the conversion's refusal instead of a
-/// silent trim; the same parts in a turn a stored response wrote are
-/// left out as never carried.
 #[tokio::test]
 async fn a_conversation_item_the_client_added_keeps_its_parts_for_the_refusal() {
     let stores = Stores::with_conversation().await;
@@ -599,8 +560,6 @@ async fn a_conversation_item_the_client_added_keeps_its_parts_for_the_refusal() 
     }
 }
 
-/// The items a request that continues `conv_1` with the message `text`
-/// replays: the loaded history's input, an item list.
 async fn replayed_items(stores: &Stores, text: &str) -> Vec<ResponseInputOutputItem> {
     let request = ResponsesRequest {
         input: ResponseInput::Text(text.to_string()),
@@ -616,8 +575,6 @@ async fn replayed_items(stores: &Stores, text: &str) -> Vec<ResponseInputOutputI
     items
 }
 
-/// Links `rows` to `conv_1` in order, each stamped later than the one
-/// before, as the conversations API does.
 async fn link_rows(stores: &Stores, rows: Vec<NewConversationItem>) {
     let conv_id = ConversationId::from("conv_1");
     let mut stamps = AddedAtSequence::new();
@@ -635,8 +592,6 @@ async fn link_rows(stores: &Stores, rows: Vec<NewConversationItem>) {
     }
 }
 
-/// Message `n` of a conversation: a user's for an odd `n`, the
-/// assistant's for an even one, its text `item n`.
 fn message_row(n: usize) -> NewConversationItem {
     let (role, content) = if n % 2 == 1 {
         (
@@ -687,7 +642,6 @@ fn output_row(call_id: &str) -> NewConversationItem {
     }
 }
 
-/// The text of each message item, for the window assertions.
 fn texts(items: &[ResponseInputOutputItem]) -> Vec<String> {
     items
         .iter()
@@ -704,10 +658,6 @@ fn texts(items: &[ResponseInputOutputItem]) -> Vec<String> {
         .collect()
 }
 
-/// A call and its output replay together or not at all: when the caller
-/// may not see one of the two, the other goes with it, as the output of
-/// a call before a cut window does. A second output of the call takes
-/// nothing with it: the call keeps the output the caller may see.
 #[tokio::test]
 async fn a_tool_row_the_caller_may_not_see_takes_its_pair_out_of_the_replay() {
     for hide_call in [true, false] {
@@ -745,11 +695,6 @@ async fn a_tool_row_the_caller_may_not_see_takes_its_pair_out_of_the_replay() {
     );
 }
 
-/// A call the conversation holds as an `item_reference` row pairs as a
-/// stored call does: it replays with its output behind a cut and beside
-/// a row the caller may not see, and not at all when its output is such
-/// a row. An output before the reference, of an older call of the id
-/// that the cut left out, stays out, behind another reference too.
 #[tokio::test]
 async fn a_call_the_conversation_holds_by_reference_pairs_with_its_output() {
     let pair = ["function_call:call_A", "function_call_output:call_A"];
@@ -784,8 +729,6 @@ async fn a_call_the_conversation_holds_by_reference_pairs_with_its_output() {
             _ => {}
         }
         if older_output {
-            // Behind another reference, to the message before it: the
-            // first reference of the window is not the call's.
             rows[messages - 1].id = Some(ConversationItemId::from("msg_last"));
             rows.push(NewConversationItem {
                 id: None,
@@ -795,8 +738,8 @@ async fn a_call_the_conversation_holds_by_reference_pairs_with_its_output() {
         }
         rows.extend([reference("fc_1"), output]);
         if messages > 100 {
-            // First in the cut window, before its turn boundary: a
-            // reference to nothing is dropped there, never looked up.
+            // First in the 100-item window, before its turn boundary: a reference to nothing
+            // there is dropped, never looked up.
             rows.insert(rows.len() - 99, reference("gone"));
         }
         link_rows(&stores, rows).await;
@@ -810,8 +753,6 @@ async fn a_call_the_conversation_holds_by_reference_pairs_with_its_output() {
     }
 }
 
-/// A conversation of 120 items replays its newest 100, oldest first,
-/// then the request's input: the first 20 are not in the prompt.
 #[tokio::test]
 async fn a_conversation_longer_than_the_limit_replays_its_newest_items() {
     let stores = Stores::with_conversation().await;
@@ -821,11 +762,6 @@ async fn a_conversation_longer_than_the_limit_replays_its_newest_items() {
     assert_eq!(texts(&items), expected);
 }
 
-/// A conversation one item longer than the limit, whose first items are
-/// two calls with their outputs: its window begins at the first output,
-/// inside a turn whose request is before the window. The window replays
-/// from its first client message; the output of the call before it and
-/// the call with its output after it go with the turn the cut split.
 #[tokio::test]
 async fn a_cut_window_begins_at_its_first_client_message() {
     let stores = Stores::with_conversation().await;
@@ -844,16 +780,11 @@ async fn a_cut_window_begins_at_its_first_client_message() {
         !kinds.iter().any(|kind| kind.starts_with("function_call")),
         "{kinds:?}"
     );
-    // the calls and outputs are the tail of the turn the cut split: the
-    // messages replay, then the request
     assert_eq!(items.len(), 101 - 4 + 1);
     let expected: Vec<String> = (5..=102).map(|n| format!("item {n}")).collect();
     assert_eq!(texts(&items), expected);
 }
 
-/// A conversation of exactly the limit is not cut: every item replays,
-/// an output whose call is not among them included (the window did not
-/// begin after its call; a builder that refuses such an output says so).
 #[tokio::test]
 async fn a_conversation_of_exactly_the_limit_replays_whole() {
     let stores = Stores::with_conversation().await;
@@ -867,9 +798,6 @@ async fn a_conversation_of_exactly_the_limit_replays_whole() {
     assert_eq!(kinds.last().map(String::as_str), Some("message:user"));
 }
 
-/// A message row keeps the phase label it was stored with, and a reasoning
-/// row added through the conversations API (bare content) comes back as
-/// the reasoning item.
 #[test]
 fn message_and_reasoning_rows_rebuild_their_items() {
     let row = |item_type: &str, role: Option<&str>, content: Value| ConversationItem {
@@ -907,7 +835,6 @@ fn message_and_reasoning_rows_rebuild_their_items() {
             if id.as_deref() == Some("reasoning_1") && content.len() == 1
     ));
 
-    // a row with no input form is left out, not an error
     assert!(conversation_item_as_input(row(
         "file_search_call",
         None,
@@ -1038,8 +965,6 @@ async fn item_reference_finds_a_loaded_custom_tool_call_by_its_id() {
     assert_eq!(input_item_id(&resolved[1]), Some("ctc_1"));
 }
 
-/// An output item of another tenant's response is as unknown as a missing
-/// one; the owner's reference resolves.
 #[tokio::test]
 async fn item_reference_to_another_tenants_output_item_is_404() {
     let storage = MemoryResponseStorage::new();
@@ -1085,9 +1010,6 @@ fn message_with_id(id: &str, text: &str) -> ResponseInputOutputItem {
     }
 }
 
-/// The references of one request walk the rows resolved so far a fixed number
-/// of times over: the rows they read grow with the rows, not with the rows
-/// times the references.
 #[tokio::test]
 async fn the_rows_references_walk_grow_with_the_rows_resolved() {
     let storage = MemoryResponseStorage::new();
@@ -1118,10 +1040,6 @@ async fn the_rows_references_walk_grow_with_the_rows_resolved() {
     );
 }
 
-/// A reference reads the first row of its id on both sides of the index of
-/// the ids: a later row of the same id does not take its place, a row pushed
-/// behind the index is found, and an id no row has is still looked up in
-/// the store.
 #[tokio::test]
 async fn a_reference_reads_the_first_row_of_its_id_once_the_ids_are_indexed() {
     let storage = MemoryResponseStorage::new();
@@ -1130,7 +1048,6 @@ async fn a_reference_reads_the_first_row_of_its_id_once_the_ids_are_indexed() {
         message_with_id("msg_twice", "the second"),
     ];
     items.extend((0..32).map(|n| message_with_id(&format!("msg_{n}"), "plain")));
-    // Each of these walks all 34 rows; the sixth one reads the index.
     items.extend((0..8).map(|_| reference("msg_31")));
     let behind_the_walks = items.len();
     items.extend([
@@ -1170,9 +1087,6 @@ async fn a_reference_reads_the_first_row_of_its_id_once_the_ids_are_indexed() {
     );
 }
 
-/// Behind the index of the ids, the copy of a row a reference found costs
-/// the index no key: the first row of its id is the one it names already.
-/// A row of an id no row had costs one.
 #[tokio::test]
 async fn a_copy_of_an_indexed_row_costs_the_index_no_key() {
     let storage = MemoryResponseStorage::new();
@@ -1181,7 +1095,6 @@ async fn a_copy_of_an_indexed_row_costs_the_index_no_key() {
         let mut items: Vec<ResponseInputOutputItem> = (0..32)
             .map(|n| message_with_id(&format!("msg_{n}"), "plain"))
             .collect();
-        // Five references walk all the rows; the index serves the rest.
         items.extend((0..5 + copies).map(|_| reference("msg_31")));
         items.push(message_with_id("msg_late", "pushed behind the index"));
         ID_KEYS_COPIED.set(0);
@@ -1198,8 +1111,6 @@ async fn a_copy_of_an_indexed_row_costs_the_index_no_key() {
     );
 }
 
-/// A stored response whose output holds the messages `{response}_msg_0` to
-/// `{response}_msg_{items - 1}`, message `n` with the text `{response} {n}`.
 fn stored_response_with_messages(response: &str, items: usize) -> StoredResponse {
     let output: Vec<Value> = (0..items)
         .map(|n| {
@@ -1215,9 +1126,6 @@ fn stored_response_with_messages(response: &str, items: usize) -> StoredResponse
     stored
 }
 
-/// References to the items of one stored response look it up once, however
-/// many they are, and their walks of its output grow with the output, not
-/// with the output times the references.
 #[tokio::test]
 async fn references_into_one_stored_response_look_it_up_once() {
     let mut walked = Vec::new();
@@ -1245,13 +1153,9 @@ async fn references_into_one_stored_response_look_it_up_once() {
         let expected: Vec<String> = (0..items).rev().map(|n| format!("resp_a {n}")).collect();
         assert_eq!(texts(&resolved), expected);
     }
-    // Five walks from the last item down, then the index serves.
     assert_eq!(walked, [70, 630, 5_110]);
 }
 
-/// A reference to an item the held response does not have looks up the
-/// response that has it, which is held from then on: references that go
-/// back and forth between two responses ask the store at each change.
 #[tokio::test]
 async fn a_reference_into_another_response_looks_that_one_up() {
     let storage = MemoryResponseStorage::new();
@@ -1285,8 +1189,6 @@ async fn a_reference_into_another_response_looks_that_one_up() {
     );
 }
 
-/// A reference reads the first output item of its id from the held response
-/// on both sides of the index of its ids, as a look-up in the store does.
 #[tokio::test]
 async fn a_reference_reads_the_first_output_item_of_its_id_from_the_held_response() {
     let mut stored = stored_response_with_messages("resp_a", 16);
@@ -1307,8 +1209,6 @@ async fn a_reference_reads_the_first_output_item_of_its_id_from_the_held_respons
         "the walk reads the first two items"
     );
 
-    // Walks of 16, 15, 14, 13 and 12 items read more than four times the
-    // 17 items, so the sixth reference reads the index.
     let mut references: Vec<ResponseInputOutputItem> = (11..16)
         .rev()
         .map(|n| reference(&format!("resp_a_msg_{n}")))
@@ -1324,7 +1224,6 @@ async fn a_reference_reads_the_first_output_item_of_its_id_from_the_held_respons
     assert_eq!(texts(&by_the_index[5..]), ["resp_a 1"]);
 }
 
-/// Reasoning step `k` of a turn, as the conversations API stores one.
 fn reasoning_row(k: usize) -> NewConversationItem {
     NewConversationItem {
         id: None,
@@ -1337,9 +1236,6 @@ fn reasoning_row(k: usize) -> NewConversationItem {
     }
 }
 
-/// A conversation of 150 messages replays its newest 100, items 51 to
-/// 150 in order, then the request: the cut lands on a user message, a
-/// turn boundary, so the window replays whole.
 #[tokio::test]
 async fn a_cut_that_lands_on_a_turn_boundary_replays_the_newest_items_whole() {
     let stores = Stores::with_conversation().await;
@@ -1349,9 +1245,6 @@ async fn a_cut_that_lands_on_a_turn_boundary_replays_the_newest_items_whole() {
     assert_eq!(texts(&items), expected);
 }
 
-/// The rows of a conversation of agent turns, each the user's message,
-/// the model's call, its output and the model's answer: 37 whole turns,
-/// then a user message and an open call, 150 rows.
 fn agent_turn_rows() -> Vec<NewConversationItem> {
     let mut rows = Vec::new();
     for turn in 1..=37 {
@@ -1365,10 +1258,6 @@ fn agent_turn_rows() -> Vec<NewConversationItem> {
     rows
 }
 
-/// A cut that lands inside a turn (row 51 is the output of turn 13's
-/// call): the window begins at the next turn boundary, the user's
-/// message of turn 14 (row 53); the output and the answer of turn 13
-/// before it are not replayed.
 #[tokio::test]
 async fn a_cut_window_that_begins_inside_a_turn_starts_at_the_next_turn_boundary() {
     let stores = Stores::with_conversation().await;
@@ -1389,7 +1278,6 @@ async fn a_cut_window_that_begins_inside_a_turn_starts_at_the_next_turn_boundary
         !kinds.contains(&"function_call_output:call_13".to_string()),
         "{kinds:?}"
     );
-    // rows 53 to 150, then the request
     assert_eq!(items.len(), 150 - 52 + 1);
     let mut expected: Vec<String> = (14..=37)
         .flat_map(|turn| [4 * turn - 3, 4 * turn])
@@ -1399,10 +1287,6 @@ async fn a_cut_window_that_begins_inside_a_turn_starts_at_the_next_turn_boundary
     assert_eq!(texts(&items), expected);
 }
 
-/// One turn longer than the window, the model's reasoning, call and
-/// output step after step: the window begins at the first call whose
-/// output it holds, with the reasoning that led to it; the output of the
-/// step before, whose call is not in the window, is left out.
 #[tokio::test]
 async fn a_cut_window_with_no_user_message_starts_at_a_call_with_its_output() {
     let stores = Stores::with_conversation().await;
@@ -1415,7 +1299,6 @@ async fn a_cut_window_with_no_user_message_starts_at_a_call_with_its_output() {
     link_rows(&stores, rows).await;
     let items = replayed_items(&stores, "go on").await;
     let kinds = shape(&items);
-    // row 52 of 151 is the output of step 17: the window begins at step 18
     assert_eq!(
         &kinds[..3],
         [
@@ -1430,14 +1313,9 @@ async fn a_cut_window_with_no_user_message_starts_at_a_call_with_its_output() {
         "{kinds:?}"
     );
     assert_eq!(kinds.last().map(String::as_str), Some("message:user"));
-    // steps 18 to 50 whole, then the request
     assert_eq!(items.len(), 33 * 3 + 1);
 }
 
-/// A first turn that declares tools inline via `additional_tools` keeps
-/// them in the stored input; a second turn continuing via
-/// either history mechanism with only a `function_call_output` recovers
-/// those tools even when the client sends an empty top-level list.
 #[tokio::test]
 async fn continuations_preserve_inline_additional_tools() {
     let stores = Stores::with_conversation().await;

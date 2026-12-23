@@ -1,5 +1,3 @@
-//! A bounded ring must compute each side's bound over the workers the route accepts.
-
 use super::*;
 
 /// Request counts in one side's ring order from the key, then the optional refusal
@@ -36,7 +34,6 @@ fn ring_of(lists: &Lists) -> Lent {
     Lent(ORDER.iter().map(address).collect())
 }
 
-/// List indices in the order the ring visits this side from `key`.
 fn along(ring: &Lent, key: &str, prefills: bool) -> [usize; 3] {
     let place = ring.head_position(Head::Text(key));
     let start = (place.expect("a lender of heads") % 6) as usize;
@@ -46,7 +43,6 @@ fn along(ring: &Lent, key: &str, prefills: bool) -> [usize; 3] {
     places.try_into().expect("three workers a list")
 }
 
-/// Republish the remaining workers without changing their identities.
 fn without(lists: &Lists, prefills: bool, place: usize) -> Lists {
     let kept = |list: &Arc<[Arc<dyn Worker>]>, cut: bool| -> Arc<[Arc<dyn Worker>]> {
         let stay = list
@@ -67,7 +63,6 @@ fn without(lists: &Lists, prefills: bool, place: usize) -> Lists {
 
 #[test]
 fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
-    // In each case with a refusal, counting all three workers would change the pick.
     const STATES: [Ruled; 4] = [
         ([0, 30, 0], Some(0), 2),
         ([24, 0, 60], Some(2), 1),
@@ -75,8 +70,6 @@ fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
         ([0, 30, 0], None, 0),
     ];
     let engine = pairs_under("prefix_hash");
-    // Compare offsets in each side's original walk using fresh workers per call.
-    // With `alone`, omit any refused worker from the list and supply no rule.
     let asked = |key: &str, prefills: bool, (held, refused, _): Ruled, alone: bool| {
         let lists = Lists::of(3, 3);
         let ring = ring_of(&lists);
@@ -113,7 +106,6 @@ fn a_pairs_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     for prefills in [true, false] {
         for key in KEYS {
             for (at, state) in STATES.into_iter().enumerate() {
-                // The other side is idle and intact, so its first worker on the walk wins.
                 let takes = if prefills {
                     [Some(state.2), Some(0)]
                 } else {

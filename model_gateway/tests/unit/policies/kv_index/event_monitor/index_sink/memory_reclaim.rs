@@ -1,0 +1,748 @@
+use std::{mem::size_of, sync::Arc, time::Duration};
+
+use dashmap::DashMap;
+use kv_index::{ChainIndexStats, ContentHash};
+use parking_lot::Mutex;
+use smg_grpc_client::common_proto::{KvCacheEvent, KvEventBatch, KvSnapshotChunk};
+use smg_worker::{
+    identity::basic::Worker,
+    kv_events::{
+        port::{BatchFacts, BatchOutcome, KvCursor, KvEventSink, ResyncReason},
+        KvEventCollector, KvEventFeed, KvEventHost, SubscriptionKind,
+    },
+    test_support::{Script, ScriptedEngine},
+};
+use tokio::{sync::Notify, time::Instant as VirtualInstant};
+use tonic::Status;
+
+use super::{
+    admit,
+    connection_reset::{
+        cleared_event, content_hash, event_batch, removed_event, stored_event, wait_for,
+    },
+    IndexSink, KvIndex, OpenRow, RowId,
+};
+
+const WAVE_BRANCHES: u32 = 6;
+const BRANCH_LEN: u32 = 10;
+const WAVE_RUNS: usize = 1 + WAVE_BRANCHES as usize;
+const WAVE_BLOCKS: usize = 2 + (WAVE_BRANCHES * BRANCH_LEN) as usize;
+const VIRTUAL_WAIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// One root anchor run plus `WAVE_BRANCHES` child runs hanging off its non-root child table, so
+/// each wave touches a single root shard regardless of hash-seed placement.
+struct Wave {
+    root: [u32; 2],
+    branches: Vec<Vec<u32>>,
+}
+
+impl Wave {
+    fn new(wave_id: u32) -> Self {
+        let base = (wave_id + 1) * 1_000;
+        let branches = (0..WAVE_BRANCHES)
+            .map(|branch| {
+                (0..BRANCH_LEN)
+                    .map(|step| base + 10 + branch * 20 + step)
+                    .collect()
+            })
+            .collect();
+        Self {
+            root: [base, base + 1],
+            branches,
+        }
+    }
+
+    fn anchor_block_id(&self) -> u32 {
+        self.root[0]
+    }
+
+    fn first_half_stores(&self) -> Vec<KvCacheEvent> {
+        let mut events = Vec::with_capacity(4);
+        events.push(stored_event(None, &self.root));
+        for branch in &self.branches[..3] {
+            events.push(stored_event(Some(self.anchor_block_id()), branch));
+        }
+        events
+    }
+
+    fn second_half_stores(&self) -> Vec<KvCacheEvent> {
+        self.branches[3..]
+            .iter()
+            .map(|branch| stored_event(Some(self.anchor_block_id()), branch))
+            .collect()
+    }
+
+    fn all_block_ids(&self) -> Vec<u32> {
+        let mut ids = Vec::with_capacity(WAVE_BLOCKS);
+        ids.extend_from_slice(&self.root);
+        for branch in &self.branches {
+            ids.extend_from_slice(branch);
+        }
+        ids
+    }
+
+    fn branch_query(&self, branch: usize) -> Vec<ContentHash> {
+        let mut hashes = Vec::with_capacity(1 + BRANCH_LEN as usize);
+        hashes.push(content_hash(self.anchor_block_id()));
+        hashes.extend(self.branches[branch].iter().map(|&id| content_hash(id)));
+        hashes
+    }
+
+    fn snapshot_chunks(&self, through: u64, include_clear: bool) -> Vec<KvEventBatch> {
+        let mut chunk0_events = Vec::new();
+        if include_clear {
+            chunk0_events.push(cleared_event());
+        }
+        chunk0_events.extend(self.first_half_stores());
+        let chunk1_events = self.second_half_stores();
+        [chunk0_events, chunk1_events]
+            .into_iter()
+            .enumerate()
+            .map(|(index, events)| KvEventBatch {
+                sequence_number: through - 1 + index as u64,
+                events,
+                snapshot: Some(KvSnapshotChunk {
+                    index: u32::try_from(index).expect("chunk index fits u32"),
+                    count: 2,
+                    blocks: WAVE_BLOCKS as u64,
+                    unknown_before: 0,
+                }),
+                ..Default::default()
+            })
+            .collect()
+    }
+}
+
+fn chain_stats(index: &KvIndex) -> ChainIndexStats {
+    index.chain_stats().expect("chain index reports stats")
+}
+
+fn live_words(stats: &ChainIndexStats, baseline_bytes: usize) -> usize {
+    let live_bytes = stats
+        .arena_bytes
+        .checked_sub(stats.arena_free_bytes)
+        .expect("free arena bytes cannot exceed allocated arena bytes");
+    live_bytes
+        .checked_sub(baseline_bytes)
+        .expect("live arena bytes cannot fall below empty baseline")
+        / size_of::<u64>()
+}
+
+fn stats_fields(stats: &ChainIndexStats) -> [usize; 22] {
+    let ChainIndexStats {
+        runs_allocated,
+        runs_free,
+        runs_live,
+        blocks_live,
+        arena_bytes,
+        arena_free_bytes,
+        arena_chunk_bytes,
+        header_bytes,
+        slab_bytes,
+        engine_conflicts,
+        cap_refusals,
+        landing_mismatches,
+        moved_hashes,
+        splits_by_branch,
+        splits_by_hole,
+        splits_by_mid_run_store,
+        splits_by_prefix_holders,
+        runs_died,
+        partial_entries,
+        max_partials,
+        child_entries,
+        child_tombstones,
+    } = *stats;
+    [
+        runs_allocated,
+        runs_free,
+        runs_live,
+        blocks_live,
+        arena_bytes,
+        arena_free_bytes,
+        arena_chunk_bytes,
+        header_bytes,
+        slab_bytes,
+        engine_conflicts,
+        cap_refusals,
+        landing_mismatches,
+        moved_hashes,
+        splits_by_branch,
+        splits_by_hole,
+        splits_by_mid_run_store,
+        splits_by_prefix_holders,
+        runs_died,
+        partial_entries,
+        max_partials,
+        child_entries,
+        child_tombstones,
+    ]
+}
+
+fn assert_stats_identical(before: &ChainIndexStats, after: &ChainIndexStats) {
+    assert_eq!(
+        stats_fields(before),
+        stats_fields(after),
+        "ChainIndexStats changed: before={before:?}, after={after:?}"
+    );
+}
+
+fn open_row(worker_url: &str) -> (Arc<KvIndex>, Arc<IndexSink>, OpenRow, RowId, u32) {
+    let index = Arc::new(KvIndex::chain());
+    let sink = Arc::new(IndexSink::new(Arc::new(DashMap::new())));
+    let row = sink
+        .open(Arc::clone(&index), "m", worker_url, None, None)
+        .expect("worker interned");
+    let worker_id = index.worker_id(worker_url).expect("worker id present");
+    let id = row.id;
+    (index, sink, row, id, worker_id)
+}
+
+fn assert_reclaimed(stats: &ChainIndexStats, baseline_bytes: usize, expected_arena_bytes: usize) {
+    assert_eq!(stats.runs_live, 0, "all live runs must be reclaimed");
+    assert_eq!(stats.blocks_live, 0, "all live blocks must be reclaimed");
+    assert_eq!(
+        live_words(stats, baseline_bytes),
+        0,
+        "all allocated arena words must return to free lists"
+    );
+    assert!(
+        stats.arena_free_bytes > 0,
+        "reclaimed arena words must sit in free lists"
+    );
+    assert_eq!(
+        stats.arena_bytes, expected_arena_bytes,
+        "arena_bytes must stay at steady state during reclamation"
+    );
+}
+
+fn assert_steady_live(
+    stats: &ChainIndexStats,
+    baseline_bytes: usize,
+    expected_live_words: usize,
+    expected_arena_bytes: usize,
+    expected_runs_allocated: usize,
+) {
+    assert_eq!(stats.runs_live, WAVE_RUNS);
+    assert_eq!(stats.blocks_live, WAVE_BLOCKS);
+    assert_eq!(live_words(stats, baseline_bytes), expected_live_words);
+    assert_eq!(
+        stats.arena_bytes, expected_arena_bytes,
+        "subsequent equal-shape wave must reuse freed arena memory"
+    );
+    assert_eq!(
+        stats.runs_allocated, expected_runs_allocated,
+        "subsequent equal-shape wave must reuse freed run headers"
+    );
+}
+
+/// Evictions delivered via gap replay reclaim runs and arena words, and equal-length replacement
+/// waves reuse the freed arena without growing `arena_bytes`.
+#[test]
+fn gap_replay_evictions_reclaim_runs_and_reuse_arena_memory() {
+    let (index, sink, _row, id, worker_id) = open_row("grpc://reclaim-gap:9000");
+    let baseline = chain_stats(&index).arena_bytes;
+
+    let wave0 = Wave::new(0);
+    assert_eq!(
+        admit(&sink, id, &event_batch(1, wave0.first_half_stores())),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, id, &event_batch(2, wave0.second_half_stores())),
+        BatchOutcome::Applied
+    );
+    let initial = chain_stats(&index);
+    let steady_arena_bytes = initial.arena_bytes;
+    let steady_runs_allocated = initial.runs_allocated;
+    let steady_live_words = live_words(&initial, baseline);
+    assert_eq!(initial.runs_live, WAVE_RUNS);
+    assert_eq!(initial.blocks_live, WAVE_BLOCKS);
+    assert!(steady_live_words > 0);
+
+    for cycle in 1_u32..=2 {
+        let prev = Wave::new(cycle - 1);
+        let next = Wave::new(cycle);
+        let gap_seq = u64::from(cycle) * 3;
+
+        let post_gap_batch = event_batch(gap_seq + 1, next.first_half_stores());
+        assert_eq!(
+            admit(&sink, id, &post_gap_batch),
+            BatchOutcome::Gap {
+                expected: gap_seq,
+                received: gap_seq + 1,
+            }
+        );
+        let pending_cursor = Some(KvCursor {
+            applied: gap_seq - 1,
+            replay_pending: true,
+            degraded: false,
+        });
+        assert_eq!(sink.cursor(id, 0), pending_cursor);
+
+        sink.reconnected(id);
+        let post_reconnect = chain_stats(&index);
+        assert_steady_live(
+            &post_reconnect,
+            baseline,
+            steady_live_words,
+            steady_arena_bytes,
+            steady_runs_allocated,
+        );
+        assert_eq!(sink.cursor(id, 0), pending_cursor);
+
+        let replay_evict = event_batch(gap_seq, vec![removed_event(&prev.all_block_ids())]);
+        assert_eq!(admit(&sink, id, &replay_evict), BatchOutcome::Applied);
+
+        let reclaimed = chain_stats(&index);
+        assert_reclaimed(&reclaimed, baseline, steady_arena_bytes);
+        assert!(index
+            .find_matches(&prev.branch_query(0), false)
+            .scores
+            .is_empty());
+
+        assert_eq!(admit(&sink, id, &post_gap_batch), BatchOutcome::Applied);
+        assert_eq!(
+            admit(
+                &sink,
+                id,
+                &event_batch(gap_seq + 2, next.second_half_stores()),
+            ),
+            BatchOutcome::Applied
+        );
+
+        let live = chain_stats(&index);
+        assert_steady_live(
+            &live,
+            baseline,
+            steady_live_words,
+            steady_arena_bytes,
+            steady_runs_allocated,
+        );
+        assert_eq!(
+            index
+                .find_matches(&next.branch_query(0), false)
+                .scores
+                .get(&worker_id),
+            Some(&(1 + BRANCH_LEN))
+        );
+    }
+}
+
+/// Replaying duplicate store and eviction batches at already-applied sequences leaves every
+/// `ChainIndexStats` counter and live branch membership strictly identical.
+#[test]
+fn duplicate_batches_leave_arena_and_run_counts_unchanged() {
+    let (index, sink, _row, id, worker_id) = open_row("grpc://reclaim-dup:9000");
+    let baseline = chain_stats(&index).arena_bytes;
+    let wave = Wave::new(0);
+
+    // Sequences start at 10 so replayed batches stay above the low-sequence restart heuristic.
+    let b10 = event_batch(10, wave.first_half_stores());
+    let b11 = event_batch(11, wave.second_half_stores());
+    let b12 = event_batch(12, vec![removed_event(&wave.branches[5])]);
+    let b13 = event_batch(13, vec![removed_event(&wave.branches[4])]);
+    let b14 = event_batch(
+        14,
+        vec![stored_event(
+            Some(wave.anchor_block_id()),
+            &wave.branches[5],
+        )],
+    );
+
+    for batch in [&b10, &b11, &b12, &b13, &b14] {
+        assert_eq!(admit(&sink, id, batch), BatchOutcome::Applied);
+    }
+
+    let before = chain_stats(&index);
+    assert_eq!(before.runs_live, WAVE_RUNS - 1);
+    assert_eq!(before.blocks_live, WAVE_BLOCKS - BRANCH_LEN as usize);
+    assert!(before.child_tombstones > 0);
+    assert!(before.arena_free_bytes > 0);
+    assert!(live_words(&before, baseline) > 0);
+    assert_eq!(
+        index
+            .find_matches(&wave.branch_query(5), false)
+            .scores
+            .get(&worker_id),
+        Some(&(1 + BRANCH_LEN))
+    );
+
+    let duplicates = [&b10, &b11, &b12, &b13, &b14];
+    for round in 0..50 {
+        assert_eq!(
+            admit(&sink, id, duplicates[round % duplicates.len()]),
+            BatchOutcome::Skipped
+        );
+    }
+
+    let after = chain_stats(&index);
+    assert_eq!(live_words(&after, baseline), live_words(&before, baseline));
+    assert_stats_identical(&before, &after);
+    assert_eq!(
+        index
+            .find_matches(&wave.branch_query(5), false)
+            .scores
+            .get(&worker_id),
+        Some(&(1 + BRANCH_LEN))
+    );
+    assert_eq!(
+        sink.cursor(id, 0),
+        Some(KvCursor {
+            applied: 14,
+            replay_pending: false,
+            degraded: false,
+        })
+    );
+}
+
+/// Repeated `OutOfRange` resyncs and multi-chunk replacement snapshots reclaim pre-resync runs and
+/// arena words, keeping `arena_bytes` constant across restart cycles.
+#[test]
+fn snapshot_resync_reclaims_pre_resync_memory_across_repeated_restarts() {
+    let (index, sink, _row, id, worker_id) = open_row("grpc://reclaim-snapshot:9000");
+    let baseline = chain_stats(&index).arena_bytes;
+
+    let wave0 = Wave::new(0);
+    assert_eq!(
+        admit(&sink, id, &event_batch(1, wave0.first_half_stores())),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        admit(&sink, id, &event_batch(2, wave0.second_half_stores())),
+        BatchOutcome::Applied
+    );
+    let initial = chain_stats(&index);
+    let steady_arena_bytes = initial.arena_bytes;
+    let steady_runs_allocated = initial.runs_allocated;
+    let steady_live_words = live_words(&initial, baseline);
+
+    for cycle in 1_u32..=4 {
+        let prev = Wave::new(cycle - 1);
+        let next = Wave::new(cycle);
+        let through = u64::from(cycle) * 10;
+
+        // Cycle 2 delivers a replacement snapshot directly over live state without a prior clear.
+        let chunks = if cycle == 2 {
+            sink.reconnected(id);
+            assert_eq!(chain_stats(&index).runs_live, WAVE_RUNS);
+            next.snapshot_chunks(through, false)
+        } else {
+            sink.resync(id, None, ResyncReason::OutOfRange);
+            let cleared = chain_stats(&index);
+            assert_reclaimed(&cleared, baseline, steady_arena_bytes);
+            assert!(index
+                .find_matches(&prev.branch_query(0), false)
+                .scores
+                .is_empty());
+            sink.reconnected(id);
+            next.snapshot_chunks(through, true)
+        };
+
+        for chunk in &chunks {
+            assert_eq!(admit(&sink, id, chunk), BatchOutcome::Applied);
+        }
+
+        let live = chain_stats(&index);
+        assert_steady_live(
+            &live,
+            baseline,
+            steady_live_words,
+            steady_arena_bytes,
+            steady_runs_allocated,
+        );
+        assert!(index
+            .find_matches(&prev.branch_query(0), false)
+            .scores
+            .is_empty());
+        assert_eq!(
+            index
+                .find_matches(&next.branch_query(0), false)
+                .scores
+                .get(&worker_id),
+            Some(&(1 + BRANCH_LEN))
+        );
+        assert_eq!(
+            sink.cursor(id, 0),
+            Some(KvCursor {
+                applied: through,
+                replay_pending: false,
+                degraded: false,
+            })
+        );
+    }
+}
+
+type AppliedSample = (u64, ChainIndexStats, VirtualInstant);
+type ResyncSample = (ResyncReason, ChainIndexStats);
+
+struct RecordingRow {
+    inner: OpenRow,
+    index: Arc<KvIndex>,
+    applied: Arc<Mutex<Vec<AppliedSample>>>,
+    resyncs: Arc<Mutex<Vec<ResyncSample>>>,
+    updated: Arc<Notify>,
+}
+
+impl KvEventSink for RecordingRow {
+    type Batch = KvEventBatch;
+    type Id = RowId;
+
+    fn admit(&self, id: RowId, rank: u16, facts: BatchFacts, batch: &KvEventBatch) -> BatchOutcome {
+        let outcome = self.inner.admit(id, rank, facts, batch);
+        if outcome == BatchOutcome::Applied {
+            self.applied.lock().push((
+                facts.sequence,
+                chain_stats(&self.index),
+                VirtualInstant::now(),
+            ));
+        }
+        self.updated.notify_waiters();
+        outcome
+    }
+
+    fn reconnected(&self, id: RowId) {
+        self.inner.reconnected(id);
+        self.updated.notify_waiters();
+    }
+
+    fn resync(&self, id: RowId, rank: Option<u16>, reason: ResyncReason) {
+        self.inner.resync(id, rank, reason);
+        self.resyncs.lock().push((reason, chain_stats(&self.index)));
+        self.updated.notify_waiters();
+    }
+
+    fn cursor(&self, id: RowId, rank: u16) -> Option<KvCursor> {
+        self.inner.cursor(id, rank)
+    }
+
+    fn removed(&self, id: RowId) {
+        self.inner.removed(id);
+    }
+
+    fn block_size(&self, model: &str) -> Option<u32> {
+        self.inner.block_size(model)
+    }
+
+    fn set_block_size(&self, model: &str, size: u32) {
+        self.inner.set_block_size(model, size);
+    }
+}
+
+struct RecordingHost {
+    index: Arc<KvIndex>,
+    sink: Arc<IndexSink>,
+    row_id: Mutex<Option<RowId>>,
+    applied: Arc<Mutex<Vec<AppliedSample>>>,
+    resyncs: Arc<Mutex<Vec<ResyncSample>>>,
+    updated: Arc<Notify>,
+}
+
+impl RecordingHost {
+    fn new() -> Self {
+        Self {
+            index: Arc::new(KvIndex::chain()),
+            sink: Arc::new(IndexSink::new(Arc::new(DashMap::new()))),
+            row_id: Mutex::new(None),
+            applied: Arc::new(Mutex::new(Vec::new())),
+            resyncs: Arc::new(Mutex::new(Vec::new())),
+            updated: Arc::new(Notify::new()),
+        }
+    }
+
+    fn cursor(&self, rank: u16) -> Option<KvCursor> {
+        self.sink.cursor((*self.row_id.lock())?, rank)
+    }
+
+    fn sample_at(&self, seq: u64) -> (ChainIndexStats, VirtualInstant) {
+        self.applied
+            .lock()
+            .iter()
+            .find(|(recorded, _, _)| *recorded == seq)
+            .map(|(_, stats, at)| (*stats, *at))
+            .unwrap_or_else(|| panic!("no recorded stats for sequence {seq}"))
+    }
+
+    async fn wait_for(&self, what: &str, mut condition: impl FnMut(&Self) -> bool) {
+        wait_for(&self.updated, VIRTUAL_WAIT_LIMIT, what, || condition(self)).await;
+    }
+}
+
+impl KvEventHost for RecordingHost {
+    type Sink = RecordingRow;
+    type Ticket = Arc<KvIndex>;
+
+    fn enroll(&self, _worker: &Arc<dyn Worker>, _model: &str) -> Arc<KvIndex> {
+        Arc::clone(&self.index)
+    }
+
+    fn open(
+        &self,
+        ticket: Arc<KvIndex>,
+        worker: &Arc<dyn Worker>,
+        model: &str,
+    ) -> Option<KvEventFeed<RecordingRow>> {
+        let row = self
+            .sink
+            .open(ticket, model, worker.url(), worker.dp_rank(), None)
+            .ok()?;
+        let id = row.id;
+        *self.row_id.lock() = Some(id);
+        self.updated.notify_waiters();
+        let feed = Arc::new(RecordingRow {
+            inner: row,
+            index: Arc::clone(&self.index),
+            applied: Arc::clone(&self.applied),
+            resyncs: Arc::clone(&self.resyncs),
+            updated: Arc::clone(&self.updated),
+        });
+        Some((feed, id))
+    }
+}
+
+/// Across a transport drop with replay eviction and two windows of refused subscribes ending in
+/// `OutOfRange` replacement snapshots, `KvEventCollector` reclaims runs and keeps `arena_bytes`
+/// bounded at steady state.
+#[tokio::test(start_paused = true)]
+async fn transport_reset_and_partition_resync_reclaim_memory_without_leaking() {
+    let wave0 = Wave::new(0);
+    let wave1 = Wave::new(1);
+    let wave2 = Wave::new(2);
+    let wave3 = Wave::new(3);
+
+    let snap1 = wave2.snapshot_chunks(21, true);
+    let snap2 = wave3.snapshot_chunks(31, true);
+
+    let refused = || Script::Refuse(Status::unavailable("partition"));
+    let engine = ScriptedEngine::new(Script::Sequence(vec![
+        Script::Stream(vec![
+            Ok(event_batch(1, wave0.first_half_stores())),
+            Ok(event_batch(2, wave0.second_half_stores())),
+            Err(Status::unavailable("transport reset")),
+        ]),
+        Script::Stream(vec![
+            Ok(event_batch(3, vec![removed_event(&wave0.all_block_ids())])),
+            Ok(event_batch(4, wave1.first_half_stores())),
+            Ok(event_batch(5, wave1.second_half_stores())),
+            Err(Status::unavailable("partition began")),
+        ]),
+        refused(),
+        refused(),
+        Script::Refuse(Status::out_of_range("replay cursor expired")),
+        Script::Stream(vec![
+            Ok(snap1[0].clone()),
+            Ok(snap1[1].clone()),
+            Err(Status::unavailable("second partition began")),
+        ]),
+        refused(),
+        refused(),
+        Script::Refuse(Status::out_of_range("second replay cursor expired")),
+        Script::StreamOpen(vec![Ok(snap2[0].clone()), Ok(snap2[1].clone())]),
+    ]));
+    let worker_url = "grpc://reclaim-partition:9000";
+    let worker = engine.worker(worker_url);
+
+    let host = Arc::new(RecordingHost::new());
+    let baseline = chain_stats(&host.index).arena_bytes;
+    let collector = KvEventCollector::new(Arc::clone(&host));
+    collector
+        .on_worker_added(&worker, SubscriptionKind::Events)
+        .await;
+
+    host.wait_for("second replacement snapshot at seq 31", |h| {
+        h.cursor(0).is_some_and(|cursor| cursor.applied == 31)
+    })
+    .await;
+
+    let (stats_seq2, at_seq2) = host.sample_at(2);
+    let steady_arena_bytes = stats_seq2.arena_bytes;
+    let steady_runs_allocated = stats_seq2.runs_allocated;
+    let steady_live_words = live_words(&stats_seq2, baseline);
+    assert_eq!(stats_seq2.runs_live, WAVE_RUNS);
+    assert_eq!(stats_seq2.blocks_live, WAVE_BLOCKS);
+    assert!(steady_live_words > 0);
+
+    let (stats_seq3, at_seq3) = host.sample_at(3);
+    assert!(
+        at_seq3.duration_since(at_seq2) > Duration::ZERO,
+        "transport drop must back off on virtual time before replay"
+    );
+    assert_reclaimed(&stats_seq3, baseline, steady_arena_bytes);
+
+    let (stats_seq5, _) = host.sample_at(5);
+    assert_steady_live(
+        &stats_seq5,
+        baseline,
+        steady_live_words,
+        steady_arena_bytes,
+        steady_runs_allocated,
+    );
+
+    let resyncs = host.resyncs.lock().clone();
+    let reasons: Vec<ResyncReason> = resyncs.iter().map(|(reason, _)| *reason).collect();
+    assert_eq!(
+        reasons,
+        [
+            ResyncReason::OutOfRange,
+            ResyncReason::Snapshot,
+            ResyncReason::OutOfRange,
+            ResyncReason::Snapshot,
+        ]
+    );
+    assert_reclaimed(&resyncs[0].1, baseline, steady_arena_bytes);
+
+    let (stats_seq21, _) = host.sample_at(21);
+    assert_steady_live(
+        &stats_seq21,
+        baseline,
+        steady_live_words,
+        steady_arena_bytes,
+        steady_runs_allocated,
+    );
+    assert_reclaimed(&resyncs[2].1, baseline, steady_arena_bytes);
+
+    let final_stats = chain_stats(&host.index);
+    assert_steady_live(
+        &final_stats,
+        baseline,
+        steady_live_words,
+        steady_arena_bytes,
+        steady_runs_allocated,
+    );
+
+    let worker_id = host.index.worker_id(worker_url).expect("worker interned");
+    for stale in [&wave0, &wave1, &wave2] {
+        assert!(host
+            .index
+            .find_matches(&stale.branch_query(0), false)
+            .scores
+            .is_empty());
+    }
+    assert_eq!(
+        host.index
+            .find_matches(&wave3.branch_query(0), false)
+            .scores
+            .get(&worker_id),
+        Some(&(1 + BRANCH_LEN))
+    );
+
+    let cursors: Vec<u64> = engine
+        .calls()
+        .into_iter()
+        .map(|(request, _)| request.start_sequence_number)
+        .collect();
+    assert_eq!(cursors, [0, 2, 5, 5, 5, 0, 21, 21, 21, 0]);
+
+    collector.on_worker_removed(worker_url).await;
+    let removed_stats = chain_stats(&host.index);
+    assert_reclaimed(&removed_stats, baseline, steady_arena_bytes);
+    assert_eq!(
+        removed_stats.runs_allocated, final_stats.runs_allocated,
+        "worker removal must not allocate new run headers"
+    );
+    assert_eq!(
+        removed_stats.runs_free,
+        final_stats.runs_free + final_stats.runs_live,
+        "worker removal must return all dead run headers to slab.free"
+    );
+}

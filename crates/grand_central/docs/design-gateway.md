@@ -185,7 +185,8 @@ request ──> route (HTTP or gRPC, any family)
   Under a controller that cap is the fleet's, so the gateway refuses no spec by it.
   It keeps fewer held requests than that bound instead: the next one that would wait is refused as at a full hold, and its ticket is given up.
 
-  A pair that had its turn takes its prefill slot like any pair.
+  Beside a supplied spec the start refuses the prefill admission's three flags, so a pair waits for no prefill slot there.
+  Under a controller with no supplied spec a pair that had its turn takes its prefill slot like any pair.
   Where the slot comes later than the turn's five seconds ([a ticket's life](admission.md#a-tickets-life)), the pair asks again as a new arrival, inside its first ticket's wait.
   With the prefill admission on, a pair that leaves that queue for a hold is counted there under `unavailable`.
 
@@ -553,7 +554,7 @@ gateway                                           controller (leader)
   A worker that a control call registered is gone until it is registered again.
   A synced standby that takes the lead holds the records and their statuses, and holds no watch.
 
-- A controller that holds no document decides nothing: it has no source, its spec store is empty, or its start's document waits for its first lead.
+- A controller that holds no document decides nothing: it has no source, or its start's document waits for its first lead.
   It answers each ask `Busy` with no reason, and the gateway decides the request by itself, under its own start's document.
   A request that holds a ticket asks again instead, and so does a first ask of a band that document holds, as above.
   A shed is a document's word, and such a controller sheds nothing.
@@ -632,7 +633,8 @@ The gateway can use its worker list to explain a refusal without deciding again.
 After a local decision finds no worker, the stage may ask the local engine again.
 
 The gateway pins requests for LoRA adapters or selected-token scores to the runtime that serves them.
-When a request with items names its worker, the gateway decides locally and keeps that worker.
+A request with items that names its worker states that number in its frame.
+A controller's `target-worker` shed is the answer: the number is not counted again as classic counts it.
 A retry selects just the pair, as a pair's retry does.
 With no items, the stage asks for the pair alone, even when the request names a worker.
 The gateway checks the pair against the route's rules.
@@ -743,15 +745,18 @@ A start refuses a document whose bindings differ on an overload word, and one wh
 A push holds neither refusal: such a document goes in force.
 Where its bindings differ on the shed word the routes steer, and one warning line a push names the first binding that differs.
 The engine still sheds by each binding's own word, so no request is refused against its binding: a binding that sheds loses the routes' re-check of the chosen worker alone.
-The shed word reaches no request today.
-Under a controller the gateway polls no load and builds a followed worker with no overload threshold, so it judges none overloaded, and the block's `enabled` has no reader there.
+Under a controller the gateway polls no load and builds a followed worker with no overload threshold.
+Instead it copies the controller's published overload bit onto each followed worker object while the controller session stands, gated for default-judged workers by the pushed document's `overload.enabled` switch (a worker whose registration states its own thresholds keeps its published verdict while `enabled` is false).
+When the session ends, the gateway lowers those copied flags so an outage never leaves stale vetoes stuck.
+It restores them once the next session's watch sends an event, a snapshot, or a caught-up resume (`x-smg-watch-caught-up`; older controllers omit that header).
+Routes under a controller skip the post-selection dispatch re-check against the raw copied bit because `Decide` and `WatchWorkers` ride separate streams and a binding's load limits can admit a worker whose published default bit is set; selection enforces each binding's overload verdict on both the controller and local fallback.
 
 The controller publishes its own overload verdict for each worker in the worker's health bits, which snapshots and status events carry.
 A missing bit gives no veto.
 The controller publishes a veto at once and lifts it after two consecutive clear readings of that worker in one term and policy generation.
 A poll counts only if at least one polled rank remains after the monitor merges newer pushes.
 On relabel, policy change or takeover the leader withdraws a veto if it cannot dial the worker or no threshold remains.
-A gateway stores the published bit in its worker table and does not act on it yet.
+A gateway stores the published bit in its worker table and propagates it onto each followed worker object while its session stands so local fallback honors steering and shedding.
 
 A pushed document is not made from the gateway's own settings, and it is checked over the start's table.
 If the gateway refuses a push, its engine keeps the document it ran.
@@ -772,12 +777,12 @@ A gateway under a controller restates a request's id on the request while the do
 While the document keeps none and issues no session id, a client's own value under that header stays as it came.
 A request that crossed the gateway's edge ahead of a push is decided with what stood under the header then.
 
-The gateway states one name to its controller, made once at the start: its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.
-With no `HOSTNAME`, under port 0, or where the whole is no name a controller takes, it states a random one.
+The gateway states one name to its controller, made once at the start: under mutual TLS (`--grand-central-client-cert-path`), its verified client certificate subject; otherwise its host's name, a dash and its listen port, as `gateway-7c9f4-30000`.
+Without mutual TLS, with no `HOSTNAME`, under port 0, or where the whole is no name a controller takes, it states a random one.
 Two gateways that state one name end each other's session in turn, each with `ABORTED`, "a newer session of this gateway took this one's place".
-That is one host name and one port on two machines, or on two processes of one host that overlap.
+That is one certificate subject shared by two replicas under mutual TLS, or one host name and one port on two machines or two overlapping processes of one host.
 Each gateway's retry warning says so, with its name.
-No option names a gateway ([Run as a service](run-as-a-service.md#3-point-a-gateway-at-the-controller) says how to keep one live gateway under a name).
+No dedicated flag names a gateway outside its client certificate ([Run as a service](run-as-a-service.md#3-point-a-gateway-at-the-controller) says how to keep one live gateway under a name).
 
 The list is the controller's.
 Under the option the gateway's admin routes refuse a worker write: `POST`, `PUT`, `PATCH` and `DELETE` on `/workers` answer 409 `WORKER_CONTROLLER_OWNED`.
@@ -785,8 +790,8 @@ It polls no worker's load, so `GET /loads` and its alias `GET /get_loads` answer
 Its `/readiness` is not ready before the follower has taken the controller's first list whole.
 From then readiness is the registry's answer, also while the controller is away.
 Under a pushed spec that follows the count of gateways it also waits for its controller's first count ([Under a controller](admission.md#under-a-controller)).
-A gRPC worker of the list gets its model's tokenizer as a mesh peer's worker does.
-The task on the registry's events submits the load, from the row's labels or the gateway's own tokenizer path.
+A gRPC worker of the list gets each advertised model's tokenizer as a mesh peer's worker does.
+The task on the registry's events submits each load from the row's labels, the gateway's own paths, or that model's ID.
 The gateway opens no cache-event stream to such a worker: a registration's steps open one, and the list does not.
 Under `cache_aware` the engine then reads only the prefixes this gateway sent it.
 
@@ -794,8 +799,9 @@ The dial is plain by default.
 Under a root file (`--grand-central-ca-cert-path`) it is TLS and never plain: the gateway trusts that root alone and holds the controller's certificate to the address's host.
 Its start reads the file as the dial does, by the crate's own call (`PemFile::check_as_root`).
 A file it cannot read, one with a block that does not decode, or one that holds no certificate refuses the start.
-Of the list itself one thing is not built: the gateway presents no certificate of its own.
-Under mutual TLS the contract holds the name to the certificate's subject, and the change that brings the gateway's certificate settles the name there.
+
+With `--grand-central-client-cert-path` and `--grand-central-client-key-path`, the gateway checks its certificate chain, key match and subject at startup (`ClientIdentity::check`) and dials over mutual TLS.
+Its gateway name is the certificate subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN), and the link requires a matching `METHOD_MTLS` welcome.
 
 A followed worker's breaker takes the gateway's own settings, as the breaker of a worker the gateway registers does: the four breaker options, their defaults where none is stated, and the switch that turns the breaker off.
 The gateway hands them to the holder of worker objects (`Objects::with_circuit_breaker`), and each object is built with them.
@@ -808,8 +814,9 @@ A followed HTTP worker is dialed with a client of the gateway's settings, as a w
 For its followed workers the gateway makes a second client cache, of those settings and with no client certificate, and hands it to the holder of worker objects (`Objects::with_http_clients`): each object that dials over HTTP takes its client there.
 One thing of that client is not built: the gateway presents no client certificate to a followed worker and gives it no key, since it did not write the list.
 Under `--upstream-http2` a followed worker on a clear-text URL is dialed over HTTP/2 where its record states that it answered HTTP/2.
-The controller's own registration probes for the version where the worker's address states `http://`, and the list tells it (`WorkerRow.http_version`).
-The gateway probes none, and a record that states no HTTP/2 is dialed over HTTP/1.1: a control call's, and one found by an address with no scheme.
+The controller's own registration probes for the version on every clear-text address, and the list tells it (`WorkerRow.http_version`).
+The gateway probes none and dials as the record states.
+A control call's record states no HTTP/2, since `WorkerSpec` carries no version, so it is dialed over HTTP/1.1.
 
 The crate holds the gateway's call for a single request (`InProcess::place_asked`, then `Asked::place`).
 It stands in two halves around the wait, because a `PlaceRequest` is not `Send`: the gateway states its request once for each half.
@@ -831,7 +838,7 @@ Each item's encoder is read against the gateway's own word of its encoders the s
 Where that word or the classes of its prefills are of another length than their list, a request with items is not asked.
 The gateway's own engine declines it, as with no controller.
 An answer to one whose lists turned so across the wait is given up, whatever it says.
-No frame of an encode request states the number a request names its worker by: the gateway's own engine decides such a request.
+An encode request's frame states the number its request names its worker by, as a pair's frame does.
 The gateway reads why no answer came, ahead of the second half (`Asked::unavailable`): the link's own record of the cause.
 No series counts by it yet.
 Why an answer that picked was given up is said beside the second half's answer, to a host that asks (`Asked::place_saying`): its deadline passed, or no target of it held.

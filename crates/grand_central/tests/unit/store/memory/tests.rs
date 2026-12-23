@@ -11,23 +11,19 @@ use crate::{
 };
 
 impl MemoryStore {
-    /// Hold the load lock to stall an entry at its final lock acquisition.
     #[cfg(feature = "controller")]
     pub(crate) fn holding_loads(&self) -> impl Drop + '_ {
         self.loads.lock()
     }
 
-    /// Count vetoes across all gateways to detect entries left behind by a row or gateway removal.
     pub(in crate::store) fn health_entries(&self) -> usize {
         self.health.lock().vetoes.len()
     }
 
-    /// The handle a side would keep if it booked `id` here.
     pub(in crate::store) fn asked_count(&self, id: WorkerId) -> Option<Arc<dyn HostCount>> {
         self.counts().of(id)
     }
 
-    /// Try the locks a journaled write takes, including every file's turn.
     pub(crate) fn unlocked(&self) -> bool {
         let free = |file: &turn::File| file.try_take().is_some();
         self.workers.try_lock().is_some()
@@ -41,7 +37,6 @@ impl MemoryStore {
         leases.minted = self.blocks.spend(leases.term, left, 0);
     }
 
-    /// Newest term first.
     pub(in crate::store) fn kept_terms(&self) -> Vec<u64> {
         self.blocks.kept_terms()
     }
@@ -51,14 +46,12 @@ impl MemoryStore {
         files.map(|at| self.turn_of(at).due.len()).sum()
     }
 
-    /// Totals across files, in leases and queue places respectively.
     pub(in crate::store) fn remembered(&self) -> (usize, usize) {
         let files = 0..self.files.len();
         let held = files.map(|at| self.turn_of(at).remembered.held());
         held.fold((0, 0), |sum, held| (sum.0 + held.0, sum.1 + held.1))
     }
 
-    /// Sum of each file's peak number of simultaneous pairs.
     pub(in crate::store) fn places(&self) -> usize {
         let files = 0..self.files.len();
         files.map(|at| self.turn_of(at).decodes.places.len()).sum()
@@ -82,8 +75,6 @@ impl MemoryStore {
     }
 }
 
-/// Use these helpers without a worker holder. `Door::Bare` supplies no prior row and leaves
-/// new rows in the store. Decide under the membership lock using the usual write rules.
 impl MemoryStore {
     pub(crate) fn upsert(&self, facts: WorkerFacts) -> MembershipChange {
         self.upsert_by(facts, Registrant::Control)
@@ -144,8 +135,6 @@ impl MemoryStore {
     }
 }
 
-/// For holder-owned members, pass the holder's current row as `before` to `follow_objects`.
-/// These writes check its revision without taking the holder's turn or changing its object.
 #[cfg(feature = "worker-host")]
 impl MemoryStore {
     pub(crate) fn patch_handed(
@@ -169,7 +158,6 @@ impl MemoryStore {
         fits.then_some(change)
     }
 
-    /// Use the key from `before` for either a refresh or a new incarnation.
     pub(crate) fn upsert_handed(
         &self,
         facts: WorkerFacts,
@@ -183,21 +171,18 @@ impl MemoryStore {
     }
 }
 
-/// Only `Door::Bare` keeps full rows here. Read other rows through their holder.
 impl MemoryStore {
     pub(crate) fn row(&self, id: WorkerId) -> Option<WorkerRow> {
         let workers = self.workers.lock();
         workers.rows.get(&id).and_then(Row::kept).cloned()
     }
 
-    /// Look up the registration key regardless of incarnation.
     pub(crate) fn by_key(&self, key: &str) -> Option<WorkerRow> {
         let workers = self.workers.lock();
         let id = workers.by_key.get(key)?;
         workers.rows.get(id).and_then(Row::kept).cloned()
     }
 
-    /// Includes members whose rows are held outside the store.
     #[cfg(feature = "worker-host")]
     pub(crate) fn members(&self) -> Vec<WorkerId> {
         let workers = self.workers.lock();
@@ -206,7 +191,6 @@ impl MemoryStore {
         members
     }
 
-    /// Both kinds of member expose revision and status.
     pub(crate) fn revision_and_status(&self, id: WorkerId) -> Option<(u64, WorkerStatus)> {
         let workers = self.workers.lock();
         let held = workers.rows.get(&id)?;
@@ -238,14 +222,11 @@ impl MemoryStore {
     }
 }
 
-/// Either representation must fit in two words, whether boxed or handed.
 #[test]
 fn a_members_entry_is_two_words() {
     assert_eq!(size_of::<Row>(), 16);
 }
 
-/// Count files passing the sweep's read-only first check. Without intervening changes, the
-/// next pass at `now` sees the same answers. This cannot count turns taken after a yes.
 fn asked(store: &MemoryStore, now: Instant) -> usize {
     let files = 0..store.files.len();
     files
@@ -286,7 +267,6 @@ fn the_lease_sweep_asks_only_a_file_with_a_due_lease() {
     assert_eq!(ended[0].record.lease.id, issued.id);
 }
 
-/// With debug assertions, a thread panics if it retakes a turn it holds. This checks idle files.
 #[cfg(debug_assertions)]
 #[test]
 fn the_sweep_takes_no_turn_of_a_file_its_first_read_passes() {
@@ -312,7 +292,6 @@ fn waiting(now: Instant, request: u64, deadline: Instant) -> LeaseRecord {
     }
 }
 
-/// Only a new first deadline requests a sweep on insertion. Setting the hint reads no clock.
 #[test]
 fn a_file_is_asked_once_and_then_at_the_deadline_the_sweep_read() {
     let store = MemoryStore::new().with_decision_slots(256);
@@ -437,10 +416,9 @@ fn a_deciders_read_of_the_term_takes_the_turn_of_its_own_file_alone() {
     });
 }
 
-/// A stall longer than this can hide a missing wait or an early read of the decider's mark.
+/// A shorter wait could miss a read that answers before the turn it must wait for is dropped.
 const WATCHED: Duration = Duration::from_millis(50);
 
-/// The sweep must recheck the decider's mark after taking the turn, even if the first read passed.
 #[test]
 fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
     let store = Arc::new(MemoryStore::new());
@@ -454,7 +432,6 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
     let (answer, answered) = mpsc::sync_channel::<(bool, Option<bool>)>(1);
     let (leave, left) = mpsc::sync_channel::<()>(1);
     std::thread::scope(|scope| {
-        // Drop both senders on failure so neither thread waits forever.
         let (go, leave, store) = (go, leave, &store);
         scope.spawn(move || {
             let (first, second) = store.sweep_in_steps(0, due, || {
@@ -462,7 +439,6 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
                 goes.recv().expect("the case says when to go on");
                 true
             });
-            // Report whether the second step returned a turn without sending the guard.
             let second = second.map(|turn| turn.is_some());
             answer
                 .send((first, second))
@@ -475,7 +451,6 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
             answered.recv_timeout(WATCHED).is_err(),
             "the second step answered while the case held the turn"
         );
-        // The decider sets its mark before waiting for the same turn.
         scope.spawn(move || {
             let place = store.at_work();
             left.recv().expect("the case says when to leave");
@@ -498,7 +473,6 @@ fn the_sweep_passes_a_file_whose_decider_began_behind_its_first_read() {
     assert_eq!(MemoryStore::expire(&store, due).len(), 1);
 }
 
-/// One count for every worker: what a busy filter reads.
 #[derive(Default)]
 struct Booked(AtomicU32);
 
@@ -564,12 +538,10 @@ fn a_count_lags_after_a_rested_watch_until_the_sweep_or_the_next_hand() {
     store.hand_past_a_cleared_watch(&hand, ids[1], gone);
     deciding.apply_waiting();
     assert_eq!(booked(), 2, "the busy filter reads the released lease");
-    // The next hand to the file applies in place, the waiting frame first.
     store.hand(&hand, ids[2], gone);
     assert_eq!(booked(), 0);
 }
 
-/// Use the block size to identify the indexes held by the engine.
 #[cfg(feature = "controller")]
 struct OneSize(u32);
 
@@ -593,7 +565,6 @@ fn round_robin(generation: u64) -> AppliedSpec {
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// The engine receives the first indexes immediately and ignores later loans across spec changes.
 #[cfg(feature = "controller")]
 #[test]
 fn the_stores_engine_holds_the_lent_indexes_across_applies() {
@@ -611,8 +582,6 @@ fn the_stores_engine_holds_the_lent_indexes_across_applies() {
     assert_eq!(size(), Some(16), "under the next policy spec too");
 }
 
-/// A saved side can outlive its lease. Reading it requires the same place and key, a nonzero
-/// issue count and an issued or dispatched side. Reads leave the saved side intact.
 #[cfg(feature = "controller")]
 #[test]
 fn the_side_an_issue_replaced_is_read_under_its_place_and_key_while_its_issue_stands() {

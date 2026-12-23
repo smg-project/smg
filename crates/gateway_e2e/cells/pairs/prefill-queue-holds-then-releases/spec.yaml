@@ -1,0 +1,26 @@
+# The prefill worker may carry one request: what it reports waiting, and the
+# sends no report shows yet. The scheduler holds one pair that finds no room
+# there. No limit reads the decode worker.
+apiVersion: smg.policy/v1
+profiles:
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+admissions:
+  gate:
+    load_limits:
+      prefill:
+        - limit: 1
+          metrics: [{ name: load.queued }, { name: sent.requests }]
+    scheduler:
+      mode: enforce
+      retry_after_s: { min: 1, max: 5 }
+      queues:
+        - size: 1
+          timeout_ms: 60000
+bindings:
+  - match: { model: "*" }
+    plan: pd-pair
+    profile: { prefill: prefill_rr, decode: decode_rr }
+    admission: gate

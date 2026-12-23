@@ -1,6 +1,3 @@
-//! What a pair's decode decided again leaves in the decisions an engine
-//! keeps under `explain.sample`.
-
 use smg_worker::worker::{WorkerSpec, WorkerType};
 
 use super::*;
@@ -10,7 +7,6 @@ use crate::{
     tracking::lease::Side,
 };
 
-/// A pair's host that admits every worker.
 #[derive(Debug)]
 struct Open;
 
@@ -24,7 +20,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// A ready worker of `worker_type` at `url`, with no health checker.
 fn ready(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
     let worker = <BasicWorkerBuilder>::from_spec(WorkerSpec {
         worker_type,
@@ -36,7 +31,6 @@ fn ready(url: String, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-/// One prefill and two decodes as their caller publishes them.
 struct Pair {
     decodes: [Arc<dyn Worker>; 2],
     published: [PublishedList; 2],
@@ -57,7 +51,6 @@ impl Pair {
         }
     }
 
-    /// A request under `id` whose caller asks its decode again.
     fn asked<'a>(&'a self, id: &'a str) -> PlaceRequest<'a> {
         let [prefill, decode] = &self.published;
         let lists = PairLists {
@@ -79,7 +72,6 @@ impl Pair {
         }
     }
 
-    /// The place in the decodes' list of `decode`.
     fn at(&self, decode: Option<&Arc<dyn Worker>>) -> usize {
         let decode = decode.expect("a pair's decode");
         let at = self
@@ -89,8 +81,6 @@ impl Pair {
         at.expect("a decode of the list")
     }
 
-    /// Places `request` on the first decode, then moves its decode to the
-    /// second behind the prefill's send.
     fn moved(&self, engine: &'static InProcess, request: &PlaceRequest<'_>) {
         self.decodes[1].increment_load();
         let mut placement = engine.place(request).expect("a placement");
@@ -104,8 +94,6 @@ impl Pair {
     }
 }
 
-/// A document that picks a pair's decode after its prefill, by load, and
-/// keeps every `sample`th decision.
 fn after_prefill(sample: u32) -> &'static InProcess {
     let mut document = PolicySpec::pair_presets("round_robin", "least_load").expect("presets");
     document.generation = 1;
@@ -114,8 +102,6 @@ fn after_prefill(sample: u32) -> &'static InProcess {
     hosted(&document)
 }
 
-/// watch-it.md: a pair's second pick of its decode is never kept. The
-/// record of the request stays its first decision, on the first decode.
 #[test]
 fn a_decode_decided_again_leaves_the_pairs_first_decision_kept() {
     let engine = after_prefill(1);
@@ -131,8 +117,6 @@ fn a_decode_decided_again_leaves_the_pairs_first_decision_kept() {
     assert_eq!(decode, Some(listed), "the first decision's decode");
 }
 
-/// metrics.md: a decode decided again is not sampled, so it moves no count.
-/// Under `sample: 2` the next pair's first decision is the second counted.
 #[test]
 fn a_decode_decided_again_moves_no_sample_count() {
     let engine = after_prefill(2);

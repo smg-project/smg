@@ -1,13 +1,19 @@
-#[cfg(feature = "in-process")]
+#[cfg(any(feature = "in-process", feature = "wasm", feature = "controller"))]
 use std::{cell::RefCell, collections::HashSet};
 
-use super::intern;
+#[cfg(any(feature = "wasm", feature = "controller"))]
+use super::intern_plugin_among;
 #[cfg(feature = "in-process")]
 use super::intern_profile_among;
 
 #[cfg(feature = "in-process")]
 thread_local! {
     static LOCAL_PROFILE_TABLE: RefCell<Option<(HashSet<&'static str>, usize)>> = const { RefCell::new(None) };
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+thread_local! {
+    static LOCAL_PLUGIN_TABLE: RefCell<Option<(HashSet<&'static str>, usize)>> = const { RefCell::new(None) };
 }
 
 #[cfg(feature = "in-process")]
@@ -34,17 +40,94 @@ pub(crate) fn with_profile_cap<R>(cap: usize, f: impl FnOnce() -> R) -> (R, usiz
     (out, len)
 }
 
-#[test]
-fn a_name_is_interned_once() {
-    let a = intern("plugin-a");
-    let b = intern("plugin-a");
-    assert!(std::ptr::eq(a, b), "one allocation per distinct name");
-    assert_ne!(intern("plugin-b"), a);
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(super) fn with_plugin_table<R, F: FnOnce(&mut HashSet<&'static str>, usize) -> R>(
+    f: F,
+) -> Result<R, F> {
+    LOCAL_PLUGIN_TABLE.with_borrow_mut(|slot| match slot.as_mut() {
+        Some((names, cap)) => Ok(f(names, *cap)),
+        None => Err(f),
+    })
 }
 
-/// A name keeps one number however often it is asked for, and two names
-/// bear two. The numbers start at one and end at 65,535: a name past them
-/// is given none, and the names numbered before it keep theirs.
+#[cfg(any(feature = "wasm", feature = "controller"))]
+pub(crate) fn with_plugin_cap<R>(cap: usize, f: impl FnOnce() -> R) -> (R, usize) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LOCAL_PLUGIN_TABLE.set(None);
+        }
+    }
+    LOCAL_PLUGIN_TABLE.set(Some((HashSet::new(), cap)));
+    let _reset = Reset;
+    let out = f();
+    let len =
+        LOCAL_PLUGIN_TABLE.with_borrow(|slot| slot.as_ref().map_or(0, |(names, _)| names.len()));
+    (out, len)
+}
+
+#[cfg(any(feature = "wasm", feature = "controller"))]
+#[test]
+fn plugin_names_are_bounded_and_returning_names_reuse_their_entry() {
+    use std::ptr;
+
+    use super::{check_plugin_name, intern_plugin, MAX_INTERNED_PLUGINS, MAX_PLUGIN_NAME_BYTES};
+
+    let ((), held) = with_plugin_cap(2, || {
+        check_plugin_name("unchecked-a").expect("check fits under cap");
+        check_plugin_name("unchecked-b").expect("check consumes no slot");
+        check_plugin_name("unchecked-c").expect("still room after checks");
+        let a = intern_plugin("plugin-a").expect("first plugin name");
+        let b = intern_plugin("plugin-a").expect("same plugin name");
+        assert!(ptr::eq(a, b), "one allocation per distinct name");
+        assert_ne!(intern_plugin("plugin-b").expect("second plugin name"), a);
+        check_plugin_name("plugin-a").expect("admitted name still passes check at cap");
+        let err = check_plugin_name("plugin-c").expect_err("new name refused by check at cap");
+        assert!(err.contains("2 distinct plugin names"), "{err}");
+    });
+    assert_eq!(held, 2);
+
+    assert_eq!(MAX_INTERNED_PLUGINS, 1024);
+    assert_eq!(MAX_PLUGIN_NAME_BYTES, 256);
+
+    let mut names = HashSet::new();
+    let oversized = "p".repeat(MAX_PLUGIN_NAME_BYTES + 1);
+    let err = intern_plugin_among(&mut names, &oversized, 4).expect_err("oversized refused");
+    assert!(err.contains("256"), "{err}");
+    assert!(names.is_empty(), "oversized plugin name consumes no slot");
+
+    let first = intern_plugin_among(&mut names, "plugin-0", 4).expect("slot 0");
+    for i in 1..4 {
+        let name = format!("plugin-{i}");
+        assert_eq!(intern_plugin_among(&mut names, &name, 4), Ok(name.as_str()));
+    }
+    assert_eq!(names.len(), 4);
+    for i in 4..1_050 {
+        let name = format!("plugin-{i}");
+        let err = intern_plugin_among(&mut names, &name, 4).expect_err("overflow refused");
+        assert!(err.contains("4 distinct plugin names"), "{err}");
+    }
+    assert_eq!(names.len(), 4, "overflow does not grow the plugin table");
+    let returned = intern_plugin_among(&mut names, "plugin-0", 4).expect("admitted name");
+    assert!(ptr::eq(first, returned), "returning name reuses its entry");
+
+    let mut fresh = HashSet::new();
+    let longest = "p".repeat(MAX_PLUGIN_NAME_BYTES);
+    assert_eq!(
+        intern_plugin_among(&mut fresh, &longest, 4),
+        Ok(longest.as_str())
+    );
+    let utf8_fit = "é".repeat(MAX_PLUGIN_NAME_BYTES / 2);
+    assert_eq!(utf8_fit.len(), MAX_PLUGIN_NAME_BYTES);
+    assert_eq!(
+        intern_plugin_among(&mut fresh, &utf8_fit, 4),
+        Ok(utf8_fit.as_str())
+    );
+    let err = intern_plugin_among(&mut fresh, &"é".repeat(MAX_PLUGIN_NAME_BYTES / 2 + 1), 4)
+        .expect_err("utf8 byte limit refused");
+    assert!(err.contains("258 bytes"), "{err}");
+}
+
 #[cfg(feature = "in-process")]
 #[test]
 fn a_name_is_numbered_once_and_the_numbers_end() {
@@ -66,15 +149,12 @@ fn a_name_is_numbered_once_and_the_numbers_end() {
     assert_eq!(first.map(std::num::NonZeroU16::get), Some(1));
 }
 
-/// Custom profile names are interned up to the cap, returning names reuse their allocation,
-/// built-in names consume no slots, and overflow or oversized names collapse to `other`.
 #[cfg(feature = "in-process")]
 #[test]
 fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
     use std::ptr;
 
-    use super::{MAX_INTERNED_PROFILES, MAX_PROFILE_LABEL_BYTES, PROFILE_OTHER};
-    use crate::document::spec::PRESETS;
+    use super::{MAX_INTERNED_PROFILES, MAX_PROFILE_LABEL_BYTES, PRESETS, PROFILE_OTHER};
 
     let mut names = HashSet::new();
     for preset in PRESETS {
@@ -104,7 +184,6 @@ fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
     assert!(ptr::eq(first, returned), "returning name reuses its entry");
     assert_eq!(MAX_INTERNED_PROFILES, 1024);
 
-    // Pin the exact 256-byte boundary and verify the limit counts UTF-8 bytes, not chars.
     let mut fresh = HashSet::new();
     let longest = "x".repeat(MAX_PROFILE_LABEL_BYTES);
     assert_eq!(intern_profile_among(&mut fresh, &longest, 4).0, longest);
@@ -122,8 +201,6 @@ fn custom_profile_names_are_bounded_and_returning_names_reuse_their_entry() {
     );
 }
 
-/// Built-in EPD side names (`encode`, `prefill`, `decode`) take no custom slots and
-/// remain distinct even when the custom table is full.
 #[cfg(feature = "in-process")]
 #[test]
 fn epd_side_profiles_bypass_custom_profile_cap() {
@@ -147,9 +224,6 @@ fn epd_side_profiles_bypass_custom_profile_cap() {
     assert_eq!(names.len(), 2);
 }
 
-/// Collapsing custom profile names to `other` (for overflow or byte length) aggregates into
-/// one warning carrying the generation, collapse count, table size, cap, byte length, and a
-/// bounded UTF-8 prefix.
 #[cfg(feature = "in-process")]
 #[test]
 fn profile_label_collapse_logs_warning_with_bounded_prefix() {
@@ -167,7 +241,6 @@ fn profile_label_collapse_logs_warning_with_bounded_prefix() {
                 intern_profile("overflow-profile", 2, &mut collapses),
                 PROFILE_OTHER
             );
-            // Repeating the same profile index (as override variants do) does not recount it.
             assert_eq!(
                 intern_profile("overflow-profile", 2, &mut collapses),
                 PROFILE_OTHER

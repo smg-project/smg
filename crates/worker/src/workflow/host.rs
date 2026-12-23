@@ -1,5 +1,3 @@
-//! What the steps of a worker workflow ask of the process that runs them.
-
 use std::{
     fmt,
     net::{IpAddr, SocketAddr},
@@ -24,16 +22,12 @@ use crate::{
     worker::WorkerSpec,
 };
 
-/// The host of the worker workflows: the process that keeps the worker
-/// registry. The steps of this crate read their host through this trait
-/// alone.
+/// The host of the worker workflows: the process that keeps the worker registry.
 pub trait WorkflowHost: Send + Sync + 'static {
     /// What the host's registry keeps of a membership generation.
     type Generation: Generation;
 
-    /// What the host's own steps keep on a registration between them. No step
-    /// of this crate reads or writes it, and it is not saved with the
-    /// registration.
+    /// No step of this crate reads or writes it, and it is not saved with the registration.
     type RegistrationNotes: Clone + fmt::Debug + Default + Send + Sync + 'static;
 
     /// The registry the workflows register workers in and remove them from.
@@ -50,40 +44,34 @@ pub trait WorkflowHost: Send + Sync + 'static {
         false
     }
 
-    /// Whether the key this host gives the workers it starts with or discovers is withheld from
-    /// one at a bare address that answers gRPC, which then registers without it. Otherwise that
-    /// worker is refused.
+    /// Whether a bare-address worker that answers gRPC registers without this host's key; otherwise
+    /// that worker is refused.
     fn withholds_its_key_from_grpc(&self) -> bool {
+        false
+    }
+
+    /// Whether clear-text HTTP/2 negotiation also requires HTTP/1.1 reachability.
+    fn requires_http1_on_clear_text(&self) -> bool {
         false
     }
 
     /// The connector for gRPC probes and the workers a registration builds.
     fn engine_connector(&self) -> Arc<dyn EngineConnector>;
 
-    /// Per-`InferencePool` backend TLS/mTLS policy kept process-locally by the
-    /// host so TLS key material never enters [`WorkerSpec`].
-    ///
-    /// Scheme (`https://`), discovery-provider, and pool-label gating are
-    /// enforced centrally by `registration_client`; hosts only look up `key`.
+    /// Scheme, discovery-provider and pool-label gating are enforced by `registration_client`;
+    /// hosts only look up `key`.
     fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
         self.pool_backend_tls_registry()
             .and_then(|registry| registry.get(key))
     }
 
-    /// Process-local [`PoolBackendTlsRegistry`] backing `InferencePool`
-    /// backend TLS policies, when present on the host.
-    ///
-    /// Used to attach a live [`PoolTlsPolicyGuard`] to registered `https://`
-    /// pool workers so policy rotation or removal immediately invalidates
-    /// stale worker clients.
+    /// Used to attach a live [`PoolTlsPolicyGuard`] so policy rotation or removal immediately
+    /// invalidates stale worker clients.
     fn pool_backend_tls_registry(&self) -> Option<Arc<PoolBackendTlsRegistry>> {
         None
     }
 }
 
-/// Resolved HTTP client, hot-reloadable slot, optional SNI-origin dial base
-/// URL, and optional live `InferencePool` TLS policy guard for a worker
-/// registration and its subsequent health/admin/metrics requests.
 #[derive(Debug)]
 pub(crate) struct RegistrationHttpTarget {
     pub(crate) client: Arc<reqwest::Client>,
@@ -92,23 +80,15 @@ pub(crate) struct RegistrationHttpTarget {
     pub(crate) policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
-/// Whether `url` starts with `https://`, matched ASCII case-insensitively.
 pub(crate) fn is_https_url(url: &str) -> bool {
     url.get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
-/// Error marker included when an `InferencePool` registration is rejected
-/// because its `BackendTLSPolicy` changed (or became required/removed) while
-/// the registration job was queued or running.
-///
-/// Registration steps match this marker via [`is_pool_tls_superseded`] so
-/// superseded registrations terminate immediately instead of retrying and
-/// blocking the URL from fresh discovery reconciliation.
+/// Registration steps match this marker so superseded registrations terminate instead of retrying
+/// and blocking the URL from fresh discovery reconciliation.
 pub(crate) const POOL_TLS_SUPERSEDED: &str = "rotated while registration was queued";
 
-/// Whether `error` indicates a superseded `InferencePool` TLS/transport guard
-/// that must not be retried by registration steps.
 pub(crate) fn is_pool_tls_superseded(error: &WorkflowError) -> bool {
     matches!(
         error,
@@ -116,14 +96,8 @@ pub(crate) fn is_pool_tls_superseded(error: &WorkflowError) -> bool {
     )
 }
 
-/// Validate that a discovery-owned plaintext (`http://` or `grpc://`)
-/// `InferencePool` worker is explicitly allowed to use plaintext transport in
-/// the host's [`PoolBackendTlsRegistry`], returning a live plaintext
-/// [`PoolTlsPolicyGuard`] when a registry is attached.
-///
-/// Returns `Ok(None)` for non-`InferencePool` specs. Fails closed with
-/// [`POOL_TLS_SUPERSEDED`] when the pool requires TLS, is invalid/blocked, or
-/// is absent from the registry (e.g. its last route was removed).
+/// Returns `Ok(None)` for non-`InferencePool` specs; fails closed when the pool requires TLS, is
+/// invalid/blocked, or is absent from the registry.
 pub(crate) fn check_plaintext_inference_pool<H: WorkflowHost>(
     host: &H,
     spec: &WorkerSpec,
@@ -156,24 +130,8 @@ pub(crate) fn check_plaintext_inference_pool<H: WorkflowHost>(
     Ok(registry.map(|reg| PoolTlsPolicyGuard::plaintext(reg, key)))
 }
 
-/// Build or fetch the worker-directed HTTP client (and optional SNI-origin
-/// request base URL) used for registration probes and stored on the registered
-/// worker for subsequent health checks, load reads, label refresh, and admin
-/// calls.
-///
-/// For `https://` workers owned by [`INFERENCE_POOL_DISCOVERY_PROVIDER`], a
-/// valid [`INFERENCE_POOL_LABEL`] and a matching [`BackendTlsPolicyConfig`]
-/// from [`WorkflowHost::pool_backend_tls`] are required; missing or invalid
-/// labels, absent policies, and DNS host/SNI mismatches fail closed and never
-/// fall back to the process default client.
-///
-/// When a pool worker URL is an IPv4 or IPv6 literal and
-/// `policy.sni_hostname` is set, the client is pinned to the Pod's
-/// `SocketAddr` via [`WorkerHttpClientCache::get_or_build_with_tls_for_addrs`]
-/// and `request_base_url` carries `https://<sni>:<port><base_path>` so wire
-/// TLS SNI is sent on registration probes and post-registration HTTP calls
-/// while [`crate::identity::basic::Worker::base_url`] keeps the canonical Pod
-/// IP identity.
+/// Pool workers fail closed and never fall back to the default client; for an IP-literal URL with
+/// `sni_hostname`, `request_base_url` carries the SNI host while `base_url` keeps the Pod IP.
 pub(crate) fn registration_client<H: WorkflowHost>(
     host: &H,
     spec: &WorkerSpec,
@@ -314,13 +272,12 @@ fn build_ip_tls_target(
     }
 }
 
-/// The host a workflow's data was given, or the workflow's error for a run
-/// that was started without one.
+/// The host a workflow's data was given, or the workflow's error for a run that was started without
+/// one.
 pub fn require_host<H>(host: Option<&Arc<H>>) -> WorkflowResult<&Arc<H>> {
     host.ok_or_else(|| WorkflowError::ContextValueNotFound("host".to_string()))
 }
 
-/// The hosts of the steps' own cases.
 #[cfg(test)]
 pub(crate) mod testing {
     use std::{
@@ -338,17 +295,19 @@ pub(crate) mod testing {
             http_client::{WorkerHttpClientCache, WorkerHttpClientSettings},
         },
         inference_pool::InferencePoolKey,
-        settings::{RegistrationSettings, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS},
+        settings::{
+            RegistrationSettings, DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+            DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+        },
         test_support::{CountingConnector, Members, ScriptedConnector, WorkerRegistry},
         worker::HttpPoolConfig,
     };
 
-    /// Settings shared by the test hosts.
     pub(crate) fn registration_settings() -> RegistrationSettings {
         RegistrationSettings {
             dp_awareness: Default::default(),
             upstream_http2: false,
-            health_check_timeout_secs: 5,
+            health_check_timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
             startup_timeout_secs: 1,
             startup_delay_secs: 0,
             startup_check_interval_secs: 1,
@@ -366,7 +325,6 @@ pub(crate) mod testing {
         }
     }
 
-    /// A host that keeps a registry and nothing else.
     #[derive(Debug)]
     pub(crate) struct RegistryHost {
         pub(crate) worker_registry: Arc<WorkerRegistry>,
@@ -381,7 +339,6 @@ pub(crate) mod testing {
         }
 
         fn worker_client_cache(&self) -> &WorkerHttpClientCache {
-            // One cache serves every case: this host keeps a registry alone.
             static CACHE: OnceLock<WorkerHttpClientCache> = OnceLock::new();
             CACHE.get_or_init(|| {
                 WorkerHttpClientCache::new(WorkerHttpClientSettings {
@@ -404,9 +361,6 @@ pub(crate) mod testing {
         }
     }
 
-    /// A host for a registration's cases: its own worker clients and
-    /// settings (`upstream_http2` decides both), and the connector a case
-    /// scripts.
     pub(crate) struct ProbingHost {
         worker_registry: Arc<WorkerRegistry>,
         clients: WorkerHttpClientCache,
@@ -414,6 +368,7 @@ pub(crate) mod testing {
         connector: Arc<ScriptedConnector>,
         pool_backend_tls: Arc<PoolBackendTlsRegistry>,
         withholds_its_key_from_grpc: bool,
+        requires_http1_on_clear_text: bool,
     }
 
     impl ProbingHost {
@@ -444,13 +399,19 @@ pub(crate) mod testing {
                 connector: Arc::new(connector),
                 pool_backend_tls: Arc::new(PoolBackendTlsRegistry::new()),
                 withholds_its_key_from_grpc: false,
+                requires_http1_on_clear_text: false,
             })
         }
 
-        /// A host, as the gateway is, that withholds its own key from a gRPC worker.
         pub(crate) fn withholding_its_key(connector: ScriptedConnector) -> Arc<Self> {
             let mut host = Arc::into_inner(Self::new(false, connector)).expect("a new host");
             host.withholds_its_key_from_grpc = true;
+            Arc::new(host)
+        }
+
+        pub(crate) fn requiring_http1(connector: ScriptedConnector) -> Arc<Self> {
+            let mut host = Arc::into_inner(Self::new(true, connector)).expect("a new host");
+            host.requires_http1_on_clear_text = true;
             Arc::new(host)
         }
 
@@ -458,9 +419,12 @@ pub(crate) mod testing {
             &self.pool_backend_tls
         }
 
-        /// How many connects the host's connector was asked for.
         pub(crate) fn connects(&self) -> usize {
             self.connector.connects()
+        }
+
+        pub(crate) fn grpc_dials(&self) -> Vec<(String, Option<String>)> {
+            self.connector.dials()
         }
     }
 
@@ -489,6 +453,10 @@ pub(crate) mod testing {
             self.withholds_its_key_from_grpc
         }
 
+        fn requires_http1_on_clear_text(&self) -> bool {
+            self.requires_http1_on_clear_text
+        }
+
         fn pool_backend_tls(&self, key: &InferencePoolKey) -> Option<Arc<BackendTlsPolicyConfig>> {
             self.pool_backend_tls.get(key)
         }
@@ -498,8 +466,6 @@ pub(crate) mod testing {
         }
     }
 
-    /// A worker-directed client of the crate's own cache, as a step hands one
-    /// to a probe.
     pub(crate) fn worker_client() -> Arc<reqwest::Client> {
         ProbingHost::new(false, ScriptedConnector::default())
             .worker_client_cache()
@@ -507,10 +473,6 @@ pub(crate) mod testing {
             .unwrap()
     }
 
-    /// An engine's HTTP metadata endpoints as a test serves them: each route
-    /// answers every GET with its status and JSON body, any other path a 404.
-    /// Returns the base URL; the stub serves for as long as the runtime that
-    /// spawned it runs.
     pub(crate) async fn serve_json_routes(
         routes: Vec<(&'static str, http::StatusCode, serde_json::Value)>,
     ) -> String {
@@ -527,9 +489,6 @@ pub(crate) mod testing {
         serve_router(router).await
     }
 
-    /// `router` served on a loopback port of the system's choice, any path
-    /// it does not route a 404. Returns the base URL; the stub serves for as
-    /// long as the runtime that spawned it runs.
     pub(crate) async fn serve_router(router: axum::Router) -> String {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await

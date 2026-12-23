@@ -1,6 +1,5 @@
 use super::*;
 
-// Measure every scoring step separately from the stop decoder's first read.
 pub(super) async fn counted_choice(
     spec: &ChatResponseSpec,
     counted: &Arc<Counted>,
@@ -14,7 +13,6 @@ pub(super) async fn counted_choice(
         .expect("a scored choice")
 }
 
-/// A score covers the bytes that token adds at its position in the decoder chain.
 #[tokio::test]
 async fn raw_bytes_score_a_token_only_where_the_decoder_writes_them() {
     let (request, spec) = scoring_request(1);
@@ -571,7 +569,6 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
         .await
         .expect("boundaries")
         .expect("a followed decoder");
-    // The stop decoder renders this same held window at every step.
     let replay = counted.decoded.swap(0, Ordering::Relaxed);
     assert!(
         replay <= streamed + 2 * ids.len(),
@@ -614,7 +611,6 @@ async fn a_leading_strip_reads_one_piece_of_a_held_byte_run_per_alternative() {
     }
 }
 
-/// A later replacement that matches nothing leaves every position's raw bytes.
 #[tokio::test]
 async fn byte_fallback_scores_use_the_decoder_window_at_each_position() {
     let vocab = json!({"<0x74>": 0, "<0xC3>": 1, "<0xA9>": 2, "<0x78>": 3, "[UNK]": 4,
@@ -656,8 +652,6 @@ async fn byte_fallback_scores_use_the_decoder_window_at_each_position() {
     }
 }
 
-/// A chain whose later stage reads past its own text gets no list,
-/// and the scorer decodes nothing for it.
 #[tokio::test]
 async fn a_chain_the_scores_cannot_follow_gets_no_list() {
     let (request, spec) = scoring_request(1);
@@ -737,8 +731,6 @@ async fn a_chain_the_scores_cannot_follow_gets_no_list() {
     }
 }
 
-/// Under ByteLevel a candidate with no pattern character keeps its bytes
-/// after a window of literal U+FFFD, without reading that window.
 #[test]
 fn a_replacement_pattern_with_u_fffd_keeps_the_byte_level_shortcut() {
     let tokenizer = hf_tokenizer(

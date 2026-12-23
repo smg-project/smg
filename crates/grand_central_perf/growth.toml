@@ -1,10 +1,14 @@
 # Cross-size growth bounds for `grand-central-perf`: instructions at 512 workers against
-# 64 workers. Flat cells stay within `flat_under` (`512/64`); full-pass cells stay within
+# 64 workers, plus explicit `[[growth]]` bounds for additional size pairs such as 512/8.
+# Flat cells stay within `flat_under` (`512/64`); full-pass cells stay within
 # `per_candidate_under` (`(instructions at 512 / 512) / (instructions at 64 / 64)`).
 #
 # A cell fails only where no repeat of the head is within its bound. Every cell not
-# listed under `full_pass` is judged as flat; known scaling offenders stand under
-# `[[allow]]` with their tracking issue.
+# listed under `full_pass` is judged as flat. A `[[bound]]` entry replaces its cell's
+# 512/64 bound of that kind (`per_candidate_under` for a `full_pass` cell, else
+# `flat_under`), `[[growth]]` adds explicit `(cell, metric, from, to, under)` ratio gates
+# (replacing the default 512/64 row for that metric when `from = 64` and `to = 512`),
+# and known scaling offenders stand under `[[allow]]` with their tracking issue.
 
 flat_under = 1.02
 per_candidate_under = 1.02
@@ -14,6 +18,9 @@ full_pass = [
   "all-overloaded",
   "has-capacity-all",
   "sessions-held",
+  "least-load",
+  "pair-bucket",
+  "prefix-hash",
   "pick-best-with-temperature",
   "pick-count-first",
   "filter-healthy",
@@ -26,6 +33,7 @@ full_pass = [
   "score-least-requests",
   "score-fewest-sessions",
   "score-session-affinity",
+  "score-session-affinity-pinned",
   "score-prefix-affinity",
   "score-kv-pressure",
   "score-warmup-slice",
@@ -42,6 +50,11 @@ full_pass = [
   "list-new",
   "served",
 ]
+
+[[bound]]
+cell = "cache-aware-held"
+under = 1.12
+note = "scoring saturates under the holder cap: a decision scores capped named holders beside its drawn rows, and the index's lookup reads more coverage words of the head's holders"
 
 [[allow]]
 cell = "pair"
@@ -102,3 +115,296 @@ note = "n - 1 overloaded workers force full-pool scans during placement"
 cell = "turn-tenant-fair"
 issue = "#12016"
 note = "n - 1 overloaded workers force full-pool scans during placement"
+
+# Explicit 512/8 growth gates for every flat pull-request cell within 1.02 on main.
+#
+# Excluded flat pull-request cells (all remain gated at 512/64 above):
+# - Sampling / holder-cap cells whose constant cap exceeds 8 workers (8 workers scores
+#   fewer rows than 64 and 512): `cache-aware-held` (512/64 bounded at 1.12, #13260),
+#   `cache-aware`, `cache-aware-no-holder`, `compose-least-load-sample`,
+#   `compose-prefix-least-load-sample`, `pick-best-sample`.
+# - Below `DRAW_FROM = 16`, these cells take the shorter small-pool path at 8 workers
+#   and draw identically at 64 and 512: `pick-random`, `pick-passthrough`, `pick-best`,
+#   `pick-round-robin`, `shadow-twin`, `canary-half`.
+# - Known scaling offenders in `[[allow]]` above (`#11332`, `#11302`, `#12016`) and
+#   nightly `sessions-million`.
+
+[[growth]]
+cell = "plain"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "rate-limit"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "rate-limit-kinds"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "rate-limit-refused"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "pair-two"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "half-full"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "all-but-one-full"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "gate-flip"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "pair-decode-later"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "admitted"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "ticket"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "scheduler-pass"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "sessions"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "sessions-no-key"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "sessions-first"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "sessions-ruled"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "consistent-hashing"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "consistent-hashing-no-key"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "consistent-hashing-by-header"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "consistent-hashing-by-header-no-key"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "random"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "round-robin"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "passthrough"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "bucket"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "manual"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "pick-power-of-two"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "pick-power-of-two-count-first"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "limit-requests"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "limit-tokens"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "limit-kinds"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "limit-both"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "tenants-1"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "tenants-1000"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "tenants-50000"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "listed-tenants-1024"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "named-tenants-1024"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "tenants-new"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "bindings-16"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "bindings-256"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02
+
+[[growth]]
+cell = "decide-at"
+metric = "valgrind_instructions_per_decision"
+from = 8
+to = 512
+under = 1.02

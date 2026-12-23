@@ -1,13 +1,13 @@
-//! HTTP and gRPC share `error.code` and the message prefix for each failed side and phase.
-//! These codes apply while the router can still send a whole response. Once the response
-//! starts, its status is fixed. On worker failure both routers end the stream with a
-//! typed `stream_error` event (see their `stream_failure` modules).
-
 use std::fmt::Display;
 
 use axum::{http::StatusCode, response::Response};
+use smg_worker::identity::{basic::Worker, endpoint::Endpoint};
+use tracing::warn;
 
-use crate::{observability::metrics::metrics_labels, routers::error};
+use crate::{
+    observability::metrics::metrics_labels,
+    routers::{error, grpc::utils::mark_error_reason},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PdSide {
@@ -17,16 +17,13 @@ pub(crate) enum PdSide {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SidePhase {
-    /// The call failed below HTTP or the worker returned a status before the side's first byte.
+    /// The call failed below HTTP or the worker answered a status before the side's first byte.
     Start,
-    /// The side produced nothing within its liveness bound.
     Silent,
-    /// The side's stream ended with an error after it began.
     Stream,
 }
 
 impl PdSide {
-    /// The side's `worker_type` label, as its metrics and log lines name it.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Prefill => metrics_labels::WORKER_PREFILL,
@@ -77,6 +74,21 @@ impl PdSide {
             format!("{}: {detail}", self.description(phase)),
         )
     }
+}
+
+pub(crate) fn deregistered_decode_response(decode: &dyn Worker) -> Response {
+    warn!(
+        worker = Endpoint::redacted_str(decode.url()),
+        "Selected decode worker is no longer the live registered instance; \
+         aborting sequential decode dispatch"
+    );
+    let mut response = PdSide::Decode.answer(
+        SidePhase::Start,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "selected decode worker was deregistered or replaced",
+    );
+    mark_error_reason(&mut response, metrics_labels::REASON_NO_AVAILABLE_WORKERS);
+    response
 }
 
 #[cfg(test)]

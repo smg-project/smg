@@ -1,6 +1,3 @@
-//! The table's layout, and what only a shard of it shows: the tests and
-//! the other tests' readings that must see a shard.
-
 use std::{
     mem::{size_of, size_of_val},
     ptr,
@@ -12,7 +9,6 @@ use super::{
 };
 
 impl<const N: usize> Tenants<N> {
-    /// The capacity of each shard's map.
     pub(in crate::engine::framework::limits) fn capacities(
         &self,
     ) -> impl Iterator<Item = usize> + '_ {
@@ -21,28 +17,30 @@ impl<const N: usize> Tenants<N> {
             .map(|shard| shard.0.lock().counters.capacity())
     }
 
-    /// Uncounted passes past the bound in `tenant`'s shard.
     pub(in crate::engine::framework::limits) fn uncounted_beside(&self, tenant: u64) -> u64 {
-        self.shard(tenant).0.lock().past_bound
+        u64::from(self.shard(tenant).0.lock().past_bound)
     }
 
-    /// Counts one pass past the bound in `tenant`'s shard.
     pub(in crate::engine::framework::limits) fn pass_uncounted_beside(&self, tenant: u64) {
-        self.shard(tenant).0.lock().past_bound = 1;
+        self.shard(tenant).0.lock().past_bound = true;
     }
 
-    /// What `tenant`'s counter has spent, read without a refill.
     pub(in crate::engine::framework::limits) fn spent(&self, tenant: u64) -> Option<[f64; N]> {
+        if tenant == 0 {
+            return Some(self.fallbacks[0].lock().0.spent);
+        }
         let shard = self.shard(tenant).0.lock();
         shard.counters.get(&tenant).map(|counter| counter.spent)
     }
 
-    /// The tokens told in `tenant`'s shard.
+    pub(in crate::engine::framework::limits) fn past_bound_spent(&self) -> [f64; N] {
+        self.fallbacks[1].lock().0.spent
+    }
+
     pub(in crate::engine::framework::limits) fn told_beside(&self, tenant: u64) -> Told {
         self.shard(tenant).0.lock().told
     }
 
-    /// Where a shard's pass count ends, in bytes from the shard's start.
     pub(in crate::engine::framework::limits) fn pass_count_ends() -> usize {
         let shard = Shard::<N>::default();
         let counted = shard.0.lock();
@@ -51,15 +49,12 @@ impl<const N: usize> Tenants<N> {
     }
 }
 
-/// The readings of the save and take-over tests, which run only under `controller`.
 #[cfg(feature = "controller")]
 impl<const N: usize> Tenants<N> {
-    /// The places the table's counters hold.
     pub(in crate::engine::framework::limits) fn places(&self) -> usize {
         self.held.load(Relaxed)
     }
 
-    /// Holds the lock of the shard at `index` until the value is dropped.
     pub(in crate::engine::framework::limits) fn hold_shard(&self, index: usize) -> impl Sized + '_ {
         self.shards[index].0.lock()
     }
@@ -70,6 +65,43 @@ impl<const N: usize> Tenants<N> {
 
     pub(in crate::engine::framework::limits) fn shard_is_locked(&self, index: usize) -> bool {
         self.shards[index].0.is_locked()
+    }
+
+    pub(in crate::engine::framework::limits) fn dirty_is_empty(&self, index: usize) -> bool {
+        self.shards[index]
+            .0
+            .lock()
+            .dirty
+            .as_deref()
+            .is_some_and(Vec::is_empty)
+    }
+
+    pub(in crate::engine::framework::limits) fn dirty_is_reset(&self) -> bool {
+        self.shards[0].0.lock().dirty.is_none()
+    }
+
+    pub(in crate::engine::framework::limits) fn set_over_bound(&self, key: u64, at: Option<u64>) {
+        let mut shard = self.shard(key).0.lock();
+        if let Some(refilled_at) = at {
+            assert!(
+                shard
+                    .counters
+                    .insert(
+                        key,
+                        Counter {
+                            spent: [1.0; N],
+                            refilled_at,
+                        },
+                    )
+                    .is_none(),
+                "over-bound test key must be distinct from active tenants"
+            );
+        } else {
+            assert!(
+                shard.counters.remove(&key).is_some(),
+                "over-bound test key must be present when cleared"
+            );
+        }
     }
 }
 

@@ -100,10 +100,14 @@ A spec source adds the four spec series.
 | `smg_grand_central_start_time_seconds` | Startup time since the Unix epoch. |
 | `smg_grand_central_replication_synced` | 1 for a synced standby. |
 | `smg_grand_central_replication_off` | 1 on a replica under a shared lease that follows no leader and copies nothing from it. |
-| `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected. |
+| `smg_grand_central_settings_mismatches` | Open gateway and replication streams whose settings differed from the controller's when they connected and have not converged. |
 | `smg_grand_central_replication_lag_seconds` | Seconds since the standby last applied a frame and stood at the head its leader stated, as a rule. 0 when leading or before such a frame. |
 | `smg_grand_central_replication_restores_asked_total` | Standby's restore requests. |
 | `smg_grand_central_lease_takeovers_total` | Takes of another replica's lease, by `synced`: the standby's sync as of first seeing the record or its loss; no standby counts unsynced. Fresh and own leases go uncounted. |
+| `smg_grand_central_election_step_failures_total` | Election steps of this replica that failed, by `kind` (`renew`, `renew_late` or `take`). |
+| `smg_grand_central_worker_list_unproven` | 1 while this replica leads and its worker list is unproven. 0 otherwise. |
+| `smg_grand_central_hello_leases_total` | Leases that welcomed gateways listed on the pages of their `Hello`, by `result` (`restored` or `not_restored`). A pair's side counts as one. |
+| `smg_grand_central_hello_pins_total` | Session pins that those pages listed, by `result` (`restored` or `not_restored`). |
 | `smg_grand_central_load_polls_total` | The load monitor's poll decisions for workers on a connection, by `mode` (`poll`, `fallback`, `suppressed`). |
 | `smg_grand_central_load_poll_failures_total` | Failures of a poll over a connection, by `reason`. |
 | `smg_grand_central_load_scrapes_total` | Load reads over HTTP that brought a report: the native load route or the `/metrics` gauges. The ranks of one engine share one read. |
@@ -123,6 +127,8 @@ A spec source adds the four spec series.
 | `smg_grand_central_decide_budget_outlasted_total` | Decisions cut at the final decision check because the budget or dispatch span was too short. |
 | `smg_grand_central_decide_seconds` | Histogram from receipt to the decider's last clock read before answering, by `outcome`. It excludes early stream refusals, including a full queue. The stream may send a `decision` as `Busy`. |
 | `smg_cache_aware_match_ratio` | Histogram of the chosen worker's cached prefix overlap ratio (0..1) on decile buckets under `selection="engine"`. Absent until a decision states an overlap; pairs count once for prefill. |
+| `smg_cache_aware_policy_branch_total` | Cache-aware execution branch of single named-holder picks under `selection="engine"`, by `branch`. Absent until a pick is classified. |
+| `smg_selection_decisions_total` | Cache-aware single named-holder picks under `selection="engine"`, by prefix `outcome`. Absent until a pick is classified. |
 | `smg_grand_central_members_outside_list` | Members whose runtime family or zone a configured list does not hold, by `list`: `engines` for `view.runtimes`, or `zones`. A member that names none is not counted. |
 | `smg_grand_central_overload_flips_total` | Overload verdicts of a worker that changed, either way. The monitor takes every verdict off and counts each one when it stops or rebuilds its groups. |
 | `smg_grand_central_lifecycle_faults_total` | Panics contained while applying dispatch, completion, release, dispatch expiry or a decode call's issue. |
@@ -135,19 +141,21 @@ A spec source adds the four spec series.
 | `smg_engine_cache_hit_rate` | Prefix cache hit rate (0.0–1.0) with the same labels. Averages across downstream rows sharing a rank. |
 | `smg_engine_kv_capacity_tokens` | KV cache capacity in tokens with the same labels. Absent until every row of the rank reports a positive token capacity. |
 | `smg_workers_overloaded` | Overloaded workers by `model`. Each worker counts once per distinct label. A label with no overloaded workers shows 0 until its last worker leaves. |
+| `smg_worker_stalled` | Liveness veto on a worker, by `worker` and `reason` (`unreachable` or `wedged`): 1 while this replica leads and routing skips the worker, absent otherwise. |
+| `smg_grand_central_circuit_breakers_open` | Workers whose circuit breaker on this controller is open and inside its timeout. A filter that reads the breaker, such as `healthy`, keeps them out of a decision. |
 | `smg_kv_index_blocks` | Blocks the controller's KV index holds, by `worker`. Present for each registered worker with an indexed lane. |
 | `smg_kv_index_entries` | Distinct blocks held by the controller's KV index, by `model`. Shares the process model label limit. |
 | `smg_kv_event_batches_total` | KV event batches by `worker` and `disposition` (`applied`, `snapshot`, `stale`, `load_only`, `not_indexed`). |
-| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the five core reasons at zero. |
+| `smg_kv_event_resyncs_total` | KV event rank resyncs by `worker` and `reason`. Active event streams seed the six core reasons at zero. |
 | `smg_kv_event_gaps_total` | KV event sequence gaps by `worker` and `outcome` (`replay_requested`, `unrecovered_kept`, `unrecovered_cleared`). Active event streams seed all three at zero. |
 | `smg_kv_event_missed_batches_total` | KV event batches skipped without replay, by `worker`. Active event streams seed this counter at zero. |
 | `smg_kv_event_stream_errors_total` | KV event streams that failed after connecting, by `worker` and gRPC status code `error`. |
 | `smg_kv_event_degraded_ranks` | Degraded KV event ranks per indexed `worker`: 1 while the index may be stale after a kept unreplayed gap or partial relay snapshot (`unknown_before`), 0 otherwise. |
-| `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
+| `smg_kv_events_unavailable` | 1 while a worker answers `UNIMPLEMENTED` or `FAILED_PRECONDITION` to `SubscribeKvEvents`, 0 on active event streams. Leaves with the worker. |
 
-After a failed poll, the engine load gauges disappear if every rank last reported zero running and waiting requests.
-If any rank reported work, they keep their last values.
-The controller drops that report when the worker answers again or leaves, or on the first poll that finds the sample at least 30 seconds old.
+After a failed poll, the engine load gauges disappear unless the report and its newest running or waiting work were sampled within the last 30 seconds.
+While that report stands, the gauges keep their last values.
+The controller drops it when the worker answers again or leaves, or on the first poll finding either the report or that work 30 seconds old.
 A rank the load report excludes (omitted by a newer poll with no push since) shows no engine load gauges and adds nothing to a gateway rollup.
 
 The `worker` label masks URL user information and drops the query and fragment.
@@ -173,6 +181,37 @@ This is the series a gateway publishes for its own probes, under the same name, 
 - A probe is not counted when its worker left before the outcome came back.
   The count names a worker's type by the worker, and adds no label value a gateway does not write.
 
+**`smg_grand_central_election_step_failures_total`.**
+The election's thread counts each failed step, where its log writes one line for a run of them.
+
+- `renew` is an error while this replica holds the lease: at a look, at a renewal or at a release.
+
+- `renew_late` is a renewal that landed more than the renew deadline after the take or renewal before it began.
+  This replica led nothing from that deadline until a renewal landed in time.
+  A take that returned past the deadline shows here too, at its first renewal.
+
+- `take` is an error while this replica holds no lease: at a look or at a take.
+  It also counts a failed write that raises a release's term to a term this replica was told.
+
+- All three stand at 0 from the start.
+
+**`smg_grand_central_worker_list_unproven`.**
+While it reads 1, the leader answers `Busy` to a request that finds no worker, and to every request once it holds a watch.
+[The controller restarts](what-breaks-when-a-part-fails.md#the-controller-restarts) has the rules, and the 120 seconds that bound it.
+It is read from the store at each scrape, and a replica that does not lead reads 0.
+
+**`smg_grand_central_hello_leases_total` and `smg_grand_central_hello_pins_total`.**
+A session counts both at its `Welcome`, from what the pages behind its gateway's `Hello` listed.
+
+- `restored` is the count the `Welcome` states: `leases_restored` or `pins_restored`.
+
+- `not_restored` is the rest of what the pages listed: mostly a lease or a pin on a worker this replica does not list.
+  Every pin counts so under a spec whose bindings name no sessions rule.
+
+- Each welcomed `Hello` counts, so a gateway that connects again to the same leader counts its leases and pins again.
+
+- A `Hello` that sends no page counts nothing: one that lists nothing, or one of a protocol before the pages.
+
 **`smg_grand_central_settings_mismatches`.**
 At connection time the controller compares the peer's spec, Grand Central build, protocol version and circuit breaker settings.
 For replicas it also compares load polling, overload thresholds and worker discovery settings.
@@ -181,6 +220,9 @@ For Consul the digest includes the resolved service URL, datacenter and check in
 The controller skips peers that send no digest, including older peers and clients without a running engine.
 A host that never names its breaker settings (`Link::state_breaker_settings`) sends none either; a keeper names them from its `Objects`.
 Each mismatch logs one warning naming the peer and counts until the stream ends.
+
+A mismatch in the spec alone clears once a gateway accepts the standing generation or a standby acknowledges it.
+Only peers running no spec or one of the last 64 specs this controller ran or keeps on file clear this way.
 While the gauge is positive, `/readiness` includes the same count as `settings_mismatches`.
 The stream stays open and the readiness status stays the same.
 
@@ -193,13 +235,14 @@ Both kinds of `Busy` increase `smg_grand_central_decide_busy_total` without incr
 **`smg_grand_central_decide_no_decision_total`.**
 Its `document_awaited` counts the requests of a controller that holds no spec.
 
-- Such a controller has no spec source, an empty spec store, or a first spec still awaited by its new leader.
+- Such a controller has no spec source or a first spec still awaited by its new leader.
 
 - It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
   A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
 - A leader that answers so while its worker list is unproven counts under no cause.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
+  `smg_grand_central_worker_list_unproven` reads 1 meanwhile.
 
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
@@ -219,7 +262,7 @@ This is the family an embedded gateway publishes.
 - At every other word it counts in `smg_grand_central_lifecycle_faults_total`, a decode call's issue among them.
   So does one at the release of a lease a decision gives up.
 
-- `upkeep` is a run of the engine's upkeep that panicked at the controller's sweep, or the engine's read of a load report that panicked.
+- `upkeep` is a run of the engine's upkeep, a load report read, or a worker read isolated during an admission restate that panicked.
 
 **`smg_policy_shadow_decisions_total`.**
 This is the family an embedded gateway publishes, with its labels and their values.
@@ -283,11 +326,13 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | Classic gateway | Embedded gateway | Class and plan |
 | --- | --- | --- |
 | `smg_worker_selection_total{policy}` | Same | Kept. Under the engine `policy` holds the name a single request's or a pair side's entry states in the routing evidence, or would state. See [The selection's policy label](#the-selections-policy-label). |
-| `smg_worker_overload_fallback_total` | Same | Kept. At `stage="selection"`, the gateway counts each accepted local or controller decision that names overload as the fallback reason. A prefill/decode pair counts once. |
-| `smg_worker_overload_shed_total`, `smg_worker_liveness_fallback_total` | Same | Kept. The embedded writers will use the decision's outcome and lifted veto. |
+| `smg_worker_overload_fallback_total` | Same | Kept (`stage="selection"`): accepted overload-lifted decisions, including encoders on liveness-lifted pairs. A pair counts at most once: its encoders and a decode picked again after its prefill add no second count. |
+| `smg_worker_liveness_fallback_total` | Same | Kept (`stage="selection"`): accepted local or controller decisions that lift liveness. A pair counts at most once: a decode picked again after its prefill adds no second count. |
+| `smg_worker_overload_shed_total` | Same | Kept. The embedded writer will use the decision's outcome. |
 | `smg_pd_admission_queued`, `smg_pd_admission_wait_seconds`, `smg_pd_admission_waits_total`, `smg_pd_admission_sheds_total`, `smg_pd_admission_window`, `smg_pd_prefill_admission_inflight`, `smg_pd_prefill_admission_queued`, `smg_pd_prefill_admission_rejections_total`, `smg_pd_prefill_admission_wait_seconds` | Same | Kept. The gateway owns admission. |
 | `smg_routing_key_source_total{source}` | Same | Kept. Under the engine a placed request counts once for each side whose sessions rule read its key as an override. Silent where a controller decides. |
-| `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}`, `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
+| `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, `smg_selection_time_to_first_token_seconds{model,selection,outcome}` | Same | Kept (`selection="engine"`) for single named-holder picks. Gateway emits all three in process; controller emits the two counters. See [Selection decisions](#selection-decisions). |
+| `smg_manual_policy_branch_total{branch}`, `smg_consistent_hashing_policy_branch_total{branch}`, `smg_prefix_hash_policy_branch_total{branch}` | — | — |
 | `smg_policy_inflight_reconciled_total{policy}` | — | Planned rename to `smg_policy_lease_expired_total{kind}`. No code writes the new name yet. |
 | `smg_cache_aware_match_ratio{selection}` | Same | Kept (`selection="engine"`). With a controller, the gateway observes its own placements and the controller observes its picks on its page. [The match ratio](#the-match-ratio) has the rules. |
 | `smg_kv_index_lookup_seconds` | — | Written by the classic `cache_aware` policy alone, at its index lookup. |
@@ -302,9 +347,10 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | — | `smg_policy_admission_preempted_total{admission,band,by_band}` | New with the engine: the placed requests that a request of a queue that says `can_preempt` put out. See [Admissions](#admissions). |
 | — | `smg_policy_sheds_total{reason,name}` | New with the engine: the refusals it answered, by reason and name. See [Refusals by reason and name](#refusals-by-reason-and-name). |
 | — | `smg_policy_placed_without_controller_total{reason}` | New with the engine, on a gateway under a controller: the requests the gateway placed by itself, by why. See [Requests a gateway placed by itself](#requests-a-gateway-placed-by-itself). |
+| — | `smg_policy_without_controller_seconds`, `smg_policy_worker_list_age_seconds` | New with a controller: how long the gateway has had none, and the age of its worker list. See [A gateway without its controller](#a-gateway-without-its-controller). |
 | — | `smg_policy_spec_generation`, `smg_policy_spec_apply_total{result}` | New with the engine: the spec the gateway's engine runs, and the specs it was handed. See [The spec's generation](#the-specs-generation). |
 | — | `smg_policy_hosts`, `smg_policy_hosts_wait_seconds` | New with the engine: the count of hosts that an admission's `share: auto` divides by, and the wait for a first count. See [The spec's generation](#the-specs-generation). |
-| — | `smg_router_controller_ask_duration_seconds{kind,outcome}` | New with a controller: the round trip of each ask a gateway sends it for a pair. See [The controller's round trip](#the-controllers-round-trip). |
+| — | `smg_router_controller_ask_duration_seconds{kind,outcome}` | New with a controller: the round trip of each ask a gateway sends it for a single request or a pair. See [The controller's round trip](#the-controllers-round-trip). |
 | — | — | Planned addition. An embedded writer is pending for `smg_policy_leases{kind,state}`. |
 | — | — | Planned renames of the standalone controller's `smg_grand_central_decide_busy_total` to `smg_policy_fallback_total{reason}` for fallback and of its `smg_grand_central_decide_budget_outlasted_total` to `smg_policy_deadline_misses_total` for decision deadlines. No code writes the new names yet. |
 | `smg_router_requests_total`, `smg_router_request_errors_total`, `smg_router_request_duration_seconds`, `smg_router_tokens_total`, `smg_router_ttft_seconds`, `smg_router_dispatch_wait_seconds`, `smg_router_dispatch_wait_after_body_seconds`, `smg_router_tpot_seconds`, `smg_http_responses_total`, `smg_http_request_duration_seconds`, `smg_http_inflight_request_age_count`, `smg_http_connections_active` | Same | Kept. Request and HTTP metrics. |
@@ -349,10 +395,10 @@ An untraced request has none, nor has a decode picked behind its prefill.
 
 ### The controller's round trip
 
-`smg_router_controller_ask_duration_seconds` records one sample per frame the gateway queues for a pair or its later decode.
+`smg_router_controller_ask_duration_seconds` records one sample per frame the gateway queues for a single request, a pair or a pair's later decode.
 It measures from the start of the ask until the answer arrives or the wait ends.
 
-- `kind` is `pair` for a pair's ask and `decode` for its decode asked again after the prefill.
+- `kind` is `single` for a single request's ask, `pair` for a pair's ask and `decode` for its decode asked again after the prefill.
 - `outcome` is `answered` when the gateway reads a decision or `Busy` within the wait.
   It is `unanswered` if the wait expires, the gateway cancels it, the session ends or the gateway cannot read the reply.
 - If a ticket keeps the first ask alive, the first wait records `unanswered`.
@@ -366,6 +412,38 @@ The gateway normally waits 5 ms.
 An ask with a controller ticket can wait longer if the ticket has more time left.
 Without those longer waits, an `answered` p99 near 5 ms means the controller is close to missing the deadline.
 The [host placement counter](#requests-a-gateway-placed-by-itself) counts each locally placed attempt once, when the gateway first hands it to the transport.
+
+### A gateway without its controller
+
+A gateway under a controller writes two gauges of its link to that controller.
+Its engine writes them as text at each scrape, and a gateway under no controller writes neither.
+
+- `smg_policy_without_controller_seconds` is how long the gateway has had no session with a controller.
+  It reads 0 while a session stands.
+
+- Before the first session it counts from the gateway's start.
+  Behind a session's end it counts from that end.
+
+- A session is the gateway's open link to its controller, and the gateway pings it every 5 seconds.
+  A ping that goes 5 seconds with no answer ends the session, so the gauge leaves 0 within 10 seconds of a controller going silent.
+
+- A controller that holds its session and answers no ask leaves the gauge at 0.
+  `smg_policy_placed_without_controller_total{reason="late"}` counts the requests the gateway then places by itself.
+
+- `smg_policy_worker_list_age_seconds` is how long ago the gateway last wrote the worker list it follows.
+  A write is a whole list its controller sent, or one change to it.
+
+- The gauge is absent until the gateway has written a first list.
+
+- A controller tells a change and no heartbeat.
+  So on a fleet that stands still the age grows while the session stands.
+
+- While the gateway has no session, nothing writes its list: no change of its workers or of their statuses reaches it.
+  The first gauge then says for how long, and the second how old the list's last write is.
+  [The controller does not answer](what-breaks-when-a-part-fails.md#the-controller-does-not-answer) says how such a gateway decides.
+
+- No request reads or writes either gauge.
+  The link's keeper tells the engine at a session's start and end, and at each write of the list.
 
 ### The match ratio
 
@@ -417,6 +495,24 @@ These still differ there, among others:
 
 - Past 65,535 tokens or bytes both counts are halved together, as often as it takes the request's to fit 16 bits.
   A count past 4,294,967,295 is cut to that number first.
+
+### Selection decisions
+
+Under the engine single named-holder cache-aware picks emit `smg_cache_aware_policy_branch_total{selection,branch}`, `smg_selection_decisions_total{selection,outcome}`, and on gRPC streams `smg_selection_time_to_first_token_seconds{model,selection,outcome}`.
+
+- All three series carry `selection="engine"`, keeping cardinality bounded across presets and custom profile names.
+
+- In process the gateway records branch, outcome, and streamed time to first token from the placement's class (`InProcess::with_selection`).
+
+- Under a remote controller the controller exports `smg_cache_aware_policy_branch_total` and `smg_selection_decisions_total` on its `/metrics`.
+  The gateway records only the requests it places itself.
+
+- The controller counts at the decider's answer, so a pick the gateway gives up still counts there: late, past its dispatch deadline, dropped, or `no-target-held`.
+  Such a request, counted in `smg_policy_placed_without_controller_total`, can count on both pages.
+
+- Profiles that read no prefix affinity, such as `power_of_two` and `round_robin`, emit none of the three series.
+
+- Pair and encode prefill picks, warm-up branches, and remote-mode first-token attribution are not classified yet.
 
 ### The tree sizes
 
@@ -497,7 +593,7 @@ It is read from the engine at each scrape.
 
 - `event` is a stage that panicked at a lease event or a change of membership (`InProcess::unheard`).
 
-- `upkeep` is a step of the engine's upkeep that panicked: its sweep, the registry's follow, a load report or a fill of worker lists (`InProcess::upkeep_faults`).
+- `upkeep` is a step of the engine's upkeep that panicked, or a worker read isolated during an admission restate across upkeep, decisions, request ends, and send events (`InProcess::upkeep_faults`).
 
 - A classic gateway publishes no such family.
 
@@ -585,7 +681,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   It reads 0 under a load limit whose `limit` is not `load.max_running`.
 
 - `smg_policy_admission_load_limit_workers{admission,model,role,load_limit}` is the workers the load limit counts.
-  Zero says its reports are stale, or that the encoders' pool has no list that holds a worker.
+  Zero means no worker qualified: none is ready, a needed report field or fresh signal is missing, or a `limit` signal reads 0 or less.
+  An `encode` limit also reads 0 with no encode worker.
 
 - `smg_policy_admission_tickets_total{admission,band,end}` counts the tickets that ended, each once.
   `end` is `turn`, `waited`, `closed`, `client` or `abandoned`, and `aged` under a queue that ages.
@@ -594,6 +691,18 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   `waited` is a ticket past its longest wait, `closed` one that was on file at the host's shutdown, and `client` one its host gave up.
 
 - A controller counts `client` too for each ticket of a gateway that it lets go, and of one whose `Hello` says that it holds nothing.
+
+- Under a controller a ticket's longest wait runs on its gateway's clock.
+  Where that wait runs out, the gateway gives the ticket up as expired, and the controller counts `waited`.
+
+- A wait that runs out with no session open is said at the gateway's next session.
+  Where that session's `Hello` says that the gateway holds nothing, the controller drops the ticket at that word and counts `client`.
+
+- A release that a session took and then lost with its connection is not sent again.
+  The controller then ends that ticket by its own rules, and counts `client` where the gateway's next `Hello` says that it holds nothing.
+
+- The controller counts `client` for a ticket that its gateway gives up for any other cause, and at that gateway's shutdown too.
+  A gateway of an earlier release names no wait that ran out, so its controller counts `client` there too.
 
 - An admission whose queues state a `starvation_threshold_ms` writes a sixth end, `aged`.
   It is a taken-up turn that came to its ticket starved, whether or not another ticket waited ahead of it.
@@ -688,7 +797,8 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
   An end that trues a request up counts no answer.
 
 - A limit with room counts no result for a request that another limit refuses.
-  A `no-tenant` or `past-bound` request passed that limit, as a `passed` one did.
+  A `no-tenant` or `past-bound` count marks a request that passed on its shared fallback budget.
+  Requests that exceed either fallback budget count under `refused` or `would-refuse` with their `amount`.
 
 - `amount` names the first amount that had no room, under `refused` and `would-refuse`.
   It is `requests`, `tokens`, `output_tokens`, `uncached_tokens`, `cached_tokens` or `input_tokens`.
@@ -700,9 +810,9 @@ An SMG gateway does, and so does the standalone controller on its own metrics pa
 - Behind a pushed spec a limit keeps the row of an amount that it states no more, where it took over a count under that amount.
   A limit starts at zero if it changes scope, gains its first token kind or loses its last.
 
-- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the counters the limit holds now.
+- `smg_policy_admission_rate_limit_counters{admission,rate_limit}` is the tracked counters the limit holds now.
   A limit with `shared: true` holds one counter.
-  A per-tenant limit holds one counter per tracked tenant.
+  A per-tenant limit holds one counter per tracked tenant (up to 65,536, excluding its two fixed fallback buckets).
   Upkeep drops counters whose budgets have refilled.
 
 - An end can leave a debt, and so can a request over its gateway's part, for up to one over `share` minutes.
@@ -746,7 +856,8 @@ A gateway under a controller writes none of these lines for a load limit that re
 
 It warns once for each worker that states no running window under a limit of `load.max_running`, by the worker's name.
 
-It warns where a rate limit by tenant passes requests uncounted, once a spec for each cause: a request with no tenant, and a new tenant past that limit's 65,536.
+It warns once a spec for each fallback cause on a limit by tenant.
+One covers requests with no tenant, and the other covers new tenants past 65,536 tracked tenants.
 The program whose engine judged the request writes it: a controller for what it decides, and a gateway for what it decides by itself.
 
 An encoders' load limit with no list that holds a worker gets a warning of its own: it closes nothing.
@@ -831,6 +942,7 @@ The engine writes it with the admissions' families, under any spec.
 - A held request that its host ends counts nothing here either: its wait ran out, or its hold closed while it waited.
   Grand Central answers no refusal there.
   `smg_policy_admission_tickets_total` counts the ticket's end, as `waited` or as `closed`.
+  A controller counts a gateway's close as `client`.
 
 - A shadow profile's decision counts nothing: no request is refused by it.
 

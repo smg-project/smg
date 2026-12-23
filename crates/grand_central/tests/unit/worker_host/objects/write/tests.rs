@@ -24,13 +24,10 @@ use crate::{
 pub(crate) const A: &str = "http://a:8000";
 pub(crate) const B: &str = "http://b:8000";
 
-/// Membership change, resulting row and displaced row.
 pub(crate) type Member = (MembershipChange, Option<WorkerRow>, Option<WorkerRow>);
 
-/// Worker id, previous status, new status and served models.
 pub(crate) type Status = (WorkerId, WorkerStatus, WorkerStatus, Arc<[String]>);
 
-/// Followers receive a row with membership events that leave one. Status events carry none.
 pub(crate) type Heard = (MembershipChange, Option<WorkerRow>);
 
 #[derive(Clone)]
@@ -39,7 +36,6 @@ enum Word {
     Status(Status),
 }
 
-/// Journal events in order, plus the address of the last membership write's displaced row, if any.
 #[derive(Default)]
 struct Told(Mutex<Vec<Word>>, Mutex<Option<usize>>);
 
@@ -93,7 +89,6 @@ impl Journal for Told {
     }
 
     fn led(&self) -> Option<u64> {
-        // It keeps no log, so it tracks no take.
         None
     }
 
@@ -116,21 +111,15 @@ thread_local! {
     static TELLING: RefCell<Option<Hook>> = const { RefCell::new(None) };
 }
 
-/// Runs once on this thread after the next store write using `Told` releases its locks, before
-/// the holder applies the change. This includes snapshots. Taking the hook first prevents reentry.
+/// Taking the hook first prevents reentry.
 pub(crate) fn on_let_go(hook: impl FnOnce() + 'static) {
     LET_GO.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
 }
 
-/// Runs once on this thread before `Told` records the next membership write.
-/// As in `on_let_go`, the hook is removed before it runs.
 pub(crate) fn on_telling(hook: impl FnOnce() + 'static) {
     TELLING.with(|held| *held.borrow_mut() = Some(Box::new(hook)));
 }
 
-/// `behind` injects a journal panic after the store removes the row and releases its locks.
-/// The holder must finish removal on unwind. A panic during notification precedes removal and must
-/// leave the object intact. Both paths must release the turn and propagate the journal panic.
 pub(crate) fn a_removal_unwinds(
     replica: &Replica,
     url: &str,
@@ -194,7 +183,6 @@ pub(crate) fn a_removal_unwinds(
     assert_eq!(objects.all_rows(store).1.len(), count, "a row an object");
 }
 
-/// A probe can move an object's status ahead of the controller's journal.
 pub(crate) struct Replica {
     pub(crate) store: MemoryStore,
     pub(crate) objects: Objects<Members>,
@@ -211,7 +199,6 @@ impl Replica {
         }
     }
 
-    /// The gateway uses a store without a journal.
     pub(crate) fn untold() -> Self {
         Self {
             store: MemoryStore::default(),
@@ -223,7 +210,6 @@ impl Replica {
         self.objects.upsert(&self.store, facts, Registrant::Control)
     }
 
-    /// Share the store and holder as a health adapter does, with events in follower order.
     pub(crate) fn shared(
         self,
     ) -> (
@@ -272,7 +258,6 @@ impl Replica {
         statuses.collect()
     }
 
-    /// For a recorded row, a status event must name its last status and its models.
     fn stated(&self, id: WorkerId) -> Option<WorkerRow> {
         let mut stated: Option<WorkerRow> = None;
         for word in self.told.0.lock().iter() {
@@ -308,7 +293,6 @@ impl Replica {
         self.objects.registry().get_id_by_url(url)
     }
 
-    /// Check both the object and checkpoint against the journal, including later status events.
     pub(crate) fn one_row(&self, url: &str) -> WorkerRow {
         let table = self
             .objects
@@ -323,7 +307,6 @@ impl Replica {
     }
 }
 
-/// Covers both facts on the object and facts kept beside it.
 pub(crate) fn facts(incarnation: u64, tier: &str) -> WorkerFacts {
     WorkerFacts {
         key: A.to_owned(),
@@ -340,7 +323,6 @@ pub(crate) fn facts(incarnation: u64, tier: &str) -> WorkerFacts {
     }
 }
 
-/// Include the holder's own rows because the store keeps no copy of them.
 /// Take the checkpoint before locking the turn for reconciliation. The checkpoint takes it too.
 pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemoryStore) {
     let (_, stated) = objects.all_rows(store);
@@ -353,14 +335,11 @@ pub(crate) fn lay_standing<G: Generation>(objects: &Objects<G>, store: &MemorySt
     objects.reconcile(&rows, objects.dropped_by(&rows), ends);
 }
 
-/// Before bypassing the holder, seed the store with the full watch snapshot if the test needs to
-/// read the writes back through the store.
 pub(crate) fn keep_rows<G: Generation>(objects: &Objects<G>, store: &MemoryStore) {
     let cut = objects.checkpoint(store);
     assert!(store.watch_from(cut), "the store takes its holder's cut");
 }
 
-/// Compare direct and holder writes without admission times because each store uses its own clock.
 #[test]
 fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     let replica = Replica::new();
@@ -427,7 +406,6 @@ fn the_cases_road_writes_a_table_as_the_holders_write_calls_do() {
     assert_eq!(told.0.lock().len(), 6, "each write was told once");
 }
 
-/// A new incarnation changes the row id but keeps the object's place in the registry.
 #[test]
 fn a_write_of_a_row_leaves_its_object_standing_and_one_row_in_three_places() {
     let replica = Replica::new();
@@ -484,7 +462,6 @@ fn a_write_of_a_row_leaves_its_object_standing_and_one_row_in_three_places() {
     assert_eq!((left, took), (None, Some(next)));
 }
 
-/// The same ready worker stays ready. A draining or different worker starts the new life pending.
 #[test]
 fn a_keys_next_life_is_handed_the_status_its_worker_stood_in() {
     type State = fn(&mut WorkerFacts);
@@ -501,7 +478,6 @@ fn a_keys_next_life_is_handed_the_status_its_worker_stood_in() {
         let replica = Replica::new();
         let (store, objects) = (&replica.store, &replica.objects);
         let id = replica.upsert(facts(1, "gold")).expect("registered").id();
-        // Connect and drain notify the store before changing the object.
         objects.connect_row(store, id, 1);
         if stood == WorkerStatus::Draining {
             assert!(objects.drain_row(store, id, 1), "the row drains");
@@ -514,7 +490,6 @@ fn a_keys_next_life_is_handed_the_status_its_worker_stood_in() {
     }
 }
 
-/// In-place and displaced rows keep the table's status. A new life takes the proposed status.
 #[test]
 fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
     let replica = Replica::new();
@@ -551,7 +526,6 @@ fn a_row_in_place_keeps_the_tables_status_and_a_next_life_takes_its_rows() {
     assert_eq!(left.map(|row| row.status), Some(WorkerStatus::Ready));
 }
 
-/// The store journals the table's status before taking the removed row's facts for the absent key.
 #[test]
 fn a_row_a_write_takes_out_is_told_as_handed_in_the_status_the_table_holds() {
     let replica = Replica::new();
@@ -578,7 +552,6 @@ fn a_row_a_write_takes_out_is_told_as_handed_in_the_status_the_table_holds() {
     assert_eq!(kept, Some(WorkerFacts::default()), "its facts were taken");
 }
 
-/// After a refresh, reads show served models. `row_before` keeps the row's models for the journal.
 #[test]
 fn a_write_behind_a_refresh_hands_the_row_as_it_was_stated() {
     for next_life in [false, true] {
@@ -609,7 +582,6 @@ fn a_write_behind_a_refresh_hands_the_row_as_it_was_stated() {
     }
 }
 
-/// Session pins follow a matching registration based on the row's models before refresh.
 #[test]
 fn a_keys_next_life_behind_a_refresh_is_the_worker_it_was() {
     let replica = Replica::untold();
@@ -621,7 +593,6 @@ fn a_keys_next_life_behind_a_refresh_is_the_worker_it_was() {
     assert_eq!(pin_of(store, 11), Some(identity(A, 2)), "the pin followed");
 }
 
-/// During the absence window the store matches returning workers by the removed row's facts.
 #[test]
 fn a_key_that_left_behind_a_refresh_returns_as_the_worker_it_was() {
     let replica = Replica::untold();
@@ -635,7 +606,6 @@ fn a_key_that_left_behind_a_refresh_returns_as_the_worker_it_was() {
     assert_eq!(pin_of(store, 11), Some(identity(A, 2)), "and follows");
 }
 
-/// As with removal, a matching worker returning within the absence window keeps its pins.
 #[test]
 fn a_key_a_cut_dropped_behind_a_refresh_returns_as_the_worker_it_was() {
     let replica = Replica::untold();
@@ -651,7 +621,6 @@ fn a_key_a_cut_dropped_behind_a_refresh_returns_as_the_worker_it_was() {
     assert_eq!(pin_of(store, 11), Some(identity(A, 2)), "and follows");
 }
 
-/// The patch needs the previous row's models to report which model left.
 #[test]
 fn a_patch_behind_a_refresh_tells_the_stages_the_model_its_worker_left() {
     use crate::{
@@ -734,7 +703,6 @@ fn a_host_that_tells_no_entry_takes_a_write_behind_a_refresh() {
     assert_eq!((replica.object(A), store.holds(second)), (None, false));
 }
 
-/// The holder reads status and served models under the same lock.
 #[test]
 fn a_status_is_told_with_the_models_its_object_serves_at_the_write() {
     let replica = Replica::new();
@@ -757,7 +725,6 @@ fn a_status_is_told_with_the_models_its_object_serves_at_the_write() {
     assert_eq!(replica.one_row(A).status, WorkerStatus::Draining);
 }
 
-/// When given a model list, the store must avoid copying models under its lock.
 #[test]
 fn a_status_tells_the_journal_the_very_list_its_holder_handed() {
     let replica = Replica::new();
@@ -775,7 +742,6 @@ fn a_status_tells_the_journal_the_very_list_its_holder_handed() {
     assert!(Arc::ptr_eq(models, &handed), "the handed list itself");
 }
 
-/// Without a journal the holder supplies no model list with the status.
 #[test]
 fn a_host_that_tells_no_entry_takes_a_status_behind_a_refresh() {
     let replica = Replica::untold();
@@ -787,7 +753,6 @@ fn a_host_that_tells_no_entry_takes_a_status_behind_a_refresh() {
     assert_eq!(status, Some(WorkerStatus::Ready));
 }
 
-/// The KV engine id can change first. The store checks a handed row by id, key and revision alone.
 #[test]
 fn a_write_behind_a_moved_engine_id_is_taken() {
     for write in ["a removal", "a next life", "a cut"] {
@@ -841,7 +806,6 @@ fn written_in_place(replica: &Replica, id: WorkerId, write: &str) {
     assert!(written.is_some(), "{write}: the store takes it");
 }
 
-/// An incomplete engine id read marks the object for retry. A new life inherits no such mark.
 #[test]
 fn a_write_in_a_rows_life_keeps_the_mark_of_a_re_read_still_owed() {
     for write in ["a patch", "a registration in place", "a next life"] {
@@ -866,7 +830,6 @@ fn a_write_in_a_rows_life_keeps_the_mark_of_a_re_read_still_owed() {
     }
 }
 
-/// In-place writes retaining the active engine id share its state so a late probe can confirm it.
 #[test]
 fn an_engine_id_read_behind_a_writes_lay_reaches_the_object_laid() {
     for write in ["a patch", "a registration in place"] {
@@ -892,7 +855,6 @@ fn an_engine_id_read_behind_a_writes_lay_reaches_the_object_laid() {
     }
 }
 
-/// Changing or clearing the id in place copies the retry mark and isolates late probe results.
 #[test]
 fn a_write_that_states_another_engine_id_stands_and_carries_the_mark() {
     for stated in [Some("engine-9"), None] {
@@ -911,7 +873,6 @@ fn a_write_that_states_another_engine_id_stands_and_carries_the_mark() {
     }
 }
 
-/// Losing a confirmed but unrecorded id in an in-place write marks the new object for a reread.
 #[test]
 fn a_write_over_an_untold_engine_id_leaves_the_engines_read_owed() {
     for stated in [Some("engine-1"), None] {
@@ -936,7 +897,6 @@ fn a_write_over_an_untold_engine_id_leaves_the_engines_read_owed() {
     }
 }
 
-/// A gateway refresh changes the object's models without writing its row.
 pub(crate) fn refresh(replica: &Replica) {
     let registry = replica.objects.registry();
     let object = replica.object(A).expect("the object stands");
@@ -945,7 +905,6 @@ pub(crate) fn refresh(replica: &Replica) {
     assert!(registry.refresh_models(&worker, vec![card("m"), card("late")]));
 }
 
-/// The guard requires an object built at the supplied revision.
 #[test]
 fn a_patch_or_a_removal_under_another_revision_writes_nothing() {
     let replica = Replica::new();
@@ -973,7 +932,6 @@ fn a_patch_or_a_removal_under_another_revision_writes_nothing() {
     assert!(replica.object(A).is_some(), "the object stands");
 }
 
-/// A direct registration leaves no object to guard writes, yet the store still holds the key.
 #[test]
 fn a_row_written_around_the_holder_has_no_object_until_a_cut_is_laid_whole() {
     let replica = Replica::new();
@@ -1004,7 +962,6 @@ fn a_row_written_around_the_holder_has_no_object_until_a_cut_is_laid_whole() {
     assert_eq!(replica.one_row(A).facts, facts(1, "iron"));
 }
 
-/// The store rechecks revision under lock. If the term holds, `None` signals a moved row here.
 #[test]
 fn a_write_over_a_row_written_around_the_holder_is_refused_and_lays_nothing() {
     type Write = fn(&Replica, WorkerRow) -> Option<MembershipChange>;
@@ -1114,7 +1071,6 @@ impl Drop for Unwinding {
     }
 }
 
-/// The first armed drop outside unwinding panics with a distinct payload.
 struct PublishUnwound;
 
 impl Drop for PublishUnwound {
@@ -1158,7 +1114,6 @@ fn faulty(store: &MemoryStore) -> Objects<Faulty> {
     objects
 }
 
-/// A publish panic can leave the registry partially updated even though the holder drops its entry.
 #[test]
 fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1189,7 +1144,6 @@ fn a_removal_call_whose_objects_end_unwinds_leaves_no_entry() {
     assert!(quiet, "and the registry told no leave");
 }
 
-/// Neither cleanup nor its panic payload's destructor may mask the journal panic after removal.
 #[test]
 fn a_fault_of_the_second_steps_run_stops_there_and_the_journals_goes_on() {
     use std::panic::{catch_unwind, panic_any, AssertUnwindSafe};
@@ -1216,7 +1170,6 @@ fn a_fault_of_the_second_steps_run_stops_there_and_the_journals_goes_on() {
     assert!(objects.leaving(), "the removal stays counted");
 }
 
-/// Removals and new incarnations count from before the store write until the old object's end.
 #[test]
 fn a_write_that_takes_a_row_out_is_counted_until_its_objects_end() {
     use std::rc::Rc;
@@ -1274,4 +1227,122 @@ fn a_bare_address_and_its_scheme_form_are_two_rows_in_either_order() {
         }
         assert_eq!(objects.len(), 2, "{order:?}");
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn unrelated_property_rebuilds_do_not_repeat_skipped_class_label_warnings() {
+    use crate::{engine::framework::admission::edges::tests::logged, store::Overload};
+
+    let replica = Replica::new();
+    let mut initial = facts(1, "gold");
+    initial
+        .labels
+        .insert("id2label_json".to_owned(), "not json".to_owned());
+    initial
+        .labels
+        .insert("num_labels".to_owned(), "3".to_owned());
+
+    let registered = logged(|| {
+        replica
+            .upsert(initial.clone())
+            .expect("the initial row registers");
+    });
+    assert_eq!(
+        registered.matches("label=id2label_json").count(),
+        1,
+        "{registered}"
+    );
+
+    let row = replica.one_row(A);
+    let priority_only = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    priority: Some(10),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("priority patch succeeds");
+    });
+    assert_eq!(
+        priority_only.matches("label=id2label_json").count(),
+        0,
+        "{priority_only}"
+    );
+
+    let row = replica.one_row(A);
+    let overload_only = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    overload: Some(Overload {
+                        waiting_requests: Some(16),
+                        kv_usage_permille: Some(850),
+                    }),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("overload patch succeeds");
+    });
+    assert_eq!(
+        overload_only.matches("label=id2label_json").count(),
+        0,
+        "{overload_only}"
+    );
+
+    let row = replica.one_row(A);
+    let mut tier_labels = row.facts.labels.clone();
+    tier_labels.insert("tier".to_owned(), "iron".to_owned());
+    let unrelated_label = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    labels: Some(tier_labels),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("unrelated label patch succeeds");
+    });
+    assert_eq!(
+        unrelated_label.matches("label=id2label_json").count(),
+        0,
+        "{unrelated_label}"
+    );
+
+    let row = replica.one_row(A);
+    let mut changed_labels = row.facts.labels.clone();
+    changed_labels.insert("id2label_json".to_owned(), "still bad".to_owned());
+    let relabelled = logged(|| {
+        replica
+            .objects
+            .patch(
+                &replica.store,
+                row.id,
+                WorkerPatch {
+                    labels: Some(changed_labels),
+                    ..WorkerPatch::default()
+                },
+                row.revision,
+            )
+            .expect("changed class label patch succeeds");
+    });
+    assert_eq!(
+        relabelled.matches("label=id2label_json").count(),
+        1,
+        "{relabelled}"
+    );
+    assert!(relabelled.contains("value=still bad"), "{relabelled}");
 }

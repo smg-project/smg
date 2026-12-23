@@ -474,8 +474,7 @@ impl AsRef<[u8]> for PyBacked {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: `ptr`/`len` describe the owner's contiguous storage, which
-        // outlives this value (see the struct doc).
+        // SAFETY: `ptr`/`len` describe the owner's contiguous storage, which outlives this value.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
@@ -600,7 +599,6 @@ impl MediaDone {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("media completion poisoned"))?
             .take();
-        // A request whose caller gave up has no receiver; nothing to report.
         if let Some(sender) = sender {
             let _ = sender.send(outcome);
         }
@@ -685,7 +683,6 @@ impl MediaProcessor for SmgMediaProcessor {
     }
 
     fn probe(&self) -> BoxFuture<bool> {
-        // In-process and stateless between requests: serving whenever up.
         Box::pin(async { true })
     }
 
@@ -836,7 +833,6 @@ impl SglangMediaProcessor for SmgSglangMediaProcessor {
                     || !request.extra_mm_inputs.is_empty() {
                     return Err(tonic::Status::invalid_argument("SGLang references require images or videos without tensors or raw media"));
                 }
-                // The shared pipeline matches anchors per modality, preserving URL order.
                 let items = mm.image_urls.into_iter().map(|url| (Modality::Image, url))
                     .chain(mm.video_urls.into_iter().map(|url| (Modality::Video, url)))
                     .map(|(modality, url)| WorkerMediaItem::new(modality, url))
@@ -894,25 +890,17 @@ fn native_media_options(
             })?,
         None => serde_json::Map::new(),
     };
-    // The engine's own video frame budget (`0`: every frame); absent when
-    // the launcher could not tell, which leaves each spec to its constant.
-    // `video_loader_rule` carries the engine's loader rules as the launcher
-    // reported them; the pipeline refuses the entries that reach the family
-    // (every rule the default loader reads for a family on that loader, the
-    // flag rules for a family whose loader the engine registers for its
-    // processor class, none for a sampler that never followed a loader) and
-    // takes a `video.fps` entry as the rate of the interval walk.
+    // The engine's video frame budget (`0`: every frame); absent when the launcher could not tell,
+    // which leaves each spec to its constant.
     let video_frame_budget = count("video_frame_budget")?;
-    // The engine's encoder budget, the most feature tokens one item may
-    // carry; absent when the launcher could not tell, which leaves an item's
-    // size to the engine, as before.
+    // The most feature tokens one item may carry; absent when the launcher could not tell, which
+    // leaves an item's size to the engine.
     let encoder_budget = count("engine_encoder_budget")?.filter(|&budget| budget > 0);
     let fetch_timeout_ms: u64 = item("fetch_timeout_ms")?
         .map(|v| v.extract())
         .transpose()?
         .unwrap_or(10_000);
-    // A video gets the budget the engine's own loader gives one (30 s, against
-    // 5 s for an image): a clip is many times an image's size.
+    // A video gets the budget the engine's own loader gives one (30 s, against 5 s for an image).
     let video_fetch_timeout_ms: u64 = item("video_fetch_timeout_ms")?
         .map(|v| v.extract())
         .transpose()?
@@ -946,8 +934,6 @@ fn native_media_options(
         max_backoff_ms: fetch_max_backoff_ms,
         ..MediaFetchRetryConfig::default()
     };
-    // The engine's per-prompt limits by modality name; one the pipeline does
-    // not fetch is of no consequence here.
     let engine_item_limits = item("engine_item_limits")?
         .map(|v| v.extract::<HashMap<String, usize>>())
         .transpose()?
@@ -963,9 +949,8 @@ fn native_media_options(
             Some((modality, limit))
         })
         .collect();
-    // The TurboJPEG policy as the launcher resolved it (flag > env >
-    // `prefer`); a launcher without the setting leaves it to the pipeline's
-    // own fallback (`SMG_MM_TURBOJPEG`).
+    // Resolved by the launcher as flag > env > `prefer`; absent, the pipeline falls back to
+    // `SMG_MM_TURBOJPEG`.
     let turbojpeg = string("turbojpeg")?
         .map(|raw| {
             raw.parse::<TurboJpegPolicy>()
@@ -1682,9 +1667,8 @@ impl SglangEncodeDispatcher for PythonEncodeDispatcher {
                     },
                 on_error,
             } = request;
-            // The release becomes its guard inside the blocking task: a
-            // handler gone before this task ends drops the task's output
-            // with it, and the guard still releases the receiver's thread.
+            // The release becomes its `EncodeRelease` guard inside this task: a handler gone before
+            // the task ends drops its output, and the guard still releases the receiver's thread.
             let runtime = tokio::runtime::Handle::current();
             let answer = tokio::task::spawn_blocking(move || {
                 let (need_wait_for_mm_inputs, num_items_assigned, encoder_urls, release) =
@@ -2466,6 +2450,7 @@ impl PyManagedEncoderServer {
                                     placeholder_lengths: batch.placeholder_lengths,
                                     second_per_grid_ts,
                                     second_per_grid_shape,
+                                    video_timestamps: batch.video_timestamps,
                                     item_hashes: batch.item_hashes,
                                 }
                             })

@@ -1,13 +1,5 @@
-//! A later decode receives no items. Both engine entries decline under `decode-later` if
-//! that would lose an image constraint or transfer a hard media demand from encoders to
-//! the decode. These declines clear prior keys, issue no lease, take no ID and notify no stage.
-//! The classic router selects both sides together with their respective demands and runs no
-//! shadow policy. It picks a decode again only on retry, restating the image demand and
-//! media references.
-
 use super::*;
 
-/// Only the prefill is issued initially. The later decode retains that prefill and its lease.
 #[test]
 fn an_encode_requests_decode_is_asked_again_over_its_three_lists() {
     let (host, heard) = hearing(2, 2, 1);
@@ -42,8 +34,6 @@ fn an_encode_requests_decode_is_asked_again_over_its_three_lists() {
     );
 }
 
-/// The pair decision counts the decode shadow under `decode` even when issuance is deferred.
-/// The later call counts its own shadow under `decode-again`.
 #[test]
 fn an_encode_requests_decode_decided_again_counts_its_decode_shadow() {
     let mut document = stock();
@@ -88,8 +78,6 @@ fn an_encode_requests_decode_decided_again_counts_its_decode_shadow() {
     assert_eq!(by_side(&host), [0, 0, 1, 1], "counted apart");
 }
 
-/// Classic checks the image label only on vLLM decodes. With matching host flags, both paths
-/// refuse when images are required and pairs exist but none has an eligible decode.
 #[test]
 fn a_decode_takes_images_where_its_host_says_so() {
     let mut host = Host::of(1, 2, 1);
@@ -117,8 +105,6 @@ fn a_decode_takes_images_where_its_host_says_so() {
     }
 }
 
-/// For deferred decode the image check reads request facts alone. A decode image requirement
-/// or references with an image suffice even if no decode takes images.
 #[test]
 fn a_request_whose_decode_is_held_to_images_and_sent_later_is_declined() {
     let (mut host, heard) = hearing(1, 2, 1);
@@ -171,7 +157,6 @@ fn a_request_whose_decode_is_held_to_images_and_sent_later_is_declined() {
     assert_eq!(entry.leases.0.load(Ordering::Relaxed), LeaseId::OWN + 4);
     let issued = [Side::Prefill, Side::Decode].repeat(4);
     assert_eq!(*heard.lock(), issued);
-    // Neither an image alone nor references without pixels impose that constraint here.
     for (free, asks) in [(plain, with_image(true)), (refers, host.asks(said))] {
         let later = Asks {
             later: true,
@@ -181,7 +166,6 @@ fn a_request_whose_decode_is_held_to_images_and_sent_later_is_declined() {
         let (decided, stated) = decided.expect("a decision");
         assert!(decided.lease.is_some() && stated);
     }
-    // Classic prefers vision for references with an image only if a matching pair offers it.
     let none = Host::of(1, 2, 1);
     let entry = &none.engine;
     let asks = Asks {
@@ -199,8 +183,6 @@ fn a_request_whose_decode_is_held_to_images_and_sent_later_is_declined() {
     assert_eq!(declined_under(&declined.decision), Some("decode-later"));
 }
 
-/// With items, encoders must meet the hard vision or reference demand and the pair must meet
-/// the rest. Without items the whole demand applies to the pair at both decisions.
 #[test]
 fn a_request_whose_media_is_its_encoders_to_meet_is_declined_where_its_decode_is_sent_later() {
     let (mut host, heard) = hearing(1, 1, 1);
@@ -211,7 +193,6 @@ fn a_request_whose_media_is_its_encoders_to_meet_is_declined_where_its_decode_is
         ..EncodeItems::default()
     };
     let (mut placed, now) = (EncodePlaced::new(), Instant::now());
-    // Only the encoder handles both images and references here.
     host.says(2, |_| FixedFacts {
         vision: true,
         demands: DemandFacts {
@@ -261,7 +242,6 @@ fn a_request_whose_media_is_its_encoders_to_meet_is_declined_where_its_decode_is
     );
     let issued = [Side::Prefill, Side::Decode].repeat(4);
     assert_eq!(*heard.lock(), issued);
-    // No worker in the pair processes references.
     let later = Asks {
         later: true,
         ..host.asks(said)
@@ -270,7 +250,6 @@ fn a_request_whose_media_is_its_encoders_to_meet_is_declined_where_its_decode_is
     let unmet = (host.engine).decide_encode_at(&later, alone, &mut placed, || now);
     let (unmet, _) = unmet.expect("a decision");
     assert_eq!(gap(&unmet.decision), Some("references"));
-    // A runtime-only demand stays with the pair and still applies at the later decode.
     host.demands = Demands {
         runtime: 7,
         ..Demands::default()
@@ -289,7 +268,6 @@ fn a_request_whose_media_is_its_encoders_to_meet_is_declined_where_its_decode_is
     assert!(decode.lease.is_some(), "the decode is issued");
 }
 
-/// The classic router also checks for vision with either images or video.
 #[test]
 fn references_beside_a_video_hold_the_decode_as_beside_an_image() {
     let mut host = Host::of(1, 2, 1);
@@ -306,8 +284,6 @@ fn references_beside_a_video_hold_the_decode_as_beside_an_image() {
         ..EncodeItems::default()
     };
     let (mut placed, now) = (EncodePlaced::new(), Instant::now());
-    // The first decode reports the shorter queue: under no hold it is the
-    // pair's.
     host.loads = Some(reports(0));
     let entry = &host.engine;
     let free = entry.decide_encode_at(&host.asks(said), refers, &mut placed, || now);

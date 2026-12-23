@@ -45,19 +45,11 @@ fn validate_single_token_limit(
     Ok(())
 }
 
-/// Tool messages answer the `tool_calls` of the assistant message right
-/// before them, one message per call id, before the conversation goes on:
-/// a `tool` message with no call to answer, a `tool_call_id` the preceding
-/// assistant turn did not issue, and an assistant `tool_calls` turn left
-/// without its tool messages are rejected the way the public API rejects
-/// them, naming the message. Historical `arguments` are not inspected (the
-/// public API takes any string there). Linear in the number of messages
-/// and calls.
+/// Unpaired tool messages and tool calls are rejected the way the public API rejects them, naming
+/// the message; historical `arguments` are not inspected (the public API takes any string there).
 pub(super) fn validate_tool_message_pairing(
     messages: &[ChatMessage],
 ) -> Result<(), validator::ValidationError> {
-    // The call ids of the last assistant `tool_calls` turn still unanswered
-    // (in issue order, for a stable message) and that turn's position.
     let mut pending: HashSet<&str> = HashSet::new();
     let mut order: Vec<&str> = Vec::new();
     let mut calls_at: Option<usize> = None;
@@ -125,9 +117,8 @@ pub(super) fn validate_tool_message_pairing(
     }
 }
 
-/// `response_format: {"type": "json_object"}` needs the word "json" somewhere
-/// in the messages, as the public API requires: without the instruction the
-/// model may stream whitespace until the token cap.
+/// The public API requires the word "json" in the messages for `json_object`: without it the model
+/// may stream whitespace until the token cap.
 fn validate_json_object_prompt(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
@@ -169,9 +160,7 @@ fn contains_json(text: &str) -> bool {
     text.to_ascii_lowercase().contains("json")
 }
 
-/// A strict schema (`response_format.json_schema.strict`, a tool's
-/// `function.strict`) pins the output to exactly its keys, so every object
-/// in it must say `"additionalProperties": false`, as the public API requires
+/// The public API requires `"additionalProperties": false` on every object of a strict schema
 /// before it accepts the schema.
 fn validate_strict_schemas(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
     if let Some(ResponseFormat::JsonSchema { json_schema }) = &req.response_format {
@@ -210,10 +199,7 @@ fn validate_strict_schemas(req: &ChatCompletionRequest) -> Result<(), validator:
     Ok(())
 }
 
-/// The JSON-pointer-like path of the first object schema in `schema` without
-/// `"additionalProperties": false`, walking `properties`, array `items`,
-/// `$defs`/`definitions` and the `anyOf`/`oneOf`/`allOf` branches; `None`
-/// when every object schema has it.
+/// `None` when every object schema has `"additionalProperties": false`.
 fn object_without_additional_properties_false(schema: &Value) -> Option<String> {
     fn walk(schema: &Value, path: &mut Vec<String>) -> Option<String> {
         let object = schema.as_object()?;
@@ -287,7 +273,6 @@ mod tests {
         serde_json::from_value(value).expect("request deserializes")
     }
 
-    /// The validation error codes and messages, joined, or `None` when valid.
     fn code(req: &ChatCompletionRequest) -> Option<String> {
         req.validate().err().map(|errors| {
             errors
@@ -306,10 +291,6 @@ mod tests {
         })
     }
 
-    /// The same shapes under the default profile (a self-hosted model) are
-    /// not judged here: strict schemas without the pin, an unprompted
-    /// `json_object` and a loose tool history go through to the engine,
-    /// while the structural rules of core validation still apply.
     #[test]
     fn the_default_profile_passes_the_openai_only_rules_through() {
         let generic = |extra: Value| {
@@ -398,7 +379,6 @@ mod tests {
         }));
         assert_eq!(code(&in_parts), None);
 
-        // Only json_object carries the rule.
         let text = request(json!({"response_format": {"type": "text"}}));
         assert_eq!(code(&text), None);
     }
@@ -432,7 +412,6 @@ mod tests {
         }));
         assert_eq!(code(&closed), None);
 
-        // Not strict: the schema is the caller's business.
         let lax = request(
             json!({"response_format": {"type": "json_schema", "json_schema": {
             "name": "person", "schema": {"type": "object", "properties": {}}}}}),

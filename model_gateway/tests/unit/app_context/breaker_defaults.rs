@@ -1,5 +1,3 @@
-//! A stock gateway and a stock controller agree on circuit-breaker defaults.
-
 use super::*;
 
 async fn mismatches(client: &Client, admin: SocketAddr) -> (u64, Option<u64>) {
@@ -32,7 +30,6 @@ async fn mismatches(client: &Client, admin: SocketAddr) -> (u64, Option<u64>) {
     (gauge, reported)
 }
 
-/// Stock gateway defaults match a stock controller, while a breaker override mismatches.
 #[tokio::test]
 async fn a_stock_gateway_matches_a_stock_controller_and_a_breaker_override_mismatches() {
     let file = tempfile::NamedTempFile::new().expect("a spec file");

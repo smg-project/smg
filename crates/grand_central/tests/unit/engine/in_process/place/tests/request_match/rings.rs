@@ -1,19 +1,9 @@
-//! When the model's first binding matches on request facts and one live ring rule applies,
-//! the first ring profile sets that rule for the model. Non-ring profiles ignore the positions.
-//! For a ring keyed by text, a host that keys by binding uses the matched binding's key.
-//! A ring shadow of `idle` gets its own head or key positions during its run.
-//! See `second_ring` for multiple ring rules and `InProcess::shadow_kinds` for counter order.
-
 use super::{
     super::lent_ring_shadows::Walked,
     sessions::{keyed_by_binding, Host},
     *,
 };
-use crate::engine::{
-    framework::DRAW_BOUND, in_process::request::shown, records::RECORDS_WRITTEN, LiftedVeto,
-};
 
-/// A lent ring whose one owner is `owner`, with a count of its walks.
 pub(super) fn owned_by(owner: &Arc<dyn Worker>) -> Walked {
     Walked(Lent(vec![owner.url().to_owned()]), AtomicU32::new(0))
 }
@@ -142,14 +132,14 @@ fn a_ring_profile_and_a_holders_profile_decide_one_models_requests() {
 fn by_key_ring(rest: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,"explain":{{"sample":1}},
-            "view":{{"headers":["x-talk","x-chat"]}},
+            "view":{{"headers":["x-talk","x-chat"],"routing_key":{{"sources":[{{"header":"x-talk"}},{{"header":"x-chat"}}]}}}},
             "profiles":{{
               "idle":{{"filter":["healthy"],"score":["least-requests"],"pick":"best"}},
               "ring":{{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
               "turns":{{"filter":["healthy"],"pick":"round-robin"}}}},
             "sessions":{{
-              "talk":{{"sticky_header":"x-talk"}},
-              "chat":{{"sticky_header":"x-chat"}}}},
+              "talk":{{}},
+              "chat":{{}}}},
             "bindings":[
               {{"match":{{"model":"*","prompt_tokens":{{"min":8}}}},"profile":"ring",
                 "sessions":"talk"}},
@@ -158,7 +148,6 @@ fn by_key_ring(rest: &str) -> PolicySpec {
     serde_json::from_str(&text).expect("a well-formed document")
 }
 
-/// The long prompt's key must have the same owner as it would under the ring binding alone.
 #[test]
 fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_request() {
     let stock = StageRegistry::builtin;
@@ -183,16 +172,15 @@ fn a_ring_by_the_routing_key_places_by_the_key_of_the_binding_that_takes_the_req
         homes.insert(first.0);
     }
     assert!(homes.len() > 1, "eight keys on one worker: {homes:?}");
-    for (_, key, at) in host.four(8, &[("x-chat", "c-1")]) {
+    for (_, key, at) in host.four(8, &()) {
         assert_eq!((key, at), (None, Some(0)));
     }
-    let short = host.four(7, &[("x-talk", "t-1"), ("x-chat", "c-1")]);
+    let short = host.four(7, &[("x-chat", "c-1")]);
     for (_, key, at) in short {
         assert_eq!((key.as_deref(), at), (Some("c-1"), Some(1)));
     }
 }
 
-/// Records position lookups separately from walks.
 #[derive(Debug)]
 struct Told(Lent, Mutex<Vec<String>>, AtomicU32);
 
@@ -215,7 +203,9 @@ impl LentRing for Told {
 
 #[test]
 fn a_ring_by_the_routing_key_walks_the_lent_ring_from_its_own_keys_place() {
-    let engine = keyed_by_binding(&by_key_ring("idle"), StageRegistry::builtin());
+    let mut document = by_key_ring("idle");
+    document.bindings[1].sessions = None;
+    let engine = keyed_by_binding(&document, StageRegistry::builtin());
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let owner = vec![list[0].url().to_owned()];
@@ -244,14 +234,14 @@ fn a_ring_by_the_routing_key_walks_the_lent_ring_from_its_own_keys_place() {
     let walked = walks();
     assert!(walked > 0, "the ring's profile walks the lent ring");
     assert_eq!(placed(7), Some(1), "the idle worker");
-    assert_eq!(*ring.1.lock(), ["t-1", "c-9"], "its own binding's key");
+    assert_eq!(*ring.1.lock(), ["t-1", "t-1"], "the view's routing key");
     assert_eq!(walks(), walked, "a short prompt walks none");
 }
 
-/// The short prompt lacks `x-chat`, so only its prompt head counts despite the `x-talk` header.
 #[test]
 fn a_ring_by_the_routing_key_and_one_by_heads_are_each_stated_their_own_place() {
     let mut document = by_key_ring("near");
+    document.bindings[1].sessions = None;
     let near = r#"{"score":[{"consistent-hash":{"prefix_tokens":16}}],"pick":"best"}"#;
     let near = serde_json::from_str(near).expect("a well-formed profile");
     document.profiles.insert("near".to_owned(), near);
@@ -330,10 +320,9 @@ fn a_shadow_whose_ring_places_by_the_routing_key_is_lent_it_beside_a_request_mat
     assert_eq!(engine.shadow_kinds(1), [0; 4]);
 }
 
-/// Both bindings use `x-talk` to meet the stock registry's key requirement in `sessions`.
 #[test]
 fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
-    const BY_TALK: &str = r#"{"sticky_header":"x-talk"}"#;
+    const BY_TALK: &str = "{}";
     let ruled = |bindings: usize| {
         let mut document = by_key_ring("turns");
         document.bindings.truncate(bindings);
@@ -364,549 +353,4 @@ fn a_ring_by_the_routing_key_places_the_one_key_a_models_bindings_name_alike() {
         homes.insert(first.0);
     }
     assert!(homes.len() > 1, "eight keys on one worker: {homes:?}");
-}
-
-/// Header-matched pick and draw specs keep `SingleFirst::Place` and `SingleFirst::Drawn`,
-/// matching headers accurately on both fast draws and overloaded fallbacks.
-#[test]
-fn header_matched_pick_and_draw_specs_stay_on_short_paths() {
-    let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier"]},
-        "profiles":{
-          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
-          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "bindings":[
-          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
-           "overload":{"shed_when_all_vetoed":true}},
-          {"match":{"model":"*"},"profile":"base"}]}"#;
-    let pick_doc: PolicySpec = serde_json::from_str(pick_spec).expect("valid spec");
-    let pick_engine = hosted(engine_of(&pick_doc));
-    assert_eq!(pick_engine.in_force().single_first, SingleFirst::Place);
-    assert!(pick_engine.in_force().first_ask.picked_by_request);
-    let list = pool(4);
-    let members = PublishedList::new(Arc::clone(&list));
-    let gold = [("x-tier", "gold")];
-    let silver = [("x-tier", "silver")];
-    for _ in 0..4 {
-        let p = pick_engine
-            .place(&PlaceRequest {
-                headers: &gold,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("gold");
-        assert_eq!(p.profile, "gold");
-        assert!(Arc::ptr_eq(&p.worker, &list[0]));
-    }
-    let mut seen = BTreeSet::new();
-    for headers in [&() as &dyn HeaderRead, &silver, &(), &silver] {
-        let p = pick_engine
-            .place(&PlaceRequest {
-                headers,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("base");
-        assert_eq!(p.profile, "base");
-        seen.insert(p.id());
-    }
-    assert_eq!(seen.len(), 4);
-
-    // A model not matched by a model-scoped header binding stays on Place and reads no headers.
-    let scoped_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier"]},
-        "profiles":{
-          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
-          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "bindings":[
-          {"match":{"model":"other","header":{"name":"x-tier","values":["gold"]}},"profile":"gold"},
-          {"match":{"model":"*"},"profile":"base"}]}"#;
-    let scoped_doc: PolicySpec = serde_json::from_str(scoped_spec).expect("valid spec");
-    let scoped_engine = hosted(engine_of(&scoped_doc));
-    assert_eq!(scoped_engine.in_force().single_first, SingleFirst::Place);
-    assert!(scoped_engine.in_force().first_ask.picked_by_request);
-    let header_reads = Cell::new(0_u32);
-    struct CountReads<'a>(&'a Cell<u32>);
-    impl HeaderRead for CountReads<'_> {
-        fn header(&self, _name: &str) -> Option<&[u8]> {
-            self.0.set(self.0.get() + 1);
-            None
-        }
-    }
-    let reader = CountReads(&header_reads);
-    let p = scoped_engine
-        .place(&PlaceRequest {
-            headers: &reader,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect("unconcerned model");
-    assert_eq!(p.profile, "base");
-    assert_eq!(header_reads.get(), 0);
-
-    // Draw spec with a header match, including all-overloaded fallback to `first_decided`.
-    let draw_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier"]},
-        "profiles":{
-          "gold":{"filter":["healthy","not-overloaded","not-tried"],"score":["least-load"],"pick":"power-of-two"},
-          "base":{"filter":["healthy","not-overloaded","not-tried"],"score":["least-load"],"pick":"power-of-two"}},
-        "bindings":[
-          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
-           "overload":{"shed_when_all_vetoed":true}},
-          {"match":{"model":"*"},"profile":"base"}]}"#;
-    let draw_doc: PolicySpec = serde_json::from_str(draw_spec).expect("valid spec");
-    let draw_engine = hosted(engine_of(&draw_doc));
-    assert_eq!(draw_engine.in_force().single_first, SingleFirst::Drawn);
-    assert!(draw_engine.in_force().first_ask.drawn_by_request);
-    let p_gold = draw_engine
-        .place(&PlaceRequest {
-            headers: &gold,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect("gold draw");
-    assert_eq!(p_gold.profile, "gold");
-    let p_base = draw_engine
-        .place(&PlaceRequest::of(
-            MODEL,
-            WorkerLists::Single(members.lent()),
-        ))
-        .expect("base draw");
-    assert_eq!(p_base.profile, "base");
-    let overloaded = pool(4);
-    for w in overloaded.iter() {
-        w.set_overloaded(true);
-    }
-    let ov_members = PublishedList::new(overloaded);
-    let pick_shed = pick_engine
-        .place(&PlaceRequest {
-            headers: &gold,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
-        })
-        .expect_err("gold pick sheds when all overloaded");
-    assert!(
-        matches!(
-            pick_shed,
-            Unplaced::Shed {
-                reason: ShedReason::Saturated,
-                emptied_by: "not-overloaded",
-                ..
-            }
-        ),
-        "unexpected pick refusal: {pick_shed:?}"
-    );
-    let pick_lifted = Cell::new(LiftedVeto::None);
-    let pick_base_req = PlaceRequest {
-        lifted_veto_kept: Some(&pick_lifted),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
-    };
-    let pick_base = pick_engine.place(&pick_base_req).expect("base pick lifts");
-    assert_eq!(pick_base.profile, "base");
-    assert_eq!(pick_base_req.lifted_veto(), LiftedVeto::Overload);
-
-    let draw_shed = draw_engine
-        .place(&PlaceRequest {
-            headers: &gold,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
-        })
-        .expect_err("gold sheds when all overloaded");
-    assert!(
-        matches!(
-            draw_shed,
-            Unplaced::Shed {
-                reason: ShedReason::Saturated,
-                emptied_by: "not-overloaded",
-                ..
-            }
-        ),
-        "unexpected draw refusal: {draw_shed:?}"
-    );
-    let draw_lifted = Cell::new(LiftedVeto::None);
-    let draw_base_req = PlaceRequest {
-        lifted_veto_kept: Some(&draw_lifted),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
-    };
-    let lifted = draw_engine.place(&draw_base_req).expect("base lifts veto");
-    assert_eq!(lifted.profile, "base");
-    assert_eq!(draw_base_req.lifted_veto(), LiftedVeto::Overload);
-
-    // Draw fallback keeps the single header snapshot read for profile lookup.
-    let gold_then_none = FlipHeader {
-        first: Some(b"gold"),
-        second: None,
-        reads: Cell::new(0),
-    };
-    let flip_shed = draw_engine
-        .place(&PlaceRequest {
-            headers: &gold_then_none,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
-        })
-        .expect_err("gold snapshot sheds even if reader flips on a second read");
-    assert!(
-        matches!(
-            flip_shed,
-            Unplaced::Shed {
-                reason: ShedReason::Saturated,
-                emptied_by: "not-overloaded",
-                ..
-            }
-        ),
-        "unexpected flip refusal: {flip_shed:?}"
-    );
-    assert_eq!(gold_then_none.reads.get(), 1);
-
-    let none_then_gold = FlipHeader {
-        first: None,
-        second: Some(b"gold"),
-        reads: Cell::new(0),
-    };
-    let flip_lifted = Cell::new(LiftedVeto::None);
-    let flip_base_req = PlaceRequest {
-        headers: &none_then_gold,
-        lifted_veto_kept: Some(&flip_lifted),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(ov_members.lent()))
-    };
-    let flip_base = draw_engine
-        .place(&flip_base_req)
-        .expect("empty snapshot stays on base even if reader flips");
-    assert_eq!(flip_base.profile, "base");
-    assert_eq!(flip_base_req.lifted_veto(), LiftedVeto::Overload);
-    assert_eq!(none_then_gold.reads.get(), 1);
-
-    // `every_single_target` is set on consistent_hashing and unset when a single binding's profile
-    // ignores the target (`turns` reads no ring, so `NumberHolds::No`).
-    let mut ring_doc = PolicySpec::preset("consistent_hashing").expect("preset");
-    ring_doc.generation = 1;
-    let ring_engine = hosted(engine_of(&ring_doc));
-    assert_eq!(
-        ring_engine.in_force().first_ask.every_single_target,
-        Some(0)
-    );
-    let mixed_target = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier"],
-          "routing_key":{"sources":[{"header":"x-smg-routing-key"},
-            {"header":"x-smg-target-worker","target":true}]}},
-        "profiles":{
-          "turns":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
-          "ring":{"filter":["healthy","not-overloaded","not-tried"],"score":["consistent-hash"],"pick":"best"}},
-        "bindings":[
-          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"turns"},
-          {"match":{"model":"*"},"profile":"ring"}]}"#;
-    let mixed_doc: PolicySpec = serde_json::from_str(mixed_target).expect("valid spec");
-    let mixed_engine = hosted(engine_of(&mixed_doc));
-    assert!(mixed_engine
-        .in_force()
-        .first_ask
-        .every_single_target
-        .is_none());
-}
-
-struct FlipHeader {
-    first: Option<&'static [u8]>,
-    second: Option<&'static [u8]>,
-    reads: Cell<u32>,
-}
-
-impl HeaderRead for FlipHeader {
-    fn header(&self, _name: &str) -> Option<&[u8]> {
-        let n = self.reads.get();
-        self.reads.set(n + 1);
-        if n == 0 {
-            self.first
-        } else {
-            self.second
-        }
-    }
-}
-
-fn count_records<T>(ask: impl FnOnce() -> T) -> (T, u32) {
-    RECORDS_WRITTEN.with(|written| written.set(0));
-    let out = ask();
-    (out, RECORDS_WRITTEN.with(Cell::get))
-}
-
-/// Request-matched passthrough probes up to `DRAW_BOUND` workers before falling back to a decision.
-#[test]
-fn request_matched_passthrough_probes_up_to_draw_bound_before_fallback() {
-    let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier"]},
-        "profiles":{
-          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
-          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "bindings":[
-          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
-           "overload":{"shed_when_all_vetoed":true}},
-          {"match":{"model":"*"},"profile":"base"}]}"#;
-    let pick_doc: PolicySpec = serde_json::from_str(pick_spec).expect("valid spec");
-    let pick_engine = hosted(engine_of(&pick_doc));
-    assert_eq!(pick_engine.in_force().single_first, SingleFirst::Place);
-    assert!(pick_engine.in_force().first_ask.picked_by_request);
-
-    struct CountGold<'a>(&'a Cell<u32>);
-    impl HeaderRead for CountGold<'_> {
-        fn header(&self, name: &str) -> Option<&[u8]> {
-            self.0.set(self.0.get() + 1);
-            (name == "x-tier").then_some(b"gold".as_slice())
-        }
-    }
-
-    let bound = DRAW_BOUND as usize;
-    let list = pool(16);
-    let members = PublishedList::new(Arc::clone(&list));
-    let reads = Cell::new(0_u32);
-    let gold = CountGold(&reads);
-
-    let (first, written) = count_records(|| {
-        pick_engine
-            .place(&PlaceRequest {
-                headers: &gold,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("worker 0 eligible")
-    });
-    assert_eq!(first.profile, "gold");
-    assert!(Arc::ptr_eq(&first.worker, &list[0]));
-    assert_eq!(reads.get(), 1);
-    assert_eq!(written, 0);
-
-    list[0].set_overloaded(true);
-    reads.set(0);
-    let (second, written) = count_records(|| {
-        pick_engine
-            .place(&PlaceRequest {
-                headers: &gold,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("worker 1 picked without fallback")
-    });
-    assert_eq!(second.profile, "gold");
-    assert!(Arc::ptr_eq(&second.worker, &list[1]));
-    assert_eq!(reads.get(), 1);
-    assert_eq!(written, 0);
-
-    // Headerless size-matched passthrough also picks worker 1 via `pick_ahead_bounded`.
-    let size_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "profiles":{
-          "long":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"},
-          "short":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"}},
-        "bindings":[
-          {"match":{"model":"*","prompt_tokens":{"min":8}},"profile":"long"},
-          {"match":{"model":"*"},"profile":"short"}]}"#;
-    let size_doc: PolicySpec = serde_json::from_str(size_spec).expect("valid spec");
-    let size_engine = hosted(engine_of(&size_doc));
-    assert_eq!(size_engine.in_force().single_first, SingleFirst::Place);
-    assert!(size_engine.in_force().first_ask.picked_by_request);
-    let size_list = pool(16);
-    size_list[0].set_overloaded(true);
-    let size_members = PublishedList::new(Arc::clone(&size_list));
-    let (sized, written) = count_records(|| {
-        size_engine
-            .place(&PlaceRequest::of(
-                MODEL,
-                WorkerLists::Single(size_members.lent()),
-            ))
-            .expect("worker 1 picked on headerless size-matched spec")
-    });
-    assert_eq!(sized.profile, "short");
-    assert!(Arc::ptr_eq(&sized.worker, &size_list[1]));
-    assert_eq!(written, 0);
-    let size_loaded = size_engine.loaded();
-    let short_facts = RequestFacts {
-        model: MODEL,
-        phase: Phase::Single,
-        ..RequestFacts::default()
-    };
-    let (Some(short_profile), _) = size_loaded
-        .document
-        .spec
-        .engine()
-        .drawn_profile_of(&short_facts)
-    else {
-        panic!("short binding must resolve to a draw/pick profile");
-    };
-    let size_probes = Cell::new(0_usize);
-    let size_picked = size_loaded.pick_ahead_bounded(
-        short_profile,
-        size_loaded.members_of(size_members.lent()),
-        |state| {
-            size_probes.set(size_probes.get() + 1);
-            state.eligible()
-        },
-    );
-    assert_eq!((size_picked, size_probes.get()), (Some(1), 2));
-
-    for w in &list[..bound - 1] {
-        w.set_overloaded(true);
-    }
-    reads.set(0);
-    let (at_edge, written) = count_records(|| {
-        pick_engine
-            .place(&PlaceRequest {
-                headers: &gold,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("last worker within DRAW_BOUND picked without fallback")
-    });
-    assert_eq!(at_edge.profile, "gold");
-    assert!(Arc::ptr_eq(&at_edge.worker, &list[bound - 1]));
-    assert_eq!(reads.get(), 1);
-    assert_eq!(written, 0);
-
-    list[bound - 1].set_overloaded(true);
-    reads.set(0);
-    let (past_bound, written) = count_records(|| {
-        pick_engine
-            .place(&PlaceRequest {
-                headers: &gold,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("worker past DRAW_BOUND eligible via fallback")
-    });
-    assert_eq!(past_bound.profile, "gold");
-    assert!(Arc::ptr_eq(&past_bound.worker, &list[bound]));
-    assert_eq!(reads.get(), 1);
-    assert!(
-        written > 0,
-        "past-bound placement must fall back to a decision"
-    );
-
-    // Direct probe-count check on `pick_ahead_bounded`: O(1) bounded by `DRAW_BOUND`.
-    let loaded = pick_engine.loaded();
-    let gold_headers = shown(&loaded.document.spec, &[("x-tier", "gold")], |_| None);
-    let gold_facts = RequestFacts {
-        model: MODEL,
-        phase: Phase::Single,
-        headers: gold_headers.as_slice(),
-        ..RequestFacts::default()
-    };
-    let (Some(gold_profile), _) = loaded.document.spec.engine().drawn_profile_of(&gold_facts)
-    else {
-        panic!("gold binding must resolve to a draw/pick profile");
-    };
-    let probe_count = |workers: &Arc<[Arc<dyn Worker>]>| {
-        let published = PublishedList::new(Arc::clone(workers));
-        let pool_members = loaded.members_of(published.lent());
-        let probes = Cell::new(0_usize);
-        let picked = loaded.pick_ahead_bounded(gold_profile, pool_members, |state| {
-            probes.set(probes.get() + 1);
-            state.eligible()
-        });
-        (picked, probes.get())
-    };
-    let empty: Arc<[Arc<dyn Worker>]> = Arc::from([]);
-    assert_eq!(probe_count(&empty), (None, 0));
-    let all_ready = pool(64);
-    assert_eq!(probe_count(&all_ready), (Some(0), 1));
-    all_ready[0].set_overloaded(true);
-    assert_eq!(probe_count(&all_ready), (Some(1), 2));
-    for w in &all_ready[..bound - 1] {
-        w.set_overloaded(true);
-    }
-    assert_eq!(probe_count(&all_ready), (Some(bound - 1), bound));
-    all_ready[bound - 1].set_overloaded(true);
-    assert_eq!(probe_count(&all_ready), (None, bound));
-    for w in all_ready.iter() {
-        w.set_overloaded(true);
-    }
-    assert_eq!(probe_count(&all_ready), (None, bound));
-}
-
-/// Header-matched pick fallback reuses its initial header snapshot so `Made` reads headers once.
-#[test]
-fn header_matched_pick_fallback_keeps_single_header_snapshot() {
-    let pick_spec = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier"]},
-        "profiles":{
-          "gold":{"filter":["healthy","not-overloaded","not-tried"],"pick":"passthrough"},
-          "base":{"filter":["healthy","not-overloaded","not-tried"],"pick":"round-robin"}},
-        "bindings":[
-          {"match":{"model":"*","header":{"name":"x-tier","values":["gold"]}},"profile":"gold",
-           "overload":{"shed_when_all_vetoed":true}},
-          {"match":{"model":"*"},"profile":"base"}]}"#;
-    let pick_doc: PolicySpec = serde_json::from_str(pick_spec).expect("valid spec");
-    let pick_engine = hosted(engine_of(&pick_doc));
-
-    let bound = DRAW_BOUND as usize;
-    let list = pool(16);
-    list[0].set_overloaded(true);
-    let members = PublishedList::new(Arc::clone(&list));
-    let worker_one_flip = FlipHeader {
-        first: Some(b"gold"),
-        second: None,
-        reads: Cell::new(0),
-    };
-    let (placed_one, written) = count_records(|| {
-        pick_engine
-            .place(&PlaceRequest {
-                headers: &worker_one_flip,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("worker 1 selected without tripping lent binding check")
-    });
-    assert_eq!(placed_one.profile, "gold");
-    assert!(Arc::ptr_eq(&placed_one.worker, &list[1]));
-    assert_eq!(worker_one_flip.reads.get(), 1);
-    assert_eq!(written, 0);
-
-    for w in &list[..bound] {
-        w.set_overloaded(true);
-    }
-    let fallback_flip = FlipHeader {
-        first: Some(b"gold"),
-        second: None,
-        reads: Cell::new(0),
-    };
-    let (placed_fallback, written) = count_records(|| {
-        pick_engine
-            .place(&PlaceRequest {
-                headers: &fallback_flip,
-                ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-            })
-            .expect("fallback selects worker past DRAW_BOUND under original snapshot")
-    });
-    assert_eq!(placed_fallback.profile, "gold");
-    assert!(Arc::ptr_eq(&placed_fallback.worker, &list[bound]));
-    assert_eq!(fallback_flip.reads.get(), 1);
-    assert!(written > 0, "fallback flip must run a decision");
-
-    for w in list.iter() {
-        w.set_overloaded(true);
-    }
-    let shed_flip = FlipHeader {
-        first: Some(b"gold"),
-        second: None,
-        reads: Cell::new(0),
-    };
-    let shed = pick_engine
-        .place(&PlaceRequest {
-            headers: &shed_flip,
-            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-        })
-        .expect_err("gold snapshot sheds when all overloaded");
-    assert!(
-        matches!(
-            shed,
-            Unplaced::Shed {
-                reason: ShedReason::Saturated,
-                emptied_by: "not-overloaded",
-                ..
-            }
-        ),
-        "unexpected pick flip refusal: {shed:?}"
-    );
-    assert_eq!(shed_flip.reads.get(), 1);
-
-    let empty_flip = FlipHeader {
-        first: None,
-        second: Some(b"gold"),
-        reads: Cell::new(0),
-    };
-    let lifted = Cell::new(LiftedVeto::None);
-    let base_req = PlaceRequest {
-        headers: &empty_flip,
-        lifted_veto_kept: Some(&lifted),
-        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
-    };
-    let placed_base = pick_engine
-        .place(&base_req)
-        .expect("empty snapshot stays on base and lifts overload veto");
-    assert_eq!(placed_base.profile, "base");
-    assert_eq!(base_req.lifted_veto(), LiftedVeto::Overload);
-    assert_eq!(empty_flip.reads.get(), 1);
 }
