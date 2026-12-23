@@ -112,6 +112,21 @@ struct PeerState {
     mode: SiblingMode,
     gen: u64,
     sibling: Option<Arc<Shared>>,
+    /// Verified sibling ends still draining after GOAWAY for the current primary generation.
+    draining: Vec<Arc<End>>,
+}
+
+impl PeerState {
+    fn retain_draining(&mut self, old: Arc<End>) -> Option<Arc<End>> {
+        if old.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.draining.retain(|e| !e.closed.load(Ordering::Acquire));
+        let evicted =
+            (self.draining.len() >= MAX_DRAINING_SIBLINGS).then(|| self.draining.remove(0));
+        self.draining.push(old);
+        evicted
+    }
 }
 /// Response metadata header carrying a server's per-instance identifier for sibling affinity.
 pub const INSTANCE_ID_METADATA_KEY: &str = "smg-instance-id";
@@ -514,8 +529,6 @@ pub(crate) struct Shared {
     /// The connection the clones share: the latest dial's, `None` before
     /// the first.
     live: Mutex<Option<Connection>>,
-    /// Displaced sibling ends still draining after GOAWAY; aborted with `live` on invalidation.
-    draining: Mutex<Vec<Arc<End>>>,
     /// Held for the length of a dial; the guard carries the failure the last dial ended in (`None`
     /// after a connection), for callers queued behind it.
     dial: tokio::sync::Mutex<Option<DialFailure>>,
@@ -748,7 +761,7 @@ impl Channel {
                 s.is_same_live(&p.end) && prim_end.as_ref().is_some_and(|e| Arc::ptr_eq(e, &p.end));
             if ok {
                 let pid = id_p.clone().map_or(PeerId::Missing, PeerId::Known);
-                s.note_peer(peer, Some(pid), Some(gen));
+                s.note_peer(peer, pid, gen);
             }
             if s.take_moved(bit) {
                 return Err(tonic::Status::out_of_range("KV peer changed"));
@@ -788,34 +801,51 @@ impl Channel {
         let s = &self.shared;
         let sib_live = |x: &Shared| Shared::sib_live_conn(x, peer).is_some();
         let Some(id) = id_p else {
-            let abort = {
+            let (abort, evicted) = {
                 let mut g = s.peer();
                 let keep = g.mode == Verified && g.sibling.as_deref().is_some_and(sib_live);
-                (s.is_same_live(end) && g.gen == gen && !keep)
-                    .then(|| {
-                        g.mode = ModeShared;
-                        g.sibling.take()
-                    })
-                    .flatten()
+                if s.is_same_live(end) && g.gen == gen && !keep {
+                    let evicted = (g.mode == Verified)
+                        .then(|| g.sibling.as_deref().and_then(Shared::take_live))
+                        .flatten()
+                        .and_then(|old| g.retain_draining(old.end));
+                    g.mode = ModeShared;
+                    (g.sibling.take(), evicted)
+                } else {
+                    (None, None)
+                }
             };
+            if let Some(end) = evicted {
+                end.abort_driver();
+            }
             if let Some(dead) = abort {
                 dead.abort_stale_live();
             }
             return None;
         };
-        let cur = {
+        let (cur, evicted) = {
             let mut g = s.peer();
             if !s.is_same_live(end) || g.gen != gen || g.mode == ModeShared {
                 return None;
             }
+            let mut evicted = None;
             if g.mode == Verified {
                 if let Some(verified) = g.sibling.as_ref().filter(|x| sib_live(x)) {
                     return Some(Arc::clone(verified));
                 }
                 g.mode = Unverified;
+                if let Some(old) = g.sibling.as_deref().and_then(Shared::take_live) {
+                    evicted = g.retain_draining(old.end);
+                }
             }
-            Arc::clone(g.sibling.get_or_insert_with(|| s.new_sibling(gen)))
+            (
+                Arc::clone(g.sibling.get_or_insert_with(|| s.new_sibling(gen))),
+                evicted,
+            )
         };
+        if let Some(end) = evicted {
+            end.abort_driver();
+        }
         let mut sc = self.clone();
         sc.shared = Arc::clone(&cur);
         let (probed, sib_end) = sc.probe_id().await;
@@ -1061,23 +1091,19 @@ impl Shared {
     fn peer(&self) -> std::sync::MutexGuard<'_, PeerState> {
         self.peer_state.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn note_peer(
-        &self,
-        peer: Option<std::net::SocketAddr>,
-        id: Option<PeerId>,
-        expected_gen: Option<u64>,
-    ) -> Option<Arc<Shared>> {
+    fn note_peer(&self, peer: Option<std::net::SocketAddr>, id: PeerId, expected_gen: u64) {
         let mut g = self.peer();
-        Self::note_peer_locked(&mut g, peer, id, expected_gen)
+        let (sib, draining) = Self::note_peer_locked(&mut g, peer, Some(id), Some(expected_gen));
+        debug_assert!(sib.is_none() && draining.is_empty());
     }
     fn note_peer_locked(
         g: &mut PeerState,
         peer: Option<std::net::SocketAddr>,
         id: Option<PeerId>,
         expected_gen: Option<u64>,
-    ) -> Option<Arc<Shared>> {
+    ) -> (Option<Arc<Shared>>, Vec<Arc<End>>) {
         if expected_gen.is_some_and(|e| g.gen != e) {
-            return None;
+            return (None, Vec::new());
         }
         let moved = g.addr.is_some() && peer.is_some() && g.addr != peer;
         let diff = matches!(&id, Some(n) if g.id != PeerId::Unprobed && g.id != *n);
@@ -1088,18 +1114,18 @@ impl Shared {
         match (moved, id) {
             (_, Some(new)) => {
                 g.id = new;
-                None
+                (None, Vec::new())
             }
             (true, None) => {
                 g.id = PeerId::Unprobed;
                 g.mode = SiblingMode::Unverified;
                 g.gen += 1;
-                g.sibling.take()
+                (g.sibling.take(), mem::take(&mut g.draining))
             }
             (false, None) => {
                 g.mode = SiblingMode::Unverified;
                 g.gen += 1;
-                g.sibling.take()
+                (g.sibling.take(), mem::take(&mut g.draining))
             }
         }
     }
@@ -1123,26 +1149,17 @@ impl Shared {
         };
         ok.then(|| p.live_peer())?
     }
-    fn retain_draining(&self, old: Arc<End>) -> Option<Arc<End>> {
+    fn take_live(&self) -> Option<Connection> {
         debug_assert!(self.transport_hook.is_none(), "hooked channel draining");
-        if old.closed.load(Ordering::Acquire) {
-            return None;
-        }
-        let mut d = self.draining.lock().unwrap_or_else(PoisonError::into_inner);
-        d.retain(|e| !e.closed.load(Ordering::Acquire));
-        let evicted = (d.len() >= MAX_DRAINING_SIBLINGS).then(|| d.remove(0));
-        d.push(old);
-        evicted
+        self.live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
     fn abort_stale_live(&self) {
         debug_assert!(self.transport_hook.is_none(), "hooked channel aborted");
         let c = { self.live.lock().unwrap_or_else(|e| e.into_inner()).take() };
-        let draining =
-            mem::take(&mut *self.draining.lock().unwrap_or_else(PoisonError::into_inner));
         c.inspect(|c| c.end.abort_driver());
-        for end in draining {
-            end.abort_driver();
-        }
     }
 
     fn notify(&self, end: Option<&Arc<End>>, state: TransportState) {
@@ -1258,7 +1275,6 @@ impl Shared {
         let previous = if is_sib {
             let peer = connection.end.peer_addr.get().copied();
             let mut prev = None;
-            let mut evicted = None;
             let ok = peer.is_some()
                 && self
                     .primary
@@ -1276,38 +1292,35 @@ impl Shared {
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .replace(connection.clone());
-                            if let Some(old) = &prev {
-                                evicted = self.retain_draining(Arc::clone(&old.end));
-                            }
                         }
                         allow
                     });
-            if let Some(end) = evicted {
-                end.abort_driver();
-            }
             if !ok {
                 connection.end.abort_driver();
                 return Err("primary peer changed".into());
             }
             prev
         } else {
-            let (prev, old_sib) = {
+            let (prev, old_sib, old_draining) = {
                 let mut g = self.peer();
                 let prev = self
                     .live
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .replace(connection.clone());
-                let old_sib = Self::note_peer_locked(
+                let (old_sib, old_draining) = Self::note_peer_locked(
                     &mut g,
                     connection.end.peer_addr.get().copied(),
                     None,
                     None,
                 );
-                (prev, old_sib)
+                (prev, old_sib, old_draining)
             };
             if let Some(sib) = old_sib {
                 sib.abort_stale_live();
+            }
+            for end in old_draining {
+                end.abort_driver();
             }
             prev
         };
@@ -1315,7 +1328,7 @@ impl Shared {
         if connection.end.closed.load(Ordering::Acquire) {
             self.notify(Some(&connection.end), TransportState::Failed);
         }
-        if previous.is_some() {
+        if previous.is_some() || (is_sib && self.dials.load(Ordering::Acquire) > 0) {
             let role = if is_sib { "kv events" } else { "primary" };
             info!(
                 "re-dialled {} ({role}) after its connection ended",

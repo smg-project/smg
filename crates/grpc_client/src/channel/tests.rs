@@ -4659,6 +4659,241 @@ async fn draining_sibling_kv_stream_after_goaway_is_aborted_on_primary_switch() 
     accept_task.abort();
 }
 
+#[tokio::test]
+async fn verified_draining_sibling_survives_mismatched_replacement_until_primary_switch() {
+    use std::{sync::PoisonError, task::Waker};
+
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (primary1_drop_tx, primary1_drop_rx) = oneshot::channel::<()>();
+    let (stream1_frame2_tx, stream1_frame2_rx) = oneshot::channel::<()>();
+    let (stream1_hold_tx, stream1_hold_rx) = oneshot::channel::<()>();
+    let (conn3_closed_tx, conn3_closed_rx) = oneshot::channel::<()>();
+    let p1_drop = Arc::new(Mutex::new(Some(primary1_drop_rx)));
+    let s1_gates = Arc::new(Mutex::new(Some((stream1_frame2_rx, stream1_hold_rx))));
+    let c3_closed = Arc::new(Mutex::new(Some(conn3_closed_tx)));
+    let p1_drop_srv = Arc::clone(&p1_drop);
+    let s1_gates_srv = Arc::clone(&s1_gates);
+    let c3_closed_srv = Arc::clone(&c3_closed);
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test VIP server exercising verified sibling drain across mismatched replacement"
+    )]
+    let accept_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Ok((io, _)) = listener.accept().await {
+            idx += 1;
+            let conn_idx = idx;
+            let p1_rx = Arc::clone(&p1_drop_srv);
+            let s1_rx = Arc::clone(&s1_gates_srv);
+            let c3_tx = Arc::clone(&c3_closed_srv);
+            #[expect(clippy::disallowed_methods, reason = "test h2 connection")]
+            tokio::spawn(async move {
+                let Ok(mut h2) = h2::server::handshake(io).await else {
+                    return;
+                };
+                if conn_idx == 1 {
+                    let mut drop_rx = p1_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                        .expect("primary1 drop rx");
+                    loop {
+                        tokio::select! {
+                            _ = &mut drop_rx => break,
+                            next = h2.accept() => {
+                                let Some(Ok((_req, mut respond))) = next else { break; };
+                                let reply = http::Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/grpc")
+                                    .header(super::INSTANCE_ID_METADATA_KEY, "pod-a")
+                                    .header("grpc-status", "0")
+                                    .body(())
+                                    .expect("response");
+                                let _ = respond.send_response(reply, true);
+                            }
+                        }
+                    }
+                    return;
+                }
+                let id = if conn_idx == 2 { "pod-a" } else { "pod-b" };
+                while let Some(Ok((req, mut respond))) = h2.accept().await {
+                    if conn_idx == 2 && req.uri().path() == "/s/SubscribeKvEvents" {
+                        let reply = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .expect("stream1 headers");
+                        if let Ok(mut send) = respond.send_response(reply, false) {
+                            let _ = send.send_data(Bytes::from_static(b"pod-a-batch-1"), false);
+                            h2.graceful_shutdown();
+                            if let Some((frame2_rx, hold_rx)) =
+                                s1_rx.lock().unwrap_or_else(PoisonError::into_inner).take()
+                            {
+                                #[expect(
+                                    clippy::disallowed_methods,
+                                    reason = "draining pod-a KV stream held open across GOAWAY"
+                                )]
+                                tokio::spawn(async move {
+                                    if frame2_rx.await.is_ok() {
+                                        let _ = send
+                                            .send_data(Bytes::from_static(b"pod-a-batch-2"), false);
+                                    }
+                                    let _ = hold_rx.await;
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                    let reply = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .header(super::INSTANCE_ID_METADATA_KEY, id)
+                        .header("grpc-status", "0")
+                        .body(())
+                        .expect("response");
+                    let _ = respond.send_response(reply, true);
+                }
+                let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+                if conn_idx == 3 {
+                    if let Some(tx) = c3_tx.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                        let _ = tx.send(());
+                    }
+                }
+            });
+        }
+    });
+
+    let dial = EngineDial::default().with_transport_hook(Some(Arc::new(|_| {})));
+    let mut primary =
+        Channel::unconnected_with(&format!("grpc://{addr}"), DEFAULT_CONNECT_TIMEOUT, &dial)
+            .expect("channel");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary connects to pod-a");
+
+    // Subscription 1 verifies sibling conn 2 (pod-a) and opens an active KV stream.
+    let prep1 = primary
+        .prepare_sibling()
+        .await
+        .expect("prepare isolated sibling on pod-a");
+    assert!(prep1.is_isolated());
+    let (mut sib1_ch, _) = primary
+        .kv_channel(Some(true), Some(prep1))
+        .await
+        .expect("select verified sibling conn 2");
+    assert!(!Arc::ptr_eq(&sib1_ch.shared, &primary.shared));
+    let conn2_end = sib1_ch.shared.live().expect("conn 2 live").end;
+    let resp1 = call(
+        &mut sib1_ch,
+        request("/s/SubscribeKvEvents", tonic::body::Body::empty()),
+    )
+    .await
+    .expect("KV stream opens on conn 2");
+    let mut body1 = resp1.into_body();
+    let frame1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("frame 1 arrives")
+    .expect("frame 1 present")
+    .expect("frame 1 ok");
+    assert_eq!(
+        frame1.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-batch-1"))
+    );
+
+    // Wait for client h2 driver to observe conn 2's graceful GOAWAY.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let dead = sib1_ch.shared.live().is_some_and(|mut c| {
+                let mut cx = Context::from_waker(Waker::noop());
+                matches!(c.requests.poll_ready(&mut cx), Poll::Ready(Err(_)))
+            });
+            if dead {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("client observed GOAWAY on conn 2");
+
+    // Replacement probe dials pod-b (mismatch) while primary stays on pod-a; only conn 3 aborts.
+    let (fallback_ch, _) = primary
+        .kv_channel(Some(false), None)
+        .await
+        .expect("mismatched replacement falls back to primary");
+    assert!(Arc::ptr_eq(&fallback_ch.shared, &primary.shared));
+    {
+        let g = primary.shared.peer();
+        assert!(g.mode == super::SiblingMode::Shared);
+        assert!(g.sibling.is_none());
+    }
+    tokio::time::timeout(Duration::from_secs(5), conn3_closed_rx)
+        .await
+        .expect("rejected pod-b replacement conn 3 must abort promptly")
+        .expect("conn 3 closed signal");
+
+    // Pod-a's already-verified draining stream must survive and receive its next frame.
+    let _ = stream1_frame2_tx.send(());
+    let frame2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("frame 2 must arrive while primary stays on pod-a")
+    .expect("frame 2 present")
+    .expect("verified draining KV stream must survive mismatched replacement probe");
+    assert_eq!(
+        frame2.data_ref(),
+        Some(&Bytes::from_static(b"pod-a-batch-2"))
+    );
+    assert!(!conn2_end.closed.load(Ordering::Acquire));
+
+    // A subsequent primary switch to pod-b must still abort pod-a's draining stream.
+    let primary1_end = primary.shared.live().expect("primary conn 1 live").end;
+    let _ = primary1_drop_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !primary1_end.closed.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("primary conn 1 closed");
+    call(&mut primary, request("/s/Ping", tonic::body::Body::empty()))
+        .await
+        .expect("primary redials to pod-b");
+
+    let aborted1 = tokio::time::timeout(
+        Duration::from_secs(2),
+        poll_fn(|cx| Pin::new(&mut body1).poll_frame(cx)),
+    )
+    .await
+    .expect("verified draining KV stream must abort when primary switches");
+    assert!(
+        matches!(aborted1, Some(Err(_))),
+        "verified draining KV stream must terminate with error on primary switch, got {aborted1:?}"
+    );
+    assert!(
+        conn2_end.closed.load(Ordering::Acquire),
+        "verified draining sibling end must be closed after primary switch"
+    );
+
+    let err = primary
+        .prepare_sibling()
+        .await
+        .expect_err("re-preparing on pod-b must report publisher change");
+    assert_eq!(err.code(), tonic::Code::OutOfRange);
+
+    drop(stream1_hold_tx);
+    accept_task.abort();
+}
+
 struct StalledWriteIo {
     dropped: Arc<AtomicBool>,
 }
