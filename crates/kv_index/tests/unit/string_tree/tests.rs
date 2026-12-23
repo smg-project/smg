@@ -5791,5 +5791,358 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
     }
 }
 
+struct SetFlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct ClearEvictHookOnDrop;
+
+impl Drop for ClearEvictHookOnDrop {
+    fn drop(&mut self) {
+        BEFORE_EVICT_PARENT_READ_HOOK.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[test]
+fn split_prefix_credit_before_parent_exposure_prevents_phantom_chars() {
+    let tree = Tree::new();
+    let t1: TenantId = Arc::from("t1");
+    tree.insert_text("abcdef", "t1");
+    tree.insert_text("old", "t2");
+    tree.insert_text("keep", "t2");
+    tree.insert_text("abcdef", "t2");
+    tree.insert_text("old", "t3");
+    tree.insert_text("keep", "t3");
+
+    let stripped_first = Arc::new(AtomicBool::new(false));
+    let allow_parent_read = Arc::new(AtomicBool::new(false));
+    let stripped_second = Arc::new(AtomicBool::new(false));
+    let evictor_done = Arc::new(AtomicBool::new(false));
+
+    thread::scope(|scope| {
+        let _allow_guard = SetFlagOnDrop(Arc::clone(&allow_parent_read));
+        let _second_guard = SetFlagOnDrop(Arc::clone(&stripped_second));
+        let evictor = {
+            let stripped_first = Arc::clone(&stripped_first);
+            let allow_parent_read = Arc::clone(&allow_parent_read);
+            let stripped_second = Arc::clone(&stripped_second);
+            let evictor_done = Arc::clone(&evictor_done);
+            let tree = &tree;
+            scope.spawn(move || {
+                let _done_guard = SetFlagOnDrop(evictor_done);
+                let _clear_hook = ClearEvictHookOnDrop;
+                let mut calls = 0usize;
+                BEFORE_EVICT_PARENT_READ_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        calls += 1;
+                        if calls == 1 {
+                            stripped_first.store(true, Ordering::Release);
+                            let _ = wait_until(|| allow_parent_read.load(Ordering::Acquire));
+                        } else if calls == 2 {
+                            stripped_second.store(true, Ordering::Release);
+                        }
+                    }));
+                });
+                tree.evict_tenant_by_size(4200);
+            })
+        };
+
+        assert!(
+            wait_until(|| stripped_first.load(Ordering::Acquire)),
+            "evictor never stripped t1 from matched_node"
+        );
+
+        let inserter = {
+            let allow_parent_read = Arc::clone(&allow_parent_read);
+            let stripped_second = Arc::clone(&stripped_second);
+            let evictor_done = Arc::clone(&evictor_done);
+            let tree = &tree;
+            scope.spawn(move || {
+                AFTER_SPLIT_ATTACH_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        allow_parent_read.store(true, Ordering::Release);
+                        let _ = wait_until(|| {
+                            stripped_second.load(Ordering::Acquire)
+                                || evictor_done.load(Ordering::Acquire)
+                        });
+                    }));
+                });
+                tree.insert_text("abcxyz", "t1");
+            })
+        };
+
+        inserter.join().expect("inserter panicked");
+        evictor.join().expect("evictor panicked");
+    });
+
+    assert_tenant_counts_match(&tree);
+    tree.remove_tenant_all(&t1);
+    assert_eq!(
+        tree.tenant_char_size(&t1),
+        0,
+        "t1 retained phantom char counts after remove_tenant_all"
+    );
+    assert_eq!(reachable_chars(&tree, "t1"), 0);
+    assert_tenant_counts_match(&tree);
+}
+
+#[test]
+fn merge_remote_tenants_credits_before_attach_preventing_phantom_chars() {
+    let remote = Tree::from_snapshot(&TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![("t1".to_string(), 0)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "ab".to_string(),
+                tenants: vec![("t1".to_string(), 0)],
+                child_count: 0,
+            },
+        ],
+    });
+    let local = Tree::from_snapshot(&TreeSnapshot {
+        nodes: vec![
+            SnapshotNode {
+                edge: String::new(),
+                tenants: vec![
+                    ("t1".to_string(), 1),
+                    ("t2".to_string(), 10),
+                    ("t3".to_string(), 20),
+                ],
+                child_count: 3,
+            },
+            SnapshotNode {
+                edge: "ab".to_string(),
+                tenants: vec![("t2".to_string(), 14)],
+                child_count: 1,
+            },
+            SnapshotNode {
+                edge: "cd".to_string(),
+                tenants: vec![("t1".to_string(), 1), ("t2".to_string(), 13)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "old".to_string(),
+                tenants: vec![("t2".to_string(), 11), ("t3".to_string(), 21)],
+                child_count: 0,
+            },
+            SnapshotNode {
+                edge: "keep".to_string(),
+                tenants: vec![("t2".to_string(), 12), ("t3".to_string(), 22)],
+                child_count: 0,
+            },
+        ],
+    });
+    let t1: TenantId = Arc::from("t1");
+
+    let stripped_first = Arc::new(AtomicBool::new(false));
+    let allow_parent_read = Arc::new(AtomicBool::new(false));
+    let stripped_second = Arc::new(AtomicBool::new(false));
+    let evictor_done = Arc::new(AtomicBool::new(false));
+
+    thread::scope(|scope| {
+        let _allow_guard = SetFlagOnDrop(Arc::clone(&allow_parent_read));
+        let _second_guard = SetFlagOnDrop(Arc::clone(&stripped_second));
+        let evictor = {
+            let stripped_first = Arc::clone(&stripped_first);
+            let allow_parent_read = Arc::clone(&allow_parent_read);
+            let stripped_second = Arc::clone(&stripped_second);
+            let evictor_done = Arc::clone(&evictor_done);
+            let local = &local;
+            scope.spawn(move || {
+                let _done_guard = SetFlagOnDrop(evictor_done);
+                let _clear_hook = ClearEvictHookOnDrop;
+                let mut calls = 0usize;
+                BEFORE_EVICT_PARENT_READ_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        calls += 1;
+                        if calls == 1 {
+                            stripped_first.store(true, Ordering::Release);
+                            let _ = wait_until(|| allow_parent_read.load(Ordering::Acquire));
+                        } else if calls == 2 {
+                            stripped_second.store(true, Ordering::Release);
+                        }
+                    }));
+                });
+                local.evict_tenant_by_size(5000);
+            })
+        };
+
+        assert!(
+            wait_until(|| stripped_first.load(Ordering::Acquire)),
+            "evictor never stripped t1 from child"
+        );
+
+        let merger = {
+            let allow_parent_read = Arc::clone(&allow_parent_read);
+            let stripped_second = Arc::clone(&stripped_second);
+            let evictor_done = Arc::clone(&evictor_done);
+            let local = &local;
+            let remote = &remote;
+            scope.spawn(move || {
+                AFTER_MERGE_ATTACH_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        allow_parent_read.store(true, Ordering::Release);
+                        let _ = wait_until(|| {
+                            stripped_second.load(Ordering::Acquire)
+                                || evictor_done.load(Ordering::Acquire)
+                        });
+                    }));
+                });
+                local.merge_tree(remote);
+            })
+        };
+
+        merger.join().expect("merger panicked");
+        evictor.join().expect("evictor panicked");
+    });
+
+    assert_tenant_counts_match(&local);
+    local.remove_tenant_all(&t1);
+    assert_eq!(
+        local.tenant_char_size(&t1),
+        0,
+        "t1 retained phantom char counts after remove_tenant_all"
+    );
+    assert_eq!(reachable_chars(&local, "t1"), 0);
+    assert_tenant_counts_match(&local);
+}
+
+#[test]
+fn insert_and_match_insert_leaf_touch_does_not_reattach_evicted_tenant() {
+    let t1: TenantId = Arc::from("t1");
+
+    for use_match_and_insert in [false, true] {
+        let tree = Arc::new(Tree::new());
+        tree.insert_text("hello", "t1");
+        tree.insert_text("hello", "t2");
+
+        let tree_for_hook = Arc::clone(&tree);
+        let t1_for_hook = Arc::clone(&t1);
+        BEFORE_LEAF_TOUCH_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                tree_for_hook.remove_tenant_all(&t1_for_hook);
+            }));
+        });
+
+        if use_match_and_insert {
+            tree.match_and_insert("hello", "t1");
+        } else {
+            tree.insert_text("hello", "t1");
+        }
+
+        assert_eq!(
+            reachable_chars(&tree, "t1"),
+            0,
+            "use_match_and_insert={use_match_and_insert}: evicted tenant must not be reattached without credit"
+        );
+        assert_eq!(tree.tenant_char_size(&t1), 0);
+        assert_tenant_counts_match(&tree);
+    }
+}
+
+#[test]
+fn concurrent_insert_merge_evict_and_purge_match_reachable_chars() {
+    let tree = Tree::new();
+    let remote = Tree::new();
+    let tenants: Vec<String> = (0..10).map(|i| format!("str-stress-t{i}")).collect();
+    for (idx, name) in tenants.iter().enumerate() {
+        remote.insert_text(&format!("shared_{}_a", idx % 4), name);
+        remote.insert_text(&format!("shared_{}_ab", idx % 4), name);
+    }
+
+    let start = Barrier::new(6);
+    let done = AtomicBool::new(false);
+
+    thread::scope(|scope| {
+        let mut writers = Vec::new();
+        for worker in 0..3usize {
+            let tenants = &tenants;
+            let tree = &tree;
+            let start = &start;
+            writers.push(scope.spawn(move || {
+                start.wait();
+                for seq in 0..200usize {
+                    let name = &tenants[(worker * 3 + seq) % tenants.len()];
+                    let prefix = format!("shared_{}_", seq % 4);
+                    let text = if seq.is_multiple_of(2) {
+                        format!("{prefix}a")
+                    } else {
+                        format!("{prefix}a_{worker}_{}", seq % 11)
+                    };
+                    if seq.is_multiple_of(3) {
+                        tree.match_and_insert(&text, name);
+                    } else {
+                        tree.insert_text(&text, name);
+                    }
+                }
+            }));
+        }
+
+        writers.push(scope.spawn(|| {
+            start.wait();
+            for _ in 0..32 {
+                tree.merge_tree(&remote);
+                thread::yield_now();
+            }
+        }));
+
+        let size_evictor = scope.spawn(|| {
+            start.wait();
+            let mut round = 0usize;
+            while !done.load(Ordering::Acquire) {
+                let budget = if round.is_multiple_of(5) {
+                    0
+                } else {
+                    8 * NODE_WEIGHT
+                };
+                tree.evict_tenant_by_size(budget);
+                round += 1;
+                thread::yield_now();
+            }
+        });
+
+        let purger = scope.spawn(|| {
+            start.wait();
+            let mut idx = 0usize;
+            while !done.load(Ordering::Acquire) {
+                let victim: TenantId = Arc::from(tenants[idx % tenants.len()].as_str());
+                if idx.is_multiple_of(2) {
+                    tree.remove_tenant_all(&victim);
+                } else {
+                    tree.evict_by_tenant(&victim, NODE_WEIGHT);
+                }
+                idx += 1;
+                thread::yield_now();
+            }
+        });
+
+        for handle in writers {
+            handle.join().expect("writer panicked");
+        }
+        done.store(true, Ordering::Release);
+        size_evictor.join().expect("size_evictor panicked");
+        purger.join().expect("purger panicked");
+    });
+
+    assert_tenant_counts_match(&tree);
+    for name in &tenants {
+        let tid: TenantId = Arc::from(name.as_str());
+        tree.remove_tenant_all(&tid);
+        assert_eq!(tree.tenant_char_size(&tid), 0);
+        assert_eq!(reachable_chars(&tree, name), 0);
+    }
+    assert_eq!(tree.total_char_size(), 0);
+    assert_tenant_counts_match(&tree);
+}
+
 #[path = "internal_invariants.rs"]
 mod internal_invariants;

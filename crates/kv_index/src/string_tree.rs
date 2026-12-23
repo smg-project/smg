@@ -136,6 +136,9 @@ fn take_chars(s: &str, n: usize) -> String {
 type TestHook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
+type RepeatingTestHook = Box<dyn FnMut()>;
+
+#[cfg(test)]
 thread_local! {
     static SPLIT_WALK_CHARS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PATH_LOOKUP_RETRY_OVERRIDE: std::cell::Cell<Option<usize>> =
@@ -143,6 +146,14 @@ thread_local! {
     static MERGE_AFTER_CLONE_HOOK: std::cell::RefCell<Option<TestHook>> =
         const { std::cell::RefCell::new(None) };
     static BEFORE_LOOKUP_TOUCH_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_LEAF_TOUCH_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_SPLIT_ATTACH_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_MERGE_ATTACH_HOOK: std::cell::RefCell<Option<TestHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_EVICT_PARENT_READ_HOOK: std::cell::RefCell<Option<RepeatingTestHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -803,6 +814,11 @@ impl Tree {
                         for entry in &new_node.tenant_last_access_time {
                             self.add_tenant_chars(entry.key(), NODE_WEIGHT);
                         }
+                        // Attach and credit while `new_node` is still unreachable via
+                        // `matched_node.parent` or `entry`.
+                        if new_node.attach_tenant_if_absent(&tenant_id, 0) {
+                            self.add_tenant_chars(&tenant_id, matched_text_count + NODE_WEIGHT);
+                        }
                         // Populate the split node's child link before exposing it via
                         // `matched_node.parent`, so upward readers never see a half-linked split.
                         new_node
@@ -815,11 +831,11 @@ impl Tree {
                         *matched_node_text_write = contracted_text;
                         drop(matched_node_text_write);
 
-                        // Attach before publication: the node is unreachable, so the return is
-                        // authoritative and the prefix is credited exactly once even against a
-                        // concurrent same-tenant replay.
-                        if new_node.attach_tenant_if_absent(&tenant_id, 0) {
-                            self.add_tenant_chars(&tenant_id, matched_text_count + NODE_WEIGHT);
+                        #[cfg(test)]
+                        if let Some(hook) =
+                            AFTER_SPLIT_ATTACH_HOOK.with(|cell| cell.borrow_mut().take())
+                        {
+                            hook();
                         }
 
                         entry.insert(Arc::clone(&new_node));
@@ -861,9 +877,16 @@ impl Tree {
 
         // Loop exited normally (remaining empty) - prev is the leaf node
         // Update its timestamp for LRU ordering
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_LEAF_TOUCH_HOOK.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
         let epoch = get_epoch();
-        prev.tenant_last_access_time
-            .insert(TenantKey::clone(&tenant_id), epoch);
+        let Some(mut entry) = prev.tenant_last_access_time.get_mut(&tenant_id) else {
+            return;
+        };
+        *entry = epoch;
+        drop(entry);
         self.record(&prev, naming);
     }
 
@@ -1107,14 +1130,20 @@ impl Tree {
                 path_hash.map_or(Naming::None, Naming::Newest),
             );
         } else if remaining.is_empty() {
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_LEAF_TOUCH_HOOK.with(|cell| cell.borrow_mut().take()) {
+                hook();
+            }
             let epoch = get_epoch();
             let leaf = match current {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.tenant_last_access_time
-                .insert(TenantKey::clone(&tenant_id), epoch);
-            self.record_hash(leaf, path_hash);
+            if let Some(mut entry) = leaf.tenant_last_access_time.get_mut(&tenant_id) {
+                *entry = epoch;
+                drop(entry);
+                self.record_hash(leaf, path_hash);
+            }
         } else {
             let resume = current.map(|i| {
                 let parent = if i == 0 { &self.root } else { &path[i - 1] };
@@ -1311,6 +1340,14 @@ impl Tree {
 
             let node_len = self.remove_tenant_from_node(&node, &tenant);
             self.sub_tenant_chars(&tenant, node_len);
+
+            #[cfg(test)]
+            if let Some(mut hook) =
+                BEFORE_EVICT_PARENT_READ_HOOK.with(|cell| cell.borrow_mut().take())
+            {
+                hook();
+                BEFORE_EVICT_PARENT_READ_HOOK.with(|cell| *cell.borrow_mut() = Some(hook));
+            }
 
             let parent_opt = node.parent.read().as_ref().and_then(Weak::upgrade);
 
@@ -2635,21 +2672,51 @@ impl Tree {
         remote_tenants: &TenantHashMap<u64>,
         edge_chars: impl Fn() -> usize,
     ) {
+        let weight = self.weight_of(node);
         for (tenant_id, &remote_epoch) in remote_tenants {
-            let is_new = !node.tenant_last_access_time.contains_key(tenant_id);
-
-            let should_update = node
-                .tenant_last_access_time
-                .get(tenant_id)
-                .map(|local_epoch| remote_epoch > *local_epoch)
-                .unwrap_or(true);
-
-            if should_update {
+            if let Some(mut local_epoch) = node.tenant_last_access_time.get_mut(tenant_id) {
+                if remote_epoch > *local_epoch {
+                    *local_epoch = remote_epoch;
+                }
+                continue;
+            }
+            let size = edge_chars() + weight;
+            if size == 0 {
                 node.tenant_last_access_time
-                    .insert(TenantKey::clone(tenant_id), remote_epoch);
-
-                if is_new {
-                    self.add_tenant_chars(tenant_id, edge_chars() + self.weight_of(node));
+                    .entry(TenantKey::clone(tenant_id))
+                    .and_modify(|local_epoch| {
+                        if remote_epoch > *local_epoch {
+                            *local_epoch = remote_epoch;
+                        }
+                    })
+                    .or_insert(remote_epoch);
+                continue;
+            }
+            self.add_tenant_chars(tenant_id, size);
+            let newly_attached = match node
+                .tenant_last_access_time
+                .entry(TenantKey::clone(tenant_id))
+            {
+                Entry::Occupied(mut entry) => {
+                    if remote_epoch > *entry.get() {
+                        *entry.get_mut() = remote_epoch;
+                    }
+                    false
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(remote_epoch);
+                    true
+                }
+            };
+            if newly_attached {
+                #[cfg(test)]
+                if let Some(hook) = AFTER_MERGE_ATTACH_HOOK.with(|cell| cell.borrow_mut().take()) {
+                    hook();
+                }
+            } else {
+                self.sub_tenant_chars(tenant_id, size);
+                if !self.root.tenant_last_access_time.contains_key(tenant_id) {
+                    self.drop_count_at_zero(tenant_id);
                 }
             }
         }
