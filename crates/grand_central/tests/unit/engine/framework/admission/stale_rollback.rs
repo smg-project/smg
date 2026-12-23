@@ -20,6 +20,7 @@ use crate::{
     engine::framework::admission::{
         over_bit,
         put_out::{Carried, PutOut},
+        sizing::NO_SLOT,
     },
     stages::cost_terms::CostTerm,
 };
@@ -687,6 +688,146 @@ fn stale_rollback_retired_booking_does_not_rejudge_recycled_slot_replacement() {
     assert_eq!(rep_since.load.over.load(SeqCst) & over_bit(0, 0), 0);
     assert!(!room.needs_unobservable_recheck());
     assert!(!room.unbooking_closed());
+}
+
+#[test]
+fn stale_rollback_reactivated_member_gets_fresh_slot_after_slot_reuse() {
+    let mut admitted = Admitted::new(1);
+    let rule = load_limit(&[(CostTerm::InFlight, 1.0)], 1.0, None);
+    admitted.admit("reactivate", (i32::MIN, -1), vec![rule], COUNT_ONLY, [0]);
+    let room = admitted.load_limits(0, MODEL).expect("reactivate");
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+
+    let w0 = ready_worker(&url_of("react", 0), MODEL);
+    let w0_id = worker_id(&*w0);
+    let orig_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&w0)]);
+    let pub1 = Arc::new(());
+    admitted.staffed_published(
+        &room,
+        0,
+        (&orig_list, Some(&pub1), &[w0_id], None, 0),
+        None,
+        &clock,
+        t0,
+    );
+    let orig_since = admitted.member_of(&room, 0, (w0_id, 0)).expect("orig w0");
+    let old_slot = orig_since.stale_slot.load(SeqCst);
+    assert_ne!(old_slot, NO_SLOT);
+    assert!(admitted.record(
+        Key::Seed(50),
+        &room,
+        Part::default(),
+        FIRST,
+        &target_of(w0_id)
+    ));
+    assert_eq!(room.pools[0].free[0].load(SeqCst), 0);
+
+    // Park the booked member so its stale slot returns to the free list.
+    drop(pub1);
+    let _ = admitted.swept(&clock, t0 + Duration::from_secs(1));
+    assert_eq!(orig_since.memberships((w0_id, 0)), 0);
+    assert_eq!(orig_since.stale_slot.load(SeqCst), NO_SLOT);
+
+    // Reuse the freed slot for an unrelated replacement worker.
+    let rep = ready_worker(&url_of("react-rep", 0), MODEL);
+    let rep_id = worker_id(&*rep);
+    let rep_list: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&rep)]);
+    let pub_rep = Arc::new(());
+    admitted.staffed_published(
+        &room,
+        0,
+        (&rep_list, Some(&pub_rep), &[rep_id], None, 0),
+        None,
+        &clock,
+        t0 + Duration::from_secs(2),
+    );
+    let rep_since = admitted
+        .member_of(&room, 0, (rep_id, 0))
+        .expect("replacement");
+    assert_eq!(rep_since.stale_slot.load(SeqCst), old_slot);
+    assert_eq!(room.pools[0].free[0].load(SeqCst), 1);
+
+    // Rejoin the original list so Held::join reactivates the parked Since with a fresh slot.
+    let pub2 = Arc::new(());
+    admitted.staffed_published(
+        &room,
+        0,
+        (&orig_list, Some(&pub2), &[w0_id], None, 0),
+        None,
+        &clock,
+        t0 + Duration::from_secs(3),
+    );
+    let rejoined = admitted
+        .member_of(&room, 0, (w0_id, 0))
+        .expect("rejoined w0");
+    assert!(
+        Arc::ptr_eq(&rejoined, &orig_since),
+        "rejoining the original list must reactivate the parked Since"
+    );
+    assert_ne!(rejoined.stale_slot.load(SeqCst), old_slot);
+    assert_eq!(
+        admitted
+            .verdicts(&room, Some(-100))
+            .overloaded(Role::Single, (w0_id, 0)),
+        Some(true)
+    );
+    assert_eq!(room.pools[0].free[0].load(SeqCst), 1);
+
+    admitted.rollback_unbook(Key::Seed(50), FIRST);
+
+    let w0_reads = Arc::new(AtomicUsize::new(0));
+    let rep_reads = Arc::new(AtomicUsize::new(0));
+    let w0_reads_cb = Arc::clone(&w0_reads);
+    let rep_reads_cb = Arc::clone(&rep_reads);
+    let w0_url = url_of("react", 0);
+    let rep_url = url_of("react-rep", 0);
+    let _hook = on_worker_load(move |w| {
+        let url = w.url();
+        if url == w0_url {
+            w0_reads_cb.fetch_add(1, SeqCst);
+        } else if url == rep_url {
+            rep_reads_cb.fetch_add(1, SeqCst);
+            panic_any("spurious load read on replacement holding old slot");
+        }
+    });
+
+    let (reopened, more) = admitted.recheck_stale_bounded(&room, true);
+    assert!(
+        reopened,
+        "one bounded recheck must restore capacity for the reactivated member"
+    );
+    assert!(
+        !more,
+        "one bounded recheck must finish the single stale reactivated member"
+    );
+    assert_ne!(rejoined.stale_slot.load(SeqCst), NO_SLOT);
+    assert!(
+        w0_reads.load(SeqCst) >= 1,
+        "reactivated rolled-back worker must be rejudged"
+    );
+    assert_eq!(
+        rep_reads.load(SeqCst),
+        0,
+        "replacement holding the recycled slot must not be read"
+    );
+    assert!(!rep_since.load.load_panicked.load(SeqCst));
+    assert_eq!(
+        admitted
+            .verdicts(&room, Some(-100))
+            .overloaded(Role::Single, (w0_id, 0)),
+        Some(false)
+    );
+    assert_eq!(
+        admitted
+            .verdicts(&room, Some(-100))
+            .overloaded(Role::Single, (rep_id, 0)),
+        Some(false)
+    );
+    assert_eq!(room.pools[0].free[0].load(SeqCst), 2);
+    assert!(!room.needs_unobservable_recheck());
+    assert!(!room.unbooking_closed());
+    drop((pub_rep, pub2));
 }
 
 #[test]
