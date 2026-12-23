@@ -7697,6 +7697,7 @@ async fn tonic_encode_body_flushes_one_load_bearing_relay_batch_per_frame() {
         ],
     )
     .await;
+    tokio::time::pause();
     mixed
         .relay
         .set_load_source(Arc::clone(&mixed_loads) as Arc<dyn LoadSource>);
@@ -8009,7 +8010,6 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         reads: [AtomicU64::new(0), AtomicU64::new(0)],
     });
     let (_tx2, rx2) = broadcast::channel(16);
-    tokio::time::advance(Duration::from_millis(30)).await;
     let t_now = tokio::time::Instant::now();
     let (source2, source_installed2) = load_slot(Some(Arc::clone(&loads2) as Arc<dyn LoadSource>));
     let mut refresh_sub = Subscriber {
@@ -8043,11 +8043,23 @@ async fn tonic_encode_body_flushes_unstamped_batches_before_due_load_only_record
         has_unstamped_buffered: false,
     };
     refresh_sub.clocks[0].sent(&common::EngineLoad::default(), None, t_now);
-    refresh_sub.clocks[0].schedule_trailing_refresh(t_now - Duration::from_millis(25));
-    let refresh_stream: BoxStream<common::KvEventBatch> =
-        Box::pin(stream::unfold(refresh_sub, |mut sub| async move {
+    let suppressed = refresh_sub
+        .next()
+        .await
+        .expect("suppressed batch")
+        .expect("suppressed ok");
+    assert_eq!(
+        (suppressed.dp_rank, suppressed.sequence_number),
+        (Some(0), 2)
+    );
+    assert!(suppressed.load.is_none());
+    assert!(refresh_sub.has_unstamped_buffered);
+    tokio::time::advance(Duration::from_millis(20)).await;
+    let refresh_stream: BoxStream<common::KvEventBatch> = Box::pin(
+        stream::iter([Ok(suppressed)]).chain(stream::unfold(refresh_sub, |mut sub| async move {
             sub.next().await.map(|item| (item, sub))
-        }));
+        })),
+    );
     let mut refresh_body: Pin<Box<EncodeBody<BatchEncoder, BoxStream<common::KvEventBatch>>>> =
         Box::pin(EncodeBody::new_server(
             BatchEncoder,
