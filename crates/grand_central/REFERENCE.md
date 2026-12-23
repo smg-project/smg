@@ -432,13 +432,12 @@ Each refusal that prints "is not in this build" has an item here.
   The routing settings refuse that pair, and the refusal names three ways out: `manual` on both sides, `consistent_hashing` in the manual side's place, or the override off.
   A document meets the same lack at the validator, which prints "a picker that places by the sessions rule on a side the rule's `sides` leaves out" at the path of that side's profile, the binding's own or its canary's.
 
-- A gateway that asks a standalone controller for an encode request with an item that names its worker.
+- A pair or an encode request held to one runtime and transport where no one number names its held workers at the controller.
+  The gateway itself decides such a request.
   Its regular HTTP router asks for a single request, typed or streamed through, for a multipart transcription and for a realtime session's set-up.
   Its HTTP pair router asks for a pair, and for the pair's decode again behind its prefill.
   Its gRPC routes ask for a single request's first attempt and retry.
-  They ask for a pair's first attempt and its retry, and the gRPC encode stage for those of any other encode request.
-  A pair or an encode request held to one runtime and transport is asked under the one number the controller reads its held workers by.
-  The gateway itself decides such a request where no one number names them.
+  They ask for a pair's first attempt and its retry, and the gRPC encode stage for those of an encode request.
   Its gRPC pair route asks for a pair's decode again behind its prefill too, and its gRPC encode stage for an encode request's, by a call that states no hold.
 
 - These things of a followed worker's dial, on an SMG gateway under a controller.
