@@ -9,7 +9,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SentOf {
+pub(crate) enum SentOf {
     None(bool),
     Credit(usize, bool),
 }
@@ -79,7 +79,7 @@ impl EngineBuilder {
             }
         });
         self.sent_of
-            .push(read.map_or(SentOf::None(sizes), |at| SentOf::Credit(at, sizes)));
+            .push(read.map_or(SentOf::None(sizes), |a| SentOf::Credit(a, sizes)));
         self.profiles.push(p);
     }
 }
@@ -112,16 +112,18 @@ impl Engine {
                 });
             }
             if !forwarded.is_empty() {
-                let has = |id: usize| forwarded.contains(&id);
+                let has = |id| forwarded.contains(&id);
                 for (p, named) in engine.profiles.iter().zip(&mut engine.named_by) {
-                    named.sizes_sends |= p.filters.iter().any(|f| f.sizes_leases_when(&has));
+                    for f in &p.filters {
+                        f.plugins_of(&mut |id, s| named.sizes_sends |= s && has(id));
+                    }
                 }
             }
         }
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();
-        engine.leave_unasked_by(build.sent_of.iter().map(|sent| sent.credit().is_some()));
+        engine.leave_unasked(&build.sent_of);
         #[cfg(feature = "in-process")]
         {
             engine.sent_of = build.sent_of;

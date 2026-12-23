@@ -1363,7 +1363,7 @@ fn wasm_disjoint_wrapper_does_not_size_prefill_sends() {
             self.0.lasting_part()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
@@ -1472,7 +1472,7 @@ fn wasm_wrapped_quiet_scorer_with_fallback_sizes_prefill_sends() {
             self.0.lasting_part()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(&self.0, EventSet::ALL);
         }
     }
@@ -1595,7 +1595,7 @@ fn wasm_reload_rebuilds_profile_when_dispatched_wrapper_replaced_by_bare_scorer(
             self.0.lasting_part()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
@@ -1810,15 +1810,61 @@ fn wasm_deep_fallback_chain_sizes_prefill_sends() {
 #[cfg(feature = "in-process")]
 #[test]
 fn wasm_reload_rebuilds_profile_when_membership_only_fallback_replaces_plugin() {
-    use std::sync::atomic::AtomicBool;
+    use std::{sync::atomic::AtomicBool, time::Instant};
 
     use smg_grand_central::{
         document::{AppliedSpec, Needs, PolicySpec},
-        engine::{Candidate, InProcess, Scorer, TieBand},
+        engine::{
+            Candidate, InProcess, LendsLists, LentList, ListCell, PairAdmission, PairLists,
+            PartnerClasses, Phase, Request, RequestMaker, Scorer, TieBand, WorkerLists,
+        },
         plugins::wasm::{WasmFilter, WasmScorer},
         stages::StageRegistry,
-        tracking::Membership,
+        store::GatewayId,
+        tracking::{DecisionGuard, Membership},
     };
+    use smg_worker::{identity::basic::Worker, test_support::ready_worker};
+
+    #[derive(Debug)]
+    struct Open;
+
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    struct Asks<'a> {
+        request: Request<'a>,
+        prefill: LentList<'a>,
+        decode: LentList<'a>,
+        classes: &'a PartnerClasses,
+    }
+
+    impl RequestMaker for Asks<'_> {
+        fn model(&self) -> &str {
+            "m"
+        }
+
+        fn make<'w>(&'w self, _: &'w AppliedSpec) -> Request<'w> {
+            self.request
+        }
+    }
+
+    impl LendsLists for Asks<'_> {
+        fn workers(&self) -> WorkerLists<'_> {
+            WorkerLists::Pair(PairLists::of(
+                self.prefill,
+                self.decode,
+                self.classes,
+                &Open,
+            ))
+        }
+    }
 
     #[derive(Debug)]
     struct MembershipOnlyWrapper(WasmScorer);
@@ -1832,7 +1878,7 @@ fn wasm_reload_rebuilds_profile_when_membership_only_fallback_replaces_plugin() 
             EventSet::NONE
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(&self.0, EventSet::of([EventKind::Membership]));
         }
     }
@@ -1927,12 +1973,41 @@ fn wasm_reload_rebuilds_profile_when_membership_only_fallback_replaces_plugin() 
         .expect("valid policy spec")
     };
 
+    let prefills: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|at| ready_worker(&format!("http://prefill-{at}:8000"), "m"))
+        .collect();
+    let decodes: Arc<[Arc<dyn Worker>]> = (0..2)
+        .map(|at| ready_worker(&format!("http://decode-{at}:8000"), "m"))
+        .collect();
+    let classes = PartnerClasses::number(2, [&[0, 1][..], &[0, 1][..]]);
+    let prefill_cell = ListCell::default();
+    let decode_cell = ListCell::default();
+    let mut req_facts = facts(1);
+    req_facts.phase = Phase::Prefill;
+    let asks = Asks {
+        request: Request::of(b"request", req_facts),
+        prefill: LentList::of(&prefills, &prefill_cell),
+        decode: LentList::of(&decodes, &decode_cell),
+        classes: &classes,
+    };
+
     let gen1 = AppliedSpec::validate_in(&doc_of(1), &stages, &[]).expect("gen 1 validates");
     let host = InProcess::new(gen1);
     assert!(
         !host.spec().engine().sizes_prefill_sends(),
         "Membership-only wrapper must not enable prefill prompt sizing"
     );
+    let b_ans_before = plugin_b.stats().answered;
+    let c_ans_before = plugin_c.stats().answered;
+    let held1 = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now())
+        .expect("gen 1 pair decision");
+    drop(held1);
+    let gen1_calls = plugin_b.stats().answered - b_ans_before;
+    assert!(
+        gen1_calls > 0,
+        "gen 1 prefill filter must answer via plugin B"
+    );
+    assert_eq!(plugin_c.stats().answered, c_ans_before);
     host.spec()
         .engine()
         .on_membership(&Membership::Added(WorkerId(1)));
@@ -1962,5 +2037,20 @@ fn wasm_reload_rebuilds_profile_when_membership_only_fallback_replaces_plugin() 
         plugin_c.stats().observed,
         1,
         "gen 2 must deliver membership changes to replacement plugin C"
+    );
+    let b_before_gen2 = plugin_b.stats().answered;
+    let c_before_gen2 = plugin_c.stats().answered;
+    let held2 = DecisionGuard::decide_under(&host, GatewayId::LOCAL, &asks, Instant::now())
+        .expect("gen 2 pair decision");
+    drop(held2);
+    assert_eq!(
+        plugin_b.stats().answered,
+        b_before_gen2,
+        "gen 2 prefill filter must not stay bound to replaced plugin B"
+    );
+    assert_eq!(
+        plugin_c.stats().answered,
+        c_before_gen2 + gen1_calls,
+        "gen 2 prefill filter must answer through replacement plugin C"
     );
 }

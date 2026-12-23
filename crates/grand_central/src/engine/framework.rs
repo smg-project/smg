@@ -12,7 +12,6 @@ use std::{
 
 use rustc_hash::FxHashMap;
 
-#[cfg(feature = "in-process")]
 use self::builder::SentOf;
 #[cfg(feature = "in-process")]
 use super::{
@@ -149,9 +148,7 @@ pub trait Filter: Any + Send + Sync + Debug {
     }
 
     #[doc(hidden)]
-    fn sizes_leases_when(&self, _forwarded: &dyn Fn(usize) -> bool) -> bool {
-        self.sizes_leases()
-    }
+    fn plugins_of(&self, _visit: &mut dyn FnMut(usize, bool)) {}
 
     /// The per-decision scope this stage reads, if it holds one.
     fn scope(&self) -> Option<&dyn DecisionScope> {
@@ -827,8 +824,12 @@ impl Profile {
     }
 
     pub(super) fn plugins_of(&self, all: bool, f: &mut dyn FnMut(usize, usize, EventSet, bool)) {
+        let n = self.filters.len();
+        for (i, flt) in self.filters.iter().enumerate().filter(|_| all) {
+            flt.plugins_of(&mut |id, _| f(i, id, EventSet::NONE, false));
+        }
         for (i, w) in self.scorers.iter().enumerate() {
-            plugins_of(&*w.scorer, all, &mut |id, h, s| f(i, id, h, s));
+            plugins_of(&*w.scorer, all, &mut |id, h, s| f(n + i, id, h, s));
         }
         plugins_of(&*self.picker, all, &mut |id, h, s| f(usize::MAX, id, h, s));
     }
@@ -4389,12 +4390,7 @@ impl Engine {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn leave_unasked(&mut self, sent_of: &[Option<usize>]) {
-        self.leave_unasked_by(sent_of.iter().map(Option::is_some));
-    }
-
-    fn leave_unasked_by(&mut self, asked: impl Iterator<Item = bool>) {
+    pub(crate) fn leave_unasked(&mut self, sent_of: &[SentOf]) {
         let only_scores = |stage: &WeightedScorer| {
             let scorer = &stage.scorer;
             scorer.name() == ONLY_SCORES
@@ -4404,10 +4400,10 @@ impl Engine {
                 && scorer.scope().is_none()
                 && !scorer.owns()
         };
-        let profiles = self.profiles.iter().zip(asked);
-        for (unasked, (profile, asked)) in self.unasked.iter_mut().zip(profiles) {
+        let profiles = self.profiles.iter().zip(sent_of);
+        for (unasked, (profile, sent)) in self.unasked.iter_mut().zip(profiles) {
             *unasked = PICKS_BY_NO_SCORE.contains(&profile.picker.name())
-                && !asked
+                && sent.credit().is_none()
                 && profile.scorers.iter().all(only_scores);
         }
     }
@@ -8287,22 +8283,21 @@ impl Engine {
     pub fn sizes_prefill_sends(&self) -> bool {
         let sizes = |i: u16| matches!(self.named_by.get(usize::from(i)), Some(b) if b.sizes_sends);
         for (at, e) in (0_u32..).zip(&self.bindings) {
-            if !e.binding.covers(Phase::Prefill) {
-                continue;
-            }
-            if sizes(e.binding.profile)
-                || shadow_index(&e.binding, Phase::Prefill).is_some_and(sizes)
-                || e.canary.as_ref().is_some_and(|c| sizes(c.profile))
-                || (e.override_allowed && self.named_by.iter().any(|b| b.sizes_sends))
-            {
-                return true;
-            }
-            #[cfg(feature = "in-process")]
-            if matches!(&self.admitted, Some(a) if a.sizes_prefill_sends_at(at)) {
-                return true;
-            }
-            if e.binding.model == "*" && !self.asks_at(at) {
-                break;
+            if e.binding.covers(Phase::Prefill) {
+                if sizes(e.binding.profile)
+                    || shadow_index(&e.binding, Phase::Prefill).is_some_and(sizes)
+                    || e.canary.as_ref().is_some_and(|c| sizes(c.profile))
+                    || (e.override_allowed && self.named_by.iter().any(|b| b.sizes_sends))
+                {
+                    return true;
+                }
+                #[cfg(feature = "in-process")]
+                if matches!(&self.admitted, Some(a) if a.sizes_prefill_sends_at(at)) {
+                    return true;
+                }
+                if e.binding.model == "*" && !self.asks_at(at) {
+                    break;
+                }
             }
         }
         false

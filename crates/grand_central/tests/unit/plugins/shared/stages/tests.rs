@@ -2854,7 +2854,7 @@ fn wrapped_quiet_stage_with_fallback_sizes_prefill_sends() {
             self.inner.lasting_part()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             if self.direct {
                 visit(&self.inner, EventSet::ALL);
             } else {
@@ -2902,7 +2902,7 @@ fn wrapped_quiet_stage_with_fallback_sizes_prefill_sends() {
             self.inner.lasting_part()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             if self.direct {
                 visit(&self.inner, EventSet::ALL);
             } else {
@@ -3136,7 +3136,7 @@ fn reload_rebuilds_profile_when_wrapper_stops_filtering_forwarded_events() {
             self.0.lasting_part()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
@@ -3184,7 +3184,7 @@ fn reload_rebuilds_profile_when_wrapper_stops_filtering_forwarded_events() {
             self.0.lasting_part()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(
                 &self.0,
                 EventSet::of([EventKind::Issued, EventKind::Dispatched]),
@@ -3378,7 +3378,7 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
             EventSet::LEASE
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(self, EventSet::ALL);
         }
     }
@@ -3408,7 +3408,7 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
             EventSet::LEASE
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             if let Some(target) = self.0.get() {
                 visit(target.as_ref(), EventSet::ALL);
             }
@@ -3522,7 +3522,7 @@ fn deep_plugin_fallback_chain_sizes_prefill_sends_and_guards_host_cycles() {
             self.0.hears()
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(self.0.as_ref(), EventSet::ALL);
         }
     }
@@ -3653,7 +3653,7 @@ fn reload_rebuilds_profile_when_membership_or_signal_fallback_changes() {
             EventSet::NONE
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(&self.inner, EventSet::of([self.event]));
         }
     }
@@ -3701,7 +3701,7 @@ fn reload_rebuilds_profile_when_membership_or_signal_fallback_changes() {
             EventSet::NONE
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(&self.inner, EventSet::of([self.event]));
         }
     }
@@ -3903,7 +3903,7 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             EventSet::of([EventKind::Issued])
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             let n = self.visits.fetch_add(1, Ordering::Relaxed) + 1;
             assert!(
                 n <= 64,
@@ -3945,7 +3945,7 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             EventSet::of([EventKind::Issued])
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             let n = self.visits.fetch_add(1, Ordering::Relaxed) + 1;
             assert!(
                 n <= 64,
@@ -4113,7 +4113,7 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
             EventSet::of([EventKind::Issued, EventKind::Dispatched])
         }
 
-        fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
             visit(&self.0, EventSet::of([EventKind::Dispatched]));
             visit(&self.0, EventSet::of([EventKind::Issued]));
         }
@@ -4181,5 +4181,359 @@ fn branching_host_cycle_and_diamond_validate_in_linear_visits() {
     assert!(
         engine.sizes_prefill_sends(),
         "earlier Dispatched visit must not suppress later Issued visit on same node"
+    );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn reload_rebuilds_profile_when_filter_or_quiet_plugin_binding_changes() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::{
+        document::AppliedSpec,
+        engine::{
+            framework::{Filter, Scratch},
+            view::Constraints,
+        },
+    };
+
+    #[derive(Debug)]
+    struct TrackedPlugin {
+        name: &'static str,
+        calls: AtomicUsize,
+    }
+
+    impl DecisionScope for TrackedPlugin {
+        fn open(&self, _: &RequestFacts<'_>, _: &[Candidate], _: &PoolFacts<'_>) {}
+        fn close(&self) {}
+    }
+
+    impl BoundPlugin for TrackedPlugin {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn failure(&self) -> Failure {
+            Failure::Open
+        }
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+        fn observes(&self) -> EventSet {
+            EventSet::NONE
+        }
+        fn plugin_id(&self) -> usize {
+            std::ptr::from_ref(self).cast::<()>() as usize
+        }
+        fn take_observer(&self) -> bool {
+            false
+        }
+        fn bound_to(&self, _: Stage) {}
+        fn retain(&self, _: &RequestFacts<'_>, _: &mut Vec<u32>) -> Result<(), Fallback> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn keep(&self, _: &RequestFacts<'_>, _: u32) -> Result<bool, Fallback> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[u32],
+            out: &mut [f32],
+        ) -> Result<TieBand, Fallback> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            out.fill(1.0);
+            Ok(TieBand::NORMALIZED)
+        }
+        fn pick(&self, _: &RequestFacts<'_>, kept: &[u32], _: &[f32]) -> Result<u32, Fallback> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(kept[0])
+        }
+        fn observe_issued(&self, _: &Lease, _: &Decision) {}
+        fn observe_dispatched(&self, _: &Lease, _: &Target, _: Side, _: u32) {}
+        fn observe_completed(&self, _: &Lease, _: &Outcome) {}
+        fn observe_released(&self, _: &Lease, _: ReleaseReason) {}
+        fn observe_membership(&self, _: &Membership<'_>) {}
+        fn observe_signal(&self, _: &Signal<'_>) {}
+    }
+
+    let candidates = [Candidate {
+        id: WorkerId(1),
+        position: 0,
+        health: Health {
+            healthy: true,
+            ..Health::default()
+        },
+        ..Candidate::default()
+    }];
+    let facts = RequestFacts {
+        model: "m",
+        ..RequestFacts::default()
+    };
+    let pool = PoolFacts::default();
+    let cx = Constraints::default();
+    let run_once = |engine: &Engine| {
+        let mut scratch = Scratch::default();
+        assert!(matches!(
+            engine.decide(&facts, &pool, &candidates, &cx, &mut scratch),
+            Decision::Pick(_)
+        ));
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Filter,
+        FilterFallback,
+        QuietScorer,
+        QuietPicker,
+    }
+
+    for kind in [
+        Kind::Filter,
+        Kind::FilterFallback,
+        Kind::QuietScorer,
+        Kind::QuietPicker,
+    ] {
+        let outer = Arc::new(Told {
+            name: Some("shared"),
+            ..Told::default()
+        });
+        let plugin_b = Arc::new(TrackedPlugin {
+            name: "shared",
+            calls: AtomicUsize::new(0),
+        });
+        let plugin_c = Arc::new(TrackedPlugin {
+            name: "shared",
+            calls: AtomicUsize::new(0),
+        });
+        let use_c = Arc::new(AtomicBool::new(false));
+        let mut catalog = StageRegistry::builtin();
+        match kind {
+            Kind::Filter => {
+                catalog
+                    .filter_with("shared", {
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            Ok(Box::new(PluginFilter::new(p, None)))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            Kind::FilterFallback => {
+                catalog
+                    .filter_with("shared", {
+                        let outer = Arc::clone(&outer);
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            let fb: Box<dyn Filter> = Box::new(PluginFilter::new(p, None));
+                            Ok(Box::new(PluginFilter::new(Arc::clone(&outer), Some(fb))))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            Kind::QuietScorer => {
+                catalog
+                    .scorer_with("shared", {
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            Ok(Box::new(PluginScorer::new(p, None)))
+                        }
+                    })
+                    .expect("a free name");
+            }
+            Kind::QuietPicker => {
+                catalog
+                    .picker_with("shared", {
+                        let b = Arc::clone(&plugin_b);
+                        let c = Arc::clone(&plugin_c);
+                        let use_c = Arc::clone(&use_c);
+                        move |_| {
+                            let p = if use_c.load(Ordering::Relaxed) {
+                                Arc::clone(&c)
+                            } else {
+                                Arc::clone(&b)
+                            };
+                            Ok(Box::new(PluginPicker::new(p, None)))
+                        }
+                    })
+                    .expect("a free name");
+            }
+        }
+        let profile = match kind {
+            Kind::Filter | Kind::FilterFallback => {
+                r#"{"filter":["healthy","shared"],"pick":"round-robin"}"#
+            }
+            Kind::QuietScorer => r#"{"filter":["healthy"],"score":["shared"],"pick":"best"}"#,
+            Kind::QuietPicker => r#"{"filter":["healthy"],"pick":"shared"}"#,
+        };
+        let doc_of = |generation: u64| -> PolicySpec {
+            serde_json::from_str(&format!(
+                r#"{{"apiVersion":"smg.policy/v1","generation":{generation},
+                    "profiles":{{"p":{profile}}},
+                    "bindings":[{{"match":{{"model":"*"}},"profile":"p"}}]}}"#
+            ))
+            .expect("valid policy spec")
+        };
+
+        let gen1 = AppliedSpec::validate_in(&doc_of(1), &catalog, &[]).expect("gen 1");
+        run_once(gen1.engine());
+        assert_eq!(
+            plugin_b.calls.load(Ordering::Relaxed),
+            1,
+            "{kind:?} gen 1 B"
+        );
+        assert_eq!(
+            plugin_c.calls.load(Ordering::Relaxed),
+            0,
+            "{kind:?} gen 1 C"
+        );
+
+        use_c.store(true, Ordering::Relaxed);
+        let mut gen2 = AppliedSpec::validate_in(&doc_of(2), &catalog, &[]).expect("gen 2");
+        gen2.keep_from(&gen1);
+        run_once(gen2.engine());
+        assert_eq!(
+            plugin_b.calls.load(Ordering::Relaxed),
+            1,
+            "{kind:?}: gen 2 must not keep replaced plugin B"
+        );
+        assert_eq!(
+            plugin_c.calls.load(Ordering::Relaxed),
+            1,
+            "{kind:?}: gen 2 must switch to replacement plugin C"
+        );
+
+        let mut gen3 = AppliedSpec::validate_in(&doc_of(3), &catalog, &[]).expect("gen 3");
+        gen3.keep_from(&gen2);
+        run_once(gen3.engine());
+        assert_eq!(
+            plugin_c.calls.load(Ordering::Relaxed),
+            2,
+            "{kind:?} gen 3 C"
+        );
+    }
+}
+
+#[test]
+fn owned_relays_of_same_type_discover_all_targets() {
+    #[derive(Debug)]
+    struct OwnedRelay(PluginScorer<Told>);
+
+    impl Lifecycle for OwnedRelay {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.0.on_decision_issued(lease, decision);
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.0, EventSet::ALL);
+        }
+    }
+
+    #[derive(Debug)]
+    struct MultiRelayHost {
+        first: OwnedRelay,
+        second: OwnedRelay,
+    }
+
+    impl Lifecycle for MultiRelayHost {
+        fn on_decision_issued(&self, lease: &Lease, decision: &Decision) {
+            self.first.on_decision_issued(lease, decision);
+            self.second.on_decision_issued(lease, decision);
+        }
+
+        fn hears(&self) -> EventSet {
+            EventSet::of([EventKind::Issued])
+        }
+
+        fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
+            visit(&self.first, EventSet::of([EventKind::Issued]));
+            visit(&self.second, EventSet::of([EventKind::Issued]));
+        }
+    }
+
+    impl Scorer for MultiRelayHost {
+        fn name(&self) -> &'static str {
+            "multi-relay-host"
+        }
+
+        fn score(
+            &self,
+            _facts: &RequestFacts<'_>,
+            _candidates: &[Candidate],
+            _kept: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+    }
+
+    let sized = Needs {
+        prompt_size: true,
+        ..Needs::default()
+    };
+    let issued = EventSet::of([EventKind::Issued]);
+    let plugin_a = Told::listing_with(issued, Needs::default());
+    let plugin_b = Told::listing_with(issued, sized);
+    let mut catalog = StageRegistry::builtin();
+    catalog
+        .filter_with("told", {
+            let b = Arc::clone(&plugin_b);
+            move |_| Ok(Box::new(PluginFilter::new(Arc::clone(&b), None)))
+        })
+        .expect("a free name");
+    catalog
+        .scorer_with("multi-relay-host", {
+            let a = Arc::clone(&plugin_a);
+            let b = Arc::clone(&plugin_b);
+            move |_| {
+                Ok(Box::new(MultiRelayHost {
+                    first: OwnedRelay(PluginScorer::new(Arc::clone(&a), None)),
+                    second: OwnedRelay(PluginScorer::new(Arc::clone(&b), None)),
+                }))
+            }
+        })
+        .expect("a free name");
+    let json = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},
+        "profiles":{
+            "a_prefill":{"filter":["healthy","told"],"pick":"round-robin"},
+            "z_decode":{"filter":["healthy"],"score":["multi-relay-host"],"pick":"best"},
+            "plain":{"filter":["healthy"],"pick":"round-robin"}
+        },
+        "bindings":[
+            {"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"a_prefill","decode":"z_decode"}},
+            {"match":{"model":"*"},"profile":"plain"}
+        ]}"#;
+    let doc: PolicySpec = serde_json::from_str(json).expect("valid policy spec");
+    let engine = doc.validate_in(&catalog, &[]).expect("spec validates");
+    engine.on_decision_issued(&Lease::default(), &Decision::Pick(Pick::default()));
+    assert_eq!(plugin_a.told()[Told::at(EventKind::Issued)], 1);
+    assert_eq!(plugin_b.told()[Told::at(EventKind::Issued)], 1);
+    assert!(
+        engine.sizes_prefill_sends(),
+        "second owned relay target B receives Issued and must size prefill sends"
     );
 }

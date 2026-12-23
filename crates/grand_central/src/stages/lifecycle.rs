@@ -72,7 +72,13 @@ pub trait Lifecycle: Send + Sync {
     /// events passed through. The default visits the lasting part with [`EventSet::ALL`]: a host
     /// wrapping a plugin's scorer or picker must visit that stage here with its forwarded events,
     /// or the engine misses fallback sizing and narrower forwarding on reload.
-    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+    ///
+    /// ```compile_fail,E0597
+    /// use smg_grand_central::{stages::Lifecycle, tracking::EventSet};
+    /// struct R<'a>(&'a dyn Lifecycle); impl Lifecycle for R<'_> {}
+    /// struct H; impl Lifecycle for H { fn forwards_to<'a>(&'a self, v: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) { let r = R(self); v(&r, EventSet::ALL); } }
+    /// ```
+    fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
         if let Some(part) = self.lasting_part() {
             visit(part, EventSet::ALL);
         }
@@ -82,9 +88,7 @@ pub trait Lifecycle: Send + Sync {
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk<'_>) {
         let fresh = walk.take(self, mask);
         if !fresh.is_empty() {
-            self.forwards_to(&mut |part, events| {
-                part.plugins_of(fresh.intersection(events), walk);
-            });
+            self.forwards_to(&mut |part, events| part.plugins_of(fresh.intersection(events), walk));
         }
     }
 }
@@ -93,7 +97,7 @@ pub trait Lifecycle: Send + Sync {
 pub struct PluginWalk<'a>(
     FxHashMap<(usize, &'static str), EventSet>,
     #[cfg_attr(not(any(feature = "wasm", feature = "controller")), expect(dead_code))]
-    pub(crate)  &'a mut dyn FnMut(usize, EventSet, bool),
+    pub(crate)  (&'a mut dyn FnMut(usize, EventSet, bool), bool),
 );
 
 impl PluginWalk<'_> {
@@ -110,7 +114,7 @@ pub(crate) fn plugins_of(s: &dyn Lifecycle, all: bool, f: &mut dyn FnMut(usize, 
     let extra = [EventSet::NONE, EventSet::ALL.without(EventSet::LEASE)][usize::from(all)];
     let mask = s.hears().intersection(EventSet::LEASE).union(extra);
     if !mask.is_empty() {
-        s.plugins_of(mask, &mut PluginWalk(FxHashMap::default(), f));
+        s.plugins_of(mask, &mut PluginWalk(FxHashMap::default(), (f, all)));
     }
 }
 
@@ -161,7 +165,7 @@ impl<T: Lifecycle + ?Sized> Lifecycle for Box<T> {
         (**self).lasting_part()
     }
 
-    fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+    fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
         (**self).forwards_to(visit);
     }
 

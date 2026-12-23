@@ -228,10 +228,12 @@ impl<B: BoundPlugin> Lifecycle for Forwards<B> {
     }
 
     fn plugins_of(&self, mask: EventSet, walk: &mut PluginWalk<'_>) {
-        let heard = walk.take(self, mask.intersection(self.observes));
-        if !heard.is_empty() {
+        let fresh = walk.take(self, mask);
+        let heard = fresh.intersection(self.observes);
+        let (f, all) = &mut walk.1;
+        if !heard.is_empty() || (*all && !fresh.is_empty()) {
             let sized = heard.intersects(self.bound.sized_lease_events());
-            (walk.1)(self.bound.plugin_id(), heard, sized);
+            f(self.bound.plugin_id(), heard, sized);
         }
     }
 }
@@ -300,9 +302,11 @@ impl<B: BoundPlugin> Filter for PluginFilter<B> {
         self.fallback.as_deref().is_some_and(Filter::sizes_leases)
     }
 
-    fn sizes_leases_when(&self, has: &dyn Fn(usize) -> bool) -> bool {
-        (self.bound.sizes_leases() && has(self.bound.plugin_id()))
-            || matches!(&self.fallback, Some(f) if f.sizes_leases_when(has))
+    fn plugins_of(&self, visit: &mut dyn FnMut(usize, bool)) {
+        visit(self.bound.plugin_id(), self.bound.sizes_leases());
+        if let Some(f) = &self.fallback {
+            f.plugins_of(visit);
+        }
     }
 
     fn retain(
@@ -588,7 +592,7 @@ macro_rules! forward_lifecycle {
                 (!self.forwards.observes.is_empty()).then_some(part)
             }
 
-            fn forwards_to(&self, visit: &mut dyn FnMut(&dyn Lifecycle, EventSet)) {
+            fn forwards_to<'a>(&'a self, visit: &mut dyn FnMut(&'a dyn Lifecycle, EventSet)) {
                 visit(&self.forwards, EventSet::ALL);
                 if let Some(fallback) = &self.fallback {
                     visit(fallback, EventSet::ALL);
