@@ -5174,13 +5174,31 @@ fn quiet_pick_publish_request_room_load_panic_does_not_leak_shared_owes() {
     });
     let _ = room.admitted.unbook_quiet(Key::Seed(1), FIRST);
 
+    let member = room
+        .admitted
+        .member_of(&room.load_limits, 0, (room.ids[0], 0))
+        .expect("member");
     let (put, leaked_owes) = saw
         .lock()
         .unwrap()
         .expect("quiet pick ran inside publish_request_room panic window");
     assert!(
-        put.woke,
-        "quiet pick clearing send-count mark on load panic must return Reopened.woke"
+        member.load.load_panicked.load(SeqCst),
+        "publish_request_room load panic must latch load_panicked"
+    );
+    assert_eq!(
+        member.load.over.load(SeqCst) & super::over_bit(0, 0),
+        0,
+        "stabilize must clear the stale send-count mark"
+    );
+    assert_ne!(
+        member.load.over.load(SeqCst) & super::over_bit(1, 0),
+        0,
+        "stabilize must close the finite candidate.in_flight rule on load panic"
+    );
+    assert!(
+        !put.woke,
+        "enforced pool must not spuriously wake when load panic closes the finite request rule"
     );
     assert!(
         !leaked_owes,

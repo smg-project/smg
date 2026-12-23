@@ -1093,10 +1093,6 @@ async fn unticketed_sent_in_flight_booking_end_excludes_unverified_unobservable_
         }
     });
 
-    let g_w0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
-        Arc::new(parking_lot::Mutex::new(None));
-    let g_w0_cross = Arc::clone(&g_w0);
-    let w0_cross = Arc::clone(&w0);
     let ended = Rc::new(Cell::new(false));
     let mark_ended = Rc::clone(&ended);
     let t2_cell = late_mark_with(
@@ -1115,7 +1111,6 @@ async fn unticketed_sent_in_flight_booking_end_excludes_unverified_unobservable_
                     tokens_cached: 0,
                 },
             );
-            *g_w0_cross.lock() = Some(Placed::from(w0_cross).guard(None));
             mark_ended.set(true);
         },
         move || queue_on_step(engine, FIRST),
@@ -1130,7 +1125,6 @@ async fn unticketed_sent_in_flight_booking_end_excludes_unverified_unobservable_
     let w0_zero = Arc::clone(&w0_reads);
     let w1_zero = Arc::clone(&w1_reads);
     let locked_zero = Arc::clone(&saw_file_locked);
-    let g_w0_wake = Arc::clone(&g_w0);
     let g_w1_wake = Arc::clone(&g_w1);
     let w1_wake = Arc::clone(&w1);
     at_the_wake_one(move || {
@@ -1146,7 +1140,6 @@ async fn unticketed_sent_in_flight_booking_end_excludes_unverified_unobservable_
         let mut guards = g_w1_wake.lock();
         guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
         guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
-        drop(g_w0_wake.lock().take());
     });
 
     let second = place_on(&w0).expect("unticketed second on w0 fits");
@@ -1787,10 +1780,6 @@ async fn unticketed_sent_in_flight_booking_end_preserves_deferred_seek_until_ful
         }
     });
 
-    let g_w0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
-        Arc::new(parking_lot::Mutex::new(None));
-    let g_w0_cross = Arc::clone(&g_w0);
-    let w0_cross = Arc::clone(&w0);
     let ended = Rc::new(Cell::new(false));
     let mark_ended = Rc::clone(&ended);
     let high_cell = late_mark_with(
@@ -1809,7 +1798,6 @@ async fn unticketed_sent_in_flight_booking_end_preserves_deferred_seek_until_ful
                     tokens_cached: 0,
                 },
             );
-            *g_w0_cross.lock() = Some(Placed::from(w0_cross).guard(None));
             mark_ended.set(true);
         },
         move || {
@@ -1853,7 +1841,6 @@ async fn unticketed_sent_in_flight_booking_end_preserves_deferred_seek_until_ful
     let scans_hook = Arc::clone(&full_scans);
     let w1_zero = Arc::clone(&w1_reads);
     let locked_zero = Arc::clone(&saw_file_locked);
-    let g_w0_wake = Arc::clone(&g_w0);
     let g_w1_wake = Arc::clone(&g_w1);
     let w1_wake = Arc::clone(&w1);
     at_the_wake_one(move || {
@@ -1866,7 +1853,6 @@ async fn unticketed_sent_in_flight_booking_end_preserves_deferred_seek_until_ful
             scans_inner.fetch_add(1, Ordering::SeqCst);
         });
         *g_w1_wake.lock() = Some(Placed::from(w1_wake).guard(None));
-        drop(g_w0_wake.lock().take());
     });
 
     let second = place_on(&w0, -100).expect("unticketed second on w0 fits");
@@ -3105,10 +3091,6 @@ async fn partial_reconciliation_retains_verified_bound_across_torn_unobservable_
         assert_eq!(t1_turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
         drop(fill_w0);
 
-        let g_w0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
-            Arc::new(parking_lot::Mutex::new(None));
-        let g_w0_cross = Arc::clone(&g_w0);
-        let w0_cross = Arc::clone(&w0);
         let ended = Rc::new(Cell::new(false));
         let mark_ended = Rc::clone(&ended);
         let t2_cell = late_mark_with(
@@ -3127,7 +3109,6 @@ async fn partial_reconciliation_retains_verified_bound_across_torn_unobservable_
                         tokens_cached: 0,
                     },
                 );
-                *g_w0_cross.lock() = Some(Placed::from(w0_cross).guard(None));
                 mark_ended.set(true);
             },
             move || queue_on_step(engine, FIRST),
@@ -3135,14 +3116,12 @@ async fn partial_reconciliation_retains_verified_bound_across_torn_unobservable_
 
         let g_w1: Arc<parking_lot::Mutex<Vec<WorkerLoadGuard>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let g_w0_wake = Arc::clone(&g_w0);
         let g_w1_wake = Arc::clone(&g_w1);
         let w1_wake = Arc::clone(&w1);
         at_the_wake_one(move || {
             let mut guards = g_w1_wake.lock();
             guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
             guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
-            drop(g_w0_wake.lock().take());
         });
 
         let second = place_on(&w0).expect("unticketed second on w0");
@@ -3255,10 +3234,6 @@ async fn wake_one_raw_retry_retains_verified_bound_across_torn_unobservable_scan
         assert_eq!(t1_turn.as_mut().poll(&mut noop_cx), Poll::Ready(Turn::Now));
         drop(fill_w0);
 
-        let g_w0: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
-            Arc::new(parking_lot::Mutex::new(None));
-        let g_w0_cross = Arc::clone(&g_w0);
-        let w0_cross = Arc::clone(&w0);
         let ended = Rc::new(Cell::new(false));
         let mark_ended = Rc::clone(&ended);
         let t2_cell = late_mark_with(
@@ -3277,7 +3252,6 @@ async fn wake_one_raw_retry_retains_verified_bound_across_torn_unobservable_scan
                         tokens_cached: 0,
                     },
                 );
-                *g_w0_cross.lock() = Some(Placed::from(w0_cross).guard(None));
                 mark_ended.set(true);
             },
             move || queue_on_step(engine, FIRST),
@@ -3288,7 +3262,6 @@ async fn wake_one_raw_retry_retains_verified_bound_across_torn_unobservable_scan
         let g_w0_torn: Arc<parking_lot::Mutex<Option<WorkerLoadGuard>>> =
             Arc::new(parking_lot::Mutex::new(None));
         let flipped = Arc::new(AtomicBool::new(false));
-        let g_w0_wake = Arc::clone(&g_w0);
         let g_w1_wake = Arc::clone(&g_w1);
         let g_w0_torn_wake = Arc::clone(&g_w0_torn);
         let flipped_wake = Arc::clone(&flipped);
@@ -3299,7 +3272,6 @@ async fn wake_one_raw_retry_retains_verified_bound_across_torn_unobservable_scan
             guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
             guards.push(Placed::from(Arc::clone(&w1_wake)).guard(None));
             drop(guards);
-            drop(g_w0_wake.lock().take());
 
             let doc = engine.in_force();
             let admitted = Arc::clone(doc.spec.engine().admitted().expect("admitted"));
