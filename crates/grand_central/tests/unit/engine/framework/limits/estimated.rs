@@ -571,7 +571,7 @@ fn an_early_end_charges_output_and_moves_unconfirmed_cached_estimate_to_uncached
         tokens_cached: 30,
     };
     true_up(&limits, true, word, counts, true, || MINUTE);
-    assert_eq!(spent(&limits[0]), [2.0, 122.0, 12.0, 80.0, 30.0, 110.0]);
+    assert_eq!(spent(&limits[0]), [2.0, 132.0, 12.0, 120.0, 0.0, 120.0]);
     assert_eq!(limits[0].read().told, Some([20, 30, 12]));
 
     let _first = estimated(&limits, 60, 40, MINUTE);
@@ -582,7 +582,38 @@ fn an_early_end_charges_output_and_moves_unconfirmed_cached_estimate_to_uncached
         tokens_cached: 0,
     };
     true_up(&limits, true, taking, counts, true, || MINUTE);
-    assert_eq!(spent(&limits[0]), [3.0, 182.0, 20.0, 100.0, 70.0, 170.0]);
+    assert_eq!(spent(&limits[0]), [3.0, 200.0, 20.0, 180.0, 40.0, 180.0]);
+}
+
+#[test]
+fn a_failed_attempt_reporting_cached_tokens_preserves_uncached_reservation_for_retry() {
+    let limits = [by_kind(
+        (None, Some(1_000)),
+        [Some(300), Some(1_000), Some(500)],
+    )];
+    let passed = judge_marking(&limits, NOBODY, 60, MINUTE, |_| ()).expect("room");
+    let first = Charged::first(&limits, 0, passed, NOBODY, 60);
+    assert_eq!(spent(&limits[0]), [1.0, 60.0, 0.0, 60.0, 0.0, 60.0]);
+    let failed = EndCounts {
+        tokens_in: 60,
+        tokens_out: 2,
+        tokens_cached: 50,
+    };
+    true_up(&limits, true, first, failed, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 62.0, 2.0, 60.0, 0.0, 60.0]);
+
+    let retry = Charged::again(&limits, 0, NOBODY, 60, false);
+    ended(&limits, retry, (60, 0, 5), MINUTE);
+    assert_eq!(spent(&limits[0]), [1.0, 67.0, 7.0, 60.0, 0.0, 60.0]);
+
+    let second = estimated(&limits, 60, 40, MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 127.0, 7.0, 80.0, 40.0, 120.0]);
+    true_up(&limits, true, second, failed, true, || MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 129.0, 9.0, 120.0, 0.0, 120.0]);
+
+    let retry2 = Charged::again(&limits, 0, NOBODY, 60, false);
+    ended(&limits, retry2, (60, 0, 5), MINUTE);
+    assert_eq!(spent(&limits[0]), [2.0, 134.0, 14.0, 120.0, 0.0, 120.0]);
 }
 
 #[test]

@@ -122,8 +122,11 @@ fn an_encode_requests_unclean_end_keeps_charge_without_counts_and_trues_up_with_
         };
         placed.ended(Side::Decode, failed);
     });
-    about(spent, 15.0);
-    assert_eq!(kept, 0, "a counted failed end trues up");
+    about(spent, 45.0);
+    assert_eq!(
+        kept, 0,
+        "a counted failed end charges gathered output without refunding input"
+    );
     let (spent, kept, _) = after(|_given_up| {});
     about(spent, 40.0);
     assert_eq!(kept, 0, "a release takes the word untrued");

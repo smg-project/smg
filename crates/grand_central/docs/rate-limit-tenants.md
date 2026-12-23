@@ -240,8 +240,9 @@ A request needs room in each budget that the limit sets, so a prompt that both p
 - With no estimate the whole prompt is charged to the uncached budget: under any other profile, and for a request sent to a prefill worker and a decode worker.
 - The input budget is charged the whole prompt every time, with an estimate or none: it reads no part.
 - A budget that is charged nothing then refuses the request only while it is below zero: the output budget always, and the cached budget with no estimate.
-- When the request succeeds, or ends early on gRPC with gathered counts, those counts correct each budget: the cached part, the rest, the answer and the whole prompt.
-- When the request fails or is given up with no counts, the part charged as cached moves to the uncached budget: no count confirmed it.
+- When the request succeeds, the counts of the worker's answer correct each budget, where the route reports them: the cached part, the rest, the answer and the whole prompt.
+- When the request fails or is given up after a pick, any cached estimate moves to uncached and input is never refunded.
+  On gRPC, gathered output and any prompt overrun still charge, even without a prompt count.
 - A request that is shed or given up while it waits for a worker keeps its charge as it was.
 - A long answer can take the output budget into debt, and the next requests are refused until the refill has paid it.
 
@@ -412,6 +413,6 @@ To watch one tenant, give it an admission of its own, as [One tenant's own budge
 | A tenant retries at once against a refusal. | A refusal charges nothing, and a retry is refused until the budget has room; `Retry-After` rounds that wait up to a whole second. |
 | A tenant spends a minute's budget in one burst. | That is allowed where the limit writes no `burst_s`. Write one to bound it; a load limit of the same admission still protects the pool. |
 | One caller arrives from many addresses. | Each address is a tenant where the caller shows no key. A limit with `shared: true` bounds them together. |
-| A client leaves its stream before the end. | On gRPC the gateway settles tokens gathered so far. On HTTP no count is stated, so the answer's tokens are not charged while other limits still apply. |
+| A client leaves its stream before the end. | On gRPC the gateway charges gathered output and any prompt overrun while keeping the prompt charge and undoing any cached estimate. On HTTP no count is stated. |
 | A controller gives no answer. | Each gateway limits alone, by `share`; under `auto`, the default, it divides by the controller's last count of gateways. |
 | The controller changes leader. | A standby keeps the [last spending it copied](guarantees.md#replication). It can miss newer charges. With no copy, a tenant can spend another full bucket. |

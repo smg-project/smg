@@ -742,7 +742,10 @@ fn cancelled_and_failed_frames_carrying_counts_true_up_at_the_controller() {
     about(spent, 52.0);
     assert_eq!(left, 0);
     let (spent, left) = run(Class::ServerError, 500, (10, 5));
-    about(spent, 15.0);
+    about(spent, 45.0);
+    assert_eq!(left, 0);
+    let (spent, left) = run(Class::ServerError, 500, (55, 8));
+    about(spent, 63.0);
     assert_eq!(left, 0);
     let (spent, left) = run(Class::Cancelled, 0, (0, 0));
     about(spent, 40.0);

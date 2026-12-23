@@ -167,7 +167,7 @@ pub(crate) struct EndCounts {
     pub(crate) tokens_cached: u32,
 }
 
-/// Settle the marked limits; set `unclean` for a failed or cancelled end carrying counts.
+/// Settle the marked limits; on an `unclean` end keep input reservations and undo cached estimates.
 pub(crate) fn true_up(
     limits: &[Limit],
     by_kind: bool,
@@ -178,7 +178,12 @@ pub(crate) fn true_up(
 ) {
     let stated = !charged.is(Again::Unsized) && counts.tokens_in != 0;
     let prompt = if stated {
-        f64::from(counts.tokens_in) - f64::from(charged.tokens)
+        let diff = f64::from(counts.tokens_in) - f64::from(charged.tokens);
+        if unclean {
+            diff.max(0.0)
+        } else {
+            diff
+        }
     } else {
         0.0
     };
@@ -196,9 +201,12 @@ pub(crate) fn true_up(
     }
     let now = now();
     if by_kind {
-        let cached = charged.cached();
-        let settled = (stated || (unclean && cached != 0)).then_some(cached);
-        true_up_by_kind(limits, charged, settled, delta, counts, now);
+        let shift = match (unclean, stated) {
+            (true, _) => (0, charged.cached()),
+            (false, true) => (counts.tokens_cached.min(counts.tokens_in), charged.cached()),
+            (false, false) => (0, 0),
+        };
+        true_up_by_kind(limits, charged, shift, delta, counts, now);
         return;
     }
     let again = charged.marks & !LIMITS != 0;
@@ -213,7 +221,7 @@ pub(crate) fn true_up(
 fn true_up_by_kind(
     limits: &[Limit],
     word: Charged,
-    charged: Option<u32>,
+    (held, charged): (u32, u32),
     delta: f64,
     read: EndCounts,
     now: u64,
@@ -224,9 +232,7 @@ fn true_up_by_kind(
     let output = f64::from(read.tokens_out);
     // Integer counts below 2^53 make the subtraction exact.
     let prompt = delta - output;
-    let (held, charged) = charged.map_or((0.0, 0.0), |charged| {
-        (f64::from(cached), f64::from(charged))
-    });
+    let (held, charged) = (f64::from(held), f64::from(charged));
     let mut deltas = [
         delta,
         output,

@@ -314,7 +314,7 @@ impl ProtoGenerateResponse {
         }
     }
 
-    pub(crate) fn frame_counts(&self) -> Option<FrameCounts> {
+    fn frame_counts(&self) -> Option<FrameCounts> {
         macro_rules! of_frame {
             ($wire:ident, $r:expr, $idx:ident, $is_delta:expr) => {
                 match &$r.response {
@@ -737,15 +737,17 @@ pub struct ReportedStream {
     noted: Option<Arc<AtomicU32>>,
 }
 
+// Validated requests cap `n` at 128; bound the per-choice table against stray backend indices
+// and sum overflow `Complete` frames inline.
 const MAX_REPORTED_CHOICES: usize = 4096;
 
-pub(crate) struct FrameCounts {
+struct FrameCounts {
     index: u32,
     prompt: u32,
     tokens: u32,
-    pub(crate) chunk_reported: Option<u32>,
+    chunk_reported: Option<u32>,
     cached: u32,
-    pub(crate) is_delta: bool,
+    is_delta: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -753,6 +755,7 @@ struct ChoiceTokens {
     chunk_tokens: Option<u32>,
     chunk_reported: u32,
     completed: Option<u32>,
+    cached: u32,
 }
 
 impl ChoiceTokens {
@@ -773,6 +776,8 @@ struct CountedEnd {
     tokens_cached: u32,
     choice0: ChoiceTokens,
     extra_choices: Vec<ChoiceTokens>,
+    overflow_completed: u32,
+    overflow_cached: u32,
     is_delta: bool,
     side: Side,
     ttft_stated: bool,
@@ -803,16 +808,31 @@ impl CountedEnd {
     }
 
     #[inline(always)]
-    fn record_frame(&mut self, f: FrameCounts) {
+    fn record_frame(&mut self, f: FrameCounts, err: bool) {
         self.is_delta = f.is_delta;
         self.tokens_in = self.tokens_in.max(f.prompt);
-        if let Some(c) = self.choice_mut(f.index) {
-            if let Some(reported) = f.chunk_reported {
-                c.chunk_tokens = Some(c.chunk_tokens.unwrap_or(0).saturating_add(f.tokens));
-                c.chunk_reported = c.chunk_reported.max(reported);
-            } else {
-                c.completed = Some(c.completed.unwrap_or(0).saturating_add(f.tokens));
+        let Some(c) = self.choice_mut(f.index) else {
+            if f.chunk_reported.is_none() {
+                self.overflow_completed = self.overflow_completed.saturating_add(f.tokens);
+                self.overflow_cached = self.overflow_cached.max(f.cached);
             }
+            return;
+        };
+        if !err || f.prompt != 0 || f.cached != 0 {
+            c.cached = f.cached;
+        }
+        if let Some(reported) = f.chunk_reported {
+            c.chunk_tokens = Some(c.chunk_tokens.unwrap_or(0).saturating_add(f.tokens));
+            c.chunk_reported = c.chunk_reported.max(reported);
+        } else if !err || f.tokens != 0 {
+            let n = if err {
+                f.tokens
+                    .max(c.chunk_tokens.unwrap_or(0))
+                    .max(c.chunk_reported)
+            } else {
+                c.completed.unwrap_or(0).saturating_add(f.tokens)
+            };
+            c.completed = Some(n);
         }
     }
 
@@ -822,6 +842,18 @@ impl CountedEnd {
         self.extra_choices
             .iter()
             .fold(first, |sum, c| sum.saturating_add(c.output(self.is_delta)))
+            .saturating_add(self.overflow_completed)
+    }
+
+    #[inline(always)]
+    fn tokens_cached(&self) -> u32 {
+        if self.side == Side::Decode {
+            return self.tokens_cached;
+        }
+        let first = self.choice0.cached.max(self.overflow_cached);
+        self.extra_choices
+            .iter()
+            .fold(first, |m, c| m.max(c.cached))
     }
 }
 
@@ -834,6 +866,13 @@ impl ReportedStream {
         more_ahead: bool,
     ) {
         match item {
+            Some(Ok(response)) if response.engine_error() => {
+                if let Some(f) = response.frame_counts() {
+                    self.record_frame_of(f, true);
+                }
+                let status = tonic::Status::internal(ENGINE_ERROR_MESSAGE);
+                self.ended(Some(Some(&status)));
+            }
             Some(Ok(response)) => {
                 if let Some(from) = self.end.ttft_from {
                     if (!self.end.ttft_stated || read_ahead.is_some())
@@ -846,18 +885,23 @@ impl ReportedStream {
                     }
                 }
                 if let Some(f) = response.frame_counts() {
-                    if self.end.side == Side::Prefill {
-                        return self.note_prefill_cached(f.cached);
-                    }
-                    if self.end.side == Side::Single {
-                        self.end.tokens_cached = self.end.tokens_cached.max(f.cached);
-                    }
-                    self.end.record_frame(f);
+                    self.record_frame_of(f, false);
                 }
             }
             Some(Err(status)) => self.ended(Some(Some(status))),
             None => self.ended(Some(None)),
         }
+    }
+
+    #[inline(always)]
+    fn record_frame_of(&mut self, f: FrameCounts, err: bool) {
+        if self.end.side == Side::Prefill {
+            if !err || f.prompt != 0 || f.cached != 0 {
+                self.note_prefill_cached(f.index, f.cached, f.chunk_reported.is_none());
+            }
+            return;
+        }
+        self.end.record_frame(f, err);
     }
 
     #[inline(never)]
@@ -889,7 +933,7 @@ impl ReportedStream {
         if counted.tokens_in != 0 || tokens_out != 0 {
             // The cached part is held to the prompt this end states: an end that states no prompt
             // states none of it. A part of zero is stated by no call: nobody stated one.
-            let cached = counted.tokens_cached.min(counted.tokens_in);
+            let cached = counted.tokens_cached().min(counted.tokens_in);
             match &shared {
                 Some(shared) => {
                     shared.add_tokens(counted.tokens_in, tokens_out);
@@ -920,8 +964,14 @@ impl ReportedStream {
     /// The prefill side notes the cached count at once, as its reader may stop at this frame and
     /// drop the stream unread.
     #[inline(never)]
-    fn note_prefill_cached(&mut self, cached: u32) {
-        if cached > self.end.tokens_cached {
+    fn note_prefill_cached(&mut self, index: u32, cached: u32, is_complete: bool) {
+        if let Some(c) = self.end.choice_mut(index) {
+            c.cached = cached;
+        } else if is_complete {
+            self.end.overflow_cached = self.end.overflow_cached.max(cached);
+        }
+        let cached = self.end.tokens_cached();
+        if cached != self.end.tokens_cached {
             self.end.tokens_cached = cached;
             if let Some(noted) = &self.noted {
                 noted.store(cached, Ordering::Relaxed);
@@ -1089,7 +1139,7 @@ pub struct TrackedStream {
 impl TrackedStream {
     fn book(&mut self, item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) {
         match item {
-            Some(Ok(response)) => {
+            Some(Ok(response)) if !response.engine_error() => {
                 let now_ms = liveness::now_ms();
                 match &self.runtime {
                     Some(runtime) => {
@@ -1110,7 +1160,7 @@ impl TrackedStream {
                     ticket.first_response_at(u64::from(response.cached_tokens()), now_ms);
                 }
             }
-            Some(Err(_)) | None => self.output = None,
+            _ => self.output = None,
         }
     }
 }
@@ -1127,6 +1177,7 @@ pub enum FirstItem {
 impl FirstItem {
     fn of(item: Option<&Result<ProtoGenerateResponse, tonic::Status>>) -> Self {
         match item {
+            Some(Ok(r)) if r.engine_error() => Self::Failure,
             Some(Ok(_)) => Self::Response,
             Some(Err(_)) => Self::Failure,
             None => Self::End,
@@ -1420,8 +1471,12 @@ impl ProtoStream {
             let (item, read_ahead) = tracked.inner.next_untracked_timed().await;
             tracked.book(item.as_ref());
             (item, read_ahead)
-        } else {
+        } else if matches!(tracked.inner, Self::Tracked(_)) {
             (self.next().await, None)
+        } else {
+            let item = tracked.inner.next_inner(false).await;
+            tracked.book(item.as_ref());
+            (item, None)
         };
         let first = FirstItem::of(item.as_ref());
         if let Self::Tracked(tracked) = self {
@@ -1658,8 +1713,10 @@ impl ProtoStream {
                 ..Default::default()
             };
             reported.end.extra_choices.clear();
+            reported.end.overflow_completed = 0;
+            reported.end.overflow_cached = 0;
             if reported.end.side == Side::Single {
-                reported.end.tokens_cached = tokens_cached;
+                reported.end.choice0.cached = tokens_cached;
             }
             reported.met(None, None, false);
         }
@@ -1771,7 +1828,7 @@ impl ProtoStream {
                 let more_ahead = layer.inner.holds_ahead();
                 layer.first_token(from, read_at, more_ahead);
             }
-            return item;
+            return item.map(reject_engine_error);
         }
         let item = if matches!(tracked.inner, Self::Tracked(_)) {
             Box::pin(tracked.inner.next()).await
@@ -1792,11 +1849,8 @@ impl ProtoStream {
             return (first, Some(read_at));
         }
         match self {
-            Self::Fanout(fanout) => {
-                let (item, read_at) = fanout.next_timed().await;
-                (item.map(reject_engine_error), read_at)
-            }
-            _ => (self.next_untracked().await, None),
+            Self::Fanout(fanout) => fanout.next_timed().await,
+            _ => (self.next_inner(false).await, None),
         }
     }
 
@@ -1806,11 +1860,18 @@ impl ProtoStream {
         }
         match self {
             Self::Fanout(fanout) => fanout.next_timed().await,
-            _ => (self.next().await, None),
+            _ => (self.next_inner(false).await, None),
         }
     }
 
     async fn next_untracked(&mut self) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
+        self.next_inner(true).await
+    }
+
+    async fn next_inner(
+        &mut self,
+        reject: bool,
+    ) -> Option<Result<ProtoGenerateResponse, tonic::Status>> {
         let item = match self {
             Self::Sglang(stream) => stream
                 .next()
@@ -1838,14 +1899,29 @@ impl ProtoStream {
                 .next()
                 .await
                 .map(|result| result.map(|r| ProtoGenerateResponse::Vllm(Box::new(r)))),
-            Self::Fanout(stream) => stream.next().await,
+            Self::Fanout(stream) => stream.next_timed().await.0,
+            Self::Tracked(t) if !reject => {
+                if let Some(item) = t.replay.take() {
+                    return item;
+                }
+                let item = Box::pin(t.inner.next_inner(false)).await;
+                t.book(item.as_ref());
+                return item;
+            }
             Self::Tracked(_) | Self::Watched(_) => return Box::pin(self.next()).await,
+            Self::DecodeSide(side) if !reject => {
+                let mut item = Box::pin(side.inner.next_inner(false)).await;
+                if let Some(Ok(r)) = &mut item {
+                    r.restamp_cached_tokens(&side.prefill);
+                }
+                return item;
+            }
             Self::DecodeSide(_) => return Box::pin(self.next()).await,
             Self::Ahead(ahead) => {
                 let first = ahead.first.take();
                 let empty = Self::Fanout(FanoutStream::new(Vec::new()));
                 *self = std::mem::replace(&mut ahead.inner, empty);
-                return first;
+                first
             }
             Self::Reported(reported) => {
                 let (item, read_ahead, more_ahead) = if reported.end.ttft_from.is_some()
@@ -1854,13 +1930,21 @@ impl ProtoStream {
                     let (item, read_ahead) = Box::pin(reported.inner.next_untracked_timed()).await;
                     (item, read_ahead, reported.inner.holds_ahead())
                 } else {
-                    (Box::pin(reported.inner.next_untracked()).await, None, false)
+                    (
+                        Box::pin(reported.inner.next_inner(false)).await,
+                        None,
+                        false,
+                    )
                 };
                 reported.met(item.as_ref(), read_ahead, more_ahead);
-                return item;
+                return item.map(reject_engine_error);
             }
         };
-        item.map(reject_engine_error)
+        if reject {
+            item.map(reject_engine_error)
+        } else {
+            item
+        }
     }
 
     /// Marks the stream completed, so that dropping it sends the engine no abort (a ZMQ stream

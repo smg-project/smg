@@ -531,7 +531,7 @@ fn cancelled_and_failed_ends_carrying_counts_true_up_the_limit() {
     about(spent, 52.0);
     assert_eq!(kept, 0);
     let (spent, kept) = ended(TransportClass::ServerError, 500, 10, 5);
-    about(spent, 15.0);
+    about(spent, 45.0);
     assert_eq!(kept, 0);
     let (spent, kept) = ended(TransportClass::Cancelled, 0, 55, 8);
     about(spent, 63.0);
@@ -553,5 +553,26 @@ fn cancelled_and_failed_ends_carrying_counts_true_up_the_limit() {
     drop((placed, guard, end));
     let (spent, kept) = stands(engine);
     about(spent, 52.0);
+    assert_eq!(kept, 0);
+}
+
+#[test]
+fn a_partially_read_cancelled_batch_preserves_unreported_input_reservations() {
+    let limit = json!([{ "by": "admission", "tokens_per_minute": 200, "mode": "enforce" }]);
+    let engine = hosted(&limiting(stock("round_robin"), 1, limit));
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let mut placed = engine.place(&sized(&members, 100)).expect("room for batch");
+    placed.sent(Side::Single);
+    placed.ended(
+        Side::Single,
+        Outcome {
+            tokens_in: 50,
+            tokens_out: 2,
+            ..Outcome::reported(0, TransportClass::Cancelled)
+        },
+    );
+    let (spent, kept) = stands(engine);
+    about(spent, 102.0);
     assert_eq!(kept, 0);
 }
