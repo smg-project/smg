@@ -2354,15 +2354,16 @@ impl Held {
         Some(reopened_for_waiters)
     }
 
-    /// Debits unobservable members' own credit until readiness succeeds so a failed restate
-    /// neither leaks stale capacity nor pins healthy siblings under `unobservable_partial`.
+    /// Debits unobservable members' own credit (as `NOT_READY`) until a restate succeeds, so a
+    /// failed readiness or window read leaves no stale capacity for a wake to grant.
     #[cold]
     fn mark_restate_failed(&mut self) {
         self.restate_failed = true;
-        for m in &self.of {
+        for m in &mut self.of {
             if !m.unobservable {
                 continue;
             }
+            m.parts.fill(None);
             let was = m.since.load.over.fetch_or(NOT_READY, SeqCst);
             if was & NOT_READY == 0 {
                 let _ =

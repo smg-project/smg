@@ -237,7 +237,7 @@ impl Booking<'_> {
         if let Some(admitted) = admitted {
             reopened |= admitted.recheck_unobservable_in_flight(load_limits);
         }
-        if !load_limits.unobservable_partial() {
+        if load_limits.needs_unobservable_recheck() && !load_limits.unobservable_partial() {
             reopened |= load_limits.set_unobservable_withheld(false);
         }
         hold.held = unobservable && load_limits.begin_unbook_hold();
@@ -248,7 +248,7 @@ impl Booking<'_> {
         if let Some(admitted) = admitted {
             reopened |= admitted.recheck_unobservable_in_flight(load_limits);
         }
-        if !load_limits.unobservable_partial() {
+        if load_limits.needs_unobservable_recheck() && !load_limits.unobservable_partial() {
             reopened |= load_limits.set_unobservable_withheld(false);
         }
         let lifted = hold.finish();

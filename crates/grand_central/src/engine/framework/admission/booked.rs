@@ -539,9 +539,14 @@ impl LoadLimits {
                 turn = s.load.restating.load(SeqCst);
                 continue;
             }
-            let in_f = s
-                .unobservable
-                .then(|| s.last_unobservable_in_flight.load(SeqCst));
+            let panicked_before = s.load.load_panicked.load(SeqCst);
+            let in_f = s.unobservable.then(|| {
+                if panicked_before {
+                    i64::MAX
+                } else {
+                    s.last_unobservable_in_flight.load(SeqCst)
+                }
+            });
             let takes = self.readings(&s.load).all(|(rule, stated)| {
                 if rule.pool != 0 {
                     return true;
@@ -575,7 +580,7 @@ impl LoadLimits {
             #[cfg(test)]
             tests::run_the_verified_read_step();
             let next = s.load.restating.load(SeqCst);
-            if next == turn {
+            if next == turn && (panicked_before || !s.load.load_panicked.load(SeqCst)) {
                 return takes;
             }
             turn = next;
@@ -666,9 +671,13 @@ impl LoadLimits {
             return None;
         }
         let (turn, stated) = (s.load.restating.load(SeqCst), s.load.stated.get(at)?);
-        let in_f = s
-            .unobservable
-            .then(|| s.last_unobservable_in_flight.load(SeqCst));
+        let in_f = s.unobservable.then(|| {
+            if s.load.load_panicked.load(SeqCst) {
+                i64::MAX
+            } else {
+                s.last_unobservable_in_flight.load(SeqCst)
+            }
+        });
         let (held, cap) = stated.read();
         if cap.is_infinite() {
             return None;

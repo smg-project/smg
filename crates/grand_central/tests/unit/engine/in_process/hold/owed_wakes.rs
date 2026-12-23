@@ -7402,3 +7402,568 @@ async fn panicking_waker_in_sent_tell_and_wake_does_not_steal_other_workers_rele
     engine.give_up(t_b, ReleaseReason::ClientGone);
     drop((plain, g_b0));
 }
+
+#[tokio::test]
+async fn failed_readiness_unobservable_member_recovery_via_added_guard_wakes_first_fit_waiter() {
+    use std::sync::atomic::AtomicU8;
+
+    use smg_worker::test_support::{panicking_reads, without_runtime_state, PANIC_ROUTING_STATE};
+
+    use crate::engine::{decision::Target, framework::admission::booked::Key};
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 10,
+                        "metrics": [
+                            { "name": "sent.tokens" },
+                            { "name": "candidate.in_flight" }
+                        ]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": "plain" }, "profile": "rr" },
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" }
+        ]
+    }))
+    .expect("first-fit sent.tokens + candidate.in_flight spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(2);
+    let w0_panic = Arc::new(AtomicU8::new(0));
+    let w0 = panicking_reads(
+        without_runtime_state(Arc::clone(&raw[0])),
+        Arc::clone(&w0_panic),
+    );
+    let w1 = Arc::clone(&raw[1]);
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&w0),
+        Arc::clone(&w1),
+    ]))));
+    let only_w0: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(&w0)]))));
+    let only_w1: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(&w1)]))));
+
+    drop(
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+            })
+            .expect("seed both workers into batch"),
+    );
+
+    let tok_9: &'static [u32] = Box::leak(vec![1_u32; 9].into_boxed_slice());
+    let tok_5: &'static [u32] = Box::leak(vec![1_u32; 5].into_boxed_slice());
+    let mut w1_fill = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(tok_9),
+                ..Prompt::NONE
+            },
+            priority: -100,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(only_w1.lent()))
+        })
+        .expect("fill sibling w1 to 9/10")
+        .kept();
+    w1_fill.sent(Side::Single);
+
+    let mut plain = engine
+        .place(&PlaceRequest::of(
+            "plain",
+            WorkerLists::Single(only_w0.lent()),
+        ))
+        .expect("plain placement on w0")
+        .kept();
+    let g0_a = plain.guard(None);
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let w1_id = worker_id(w1.as_ref());
+    w0_panic.store(PANIC_ROUTING_STATE, Ordering::SeqCst);
+    let (_deferred, faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(faults, 1);
+
+    let mut failed_ceiling = 0.0;
+    admitted.uses(|u| {
+        if u.admission == "batch" {
+            failed_ceiling = u.ceiling;
+        }
+    });
+
+    let (kept_top_off, _) = admitted.record(
+        Key::Seed(99),
+        &room,
+        Part {
+            tokens: 1,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST,
+        &Target {
+            id: w1_id,
+            ..Target::default()
+        },
+    );
+    assert!(kept_top_off);
+    let Err(Unplaced::Held(t_5)) = engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tok_5),
+            ..Prompt::NONE
+        },
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+    }) else {
+        panic!("5-token waiter must queue while w0 is NOT_READY and w1 is at 10/10");
+    };
+    let _ = admitted.unbook_quiet(Key::Seed(99), FIRST);
+    let mut turn_5 = pin!(engine.turn(t_5));
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(turn_5.as_mut().poll(&mut noop).is_pending());
+
+    w0_panic.store(0, Ordering::SeqCst);
+    let g0_b = plain.guard(None);
+
+    assert_eq!(
+        turn_5.as_mut().poll(&mut noop),
+        Poll::Ready(Turn::Now),
+        "first-fit 5-token waiter must wake when failed w0 recovers at 2/10 via added-guard restate"
+    );
+    assert_eq!(
+        failed_ceiling, 10.0,
+        "mark_restate_failed must clear failed unobservable member parts from usage totals"
+    );
+    let mut recovered_ceiling = 0.0;
+    admitted.uses(|u| {
+        if u.admission == "batch" {
+            recovered_ceiling = u.ceiling;
+        }
+    });
+    assert_eq!(
+        recovered_ceiling, 20.0,
+        "recovered member restores full room ceiling in usage totals"
+    );
+
+    engine.give_up(t_5, ReleaseReason::ClientGone);
+    drop((g0_b, g0_a, plain, w1_fill));
+}
+
+#[tokio::test]
+async fn keyed_verified_wake_retries_rules_when_later_unbounded_in_flight_rule_panics() {
+    use crate::engine::{
+        decision::Target,
+        framework::admission::booked::{tests::reopened_for_test, Key},
+        in_process::tickets::Wake as TicketWake,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [
+                        {
+                            "limit": 10,
+                            "metrics": [
+                                { "name": "sent.tokens" },
+                                { "name": "candidate.in_flight" }
+                            ]
+                        },
+                        {
+                            "limit": "load.max_running",
+                            "metrics": [{ "name": "candidate.in_flight" }]
+                        }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "order": "first-fit"
+                    }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "batch" }
+        ]
+    }))
+    .expect("first-fit finite + unbounded max_running spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let workers = pool(1);
+    let w0_id = worker_id(workers[0].as_ref());
+    let w0_url = workers[0].url().to_owned();
+    let all: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::clone(&workers))));
+
+    drop(
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+            })
+            .expect("seed observable worker"),
+    );
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("batch room");
+    let (_deferred, init_faults) = admitted.swept(&engine.clock, Instant::now());
+    assert_eq!(init_faults, 0);
+
+    let (kept, _) = admitted.record(
+        Key::Seed(1),
+        &room,
+        Part {
+            tokens: 10,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST,
+        &Target {
+            id: w0_id,
+            ..Target::default()
+        },
+    );
+    assert!(kept);
+
+    let tok_5: &'static [u32] = Box::leak(vec![1_u32; 5].into_boxed_slice());
+    let Err(Unplaced::Held(t_5)) = engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tok_5),
+            ..Prompt::NONE
+        },
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(all.lent()))
+    }) else {
+        panic!("5-token waiter must queue while w0 is at 10/10");
+    };
+    let mut turn_5 = pin!(engine.turn(t_5));
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(turn_5.as_mut().poll(&mut noop).is_pending());
+
+    let _ = admitted.unbook_quiet(Key::Seed(1), FIRST);
+    assert!(turn_5.as_mut().poll(&mut noop).is_pending());
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let load_calls = Arc::new(AtomicUsize::new(0));
+    let armed_hook = Arc::clone(&armed);
+    let calls_hook = Arc::clone(&load_calls);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == w0_url
+            && armed_hook.load(Ordering::SeqCst)
+            && calls_hook.fetch_add(1, Ordering::SeqCst) >= 1
+        {
+            std::panic::panic_any("load panic on unbounded max_running rule");
+        }
+    });
+
+    armed.store(true, Ordering::SeqCst);
+    engine.tickets.wake_one(
+        (&room, MODEL),
+        TicketWake::Keyed(reopened_for_test(w0_id, 0)),
+        &*doc,
+        Instant::now(),
+    );
+
+    assert_eq!(
+        load_calls.load(Ordering::SeqCst),
+        2,
+        "rule 0 read once, rule 1 panicked on second read, retry used latched load_panicked"
+    );
+    assert!(
+        turn_5.as_mut().poll(&mut noop).is_pending(),
+        "takes_verified must retry all rules and deny ticket when later unbounded rule latches load_panicked"
+    );
+
+    armed.store(false, Ordering::SeqCst);
+    engine.sweep(Instant::now());
+    assert_eq!(
+        turn_5.as_mut().poll(&mut noop),
+        Poll::Ready(Turn::Now),
+        "clean sweep clears load_panicked and wakes the deferred ticket"
+    );
+    engine.give_up(t_5, ReleaseReason::ClientGone);
+}
+
+#[tokio::test]
+async fn observable_only_withheld_retry_does_not_steal_other_rooms_owes_or_scan_unrelated_unobservable_workers(
+) {
+    use smg_worker::test_support::without_runtime_state;
+
+    use crate::engine::{
+        decision::Target,
+        framework::admission::booked::{tests::reopened_for_test, Key},
+        in_process::tickets::Wake as TicketWake,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "rr": { "filter": ["healthy"], "pick": "round-robin" }
+        },
+        "admissions": {
+            "obs_ff": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 10,
+                        "metrics": [{ "name": "sent.tokens" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{
+                        "priority": -1,
+                        "size": 8,
+                        "timeout_ms": 5000,
+                        "order": "first-fit"
+                    }]
+                }
+            },
+            "unobs_b": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 1,
+                        "metrics": [{ "name": "candidate.in_flight" }]
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 5000 }]
+                }
+            }
+        },
+        "bindings": [
+            { "match": { "model": MODEL }, "profile": "rr", "admission": "obs_ff" },
+            { "match": { "model": "model-b" }, "profile": "rr", "admission": "unobs_b" }
+        ]
+    }))
+    .expect("observable first-fit + unrelated unobservable room spec");
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let raw = pool(3);
+    let a0 = Arc::clone(&raw[0]);
+    let a1 = Arc::clone(&raw[1]);
+    let b0 = without_runtime_state(Arc::clone(&raw[2]));
+    let a0_id = worker_id(a0.as_ref());
+    let a1_id = worker_id(a1.as_ref());
+    let b0_id = worker_id(b0.as_ref());
+    let b0_url = b0.url().to_owned();
+    let members_a: &'static PublishedList = Box::leak(Box::new(PublishedList::new(Arc::from([
+        Arc::clone(&a0),
+        Arc::clone(&a1),
+    ]))));
+    let members_b: &'static PublishedList =
+        Box::leak(Box::new(PublishedList::new(Arc::from([Arc::clone(&b0)]))));
+
+    drop(
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ..PlaceRequest::of(MODEL, WorkerLists::Single(members_a.lent()))
+            })
+            .expect("seed room A"),
+    );
+    drop(
+        engine
+            .place(&PlaceRequest {
+                priority: -100,
+                ..PlaceRequest::of("model-b", WorkerLists::Single(members_b.lent()))
+            })
+            .expect("seed room B"),
+    );
+
+    let b0_reads = Arc::new(AtomicUsize::new(0));
+    let b0_reads_hook = Arc::clone(&b0_reads);
+    let _load_hook = on_worker_load(move |worker| {
+        if worker.url() == b0_url {
+            b0_reads_hook.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let g_b0 = Placed::from(Arc::clone(&b0)).guard(None);
+    let Err(Unplaced::Held(t_b)) = engine.place(&PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(members_b.lent()))
+    }) else {
+        panic!("room B must queue FIFO waiter while b0 is at 1/1");
+    };
+    let mut turn_b = pin!(engine.turn(t_b));
+    let mut noop = Context::from_waker(Waker::noop());
+    assert!(turn_b.as_mut().poll(&mut noop).is_pending());
+
+    let doc = engine.in_force();
+    let admitted = doc.spec.engine().admitted().expect("admitted");
+    let room_a = Rooms::room(&*doc, "obs_ff", MODEL, FIRST).expect("room A");
+
+    let (kept_a0, _) = admitted.record(
+        Key::Seed(1),
+        &room_a,
+        Part {
+            tokens: 8,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST,
+        &Target {
+            id: a0_id,
+            ..Target::default()
+        },
+    );
+    assert!(kept_a0);
+    let (kept_a0_top, _) = admitted.record(
+        Key::Seed(3),
+        &room_a,
+        Part {
+            tokens: 2,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST,
+        &Target {
+            id: a0_id,
+            ..Target::default()
+        },
+    );
+    assert!(kept_a0_top);
+    let (kept_a1, _) = admitted.record(
+        Key::Seed(2),
+        &room_a,
+        Part {
+            tokens: 10,
+            uncached: 0,
+            output: 0,
+        },
+        FIRST,
+        &Target {
+            id: a1_id,
+            ..Target::default()
+        },
+    );
+    assert!(kept_a1);
+
+    let tok_5: &'static [u32] = Box::leak(vec![1_u32; 5].into_boxed_slice());
+    let Err(Unplaced::Held(t_a)) = engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tok_5),
+            ..Prompt::NONE
+        },
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_a.lent()))
+    }) else {
+        panic!("5-token waiter must queue while both a0 and a1 are at 10/10");
+    };
+    let mut turn_a = pin!(engine.turn(t_a));
+    assert!(turn_a.as_mut().poll(&mut noop).is_pending());
+
+    let _ = admitted.unbook_quiet(Key::Seed(3), FIRST);
+    let _ = admitted.unbook_quiet(Key::Seed(2), FIRST);
+    engine.tickets.wake_one(
+        (&room_a, MODEL),
+        TicketWake::Keyed(reopened_for_test(a0_id, 0)),
+        &*doc,
+        Instant::now(),
+    );
+    assert!(
+        !room_a.has_unobservable_recheck(),
+        "room A has only observable members"
+    );
+    assert!(
+        room_a.needs_unobservable_recheck(),
+        "keyed miss on observable sized room A sets unobservable_withheld"
+    );
+    assert!(turn_a.as_mut().poll(&mut noop).is_pending());
+
+    let _ = admitted.takes_owed();
+    drop(g_b0);
+    admitted.rejudge_in_flight((b0_id, 0));
+    b0_reads.store(0, Ordering::SeqCst);
+
+    let probe = engine.place(&PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(tok_5),
+            ..Prompt::NONE
+        },
+        priority: -100,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members_a.lent()))
+    });
+
+    assert_eq!(
+        b0_reads.load(Ordering::SeqCst),
+        0,
+        "observable-only withheld retry must not trigger a global scan over unrelated unobservable room B"
+    );
+    assert!(
+        turn_b.as_mut().poll(&mut noop).is_pending(),
+        "room A withheld retry must not wake unrelated room B"
+    );
+    assert!(
+        admitted.takes_owed(),
+        "observable-only withheld retry must not steal room B's pending shared owes"
+    );
+    assert_eq!(
+        turn_a.as_mut().poll(&mut noop),
+        Poll::Ready(Turn::Now),
+        "room A's own deferred first-fit waiter still wakes via scoped Wake::Checked"
+    );
+    assert!(!room_a.needs_unobservable_recheck());
+
+    engine.tickets.woken(&*doc, Instant::now());
+    assert_eq!(
+        turn_b.as_mut().poll(&mut noop),
+        Poll::Ready(Turn::Now),
+        "room B wakes cleanly once its preserved release wake runs"
+    );
+
+    match probe {
+        Ok(p) => drop(p),
+        Err(Unplaced::Held(t_probe)) => engine.give_up(t_probe, ReleaseReason::ClientGone),
+        Err(other) => panic!("unexpected probe result: {other:?}"),
+    }
+    engine.give_up(t_a, ReleaseReason::ClientGone);
+    engine.give_up(t_b, ReleaseReason::ClientGone);
+    let _ = admitted.unbook_quiet(Key::Seed(1), FIRST);
+}

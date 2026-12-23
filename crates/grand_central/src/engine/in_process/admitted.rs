@@ -246,7 +246,7 @@ impl<'d> Loaded<'_, 'd> {
             let wake = if limits.has_unobservable_recheck() {
                 admitted.recheck_unobservable_in_flight(limits) | admitted.takes_owed()
             } else {
-                admitted.takes_owed()
+                false
             };
             let withheld =
                 !limits.unobservable_partial() && limits.set_unobservable_withheld(false);
