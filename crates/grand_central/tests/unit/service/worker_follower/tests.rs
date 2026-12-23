@@ -1,11 +1,15 @@
 #![cfg(feature = "controller")]
 
 use std::{
+    fmt,
+    future::Future,
     net::{Ipv4Addr, SocketAddr},
+    pin::Pin,
     sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
-        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+        mpsc as blocking, Arc,
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
@@ -17,7 +21,7 @@ use smg_worker::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time,
 };
@@ -28,10 +32,10 @@ use tonic::{
 };
 
 use super::{
-    endpoint_failed, named_leader, next_delay, opens_at_once, part_of, replaced,
-    short_dial_timeout, with_sources, Addresses, ClientIdentity, DialError, Error, LinkKeeper,
-    PemFile, Tls, WatchPositionLost, WorkerFollowerSettings, FAILED_COOLDOWN, FIRST_RETRY,
-    MAX_FAILED, MULTI_DIAL_WAIT, QUICK_RETRY, REDIRECTS,
+    endpoint_failed, named_leader, next_delay, opens_at_once, part_of, replaced, run,
+    short_dial_timeout, spawned, with_sources, Addresses, Cells, ClientIdentity, DialError, Error,
+    LinkKeeper, PemFile, Tls, WatchPositionLost, WorkerFollowerSettings, FAILED_COOLDOWN,
+    FIRST_RETRY, MAX_FAILED, MULTI_DIAL_WAIT, QUICK_RETRY, REDIRECTS,
 };
 use crate::{
     document::{
@@ -55,7 +59,7 @@ use crate::{
     },
     stages::StageRegistry,
     store::{MemoryStore, Position, Reachability, WorkerFacts, WorkerStatus},
-    tests::logs::CapturedLogs,
+    tests::logs::{subscribe, CapturedLogs},
     worker_host::{tests::stand, Members, Objects},
 };
 
@@ -1798,12 +1802,41 @@ fn addresses_upgrade_short_dial_timeout_peer_to_answer_wait_until_cleared() {
     assert_eq!(
         ring.next(t2),
         Some(("b:2", MULTI_DIAL_WAIT)),
-        "healthy peer unaffected"
+        "healthy peer keeps MULTI_DIAL_WAIT"
     );
     assert_eq!(
         ring.next(t2),
         Some(("a:1", MULTI_DIAL_WAIT)),
         "non-short failure resets slow flag back to MULTI_DIAL_WAIT"
+    );
+
+    let mut three = Addresses::of("a:1,b:2,c:3");
+    assert_eq!(three.next(t0), Some(("a:1", MULTI_DIAL_WAIT)));
+    three.record_failure("a:1", t0, true);
+    assert_eq!(
+        three.next(t0 + Duration::from_secs(1)),
+        Some(("b:2", MULTI_DIAL_WAIT)),
+        "healthy peer retains MULTI_DIAL_WAIT while slow peer cools and another peer is eligible"
+    );
+    assert_eq!(
+        three.next(t0 + Duration::from_secs(1)),
+        Some(("c:3", MULTI_DIAL_WAIT)),
+        "third healthy peer retains MULTI_DIAL_WAIT while slow peer cools"
+    );
+    assert_eq!(
+        three.next(t1),
+        Some(("a:1", ANSWER_WAIT)),
+        "slow peer keeps ANSWER_WAIT after cooldown while healthy peers remain"
+    );
+    assert_eq!(
+        three.next(t1),
+        Some(("b:2", MULTI_DIAL_WAIT)),
+        "healthy peer unaffected while slow peer remains marked slow"
+    );
+    assert_eq!(
+        three.next(t1),
+        Some(("c:3", MULTI_DIAL_WAIT)),
+        "third healthy peer unaffected while slow peer remains marked slow"
     );
 
     ring.record_failure("a:1", t2, true);
@@ -1986,8 +2019,151 @@ async fn rotation_without_healthy_alternate_keeps_answer_wait() {
     );
 }
 
-#[tokio::test]
+#[derive(Debug)]
+struct RetryEvent {
+    at: time::Instant,
+    address: String,
+    error: String,
+    skipped: Option<String>,
+}
+
+#[derive(Clone)]
+struct RetryHearing {
+    delay: Arc<AtomicU64>,
+    retries: mpsc::UnboundedSender<RetryEvent>,
+}
+
+impl tracing::Subscriber for RetryHearing {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN && metadata.target().ends_with("worker_follower")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        #[derive(Default)]
+        struct Fields {
+            address: String,
+            error: String,
+            delay: Option<String>,
+            skipped: Option<String>,
+        }
+
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "address" => self.address = value.to_owned(),
+                    "skipped" => self.skipped = Some(value.to_owned()),
+                    _ => {}
+                }
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+                match field.name() {
+                    "error" => self.error = format!("{value:?}"),
+                    "delay" => self.delay = Some(format!("{value:?}")),
+                    _ => {}
+                }
+            }
+        }
+
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if let Some(delay) = fields.delay {
+            self.delay.store(spoken_nanos(&delay) + 1, Relaxed);
+            let _ = self.retries.send(RetryEvent {
+                at: time::Instant::now(),
+                address: fields.address,
+                error: fields.error,
+                skipped: fields.skipped,
+            });
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn spoken_nanos(wait: &str) -> u64 {
+    let unit = wait.trim_start_matches(|digit: char| digit.is_ascii_digit() || digit == '.');
+    let nanos: u64 = match unit {
+        "s" => 1_000_000_000,
+        "ms" => 1_000_000,
+        "µs" => 1_000,
+        "ns" => 1,
+        _ => panic!("unexpected delay unit: {wait}"),
+    };
+    let number = &wait[..wait.len() - unit.len()];
+    let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+    let whole: u64 = whole.parse().expect("whole delay value");
+    let (mut read, mut place) = (whole * nanos, nanos);
+    for digit in part.bytes() {
+        place /= 10;
+        read += u64::from(digit - b'0') * place;
+    }
+    read
+}
+
+struct ClockHold {
+    _held: blocking::Sender<()>,
+}
+
+impl ClockHold {
+    fn start() -> Self {
+        let (held, let_go) = blocking::channel::<()>();
+        drop(tokio::task::spawn_blocking(move || {
+            let_go.recv_timeout(Duration::from_secs(60))
+        }));
+        Self { _held: held }
+    }
+}
+
+struct ClockHeld<F> {
+    run: Pin<Box<F>>,
+    delay: Arc<AtomicU64>,
+    waits_until: Option<time::Instant>,
+    hold: Option<ClockHold>,
+}
+
+impl<F: Future<Output = ()>> Future for ClockHeld<F> {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        let held = &mut *self;
+        held.delay.swap(0, Relaxed);
+        let turn = held.run.as_mut().poll(context);
+        let now = time::Instant::now();
+        if let Some(nanos) = held.delay.swap(0, Relaxed).checked_sub(1) {
+            held.waits_until = Some(now + Duration::from_nanos(nanos));
+        }
+        let waits = held.waits_until.is_some_and(|until| now < until);
+        if turn.is_ready() || waits {
+            held.hold = None;
+        } else if held.hold.is_none() {
+            held.hold = Some(ClockHold::start());
+        }
+        turn
+    }
+}
+
+async fn advance_to_retry(retries: &mut mpsc::UnboundedReceiver<RetryEvent>) -> RetryEvent {
+    for _ in 0..20 {
+        if let Ok(event) = retries.try_recv() {
+            return event;
+        }
+        time::advance(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("dial did not time out within 10s of virtual time");
+}
+
+#[tokio::test(start_paused = true)]
 async fn two_entry_slow_leader_recovery_after_short_dial_timeout_uses_answer_wait() {
+    const LONG: Duration = Duration::from_secs(600);
+
     install_crypto_provider();
     let dir = tempfile::tempdir().unwrap();
     let ca_path = dir.path().join("ca.pem");
@@ -2000,16 +2176,19 @@ async fn two_entry_slow_leader_recovery_after_short_dial_timeout_uses_answer_wai
     let hung_addr = hung.local_addr().unwrap();
     let standby_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let standby_addr = standby_socket.local_addr().unwrap();
-    let (standby_tx, mut standby_rx) = mpsc::unbounded_channel();
-    let routes = Router::new().fallback(move |request: HttpRequest| {
-        let standby_tx = standby_tx.clone();
-        async move {
-            if request.uri().path().ends_with("/Leader") {
-                return grpc([leads()], "0");
+    let standby_hits = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new().fallback({
+        let standby_hits = Arc::clone(&standby_hits);
+        move |request: HttpRequest| {
+            let standby_hits = Arc::clone(&standby_hits);
+            async move {
+                if request.uri().path().ends_with("/Leader") {
+                    return grpc([leads()], "0");
+                }
+                assert!(request.uri().path().ends_with("/Session"));
+                standby_hits.fetch_add(1, Relaxed);
+                grpc([not_leader(hung_addr)], "9")
             }
-            assert!(request.uri().path().ends_with("/Session"));
-            let _ = standby_tx.send(());
-            grpc([not_leader(hung_addr)], "9")
         }
     });
     let mut served = Served::new();
@@ -2025,106 +2204,109 @@ async fn two_entry_slow_leader_recovery_after_short_dial_timeout_uses_answer_wai
         PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
         None,
     );
-    let logs = CapturedLogs::start();
+    let delay = Arc::new(AtomicU64::new(0));
+    let (retry_tx, mut retries) = mpsc::unbounded_channel();
+    let _heard = subscribe(RetryHearing {
+        delay: Arc::clone(&delay),
+        retries: retry_tx,
+    });
     let dial = WorkerFollowerSettings::of(
         format!("{hung_addr},{standby_addr}"),
         Some(tls),
         "gw".to_owned(),
     );
-    let (keeper, _) = keeping(dial, &Arc::new(MemoryStore::new()));
-
-    let timeout_lines = || {
-        logs.text()
-            .lines()
-            .filter(|line| line.contains("no answer within"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+    let store = Arc::new(MemoryStore::new());
+    let (objects, call, _) = owner(&store);
+    let link = super::Link::idle();
+    let (progress, first_snapshot) = watch::channel(false);
+    let kept_store = Arc::clone(&store);
+    let started = time::Instant::now();
+    let (task, stop) = spawned(ClockHeld {
+        run: Box::pin(run(dial, link.clone(), store, objects, call, progress)),
+        delay,
+        waits_until: None,
+        hold: None,
+    });
+    let keeper = LinkKeeper {
+        link,
+        store: kept_store,
+        task,
+        stop,
+        first_snapshot,
+        reader: None,
+        cells: Cells::default(),
     };
-    let retry_lines = || {
-        logs.text()
-            .lines()
-            .filter(|line| line.contains("Retrying the controller's worker watch"))
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
 
-    let _first = time::timeout(WAIT, hung.accept()).await.unwrap().unwrap();
-    time::pause();
-    for _ in 0..20 {
-        if !timeout_lines().is_empty() {
-            break;
-        }
-        time::advance(Duration::from_millis(500)).await;
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
-    }
-
-    let steps = [
-        FIRST_RETRY,
-        FIRST_RETRY * 2,
-        QUICK_RETRY,
-        QUICK_RETRY + part_of("gw"),
-        QUICK_RETRY,
-        QUICK_RETRY,
-        QUICK_RETRY,
-    ];
-    let mut seen_retries = retry_lines().len();
-    let mut skips = 0usize;
-    let mut second = None;
-    for step in steps {
-        time::advance(step).await;
-        time::resume();
-        tokio::select! {
-            accepted = time::timeout(WAIT, hung.accept()) => {
-                second = Some(accepted.unwrap().unwrap());
-                break;
-            }
-            hit = time::timeout(WAIT, standby_rx.recv()) => {
-                hit.unwrap().unwrap();
-                until("skipped redirect retry log", || retry_lines().len() > seen_retries).await;
-                let retries = retry_lines();
-                let last = retries.last().unwrap();
-                assert!(
-                    last.contains(&standby_addr.to_string()) && last.contains("skipped="),
-                    "standby redirect to cooling hung leader must be skipped: {last}"
-                );
-                seen_retries = retries.len();
-                skips += 1;
-                time::pause();
-            }
-        }
-    }
-    let _second = second.expect("rotation dials hung leader again once cooldown lapses");
+    let _first = time::timeout(LONG, hung.accept()).await.unwrap().unwrap();
+    let first_retry = advance_to_retry(&mut retries).await;
+    assert_eq!(first_retry.address, hung_addr.to_string());
     assert!(
-        skips >= 5,
-        "standby stays healthy and skips redirects throughout cooldown: skips={skips}"
+        first_retry
+            .error
+            .contains(&format!("no answer within {MULTI_DIAL_WAIT:?}: the dial")),
+        "first rotation pick with healthy standby uses MULTI_DIAL_WAIT: {first_retry:?}"
+    );
+    assert_eq!(
+        first_retry.at.duration_since(started),
+        MULTI_DIAL_WAIT,
+        "first dial times out at MULTI_DIAL_WAIT without real-time drift"
     );
 
-    time::pause();
-    for _ in 0..20 {
-        if timeout_lines().len() >= 2 {
-            break;
+    let mut skips = 0usize;
+    let (second_at, _second) = loop {
+        tokio::select! {
+            biased;
+            event = time::timeout(LONG, retries.recv()) => {
+                let event = event.expect("retry event arrives").expect("subscriber lives");
+                assert_eq!(event.address, standby_addr.to_string());
+                assert_eq!(
+                    event.skipped.as_deref(),
+                    Some(hung_addr.to_string().as_str()),
+                    "standby redirect to cooling hung leader must be skipped: {event:?}"
+                );
+                skips += 1;
+            }
+            accepted = time::timeout(LONG, hung.accept()) => {
+                let stream = accepted
+                    .expect("rotation dials hung leader again once cooldown lapses")
+                    .unwrap();
+                break (time::Instant::now(), stream);
+            }
         }
-        time::advance(Duration::from_millis(500)).await;
-        for _ in 0..5 {
-            tokio::task::yield_now().await;
-        }
+    };
+    while let Ok(event) = retries.try_recv() {
+        assert_eq!(event.address, standby_addr.to_string());
+        assert_eq!(
+            event.skipped.as_deref(),
+            Some(hung_addr.to_string().as_str()),
+            "standby redirect to cooling hung leader must be skipped: {event:?}"
+        );
+        skips += 1;
     }
+    assert_eq!(
+        skips, 5,
+        "standby skips every redirect throughout the 5s cooldown with deterministic virtual time"
+    );
+    assert_eq!(standby_hits.load(Relaxed), 5);
+    assert_eq!(
+        second_at.duration_since(first_retry.at),
+        FIRST_RETRY * 3 + QUICK_RETRY * 4 + part_of("gw"),
+        "rotation returns to hung leader on the first wake after cooldown expires"
+    );
+
+    let second_retry = advance_to_retry(&mut retries).await;
     keeper.stop().await;
 
-    let lines = timeout_lines();
-    assert!(lines.len() >= 2, "expected two dial timeouts: {lines:?}");
+    assert_eq!(second_retry.address, hung_addr.to_string());
     assert!(
-        lines[0].contains(&hung_addr.to_string())
-            && lines[0].contains(&format!("no answer within {MULTI_DIAL_WAIT:?}: the dial")),
-        "first rotation pick with healthy standby uses MULTI_DIAL_WAIT: {}",
-        lines[0]
+        second_retry
+            .error
+            .contains(&format!("no answer within {ANSWER_WAIT:?}: the dial")),
+        "next rotation pick after short-dial timeout uses ANSWER_WAIT even with healthy standby: {second_retry:?}"
     );
-    assert!(
-        lines[1].contains(&hung_addr.to_string())
-            && lines[1].contains(&format!("no answer within {ANSWER_WAIT:?}: the dial")),
-        "next rotation pick after short-dial timeout uses ANSWER_WAIT even with healthy standby: {}",
-        lines[1]
+    assert_eq!(
+        second_retry.at.duration_since(second_at),
+        ANSWER_WAIT,
+        "upgraded rotation dial waits full ANSWER_WAIT"
     );
 }
