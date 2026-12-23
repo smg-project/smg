@@ -1,15 +1,15 @@
 //! Parameters named by an attribute, written from the table's own tags in the family's spelling
 //! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use openai_protocol::common::Tool;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::{
     calls,
-    schema::{self, Definitions},
-    values::{drop_uncompiled_patterns, narrowed, Kind, Root, Source, ValueOption},
+    schema::{self, kind, Definitions},
+    values::{Kind, Root, Source},
     CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -106,20 +106,21 @@ fn string_attribute_calls(
         parameter_close: tags.parameter_close,
         call_exits: &markers.call_exits,
     };
+    let nothing = || Grammar::ConstString(String::new());
     let invokes = tools
         .iter()
         .map(|tool| {
             let parameters = tool.function.parameters_schema();
             let arguments = if tool.function.strict == Some(true) {
                 let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
-                    parameter(
-                        format!("{}{key}\" string=\"", tags.parameter_open),
-                        held_value(Root(parameters), property, definitions, || ends.text()),
-                    )
+                    let value = held_value(Root(parameters), property, definitions, || ends.text());
+                    value.map_or_else(nothing, |value| {
+                        parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
+                    })
                 };
                 schema::arguments(parameters, held, || {
                     match parameters.get("additionalProperties") {
-                        Some(Value::Bool(false)) => Grammar::ConstString(String::new()),
+                        Some(Value::Bool(false)) => nothing(),
                         _ => any(),
                     }
                 })
@@ -160,40 +161,51 @@ fn json(schema: Value) -> Grammar {
     }
 }
 
-/// A strict tool's value: a tag spelling per type or constant its schema allows, a string's as text
-/// and any other's as JSON. JSON whose `$ref`s the engine would not find is held to its type alone.
+/// A strict tool's value: a string as text, and any other type as JSON held to the property's schema,
+/// or to its type alone where a `$ref` in it leads outside the definitions. `None` if none is allowed.
 fn held_value(
     root: Root<'_>,
     property: &Value,
     definitions: Definitions<'_>,
     text: impl Fn() -> Grammar,
-) -> Grammar {
-    let way = |option: ValueOption<'_>| {
-        let value = match (option.kind, option.source) {
+) -> Option<Grammar> {
+    let declared = kind(property, definitions);
+    let resolves = definitions.pointers_resolve(property);
+    let whole = || json(definitions.attached_to(property));
+    let (options, loose) = root.options_loosely(property);
+    if let (Some(kind), Some(_)) = (declared, loose) {
+        let string = kind == "string";
+        return Some(typed(string, if string { text() } else { whole() }));
+    }
+    let mut strings = Vec::new();
+    let mut values = Vec::new();
+    let mut held = HashSet::new();
+    for option in options {
+        match (option.kind, option.source) {
+            (Kind::String, _) if declared.is_some_and(|kind| kind != "string") => {}
             (Kind::String, Source::Literal(Value::String(word))) => {
-                Grammar::ConstString(word.clone())
+                strings.push(Grammar::ConstString(word.clone()));
             }
-            (Kind::String, _) => text(),
-            (_, Source::Literal(value)) => json(json!({"const": value})),
-            (kind, Source::Schema(schema)) => {
-                let schema = Value::Object(narrowed(schema, kind).into_owned());
-                if definitions.pointers_resolve(&schema) {
-                    let mut schema = definitions.attached_to(&schema);
-                    drop_uncompiled_patterns(&mut schema);
-                    json(schema)
-                } else {
-                    json(kind.any_schema())
+            (Kind::String, _) => strings.push(text()),
+            (kind, source) => {
+                let alone = !resolves || kind == Kind::Null || matches!(source, Source::Any);
+                let alone = alone.then_some(kind);
+                if held.insert(alone) {
+                    values.push(alone.map_or_else(whole, |kind| json(kind.any_schema())));
                 }
             }
-            (kind, Source::Any) => json(kind.any_schema()),
-        };
-        typed(option.kind == Kind::String, value)
-    };
-    let mut ways: Vec<Grammar> = root.options(property).into_iter().map(way).collect();
-    match ways.len() {
-        0 => any_value(text()),
-        1 => ways.swap_remove(0),
-        _ => Grammar::Or(ways),
+        }
+    }
+    let written = |string, ways| Some(typed(string, one_of(ways)?));
+    let ways = [written(true, strings), written(false, values)];
+    one_of(ways.into_iter().flatten().collect())
+}
+
+fn one_of(mut ways: Vec<Grammar>) -> Option<Grammar> {
+    if ways.len() > 1 {
+        Some(Grammar::Or(ways))
+    } else {
+        ways.pop()
     }
 }
 
@@ -309,70 +321,64 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_dsml_value_has_a_spelling_for_each_type_and_constant_its_schema_allows() {
-        let text = "true\">any_text";
-        let json = |schema: Value| format!("false\">{schema}");
-        let (int, null) = (
-            json(value!({"type": "integer"})),
-            json(value!({"type": "null"})),
-        );
-        let any_object = json(value!({"type": "object", "additionalProperties": true}));
-        let is = |value: Value| json(value!({"const": value}));
-        let word = |word: &str| format!("true\">{word}");
-        for (property, spellings) in [
-            (value!({"type": "string"}), vec![text.to_string()]),
-            (value!({"$ref": "#/properties/id"}), vec![int.clone()]),
-            (value!({"$ref": "#"}), vec![any_object]),
+    fn a_strict_dsml_value_is_text_for_a_string_and_json_held_to_its_schema_for_the_rest() {
+        let typed = |string: bool, value: Value| {
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": format!("{string}\">")},
+                value,
+            ]})
+        };
+        let word = |word: &str| value!({"type": "const_string", "value": word});
+        let json = |schema: Value| {
+            typed(
+                false,
+                value!({"type": "json_schema", "json_schema": schema}),
+            )
+        };
+        let or = |ways: &[Value]| value!({"type": "or", "elements": ways});
+        let unit = value!({"enum": ["c", "f"]});
+        let nullable = value!({"anyOf": [{"$ref": "#/$defs/Unit"}, {"type": "null"}]});
+        let units = value!({"type": "array", "items": {"$ref": "#/$defs/Unit"}});
+        let mut with_unit = units.clone();
+        with_unit["$defs"] = value!({"Unit": unit});
+        let either =
+            value!({"type": "object", "oneOf": [{"required": ["a"]}, {"required": ["b"]}]});
+        let mixed = value!({"enum": ["c", 1]});
+        let boolean = value!({"type": "boolean", "enum": [true]});
+        for (property, expected) in [
             (
-                value!({"type": "array", "items": {"type": "string", "pattern": r"^\p{L}+$"}}),
-                vec![json(value!({"type": "array", "items": {"type": "string"}}))],
-            ),
-            (value!({"type": "string", "const": "c"}), vec![word("c")]),
-            (
-                value!({"type": "boolean", "enum": [true]}),
-                vec![is(value!(true))],
-            ),
-            (
-                value!({"enum": ["c", null]}),
-                vec![word("c"), is(Value::Null)],
-            ),
-            (
-                value!({"anyOf": [{"$ref": "#/$defs/Unit"}, {"type": "null"}]}),
-                vec![word("c"), word("f"), null.clone()],
+                value!({"type": "string", "const": "c"}),
+                typed(true, word("c")),
             ),
             (
-                value!({"anyOf": [{"type": ["integer", "null"]}, {"enum": [1]}]}),
-                vec![int, null, is(value!(1))],
+                nullable,
+                or(&[
+                    typed(true, or(&[word("c"), word("f")])),
+                    json(value!({"type": "null"})),
+                ]),
+            ),
+            (units, json(with_unit)),
+            (mixed.clone(), or(&[typed(true, word("c")), json(mixed)])),
+            (boolean.clone(), json(boolean)),
+            (either.clone(), json(either)),
+            (
+                value!({"$ref": "#/properties/id"}),
+                json(value!({"type": "integer"})),
+            ),
+            (
+                value!({"$ref": "#"}),
+                json(value!({"type": "object", "additionalProperties": true})),
             ),
         ] {
             let parameters = value!({
                 "type": "object",
-                "properties": {"id": {"type": "integer"}, "x": property},
-                "$defs": {"Unit": {"enum": ["c", "f"]}},
+                "properties": {"id": {"type": "integer"}, "x": property, "never": false},
+                "$defs": {"Unit": unit},
             });
             let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("a", parameters)]);
-            let value = &tags[0]["content"]["elements"][1]["content"]["content"];
-            let ways = match value["type"].as_str() {
-                Some("or") => value["elements"].as_array().cloned().unwrap_or_default(),
-                _ => vec![value.clone()],
-            };
-            let written: Vec<String> = ways
-                .iter()
-                .map(|way| {
-                    let (open, content) = (&way["elements"][0]["value"], &way["elements"][1]);
-                    let content = match content["type"].as_str() {
-                        Some("const_string") => content["value"].as_str().map(str::to_string),
-                        Some("json_schema") => Some(content["json_schema"].to_string()),
-                        kind => kind.map(str::to_string),
-                    };
-                    format!(
-                        "{}{}",
-                        open.as_str().unwrap_or_default(),
-                        content.unwrap_or_default()
-                    )
-                })
-                .collect();
-            assert_eq!(written, spellings, "{property}");
+            let written = &tags[0]["content"]["elements"];
+            assert_eq!(written[1]["content"]["content"], expected, "{property}");
+            assert_eq!(written[2]["content"], word(""));
         }
     }
 
