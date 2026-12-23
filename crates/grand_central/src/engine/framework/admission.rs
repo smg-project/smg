@@ -18,7 +18,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, ReentrantMutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::Worker,
@@ -1109,7 +1109,8 @@ struct WorkerLoad {
     /// Set when an admission or restate read of `worker.load()` panics; a usage scrape's panic
     /// leaves it unset. Only `Held::restate` retries and clears it.
     load_panicked: AtomicBool,
-    room_lock: Option<Box<Mutex<()>>>,
+    /// Leaf lock held across each judgment of marks and room (under a booking shard or `kept`).
+    judging: ReentrantMutex<()>,
 }
 
 type DeferredObserverEvent = (Weak<Since>, Option<InFlightWake>, bool);
@@ -2023,6 +2024,7 @@ impl Held {
             }
             // Publish only the minimum over all rules, before rechecking the tally.
             load.near.state(near);
+            let judging = load.judging.lock();
             let mut freed_sized_room = false;
             let mut rooms = [[f64::INFINITY; BandEntries::LEVELS]; put_out::RULES];
             for (at, ((rule, _), part)) in load_limits.readings(load).zip(&member.parts).enumerate()
@@ -2127,8 +2129,7 @@ impl Held {
                     }
                 }
             }
-            if let Some(lock) = load.room_lock.as_deref() {
-                let _guard = lock.lock();
+            if load_limits.reads_request() {
                 if load.rejudge.load(SeqCst) {
                     since.invalidate_rooms();
                 } else if since.store_rooms(&rooms) && ready && !reads_full {
@@ -2139,6 +2140,7 @@ impl Held {
                 member.parts.fill(None);
             }
             let mut cleared = since.restated(was, is);
+            drop(judging);
             drop(turn);
             let recheck = load.rejudge.swap(false, SeqCst);
             let wake_recheck = recheck && sized_pool;
@@ -2251,7 +2253,7 @@ impl Held {
                 worker: (id, first, self.ranks),
                 report_at: AtomicU64::new(0),
                 load_panicked: AtomicBool::new(false),
-                room_lock: load_limits.reads_request().then(Box::default),
+                judging: ReentrantMutex::new(()),
             });
             load.near.state((i64::MAX, i64::MAX, i64::MAX));
             let reads_if = pool == 0 && load_limits.reads_in_flight();
