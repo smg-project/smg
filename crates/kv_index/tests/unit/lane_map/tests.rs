@@ -1335,7 +1335,7 @@ fn twin_buckets_handle_one_many_splits_downgrades_and_dead_entries() {
         Some(Bucket::One(r, 1)) if *r == p3
     ));
 
-    // Many refresh followed by post-refresh `take` returning `Some(true)` (bucket emptied).
+    // Many refresh followed by post-refresh `edit(_, false)` returning `Some(true)` (emptied).
     forwards.borrow_mut().clear();
     map.add_twin(p1, |_| Some((p1, key)), resolve_ref);
     forwards.borrow_mut().insert(p3, None);

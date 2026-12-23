@@ -380,22 +380,25 @@ struct Removal {
     offsets: Vec<u32>,
 }
 
+#[derive(Default)]
 struct RemovalBatch {
     work: Vec<Removal>,
     deferred: Vec<Removal>,
-    over_cap: Vec<u32>,
-    defer: bool,
+    over_cap: Vec<(u32, u32)>,
+    force: bool,
+    progress: bool,
 }
 
 impl RemovalBatch {
-    fn defer(&mut self, run: u32, offsets: &[u32]) -> bool {
-        if !self.defer {
+    fn defer(&mut self, run: u32, generation: u32, offsets: &[u32], high: usize) -> bool {
+        if self.force {
             return false;
         }
+        let rem = offsets.partition_point(|&o| (o as usize) <= high);
         self.deferred.push(Removal {
             run,
-            generation: None,
-            offsets: offsets.to_vec(),
+            generation: Some(generation),
+            offsets: offsets[..rem].to_vec(),
         });
         true
     }
@@ -708,33 +711,24 @@ impl ChainIndex {
                 return None;
             }
             let (run, writer) = self.slab.run_and_writer(at.run);
-            let (window, version) = run.snapshot_full(writer);
-            let generation = (version >> 32) as u32;
-            if expected.is_some_and(|w| w != generation) || window.len == 0 {
+            let (w, ver) = run.snapshot_full(writer);
+            if expected.is_some_and(|g| g != (ver >> 32) as u32) || w.len == 0 {
                 return None;
             }
-            if at.offset < window.len {
-                let pos = run.start.load(Ordering::Relaxed) + at.offset;
-                let idx = window.base + at.offset;
-                let content = self.arena.word(window.block + idx).load(Ordering::Relaxed);
-                let engine = self.arena.word(window.engine + idx).load(Ordering::Relaxed);
-                if run.confirm(version) {
-                    return Some((
-                        at,
-                        TwinKey {
-                            pos,
-                            content,
-                            engine,
-                        },
-                    ));
+            if at.offset < w.len {
+                let idx = w.base + at.offset;
+                let key = TwinKey {
+                    pos: run.start.load(Ordering::Relaxed) + at.offset,
+                    content: self.arena.word(w.block + idx).load(Ordering::Relaxed),
+                    engine: self.arena.word(w.engine + idx).load(Ordering::Relaxed),
+                };
+                if run.confirm(ver) {
+                    return Some((at, key));
                 }
                 continue;
             }
             match self.hop(at, expected) {
-                Hop::Next(next, next_gen) => {
-                    at = next;
-                    expected = Some(next_gen);
-                }
+                Hop::Next(next, g) => (at, expected) = (next, Some(g)),
                 Hop::Here(_) => {}
                 Hop::Gone => return None,
             }
@@ -1380,12 +1374,10 @@ impl ChainIndex {
                 range.iter().map(|stored| stored.seq_hash),
                 first,
                 |index, old, new| {
-                    if let Some(old) = old {
-                        if self.forwards_to(old, new) {
-                            return;
-                        }
-                        moved.push(old);
+                    if old.is_some_and(|old| self.forwards_to(old, new)) {
+                        return;
                     }
+                    moved.extend(old);
                     if index < placed.held {
                         twinned.push(new);
                     }
@@ -1933,23 +1925,17 @@ impl ChainIndex {
     #[cold]
     #[inline(never)]
     fn names_added(&self, map: &mut ChainBlockMap, twinned: &[BlockRef]) {
-        let resolve_place = |at| self.resolve_place(at);
-        let resolve_ref = |at| self.resolve(at).map(|(canonical, _)| canonical);
         for &at in twinned {
-            map.add_twin(at, resolve_place, resolve_ref);
+            map.add_twin(at, |r| self.resolve_place(r), |r| Some(self.resolve(r)?.0));
         }
     }
 
     #[cold]
     #[inline(never)]
     fn retain_last_names(&self, map: &mut ChainBlockMap, refs: &mut Vec<BlockRef>) {
-        let resolve_place = |at| self.resolve_place(at);
-        let resolve_ref = |at| self.resolve(at).map(|(canonical, _)| canonical);
-        refs.retain_mut(|at| {
-            map.release_name(*at, resolve_place, resolve_ref)
-                .inspect(|&c| *at = c)
-                .is_some()
-        });
+        let p = |r| self.resolve_place(r);
+        let f = |r| Some(self.resolve(r)?.0);
+        refs.retain_mut(|at| map.release_name(*at, p, f).inspect(|&c| *at = c).is_some());
     }
 
     /// Forget the named blocks of `worker`; unknown hashes are ignored.
@@ -1974,13 +1960,6 @@ impl ChainIndex {
             && refs.iter().any(|&at| self.is_stale_ref(at))
     }
 
-    #[cold]
-    #[inline(never)]
-    fn resolve_refs(&self, refs: &mut Vec<BlockRef>) {
-        let stale = |at| self.is_stale_ref(at);
-        resolve_refs_with(refs, stale, |at| self.resolve(at).map(|(c, _)| c));
-    }
-
     /// `true` where the index forgot blocks the worker still holds; the caller then forgets every
     /// block of the worker.
     fn apply_removals(&self, worker: u32, mut refs: Vec<BlockRef>) -> bool {
@@ -1989,7 +1968,11 @@ impl ChainIndex {
         }
         refs.sort_unstable_by_key(|at| at.run);
         if self.needs_removal_resolve(&refs) {
-            self.resolve_refs(&mut refs);
+            resolve_refs_with(
+                &mut refs,
+                |r| self.is_stale_ref(r),
+                |r| Some(self.resolve(r)?.0),
+            );
             refs.sort_unstable_by_key(|at| at.run);
         }
         let mut groups: InlineTwo<(BlockRef, &[BlockRef])> = InlineTwo::Empty;
@@ -2009,61 +1992,81 @@ impl ChainIndex {
             rest = next;
         }
         let mut offsets: Vec<u32> = Vec::with_capacity(refs.len());
-        let mut batch = RemovalBatch {
-            work: Vec::new(),
-            deferred: Vec::new(),
-            over_cap: Vec::new(),
-            defer: true,
-        };
+        let mut rb = RemovalBatch::default();
         let mut freed = FreedRuns::Empty;
         for &(first, same) in groups.as_slice().iter().rev() {
             offsets.clear();
             offsets.push(first.offset);
             offsets.extend(same.iter().map(|at| at.offset));
-            self.remove_from_run(
-                worker,
-                first.run,
-                None,
-                &mut offsets,
-                &mut batch,
-                &mut freed,
-            );
+            let f =
+                self.remove_from_run(worker, first.run, None, &mut offsets, &mut rb, &mut freed);
+            debug_assert!(!f);
             self.recycle(&mut freed);
-            if !batch.work.is_empty() {
-                self.drain_forwarded(worker, &mut batch, &mut freed);
+            if !rb.work.is_empty() {
+                let f = self.drain_forwarded(worker, &mut rb, &mut freed);
+                debug_assert!(!f);
             }
         }
-        let forgot = if batch.deferred.is_empty() {
-            false
-        } else {
-            batch.defer = false;
-            std::mem::swap(&mut batch.work, &mut batch.deferred);
-            self.drain_forwarded(worker, &mut batch, &mut freed)
-        };
-        for run_id in batch.over_cap {
-            let (run, writer) = self.slab.run_and_writer(run_id);
-            let mut meta = writer.meta.lock();
-            self.cap_prefix_holders(run_id, run, &mut meta, run.partials.load(Ordering::Relaxed));
+        let mut forgot = false;
+        while !rb.deferred.is_empty() {
+            rb.progress = false;
+            std::mem::swap(&mut rb.work, &mut rb.deferred);
+            forgot = self.drain_forwarded(worker, &mut rb, &mut freed);
+            debug_assert!(!forgot || rb.force);
+            if !rb.progress && !self.cap_over_cap(&mut rb.over_cap, true) {
+                rb.force = true;
+            }
         }
+        self.cap_over_cap(&mut rb.over_cap, false);
         forgot
+    }
+
+    fn cap_rank(&self, id: u32, generation: u32) -> u8 {
+        let (run, writer, cov) = self.slab.run_writer_and_coverage(id);
+        let meta = writer.meta.lock();
+        if meta.dead || run.generation() != generation {
+            return 0;
+        }
+        let p = run.partials.load(Ordering::Relaxed);
+        let e = self.arena.partial_entries(p);
+        if e.len() <= PARTIAL_CAP || !e.iter().all(|&(_, c)| c == e[0].1) {
+            return 0;
+        }
+        let trunc = coverage_is_empty(cov, self.coverage_words())
+            && run.children.load(Ordering::Relaxed) == NONE;
+        1 + u8::from(trunc)
     }
 
     #[cold]
     #[inline(never)]
-    fn drain_forwarded(
-        &self,
-        worker: u32,
-        batch: &mut RemovalBatch,
-        freed: &mut FreedRuns,
-    ) -> bool {
+    fn cap_over_cap(&self, over_cap: &mut Vec<(u32, u32)>, rescue: bool) -> bool {
+        over_cap.sort_by_cached_key(|&(id, generation)| self.cap_rank(id, generation));
+        while let Some((run_id, generation)) = over_cap.pop() {
+            let (run, writer) = self.slab.run_and_writer(run_id);
+            let mut meta = writer.meta.lock();
+            if meta.dead || run.generation() != generation {
+                continue;
+            }
+            let before = run.len();
+            self.cap_prefix_holders(run_id, run, &mut meta, run.partials.load(Ordering::Relaxed));
+            if rescue && run.len() < before {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drain_forwarded(&self, worker: u32, rb: &mut RemovalBatch, freed: &mut FreedRuns) -> bool {
         let mut forgot = false;
-        while let Some(mut removal) = batch.work.pop() {
+        while let Some(mut removal) = rb.work.pop() {
             forgot |= self.remove_from_run(
                 worker,
                 removal.run,
                 removal.generation,
                 &mut removal.offsets,
-                batch,
+                rb,
                 freed,
             );
             self.recycle(freed);
@@ -2077,7 +2080,7 @@ impl ChainIndex {
         run_id: u32,
         generation: Option<u32>,
         offsets: &mut Vec<u32>,
-        batch: &mut RemovalBatch,
+        rb: &mut RemovalBatch,
         freed: &mut FreedRuns,
     ) -> bool {
         if run_id == GONE {
@@ -2090,7 +2093,12 @@ impl ChainIndex {
         }
         let forwards = writer.forwards.load(Ordering::Relaxed);
         if forwards != NONE {
-            reforward(&self.arena, forwards, offsets, &mut batch.work);
+            reforward(
+                &self.arena,
+                (forwards, run.len() as u32),
+                offsets,
+                &mut rb.work,
+            );
         }
         if offsets.is_empty() {
             return false;
@@ -2101,7 +2109,7 @@ impl ChainIndex {
             return false;
         }
         let (forgot, has_holders) =
-            self.remove_ranges(worker, run_id, state, current, &mut meta, offsets, batch);
+            self.remove_ranges(worker, run_id, state, current, &mut meta, offsets, rb);
         if !has_holders && run.children.load(Ordering::Relaxed) == NONE {
             self.unlink_locked(run_id, &mut meta, freed);
         }
@@ -2117,7 +2125,7 @@ impl ChainIndex {
         current: Holding,
         meta: &mut RunMeta,
         offsets: &mut [u32],
-        batch: &mut RemovalBatch,
+        rb: &mut RemovalBatch,
     ) -> (bool, bool) {
         offsets.sort_unstable();
         let mut held = current.held(state.len);
@@ -2141,10 +2149,17 @@ impl ChainIndex {
         for (low, high) in ranges.into_iter().rev() {
             let mut end = high + 1;
             if end < held {
-                if self.split_locked(run_id, meta, end).is_ok() {
+                let p = state.run.partials.load(Ordering::Relaxed);
+                let over = self.arena.table_live(p) > PARTIAL_CAP;
+                if let Ok(suffix) = self.split_locked(run_id, meta, end) {
                     self.count_split(SplitCause::Hole);
+                    rb.progress = true;
+                    if over && suffix != GONE {
+                        rb.over_cap
+                            .push((suffix, self.slab.run(suffix).generation()));
+                    }
                     known = None;
-                } else if batch.defer(run_id, offsets) {
+                } else if rb.defer(run_id, state.run.generation(), offsets, high) {
                     break;
                 } else {
                     end = held;
@@ -2160,8 +2175,9 @@ impl ChainIndex {
             };
             let before = self.held_len_of(cur_state.len, cur_state.coverage, cur_state.partials);
             let kept = if self.set_holding_known(cur_state, cur_holding, worker, low) {
+                rb.progress = true;
                 low
-            } else if batch.defer(run_id, offsets) {
+            } else if rb.defer(run_id, state.run.generation(), offsets, high) {
                 break;
             } else {
                 clear(cur_state.coverage, worker);
@@ -2180,7 +2196,7 @@ impl ChainIndex {
         }
         let partials = state.run.partials.load(Ordering::Relaxed);
         if self.arena.table_live(partials) > PARTIAL_CAP {
-            batch.over_cap.push(run_id);
+            rb.over_cap.push((run_id, state.run.generation()));
         }
         (forgot, has_holders)
     }
@@ -2394,24 +2410,24 @@ impl ChainIndex {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn resolve_refs_with(
     refs: &mut Vec<BlockRef>,
     is_stale: impl Fn(BlockRef) -> bool,
     mut resolve_one: impl FnMut(BlockRef) -> Option<BlockRef>,
 ) {
-    loop {
+    while refs.iter().any(|&at| is_stale(at)) {
         refs.retain_mut(|at| !is_stale(*at) || resolve_one(*at).inspect(|&c| *at = c).is_some());
-        if !refs.iter().any(|&at| is_stale(at)) {
-            return;
-        }
     }
 }
 
 #[cold]
 #[inline(never)]
-fn reforward(arena: &WordArena, forwards: u32, offsets: &mut Vec<u32>, work: &mut Vec<Removal>) {
+fn reforward(a: &WordArena, (f, len): (u32, u32), offsets: &mut Vec<u32>, work: &mut Vec<Removal>) {
     let mut forwarded: FxHashMap<(u32, u32), Vec<u32>> = FxHashMap::default();
-    offsets.retain(|&offset| match arena.forwards_find(forwards, offset) {
+    let find = |o| if o < len { None } else { a.forwards_find(f, o) };
+    offsets.retain(|&offset| match find(offset) {
         Some((next, generation)) => {
             if next.run != GONE {
                 forwarded

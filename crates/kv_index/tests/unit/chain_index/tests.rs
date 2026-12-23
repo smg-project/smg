@@ -4411,12 +4411,7 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     let run_id = map.get(blocks[0].seq_hash).expect("mapped").run;
     let live_gen = index.slab.run(run_id).generation();
 
-    let mut batch = RemovalBatch {
-        work: Vec::new(),
-        deferred: Vec::new(),
-        over_cap: Vec::new(),
-        defer: false,
-    };
+    let mut batch = RemovalBatch::default();
     let mut freed = FreedRuns::Empty;
     let mut wrong_gen_offsets = vec![0];
     assert!(!index.remove_from_run(
@@ -5915,7 +5910,7 @@ fn deferred_full_to_partial_retries_after_batch_frees_partials_table() {
         assert_eq!(index.debug_blocks(), reference.blocks());
     }
 
-    // Non-twin `resolve_refs` path: `d` resolves to `R3 > R2` before `R2` frees its partials.
+    // Non-twin `resolve_refs_with` path: `d` resolves to `R3 > R2` before `R2` frees its partials.
     {
         let index = ChainIndex::with_max_workers(8);
         let mut reference = ReferenceIndexer::new();
@@ -5999,7 +5994,7 @@ fn prefix_holder_split_defers_until_required_hole_splits_finish() {
         (index, reference, a, ma, abc, pq, r3)
     };
 
-    // 1 slab slot left: hole split on R2 takes it; R3 prefix-holder split waits until Pass 3.
+    // 1 slab slot left: hole split on R2 takes it; R3 prefix-holder split waits past retries.
     {
         let (index, mut reference, a, mut ma, abc, pq, _) = setup(PARTIAL_CAP);
         let splits_before = index.splits_hole.load(Ordering::Relaxed);
@@ -6017,7 +6012,7 @@ fn prefix_holder_split_defers_until_required_hole_splits_finish() {
         assert!(index.slab.free.is_empty());
     }
 
-    // 2 slab slots left: hole split takes the first, Pass 3 prefix-holder split takes the second.
+    // 2 slab slots left: hole split takes the first, post-retry prefix-holder split the second.
     {
         let (index, mut reference, a, mut ma, abc, pq, _) = setup(PARTIAL_CAP);
         let splits_before = index.splits_hole.load(Ordering::Relaxed);
@@ -6035,15 +6030,10 @@ fn prefix_holder_split_defers_until_required_hole_splits_finish() {
         assert!(index.slab.free.is_empty());
     }
 
-    // 15 other workers (A becomes 16th == PARTIAL_CAP): R3 is not queued for Pass 3 split.
+    // 15 other workers (A becomes 16th == PARTIAL_CAP): R3 is not queued in `over_cap`.
     {
         let (index, _, a, _, _, _, r3) = setup(PARTIAL_CAP - 1);
-        let mut batch = RemovalBatch {
-            work: Vec::new(),
-            deferred: Vec::new(),
-            over_cap: Vec::new(),
-            defer: true,
-        };
+        let mut batch = RemovalBatch::default();
         let mut freed = FreedRuns::Empty;
         let mut offsets = vec![1];
         assert!(!index.remove_from_run(a, r3, None, &mut offsets, &mut batch, &mut freed));
@@ -6144,4 +6134,786 @@ fn hop_skips_forwarding_scan_below_window_len() {
         reference.apply_removed(a, &twin_names);
         assert_eq!(index.debug_blocks(), reference.blocks());
     }
+}
+
+#[test]
+fn over_cap_truncation_split_frees_partials_before_forced_retry() {
+    let index = ChainIndex::with_max_workers(32);
+    let mut reference = ReferenceIndexer::new();
+    let a = index.intern_worker("a").expect("a");
+    let mut ma = ChainBlockMap::default();
+    let pq = blocks_of(&[content(1010, 0), content(1010, 1)]);
+    let xy = blocks_of(&[content(1011, 0), content(1011, 1)]);
+    index.apply_stored(a, &pq, None, &mut ma).expect("a pq");
+    reference.apply_stored(a, &pq, None).expect("ref a pq");
+    index.apply_stored(a, &xy, None, &mut ma).expect("a xy");
+    reference.apply_stored(a, &xy, None).expect("ref a xy");
+
+    for i in 0..8 {
+        let w = index.intern_worker(&format!("p-{i}")).expect("p");
+        let mut mw = ChainBlockMap::default();
+        index.apply_stored(w, &pq[..1], None, &mut mw).expect("p");
+        reference.apply_stored(w, &pq[..1], None).expect("ref p");
+    }
+    for i in 0..PARTIAL_CAP {
+        let w = index.intern_worker(&format!("x-{i}")).expect("x");
+        let mut mw = ChainBlockMap::default();
+        index.apply_stored(w, &xy[..1], None, &mut mw).expect("x");
+        reference.apply_stored(w, &xy[..1], None).expect("ref x");
+    }
+    let r1 = ma.get(pq[0].seq_hash).expect("r1").run;
+    let r2 = ma.get(xy[0].seq_hash).expect("r2").run;
+    assert!(r2 > r1);
+    while index.arena.free_partials[4].pop().is_some() {}
+    while index.arena.free_tables[0].pop().is_some() {}
+    index
+        .arena
+        .next
+        .store((WORD_DIR * WORD_CHUNK - 6) as u64, Ordering::Relaxed);
+
+    let batch = [pq[1].seq_hash, xy[1].seq_hash];
+    index.apply_removed(a, &batch, &mut ma);
+    reference.apply_removed(a, &batch);
+    assert_eq!(index.worker_block_count(a), 2);
+    assert_eq!(ma.len(), 2);
+    assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 1);
+    assert_eq!(index.debug_blocks(), reference.blocks());
+}
+
+#[test]
+fn over_cap_and_deferred_skip_dead_and_reincarnated_runs() {
+    // Stale (run_id, gen) in over_cap skips a reincarnated suffix with 17 partials and a child.
+    {
+        let index = ChainIndex::with_max_workers(32);
+        let a = index.intern_worker("a").expect("a");
+        let b = index.intern_worker("b").expect("b");
+        let c = index.intern_worker("c").expect("c");
+        let d = index.intern_worker("d").expect("d");
+        let mut ma = ChainBlockMap::default();
+        let mut mb = ChainBlockMap::default();
+        let mut mc = ChainBlockMap::default();
+        let mut md = ChainBlockMap::default();
+        let mut peers: Vec<(u32, ChainBlockMap)> = Vec::new();
+        for i in 0..PARTIAL_CAP {
+            let w = index.intern_worker(&format!("w-{i}")).expect("w");
+            peers.push((w, ChainBlockMap::default()));
+        }
+
+        let victim = blocks_of(&[content(1012, 0), content(1012, 1)]);
+        index
+            .apply_stored(a, &victim, None, &mut ma)
+            .expect("victim");
+        for (w, mw) in &mut peers {
+            index.apply_stored(*w, &victim[..1], None, mw).expect("vp");
+        }
+        let r_id = ma.get(victim[0].seq_hash).expect("r").run;
+        let gen_old = index.slab.run(r_id).generation();
+        let mut batch = RemovalBatch::default();
+        let mut freed = FreedRuns::Empty;
+        assert!(!index.remove_from_run(a, r_id, None, &mut vec![1], &mut batch, &mut freed));
+        ma.remove(victim[1].seq_hash);
+        assert_eq!(batch.over_cap, vec![(r_id, gen_old)]);
+
+        let branch0 = blocks_of(&[
+            content(1013, 0),
+            content(1013, 1),
+            content(1013, 2),
+            content(1013, 3),
+        ]);
+        let branch1 = blocks_of(&[
+            content(1013, 0),
+            content(1013, 1),
+            content(1013, 2),
+            content(1014, 3),
+        ]);
+        index.apply_stored(b, &branch0, None, &mut mb).expect("b0");
+        index.apply_stored(c, &branch1, None, &mut mc).expect("b1");
+        index.apply_removed(
+            c,
+            &[
+                branch1[0].seq_hash,
+                branch1[1].seq_hash,
+                branch1[2].seq_hash,
+            ],
+            &mut mc,
+        );
+        index.apply_stored(d, &branch0, None, &mut md).expect("d");
+        for (w, mw) in &mut peers {
+            index.apply_stored(*w, &branch0[..2], None, mw).expect("sp");
+        }
+        let s_id = mb.get(branch0[0].seq_hash).expect("s").run;
+        let child_run = mc.get(branch1[3].seq_hash).expect("child").run;
+        let mut d_batch = RemovalBatch::default();
+        assert!(!index.remove_from_run(d, s_id, None, &mut vec![2, 3], &mut d_batch, &mut freed));
+        md.remove(branch0[2].seq_hash);
+        md.remove(branch0[3].seq_hash);
+
+        index.apply_removed(a, &[victim[0].seq_hash], &mut ma);
+        for (w, mw) in &mut peers {
+            index.apply_removed(*w, &[victim[0].seq_hash], mw);
+        }
+        assert!(index.slab.writer(r_id).meta.lock().dead);
+
+        let mut hole_batch = RemovalBatch::default();
+        assert!(!index.remove_from_run(b, s_id, None, &mut vec![0], &mut hole_batch, &mut freed));
+        mb.remove(branch0[0].seq_hash);
+        assert_eq!(index.slab.run(r_id).generation(), gen_old + 1);
+        assert_eq!(
+            index.slab.writer(child_run).parent.load(Ordering::Relaxed),
+            r_id
+        );
+
+        assert!(!index.cap_over_cap(&mut batch.over_cap, false));
+        assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            index.slab.writer(child_run).parent.load(Ordering::Relaxed),
+            r_id
+        );
+
+        index.apply_cleared(a, &mut ma);
+        index.apply_cleared(b, &mut mb);
+        index.apply_cleared(c, &mut mc);
+        index.apply_cleared(d, &mut md);
+        for (w, mw) in &mut peers {
+            index.apply_cleared(*w, mw);
+        }
+        assert!(index.is_empty());
+    }
+
+    // Live run with `meta.dead = true` is rejected by both `cap_rank` and `cap_over_cap`.
+    {
+        let index = ChainIndex::with_max_workers(32);
+        let a = index.intern_worker("a").expect("a");
+        let mut ma = ChainBlockMap::default();
+        let blocks = blocks_of(&[content(1015, 0), content(1015, 1)]);
+        index.apply_stored(a, &blocks, None, &mut ma).expect("a");
+        for i in 0..PARTIAL_CAP {
+            let w = index.intern_worker(&format!("d-{i}")).expect("d");
+            let mut mw = ChainBlockMap::default();
+            index
+                .apply_stored(w, &blocks[..1], None, &mut mw)
+                .expect("p");
+        }
+        let r_id = ma.get(blocks[0].seq_hash).expect("r").run;
+        let gen = index.slab.run(r_id).generation();
+        let mut batch = RemovalBatch::default();
+        let mut freed = FreedRuns::Empty;
+        assert!(!index.remove_from_run(a, r_id, None, &mut vec![1], &mut batch, &mut freed));
+        assert_eq!(index.cap_rank(r_id, gen), 2);
+        index.slab.writer(r_id).meta.lock().dead = true;
+        assert_eq!(index.cap_rank(r_id, gen), 0);
+        assert!(!index.cap_over_cap(&mut vec![(r_id, gen)], true));
+        assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 0);
+        index.slab.writer(r_id).meta.lock().dead = false;
+    }
+
+    // Stale generation in `batch.deferred` skips a reincarnated run slot.
+    {
+        let index = ChainIndex::with_max_workers(16);
+        let a = index.intern_worker("a").expect("a");
+        let mut ma = ChainBlockMap::default();
+        let first = blocks_of(&[content(1016, 0), content(1016, 1)]);
+        index.apply_stored(a, &first, None, &mut ma).expect("first");
+        let mut peers: Vec<(u32, ChainBlockMap)> = Vec::new();
+        for i in 0..8 {
+            let w = index.intern_worker(&format!("g-{i}")).expect("g");
+            let mut mw = ChainBlockMap::default();
+            index
+                .apply_stored(w, &first[..1], None, &mut mw)
+                .expect("p");
+            peers.push((w, mw));
+        }
+        let r_id = ma.get(first[0].seq_hash).expect("r").run;
+        let gen_old = index.slab.run(r_id).generation();
+        while index.arena.free_partials[4].pop().is_some() {}
+        let saved_next = index.arena.next.load(Ordering::Relaxed);
+        index
+            .arena
+            .next
+            .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+        let mut batch = RemovalBatch::default();
+        let mut freed = FreedRuns::Empty;
+        assert!(!index.remove_from_run(a, r_id, None, &mut vec![1], &mut batch, &mut freed));
+        assert_eq!(batch.deferred.len(), 1);
+        assert_eq!(batch.deferred[0].generation, Some(gen_old));
+        index.arena.next.store(saved_next, Ordering::Relaxed);
+
+        index.apply_removed(a, &[first[0].seq_hash, first[1].seq_hash], &mut ma);
+        for (w, mw) in &mut peers {
+            index.apply_removed(*w, &[first[0].seq_hash], mw);
+        }
+        let reborn = blocks_of(&[content(1017, 0), content(1017, 1)]);
+        index
+            .apply_stored(a, &reborn, None, &mut ma)
+            .expect("reborn");
+        assert_eq!(ma.get(reborn[0].seq_hash).expect("reborn").run, r_id);
+        assert_eq!(index.slab.run(r_id).generation(), gen_old + 1);
+
+        std::mem::swap(&mut batch.work, &mut batch.deferred);
+        assert!(!index.drain_forwarded(a, &mut batch, &mut freed));
+        assert_eq!(index.worker_block_count(a), 2);
+    }
+}
+
+#[test]
+fn concurrent_hole_split_queues_over_cap_suffix_to_restore_partial_bound() {
+    // 17 partials unlocked on R: concurrent hole split queues suffix and restores PARTIAL_CAP.
+    {
+        let index = ChainIndex::with_max_workers(32);
+        let mut reference = ReferenceIndexer::new();
+        let a = index.intern_worker("a").expect("a");
+        let b = index.intern_worker("b").expect("b");
+        let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let abc = blocks_of(&[content(1018, 0), content(1018, 1), content(1018, 2)]);
+        index.apply_stored(a, &abc, None, &mut ma).expect("a");
+        reference.apply_stored(a, &abc, None).expect("ref a");
+        index.apply_stored(b, &abc, None, &mut mb).expect("b");
+        reference.apply_stored(b, &abc, None).expect("ref b");
+        for i in 0..PARTIAL_CAP {
+            let w = index.intern_worker(&format!("h-{i}")).expect("h");
+            let mut mw = ChainBlockMap::default();
+            index.apply_stored(w, &abc[..2], None, &mut mw).expect("p");
+            reference.apply_stored(w, &abc[..2], None).expect("ref p");
+        }
+        let r_id = ma.get(abc[0].seq_hash).expect("r").run;
+        let mut a_batch = RemovalBatch::default();
+        let mut freed = FreedRuns::Empty;
+        assert!(!index.remove_from_run(a, r_id, None, &mut vec![2], &mut a_batch, &mut freed));
+        ma.remove(abc[2].seq_hash);
+        reference.apply_removed(a, &[abc[2].seq_hash]);
+
+        index.apply_removed(b, &[abc[0].seq_hash], &mut mb);
+        reference.apply_removed(b, &[abc[0].seq_hash]);
+        assert!(index.stats().max_partials <= PARTIAL_CAP);
+        assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 1);
+        assert_eq!(index.debug_blocks(), reference.blocks());
+    }
+
+    // Exactly PARTIAL_CAP (16) partials before a hole split must not queue the suffix.
+    {
+        let index = ChainIndex::with_max_workers(32);
+        let a = index.intern_worker("a").expect("a");
+        let b = index.intern_worker("b").expect("b");
+        let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let abc = blocks_of(&[content(1019, 0), content(1019, 1), content(1019, 2)]);
+        index.apply_stored(a, &abc, None, &mut ma).expect("a");
+        index.apply_stored(b, &abc, None, &mut mb).expect("b");
+        for i in 0..PARTIAL_CAP - 1 {
+            let w = index.intern_worker(&format!("b-{i}")).expect("b");
+            let mut mw = ChainBlockMap::default();
+            index.apply_stored(w, &abc[..2], None, &mut mw).expect("p");
+        }
+        let r_id = ma.get(abc[0].seq_hash).expect("r").run;
+        let mut freed = FreedRuns::Empty;
+        let mut a_batch = RemovalBatch::default();
+        assert!(!index.remove_from_run(a, r_id, None, &mut vec![2], &mut a_batch, &mut freed));
+        let mut b_batch = RemovalBatch::default();
+        assert!(!index.remove_from_run(b, r_id, None, &mut vec![0], &mut b_batch, &mut freed));
+        assert!(b_batch.over_cap.is_empty());
+    }
+}
+
+#[test]
+fn late_deferral_trims_completed_offsets_and_reforward_skips_below_len() {
+    // Higher range succeeds, lower range defers: deferred offsets keep only `<= high`.
+    {
+        let index = ChainIndex::with_max_workers(8);
+        let a = index.intern_worker("a").expect("a");
+        let mut ma = ChainBlockMap::default();
+        let blocks = blocks_of(&[
+            content(1020, 0),
+            content(1020, 1),
+            content(1020, 2),
+            content(1020, 3),
+            content(1020, 4),
+        ]);
+        index.apply_stored(a, &blocks, None, &mut ma).expect("a");
+        let r_id = ma.get(blocks[0].seq_hash).expect("r").run;
+        let r_gen = index.slab.run(r_id).generation();
+        index
+            .slab
+            .next
+            .store((RUN_DIR * RUN_CHUNK) as u32, Ordering::Relaxed);
+        let mut batch = RemovalBatch::default();
+        let mut freed = FreedRuns::Empty;
+        let mut offsets = vec![0, 1, 4];
+        assert!(!index.remove_from_run(a, r_id, None, &mut offsets, &mut batch, &mut freed));
+        assert_eq!(batch.deferred.len(), 1);
+        assert_eq!(batch.deferred[0].generation, Some(r_gen));
+        assert_eq!(batch.deferred[0].offsets, vec![0, 1]);
+    }
+
+    // White-box `reforward`: offsets `< len` skip `forwards_find`, offsets `>= len` forward.
+    {
+        let index = ChainIndex::with_max_workers(8);
+        let fake = index
+            .arena
+            .alloc_forwards(MIN_TABLE_SLOTS)
+            .expect("forwards");
+        assert!(index.arena.forwards_push(fake, 4, 99, 7));
+        assert!(index.arena.forwards_push(fake, 0, GONE, 0));
+        let mut offsets = vec![2, 4];
+        let mut work = Vec::new();
+        reforward(&index.arena, (fake, 4), &mut offsets, &mut work);
+        assert_eq!(offsets, vec![2]);
+        assert_eq!(work.len(), 1);
+        assert_eq!((work[0].run, work[0].generation), (99, Some(7)));
+        assert_eq!(work[0].offsets, vec![0]);
+        index.arena.free_table(fake);
+    }
+
+    // Alternating-hole late deferral retries after lower-ID leaves free slab slots.
+    {
+        let index = ChainIndex::with_max_workers(8);
+        let mut reference = ReferenceIndexer::new();
+        let a = index.intern_worker("a").expect("a");
+        let mut ma = ChainBlockMap::default();
+        let leaf1 = blocks_of(&[content(1021, 0)]);
+        let leaf2 = blocks_of(&[content(1022, 0)]);
+        let leaf3 = blocks_of(&[content(1043, 0)]);
+        let chain: Vec<ContentHash> = (0..8).map(|p| content(1023, p)).collect();
+        let blocks = blocks_of(&chain);
+        for slice in [&leaf1[..], &leaf2[..], &leaf3[..], &blocks[..]] {
+            index.apply_stored(a, slice, None, &mut ma).expect("store");
+            reference.apply_stored(a, slice, None).expect("ref store");
+        }
+        assert!(index.slab.free.is_empty());
+        index
+            .slab
+            .next
+            .store((RUN_DIR * RUN_CHUNK - 1) as u32, Ordering::Relaxed);
+        let batch = [
+            blocks[0].seq_hash,
+            blocks[2].seq_hash,
+            blocks[4].seq_hash,
+            blocks[6].seq_hash,
+            leaf1[0].seq_hash,
+            leaf2[0].seq_hash,
+            leaf3[0].seq_hash,
+        ];
+        index.apply_removed(a, &batch, &mut ma);
+        reference.apply_removed(a, &batch);
+        assert_eq!(index.worker_block_count(a), 4);
+        assert_eq!(index.debug_blocks(), reference.blocks());
+    }
+}
+
+#[test]
+fn cap_rank_orders_truncation_freeing_before_slab_consuming_and_mixed() {
+    let index = ChainIndex::with_max_workers(32);
+    let a = index.intern_worker("a").expect("a");
+    let b = index.intern_worker("b").expect("b");
+    let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let mut peers: Vec<(u32, ChainBlockMap)> = (0..PARTIAL_CAP)
+        .map(|i| {
+            (
+                index.intern_worker(&format!("r-{i}")).expect("r"),
+                ChainBlockMap::default(),
+            )
+        })
+        .collect();
+
+    // 1 partial (< PARTIAL_CAP) -> rank 0.
+    let one = blocks_of(&[content(1024, 0), content(1024, 1)]);
+    index.apply_stored(a, &one, None, &mut ma).expect("one");
+    index
+        .apply_stored(peers[0].0, &one[..1], None, &mut peers[0].1)
+        .expect("one p");
+    let r_one = ma.get(one[0].seq_hash).expect("r_one").run;
+    assert_eq!(index.cap_rank(r_one, index.slab.run(r_one).generation()), 0);
+
+    // 16 equal partials (== PARTIAL_CAP) -> rank 0.
+    let sixteen = blocks_of(&[content(1025, 0), content(1025, 1)]);
+    index.apply_stored(a, &sixteen, None, &mut ma).expect("16");
+    for (w, mw) in &mut peers {
+        index.apply_stored(*w, &sixteen[..1], None, mw).expect("p");
+    }
+    let r_16 = ma.get(sixteen[0].seq_hash).expect("r_16").run;
+    assert_eq!(index.cap_rank(r_16, index.slab.run(r_16).generation()), 0);
+
+    // 17 mixed partials, no Full holder, no children -> rank 0.
+    let mixed = blocks_of(&[content(1026, 0), content(1026, 1), content(1026, 2)]);
+    index.apply_stored(a, &mixed, None, &mut ma).expect("mixed");
+    for (i, (w, mw)) in peers.iter_mut().enumerate() {
+        let len = if i < 8 { 1 } else { 2 };
+        index.apply_stored(*w, &mixed[..len], None, mw).expect("mp");
+    }
+    let r_mix = ma.get(mixed[0].seq_hash).expect("r_mix").run;
+    let mut rb = RemovalBatch::default();
+    let mut freed = FreedRuns::Empty;
+    assert!(!index.remove_from_run(a, r_mix, None, &mut vec![2], &mut rb, &mut freed));
+    assert_eq!(index.cap_rank(r_mix, index.slab.run(r_mix).generation()), 0);
+
+    // 17 equal partials + Full holder + no children -> rank 1.
+    let full = blocks_of(&[content(1027, 0), content(1027, 1)]);
+    index.apply_stored(a, &full, None, &mut ma).expect("full a");
+    index.apply_stored(b, &full, None, &mut mb).expect("full b");
+    for (w, mw) in &mut peers {
+        index.apply_stored(*w, &full[..1], None, mw).expect("fp");
+    }
+    let r_full = ma.get(full[0].seq_hash).expect("r_full").run;
+    assert!(!index.remove_from_run(a, r_full, None, &mut vec![1], &mut rb, &mut freed));
+    assert_eq!(
+        index.cap_rank(r_full, index.slab.run(r_full).generation()),
+        1
+    );
+
+    // 17 equal partials + no Full holder + child -> rank 1.
+    let child0 = blocks_of(&[content(1028, 0), content(1028, 1), content(1028, 2)]);
+    let child1 = blocks_of(&[content(1028, 0), content(1028, 1), content(1029, 2)]);
+    index.apply_stored(a, &child0, None, &mut ma).expect("c0");
+    index.apply_stored(b, &child1, None, &mut mb).expect("c1");
+    index.apply_removed(b, &[child1[0].seq_hash, child1[1].seq_hash], &mut mb);
+    for (w, mw) in &mut peers {
+        index.apply_stored(*w, &child0[..1], None, mw).expect("cp");
+    }
+    let r_child = ma.get(child0[0].seq_hash).expect("r_child").run;
+    assert!(!index.remove_from_run(a, r_child, None, &mut vec![1, 2], &mut rb, &mut freed));
+    assert_eq!(
+        index.cap_rank(r_child, index.slab.run(r_child).generation()),
+        1
+    );
+
+    // 17 equal partials + no Full holder + no children -> rank 2 (wrong gen & dead -> 0).
+    let trunc = blocks_of(&[content(1030, 0), content(1030, 1)]);
+    index.apply_stored(a, &trunc, None, &mut ma).expect("trunc");
+    for (w, mw) in &mut peers {
+        index.apply_stored(*w, &trunc[..1], None, mw).expect("tp");
+    }
+    let r_trunc = ma.get(trunc[0].seq_hash).expect("r_trunc").run;
+    let g_trunc = index.slab.run(r_trunc).generation();
+    assert!(!index.remove_from_run(a, r_trunc, None, &mut vec![1], &mut rb, &mut freed));
+    assert_eq!(index.cap_rank(r_trunc, g_trunc), 2);
+    assert_eq!(index.cap_rank(r_trunc, g_trunc.wrapping_add(1)), 0);
+    index.slab.writer(r_trunc).meta.lock().dead = true;
+    assert_eq!(index.cap_rank(r_trunc, g_trunc), 0);
+    index.slab.writer(r_trunc).meta.lock().dead = false;
+}
+
+#[test]
+fn over_cap_rescue_prefers_zero_slab_freeing_over_slab_consuming() {
+    // Both push orders: `[R_mixed, R_trunc]` and `[R_trunc, R_mixed]` rescue deferred R1.
+    for trunc_first in [false, true] {
+        let index = ChainIndex::with_max_workers(32);
+        let mut reference = ReferenceIndexer::new();
+        let a = index.intern_worker("a").expect("a");
+        let b = index.intern_worker("b").expect("b");
+        let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let mut peers: Vec<(u32, ChainBlockMap)> = (0..PARTIAL_CAP)
+            .map(|i| {
+                (
+                    index.intern_worker(&format!("s-{i}")).expect("s"),
+                    ChainBlockMap::default(),
+                )
+            })
+            .collect();
+
+        let r1_blocks = blocks_of(&[content(1031, 0), content(1031, 1), content(1031, 2)]);
+        let mix_blocks = blocks_of(&[content(1032, 0), content(1032, 1), content(1032, 2)]);
+        let trunc_blocks = blocks_of(&[content(1033, 0), content(1033, 1)]);
+
+        index
+            .apply_stored(a, &r1_blocks, None, &mut ma)
+            .expect("r1");
+        reference.apply_stored(a, &r1_blocks, None).expect("ref r1");
+        index
+            .apply_stored(b, &r1_blocks, None, &mut mb)
+            .expect("b r1");
+        reference
+            .apply_stored(b, &r1_blocks, None)
+            .expect("ref b r1");
+        for (w, mw) in peers.iter_mut().take(9) {
+            index
+                .apply_stored(*w, &r1_blocks[..2], None, mw)
+                .expect("p");
+            reference
+                .apply_stored(*w, &r1_blocks[..2], None)
+                .expect("ref p");
+        }
+
+        let setup_mix = |ma: &mut ChainBlockMap,
+                         mb: &mut ChainBlockMap,
+                         peers: &mut [(u32, ChainBlockMap)],
+                         reference: &mut ReferenceIndexer| {
+            index.apply_stored(a, &mix_blocks, None, ma).expect("mix a");
+            reference
+                .apply_stored(a, &mix_blocks, None)
+                .expect("ref mix a");
+            index.apply_stored(b, &mix_blocks, None, mb).expect("mix b");
+            reference
+                .apply_stored(b, &mix_blocks, None)
+                .expect("ref mix b");
+            for (i, (w, mw)) in peers.iter_mut().enumerate() {
+                let len = if i < 8 { 1 } else { 2 };
+                index
+                    .apply_stored(*w, &mix_blocks[..len], None, mw)
+                    .expect("mp");
+                reference
+                    .apply_stored(*w, &mix_blocks[..len], None)
+                    .expect("ref mp");
+            }
+        };
+        let setup_trunc = |ma: &mut ChainBlockMap,
+                           peers: &mut [(u32, ChainBlockMap)],
+                           reference: &mut ReferenceIndexer| {
+            index
+                .apply_stored(a, &trunc_blocks, None, ma)
+                .expect("trunc a");
+            reference
+                .apply_stored(a, &trunc_blocks, None)
+                .expect("ref trunc a");
+            for (w, mw) in peers.iter_mut() {
+                index
+                    .apply_stored(*w, &trunc_blocks[..1], None, mw)
+                    .expect("tp");
+                reference
+                    .apply_stored(*w, &trunc_blocks[..1], None)
+                    .expect("ref tp");
+            }
+        };
+
+        if trunc_first {
+            setup_mix(&mut ma, &mut mb, &mut peers, &mut reference);
+            setup_trunc(&mut ma, &mut peers, &mut reference);
+        } else {
+            setup_trunc(&mut ma, &mut peers, &mut reference);
+            setup_mix(&mut ma, &mut mb, &mut peers, &mut reference);
+        }
+
+        while index.arena.free_partials[4].pop().is_some() {}
+        while index.arena.free_tables[0].pop().is_some() {}
+        assert!(index.slab.free.is_empty());
+        index
+            .slab
+            .next
+            .store((RUN_DIR * RUN_CHUNK - 1) as u32, Ordering::Relaxed);
+        index
+            .arena
+            .next
+            .store((WORD_DIR * WORD_CHUNK - 24) as u64, Ordering::Relaxed);
+
+        let batch = [
+            r1_blocks[0].seq_hash,
+            mix_blocks[2].seq_hash,
+            trunc_blocks[1].seq_hash,
+        ];
+        index.apply_removed(a, &batch, &mut ma);
+        reference.apply_removed(a, &batch);
+        assert_eq!(index.worker_block_count(a), 5);
+        assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 1);
+        assert!(index.slab.free.is_empty());
+        assert_eq!(index.debug_blocks(), reference.blocks());
+    }
+
+    // Failed AtCap entry alone returns `false`, and ahead of a succeeding entry lets rescue succeed.
+    {
+        let index = ChainIndex::with_max_workers(32);
+        let a = index.intern_worker("a").expect("a");
+        let b = index.intern_worker("b").expect("b");
+        let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let mut peers: Vec<(u32, ChainBlockMap)> = (0..PARTIAL_CAP)
+            .map(|i| {
+                (
+                    index.intern_worker(&format!("f-{i}")).expect("f"),
+                    ChainBlockMap::default(),
+                )
+            })
+            .collect();
+
+        let ok_blocks = blocks_of(&[content(1034, 0), content(1034, 1), content(1034, 2)]);
+        let fail_blocks = blocks_of(&[content(1035, 0), content(1035, 1)]);
+        index
+            .apply_stored(a, &ok_blocks, None, &mut ma)
+            .expect("ok");
+        index
+            .apply_stored(b, &ok_blocks, None, &mut mb)
+            .expect("ok b");
+        index.apply_removed(b, &[ok_blocks[2].seq_hash], &mut mb);
+        index.apply_removed(a, &[ok_blocks[2].seq_hash], &mut ma);
+        let r_ok = ma.get(ok_blocks[0].seq_hash).expect("r_ok").run;
+        {
+            let mut meta = index.slab.writer(r_ok).meta.lock();
+            assert!(index.split_locked(r_ok, &mut meta, 2).is_ok());
+        }
+        index.apply_removed(b, &[ok_blocks[0].seq_hash, ok_blocks[1].seq_hash], &mut mb);
+        for (w, mw) in &mut peers {
+            index
+                .apply_stored(*w, &ok_blocks[..1], None, mw)
+                .expect("p");
+        }
+        let mut rb = RemovalBatch::default();
+        let mut freed = FreedRuns::Empty;
+        assert!(!index.remove_from_run(a, r_ok, None, &mut vec![1], &mut rb, &mut freed));
+
+        index
+            .apply_stored(a, &fail_blocks, None, &mut ma)
+            .expect("fail");
+        for (w, mw) in &mut peers {
+            index
+                .apply_stored(*w, &fail_blocks[..1], None, mw)
+                .expect("fp");
+        }
+        let r_fail = ma.get(fail_blocks[0].seq_hash).expect("r_fail").run;
+        assert!(!index.remove_from_run(a, r_fail, None, &mut vec![1], &mut rb, &mut freed));
+
+        let g_ok = index.slab.run(r_ok).generation();
+        let g_fail = index.slab.run(r_fail).generation();
+        assert_eq!(
+            (index.cap_rank(r_ok, g_ok), index.cap_rank(r_fail, g_fail)),
+            (2, 2)
+        );
+
+        while index.arena.free_tables[0].pop().is_some() {}
+        index
+            .arena
+            .next
+            .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+
+        let mut only_fail = vec![(r_fail, g_fail)];
+        assert!(!index.cap_over_cap(&mut only_fail, true));
+        assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 0);
+
+        let mut both = vec![(r_ok, g_ok), (r_fail, g_fail)];
+        assert!(index.cap_over_cap(&mut both, true));
+        assert!(both.is_empty());
+        assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn fixed_point_converges_multi_hop_partials_cascade() {
+    let run_cascade = |add_unrecoverable: bool| {
+        let index = ChainIndex::with_max_workers(32);
+        let mut reference = ReferenceIndexer::new();
+        let a = index.intern_worker("a").expect("a");
+        let b = index.intern_worker("b").expect("b");
+        let (mut ma, mut mb) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let mut peers: Vec<(u32, ChainBlockMap)> = (0..8)
+            .map(|i| {
+                (
+                    index.intern_worker(&format!("c-{i}")).expect("c"),
+                    ChainBlockMap::default(),
+                )
+            })
+            .collect();
+
+        // R_leaf holds `a` as sole partial in a 32-slot table (grew 8->32, then 8 peers dropped).
+        let leaf = blocks_of(&[content(1036, 0), content(1036, 1)]);
+        index.apply_stored(b, &leaf, None, &mut mb).expect("leaf b");
+        reference.apply_stored(b, &leaf, None).expect("ref leaf b");
+        for (w, mw) in &mut peers {
+            index.apply_stored(*w, &leaf[..1], None, mw).expect("lp");
+            reference
+                .apply_stored(*w, &leaf[..1], None)
+                .expect("ref lp");
+        }
+        index
+            .apply_stored(a, &leaf[..1], None, &mut ma)
+            .expect("leaf a");
+        reference
+            .apply_stored(a, &leaf[..1], None)
+            .expect("ref leaf a");
+        for (w, mw) in &mut peers {
+            index.apply_removed(*w, &[leaf[0].seq_hash], mw);
+            reference.apply_removed(*w, &[leaf[0].seq_hash]);
+        }
+
+        let ra_blocks = blocks_of(&[content(1037, 0), content(1037, 1)]);
+        index
+            .apply_stored(a, &ra_blocks, None, &mut ma)
+            .expect("ra");
+        reference.apply_stored(a, &ra_blocks, None).expect("ref ra");
+
+        let rb_blocks = blocks_of(&[content(1038, 0), content(1038, 1)]);
+        index
+            .apply_stored(a, &rb_blocks, None, &mut ma)
+            .expect("rb");
+        reference.apply_stored(a, &rb_blocks, None).expect("ref rb");
+        for (w, mw) in peers.iter_mut().take(2) {
+            index
+                .apply_stored(*w, &rb_blocks[..1], None, mw)
+                .expect("p");
+            reference
+                .apply_stored(*w, &rb_blocks[..1], None)
+                .expect("ref p");
+        }
+
+        let rc_blocks = blocks_of(&[content(1039, 0), content(1039, 1)]);
+        index
+            .apply_stored(a, &rc_blocks, None, &mut ma)
+            .expect("rc");
+        reference.apply_stored(a, &rc_blocks, None).expect("ref rc");
+        for (w, mw) in &mut peers {
+            index
+                .apply_stored(*w, &rc_blocks[..1], None, mw)
+                .expect("p");
+            reference
+                .apply_stored(*w, &rc_blocks[..1], None)
+                .expect("ref p");
+        }
+
+        let mut batch = vec![
+            rc_blocks[1].seq_hash,
+            rb_blocks[1].seq_hash,
+            ra_blocks[1].seq_hash,
+            leaf[0].seq_hash,
+        ];
+        if add_unrecoverable {
+            let stuck = blocks_of(&[content(1040, 0), content(1040, 1)]);
+            index.apply_stored(a, &stuck, None, &mut ma).expect("stuck");
+            batch.push(stuck[1].seq_hash);
+        }
+
+        for class in [0usize, 2, 4] {
+            while index.arena.free_partials[class].pop().is_some() {}
+        }
+        index
+            .arena
+            .next
+            .store((WORD_DIR * WORD_CHUNK) as u64, Ordering::Relaxed);
+
+        index.apply_removed(a, &batch, &mut ma);
+        if add_unrecoverable {
+            assert_eq!(index.worker_block_count(a), 0);
+            assert!(ma.is_empty());
+        } else {
+            reference.apply_removed(a, &batch);
+            assert_eq!(index.worker_block_count(a), 3);
+            assert_eq!(index.debug_blocks(), reference.blocks());
+        }
+    };
+
+    run_cascade(false);
+    run_cascade(true);
+}
+
+#[test]
+fn phase_5_drains_all_remaining_over_cap_runs() {
+    let index = ChainIndex::with_max_workers(32);
+    let mut reference = ReferenceIndexer::new();
+    let a = index.intern_worker("a").expect("a");
+    let mut ma = ChainBlockMap::default();
+    let run1 = blocks_of(&[content(1041, 0), content(1041, 1)]);
+    let run2 = blocks_of(&[content(1042, 0), content(1042, 1)]);
+    index.apply_stored(a, &run1, None, &mut ma).expect("r1");
+    reference.apply_stored(a, &run1, None).expect("ref r1");
+    index.apply_stored(a, &run2, None, &mut ma).expect("r2");
+    reference.apply_stored(a, &run2, None).expect("ref r2");
+    for i in 0..PARTIAL_CAP {
+        let w = index.intern_worker(&format!("q-{i}")).expect("q");
+        let mut mw = ChainBlockMap::default();
+        index
+            .apply_stored(w, &run1[..1], None, &mut mw)
+            .expect("p1");
+        reference.apply_stored(w, &run1[..1], None).expect("ref p1");
+        index
+            .apply_stored(w, &run2[..1], None, &mut mw)
+            .expect("p2");
+        reference.apply_stored(w, &run2[..1], None).expect("ref p2");
+    }
+    let batch = [run1[1].seq_hash, run2[1].seq_hash];
+    index.apply_removed(a, &batch, &mut ma);
+    reference.apply_removed(a, &batch);
+    assert_eq!(index.splits_prefix_holders.load(Ordering::Relaxed), 2);
+    assert_eq!(index.debug_blocks(), reference.blocks());
 }
