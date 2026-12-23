@@ -1005,13 +1005,12 @@ pub(crate) fn write_floats(dst: &mut [u8], src: &[f32], dtype: EncoderDtype) {
     debug_assert_eq!(dst.len(), src.len() * dtype.element_size());
     match dtype {
         EncoderDtype::Float32 => {
-            #[cfg(target_endian = "little")]
-            {
+            if cfg!(target_endian = "little") {
                 let usable = src.len().min(dst.len() / 4);
                 dst[..usable * 4].copy_from_slice(bytemuck::cast_slice(&src[..usable]));
+            } else {
+                write_words(dst, src, f32::to_le_bytes);
             }
-            #[cfg(not(target_endian = "little"))]
-            write_words(dst, src, f32::to_le_bytes);
         }
         EncoderDtype::BFloat16 if src.len() < BF16_WORDS_OUT_OF_LINE => {
             write_bf16_words_scalar(dst, src);
@@ -1154,6 +1153,7 @@ fn write_bf16_words_avx2(dst: &mut [u8], src: &[f32]) {
 
     let (chunks64, rest64) = src.as_chunks::<64>();
     let (out64, out_rest64) = dst.as_chunks_mut::<128>();
+    debug_assert_eq!(chunks64.len(), out64.len());
     let n64 = chunks64.len().min(out64.len());
     for i in 0..n64 {
         let [a, b, c, d]: [[f32; 16]; 4] = bytemuck::must_cast(chunks64[i]);
@@ -1167,6 +1167,7 @@ fn write_bf16_words_avx2(dst: &mut [u8], src: &[f32]) {
 
     let (chunks16, tail) = rest64.as_chunks::<16>();
     let (out16, out_tail) = out_rest64.as_chunks_mut::<32>();
+    debug_assert_eq!(chunks16.len(), out16.len());
     let n16 = chunks16.len().min(out16.len());
     for i in 0..n16 {
         out16[i] = bytemuck::must_cast(pack_bf16_16(chunks16[i], bias, ones));
@@ -2134,7 +2135,7 @@ mod tests {
     #[test]
     fn bf16_avx2_64_float_threshold_and_lengths_0_to_200_match_scalar() {
         // Covers every IEEE-754 special class (zeros, infs, qNaN/sNaN payloads, denormals,
-        // tie-to-even halfways, largest finite 0x7f7f_7fff, and overflow boundary 0x7f7f_8000).
+        // tie-to-even halfways, largest bf16-finite 0x7f7f_7fff, overflow 0x7f7f_8000, f32::MAX/MIN).
         let specials = [
             f32::from_bits(0x0000_0000),
             f32::from_bits(0x8000_0000),
@@ -2149,6 +2150,8 @@ mod tests {
             f32::from_bits(0x7f7f_7fff),
             f32::from_bits(0x7f7f_8000),
             f32::from_bits(0xff7f_8000),
+            f32::MAX,
+            f32::MIN,
             f32::from_bits(0x7f80_0000),
             f32::from_bits(0xff80_0000),
             f32::from_bits(0x7fc0_0000),
@@ -2164,7 +2167,7 @@ mod tests {
             src[i] = v;
             src[63 + i] = v;
             src[128 + i] = v;
-            src[180 + i] = v;
+            src[200 - specials.len() + i] = v;
         }
         let want_all: Vec<u8> = src
             .iter()
@@ -2233,9 +2236,42 @@ mod tests {
     }
 
     #[test]
+    fn bf16_avx2_short_destination_clamps_without_skipping_blocks() {
+        let src: Vec<f32> = (0..200u32)
+            .map(|i| f32::from_bits(0x3e80_0000 + i.wrapping_mul(0x0001_3579)))
+            .collect();
+        let want_all: Vec<u8> = src
+            .iter()
+            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
+            .collect();
+        let active = bf16_avx2_runs();
+        for dst_len in [0usize, 1, 20, 127, 128, 129, 300, 301] {
+            let usable = src.len().min(dst_len / 2);
+            let mut dst = vec![0xA5_u8; dst_len];
+            let (_, v0) = bf16_avx2_stats();
+            write_bf16_words(&mut dst, &src);
+            let (_, v1) = bf16_avx2_stats();
+            assert_eq!(
+                v1 - v0,
+                if active { usable & !15 } else { 0 },
+                "avx2 values at dst_len={dst_len}"
+            );
+            assert_eq!(
+                dst[..usable * 2],
+                want_all[..usable * 2],
+                "bf16 written prefix at dst_len={dst_len}"
+            );
+            assert!(
+                dst[usable * 2..].iter().all(|&b| b == 0xA5),
+                "trailing bytes untouched at dst_len={dst_len}"
+            );
+        }
+    }
+
+    #[test]
     fn bf16_strided_rows_match_scalar_bits_and_enter_avx2_road() {
         let active = bf16_avx2_runs();
-        for tile in [32usize, 48, 50] {
+        for tile in [32usize, 48, 50, 64, 65, 127, 128, 200] {
             let (h, w, x0, row_count) = (16usize, tile * 2 + 7, tile + 3, 10usize);
             let plane: Vec<f32> = (0..h * w)
                 .map(|i| {
@@ -2252,10 +2288,12 @@ mod tests {
             let s0 = bf16_strided_calls();
             let w0 = bf16_words_calls();
             let (c0, v0) = bf16_avx2_stats();
+            let b0 = bf16_avx2_blocks64();
             write_bf16_strided_rows(&mut got, &plane, w, x0, tile, 3..3 + row_count);
             let s1 = bf16_strided_calls();
             let w1 = bf16_words_calls();
             let (c1, v1) = bf16_avx2_stats();
+            let b1 = bf16_avx2_blocks64();
             assert_eq!(s1 - s0, 1, "strided entry count at tile={tile}");
             assert_eq!(
                 w1 - w0,
@@ -2266,6 +2304,11 @@ mod tests {
                 c1 - c0,
                 if active { row_count } else { 0 },
                 "avx2 calls at tile={tile}"
+            );
+            assert_eq!(
+                b1 - b0,
+                if active { row_count * (tile / 64) } else { 0 },
+                "avx2 64-float blocks at tile={tile}"
             );
             assert_eq!(
                 v1 - v0,
