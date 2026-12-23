@@ -446,48 +446,44 @@ fn multi_shard_group_capped_deepest_matches_reference() {
     let all_mask = naming(&chain_ids);
     let (mut got_all, mut want_all) = (Vec::new(), Vec::new());
     chain_idx.deepest_into(&request, 4, &all_mask, 72, &mut |_| 0, &mut got_all);
-    ref_idx.deepest_into(
-        &request,
-        4,
-        &naming(&ref_ids),
-        72,
-        &mut |_| 0,
-        &mut want_all,
+    let st = DEEPEST_STATS.get();
+    assert_eq!(
+        (st.rounds, st.shard_candidates, st.cap_visits, st.peak_done),
+        (1, 72, 8, 0)
     );
-    let got_by_name: BTreeMap<String, u32> = got_all
-        .iter()
-        .map(|&(w, d)| (chain_names[&w].clone(), d))
-        .collect();
-    let want_by_name: BTreeMap<String, u32> = want_all
-        .iter()
-        .map(|&(w, d)| (ref_names[&w].clone(), d))
-        .collect();
-    assert_eq!(got_by_name, expected_capped);
-    assert_eq!(got_by_name, want_by_name);
-
+    let rmask = naming(&ref_ids);
+    ref_idx.deepest_into(&request, 4, &rmask, 72, &mut |_| 0, &mut want_all);
+    let by_name = |v: &[(u32, u32)], m: &BTreeMap<u32, String>| -> BTreeMap<String, u32> {
+        v.iter().map(|&(w, d)| (m[&w].clone(), d)).collect()
+    };
+    let (got_by_name, want_by_name) = (
+        by_name(&got_all, &chain_names),
+        by_name(&want_all, &ref_names),
+    );
+    assert_eq!(
+        (&got_by_name, &got_by_name),
+        (&expected_capped, &want_by_name)
+    );
+    let mut got_71 = Vec::new();
+    chain_idx.deepest_into(&request, 4, &all_mask, 71, &mut |_| 0, &mut got_71);
+    assert_eq!(DEEPEST_STATS.get().rounds, 2);
+    assert_eq!(by_name(&got_71, &chain_names), expected_capped);
     let mut top1 = Vec::with_capacity(1);
     chain_idx.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1);
-    assert_eq!(top1.len(), 1);
-    assert_eq!(top1.capacity(), 1);
-    assert_eq!(top1[0].1, 2);
+    assert_eq!((top1.len(), top1.capacity(), top1[0].1), (1, 1, 2));
     assert_eq!(expected_capped[&chain_names[&top1[0].0]], 2);
-
     let (mut cap6_lo, mut cap6_hi) = (Vec::new(), Vec::new());
     chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut cap6_lo);
     chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |n| n - 1, &mut cap6_hi);
     for res in [&cap6_lo, &cap6_hi] {
         let uniq: BTreeSet<u32> = res.iter().map(|&(w, _)| w).collect();
-        assert_eq!(res.len(), 6);
-        assert_eq!(uniq.len(), 6);
+        assert_eq!((res.len(), uniq.len()), (6, 6));
         assert!(res
             .iter()
             .all(|&(w, d)| d == 2 && expected_capped[&chain_names[&w]] == 2));
     }
     assert_ne!(cap6_lo, cap6_hi);
-
-    assert_zero_alloc(|| {
-        chain_idx.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1);
-    });
+    assert_zero_alloc(|| chain_idx.deepest_into(&request, 4, &all_mask, 1, &mut |_| 0, &mut top1));
     assert_zero_alloc(|| {
         chain_idx.deepest_into(&request, 4, &all_mask, 6, &mut |_| 0, &mut cap6_lo);
     });
@@ -1545,20 +1541,16 @@ fn multi_shard_grouped_deepest_into_bounds_enumeration_and_preserves_weights() {
     );
     assert!(adv_draws <= 50 && ast.peak_pool <= SHARDS && ast.peak_p == 1);
 
-    let mut all_shrunk = Vec::with_capacity(CHAIN_INDEX_MAX_WORKERS);
-    all_grouped.deepest_into(
-        &request,
-        4,
-        &g_mask,
-        CHAIN_INDEX_MAX_WORKERS,
-        &mut |_| 0,
-        &mut all_shrunk,
+    let max_w = CHAIN_INDEX_MAX_WORKERS;
+    let mut all_shrunk = Vec::with_capacity(max_w);
+    all_grouped.deepest_into(&request, 4, &g_mask, max_w, &mut |_| 0, &mut all_shrunk);
+    let st = DEEPEST_STATS.get();
+    assert_eq!(
+        (st.rounds, st.shard_candidates, st.cap_visits, st.peak_done),
+        (1, max_w, max_w, 0)
     );
     let uniq_shrunk: BTreeSet<u32> = all_shrunk.iter().map(|&(w, _)| w).collect();
-    assert_eq!(
-        (all_shrunk.len(), uniq_shrunk.len()),
-        (CHAIN_INDEX_MAX_WORKERS, CHAIN_INDEX_MAX_WORKERS)
-    );
+    assert_eq!((all_shrunk.len(), uniq_shrunk.len()), (max_w, max_w));
     assert!(all_shrunk.iter().all(|&(_, d)| d == 1));
     assert_zero_alloc(|| all_grouped.deepest_into(&request, 4, &g_mask, 1, &mut |_| 0, &mut lo));
 
@@ -1895,6 +1887,19 @@ fn probe_mode_deepest_into_handles_ascending_depths_and_mixed_ties() {
 fn multi_shard_randomized_corpus_score_into_and_deepest_match_reference() {
     use std::collections::{BTreeMap, HashSet};
 
+    fn map_of<'a>(
+        idx: &KvIndex,
+        m: &'a BTreeMap<u32, String>,
+        c: &[ContentHash],
+        e: bool,
+    ) -> BTreeMap<&'a str, u32> {
+        idx.find_matches(c, e)
+            .scores
+            .into_iter()
+            .map(|(id, s)| (m[&id].as_str(), s))
+            .collect()
+    }
+
     let (prod, ref_idx) = (KvIndex::chain(), KvIndex::reference());
     let (mut p_held, mut r_held) = (Vec::new(), Vec::new());
     for i in 0..72usize {
@@ -1918,16 +1923,25 @@ fn multi_shard_randomized_corpus_score_into_and_deepest_match_reference() {
         rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
         ((rng >> 33) as usize) % n
     };
+    let p_names: BTreeMap<u32, String> = p_held.iter().map(|(n, id, _)| (*id, n.clone())).collect();
+    let r_names: BTreeMap<u32, String> = r_held.iter().map(|(n, id, _)| (*id, n.clone())).collect();
+    let p_mask = naming(&p_held.iter().map(|x| x.1).collect::<Vec<_>>());
+    let r_mask = naming(&r_held.iter().map(|x| x.1).collect::<Vec<_>>());
     for step in 0..320usize {
         let (w, (blocks, _, _)) = (next(p_held.len()), &chains[next(chains.len())]);
         match next(6) {
             0..=3 => {
-                let len = 1 + next(blocks.len());
-                let _ = prod.apply_stored(p_held[w].1, &blocks[..len], None, &mut p_held[w].2);
-                let _ = ref_idx.apply_stored(r_held[w].1, &blocks[..len], None, &mut r_held[w].2);
+                let b = &blocks[..1 + next(blocks.len())];
+                let (wname, pid, pwb) = &mut p_held[w];
+                let pr = prod.apply_stored(*pid, b, None, pwb);
+                assert!(pr.is_ok(), "step {step} worker {wname} prod store: {pr:?}");
+                let (_, rid, rwb) = &mut r_held[w];
+                let rr = ref_idx.apply_stored(*rid, b, None, rwb);
+                assert!(rr.is_ok(), "step {step} worker {wname} ref store: {rr:?}");
             }
             4 => {
-                let h = p_held[w].2.hashes();
+                let mut h = r_held[w].2.hashes();
+                h.sort_unstable();
                 if !h.is_empty() {
                     let drop_h = h[next(h.len())];
                     prod.apply_removed(p_held[w].1, &[drop_h], &mut p_held[w].2);
@@ -1941,39 +1955,28 @@ fn multi_shard_randomized_corpus_score_into_and_deepest_match_reference() {
             }
         }
         if step % 20 == 19 {
-            let p_names: BTreeMap<u32, &str> =
-                p_held.iter().map(|(n, id, _)| (*id, n.as_str())).collect();
-            let r_names: BTreeMap<u32, &str> =
-                r_held.iter().map(|(n, id, _)| (*id, n.as_str())).collect();
-            let p_mask = naming(&p_held.iter().map(|x| x.1).collect::<Vec<_>>());
-            let r_mask = naming(&r_held.iter().map(|x| x.1).collect::<Vec<_>>());
             for (_, contents, raw) in &chains {
                 for early in [false, true] {
-                    let want: BTreeMap<_, _> = ref_idx
-                        .find_matches(contents, early)
-                        .scores
-                        .into_iter()
-                        .map(|(id, s)| (r_names[&id], s))
-                        .collect();
-                    let got_map: BTreeMap<_, _> = prod
-                        .find_matches(contents, early)
-                        .scores
-                        .into_iter()
-                        .map(|(id, s)| (p_names[&id], s))
-                        .collect();
-                    assert_eq!(got_map, want);
+                    let want = map_of(&ref_idx, &r_names, contents, early);
+                    assert_eq!(map_of(&prod, &p_names, contents, early), want);
                     let (mut seen, mut got_into) = (HashSet::new(), BTreeMap::new());
                     prod.score_into(contents, early, |id, s| {
                         assert!(seen.insert(id), "duplicate worker {id}");
-                        got_into.insert(p_names[&id], s);
+                        got_into.insert(p_names[&id].as_str(), s);
                     });
                     assert_eq!(got_into, want);
                 }
                 let (mut pk, mut rk) = (Vec::new(), Vec::new());
                 prod.deepest_into(raw, 4, &p_mask, 72, &mut |_| 0, &mut pk);
                 ref_idx.deepest_into(raw, 4, &r_mask, 72, &mut |_| 0, &mut rk);
-                let p_full: BTreeMap<_, _> = pk.iter().map(|&(id, d)| (p_names[&id], d)).collect();
-                let r_full: BTreeMap<_, _> = rk.iter().map(|&(id, d)| (r_names[&id], d)).collect();
+                let p_full: BTreeMap<_, _> = pk
+                    .iter()
+                    .map(|&(id, d)| (p_names[&id].as_str(), d))
+                    .collect();
+                let r_full: BTreeMap<_, _> = rk
+                    .iter()
+                    .map(|&(id, d)| (r_names[&id].as_str(), d))
+                    .collect();
                 assert_eq!((p_full.len(), &p_full), (pk.len(), &r_full));
                 prod.deepest_into(raw, 4, &p_mask, 3, &mut |n| n / 2, &mut pk);
                 ref_idx.deepest_into(raw, 4, &r_mask, 3, &mut |n| n / 2, &mut rk);
@@ -1985,9 +1988,9 @@ fn multi_shard_randomized_corpus_score_into_and_deepest_match_reference() {
                 rd.sort_unstable();
                 assert_eq!(pd, rd);
                 let mut p_seen = HashSet::new();
-                assert!(pk
-                    .iter()
-                    .all(|&(id, d)| p_seen.insert(id) && r_full.get(p_names[&id]) == Some(&d)));
+                assert!(pk.iter().all(|&(id, d)| {
+                    p_seen.insert(id) && r_full.get(p_names[&id].as_str()) == Some(&d)
+                }));
             }
         }
     }

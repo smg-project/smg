@@ -7,6 +7,7 @@ use kv_index::{
     compute_content_hash, compute_request_content_hashes, request_prefix_hashes, ContentHash,
     SequenceHash,
 };
+use smg_grand_central::engine::CacheIndex;
 use smg_grpc_client::common_proto::{
     kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent, KvCacheTier,
     KvEventBatch,
@@ -56,6 +57,63 @@ impl Backend {
             .into_iter()
             .map(|(id, score)| (names[&id].clone(), score))
             .collect()
+    }
+
+    fn score_into_map(&self, query: &[ContentHash], early_exit: bool) -> BTreeMap<String, u32> {
+        let names = self.names();
+        let mut raw = Vec::new();
+        self.index
+            .score_into(query, early_exit, |id, score| raw.push((id, score)));
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut out = BTreeMap::new();
+        for (id, score) in raw {
+            assert!(
+                seen.insert(id),
+                "{}: score_into reported worker {id} twice (early_exit {early_exit})",
+                self.index.name()
+            );
+            out.insert(names[&id].clone(), score);
+        }
+        out
+    }
+
+    fn deepest(&self, raw: &[u64], cap: usize) -> BTreeMap<String, u32> {
+        let names = self.names();
+        let words = self
+            .workers
+            .values()
+            .map(|&(id, _)| id as usize / 64 + 1)
+            .max()
+            .unwrap_or(0);
+        let mut mask = vec![0u64; words];
+        for &(id, _) in self.workers.values() {
+            mask[id as usize / 64] |= 1u64 << (id % 64);
+        }
+        let mut kept = Vec::new();
+        let mut draw = 0u32;
+        let mut below = |n: u32| {
+            draw = draw.wrapping_add(1);
+            draw % n
+        };
+        self.index.deepest_into(
+            raw,
+            mock_streams::BLOCK as u32,
+            &mask,
+            cap,
+            &mut below,
+            &mut kept,
+        );
+        let mut seen = HashSet::with_capacity(kept.len());
+        let mut out = BTreeMap::new();
+        for (id, depth) in kept {
+            assert!(
+                seen.insert(id),
+                "{}: deepest_into reported worker {id} twice (cap {cap})",
+                self.index.name()
+            );
+            out.insert(names[&id].clone(), depth);
+        }
+        out
     }
 
     fn blocks(&self) -> BTreeSet<(String, usize, ContentHash, SequenceHash)> {
@@ -121,7 +179,9 @@ impl Pair {
     }
 
     fn check(&mut self, queries: &[Vec<ContentHash>], label: &str) {
+        const SMALL_CAP: usize = 3;
         let (reference, production) = self.backends.split_first().expect("two backends");
+        let full_cap = reference.workers.len();
         for backend in production {
             let name = backend.index.name();
             for query in queries {
@@ -132,8 +192,37 @@ impl Pair {
                         got, want,
                         "{label}: {name} scores (early_exit {early_exit}) for {query:?}"
                     );
+                    let got_into = backend.score_into_map(query, early_exit);
+                    assert_eq!(
+                        got_into, got,
+                        "{label}: {name} score_into (early_exit {early_exit}) for {query:?}"
+                    );
                     self.lookups += 1;
                 }
+                let raw: Vec<u64> = query.iter().map(|h| h.0).collect();
+                let want_full = reference.deepest(&raw, full_cap);
+                let got_full = backend.deepest(&raw, full_cap);
+                assert_eq!(
+                    got_full, want_full,
+                    "{label}: {name} deepest_into (cap {full_cap}) for {query:?}"
+                );
+                let want_small = reference.deepest(&raw, SMALL_CAP);
+                let got_small = backend.deepest(&raw, SMALL_CAP);
+                for (worker, depth) in &got_small {
+                    assert_eq!(
+                        want_full.get(worker),
+                        Some(depth),
+                        "{label}: {name} deepest_into (cap {SMALL_CAP}) returned ({worker}, {depth})"
+                    );
+                }
+                let mut want_depths: Vec<u32> = want_small.values().copied().collect();
+                let mut got_depths: Vec<u32> = got_small.values().copied().collect();
+                want_depths.sort_unstable();
+                got_depths.sort_unstable();
+                assert_eq!(
+                    got_depths, want_depths,
+                    "{label}: {name} deepest_into depths (cap {SMALL_CAP}) for {query:?}"
+                );
             }
             assert_eq!(
                 backend.counts(),
@@ -937,6 +1026,13 @@ fn synthetic_corpus_with_holes_scores_identically_on_every_backend() {
         assert!(corpus.heals > 5, "seed {seed}: {} heals", corpus.heals);
         assert!(lookups > 10_000, "seed {seed}: {lookups} lookups compared");
     }
+}
+
+#[test]
+fn synthetic_multi_shard_corpus_scores_identically_on_every_backend() {
+    let (corpus, lookups) = run_corpus(7, 72, 400, 40);
+    assert!(corpus.holes > 5, "{} holes", corpus.holes);
+    assert!(lookups > 1_000, "{lookups} lookups compared");
 }
 
 #[test]

@@ -2572,6 +2572,351 @@ fn the_deepest_read_keeps_only_the_workers_its_caller_names() {
     assert_eq!(deepest(&index, &chain, &[], 16, 1).0, vec![]);
 }
 
+#[test]
+fn group_add_one_tracks_words_masks_ones_and_deduplicates() {
+    let (count, mask, words, ones) = walk::test_group_add_one(&[0, 1, 63, 64, 65, 130, 1, 65]);
+    assert_eq!(count, 6);
+    assert_eq!(mask, 0b111);
+    assert_eq!(words[0], (1 << 0) | (1 << 1) | (1 << 63));
+    assert_eq!(words[1], (1 << 0) | (1 << 1));
+    assert_eq!(words[2], 1 << 2);
+    assert_eq!(ones, [3, 2, 1]);
+}
+
+#[test]
+fn sift_down_restores_min_heap_across_deep_left_and_right_children() {
+    let mut right_wins: Vec<(u32, u32)> =
+        [99, 50, 10, 60, 70, 25, 15, 80, 85, 88, 89, 30, 35, 20, 18]
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (i as u32, s))
+            .collect();
+    walk::sift_down(&mut right_wins, 0);
+    for i in 0..right_wins.len() {
+        for c in [i * 2 + 1, i * 2 + 2] {
+            if c < right_wins.len() {
+                assert!(right_wins[i].1 <= right_wins[c].1, "{right_wins:?}");
+            }
+        }
+    }
+    assert_eq!(
+        (right_wins[0].1, right_wins[2].1, right_wins[6].1),
+        (10, 15, 18)
+    );
+
+    let mut left_wins: Vec<(u32, u32)> = [99, 10, 50, 15, 25, 60, 70, 20, 22]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (i as u32, s))
+        .collect();
+    walk::sift_down(&mut left_wins, 0);
+    for i in 0..left_wins.len() {
+        for c in [i * 2 + 1, i * 2 + 2] {
+            if c < left_wins.len() {
+                assert!(left_wins[i].1 <= left_wins[c].1, "{left_wins:?}");
+            }
+        }
+    }
+    assert_eq!(
+        (left_wins[0].1, left_wins[1].1, left_wins[3].1),
+        (10, 15, 20)
+    );
+
+    let mut stop_mid: Vec<(u32, u32)> = [12, 10, 50, 15, 25]
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| (i as u32, s))
+        .collect();
+    walk::sift_down(&mut stop_mid, 0);
+    assert_eq!((stop_mid[0].1, stop_mid[1].1, stop_mid[3].1), (10, 12, 15));
+}
+
+#[test]
+fn ordinary_deepest_keeps_reservoir_while_probe_uses_bounded_min_heap() {
+    let index = ChainIndex::with_max_workers(256);
+    let contents: Vec<ContentHash> = (0..20).map(|i| content(91, i)).collect();
+    let blocks = blocks_of(&contents);
+    for w in 0..8u32 {
+        index.intern_worker(&format!("w{w}")).unwrap();
+    }
+    for (w, d) in [(0u32, 20usize), (1, 5), (2, 2), (3, 2), (4, 2)] {
+        index
+            .apply_stored(w, &blocks[..d], None, &mut ChainBlockMap::default())
+            .unwrap();
+    }
+
+    for seed_buf in [Vec::new(), vec![(u32::MAX, u32::MAX)]] {
+        let mut kept = seed_buf;
+        let mut asked = Vec::new();
+        let walked = index.deepest_into(
+            &contents,
+            |c| c.0,
+            &[!1u64],
+            2,
+            |u| {
+                asked.push(u);
+                if u == 2 {
+                    0
+                } else {
+                    1
+                }
+            },
+            &mut kept,
+        );
+        assert_eq!(walked, 1);
+        assert_eq!(asked, vec![2, 3]);
+        kept.sort_unstable();
+        assert_eq!(kept, vec![(1, 5), (3, 2)]);
+    }
+
+    let _ = walk::take_peak_kept();
+    let mut kept = Vec::with_capacity(2);
+    kept.push((u32::MAX, 0));
+    let mut asked = Vec::new();
+    let walked = index.deepest_into(
+        &contents,
+        |c| c.0,
+        &[!1u64],
+        2,
+        |u| {
+            asked.push(u);
+            1
+        },
+        &mut kept,
+    );
+    assert_eq!(walked, 1);
+    assert_eq!(asked, vec![3]);
+    assert!(walk::take_peak_kept() <= 2);
+    assert_eq!(kept.capacity(), 2);
+    kept.sort_unstable();
+    assert_eq!(kept, vec![(1, 5), (3, 2)]);
+
+    let _ = walk::take_peak_kept();
+    let mut cap1 = Vec::with_capacity(1);
+    cap1.push((u32::MAX, 0));
+    let mut cap1_asked = Vec::new();
+    index.deepest_into(
+        &contents,
+        |c| c.0,
+        &[(1u64 << 2) | (1u64 << 3)],
+        1,
+        |u| {
+            cap1_asked.push(u);
+            0
+        },
+        &mut cap1,
+    );
+    assert_eq!(cap1_asked, vec![2]);
+    assert_eq!(walk::take_peak_kept(), 1);
+    assert_eq!(cap1.capacity(), 1);
+    assert_eq!(cap1, vec![(2, 2)]);
+}
+
+#[test]
+fn probe_mode_handles_ascending_mixed_multiword_and_settle_paths() {
+    let index = ChainIndex::with_max_workers(256);
+    let contents: Vec<ContentHash> = (0..160).map(|i| content(92, i)).collect();
+    let blocks = blocks_of(&contents);
+    for w in 0..200u32 {
+        index.intern_worker(&format!("a{w}")).unwrap();
+    }
+    index
+        .apply_stored(0, &blocks, None, &mut ChainBlockMap::default())
+        .unwrap();
+    for w in 1..=128u32 {
+        index
+            .apply_stored(
+                w,
+                &blocks[..w as usize],
+                None,
+                &mut ChainBlockMap::default(),
+            )
+            .unwrap();
+    }
+    let mask = [!1u64, u64::MAX, 1];
+    let _ = walk::take_peak_kept();
+    let mut kept = Vec::with_capacity(64);
+    kept.push((u32::MAX, 0));
+    let mut asked = Vec::new();
+    let walked = index.deepest_into(
+        &contents,
+        |c| c.0,
+        &mask,
+        64,
+        |u| {
+            asked.push(u);
+            0
+        },
+        &mut kept,
+    );
+    assert!(walked >= 2);
+    assert!(asked.is_empty());
+    assert_eq!(walk::take_peak_kept(), 64);
+    assert_eq!(kept.capacity(), 64);
+    kept.sort_unstable();
+    assert_eq!(kept, (65..=128u32).map(|w| (w, w)).collect::<Vec<_>>());
+
+    let asc_in: Vec<(u32, u32)> = (0..128u32).map(|w| (w, w + 1)).collect();
+    let (mut asc_kept, asc_cap, _) = walk::test_probe_deepest(walk::ProbeIn {
+        cap: 64,
+        pushes: &asc_in,
+        word: None,
+        after: &[],
+        check_heap: false,
+    });
+    assert_eq!(walk::take_peak_kept(), 64);
+    assert_eq!(asc_cap, 64);
+    asc_kept.sort_unstable();
+    assert_eq!(
+        asc_kept,
+        (64..128u32).map(|w| (w, w + 1)).collect::<Vec<_>>()
+    );
+
+    let multi = ChainIndex::with_max_workers(256);
+    let mc: Vec<ContentHash> = (0..30).map(|i| content(93, i)).collect();
+    let mb = blocks_of(&mc);
+    for w in 0..140u32 {
+        multi.intern_worker(&format!("m{w}")).unwrap();
+    }
+    multi
+        .apply_stored(0, &mb, None, &mut ChainBlockMap::default())
+        .unwrap();
+    for (w, d) in [
+        (1u32, 15usize),
+        (2, 12),
+        (3, 18),
+        (4, 9),
+        (5, 11),
+        (6, 14),
+        (7, 8),
+        (8, 10),
+        (9, 10),
+        (64, 10),
+        (65, 10),
+        (129, 10),
+        (130, 10),
+        (131, 6),
+    ] {
+        multi
+            .apply_stored(w, &mb[..d], None, &mut ChainBlockMap::default())
+            .unwrap();
+    }
+    let all = [!1u64, u64::MAX, u64::MAX];
+    let _ = walk::take_peak_kept();
+    let mut out = Vec::with_capacity(8);
+    out.push((u32::MAX, 0));
+    let mut m_asked = Vec::new();
+    multi.deepest_into(
+        &mc,
+        |c| c.0,
+        &all,
+        8,
+        |u| {
+            m_asked.push(u);
+            u - 1
+        },
+        &mut out,
+    );
+    assert_eq!(m_asked, vec![6, 5, 4]);
+    assert_eq!(walk::take_peak_kept(), 8);
+    assert_eq!(out.capacity(), 8);
+    out.sort_unstable();
+    assert_eq!(
+        out,
+        vec![
+            (1, 15),
+            (2, 12),
+            (3, 18),
+            (5, 11),
+            (6, 14),
+            (65, 10),
+            (129, 10),
+            (130, 10),
+        ]
+    );
+
+    let split = ChainIndex::with_max_workers(64);
+    let sc: Vec<ContentHash> = (0..30).map(|i| content(94, i)).collect();
+    let sb = blocks_of(&sc);
+    let fork_c: Vec<ContentHash> = (0..5).map(|i| content(95, i)).collect();
+    let fork_b = blocks_of(&fork_c);
+    for w in 0..20u32 {
+        split.intern_worker(&format!("s{w}")).unwrap();
+    }
+    for w in 0..6u32 {
+        split
+            .apply_stored(w, &sb[..10], None, &mut ChainBlockMap::default())
+            .unwrap();
+    }
+    let mut m0 = ChainBlockMap::default();
+    split.apply_stored(6, &sb[..10], None, &mut m0).unwrap();
+    split
+        .apply_stored(6, &fork_b, Some(sb[9].seq_hash), &mut m0)
+        .unwrap();
+    for w in 7..14u32 {
+        split
+            .apply_stored(w, &sb, None, &mut ChainBlockMap::default())
+            .unwrap();
+    }
+    for w in 14..18u32 {
+        split
+            .apply_stored(w, &sb[..16], None, &mut ChainBlockMap::default())
+            .unwrap();
+    }
+    let mut sp_out = Vec::with_capacity(3);
+    sp_out.push((u32::MAX, 0));
+    let mut sp_asked = Vec::new();
+    let walked = split.deepest_into(
+        &sc,
+        |c| c.0,
+        &[((1u64 << 6) - 1) | (((1u64 << 4) - 1) << 14)],
+        3,
+        |u| {
+            sp_asked.push(u);
+            0
+        },
+        &mut sp_out,
+    );
+    assert!(walked >= 2);
+    assert_eq!(sp_asked, vec![4, 3, 2]);
+    assert!(sp_out.iter().all(|&(_, d)| d == 16));
+
+    let (mut d_kept, _, root) = walk::test_probe_deepest(walk::ProbeIn {
+        cap: 7,
+        pushes: &[(0, 5), (1, 10), (2, 8), (3, 12), (4, 11), (5, 9)],
+        word: Some(((1u64 << 10) | (1u64 << 11) | (1u64 << 12), 7)),
+        after: &[(13, 15), (14, 16)],
+        check_heap: false,
+    });
+    assert_eq!(root, Some(8));
+    d_kept.sort_unstable();
+    assert_eq!(
+        d_kept,
+        vec![
+            (1, 10),
+            (2, 8),
+            (3, 12),
+            (4, 11),
+            (5, 9),
+            (13, 15),
+            (14, 16)
+        ]
+    );
+
+    let (mut su_kept, _, _) = walk::test_probe_deepest(walk::ProbeIn {
+        cap: 6,
+        pushes: &[(0, 10), (1, 30), (2, 20), (3, 25), (4, 22)],
+        word: None,
+        after: &[(5, 50), (6, 60), (7, 70)],
+        check_heap: true,
+    });
+    su_kept.sort_unstable();
+    assert_eq!(
+        su_kept,
+        vec![(1, 30), (3, 25), (4, 22), (5, 50), (6, 60), (7, 70)]
+    );
+}
+
 fn slab_chunk_bytes(words: usize) -> usize {
     RUN_CHUNK * (size_of::<Run>() + size_of::<RunWriter>() + words * size_of::<AtomicU64>())
         + size_of::<OnceLock<Box<[AtomicU64]>>>()
@@ -4877,348 +5222,3 @@ fn concurrent_in_place_partial_updates_never_duplicate_or_drop_holders() {
 }
 
 mod internal_invariants;
-
-#[test]
-fn group_add_one_tracks_words_masks_ones_and_deduplicates() {
-    let (count, mask, words, ones) = walk::test_group_add_one(&[0, 1, 63, 64, 65, 130, 1, 65]);
-    assert_eq!(count, 6);
-    assert_eq!(mask, 0b111);
-    assert_eq!(words[0], (1 << 0) | (1 << 1) | (1 << 63));
-    assert_eq!(words[1], (1 << 0) | (1 << 1));
-    assert_eq!(words[2], 1 << 2);
-    assert_eq!(ones, [3, 2, 1]);
-}
-
-#[test]
-fn sift_down_restores_min_heap_across_deep_left_and_right_children() {
-    let mut right_wins: Vec<(u32, u32)> =
-        [99, 50, 10, 60, 70, 25, 15, 80, 85, 88, 89, 30, 35, 20, 18]
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| (i as u32, s))
-            .collect();
-    walk::sift_down(&mut right_wins, 0);
-    for i in 0..right_wins.len() {
-        for c in [i * 2 + 1, i * 2 + 2] {
-            if c < right_wins.len() {
-                assert!(right_wins[i].1 <= right_wins[c].1, "{right_wins:?}");
-            }
-        }
-    }
-    assert_eq!(
-        (right_wins[0].1, right_wins[2].1, right_wins[6].1),
-        (10, 15, 18)
-    );
-
-    let mut left_wins: Vec<(u32, u32)> = [99, 10, 50, 15, 25, 60, 70, 20, 22]
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| (i as u32, s))
-        .collect();
-    walk::sift_down(&mut left_wins, 0);
-    for i in 0..left_wins.len() {
-        for c in [i * 2 + 1, i * 2 + 2] {
-            if c < left_wins.len() {
-                assert!(left_wins[i].1 <= left_wins[c].1, "{left_wins:?}");
-            }
-        }
-    }
-    assert_eq!(
-        (left_wins[0].1, left_wins[1].1, left_wins[3].1),
-        (10, 15, 20)
-    );
-
-    let mut stop_mid: Vec<(u32, u32)> = [12, 10, 50, 15, 25]
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| (i as u32, s))
-        .collect();
-    walk::sift_down(&mut stop_mid, 0);
-    assert_eq!((stop_mid[0].1, stop_mid[1].1, stop_mid[3].1), (10, 12, 15));
-}
-
-#[test]
-fn ordinary_deepest_keeps_reservoir_while_probe_uses_bounded_min_heap() {
-    let index = ChainIndex::with_max_workers(256);
-    let contents: Vec<ContentHash> = (0..20).map(|i| content(91, i)).collect();
-    let blocks = blocks_of(&contents);
-    for w in 0..8u32 {
-        index.intern_worker(&format!("w{w}")).unwrap();
-    }
-    for (w, d) in [(0u32, 20usize), (1, 5), (2, 2), (3, 2), (4, 2)] {
-        index
-            .apply_stored(w, &blocks[..d], None, &mut ChainBlockMap::default())
-            .unwrap();
-    }
-
-    for seed_buf in [Vec::new(), vec![(u32::MAX, u32::MAX)]] {
-        let mut kept = seed_buf;
-        let mut asked = Vec::new();
-        let walked = index.deepest_into(
-            &contents,
-            |c| c.0,
-            &[!1u64],
-            2,
-            |u| {
-                asked.push(u);
-                if u == 2 {
-                    0
-                } else {
-                    1
-                }
-            },
-            &mut kept,
-        );
-        assert_eq!(walked, 1);
-        assert_eq!(asked, vec![2, 3]);
-        kept.sort_unstable();
-        assert_eq!(kept, vec![(1, 5), (3, 2)]);
-    }
-
-    let _ = walk::take_peak_kept();
-    let mut kept = Vec::with_capacity(2);
-    kept.push((u32::MAX, 0));
-    let mut asked = Vec::new();
-    let walked = index.deepest_into(
-        &contents,
-        |c| c.0,
-        &[!1u64],
-        2,
-        |u| {
-            asked.push(u);
-            1
-        },
-        &mut kept,
-    );
-    assert_eq!(walked, 1);
-    assert_eq!(asked, vec![3]);
-    assert!(walk::take_peak_kept() <= 2);
-    assert_eq!(kept.capacity(), 2);
-    kept.sort_unstable();
-    assert_eq!(kept, vec![(1, 5), (3, 2)]);
-
-    let _ = walk::take_peak_kept();
-    let mut cap1 = Vec::with_capacity(1);
-    cap1.push((u32::MAX, 0));
-    let mut cap1_asked = Vec::new();
-    index.deepest_into(
-        &contents,
-        |c| c.0,
-        &[(1u64 << 2) | (1u64 << 3)],
-        1,
-        |u| {
-            cap1_asked.push(u);
-            0
-        },
-        &mut cap1,
-    );
-    assert_eq!(cap1_asked, vec![2]);
-    assert_eq!(walk::take_peak_kept(), 1);
-    assert_eq!(cap1.capacity(), 1);
-    assert_eq!(cap1, vec![(2, 2)]);
-}
-
-#[test]
-fn probe_mode_handles_ascending_mixed_multiword_and_settle_paths() {
-    let index = ChainIndex::with_max_workers(256);
-    let contents: Vec<ContentHash> = (0..160).map(|i| content(92, i)).collect();
-    let blocks = blocks_of(&contents);
-    for w in 0..200u32 {
-        index.intern_worker(&format!("a{w}")).unwrap();
-    }
-    index
-        .apply_stored(0, &blocks, None, &mut ChainBlockMap::default())
-        .unwrap();
-    for w in 1..=128u32 {
-        index
-            .apply_stored(
-                w,
-                &blocks[..w as usize],
-                None,
-                &mut ChainBlockMap::default(),
-            )
-            .unwrap();
-    }
-    let mask = [!1u64, u64::MAX, 1];
-    let _ = walk::take_peak_kept();
-    let mut kept = Vec::with_capacity(64);
-    kept.push((u32::MAX, 0));
-    let mut asked = Vec::new();
-    let walked = index.deepest_into(
-        &contents,
-        |c| c.0,
-        &mask,
-        64,
-        |u| {
-            asked.push(u);
-            0
-        },
-        &mut kept,
-    );
-    assert!(walked >= 2);
-    assert!(asked.is_empty());
-    assert_eq!(walk::take_peak_kept(), 64);
-    assert_eq!(kept.capacity(), 64);
-    kept.sort_unstable();
-    assert_eq!(kept, (65..=128u32).map(|w| (w, w)).collect::<Vec<_>>());
-
-    let asc_in: Vec<(u32, u32)> = (0..128u32).map(|w| (w, w + 1)).collect();
-    let (mut asc_kept, asc_cap, _) = walk::test_probe_deepest(walk::ProbeIn {
-        cap: 64,
-        pushes: &asc_in,
-        word: None,
-        after: &[],
-        check_heap: false,
-    });
-    assert_eq!(walk::take_peak_kept(), 64);
-    assert_eq!(asc_cap, 64);
-    asc_kept.sort_unstable();
-    assert_eq!(
-        asc_kept,
-        (64..128u32).map(|w| (w, w + 1)).collect::<Vec<_>>()
-    );
-
-    let multi = ChainIndex::with_max_workers(256);
-    let mc: Vec<ContentHash> = (0..30).map(|i| content(93, i)).collect();
-    let mb = blocks_of(&mc);
-    for w in 0..140u32 {
-        multi.intern_worker(&format!("m{w}")).unwrap();
-    }
-    multi
-        .apply_stored(0, &mb, None, &mut ChainBlockMap::default())
-        .unwrap();
-    for (w, d) in [
-        (1u32, 15usize),
-        (2, 12),
-        (3, 18),
-        (4, 9),
-        (5, 11),
-        (6, 14),
-        (7, 8),
-        (8, 10),
-        (9, 10),
-        (64, 10),
-        (65, 10),
-        (129, 10),
-        (130, 10),
-        (131, 6),
-    ] {
-        multi
-            .apply_stored(w, &mb[..d], None, &mut ChainBlockMap::default())
-            .unwrap();
-    }
-    let all = [!1u64, u64::MAX, u64::MAX];
-    let _ = walk::take_peak_kept();
-    let mut out = Vec::with_capacity(8);
-    out.push((u32::MAX, 0));
-    let mut m_asked = Vec::new();
-    multi.deepest_into(
-        &mc,
-        |c| c.0,
-        &all,
-        8,
-        |u| {
-            m_asked.push(u);
-            u - 1
-        },
-        &mut out,
-    );
-    assert_eq!(m_asked, vec![6, 5, 4]);
-    assert_eq!(walk::take_peak_kept(), 8);
-    assert_eq!(out.capacity(), 8);
-    out.sort_unstable();
-    assert_eq!(
-        out,
-        vec![
-            (1, 15),
-            (2, 12),
-            (3, 18),
-            (5, 11),
-            (6, 14),
-            (65, 10),
-            (129, 10),
-            (130, 10),
-        ]
-    );
-
-    let split = ChainIndex::with_max_workers(64);
-    let sc: Vec<ContentHash> = (0..30).map(|i| content(94, i)).collect();
-    let sb = blocks_of(&sc);
-    let fork_c: Vec<ContentHash> = (0..5).map(|i| content(95, i)).collect();
-    let fork_b = blocks_of(&fork_c);
-    for w in 0..20u32 {
-        split.intern_worker(&format!("s{w}")).unwrap();
-    }
-    for w in 0..6u32 {
-        split
-            .apply_stored(w, &sb[..10], None, &mut ChainBlockMap::default())
-            .unwrap();
-    }
-    let mut m0 = ChainBlockMap::default();
-    split.apply_stored(6, &sb[..10], None, &mut m0).unwrap();
-    split
-        .apply_stored(6, &fork_b, Some(sb[9].seq_hash), &mut m0)
-        .unwrap();
-    for w in 7..14u32 {
-        split
-            .apply_stored(w, &sb, None, &mut ChainBlockMap::default())
-            .unwrap();
-    }
-    for w in 14..18u32 {
-        split
-            .apply_stored(w, &sb[..16], None, &mut ChainBlockMap::default())
-            .unwrap();
-    }
-    let mut sp_out = Vec::with_capacity(3);
-    sp_out.push((u32::MAX, 0));
-    let mut sp_asked = Vec::new();
-    let walked = split.deepest_into(
-        &sc,
-        |c| c.0,
-        &[((1u64 << 6) - 1) | (((1u64 << 4) - 1) << 14)],
-        3,
-        |u| {
-            sp_asked.push(u);
-            0
-        },
-        &mut sp_out,
-    );
-    assert!(walked >= 2);
-    assert_eq!(sp_asked, vec![4, 3, 2]);
-    assert!(sp_out.iter().all(|&(_, d)| d == 16));
-
-    let (mut d_kept, _, root) = walk::test_probe_deepest(walk::ProbeIn {
-        cap: 7,
-        pushes: &[(0, 5), (1, 10), (2, 8), (3, 12), (4, 11), (5, 9)],
-        word: Some(((1u64 << 10) | (1u64 << 11) | (1u64 << 12), 7)),
-        after: &[(13, 15), (14, 16)],
-        check_heap: false,
-    });
-    assert_eq!(root, Some(8));
-    d_kept.sort_unstable();
-    assert_eq!(
-        d_kept,
-        vec![
-            (1, 10),
-            (2, 8),
-            (3, 12),
-            (4, 11),
-            (5, 9),
-            (13, 15),
-            (14, 16)
-        ]
-    );
-
-    let (mut su_kept, _, _) = walk::test_probe_deepest(walk::ProbeIn {
-        cap: 6,
-        pushes: &[(0, 10), (1, 30), (2, 20), (3, 25), (4, 22)],
-        word: None,
-        after: &[(5, 50), (6, 60), (7, 70)],
-        check_heap: true,
-    });
-    su_kept.sort_unstable();
-    assert_eq!(
-        su_kept,
-        vec![(1, 30), (3, 25), (4, 22), (5, 50), (6, 60), (7, 70)]
-    );
-}

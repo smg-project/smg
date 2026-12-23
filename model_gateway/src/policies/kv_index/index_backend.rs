@@ -21,6 +21,7 @@ const SHARDS: usize = 8;
 const SHARD_WORKERS: usize = CHAIN_INDEX_MAX_WORKERS / SHARDS;
 // Fill shard 0 to 8 before building later shards: small fleets pay one shard (~220 KiB + arena).
 const SHARD_BAND: usize = 8;
+const _: () = assert!(SHARDS == 8 && SHARD_WORKERS == 128 && CHAIN_INDEX_MAX_WORKERS == 1024);
 
 // Bit 31 tags holders already capped on an earlier retry; `cap_in` skips them because recapping
 // from a capped depth scans fewer checkpoints and can drop a holder.
@@ -459,11 +460,6 @@ impl KvIndex {
         }
     }
 
-    #[cfg(feature = "test-util")]
-    pub fn score_into_buf(&self, h: &[ContentHash], early: bool, out: &mut Vec<(u32, u32)>) {
-        self.score_into((out.clear(), h).1, early, |w, s| out.push((w, s)));
-    }
-
     /// Score every worker by how many leading blocks of the request it holds.
     #[inline]
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
@@ -648,6 +644,7 @@ impl CacheIndex for KvIndex {
         DEEPEST_STATS.set(DeepestStats::default());
         let (mut u, mut bm, mut fl, mut go, mut rd) = ([0u64; 16], [0u64; 16], (0, 0), true, 0u8);
         u[..within.len().min(16)].copy_from_slice(&within[..within.len().min(16)]);
+        let all = u.iter().fold(0, |a, w| a + w.count_ones() as usize) <= cap;
         let (mut v, mut p, mut dn, mut q) = BUF.try_with(std::cell::Cell::take).unwrap_or_default();
         while go && rd < 3 {
             #[cfg(test)]
@@ -676,7 +673,7 @@ impl CacheIndex for KvIndex {
                     } else {
                         let (m, mut f, ()) = (&u[s * 2..s * 2 + 2], 0, p.push((u32::MAX, 0)));
                         let mut spy = |k| ((f == 0).then(|| f = k), below(k)).1;
-                        idx.deepest_into(h, |x| *x, m, cap.min(128), &mut spy, &mut p);
+                        idx.deepest_into(h, |x| *x, m, cap.min(SHARD_WORKERS), &mut spy, &mut p);
                         #[cfg(test)]
                         note_stat(|st| {
                             st.shard_candidates += p.len();
@@ -726,12 +723,13 @@ impl CacheIndex for KvIndex {
             }
             if rd < 3 {
                 // A view is made before the stores it caps: after this fence, a view behind
-                // any store a walk saw shows in `is_empty`, and the walks rerun capped.
-                let full = (atomic::fence(atomic::Ordering::Acquire), kept.len() == cap).1;
+                // any store a walk saw shows in `is_empty` for `cap_in` (and any retry).
+                atomic::fence(atomic::Ordering::Acquire);
+                let retry = !all && kept.len() == cap;
                 self.cap_in((h, bs, ContentHash), (&mut q, kept), |g| {
                     let (j, d, bit) = (g.worker as usize, g.capped, 1u64 << (g.worker % 64));
-                    if u[j / 64] & bit != 0 {
-                        (go, u[j / 64]) = (full, u[j / 64] & !bit);
+                    if retry && u[j / 64] & bit != 0 {
+                        (go, u[j / 64]) = (true, u[j / 64] & !bit);
                         push_done(&mut dn, &mut bm, &mut fl, cap, g.worker | DONE, d);
                     }
                 });
