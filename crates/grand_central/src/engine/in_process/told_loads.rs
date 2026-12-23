@@ -14,9 +14,7 @@ use std::{mem, sync::Arc, time::Instant};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 #[cfg(feature = "controller")]
 use rustc_hash::FxHashMap;
-#[cfg(feature = "controller")]
-use smg_worker::identity::basic::Worker;
-use smg_worker::{load::state::LoadSnapshot, worker::WorkerLoadResponse};
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, worker::WorkerLoadResponse};
 #[cfg(feature = "controller")]
 use tokio::sync::watch;
 
@@ -27,21 +25,17 @@ use super::{
     membership::{Follow, Joined},
     InProcess,
 };
-#[cfg(feature = "controller")]
-use crate::{
-    engine::records::{stated_rank, stated_ranks, stated_role},
-    load::load_report::ReportSample,
-    tracking::lease::Membership,
-};
 use crate::{
     engine::{
-        records::{stated_report, stated_signals},
-        view::{Role, WorkerId},
+        records::{stated_rank, stated_ranks, stated_report, stated_role, stated_signals},
+        view::WorkerId,
     },
     load::{load_report::report_samples, ReportSignals, SignalCells},
     stages::Lifecycle,
     tracking::lease::Signal,
 };
+#[cfg(feature = "controller")]
+use crate::{load::load_report::ReportSample, tracking::lease::Membership};
 
 impl InProcess {
     /// Tells the stages each joined worker's new report before keeping `newest`.
@@ -66,29 +60,30 @@ impl InProcess {
         let Some(follow) = members.as_mut() else {
             return;
         };
+        let mut standing = None;
         let cursor = newest.cursor();
         if !follow.tell_all {
-            if let Some(changed) = newest.changed_since(follow.told_cursor) {
+            let delta = newest.changed_since(follow.told_cursor);
+            if let Some(urls) = delta.and_then(|c| self.delta_objects(follow, c)) {
                 let pending = mem::take(&mut follow.untold);
-                for object in &pending {
-                    if let Some((id, worker)) = follow.joined_object(object) {
-                        self.tell_one(&document, id, worker, newest, cells);
+                for object in pending.iter().chain(&urls) {
+                    if !follow.untold.contains(object) {
+                        if let Some((id, w)) = self.joined_object(follow, object, &mut standing) {
+                            self.tell_one(&document, id, w, newest, cells);
+                        }
                     }
                 }
-                for url in changed {
-                    for (id, worker) in follow.joined_at(url) {
-                        self.tell_one(&document, id, worker, newest, cells);
-                    }
+                if !follow.tell_all {
+                    follow.told_cursor = cursor;
+                    return;
                 }
-                follow.told_cursor = cursor;
-                return;
             }
         }
         follow.tell_all = false;
         follow.untold.clear();
-        for (id, worker) in follow.joined() {
+        self.for_each_joined(follow, &mut standing, |id, worker| {
             self.tell_one(&document, id, worker, newest, cells);
-        }
+        });
         follow.told_cursor = cursor;
     }
 
@@ -96,7 +91,7 @@ impl InProcess {
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: &Joined,
+        worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &mut SignalCells,
     ) {
@@ -114,20 +109,21 @@ impl InProcess {
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: &Joined,
+        worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at, revision, rank_fresh_at) =
-            newest.report_with_revision(&worker.address)?;
-        if !report_samples(report, sampled_at, revision, &mut worker.told.borrow_mut()) {
+        let (report, sampled_at, revision, rank_fresh_at) = self.held(|| {
+            let (r, at, _, fresh) = newest.report_fresh_for_worker(&worker.1)?;
+            Some((r, at, newest.update_with_revision_for(&worker.1)?.1, fresh))
+        })??;
+        if !report_samples(report, sampled_at, revision, &mut worker.2.borrow_mut()) {
             return None;
         }
-        let facts = (worker.role, worker.dp_rank, worker.ranks);
         self.build_report(
             document,
             id,
-            facts,
+            worker.0.as_ref(),
             (report, sampled_at, rank_fresh_at),
             cells,
         )
@@ -137,7 +133,7 @@ impl InProcess {
         &self,
         document: &InForce,
         id: WorkerId,
-        (role, dp_rank, ranks): (Role, u16, usize),
+        worker: &dyn Worker,
         (report, sampled_at, rank_fresh_at): (
             &WorkerLoadResponse,
             Instant,
@@ -146,14 +142,15 @@ impl InProcess {
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
         self.held(move || {
+            let spec = &worker.metadata().spec;
             let clock = &self.clock;
-            let (row, sampled_at_micros) = stated_report(report, sampled_at, role, clock);
+            let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
                 stated_signals(
                     report,
                     (sampled_at, rank_fresh_at),
-                    ranks,
+                    stated_ranks(spec),
                     columns,
                     clock,
                     cells,
@@ -161,7 +158,7 @@ impl InProcess {
             } else {
                 ReportSignals::NONE
             };
-            Signal::load(id, dp_rank, row, sampled_at_micros).with_signals(signals)
+            Signal::load(id, stated_rank(spec), row, at).with_signals(signals)
         })
     }
 
@@ -506,15 +503,13 @@ impl Loaded<'_, '_> {
         if !report_samples(report, sampled_at, revision, told) {
             return true;
         }
-        let spec = &worker.metadata().spec;
-        let facts = (stated_role(spec), stated_rank(spec), stated_ranks(spec));
         self.object
             .keeper_dispatch
             .dispatch_load(self.object, still_live, || {
                 if let Some(signal) = self.object.build_report(
                     self.document,
                     id,
-                    facts,
+                    worker.as_ref(),
                     (report, sampled_at, rank_fresh_at),
                     cells,
                 ) {
