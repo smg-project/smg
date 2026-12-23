@@ -1990,12 +1990,13 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let scratch_len = WIRE_STRIP_SCRATCH.with(|c| c.borrow().len());
-            let want_scratch_len = if dtype == EncoderDtype::Float16
-                || (dtype == EncoderDtype::Float32 && !f32_fused_runs())
+            let want_scratch_len = if (dtype == EncoderDtype::BFloat16
+                && default_proc.bf16_formula.is_some())
+                || (dtype == EncoderDtype::Float32 && default_proc.f32_planes.is_some())
             {
-                3 * WIRE_STRIP_PIXELS
-            } else {
                 0
+            } else {
+                3 * WIRE_STRIP_PIXELS
             };
             assert_eq!(
                 scratch_len, want_scratch_len,
