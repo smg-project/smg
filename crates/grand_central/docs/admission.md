@@ -9,9 +9,7 @@ What the table still lists is not built.
 | Part of this page | What the target design does with it |
 |---|---|
 | [What a load limit is not](#what-a-load-limit-is-not) | When role limits take precedence over a worker's overload flag. |
-| [A scheduler by band](#a-scheduler-by-band) | `starvation_threshold_ms` keeps one job. |
-| The same section, on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
-| [The order inside a band](#the-order-inside-a-band) | The five orders stand, and no order needs `starvation_threshold_ms`. |
+| [A scheduler by band](#a-scheduler-by-band), on preemption | The engine puts an evicted request whose client received nothing back in its queue, but an SMG gateway still answers 503. |
 | [Under a controller](#under-a-controller) | Under `share: auto`, a gateway that holds alone takes one part in as many as there are gateways. Here it does so under a pushed spec, and under its own spec only with `--router-selector` or a mesh. |
 | [The SMG gateway](#the-smg-gateway) | Under any spec the gateway's own prefill admission and decode admission do not apply. Main refuses the prefill admission beside `--policy-spec` alone. |
 | [The road for the gateway's flags](#the-road-for-the-gateways-flags) | Rows 42 and 43 are replaced: a load limit bounds one worker, the scheduler's queue is the one wait, and a gateway refuses the five flags beside a spec. Main refuses the three of row 42 beside `--policy-spec`. |
@@ -326,8 +324,8 @@ On a load limit of `sent.requests` or `sent.tokens` it judges its load limits ne
 - On a decode pool's load limit a request's part is one request and its whole prompt: the context that a decode worker holds.
   A decode's send counts whole under the credit's rule.
 
-- No load limit reads output tokens.
-  Nobody knows an answer's length at a decision, and the request's own bound, `request.max_output_tokens`, would hold a pool idle.
+- A send counts no output tokens: nobody knows an answer's length at a decision.
+  A load limit may still name `request.max_output_tokens` to test whether a worker has room for the request's own bound.
 
 - Output is counted at a request's end, where a limit reads it.
 
@@ -370,8 +368,12 @@ The scheduler uses only those that count sends.
 ### The values and the pool
 
 - **Which values.**
-  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` (on `single` and `prefill`) and a declared `signal.<name>`.
+  The names are `has-room`'s: the `load.` fields of a report, `sent.requests`, `sent.tokens`, `candidate.in_flight` (on `single` and `prefill`), a declared `signal.<name>`, `request.prompt_tokens` and `request.max_output_tokens` (paired with at least one worker metric or signal limit).
   There is no second vocabulary.
+
+- **Request values.**
+  `request.prompt_tokens` and `request.max_output_tokens` are judged per request against each worker's published remaining room without latching its standing overload mark, never count as persistent sends, are omitted from the load-limit gauges, and enter `first-fit` and `best-fit` queue fit and ranking.
+  A request with no `max_tokens` counts zero output tokens.
 
 - **Which pool.**
   A pool is the workers of one side of a plan, for one model.
@@ -439,7 +441,7 @@ The scheduler uses only those that count sends.
 
 - **The running window as a limit.**
   `limit: load.max_running` reserves headroom against each worker's maximum concurrent requests.
-  A positive reported window applies at any age.
+  A complete report's positive window applies at any age.
   Otherwise the worker's `max_num_seqs` or `max_running_requests` registration label applies.
 
 - **A worker that states no window is counted and not bound.**
@@ -451,7 +453,7 @@ The scheduler uses only those that count sends.
 
 - **A window that a controller is given as a field alone binds late.**
   A load limit asks the worker for its label, in a gateway and in a controller.
-  A worker that is registered at a controller with `max_running` and no such label states no window until its first report, and again while it holds none.
+  A worker that is registered at a controller with `max_running` and no such label states no window until its first complete report, and again while it holds none.
   Write the window as a label to bind the worker from its registration on.
 
 - **A label states one number for the whole worker.**
@@ -462,9 +464,11 @@ The scheduler uses only those that count sends.
   A label above 65,535 reads as 65,535.
   A label of zero, or one that is no number, states no window.
 
-- **A report of some ranks states their sum.**
-  A report that lists some of a worker's ranks alone states the windows and the running requests of those ranks.
-  The worker is held to them until a report lists every rank.
+- **A partial report keeps the last complete window.**
+  A partial, excluded-rank, or mixed-window report still states those ranks' running requests.
+  Its window stays the last complete window, else the registration label.
+  A complete all-zero report or restart clears it.
+  A report that lists a worker's old and new rank IDs together, while its ranks are renumbered, states a window for itself alone: later partial reports keep the window from before.
 
 - **Which workers.**
   A load limit counts the workers a decision takes before its overload veto: ready, with no open breaker and no liveness veto.
@@ -571,7 +575,7 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   A request adds to a load limit what its send adds to the load limit's `sent.` metrics or `candidate.in_flight`: one request, and its prompt's tokens.
   [A request's size](#a-requests-size) proposes a metric on which both are the prompt left to prefill.
 
-- **An arrival checks capacity without testing the request's size.**
+- **Without a `request.` metric, an arrival checks capacity without testing the request's size.**
   A held request keeps its size.
   Until the ticket starves, `first-fit` and `best-fit` check it against one worker's remaining capacity in each pool ([the order inside a band](#the-order-inside-a-band)).
 
@@ -953,6 +957,7 @@ Decision 57 gave the block these three parts.
 
 - **A starved ticket that finds a worker with capacity** goes ahead of every higher band, and ahead of an arriving request.
   Where none does, the order goes on without them.
+  Where a starved turn at an arrival leaves waiters in the order, `InProcess::run` or `Gateways::run` wakes that order off the request path.
   Its turn counts as `aged` where an ask takes it up, in the place of `turn`.
 
 - **No timer ages a ticket.**
@@ -1168,15 +1173,15 @@ A request reaches the first queue only under a cap of 100 or more, such as `tena
 Built: the word in a queue of `scheduler.queues`, with `fifo`, `first-fit`, `best-fit`, `smallest-first` and `tenant-fair`, as far as [Build order](#build-order) says.
 
 The queue with the higher priority goes first, but for a starved ticket.
-The word stands in a queue of `scheduler.queues`, beside the threshold that it needs, and its default is `fifo`.
+The word stands in a queue of `scheduler.queues`, optional under any threshold or none, and its default is `fifo`.
 Decisions 35, 36, 52, 53, 58 and 59 are this section's.
 
 | `order` | The ticket that goes next | What it reads | Its bound and its cost | Its risk | Recommended |
 |---|---|---|---|---|---|
 | `fifo` | The earliest. No ticket passes it. | The order of arrival. | One look a turn. | None by size: a turn tests no size, so a large first ticket holds nobody back. | Built: it is the hold's order, and the default. |
-| `first-fit` | The earliest candidate: the earliest ticket whose part fits one worker's remaining capacity. | Each ticket's part, which a ticket keeps, and one worker's remaining capacity in each pool. | The queue's first 32 tickets. It looks at the first, then at each part that can fit on the measure. It reads the measure again behind each turn. | Small tickets pass a large one until it has waited its entry's threshold. | Built. |
+| `first-fit` | The earliest candidate: the earliest ticket whose part fits one worker's remaining capacity. | Each ticket's part, which a ticket keeps, and one worker's remaining capacity in each pool. | The queue's first 32 tickets. It looks at the first, then at each part that can fit on the measure. It reads the measure again behind each turn. | Small tickets pass a large one until it has waited half of `timeout_ms`. | Built. |
 | `best-fit` | The candidate that leaves the least remaining capacity on the measure. Behind its pass, the queue's earliest ticket where it fits. | The same parts, and the same worker's remaining capacity. | The same 32 tickets: one read of the measure a turn, then 32 looks at the most. | Large tickets go first: the wait at the head that `first-fit` ends. | Built. |
-| `smallest-first` | The smallest candidate. Behind its pass, the queue's earliest ticket where it fits. | Each ticket's part: its tokens left to prefill where a load limit reads them, and else its prompt's tokens. | The queue's 32 smallest tickets, one look each, from a second order by size. A filing adds two searches, one insert and one lookup. | Large prompts wait until they have waited their entry's threshold. A prompt's size is not its work: nobody knows the output's. | Built. |
+| `smallest-first` | The smallest candidate. Behind its pass, the queue's earliest ticket where it fits. | Each ticket's part: its tokens left to prefill where a load limit reads them, and else its prompt's tokens. | The queue's 32 smallest tickets, one look each, from a second order by size. A filing adds two searches, one insert and one lookup. | Large prompts wait until `starvation_threshold_ms` or half of `timeout_ms`, and then advance at least one turn in four. A prompt's size is not its work: nobody knows the output's. | Built. |
 | `tenant-fair` | Tenants by turns: the next tenant whose earliest ticket is a candidate. Behind the pass, the queue's earliest ticket where it fits. | Each ticket's tenant, which its host must state, and that ticket's part. | A ring of the tenants that wait: one look at a tenant's earliest ticket, a pass's turns and 32 more at the most. | One tenant can still fill the queue, so it needs a size by tenant too. | Built. |
 
 **One criterion of fit serves every order.**
@@ -1187,7 +1192,7 @@ The same worker must have room under all limits that count sends.
 A look checks current worker loads, including the parts booked by picks awaiting dispatch.
 A part over a worker's whole ceiling fits where that worker stands at or under its `reopen_at_percent` mark.
 
-An order's reach is 32 tickets of one queue, and no ticket passes a starved one.
+An order's reach is 32 tickets of one queue; past half of `timeout_ms`, no ticket passes under `first-fit`, `best-fit` or `tenant-fair`, while `smallest-first` interleaves up to 3 smaller turns after each aged or half-timeout head turn.
 `fifo` asks the criterion of the first ticket alone, and `first-fit` takes the earliest candidate.
 `first-fit` and `best-fit` reach the queue's first 32 tickets, `smallest-first` its 32 smallest, and `tenant-fair` the earliest ticket of each of 32 tenants.
 
@@ -1206,7 +1211,7 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   The turn judges again: where another request took the worker meanwhile, it does not stand, and the pass goes on.
 
 - **A pass** reads the first 32 tickets of one queue, in their order, and gives each one that fits its turn.
-  It ends at the first ticket that waited its entry's threshold, and where the measure has no capacity left.
+  It ends at the first ticket that waited half of `timeout_ms`, rounded up to a whole millisecond, and where the measure has no capacity left.
 
 - **Behind its first look a pass reads the measure**, as `best-fit` does.
   The measure is the remaining room on the tightest load limit for the band.
@@ -1220,8 +1225,9 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   The order's first tickets take their turns first, each while it fits.
   The pass then reads only the queue of the first ticket that does not fit.
 
-- **Where a pass runs**: where an order of two tickets or more is woken and its first ticket does not fit, and behind a filing whose part would fit.
-  The filing takes one look at its own part first.
+- **Where a pass runs**: where an order of two tickets or more is woken and its first ticket does not fit, and behind a filing whose part would fit and whose queue holds the order's first ticket.
+  The filing takes one look at its own part first and stays inside its own queue.
+  Where that pass empties its queue while a lower queue waits, or where a starved promotion at an arrival leaves waiters, `InProcess::run` or `Gateways::run` wakes that order off the request path.
 
 - **A ticket that passes ends as `turn`.**
   No series and no field of the wire tells a pass.
@@ -1247,8 +1253,8 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   A ticket whose turn did not stand is passed for the rest of the pass.
   The pass ends at the first choice with no candidate, or once 32 turns did not stand.
 
-- The reach ends at the first ticket that waited its entry's threshold, as the walk of `first-fit` does.
-  So no ticket passes a starved one, behind a leader change too.
+- The reach ends at the first ticket that waited half of `timeout_ms`, rounded up, as the walk of `first-fit` does.
+  So no ticket passes one that waited half its wait, behind a leader change too.
 
 - Its cost, where room opens: one read of the measure, then each of the 32 tickets' parts set against it.
   Only a ticket that can fit on the measure and would leave less than the choice so far gets a look: 32 looks a turn at the most.
@@ -1276,12 +1282,9 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   An arrival is filed by size where no ticket in its queue stands behind it.
   A later spec that turns the word on files the queue's waiting tickets by that rule.
 
-- Under the word a new arrival's age counts from no earlier than the issue of the ticket just ahead of it in its queue.
-  So at its filing no arrival has waited longer than the ticket ahead of it.
-  A ticket's longest wait still counts from its own filing.
-
-- The wait that a ticket's end reports counts from that issue too.
-  Where the issue was raised, the wait's series reads shorter by the raise: the gap between two arrivals' clock reads.
+- For the pass's half-`timeout_ms` bound, a new arrival's ordering instant is no earlier than the ordering instant of the ticket just ahead of it in its queue.
+  So at its filing no arrival looks older to the pass than the ticket ahead of it.
+  Starvation, a ticket's longest wait and the wait a ticket's end reports all still count from the ticket's own filing.
 
 - An older leader's ticket or one whose number wrapped can join ahead of a waiting ticket in its queue.
   Neither is then filed by size.
@@ -1293,22 +1296,26 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Where a ticket took its turn the pass runs again, over the 32 smallest that then wait.
 
 - A starved ticket is found in the order of arrival, as under every order.
-  While the queue's earliest ticket is starved or is not filed by size, no pass by size runs, and the queue is `fifo`.
+  While the queue's earliest ticket is not filed by size, no pass by size runs, and it goes by arrival.
   Behind a first ticket filed by size, no ticket has waited longer.
 
-- Behind the turn by arrival of a ticket not filed by size, the queue's next tickets go by arrival too, each while it fits.
-  The next pass by size runs at the queue's next turn.
+- After each starved or half-timeout turn at a `smallest-first` queue's head, up to 3 strictly smaller tickets may go before the next arrival-order turn.
+  Where no smaller ticket fits or the budget hits zero, the head goes next.
+  Where a higher band waits or arrives, only smaller tickets that are also starved may interleave ahead of it.
+  When the queue's earliest ticket is below both bounds, the interleave budget resets to zero.
+
+- Behind the turn by arrival of a ticket that held the pass back, the pass by size runs again in the same turn.
 
 - At a filing the order of arrival is searched twice: for a ticket behind the new one, and for the one just ahead, whose record is looked up.
   One insert into the second order follows where none stands behind.
-  A raised issue costs one lookup and one write more.
+  A raised ordering instant costs one lookup and one write more.
 
 - A leave is one removal from the second order, and a pass takes 32 looks at the most.
 
 - A pass takes no look at a ticket that states the part of the one it last found too large, on the same pools.
   The same part gets the same answer, since a pass's turns only take room.
 
-- Large prompts wait: one goes once it has waited its entry's threshold, or once nothing smaller waits.
+- Large prompts wait: one goes once it reaches `starvation_threshold_ms` or half of `timeout_ms` (and subsequent aged ones advance at least one turn in four), or once nothing smaller waits.
   A prompt's size is not its work: nobody knows the output's.
 
 **`tenant-fair`, as built.**
@@ -1335,13 +1342,14 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   It ends at the ring's end, or once 32 tenants gave no turn.
 
 - A starved ticket is found in the queue's order of arrival, as under every order.
-  While the queue's earliest ticket is starved or stands in no line, the queue is `fifo` and the ring gives no turn.
+  While the queue's earliest ticket waited half of `timeout_ms` or stands in no line, the ring gives no turn and that ticket goes by arrival.
 
-- The queue keeps the ring and each waiting tenant's line, beside its order of arrival.
-  A ticket's record keeps no tenant: a ticket of any other order grows by nothing.
+- The queue keeps the ring, each waiting tenant's line and an index of lined ticket ids by band, beside its order of arrival.
+  A ticket's record keeps no tenant, though every ticket keeps an `ordered` instant alongside its issue instant for the pass's half-`timeout_ms` bound.
 
-- Its cost is one lookup of the tenant's line at a filing, and at every leave (by key or by arrival) in an order that keeps rings.
-  A filing also reads its queue's arrivals once, to see whether a ticket stands behind the new one.
+- A filing looks up the tenant's line, searches the lined-id index for the nearest lined ticket ahead and inserts its id there.
+  It also reads its queue's arrivals once to see whether a ticket stands behind the new one, and a raised ordering instant costs one lookup and one write more.
+  Every leave (by key or by arrival) in an order that keeps rings looks up the tenant's line and removes the ticket's id from the lined-id index.
 
 - A pass first looks up whether the queue's earliest ticket stands in a line.
   A pass's looks are its turns and 32 more at the most: a ticket that does not fit is looked at once.
@@ -1355,13 +1363,14 @@ Its ticket is tried by arrival, and takes the turn that a pass would give it.
   Such a ticket goes by its arrival, as under `fifo`.
   Behind a first ticket in a line, no ticket has waited longer.
 
-- A queue's pass goes once a turn.
-  Behind the turn by arrival of a ticket in no line, the queue's next tickets go by arrival too, each while it fits.
-  The ring gives turns again at the next turn.
+- For the pass's half-`timeout_ms` bound, a newly lined ticket's ordering instant is raised to at least that of the nearest lined ticket ahead of it in its queue.
+  Starvation, a ticket's longest wait and the wait a ticket's end reports all still count from the ticket's own filing.
 
-- **Every order but `fifo` needs ageing.**
-  The validator refuses one in a band with no `starvation_threshold_ms`.
-  No ticket in its queue passes a starved one, so past the threshold the queue is `fifo` again.
+- Behind the turn by arrival of a ticket that held the ring back, the ring chooses again in the same turn.
+
+- **No order needs `starvation_threshold_ms`.**
+  The threshold promotes the queue's first ticket ahead of higher bands, and under `smallest-first` also starts the 1:3 interleaving inside the queue.
+  Inside a queue, half of `timeout_ms`, rounded up to a whole millisecond, ends passing under `first-fit`, `best-fit` and `tenant-fair` and starts the 1:3 interleaving under `smallest-first`.
 
 - **An order changes who goes, and never how much room is handed out.**
   A ticket that passes takes its turn as any ticket does.
@@ -2534,7 +2543,7 @@ They cover the class, a load limit's number in a spec, missing reports, a gatewa
 36. The orders that are built.
     Recommended: all five, `fifo` and `first-fit` first, and every order but `fifo` with a reach of 32: tickets, or under `tenant-fair` tenants.
     Each of the five orders is built.
-    Every order but `fifo` requires a threshold.
+    No order requires a threshold; half of `timeout_ms` ends passing under `first-fit`, `best-fit` and `tenant-fair` and starts 1:3 interleaving under `smallest-first`.
 
 Decisions 37 to 45 are the rows of [The road for the gateway's flags](#the-road-for-the-gateways-flags).
 Each row's last cell is its recommendation.
@@ -2559,7 +2568,7 @@ Decisions 46 to 56 are the size's, the fit's and the word's.
     Recommended: yes, with its rows lent to the profile's stages as they are.
     A request that is not held pays nothing new.
 
-49. A decode pool's load limit sizes a request at its whole prompt, and no load limit reads output tokens.
+49. A decode pool's load limit sizes a request at its whole prompt, and without a `request.` metric, no load limit reads output tokens.
     Recommended: yes.
     Output is counted at a request's end, by a limit.
 
@@ -2711,13 +2720,12 @@ Pieces 8 to 13 are proposed with their sections, pieces 8, 9, 11, 12 and 13 are 
     Built so far: the metric on a load limit of the `single`, `prefill` and `decode` roles, with a request's part at its estimate by the controller's own index of cache events.
     The cases are the controller's own, over frames that hash tokens, and one of the gateway's: a generation over gRPC, under `count-only`.
 
-    Built too: the match on `single`, `pd-pair` and `epd` bindings, by the same index over the controller's own list (and over the prefill list for pairs and encode requests, whose later decode reuses the first call's count).
+    Built too: the match on `single`, `pd-pair` and `epd` bindings, beside `override: allowed` too, by the same index over the controller's own list (and over the prefill list for pairs and encode requests, whose later decode reuses the first call's count).
     No frame carries an estimate: the controller takes it where it decides a request's frame.
     A held request's ticket keeps that count, and the ask at its turn matches by it.
-    One case of the gateway runs the match under a controller: a generation over gRPC, on a `single` binding.
+    Gateway cases run the match under a controller over gRPC on a `single` binding, beside `override: allowed` too.
 
-    A frame is made where no estimate is taken: its key, its ring places and the profile it names are read off the binding that its whole prompt finds.
-    So a controller refuses `override: allowed` on a binding that matches by the estimate, and on a later one that can take the same request.
+    A frame is made where no estimate is taken: its key and its ring places are read off the binding that its whole prompt finds.
     If two such bindings read different key sources through their sessions rules, the controller refuses the later binding at `bindings[N].sessions`.
     It also refuses profiles that read the ring by different rules or where only one reads a ring.
 

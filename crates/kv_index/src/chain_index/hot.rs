@@ -85,16 +85,15 @@ impl ChainIndex {
         }
     }
 
-    pub(super) fn has_cov(&self, id: u32, w: u32) -> bool {
-        let h = self.slab.hot_get(self.slab.run(id).version.load(Relaxed));
-        Option::map_or_else(h, || has(self.slab.coverage(id), w), |h| h.has(w))
+    pub(super) fn has_cov(&self, c: Coverage<'_>, w: u32) -> bool {
+        Option::map_or_else(self.slab.hot_at(c), || has(c, w), |h| h.has(w))
     }
 
     /// Callers hold `meta`: a witness handoff in flight reads as empty.
-    pub(super) fn is_empty_cov(&self, cov: Coverage<'_>, r: RunAt<'_>) -> bool {
-        let h = self.slab.hot_get(r.version.load(Relaxed));
-        let empty = || coverage_is_empty(cov, self.coverage_words());
-        h.map_or_else(empty, |h| h.witness.0.load(Acquire) == GONE)
+    pub(super) fn is_empty_cov(&self, c: Coverage<'_>) -> bool {
+        let h = self.slab.hot_at(c);
+        let e = || coverage_is_empty(c, self.coverage_words());
+        h.map_or_else(e, |h| h.witness.0.load(Acquire) == GONE)
     }
 
     #[cold]
@@ -105,7 +104,6 @@ impl ChainIndex {
         let (meta, v) = (w.meta.lock(), run.version.load(Relaxed));
         if !meta.dead && !is_root(id) && v & HOT_MASK == 0 && (v >> 32) as u32 == exp {
             let m = &self.hot_misses[id as usize & 63];
-            const _: () = assert!(RUN_DIR * RUN_CHUNK <= 1 << 28);
             let (tag, cur) = ((v >> 32 << 32) + ((id as u64) << 4), m.load(Relaxed));
             let hits = u64::from(cur & !0xF == tag) * (cur & 0xF) + 1;
             m.store(u64::from(hits < PROMOTE_MISSES) * (tag + hits), Relaxed);
@@ -115,8 +113,7 @@ impl ChainIndex {
             if let Some((p, Ok(prev))) = p.map(|p| (p, p.1.try_update(AcqRel, Relaxed, take))) {
                 let (slot, o) = (prev.trailing_zeros() as usize, (v >> 32 << 32) + id as u64);
                 let (h, ()) = (p.0[slot].get_or_init(Default::default), run.begin_update());
-                let s = h.s.as_flattened();
-                for i in 0..self.coverage_words() {
+                for (i, s) in (0..self.coverage_words()).map(|i| (i, h.s.as_flattened())) {
                     let (b, m) = (c.cell(i).map_or(0, |x| x.swap(0, Relaxed)), 1 << i);
                     (0..64).for_each(|j| _ = (b >> j & 1 != 0).then(|| s[j].fetch_or(m, Relaxed)));
                 }
@@ -156,7 +153,7 @@ impl ChainIndex {
 
     pub(super) fn end_kill(&self, id: u32, run: RunAt<'_>, v: u64) {
         let s = hot_slot(v).zip(self.slab.hot_get(v)).map(|(s, h)| {
-            let (cov, w) = (self.slab.coverage(id), &*h.witness);
+            let (cov, w, ()) = (self.slab.coverage(id), &*h.witness, self.drain_hot(id, v));
             h.s.as_flattened().iter().for_each(|x| x.store(0, Relaxed));
             (0..self.words).for_each(|i| _ = cov.cell(i).map(|c| c.store(0, Relaxed)));
             (w.0.store(GONE, Relaxed), w.1.store(0, Relaxed), s).2
@@ -224,15 +221,6 @@ impl ChainIndex {
         let g = |h: &HotCoverage| ((f(), h.only(w)).1 || (r.end_update(), false).1).then_some(());
         Option::map_or(self.slab.hot_get(r.version.load(Relaxed)), Some(()), g)
     }
-
-    /// Under `meta`, appends onto an exclusive promoted leaf after child allocation hits `AtCap`.
-    pub(super) fn hot_add(&self, w: u32, id: u32, b: &[StoredBlock]) -> Option<Option<(u32, u32)>> {
-        let ((r, u), n) = (self.slab.run_and_writer(id), b.len());
-        let lf = !is_root(id) && (r.children.load(Relaxed) | u.forwards.load(Relaxed)) == NONE;
-        let h = self.slab.hot_get(r.version.load(Relaxed))?;
-        (lf && h.only(w) && self.append(id, w, b).is_ok()).then(|| self.credit(w, n))?;
-        (self.distinct_add(w, n), Some(Some((id, r.generation())))).1
-    }
 }
 
 pub(super) fn covers_whole_run(off: &mut [u32], len: u32) -> bool {
@@ -240,6 +228,9 @@ pub(super) fn covers_whole_run(off: &mut [u32], len: u32) -> bool {
     let ok = |a: &mut [u32]| (a.sort_unstable(), a.iter().try_fold(0, f) == Some(len)).1;
     (0..len).eq(off.iter().copied()) || (off.len() >= len as usize && ok(off))
 }
+
+#[cfg(test)]
+const _: () = assert!(RUN_DIR * RUN_CHUNK <= 1 << 28);
 
 #[cfg(test)]
 thread_local! {
@@ -310,6 +301,40 @@ pub(super) fn with_lock_slow_hook<T>(id: u32, ready: Arc<AtomicBool>, f: impl Fn
         }
     }
     LOCK_SLOW_AT_META.with(|slot| *slot.borrow_mut() = Some((id, ready)));
+    let _reset = Reset;
+    f()
+}
+
+#[cfg(test)]
+pub(super) type SplitHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+thread_local! {
+    static SPLIT_PAUSE: std::cell::RefCell<Option<(u32, SplitHook)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn wait_split_pause(id: u32) {
+    let cb = SPLIT_PAUSE.with(|slot| {
+        slot.borrow_mut()
+            .take_if(|(target, _)| *target == id)
+            .map(|(_, cb)| cb)
+    });
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_split_pause_hook<T>(id: u32, cb: SplitHook, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SPLIT_PAUSE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    SPLIT_PAUSE.with(|slot| *slot.borrow_mut() = Some((id, cb)));
     let _reset = Reset;
     f()
 }

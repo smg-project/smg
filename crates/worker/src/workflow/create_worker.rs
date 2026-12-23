@@ -493,6 +493,9 @@ pub fn resolve_model_id<'a>(
         .unwrap_or(UNKNOWN_MODEL_ID)
 }
 
+/// Upper bound on `LABEL_0..LABEL_{n-1}` entries synthesized from a `num_labels` label.
+pub const MAX_SYNTHETIC_CLASS_LABELS: u32 = 4_096;
+
 /// The card a worker is registered with: the spec's card for `model_id` completed from the labels,
 /// or one from the labels alone, plus the aliases `model_aliases` gives it.
 pub fn build_model_card(
@@ -502,7 +505,27 @@ pub fn build_model_card(
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
     let name = config.redacted_url();
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, Some(&name));
+    build_model_card_inner(model_id, config, labels, model_aliases, Some(&name))
+}
+
+/// As [`build_model_card`], without logging skipped labels.
+pub fn build_model_card_quiet(
+    model_id: &str,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
+) -> ModelCard {
+    build_model_card_inner(model_id, config, labels, model_aliases, None)
+}
+
+fn build_model_card_inner(
+    model_id: &str,
+    config: &WorkerSpec,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
+    worker: Option<&str>,
+) -> ModelCard {
+    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, worker);
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.
@@ -516,10 +539,11 @@ pub fn build_model_card(
     card
 }
 
-/// Re-derives label-backed fields of a model card by value alone: any field
-/// matching `labels_before` follows `labels_now`, even if set by hand. Call
-/// [`card_for_worker_labels`] on a live worker to keep operator-card overrides.
-/// Keeps `card.id` and returns the names of the fields that changed.
+/// Re-derives label-backed fields of a model card by value alone: any field matching
+/// `labels_before` follows `labels_now`, even if set by hand. `id2label` and
+/// `num_labels` follow together when both match `labels_before`, or when `card` and
+/// `labels_before` have no mapping and `labels_now` supplies one. Use
+/// [`card_for_worker_labels`] on a live worker; keeps `card.id`, returns changed names.
 pub fn model_card_for_labels(
     card: &ModelCard,
     labels_before: &HashMap<String, String>,
@@ -575,11 +599,22 @@ fn card_for_labels(
                 changed.push("id2label");
             }
         }
+    } else if !explicit.contains(F::ID2LABEL) {
+        let class_follows = (next.id2label == before.id2label
+            && next.num_labels == before.num_labels)
+            || (next.id2label.is_empty() && before.id2label.is_empty() && !now.id2label.is_empty());
+        if class_follows {
+            if next.id2label != now.id2label {
+                next.id2label = now.id2label;
+                changed.push("id2label");
+            }
+            if next.num_labels != now.num_labels {
+                next.num_labels = now.num_labels;
+                changed.push("num_labels");
+            }
+        }
     } else {
-        follow!(
-            id2label => ID2LABEL,
-            num_labels => NUM_LABELS,
-        );
+        follow!(num_labels => NUM_LABELS);
     }
     follow!(
         context_length => CONTEXT_LENGTH,
@@ -676,16 +711,7 @@ fn card_from_labels(
                 "skipped an id2label_json label that does not name classes 0..num_labels"
             );
         }
-    } else if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
-        if let Some(id2label) = parse_id2label_json(json) {
-            card = card.with_id2label(id2label);
-        }
-    } else if let Some(n) = labels
-        .get("num_labels")
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|&n| n > 0)
-    {
-        let id2label: HashMap<u32, String> = (0..n).map(|i| (i, format!("LABEL_{i}"))).collect();
+    } else if let Some(id2label) = class_labels(labels, worker) {
         card = card.with_id2label(id2label);
     }
 
@@ -722,6 +748,40 @@ fn card_from_labels(
     }
 
     card
+}
+
+fn class_labels(
+    labels: &HashMap<String, String>,
+    worker: Option<&str>,
+) -> Option<HashMap<u32, String>> {
+    if let Some(json) = labels.get("id2label_json").filter(|s| !s.is_empty()) {
+        if let Some(id2label) = parse_id2label_json(json) {
+            return Some(id2label);
+        }
+        warn_skipped_class_label(worker, "id2label_json", json);
+    }
+    let raw = labels.get("num_labels").filter(|s| !s.is_empty())?;
+    if let Some(n) = raw
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_SYNTHETIC_CLASS_LABELS)
+    {
+        return Some((0..n).map(|i| (i, format!("LABEL_{i}"))).collect());
+    }
+    warn_skipped_class_label(worker, "num_labels", raw);
+    None
+}
+
+fn warn_skipped_class_label(worker: Option<&str>, label: &str, value: &str) {
+    if let Some(worker) = worker {
+        warn!(
+            %worker,
+            %label,
+            value = %value.chars().take(32).collect::<String>(),
+            bytes = value.len(),
+            "skipped an unusable class label"
+        );
+    }
 }
 
 fn infer_non_generation_type(labels: &HashMap<String, String>) -> ModelType {

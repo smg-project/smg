@@ -8,6 +8,7 @@ Its gateways follow that controller and place no request by themselves while it 
 1. The mock workers, as in every cell.
 2. The leading replica, named by the first entry of `controller.replicas`.
    It reads the cell's `spec.yaml` and watches a manifest of the workers, `workers.json` in the run folder.
+   For disaggregated roles, the manifest carries each worker's `worker_type` and `bootstrap_port`, and the replica starts with `--pd-disaggregation` or `--epd-disaggregation`.
    Its file discovery reconciles the manifest at startup and on every `join`, `leave` or `replace` step.
    It reads each worker's load every 100 ms over HTTP.
 3. Each gateway of `gateways`, in order, with `--grand-central-address`, `HOSTNAME=gateway-e2e` (so its stated controller identity is `gateway-e2e-<port>`), and the same spec file.

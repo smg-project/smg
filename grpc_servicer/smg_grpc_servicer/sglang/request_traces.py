@@ -23,6 +23,8 @@ import pickle
 from collections.abc import Iterable
 from typing import Any
 
+from smg_grpc_servicer.trace_context import skip_request_trace
+
 logger = logging.getLogger(__name__)
 
 #: The metadata frame's key for the caller's W3C trace context.
@@ -74,7 +76,9 @@ class RequestTraces:
         tokenizer manager does; returns whether a trace was started. Nothing
         without a context, with tracing off, or for a request id already in
         flight (the scheduler refuses the duplicate)."""
-        if not trace_headers or not self.enabled:
+        if not isinstance(trace_headers, dict) or not trace_headers:
+            return False
+        if not self.enabled or skip_request_trace(trace_headers):
             return False
         rid = str(getattr(request, "rid", "") or "")
         if not rid or rid in self._stats:
