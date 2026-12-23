@@ -293,8 +293,10 @@ def test_turned_on_over_values_with_no_block_renders_a_fresh_install(chart_with_
     chart's own values until it renders, the upgrade renders a fresh install,
     byte for byte: nothing is left to another default."""
     rounds, answered, given = answered_as_the_schema_names(chart_with_no_block)
+    # With no spec store named the document is required too, by the
+    # condition under the block's own.
     turned_on = schema_block()["then"]
-    assert rounds[0] == set(turned_on["required"])
+    assert rounds[0] == {*turned_on["required"], *turned_on["else"]["required"]}
     fresh = helm_template(ON)
     assert fresh.returncode == 0, fresh.stderr
     assert answered == fresh.stdout
@@ -601,9 +603,12 @@ def test_a_controller_with_no_spec_document_is_refused_by_name(tmp_path):
 
 
 @needs_helm
-def test_spec_store_claim_is_refused_by_the_schema():
+def test_a_spec_store_claim_is_refused_at_render_with_its_migration():
     """Non-empty grandCentral.specStoreClaim is refused at render with migration guidance."""
     for settings, skip in (
+        ((SWITCH, "grandCentral.specStoreClaim=smg-policy-spec"), False),
+        ((SWITCH, "grandCentral.specStoreClaim=smg-policy-spec", "grandCentral.spec=null"), False),
+        ((SWITCH, "grandCentral.specStoreClaim=smg-policy-spec"), True),
         ((*ON, "grandCentral.specStoreClaim=smg-policy-spec"), False),
         (("grandCentral.specStoreClaim=smg-policy-spec",), False),
         ((*ON, "grandCentral.specStoreClaim=smg-policy-spec"), True),
@@ -1431,8 +1436,9 @@ def unlisted(values: dict, schema: dict, path: str) -> list[str]:
     return found
 
 
-# Legacy keys removed from values.yaml but kept empty/null in the schema
-# so `helm upgrade --reuse-values` from charts 1.16.0-1.17.1 validates.
+# Keys removed from values.yaml that the schema still lists as text or null, so
+# `helm upgrade --reuse-values` from charts 1.16.0-1.17.1 validates;
+# `smg.validateGrandCentral` refuses a non-empty one at render.
 RETIRED_SCHEMA_KEYS = {"specStoreClaim"}
 
 
