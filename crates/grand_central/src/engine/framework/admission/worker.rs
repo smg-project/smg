@@ -2,6 +2,7 @@
 
 use std::{
     any::Any,
+    hint,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{
@@ -14,6 +15,7 @@ use std::{
 };
 
 use arc_swap::Guard;
+use parking_lot::MutexGuard;
 use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
@@ -21,8 +23,8 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, CreditWindow, DeferredPayloads, Held, Key,
     LiveReading, LoadDefer, LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, SentTally, Since,
-    Stated, Tally, Update, NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK,
-    UNREPORTED, USAGE_FAILED, USAGE_WARNED,
+    SlotOwner, Stated, Tally, Update, NOT_READY, OVER, OVER_MASK, RETIRED, SLACK, UNCOUNTED,
+    UNDER_SLACK, UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -37,7 +39,8 @@ use crate::{
 pub(crate) struct Verdicts<'a> {
     senders: Guard<Arc<Senders>>,
     limits: &'a Arc<LoadLimits>,
-    level: usize,
+    blocked: u64,
+    level: u8,
     pools: u8,
     shut: bool,
 }
@@ -87,10 +90,18 @@ impl Admitted {
         } else {
             limits.filtered_pools
         };
+        let (level, blocked) = match band {
+            None => (0_u8, (UNCOUNTED & !NOT_READY) | OVER),
+            Some(band) => {
+                let level = limits.hold.entries.level_of(band);
+                (level as u8, (UNCOUNTED & !NOT_READY) | (OVER << level))
+            }
+        };
         Verdicts {
             senders: self.senders.load(),
             limits,
-            level: band.map_or(0, |band| limits.hold.entries.level_of(band)),
+            blocked,
+            level,
             pools,
             shut: false,
         }
@@ -163,20 +174,20 @@ impl Verdicts<'_> {
         if self.pools & (1 << pool) == 0 {
             return None;
         }
-        let member = member_among(&self.senders, self.limits, pool, key)?;
-        if member.memberships(key) == 0 {
+        let member = &**member_among(&self.senders, self.limits, pool, key)?;
+        if member.memberships.load(SeqCst) == 0 {
             return None;
         }
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
+        let mut word = member.load.over.load(SeqCst);
         if word & UNREPORTED != 0 {
             word &= !self.limits.report_rules;
         }
         Some(
-            has_room(word, self.level)
-                .then_some((&**member, pool))
+            (word & self.blocked == 0)
+                .then_some((member, pool))
                 .ok_or(()),
         )
     }
@@ -199,7 +210,7 @@ impl WorkerVerdict for RequestVerdicts<'_> {
                 && lim.readings(&member.load).any(|(rule, st)| {
                     rule.pool == pool
                         && !lim.counts_nothing(rule)
-                        && !rule.room_for(self.0.level, st, (self.1, self.2))
+                        && !rule.room_for(usize::from(self.0.level), st, (self.1, self.2))
                 }),
         )
     }
@@ -217,6 +228,20 @@ impl Tally {
         if left != 0 {
             self.left.fetch_add(left, SeqCst);
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn add_past(&self, part: Part, left: i64, near: &Self) -> bool {
+        let requests = self.requests.fetch_add(1, SeqCst) + 1;
+        let tokens = self.tokens.fetch_add(i64::from(part.tokens), SeqCst) + i64::from(part.tokens);
+        let left = if left != 0 {
+            self.left.fetch_add(left, SeqCst) + left
+        } else {
+            self.left.load(SeqCst)
+        };
+        requests >= near.requests.load(SeqCst)
+            || tokens >= near.tokens.load(SeqCst)
+            || left >= near.left.load(SeqCst)
     }
 
     pub(super) fn less(&self, (requests, tokens, left): (i64, i64, i64)) {
@@ -271,50 +296,64 @@ impl Tally {
 
 impl SentTally {
     #[inline(always)]
-    pub(super) fn add(&self, part: Part, left: i64) -> u32 {
-        if part.tokens != 0 {
-            self.tokens.fetch_add(i64::from(part.tokens), SeqCst);
-        }
-        if left != 0 {
-            self.left.fetch_add(left, SeqCst);
-        }
-        (self.requests.fetch_add(1, SeqCst) >> 32) as u32
+    pub(super) fn add_locked(
+        &self,
+        _owner: &MutexGuard<'_, Option<SlotOwner>>,
+        part: Part,
+        left: i64,
+    ) {
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        self.requests
+            .store(self.requests.load(Relaxed) + 1, Relaxed);
+        self.tokens
+            .store(self.tokens.load(Relaxed) + i64::from(part.tokens), Relaxed);
+        self.left.store(self.left.load(Relaxed) + left, Relaxed);
+        self.seq.store(s.wrapping_add(2), SeqCst);
     }
 
-    #[inline(always)]
-    pub(super) fn drain_epoch(&self) -> u32 {
-        (self.requests.load(SeqCst) >> 32) as u32
-    }
-
-    pub(super) fn take(&self) -> (i64, i64, i64) {
-        let mut cur = self.requests.load(SeqCst);
-        let requests = loop {
-            let next = u64::from(((cur >> 32) as u32).wrapping_add(1)) << 32;
-            match self
-                .requests
-                .compare_exchange_weak(cur, next, SeqCst, SeqCst)
-            {
-                Ok(_) => break i64::from(cur as u32),
-                Err(actual) => cur = actual,
-            }
-        };
-        let tokens = self.tokens.swap(0, SeqCst);
-        let left = self.left.swap(0, SeqCst);
-        (requests, tokens, left)
+    pub(super) fn take_locked(
+        &self,
+        _owner: &MutexGuard<'_, Option<SlotOwner>>,
+    ) -> (i64, i64, i64) {
+        let r = self.requests.load(Relaxed);
+        let t = self.tokens.load(Relaxed);
+        let l = self.left.load(Relaxed);
+        if r == 0 && t == 0 && l == 0 {
+            return (0, 0, 0);
+        }
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        fence(Release);
+        self.requests.store(0, Relaxed);
+        self.tokens.store(0, Relaxed);
+        self.left.store(0, Relaxed);
+        self.seq.store(s.wrapping_add(2), SeqCst);
+        (r, t, l)
     }
 
     #[inline(always)]
     pub(super) fn read(&self) -> (i64, i64, i64) {
-        (
-            i64::from(self.requests.load(SeqCst) as u32),
-            self.tokens.load(SeqCst),
-            self.left.load(SeqCst),
-        )
+        loop {
+            let s = self.seq.load(SeqCst);
+            if s & 1 != 0 {
+                hint::spin_loop();
+                continue;
+            }
+            let r = self.requests.load(Relaxed);
+            let t = self.tokens.load(Relaxed);
+            let l = self.left.load(Relaxed);
+            fence(Acquire);
+            if self.seq.load(Relaxed) == s {
+                return (r, t, l);
+            }
+        }
     }
 
     #[cfg(test)]
     pub(super) fn request_count(&self) -> i64 {
-        i64::from(self.requests.load(Relaxed) as u32)
+        self.read().0
     }
 }
 
@@ -706,22 +745,52 @@ impl Since {
             };
             owner
         };
-        owner.picked_as_owner(part, left);
+        if owner.pool == 0 {
+            owner.picked_as_owner::<0>(part, left);
+        } else {
+            owner.picked_as_owner::<1>(part, left);
+        }
         Some(Some(owner))
     }
 
     #[inline(always)]
-    pub(super) fn picked_as_owner(&self, part: Part, left: i64) {
-        self.load.on.add(part, left);
-        if self.pool == 0 {
-            self.load.add_unsent(1);
+    pub(super) fn picked_as_owner<const POOL: usize>(&self, part: Part, left: i64) {
+        let load = &*self.load;
+        let slot = &*load.slot;
+        let past = slot.on.add_past(part, left, &load.near);
+        if POOL == 0 {
+            load.add_unsent(1);
         }
-        if self.load.live_worker.is_some() {
+        if load.live_worker.is_some() {
             self.judged_or_undone(part, left);
         } else {
-            self.judged();
-            self.recheck_owner();
+            if past {
+                self.judged_past();
+            } else if load.room_lock.is_some() {
+                let _ = self.publish_request_room();
+            } else {
+                self.mark_sizing_dirty();
+            }
+            if slot.generation.load(SeqCst) != self.load_limits.generation {
+                self.rejudge_owner(true);
+            }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn judged_past(&self) {
+        let newly_set = self.crossed();
+        let has_prov = self.load.provisional.load(SeqCst) != 0;
+        if (newly_set != 0 && self.has_sends()) || has_prov {
+            let _ = self.stabilize(false, true);
+            return;
+        }
+        if self.load.room_lock.is_some() {
+            let _ = self.publish_request_room();
+            return;
+        }
+        self.mark_sizing_dirty();
     }
 
     #[inline(never)]
@@ -769,9 +838,9 @@ impl Since {
     fn sent_as_owner(&self, rank: u16, part: Part, held: Option<u32>, window: CreditWindow<'_>) {
         let left = self.left_of(part, held);
         let covered = {
-            let _owner = self.load.owner.lock();
+            let owner = self.load.owner.lock();
             if self.load.generation.load(SeqCst) != self.load_limits.generation {
-                drop(_owner);
+                drop(owner);
                 return self.sent_slow(rank, part, held, window);
             }
             if self.all_dispatch_credits_covered(rank, window) {
@@ -788,7 +857,7 @@ impl Since {
                 }
                 #[cfg(test)]
                 super::tests::run_the_sent_add_step();
-                self.load.sent.add(part, left);
+                self.load.sent.add_locked(&owner, part, left);
                 false
             }
         };
@@ -840,7 +909,10 @@ impl Since {
     }
 
     fn stated_may_include(&self, rank: u16, window: CreditWindow<'_>) -> bool {
-        let offset = usize::from(rank.saturating_sub(self.worker.1));
+        let offset = rank
+            .checked_sub(self.worker.1)
+            .filter(|&d| d < self.worker.2)
+            .map(usize::from);
         let key = (self.worker.0, rank);
         for (rule, stated) in self.load_limits.readings(&self.load) {
             if rule.pool != self.pool || !rule.reads_dispatch_credits() {
@@ -854,8 +926,13 @@ impl Since {
                 let Some(credit) = credit.as_ref() else {
                     continue;
                 };
-                if let Some(seq) = window.seq_of(credit) {
-                    if stated.credit_seq.load(offset, slot) >= seq {
+                if let Some((row_id, seq)) = window.seq_of(credit) {
+                    if row_id != 0
+                        && offset.is_some_and(|off| {
+                            let (read_row, read_seq) = stated.credit_seq.load(off, slot);
+                            read_row == row_id && read_seq >= seq
+                        })
+                    {
                         return true;
                     }
                 } else if window.copied_covers(credit, key) {
@@ -913,10 +990,14 @@ impl Since {
         let key = (self.worker.0, rank);
         let covers = |credit: &Option<Arc<DispatchCredit>>, stated: &Stated, slot: usize| {
             credit.as_ref().is_some_and(|c| {
-                if let Some(seq) = window.seq_of(c) {
+                if let Some((row_id, seq)) = window.seq_of(c) {
                     after_published
                         || (settled
-                            && offset.is_some_and(|off| stated.credit_seq.load(off, slot) >= seq))
+                            && row_id != 0
+                            && offset.is_some_and(|off| {
+                                let (read_row, read_seq) = stated.credit_seq.load(off, slot);
+                                read_row == row_id && read_seq >= seq
+                            }))
                 } else {
                     window.copied_covers(c, key)
                 }
@@ -951,15 +1032,19 @@ impl Since {
         let restate_moved =
             turn_before.is_some_and(|t| t & 1 != 0 || self.load.restating.load(SeqCst) != t);
         if restate_moved || booked.0.tokens != sent.0.tokens || booked.1 != sent.1 {
-            self.went_slow(rank, booked, sent, (restate_moved, window), done);
+            self.went_slow(rank, booked, sent, (turn_before, window), done);
         } else {
-            let drain_epoch = self.load.sent.add(sent.0, sent.1);
-            if turn_before.is_some_and(|t| self.load.restating.load(SeqCst) != t) {
-                self.record_overlap_after_sent(rank, sent, drain_epoch, window, done);
-            } else {
-                self.mark_sizing_dirty();
-                done();
+            let owner_guard = self.load.owner.lock();
+            if turn_before.is_some_and(|t| self.load.restating.load(SeqCst) != t)
+                || self.load.generation.load(Relaxed) != self.load_limits.generation
+            {
+                self.went_moved_locked(owner_guard, rank, booked, sent, window, done);
+                return;
             }
+            self.load.sent.add_locked(&owner_guard, sent.0, sent.1);
+            done();
+            drop(owner_guard);
+            self.mark_sizing_dirty();
             #[cfg(test)]
             super::tests::run_the_room_step();
             if self.load.room_lock.is_some() && self.load_limits.takes_ends {
@@ -970,59 +1055,107 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn went_slow(
+    fn went_moved_locked(
         &self,
+        owner_guard: MutexGuard<'_, Option<SlotOwner>>,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        window: CreditWindow<'_>,
+        done: impl FnOnce(),
+    ) {
+        let retired = self.went_under_owner(owner_guard, rank, booked, sent, (true, window), done);
+        if retired {
+            self.recheck_slot();
+        } else {
+            self.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
+        }
+    }
+
+    fn went_under_owner(
+        &self,
+        owner_guard: MutexGuard<'_, Option<SlotOwner>>,
         rank: u16,
         booked: (Part, i64),
         sent: (Part, i64),
         (restate_moved, window): (bool, CreditWindow<'_>),
         done: impl FnOnce(),
-    ) {
+    ) -> bool {
         let shifted = booked.0.tokens != sent.0.tokens || booked.1 != sent.1;
         let mut retired = false;
-        if restate_moved && window.wrote_any() {
-            let current = {
-                let owner_guard = self.load.owner.lock();
-                let current = (self.load.generation.load(SeqCst) != self.load_limits.generation)
-                    .then(|| owner_guard.as_ref().and_then(|(w, _)| w.upgrade()))
-                    .flatten();
-                let target = current.as_deref().unwrap_or(self);
-                let same_gen = target.load.generation.load(SeqCst) == target.load_limits.generation;
-                if same_gen && target.all_dispatch_credits_covered(rank, window) {
+        let current = if restate_moved && window.wrote_any() {
+            let current = (self.load.generation.load(SeqCst) != self.load_limits.generation)
+                .then(|| owner_guard.as_ref().and_then(|(w, _)| w.upgrade()))
+                .flatten();
+            let target = current.as_deref().unwrap_or(self);
+            let same_gen = target.load.generation.load(SeqCst) == target.load_limits.generation;
+            if same_gen && target.all_dispatch_credits_covered(rank, window) {
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+                self.load.on.less(one(booked.0, booked.1));
+                done();
+                self.load.dup_epoch.fetch_add(1, SeqCst);
+                retired = true;
+            } else {
+                let overlap = same_gen && target.send_may_overlap(rank, window);
+                if overlap {
                     self.load.dup_epoch.fetch_add(1, SeqCst);
-                    self.load.on.less(one(booked.0, booked.1));
-                    done();
-                    self.load.dup_epoch.fetch_add(1, SeqCst);
-                    retired = true;
-                } else {
-                    let overlap = same_gen && target.send_may_overlap(rank, window);
-                    if overlap {
-                        self.load.dup_epoch.fetch_add(1, SeqCst);
-                    }
-                    if shifted {
-                        let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
-                        self.load.on.shift(tokens, sent.1 - booked.1);
-                    }
-                    self.load.sent.add(sent.0, sent.1);
-                    if overlap {
-                        self.load.overlapped.add(sent.0, sent.1);
-                    }
-                    done();
-                    if overlap {
-                        self.load.dup_epoch.fetch_add(1, SeqCst);
-                    }
                 }
-                current
-            };
-            drop(current);
+                if shifted {
+                    let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
+                    self.load.on.shift(tokens, sent.1 - booked.1);
+                }
+                self.load.sent.add_locked(&owner_guard, sent.0, sent.1);
+                if overlap {
+                    self.load.overlapped.add(sent.0, sent.1);
+                }
+                done();
+                if overlap {
+                    self.load.dup_epoch.fetch_add(1, SeqCst);
+                }
+            }
+            current
         } else {
             if shifted {
                 let tokens = i64::from(sent.0.tokens) - i64::from(booked.0.tokens);
                 self.load.on.shift(tokens, sent.1 - booked.1);
             }
-            self.load.sent.add(sent.0, sent.1);
+            self.load.sent.add_locked(&owner_guard, sent.0, sent.1);
             done();
-        }
+            None
+        };
+        drop(owner_guard);
+        drop(current);
+        retired
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn went_slow(
+        &self,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (turn_before, window): (Option<u32>, CreditWindow<'_>),
+        done: impl FnOnce(),
+    ) {
+        let shifted = booked.0.tokens != sent.0.tokens || booked.1 != sent.1;
+        let owner_guard = self.load.owner.lock();
+        let restate_moved = turn_before
+            .is_some_and(|t| t & 1 != 0 || self.load.restating.load(SeqCst) != t)
+            || self.load.generation.load(Relaxed) != self.load_limits.generation;
+        let retired = self.went_under_owner(
+            owner_guard,
+            rank,
+            booked,
+            sent,
+            (restate_moved, window),
+            done,
+        );
         if retired {
             self.recheck_slot();
         } else if shifted {
@@ -1040,49 +1173,58 @@ impl Since {
 
     #[cold]
     #[inline(never)]
-    fn refreshed_room(&self) {
-        if self.load.over.load(SeqCst) & OVER_MASK != 0 {
+    pub(super) fn went_slow_locked(
+        &self,
+        owner_guard: MutexGuard<'_, Option<SlotOwner>>,
+        rank: u16,
+        booked: (Part, i64),
+        sent: (Part, i64),
+        (restate_moved, window): (bool, CreditWindow<'_>),
+        (release_in_flight, converting): (bool, bool),
+    ) {
+        let shifted = booked.0.tokens != sent.0.tokens || booked.1 != sent.1;
+        let same_owner = self.load.generation.load(Relaxed) == self.load_limits.generation;
+        let retired = self.went_under_owner(
+            owner_guard,
+            rank,
+            booked,
+            sent,
+            (restate_moved, window),
+            || {
+                if release_in_flight && self.pool == 0 {
+                    self.load.add_unsent(-1);
+                }
+                if converting {
+                    self.load.convert_exited.add(booked.0, booked.1);
+                }
+            },
+        );
+        if retired {
+            self.recheck_slot();
+        } else if shifted {
             self.rejudged();
+            self.recheck_owner();
         } else {
-            let _ = self.publish_request_room();
+            self.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if self.load.room_lock.is_some() && self.load_limits.takes_ends {
+                self.refreshed_room();
+            }
+            if !same_owner {
+                self.recheck_owner_marks();
+            }
         }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn record_overlap_after_sent(
-        &self,
-        rank: u16,
-        sent: (Part, i64),
-        drain_epoch: u32,
-        window: CreditWindow<'_>,
-        done: impl FnOnce(),
-    ) {
-        if window.wrote_any() {
-            let current = {
-                let owner_guard = self.load.owner.lock();
-                let current = (self.load.generation.load(SeqCst) != self.load_limits.generation)
-                    .then(|| owner_guard.as_ref().and_then(|(w, _)| w.upgrade()))
-                    .flatten();
-                let target = current.as_deref().unwrap_or(self);
-                let overlap = target.load.generation.load(SeqCst) == target.load_limits.generation
-                    && self.load.sent.drain_epoch() == drain_epoch
-                    && target.send_may_overlap(rank, window);
-                if overlap {
-                    self.load.dup_epoch.fetch_add(1, SeqCst);
-                    self.load.overlapped.add(sent.0, sent.1);
-                    done();
-                    self.load.dup_epoch.fetch_add(1, SeqCst);
-                } else {
-                    done();
-                }
-                current
-            };
-            drop(current);
+    pub(super) fn refreshed_room(&self) {
+        if self.load.over.load(SeqCst) & OVER_MASK != 0 {
+            self.rejudged();
         } else {
-            done();
+            let _ = self.publish_request_room();
         }
-        self.mark_sizing_dirty();
     }
 
     #[inline(always)]
@@ -1628,6 +1770,9 @@ impl Since {
                     let mut gained = false;
                     if was != next {
                         gained = self.load_limits.moved(self.pool, was, next);
+                        if next & !was & self.load_limits.queue_rules != 0 {
+                            self.load_limits.close(self.pool);
+                        }
                         if cleared {
                             // A send may have seen a mark that the restate just cleared.
                             self.judged_with(false);
@@ -1653,7 +1798,7 @@ impl Since {
             stated.sends.store(0.0_f64.to_bits(), SeqCst);
             stated.reported.store(0.0_f64.to_bits(), SeqCst);
             stated.cap.store(f64::INFINITY.to_bits(), SeqCst);
-            stated.credit_seq.store(0, SeqCst);
+            stated.credit_seq.clear();
             if let Some(room) = stated.room.as_deref() {
                 for slot in room {
                     slot.store(f64::INFINITY.to_bits(), Release);

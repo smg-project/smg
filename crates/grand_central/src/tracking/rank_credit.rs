@@ -301,6 +301,9 @@ thread_local! {
 
 static NEXT_LANE: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(feature = "in-process")]
+static NEXT_ROW_ID: AtomicU64 = AtomicU64::new(1);
+
 fn lane_of_this_thread() -> usize {
     LANE.with(|lane| {
         lane.get().unwrap_or_else(|| {
@@ -313,6 +316,12 @@ fn lane_of_this_thread() -> usize {
 
 impl Default for RankCredit {
     fn default() -> Self {
+        let lanes: [DispatchLane; DISPATCH_LANES] = Default::default();
+        #[cfg(feature = "in-process")]
+        lanes[7].ended.sends[0].store(
+            NEXT_ROW_ID.fetch_add(1, Ordering::Relaxed) as i64,
+            Ordering::Relaxed,
+        );
         Self {
             held: AtomicU64::new(0),
             unsized_held: AtomicU16::new(0),
@@ -322,7 +331,7 @@ impl Default for RankCredit {
             done: AtomicU64::new(0),
             folded: AtomicU32::new(0),
             folds: Mutex::default(),
-            lanes: Default::default(),
+            lanes,
         }
     }
 }
@@ -339,7 +348,7 @@ impl RankCredit {
     }
 
     pub(crate) fn record(&self, at_micros: u64, size: SendSize) {
-        let _ = self.record_with(at_micros, size, |_| {});
+        let _ = self.record_with::<false>(at_micros, size, |_| {});
     }
 
     #[cfg(feature = "controller")]
@@ -350,14 +359,14 @@ impl RankCredit {
         size: SendSize,
         ended: impl FnOnce() -> bool,
     ) {
-        let _ = self.record_with(at_micros, size, |row| {
+        let _ = self.record_with::<false>(at_micros, size, |row| {
             if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
                 row.end(1, i64::from(size.read()));
             }
         });
     }
 
-    #[cfg(all(test, feature = "in-process"))]
+    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn record_told(
         &self,
@@ -366,7 +375,14 @@ impl RankCredit {
         ended: impl FnOnce() -> bool,
         marked: &AtomicU64,
     ) -> u64 {
-        self.record_told_seq(at_micros, size, ended, marked).0
+        self.record_told_with::<false>(at_micros, size, ended, marked)
+            .0
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn record_marked(&self, at_micros: u64, size: SendSize, marked: &AtomicU64) -> u64 {
+        self.record_told(at_micros, size, || false, marked)
     }
 
     #[cfg(feature = "in-process")]
@@ -378,8 +394,20 @@ impl RankCredit {
         ended: impl FnOnce() -> bool,
         marked: &AtomicU64,
     ) -> (u64, u64) {
+        self.record_told_with::<true>(at_micros, size, ended, marked)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn record_told_with<const RECORD_SEQ: bool>(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
+        marked: &AtomicU64,
+    ) -> (u64, u64) {
         let mut copied = 0;
-        let seq = self.record_with(at_micros, size, |row| {
+        let seq = self.record_with::<RECORD_SEQ>(at_micros, size, |row| {
             if ended() && at_micros > row.ended().since.load(Ordering::SeqCst) {
                 row.end(1, i64::from(size.read()));
             }
@@ -401,7 +429,12 @@ impl RankCredit {
     }
 
     #[inline(always)]
-    fn record_with(&self, at_micros: u64, size: SendSize, held_too: impl FnOnce(&Self)) -> u64 {
+    fn record_with<const RECORD_SEQ: bool>(
+        &self,
+        at_micros: u64,
+        size: SendSize,
+        held_too: impl FnOnce(&Self),
+    ) -> u64 {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
         dispatches.hold(at_micros, size);
@@ -425,7 +458,11 @@ impl RankCredit {
         }
         held_too(self);
         #[cfg(feature = "in-process")]
-        let seq = self.writes().fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = if RECORD_SEQ {
+            self.writes().fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            0
+        };
         #[cfg(not(feature = "in-process"))]
         let seq = 0;
         if held & REQUEST_MASK >= RANK_CREDIT_KEPT {
@@ -618,7 +655,10 @@ impl RankCredit {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn counts_through_with_seq(&self, through_micros: u64) -> (DispatchCounts, u64) {
+    pub(crate) fn counts_through_with_seq(
+        &self,
+        through_micros: u64,
+    ) -> (DispatchCounts, (u64, u64)) {
         let mut held_lanes = self.lock_lanes();
         if self.release_from.load(Ordering::Acquire) <= through_micros {
             self.released_through()
@@ -628,7 +668,7 @@ impl RankCredit {
         let counts = self.counts_behind(&self.held_word());
         #[cfg(test)]
         tests::pause_after_counts_read();
-        let seq = self.writes().load(Ordering::SeqCst);
+        let seq = (self.row_id(), self.writes().load(Ordering::SeqCst));
         (counts, seq)
     }
 
@@ -701,8 +741,8 @@ impl RankCredit {
     }
 
     #[cfg(feature = "in-process")]
-    fn held_sends_with_seq(&self) -> (HeldSends, u64) {
-        self.read_held(|held| (held, self.writes().load(Ordering::SeqCst)))
+    fn held_sends_with_seq(&self) -> (HeldSends, (u64, u64)) {
+        self.read_held(|held| (held, (self.row_id(), self.writes().load(Ordering::SeqCst))))
     }
 
     fn read_held<R>(&self, then: impl FnOnce(HeldSends) -> R) -> R {
@@ -738,9 +778,15 @@ impl RankCredit {
     }
 
     #[cfg(feature = "in-process")]
-    fn copy_marked(&self, generation: u64, copy: &Self) -> u64 {
+    #[inline(always)]
+    pub(crate) fn row_id(&self) -> u64 {
+        self.lanes[7].ended.sends[0].load(Ordering::Relaxed) as u64
+    }
+
+    #[cfg(feature = "in-process")]
+    fn copy_marked(&self, generation: u64, copy: &Self) -> (u64, u64) {
         self.read_held(|held| {
-            let seq = self.writes().load(Ordering::SeqCst);
+            let seq = (self.row_id(), self.writes().load(Ordering::SeqCst));
             copy.hold(&held);
             self.copied().store(generation, Ordering::Relaxed);
             seq
@@ -1003,7 +1049,7 @@ impl RankCredit {
     pub(crate) fn flying_through_with_seq(
         &self,
         through_micros: u64,
-    ) -> (DispatchCounts, (i64, i64), u64) {
+    ) -> (DispatchCounts, (i64, i64), (u64, u64)) {
         let mut held_lanes = self.lock_lanes();
         if self.release_from.load(Ordering::Acquire) <= through_micros {
             self.released_through()
@@ -1012,7 +1058,7 @@ impl RankCredit {
         }
         let counts = self.counts_behind(&self.held_word());
         let ended = self.ended_so_far();
-        let seq = self.writes().load(Ordering::SeqCst);
+        let seq = (self.row_id(), self.writes().load(Ordering::SeqCst));
         (counts, ended, seq)
     }
 

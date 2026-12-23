@@ -721,7 +721,7 @@ impl InProcess {
             return;
         };
         let in_force = document.spec.engine().admitted();
-        active.set_current(document.spec.generation(), in_force.map(Arc::as_ref));
+        active.set_current(document.spec.generation(), in_force);
         let admitted = in_force.filter(|on| on.holds());
         let kept = active.load();
         if admitted.is_none() && kept.is_none() {

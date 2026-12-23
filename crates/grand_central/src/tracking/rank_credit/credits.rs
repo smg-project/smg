@@ -231,7 +231,7 @@ impl Credits {
     pub(crate) fn copy_fullest_tracked<'a>(
         &self,
         standing: impl Iterator<Item = &'a Self>,
-    ) -> Vec<(RankKey, usize, u64)> {
+    ) -> Vec<(RankKey, usize, (u64, u64))> {
         let standing: Vec<&Self> = standing.collect();
         self.take_notes(standing.iter().copied());
         let tallies: Vec<_> = standing
@@ -267,7 +267,7 @@ impl Credits {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn copy_told(&self, copy: &Self, generation: u64) -> Vec<(RankKey, u64)> {
+    pub(crate) fn copy_told(&self, copy: &Self, generation: u64) -> Vec<(RankKey, (u64, u64))> {
         copy.take_notes(std::iter::once(self));
         let _notes = self.dropped.lock();
         let held = self.tally.load_full();
@@ -303,13 +303,36 @@ impl Credits {
         at_micros: u64,
         size: SendSize,
         ended: impl FnOnce() -> bool,
+    ) -> u64 {
+        row.record_told(at_micros, size, ended, &self.copied)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(in crate::tracking) fn record_marked(
+        &self,
+        row: &RankCredit,
+        at_micros: u64,
+        size: SendSize,
+    ) -> u64 {
+        row.record_marked(at_micros, size, &self.copied)
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(in crate::tracking) fn record_told_seq(
+        &self,
+        row: &RankCredit,
+        at_micros: u64,
+        size: SendSize,
+        ended: impl FnOnce() -> bool,
     ) -> (u64, u64) {
         row.record_told_seq(at_micros, size, ended, &self.copied)
     }
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(in crate::tracking) fn record_marked(
+    pub(in crate::tracking) fn record_marked_seq(
         &self,
         row: &RankCredit,
         at_micros: u64,

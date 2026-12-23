@@ -240,23 +240,133 @@ impl Engine {
         present: &impl Fn() -> bool,
         stated: &impl Stated,
     ) {
+        if self.ends_by_holding() {
+            self.credit_admitted_with::<true>(
+                lease,
+                target,
+                side,
+                since_decision_micros,
+                present,
+                stated,
+            );
+        } else {
+            self.credit_admitted_with::<false>(
+                lease,
+                target,
+                side,
+                since_decision_micros,
+                present,
+                stated,
+            );
+        }
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    fn credit_admitted_with<const HOLDING: bool>(
+        &self,
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since_decision_micros: u32,
+        present: &impl Fn() -> bool,
+        stated: &impl Stated,
+    ) {
         let since = since_decision_micros;
         let admitted = if self.tells_load_limits() {
             self.admitted.as_deref()
         } else {
             None
         };
-        let held = self.ends_by_holding().then(|| stated.holding());
-        let pending = admitted.and_then(|admitted| {
-            let key = stated.booked()?;
-            admitted.take_booked(key, pool_of(side))
-        });
-        let mut writes = super::admission::CreditWrites::default();
-        #[cfg(test)]
-        super::admission::run_the_before_credit_step();
+        let held = if HOLDING {
+            Some(stated.holding())
+        } else {
+            None
+        };
         let told = (self.generation, held.unwrap_or(0));
+        let Some(admitted) = admitted else {
+            for credit in &self.sent_credits {
+                if credit.ahead(lease) {
+                    credit.dispatched_from::<true>(told, lease, target, side, since, present);
+                } else {
+                    credit.dispatched_from::<false>(told, lease, target, side, since, present);
+                }
+            }
+            return;
+        };
+        let (worker, rank) = counted_on(target, side);
+        // A decode worker prefills nothing, so its dispatch counts the whole prompt.
+        let part = super::admission::Part {
+            tokens: lease.prompt_size(),
+            uncached: 0,
+            output: 0,
+        };
+        let held = if HOLDING {
+            let whole = side == Side::Decode;
+            held.filter(|_| admitted.sized())
+                .map(|h| if whole { 0 } else { h })
+        } else {
+            None
+        };
+        admitted.dispatch_booked(
+            stated.booked(),
+            pool_of(side),
+            (worker, rank),
+            (part, held),
+            |writes| {
+                #[cfg(test)]
+                super::admission::run_the_before_credit_step();
+                let mut record = |id, row_id, seq| writes.record(id, row_id, seq);
+                if let [only] = self.sent_credits.as_slice() {
+                    if only.ahead(lease) {
+                        only.dispatched_from_into::<true>(
+                            told,
+                            lease,
+                            target,
+                            side,
+                            since,
+                            present,
+                            &mut record,
+                        );
+                    } else {
+                        only.dispatched_from_into::<false>(
+                            told,
+                            lease,
+                            target,
+                            side,
+                            since,
+                            present,
+                            &mut record,
+                        );
+                    }
+                } else {
+                    self.publish_many_credits(told, lease, target, side, since, present, writes);
+                }
+                #[cfg(test)]
+                super::admission::run_the_after_credit_write_step();
+            },
+        );
+    }
+
+    #[cfg(feature = "in-process")]
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold multi-credit dispatch path mirrors credit_admitted"
+    )]
+    fn publish_many_credits(
+        &self,
+        told: (u64, u32),
+        lease: &Lease,
+        target: &Target,
+        side: Side,
+        since: u32,
+        present: &impl Fn() -> bool,
+        writes: &mut super::admission::CreditWrites,
+    ) {
+        let mut record = |id, row_id, seq| writes.record(id, row_id, seq);
         for credit in &self.sent_credits {
-            let mut record = |id, seq| writes.record(id, seq);
             if credit.ahead(lease) {
                 credit.dispatched_from_into::<true>(
                     told,
@@ -279,52 +389,6 @@ impl Engine {
                 );
             }
         }
-        #[cfg(test)]
-        super::admission::run_the_after_credit_write_step();
-        let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
-        #[cfg(test)]
-        super::admission::run_the_credit_step();
-        if let Some(admitted) = admitted {
-            let window = writes.window(after);
-            Self::load_limits_take(admitted, lease, target, side, (pending, held), window);
-        }
-    }
-
-    #[cfg(feature = "in-process")]
-    #[inline(always)]
-    fn load_limits_take(
-        admitted: &super::admission::Admitted,
-        lease: &Lease,
-        target: &Target,
-        side: Side,
-        (pending, held): (
-            Option<super::admission::booked::PendingBooking>,
-            Option<u32>,
-        ),
-        window: super::admission::CreditWindow<'_>,
-    ) {
-        let (worker, rank) = counted_on(target, side);
-        // A decode worker prefills nothing, so its dispatch counts the whole prompt.
-        let part = super::admission::Part {
-            tokens: lease.prompt_size(),
-            uncached: 0,
-            output: 0,
-        };
-        let whole = side == Side::Decode;
-        let held = held.filter(|_| admitted.sized());
-        let held = held.map(|held| if whole { 0 } else { held });
-        if let Some(pending) = pending {
-            if admitted.finish_booked_credited(
-                pending,
-                pool_of(side),
-                (worker, rank),
-                (part, held),
-                window,
-            ) {
-                return;
-            }
-        }
-        admitted.sent_credited(worker, rank, part, held, window);
     }
 
     #[cfg(feature = "in-process")]
@@ -356,23 +420,29 @@ impl Engine {
         present: &impl Fn() -> bool,
         stated: &impl Stated,
     ) {
-        let pending = stated
-            .booked()
-            .and_then(|key| admitted.take_booked(key, pool_of(side)));
-        let mut writes = super::admission::CreditWrites::default();
-        admitted.dispatched_untold_into(
-            lease,
-            target,
-            side,
-            since_decision_micros,
-            present,
-            &mut |id, seq| writes.record(id, seq),
+        let (worker, rank) = counted_on(target, side);
+        let part = super::admission::Part {
+            tokens: lease.prompt_size(),
+            uncached: 0,
+            output: 0,
+        };
+        let held = admitted.sized().then_some(0);
+        admitted.dispatch_booked(
+            stated.booked(),
+            pool_of(side),
+            (worker, rank),
+            (part, held),
+            |writes| {
+                admitted.dispatched_untold_into(
+                    lease,
+                    target,
+                    side,
+                    since_decision_micros,
+                    present,
+                    &mut |id, row_id, seq| writes.record(id, row_id, seq),
+                );
+            },
         );
-        let after = admitted.restate_epoch();
-        #[cfg(test)]
-        super::admission::run_the_credit_step();
-        let window = writes.window(after);
-        Self::load_limits_take(admitted, lease, target, side, (pending, Some(0)), window);
     }
 
     #[cfg(feature = "in-process")]
@@ -518,18 +588,21 @@ impl Engine {
         } else {
             None
         };
+        let Some(admitted) = admitted else {
+            for credit in &self.sent_credits {
+                credit.sent_from(self.generation, sent, present, holding);
+            }
+            return;
+        };
         let mut writes = super::admission::CreditWrites::default();
+        let mut record = |id, row_id, seq| writes.record(id, row_id, seq);
         for credit in &self.sent_credits {
-            credit.sent_from_into(self.generation, sent, present, holding, &mut |id, seq| {
-                writes.record(id, seq);
-            });
+            credit.sent_from_into(self.generation, sent, present, holding, &mut record);
         }
-        let after = admitted.map_or(0, super::admission::Admitted::restate_epoch);
-        if let Some(admitted) = admitted {
-            let window = writes.window(after);
-            let held = holding.then(|| sent.held());
-            Self::lines_sent(admitted, sent, held, window);
-        }
+        let after = admitted.restate_epoch();
+        let window = writes.window(after);
+        let held = holding.then(|| sent.held());
+        Self::lines_sent(admitted, sent, held, window);
     }
 
     #[cfg(feature = "in-process")]

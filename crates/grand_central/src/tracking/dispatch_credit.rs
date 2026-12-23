@@ -81,7 +81,7 @@ pub struct DispatchCredit {
 type Heirs = Mutex<Vec<(Weak<DispatchCredit>, u64, Weak<DispatchCredit>)>>;
 
 #[cfg(feature = "in-process")]
-type CopiedAncestors = FxHashMap<(u64, (WorkerId, u16)), (u64, Weak<DispatchCredit>)>;
+type CopiedAncestors = FxHashMap<(u64, (WorkerId, u16), u64), (u64, Weak<DispatchCredit>)>;
 
 #[cfg(feature = "in-process")]
 #[derive(Debug, Default)]
@@ -144,7 +144,10 @@ impl DispatchCredit {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn shared_seq(&self, seq_of: impl Fn(u64) -> Option<u64>) -> Option<u64> {
+    pub(crate) fn shared_seq(
+        &self,
+        seq_of: impl Fn(u64) -> Option<(u64, u64)>,
+    ) -> Option<(u64, u64)> {
         if let Some(seq) = seq_of(self.credits_id()) {
             return Some(seq);
         }
@@ -164,8 +167,8 @@ impl DispatchCredit {
     pub(crate) fn copied_covers(
         &self,
         rank: (WorkerId, u16),
-        inline: &[(u64, u64)],
-        overflow: &[(u64, u64)],
+        first: Option<(u64, u64, u64)>,
+        rest: &[(u64, u64, u64)],
     ) -> bool {
         let prov = self.leader_ref().provenance.load();
         let Some(prov) = prov.as_deref() else {
@@ -174,8 +177,11 @@ impl DispatchCredit {
         if prov.copied.is_empty() {
             return false;
         }
-        for &(id, seq) in inline.iter().chain(overflow) {
-            if let Some((copied_seq, weak)) = prov.copied.get(&(id, rank)) {
+        for (id, row_id, seq) in first.into_iter().chain(rest.iter().copied()) {
+            if row_id == 0 {
+                continue;
+            }
+            if let Some((copied_seq, weak)) = prov.copied.get(&(id, rank, row_id)) {
                 if *copied_seq >= seq && weak.strong_count() > 0 {
                     return true;
                 }
@@ -302,7 +308,7 @@ impl DispatchCredit {
     #[cfg(feature = "in-process")]
     fn record_copied_provenance<'a>(
         &self,
-        sources: impl IntoIterator<Item = ((WorkerId, u16), &'a Arc<Self>, u64)>,
+        sources: impl IntoIterator<Item = ((WorkerId, u16), &'a Arc<Self>, (u64, u64))>,
     ) {
         let mut copied = CopiedAncestors::default();
         let mut insert = |key, seq: u64, weak: &Weak<Self>| {
@@ -314,18 +320,22 @@ impl DispatchCredit {
                 .and_modify(|(cur, _)| *cur = (*cur).max(seq))
                 .or_insert_with(|| (seq, Weak::clone(weak)));
         };
-        for (rank, source, seq) in sources {
+        for (rank, source, (row_id, seq)) in sources {
             let src = source.leader();
             let src_weak = Arc::downgrade(src);
-            insert((src.credits_id(), rank), seq, &src_weak);
+            if row_id != 0 {
+                insert((src.credits_id(), rank, row_id), seq, &src_weak);
+            }
             if let Some(src_prov) = src.provenance.load().as_deref() {
-                for (sid, sw) in &src_prov.shared {
-                    let w = sw.as_ref().unwrap_or(&src_weak);
-                    insert((*sid, rank), seq, w);
+                if row_id != 0 {
+                    for (sid, sw) in &src_prov.shared {
+                        let w = sw.as_ref().unwrap_or(&src_weak);
+                        insert((*sid, rank, row_id), seq, w);
+                    }
                 }
-                for (&(aid, r), (cseq, aw)) in &src_prov.copied {
+                for (&(aid, r, arow), (cseq, aw)) in &src_prov.copied {
                     if r == rank {
-                        insert((aid, rank), *cseq, aw);
+                        insert((aid, rank, arow), *cseq, aw);
                     }
                 }
             }
@@ -506,7 +516,7 @@ impl DispatchCredit {
 
     /// Where the send is born ended, the row keeps it among its ended sends in the same step, under
     /// the lock that holds the send: no release or membership change comes between.
-    #[cfg(all(test, feature = "in-process"))]
+    #[cfg(feature = "in-process")]
     #[inline(always)]
     pub(crate) fn dispatched_from<const ENDED: bool>(
         &self,
@@ -517,15 +527,27 @@ impl DispatchCredit {
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
     ) {
-        self.dispatched_from_into::<ENDED>(
-            told,
-            lease,
-            target,
-            side,
-            since_decision_micros,
-            present,
-            &mut |_, _| {},
-        );
+        let (teller, held) = told;
+        let credits = self.credits();
+        let mut laid = None;
+        let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
+            let size = self.remainder(side, size, held);
+            let copied = if ENDED {
+                credits.record_told(row, at_micros, size, || true)
+            } else {
+                credits.record_marked(row, at_micros, size)
+            };
+            laid = Some((copied, at_micros, size));
+        };
+        let since = since_decision_micros;
+        let rank = credits.dispatched(lease, target, side, since, present, credit);
+        if let Some((copied, at_micros, size)) = laid.filter(|laid| laid.0 > teller) {
+            let mut word = |heir: &Self, row: &RankCredit| {
+                heir.credits
+                    .record_told(row, at_micros, size, || heir.ahead(lease))
+            };
+            self.forward((teller, copied), rank, present(), &mut word);
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -542,30 +564,33 @@ impl DispatchCredit {
         side: Side,
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
-        on_write: &mut dyn FnMut(u64, u64),
+        on_write: &mut impl FnMut(u64, u64, u64),
     ) {
         let (teller, held) = told;
         let credits = self.credits();
-        let mut laid = None;
+        let mut laid = (0_u64, 0_u64, 0_u64);
         let credit = |row: &RankCredit, at_micros: u64, size: SendSize| {
             let size = self.remainder(side, size, held);
             let (copied, seq) = if ENDED {
-                credits.record_told(row, at_micros, size, || true)
+                credits.record_told_seq(row, at_micros, size, || true)
             } else {
-                credits.record_marked(row, at_micros, size)
+                credits.record_marked_seq(row, at_micros, size)
             };
-            laid = Some((copied, seq, at_micros, size));
+            laid = (copied, row.row_id(), seq);
         };
         let since = since_decision_micros;
         let rank = credits.dispatched(lease, target, side, since, present, credit);
-        if let Some((copied, seq, at_micros, size)) = laid {
-            on_write(credits.id(), seq);
+        let (copied, row_id, seq) = laid;
+        if row_id != 0 {
+            on_write(credits.id(), row_id, seq);
             if copied > teller {
+                let at_micros = lease.issued_micros + u64::from(since);
+                let size = self.remainder(side, SendSize::of(lease), held);
                 let mut word = |heir: &Self, row: &RankCredit| {
                     let (copied, seq) = heir
                         .credits
-                        .record_told(row, at_micros, size, || heir.ahead(lease));
-                    on_write(heir.credits.id(), seq);
+                        .record_told_seq(row, at_micros, size, || heir.ahead(lease));
+                    on_write(heir.credits.id(), row.row_id(), seq);
                     copied
                 };
                 self.forward((teller, copied), rank, present(), &mut word);
@@ -573,7 +598,7 @@ impl DispatchCredit {
         }
     }
 
-    #[cfg(all(test, feature = "in-process"))]
+    #[cfg(feature = "in-process")]
     pub(crate) fn sent_from(
         &self,
         teller: u64,
@@ -581,7 +606,18 @@ impl DispatchCredit {
         present: &impl Fn() -> bool,
         holding: bool,
     ) {
-        self.sent_from_into(teller, sent, present, holding, &mut |_, _| {});
+        let held = if holding { sent.held() } else { 0 };
+        let size = self.remainder(Side::Single, sent.size, held);
+        let mut copied = 0;
+        self.credits().sent(sent, present, |row, _, _| {
+            copied = self.credits().record_marked(row, sent.at_micros, size);
+        });
+        if copied > teller {
+            let mut word = |heir: &Self, row: &RankCredit| {
+                heir.credits.record_marked(row, sent.at_micros, size)
+            };
+            self.forward((teller, copied), sent.rank, present(), &mut word);
+        }
     }
 
     #[cfg(feature = "in-process")]
@@ -591,20 +627,22 @@ impl DispatchCredit {
         sent: RankSend,
         present: &impl Fn() -> bool,
         holding: bool,
-        on_write: &mut dyn FnMut(u64, u64),
+        on_write: &mut impl FnMut(u64, u64, u64),
     ) {
         let held = if holding { sent.held() } else { 0 };
         let size = self.remainder(Side::Single, sent.size, held);
-        let mut laid = None;
+        let mut laid = (0_u64, 0_u64, 0_u64);
         self.credits().sent(sent, present, |row, _, _| {
-            laid = Some(self.credits().record_marked(row, sent.at_micros, size));
+            let (copied, seq) = self.credits().record_marked_seq(row, sent.at_micros, size);
+            laid = (copied, row.row_id(), seq);
         });
-        if let Some((copied, seq)) = laid {
-            on_write(self.credits().id(), seq);
+        let (copied, row_id, seq) = laid;
+        if row_id != 0 {
+            on_write(self.credits().id(), row_id, seq);
             if copied > teller {
                 let mut word = |heir: &Self, row: &RankCredit| {
-                    let (copied, seq) = heir.credits.record_marked(row, sent.at_micros, size);
-                    on_write(heir.credits.id(), seq);
+                    let (copied, seq) = heir.credits.record_marked_seq(row, sent.at_micros, size);
+                    on_write(heir.credits.id(), row.row_id(), seq);
                     copied
                 };
                 self.forward((teller, copied), sent.rank, present(), &mut word);
@@ -825,9 +863,9 @@ impl DispatchCreditPass<'_> {
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn counts_with_seq(&self, row: &Candidate) -> (DispatchCounts, u64) {
+    pub(crate) fn counts_with_seq(&self, row: &Candidate) -> (DispatchCounts, (u64, u64)) {
         self.tally.get(&(row.id, row.dp_rank)).map_or_else(
-            || (DispatchCounts::default(), 0),
+            || (DispatchCounts::default(), (0, 0)),
             |since| {
                 let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
                 since.counts_through_with_seq(self.through(sample))
@@ -862,9 +900,9 @@ impl DispatchCreditPass<'_> {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn flying_with_seq(&self, row: &Candidate) -> (DispatchCounts, u64) {
+    pub(crate) fn flying_with_seq(&self, row: &Candidate) -> (DispatchCounts, (u64, u64)) {
         let Some(since) = self.tally.get(&(row.id, row.dp_rank)) else {
-            return (DispatchCounts::default(), 0);
+            return (DispatchCounts::default(), (0, 0));
         };
         let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
         let (counts, ended, seq) = since.flying_through_with_seq(self.through(sample));

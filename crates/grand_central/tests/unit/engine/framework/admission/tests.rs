@@ -2,7 +2,10 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     rc::Rc,
-    sync::{atomic::Ordering::Relaxed, Arc},
+    sync::{
+        atomic::Ordering::{Relaxed, SeqCst},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -4645,6 +4648,7 @@ fn a_drained_fast_path_send_does_not_overstate_overlapped_after_refill() {
     let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 3.0, Some(&sent));
     let mut admitted = Admitted::new(1);
     admitted.admit("ttl", (1, 0), vec![rule], COUNT_ONLY, [0]);
+    admitted.share_active(Arc::default());
     let lim = admitted.load_limits(0, MODEL).expect("load limits");
     let worker = ready_worker("http://w0:8000", MODEL);
     let id = worker_id(&*worker);
@@ -4653,36 +4657,43 @@ fn a_drained_fast_path_send_does_not_overstate_overlapped_after_refill() {
 
     let since = admitted.member_of(&lim, 0, (id, 0)).expect("member");
     let part = Part::default();
+    let turn_before = since.load.restating.load(SeqCst);
     let mut writes = super::CreditWrites::default();
-    writes.record(sent.credits_id(), 1);
+    writes.record(sent.credits_id(), 1, 1);
     let after = admitted.restate_epoch();
     let window = writes.window(after);
 
-    // Send A lands in drain epoch 0, then a restate drains A and advances drain_epoch to 1.
+    // Send A lands through `went` under `owner`, then a restate drains A cleanly.
     since.load.on.add(part, 0);
-    let epoch_a = since.load.sent.add(part, 0);
+    since.went(0, (part, 0), (part, 0), (Some(turn_before), window), || {});
     admitted.swept(&clock, t0 + Duration::from_millis(1));
-    assert_eq!(since.load.sent.request_count(), 0);
-
-    // Sibling B refills `sent` in drain epoch 1 before A reaches `record_overlap_after_sent`.
-    since.load.on.add(part, 0);
-    let epoch_b = since.load.sent.add(part, 0);
-    assert_ne!(epoch_a, epoch_b);
-    assert_eq!(since.load.sent.request_count(), 1);
-
-    since.record_overlap_after_sent(0, (part, 0), epoch_a, window, || {});
+    assert_eq!(since.load.sent.read(), (0, 0, 0));
     assert_eq!(
         since.load.overlapped.read(),
         (0, 0, 0),
-        "drained send A must not enter overlapped when a later send refills sent"
+        "drained send A must leave overlapped empty"
     );
 
-    since.record_overlap_after_sent(0, (part, 0), epoch_b, window, || {});
+    // Send B lands while a restate is between drain and credit read: both sent and overlapped track it.
+    let window_b = writes.window(admitted.restate_epoch());
+    let mid_epoch = admitted.restate_epoch() + 1;
+    since.load.restating.fetch_add(1, SeqCst);
+    since.load.restate_drained.store(mid_epoch, SeqCst);
+    since.load.on.add(part, 0);
+    since.went(
+        0,
+        (part, 0),
+        (part, 0),
+        (Some(turn_before), window_b),
+        || {},
+    );
+    assert_eq!(since.load.sent.read().0, 1);
     assert_eq!(
         since.load.overlapped.read().0,
         1,
-        "send B still in the current drain epoch must enter overlapped"
+        "send B overlapping an in-progress credit read enters overlapped"
     );
+    since.load.restating.fetch_add(1, SeqCst);
 }
 
 fn enforcing_spec(limit: u32) -> crate::document::AppliedSpec {
@@ -4897,4 +4908,48 @@ fn concurrent_first_creation_returns_same_room_across_lookup_tiers() {
         assert!(Arc::ptr_eq(&kept.known[idx].load_limits, lim));
         assert_eq!(&*kept.known[idx].model, name.as_str());
     }
+}
+
+#[test]
+fn sent_tally_publishes_requests_tokens_and_left_coherently_against_readers_and_drains() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    };
+
+    let tally = Arc::new(super::SentTally::default());
+    let owner: Arc<parking_lot::Mutex<Option<super::SlotOwner>>> =
+        Arc::new(parking_lot::Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
+    let writer_tally = Arc::clone(&tally);
+    let writer_owner = Arc::clone(&owner);
+    let writer_done = Arc::clone(&done);
+    let writer = thread::spawn(move || {
+        let part = Part {
+            tokens: 2,
+            uncached: 0,
+            output: 0,
+        };
+        for _ in 0..200_000 {
+            let guard = writer_owner.lock();
+            writer_tally.add_locked(&guard, part, 2);
+        }
+        writer_done.store(true, Relaxed);
+    });
+
+    while !done.load(Relaxed) {
+        let (r, t, l) = tally.read();
+        assert!(
+            t == r * 2 && l == r * 2,
+            "SentTally::read observed torn triple ({r}, {t}, {l})"
+        );
+        let guard = owner.lock();
+        let (dr, dt, dl) = tally.take_locked(&guard);
+        drop(guard);
+        assert!(
+            dt == dr * 2 && dl == dr * 2,
+            "SentTally::take observed split drain ({dr}, {dt}, {dl})"
+        );
+    }
+    writer.join().expect("writer joins");
 }

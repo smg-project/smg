@@ -22,6 +22,7 @@ fn stub_load(id: u64) -> Arc<WorkerLoad> {
         convert_entered: Tally::default(),
         convert_exited: Tally::default(),
         unsent_in_flight: AtomicI64::new(0),
+        has_live_reader: AtomicBool::new(false),
         tx_active: AtomicU32::new(0),
         tx_epoch: AtomicU64::new(0),
         generation: AtomicU64::new(0),

@@ -5,14 +5,14 @@ use std::{
     collections::hash_map::{Entry, OccupiedEntry},
     sync::{
         atomic::{
-            AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64,
-            Ordering::{Acquire, Relaxed, Release, SeqCst},
+            AtomicBool, AtomicI64, AtomicU32, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
         },
         Arc, OnceLock, Weak,
     },
 };
 
-use arc_swap::{ArcSwap, ArcSwapOption, Guard};
+use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
 use smg_worker::identity::basic::Worker;
@@ -26,7 +26,7 @@ use super::{
     member_among, reaches,
     worker::one,
     Admitted, BookedSlot, CreditWindow, Engine, Hold, LoadLimitRule, LoadLimits, Part, Senders,
-    Since, WorkerLoad, BEFORE_COUNT, REVISION, UNLISTED, WAITS,
+    Since, WorkerLoad, BEFORE_COUNT, OVER_MASK, REVISION, UNLISTED, WAITS,
 };
 use crate::{
     engine::{
@@ -604,27 +604,25 @@ impl Booking {
     }
 
     #[inline(always)]
-    fn put(
+    fn put<const POOL: usize>(
         &mut self,
         senders: &Senders,
         load_limits: &Arc<LoadLimits>,
-        pool: usize,
         named: (WorkerId, u16),
     ) {
-        let Some(member) = member_among(senders, load_limits, pool, named) else {
+        let Some(member) = member_among(senders, load_limits, POOL, named) else {
             return;
         };
+        let left = if POOL == 0 { self.left } else { 0 };
         let kept = if member.owns_slot() {
-            member.picked_as_owner(self.part, self.left_in(pool));
+            member.picked_as_owner::<POOL>(self.part, left);
             Arc::clone(member)
-        } else if let Some(owner) = member.picked_slow(self.part, self.left_in(pool)) {
+        } else if let Some(owner) = member.picked_slow(self.part, left) {
             owner.unwrap_or_else(|| Arc::clone(member))
         } else {
             return;
         };
-        if let Some(on) = self.on.get_mut(pool) {
-            *on = Some(kept);
-        }
+        self.on[POOL] = Some(kept);
     }
 
     fn take_pools(&mut self, pools: u8) -> (u8, bool) {
@@ -709,19 +707,13 @@ impl Booking {
     #[inline(always)]
     fn sent(
         &mut self,
-        (generation, superseded, pool): (u64, bool, u8),
+        admitted: &Admitted,
+        (pool, at): (u8, usize),
         went: (WorkerId, u16),
         (part, held): (Part, Option<u32>),
-        (turn_before, window): (Option<u32>, CreditWindow<'_>),
-        beside: impl FnOnce(&Since),
-        end_converting: impl FnOnce(),
+        (turn_before, after, writes): (Option<u32>, Option<u64>, &super::CreditWrites),
+        converting: bool,
     ) -> bool {
-        if self.pools & pool == 0 {
-            end_converting();
-            return false;
-        }
-        self.pools &= !pool;
-        let at = usize::from(pool == DECODES);
         let release_in_flight = if pool == FIRST_POOL {
             match self.in_flight.take() {
                 None => true,
@@ -731,71 +723,120 @@ impl Booking {
         } else {
             false
         };
-        let Some(member) = self.on.get(at).and_then(Option::as_ref) else {
-            end_converting();
+        let member = self.on[at].take();
+        if self.on[1 - at].is_some() {
+            drop(self.on[1 - at].take());
+        }
+        let Some(member) = member else {
             return false;
         };
-        let left = self.left_in(at);
-        if !member.owns_slot() || member.load_limits.generation != generation {
-            return self.sent_taken_over(
-                member,
-                (left, release_in_flight),
+        let booked_part = self.part;
+        let left = if at == 0 { self.left } else { 0 };
+        let generation = admitted.generation;
+        let superseded = admitted.is_superseded();
+        if member.load_limits.generation != generation {
+            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            return Self::sent_taken_over(
+                admitted,
+                &member,
+                (booked_part, left, release_in_flight, converting),
                 (generation, superseded, went),
                 (part, held),
                 window,
-                beside,
-                end_converting,
+            );
+        }
+        let load = &*member.load;
+        let slot = &*load.slot;
+        let owner_guard = slot.owner.lock();
+        if slot.generation.load(Relaxed) != generation {
+            drop(owner_guard);
+            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            return Self::sent_taken_over(
+                admitted,
+                &member,
+                (booked_part, left, release_in_flight, converting),
+                (generation, superseded, went),
+                (part, held),
+                window,
             );
         }
         let memberships = member.memberships(went);
         if memberships == 0 {
-            member.load.on.less(one(self.part, left));
-            if release_in_flight && member.pool == 0 {
-                member.load.add_unsent(-1);
-            }
-            end_converting();
-            member.rejudge_slot();
-            return false;
+            drop(owner_guard);
+            return Self::sent_missed(&member, booked_part, left, release_in_flight, converting);
         }
-        member.went(
-            went.1,
-            (self.part, left),
-            (part, member.left_of(part, held)),
-            (turn_before, window),
-            || {
-                if release_in_flight && member.pool == 0 {
-                    member.load.add_unsent(-1);
-                }
-                end_converting();
-            },
-        );
-        if (release_in_flight && member.load.live_worker.is_some())
-            || member.load.provisional.load(SeqCst) != 0
+        let sent_left = member.left_of(part, held);
+        let shifted = booked_part.tokens != part.tokens || left != sent_left;
+        let restate_moved =
+            turn_before.is_some_and(|t| t & 1 != 0 || load.restating.load(SeqCst) != t);
+        if !restate_moved && !shifted {
+            slot.sent.add_locked(&owner_guard, part, sent_left);
+            if release_in_flight && member.pool == 0 {
+                load.add_unsent(-1);
+            }
+            if converting {
+                slot.convert_exited.add(booked_part, left);
+            }
+            drop(owner_guard);
+            member.mark_sizing_dirty();
+            #[cfg(test)]
+            super::tests::run_the_room_step();
+            if load.room_lock.is_some() && member.load_limits.takes_ends {
+                member.refreshed_room();
+            }
+        } else {
+            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            member.went_slow_locked(
+                owner_guard,
+                went.1,
+                (booked_part, left),
+                (part, sent_left),
+                (restate_moved, window),
+                (release_in_flight, converting),
+            );
+        }
+        if (release_in_flight && load.live_worker.is_some())
+            || load.over.load(SeqCst) & OVER_MASK != 0
         {
             member.recheck_marks();
+            member.recheck_owner_marks();
         }
-        member.recheck_owner_marks();
         if memberships > 1 || superseded {
-            beside(member);
+            let window = writes.window(after.unwrap_or_else(|| admitted.restate_epoch()));
+            admitted.sent_beside(went, part, held, &member, window);
         }
         true
     }
 
     #[cold]
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "cold takeover path forwards booking state and credit window"
-    )]
-    fn sent_taken_over(
-        &self,
+    fn sent_missed(
         member: &Since,
-        (left, release_in_flight): (i64, bool),
+        booked_part: Part,
+        left: i64,
+        release_in_flight: bool,
+        converting: bool,
+    ) -> bool {
+        member.load.on.less(one(booked_part, left));
+        if release_in_flight && member.pool == 0 {
+            member.load.add_unsent(-1);
+        }
+        if converting {
+            member.load.convert_exited.add(booked_part, left);
+        }
+        member.rejudge_slot();
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sent_taken_over(
+        admitted: &Admitted,
+        member: &Since,
+        (booked_part, left, release_in_flight, converting): (Part, i64, bool, bool),
         (generation, superseded, went): (u64, bool, (WorkerId, u16)),
         (part, held): (Part, Option<u32>),
         window: CreditWindow<'_>,
-        beside: impl FnOnce(&Since),
-        end_converting: impl FnOnce(),
     ) -> bool {
         let drop_unsent = release_in_flight && member.pool == 0;
         let owner = member
@@ -806,51 +847,32 @@ impl Booking {
             if drop_unsent {
                 member.load.add_unsent(-1);
             }
-            member.load.on.less(one(self.part, left));
-            end_converting();
+            member.load.on.less(one(booked_part, left));
+            if converting {
+                member.load.convert_exited.add(booked_part, left);
+            }
             member.rejudge_slot();
             return false;
         };
         owner.went(
             went.1,
-            (self.part, left),
+            (booked_part, left),
             (part, owner.left_of(part, held)),
             (Some(1), window),
             || {
                 if drop_unsent {
                     member.load.add_unsent(-1);
                 }
-                end_converting();
+                if converting {
+                    member.load.convert_exited.add(booked_part, left);
+                }
             },
         );
         owner.recheck_slot();
         if memberships > 1 || superseded || owner.load_limits.generation != generation {
-            beside(&owner);
+            admitted.sent_beside(went, part, held, &owner, window);
         }
         true
-    }
-}
-
-pub(crate) struct PendingBooking {
-    booking: Booking,
-    converting: Option<(Arc<BookedSlot>, Part, i64, u32)>,
-}
-
-impl PendingBooking {
-    fn end_converting(&mut self) {
-        if let Some((slot, part, left, _)) = self.converting.take() {
-            slot.convert_exited.add(part, left);
-        }
-    }
-}
-
-impl Drop for PendingBooking {
-    fn drop(&mut self) {
-        if self.booking.pools != 0 {
-            let pools = self.booking.pools;
-            self.booking.ends_without_rejudge(pools);
-        }
-        self.end_converting();
     }
 }
 
@@ -1031,6 +1053,7 @@ impl Slots {
             convert_entered: super::Tally::default(),
             convert_exited: super::Tally::default(),
             unsent_in_flight: AtomicI64::new(0),
+            has_live_reader: AtomicBool::new(false),
             tx_active: AtomicU32::new(0),
             tx_epoch: AtomicU64::new(0),
             generation: AtomicU64::new(limits.generation),
@@ -1043,6 +1066,9 @@ impl Slots {
     }
 
     pub(super) fn install((mut guard, slot, key): SlotClaim<'_>, of: u64, since: &Arc<Since>) {
+        if since.load.live_worker.is_some() {
+            slot.has_live_reader.store(true, SeqCst);
+        }
         let mut owner = slot.owner.lock();
         let entry = (
             Arc::downgrade(since),
@@ -1065,6 +1091,9 @@ impl Slots {
     }
 
     pub(super) fn reinstall(&self, slot: &Arc<BookedSlot>, of: u64, since: &Arc<Since>) {
+        if since.load.live_worker.is_some() {
+            slot.has_live_reader.store(true, SeqCst);
+        }
         let mut guard = self.map.lock();
         let mut owner = slot.owner.lock();
         if slot.generation.load(SeqCst) == of {
@@ -1096,13 +1125,10 @@ impl Slots {
 
 pub(in crate::engine) type KeptBookings = Vec<(u64, Arc<Bookings>, Weak<Admitted>)>;
 
-pub(super) type ActiveDocument = (u64, Arc<ArcSwap<Senders>>, Arc<(AtomicBool, AtomicI32)>);
-
 #[derive(Debug)]
 struct CurrentDocument {
     generation: u64,
-    senders: Weak<ArcSwap<Senders>>,
-    owes: Weak<(AtomicBool, AtomicI32)>,
+    admitted: Weak<Admitted>,
 }
 
 /// Retained booking tables, read without locks, and the slots every document's members share.
@@ -1112,7 +1138,6 @@ struct CurrentDocument {
 pub(crate) struct ActiveBookings {
     documents: ArcSwapOption<KeptBookings>,
     current: ArcSwapOption<CurrentDocument>,
-    current_gen: AtomicU64,
     pub(super) slots: Arc<Slots>,
 }
 
@@ -1126,37 +1151,27 @@ impl ActiveBookings {
             .store((!next.is_empty()).then(|| Arc::new(next)));
     }
 
-    pub(in crate::engine) fn set_current(&self, generation: u64, admitted: Option<&Admitted>) {
+    pub(in crate::engine) fn set_current(&self, generation: u64, admitted: Option<&Arc<Admitted>>) {
         let next = admitted.map(|on| {
             Arc::new(CurrentDocument {
                 generation,
-                senders: Arc::downgrade(&on.senders),
-                owes: Arc::downgrade(&on.owes),
+                admitted: Arc::downgrade(on),
             })
         });
-        self.current.store(next);
-        self.current_gen.store(generation, Release);
-    }
-
-    #[inline(always)]
-    pub(super) fn current_generation(&self) -> u64 {
-        self.current_gen.load(Acquire)
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn current_senders(&self) -> Option<(u64, Arc<ArcSwap<Senders>>)> {
-        let cur = self.current.load();
-        let cur = cur.as_deref()?;
-        Some((cur.generation, cur.senders.upgrade()?))
+        let prev = self.current.swap(next);
+        if let Some(prev) = prev.as_deref().filter(|p| p.generation != generation) {
+            if let Some(old) = prev.admitted.upgrade() {
+                old.mark_superseded();
+            }
+        }
     }
 
     #[cold]
     #[inline(never)]
-    pub(super) fn current_document(&self) -> Option<ActiveDocument> {
+    pub(super) fn current_admitted(&self) -> Option<(u64, Arc<Admitted>)> {
         let cur = self.current.load();
         let cur = cur.as_deref()?;
-        Some((cur.generation, cur.senders.upgrade()?, cur.owes.upgrade()?))
+        Some((cur.generation, cur.admitted.upgrade()?))
     }
 
     #[cold]
@@ -1383,11 +1398,11 @@ impl Admitted {
         };
         let senders = self.senders.load();
         if pools & FIRST_POOL != 0 {
-            booking.put(&senders, load_limits, 0, (picked.id, picked.dp_rank));
+            booking.put::<0>(&senders, load_limits, (picked.id, picked.dp_rank));
         }
         if let Some(pair) = picked.pair.filter(|_| pools & DECODE_POOL != 0) {
             let decode = (pair.decode_id, pair.decode_dp_rank);
-            booking.put(&senders, load_limits, 1, decode);
+            booking.put::<1>(&senders, load_limits, decode);
         }
         booking
     }
@@ -1413,71 +1428,134 @@ impl Admitted {
         [first, second]
     }
 
-    /// Claims a standing booking ahead of dispatch credit publication so concurrent restates see
-    /// the in-flight conversion on its shared slot and avoid latching a double-counted mark.
-    pub(crate) fn take_booked(
+    /// Claims a standing booking ahead of dispatch credit publication, runs `publish` to record
+    /// dispatch credits, and converts the booking on `went`. Falls back to unbooked notification
+    /// when no matching booking stands.
+    #[inline(always)]
+    pub(crate) fn dispatch_booked(
         &self,
-        (generation, key): BookingKey,
-        pool: u8,
-    ) -> Option<PendingBooking> {
-        if pool == 0 {
-            return None;
-        }
-        let same = generation == self.generation;
-        let other = (!same).then(|| self.active.get()?.of(generation)).flatten();
-        let own = same.then(|| self.bookings.get().map(Arc::as_ref)).flatten();
-        let table = own.or(other.as_deref())?;
-        let mut kept = table.of(key).lock();
-        let mut record = kept.record_of(key)?;
-        let booking = record.get_mut();
-        if booking.pools & pool == 0 {
-            return None;
-        }
-        let booking = if booking.pools & !pool == 0 {
-            record.remove()
-        } else {
-            booking.split_pool(pool)
-        };
-        drop(kept);
-        let at = usize::from(pool == DECODES);
-        let converting = booking.on.get(at).and_then(Option::as_ref).map(|member| {
-            let left = booking.left_in(at);
-            let turn = member.load.restating.load(SeqCst);
-            member.load.convert_entered.add(booking.part, left);
-            (Arc::clone(&member.load.slot), booking.part, left, turn)
-        });
-        Some(PendingBooking {
-            booking,
-            converting,
-        })
-    }
-
-    /// Completes a booking conversion claimed by [`Self::take_booked`]; returns whether the part
-    /// stood on `went`.
-    pub(crate) fn finish_booked_credited(
-        &self,
-        mut pending: PendingBooking,
+        key: Option<BookingKey>,
         pool: u8,
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
-        window: CreditWindow<'_>,
+        publish: impl FnOnce(&mut super::CreditWrites),
+    ) {
+        let _ = self.dispatch_booked_inner::<true>(key, pool, went, sent, publish);
+    }
+
+    #[inline(always)]
+    fn dispatch_booked_inner<const FALLBACK: bool>(
+        &self,
+        key: Option<BookingKey>,
+        pool: u8,
+        went: (WorkerId, u16),
+        sent: (Part, Option<u32>),
+        publish: impl FnOnce(&mut super::CreditWrites),
     ) -> bool {
-        let beside = |member: &Since| self.sent_beside(went, sent.0, sent.1, member, window);
-        let turn_before = pending.converting.as_ref().map(|&(_, _, _, turn)| turn);
-        let converting = &mut pending.converting;
-        let end_converting = || {
-            if let Some((slot, part, left, _)) = converting.take() {
-                slot.convert_exited.add(part, left);
+        let mut writes = super::CreditWrites::default();
+        let mut booking = None;
+        if let Some((generation, key)) = key {
+            if pool != 0 {
+                let same = generation == self.generation;
+                let other = (!same).then(|| self.active.get()?.of(generation)).flatten();
+                let own = same.then(|| self.bookings.get().map(Arc::as_ref)).flatten();
+                if let Some(table) = own.or(other.as_deref()) {
+                    let mut kept = table.of(key).lock();
+                    if let Some(mut record) = kept.record_of(key) {
+                        let cur = record.get_mut();
+                        if cur.pools & pool != 0 {
+                            booking = Some(if cur.pools & !pool == 0 {
+                                record.remove()
+                            } else {
+                                cur.split_pool(pool)
+                            });
+                        }
+                    }
+                    drop(kept);
+                }
             }
+        }
+        let at = usize::from(pool == DECODES);
+        let (converting, turn) = match booking
+            .as_ref()
+            .and_then(|b| Some((b, b.on.get(at)?.as_ref()?)))
+        {
+            Some((b, member)) => {
+                let turn = member.load.restating.load(SeqCst);
+                member.load.convert_entered.add(b.part, b.left_in(at));
+                (true, turn)
+            }
+            None => (false, 0),
         };
-        pending.booking.sent(
-            (self.generation, self.is_superseded(), pool),
-            went,
-            sent,
-            (turn_before, window),
-            beside,
-            end_converting,
-        )
+        struct Rollback<'a> {
+            booking: &'a mut Option<Booking>,
+            at: usize,
+            converting: bool,
+        }
+        impl Drop for Rollback<'_> {
+            #[cold]
+            fn drop(&mut self) {
+                if let Some(booking) = self.booking.as_mut() {
+                    if booking.pools != 0 {
+                        let pools = booking.pools;
+                        booking.ends_without_rejudge(pools);
+                    }
+                    if self.converting {
+                        if let Some(member) = booking.on.get(self.at).and_then(Option::as_ref) {
+                            member
+                                .load
+                                .convert_exited
+                                .add(booking.part, booking.left_in(self.at));
+                        }
+                    }
+                }
+            }
+        }
+        let guard = Rollback {
+            booking: &mut booking,
+            at,
+            converting,
+        };
+        publish(&mut writes);
+        std::mem::forget(guard);
+        #[cfg(test)]
+        let after = Some(self.after_credit_epoch());
+        #[cfg(not(test))]
+        let after = None;
+        let (hit, empty) = match booking.as_mut() {
+            Some(b) => {
+                let hit = b.sent(
+                    self,
+                    (pool, at),
+                    went,
+                    sent,
+                    (converting.then_some(turn), after, &writes),
+                    converting,
+                );
+                (hit, b.in_flight.is_none())
+            }
+            None => (false, true),
+        };
+        if empty {
+            std::mem::forget(booking);
+        }
+        if !hit && FALLBACK {
+            let window = writes.window(self.credit_epoch(after));
+            self.sent_credited(went.0, went.1, sent.0, sent.1, window);
+        }
+        hit
+    }
+
+    #[inline(always)]
+    fn credit_epoch(&self, after: Option<u64>) -> u64 {
+        after.unwrap_or_else(|| self.restate_epoch())
+    }
+
+    #[cfg(test)]
+    fn after_credit_epoch(&self) -> u64 {
+        let after = self.restate_epoch();
+        super::run_the_credit_step();
+        after
     }
 
     /// Returns whether the part stood on `went`; where it did not, the caller counts the send on
@@ -1490,10 +1568,7 @@ impl Admitted {
         went: (WorkerId, u16),
         sent: (Part, Option<u32>),
     ) -> bool {
-        let Some(pending) = self.take_booked(key, pool) else {
-            return false;
-        };
-        self.finish_booked_credited(pending, pool, went, sent, CreditWindow::NONE)
+        self.dispatch_booked_inner::<false>(Some(key), pool, went, sent, |_| {})
     }
 
     /// The decodes' part of the booking under `key` books on to its

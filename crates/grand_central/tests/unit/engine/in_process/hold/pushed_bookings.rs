@@ -3252,6 +3252,8 @@ fn a_finite_ttl_reload_during_dispatch_republishes_has_capacity_room() {
 
         let mut a = engine.place(&req(0)).expect("A books in gen 1");
         let gen2 = cap_ttl_spec(2, ttl2);
+        let hook_completed = Arc::new(AtomicBool::new(false));
+        let hook_done = Arc::clone(&hook_completed);
         let reload_and_staff = move || {
             engine.apply(validated(&gen2)).expect("applies gen 2");
             let probe = engine.place(&PlaceRequest {
@@ -3268,6 +3270,7 @@ fn a_finite_ttl_reload_during_dispatch_republishes_has_capacity_room() {
                 ),
                 "ttl2={ttl2} before_epoch={before_epoch}: probe must staff gen 2 and shed before A retires: {probe:?}"
             );
+            hook_done.store(true, SeqCst);
         };
         if before_epoch {
             at_the_after_credit_write(reload_and_staff);
@@ -3275,6 +3278,12 @@ fn a_finite_ttl_reload_during_dispatch_republishes_has_capacity_room() {
             at_the_credit(reload_and_staff);
         }
         a.sent(Side::Single);
+        assert!(
+            hook_completed.load(SeqCst),
+            "ttl2={ttl2} before_epoch={before_epoch}: reload hook must complete without panicking"
+        );
+        assert_eq!(engine.in_force().spec.generation(), 2);
+        assert_eq!(engine.unheard(), 0);
 
         let fits = engine.place(&req(1)).unwrap_or_else(|err| {
             panic!(
@@ -3531,4 +3540,198 @@ fn a_room_publication_load_panic_closes_a_newly_staffed_siblings_queue() {
         reentered.load(SeqCst),
         "panic payload drop must re-enter sweep cleanly"
     );
+}
+
+#[test]
+fn a_reused_credit_sequence_after_forget_and_rejoin_does_not_suppress_sibling_dispatch() {
+    use crate::tracking::{Membership, Outcome, TransportClass};
+
+    let two_spec = {
+        let mut doc = single_spec(1, 10);
+        let mut other = doc.admissions["batch"].clone();
+        other.load_limits = serde_json::from_value(json!({
+            "single": [{
+                "limit": 1,
+                "metrics": [{ "name": "sent.requests" }],
+            }]
+        }))
+        .expect("sibling B limit 1");
+        doc.admissions.insert("other".to_owned(), other);
+        let mut binding = doc.bindings[0].clone();
+        binding.matcher.model = "other-model".to_owned();
+        binding.admission = Some("other".to_owned());
+        doc.bindings.insert(0, binding);
+        doc
+    };
+
+    let engine = hosted(&two_spec);
+    let list = pool(1);
+    let members = PublishedList::new(Arc::clone(&list));
+    let other_members = PublishedList::new(list);
+    let other_req = || PlaceRequest {
+        model: "other-model",
+        ..request(-100, 0, None, WorkerLists::Single(other_members.lent()))
+    };
+
+    // Staff B and A on the same cached worker lists.
+    drop(engine.place(&other_req()).expect("B staffs at 0/1"));
+    let mut a1 = place_now(engine, &members).expect("A places first request");
+    let worker_id = a1.id();
+    a1.sent(Side::Single);
+    a1.ended(
+        Side::Single,
+        Outcome {
+            served: worker_id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+    );
+    drop(a1);
+
+    // Sweep so B records 0 flying requests and credit_seq = 1 on the old RankCredit row.
+    engine.sweep(Instant::now());
+
+    // Forget and rejoin the worker while reusing the same cached PublishedLists.
+    engine.on_membership(&Membership::Removed(worker_id));
+    engine.on_membership(&Membership::Added(worker_id));
+
+    // A's next dispatch creates a fresh RankCredit row whose write sequence starts at 1 again.
+    let mut a2 = place_now(engine, &members).expect("A places second request");
+    a2.sent(Side::Single);
+
+    let b = engine.place(&other_req());
+    assert!(
+        matches!(b, Err(Unplaced::Held(_))),
+        "reused credit sequence after forget/rejoin must not suppress sibling dispatch on B: {b:?}"
+    );
+    if let Err(Unplaced::Held(ticket)) = b {
+        engine.give_up(ticket, ReleaseReason::Abandoned);
+    }
+    a2.ended(
+        Side::Single,
+        Outcome {
+            served: worker_id,
+            ..Outcome::reported(200, TransportClass::Ok)
+        },
+    );
+    drop(a2);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[tokio::test]
+async fn cancelling_sibling_booking_during_nonzero_token_dispatch_wakes_waiting_ticket() {
+    let spec = {
+        let mut doc = single_spec(1, 3);
+        doc.admissions.get_mut("batch").expect("batch").load_limits =
+            serde_json::from_value(json!({
+                "single": [{
+                    "limit": 3,
+                    "reopen_at_percent": 100,
+                    "metrics": [{ "name": "sent.requests" }],
+                }]
+            }))
+            .expect("limit 3 reopen 100");
+        doc
+    };
+
+    let engine = hosted(&spec);
+    let members = PublishedList::new(pool(1));
+    let prompt = [1_u32; 64];
+    let tok_req = || {
+        let mut req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        req.prompt.tokens = Some(&prompt);
+        req
+    };
+
+    let mut x = engine.place(&tok_req()).expect("X places at 1/3");
+    x.sent(Side::Single);
+    let mut a = engine.place(&tok_req()).expect("A books at 2/3");
+    let b = engine.place(&tok_req()).expect("B books at 3/3");
+    let Err(Unplaced::Held(ticket_c)) = engine.place(&tok_req()) else {
+        panic!("C must wait at 3/3");
+    };
+    let mut turn_c = Box::pin(engine.turn(ticket_c));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(turn_c.as_mut().poll(&mut cx), Poll::Pending);
+
+    let b_slot = Arc::new(parking_lot::Mutex::new(Some(b.kept())));
+    let b_cancel = Arc::clone(&b_slot);
+    at_the_credit(move || {
+        drop(b_cancel.lock().take());
+    });
+    a.sent(Side::Single);
+
+    assert_eq!(
+        turn_c.as_mut().poll(&mut cx),
+        Poll::Ready(Turn::Now),
+        "cancelling B during A's dispatch must wake waiting ticket C without a sweep"
+    );
+    engine.give_up(ticket_c, ReleaseReason::Abandoned);
+    drop(a);
+    drop(x);
+    assert_eq!(record_count(engine), 0);
+}
+
+#[test]
+fn a_finite_ttl_token_dispatch_during_sweep_keeps_genuine_overload_latched() {
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", "not-overloaded"],
+                "pick": "round-robin",
+                "sent_ttl_ms": 60_000,
+            }
+        },
+        "admissions": {
+            "batch": {
+                "load_limits": {
+                    "single": [{
+                        "limit": 3,
+                        "reopen_at_percent": 50,
+                        "metrics": [{ "name": "sent.tokens" }],
+                    }]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+                },
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": "batch" }],
+    }))
+    .expect("valid finite-TTL sent.tokens spec");
+
+    let engine = hosted(&spec);
+    let members = PublishedList::new(pool(1));
+    const TWO_TOKENS: [u32; 2] = [1; 2];
+    const ONE_TOKEN: [u32; 1] = [1; 1];
+    let req_with = |tokens: &'static [u32]| {
+        let mut req = request(-100, 0, None, WorkerLists::Single(members.lent()));
+        req.prompt.tokens = Some(tokens);
+        req
+    };
+
+    let mut a = engine.place(&req_with(&TWO_TOKENS)).expect("A books 2/3");
+    let b = engine.place(&req_with(&ONE_TOKEN)).expect("B books 3/3");
+
+    // Sweep right after A's credit write so A's dispatch overlaps with the sweep.
+    at_the_credit(move || {
+        engine.sweep(Instant::now());
+    });
+    a.sent(Side::Single);
+
+    // Cancelling B drops true load from 3/3 to 2/3, above the 50% reopen point (1.5).
+    drop(b);
+    let c = engine.place(&req_with(&ONE_TOKEN));
+    assert!(
+        matches!(c, Err(Unplaced::Held(_))),
+        "genuine 3/3 overload must stay latched at 2/3 under 50% reopening: {c:?}"
+    );
+    if let Err(Unplaced::Held(ticket)) = c {
+        engine.give_up(ticket, ReleaseReason::Abandoned);
+    }
+    drop(a);
+    assert_eq!(record_count(engine), 0);
 }

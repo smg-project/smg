@@ -147,11 +147,12 @@ struct Tally {
     left: AtomicI64,
 }
 
-/// Sent tallies since the last restate; the upper 32 bits of `requests` hold the drain epoch so
-/// lock-free `went` adds record the exact drain epoch they landed in.
+/// Sent tallies since the last restate; mutated only under `BookedSlot::owner` with `seq`
+/// bracketing writes so readers see coherent triples and drains never split a send.
 #[derive(Debug, Default)]
 struct SentTally {
-    requests: AtomicU64,
+    seq: AtomicU64,
+    requests: AtomicI64,
     tokens: AtomicI64,
     left: AtomicI64,
 }
@@ -641,56 +642,69 @@ struct LiveReading {
     certain: f64,
 }
 
-/// Per-dispatch record of `(credits_id, write_seq)` pairs written to shared `DispatchCredit`
-/// tables, inline for up to 8 distinct tables.
+/// Per-dispatch record of `(credits_id, row_id, write_seq)` tuples written to shared
+/// `DispatchCredit` tables; single-table dispatches store inline without allocating.
 #[derive(Default)]
 pub(crate) struct CreditWrites {
-    inline: [(u64, u64); 8],
-    len: usize,
-    overflow: Vec<(u64, u64)>,
+    first: (u64, u64, u64),
+    #[expect(
+        clippy::box_collection,
+        reason = "keep single-credit stack footprint at 32 bytes; multi-credit overflow is cold"
+    )]
+    rest: Option<Box<Vec<(u64, u64, u64)>>>,
 }
 
 impl CreditWrites {
-    pub(crate) fn record(&mut self, id: u64, seq: u64) {
-        for (cur, cur_seq) in &mut self.inline[..self.len] {
-            if *cur == id {
-                *cur_seq = (*cur_seq).min(seq);
-                return;
-            }
-        }
-        if self.len < self.inline.len() {
-            self.inline[self.len] = (id, seq);
-            self.len += 1;
+    #[inline(always)]
+    pub(crate) fn record(&mut self, id: u64, row_id: u64, seq: u64) {
+        if self.first.1 == 0 {
+            self.first = (id, row_id, seq);
             return;
         }
-        for (cur, cur_seq) in &mut self.overflow {
-            if *cur == id {
+        self.record_slow(id, row_id, seq);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_slow(&mut self, id: u64, row_id: u64, seq: u64) {
+        if self.first.0 == id && self.first.1 == row_id {
+            self.first.2 = self.first.2.min(seq);
+            return;
+        }
+        let rest = self.rest.get_or_insert_with(Default::default);
+        for (cur, cur_row, cur_seq) in rest.iter_mut() {
+            if *cur == id && *cur_row == row_id {
                 *cur_seq = (*cur_seq).min(seq);
                 return;
             }
         }
-        self.overflow.push((id, seq));
+        rest.push((id, row_id, seq));
     }
 
-    fn seq_of_id(&self, id: u64) -> Option<u64> {
-        for &(cur, seq) in &self.inline[..self.len] {
-            if cur == id {
-                return Some(seq);
-            }
+    fn seq_of_id(&self, id: u64) -> Option<(u64, u64)> {
+        if self.first.1 == 0 {
+            return None;
         }
-        self.overflow
+        if self.first.0 == id {
+            return Some((self.first.1, self.first.2));
+        }
+        self.rest
+            .as_deref()?
             .iter()
-            .find_map(|&(cur, seq)| (cur == id).then_some(seq))
+            .find_map(|&(cur, row_id, seq)| (cur == id).then_some((row_id, seq)))
     }
 
-    fn seq_of(&self, credit: &DispatchCredit) -> Option<u64> {
+    fn seq_of(&self, credit: &DispatchCredit) -> Option<(u64, u64)> {
         credit.shared_seq(|id| self.seq_of_id(id))
     }
 
     fn copied_covers(&self, credit: &DispatchCredit, rank: (WorkerId, u16)) -> bool {
-        credit.copied_covers(rank, &self.inline[..self.len], &self.overflow)
+        let first = (self.first.1 != 0).then_some(self.first);
+        let rest = self.rest.as_deref().map_or(&[][..], Vec::as_slice);
+        credit.copied_covers(rank, first, rest)
     }
 
+    #[inline(always)]
     pub(crate) fn window(&self, after: u64) -> CreditWindow<'_> {
         CreditWindow {
             after,
@@ -700,8 +714,7 @@ impl CreditWrites {
 }
 
 /// Credit-write bracket for one dispatch: `after` is read from `Slots::restate_epoch` immediately
-/// after all credit writes finish, and `writes` maps each written `DispatchCredit` table to the
-/// monotonic per-rank write sequence committed with its credit update.
+/// after all credit writes finish, and `writes` records `(credits_id, row_id, write_seq)`.
 #[derive(Clone, Copy)]
 pub(crate) struct CreditWindow<'a> {
     pub(crate) after: u64,
@@ -711,11 +724,11 @@ pub(crate) struct CreditWindow<'a> {
 impl CreditWindow<'_> {
     #[inline(always)]
     pub(super) fn wrote_any(&self) -> bool {
-        self.writes.is_some_and(|w| w.len != 0)
+        self.writes.is_some_and(|w| w.first.1 != 0)
     }
 
     #[inline(always)]
-    pub(super) fn seq_of(&self, credit: &DispatchCredit) -> Option<u64> {
+    pub(super) fn seq_of(&self, credit: &DispatchCredit) -> Option<(u64, u64)> {
         self.writes?.seq_of(credit)
     }
 
@@ -736,13 +749,19 @@ impl CreditWindow<'static> {
 
 #[derive(Debug)]
 enum ReadSeq {
-    One([AtomicU64; 3]),
-    Wide(Box<[[AtomicU64; 3]]>),
+    One([(AtomicU64, AtomicU64); 3]),
+    Wide(Box<[[(AtomicU64, AtomicU64); 3]]>),
 }
 
 impl ReadSeq {
     fn new(ranks: u16) -> Self {
-        let zeros = || [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        let zeros = || {
+            [
+                (AtomicU64::new(0), AtomicU64::new(0)),
+                (AtomicU64::new(0), AtomicU64::new(0)),
+                (AtomicU64::new(0), AtomicU64::new(0)),
+            ]
+        };
         if ranks <= 1 {
             Self::One(zeros())
         } else {
@@ -751,12 +770,16 @@ impl ReadSeq {
     }
 
     #[inline(always)]
-    fn store(&self, offset: usize, slot: usize, seq: u64) {
+    fn store(&self, offset: usize, slot: usize, (row_id, seq): (u64, u64)) {
         match self {
-            Self::One(row) if offset == 0 => row[slot].store(seq, SeqCst),
+            Self::One(row) if offset == 0 => {
+                row[slot].0.store(row_id, SeqCst);
+                row[slot].1.store(seq, SeqCst);
+            }
             Self::Wide(rows) => {
                 if let Some(row) = rows.get(offset) {
-                    row[slot].store(seq, SeqCst);
+                    row[slot].0.store(row_id, SeqCst);
+                    row[slot].1.store(seq, SeqCst);
                 }
             }
             Self::One(_) => {}
@@ -764,11 +787,26 @@ impl ReadSeq {
     }
 
     #[inline(always)]
-    fn load(&self, offset: usize, slot: usize) -> u64 {
+    fn load(&self, offset: usize, slot: usize) -> (u64, u64) {
         match self {
-            Self::One(row) if offset == 0 => row[slot].load(SeqCst),
-            Self::Wide(rows) => rows.get(offset).map_or(0, |row| row[slot].load(SeqCst)),
-            Self::One(_) => 0,
+            Self::One(row) if offset == 0 => (row[slot].0.load(SeqCst), row[slot].1.load(SeqCst)),
+            Self::Wide(rows) => rows.get(offset).map_or((0, 0), |row| {
+                (row[slot].0.load(SeqCst), row[slot].1.load(SeqCst))
+            }),
+            Self::One(_) => (0, 0),
+        }
+    }
+
+    fn clear(&self) {
+        let zero = |row: &[(AtomicU64, AtomicU64); 3]| {
+            for (row_id, seq) in row {
+                row_id.store(0, SeqCst);
+                seq.store(0, SeqCst);
+            }
+        };
+        match self {
+            Self::One(row) => zero(row),
+            Self::Wide(rows) => rows.iter().for_each(zero),
         }
     }
 }
@@ -923,7 +961,7 @@ pub(crate) struct LoadLimits {
     family: Arc<(Box<str>, Box<str>)>,
     generation: u64,
     slots: Arc<booked::Slots>,
-    senders: Weak<ArcSwap<Senders>>,
+    admitted: Weak<Admitted>,
     /// Process-unique identifier for the limits a ticket booked on.
     number: u64,
     counts: Arc<Counts>,
@@ -945,7 +983,7 @@ impl LoadLimits {
         hold: Hold,
         (counts, owes, first): (&Arc<Counts>, &Arc<(AtomicBool, AtomicI32)>, &FirstPass),
         of: (&str, &Weak<Self>),
-        (generation, slots, senders): (u64, &Arc<booked::Slots>, Weak<ArcSwap<Senders>>),
+        (generation, slots, admitted): (u64, &Arc<booked::Slots>, Weak<Admitted>),
     ) -> Self {
         let every = hold.entries.every_level();
         let banded = if hold.entries.banded() { BANDED } else { 0 };
@@ -1008,7 +1046,7 @@ impl LoadLimits {
             family: Arc::new((name.into(), of.0.into())),
             generation,
             slots: Arc::clone(slots),
-            senders,
+            admitted,
             number: MADE.fetch_add(1, Relaxed) + 1,
             counts: Arc::clone(counts),
             hears_no_report: AtomicBool::new(false),
@@ -1380,6 +1418,7 @@ struct BookedSlot {
     convert_exited: Tally,
     /// Picks add one until the primary guard takes over, the request sends or it ends.
     unsent_in_flight: AtomicI64,
+    has_live_reader: AtomicBool,
     tx_active: AtomicU32,
     tx_epoch: AtomicU64,
     generation: AtomicU64,
@@ -1429,9 +1468,9 @@ struct WorkerLoad {
 
 impl WorkerLoad {
     fn drain_sent(&self, generation: u64, restate_epoch: u64) {
-        let _owner = self.slot.owner.lock();
+        let owner = self.slot.owner.lock();
         if self.slot.generation.load(SeqCst) == generation {
-            let drained = self.slot.sent.take();
+            let drained = self.slot.sent.take_locked(&owner);
             if self.slot.overlapped.requests.load(SeqCst) != 0 {
                 self.slot.dup_epoch.fetch_add(1, SeqCst);
                 self.slot.on.less(drained);
@@ -1616,6 +1655,16 @@ impl WorkerLoad {
 
     #[inline(always)]
     pub(super) fn add_unsent(&self, by: i64) {
+        if self.has_live_reader.load(Relaxed) {
+            self.add_unsent_tx(by);
+        } else {
+            self.unsent_in_flight.fetch_add(by, SeqCst);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_unsent_tx(&self, by: i64) {
         let _tx = self.begin_in_flight_tx();
         self.unsent_in_flight.fetch_add(by, SeqCst);
     }
@@ -3226,9 +3275,11 @@ pub(crate) struct Admitted {
     limited_of_binding: Vec<Option<usize>>,
     trues: bool,
     valid_through: AtomicU64,
-    senders: Arc<ArcSwap<Senders>>,
+    senders: ArcSwap<Senders>,
     kept: Mutex<Kept>,
     generation: u64,
+    superseded: AtomicBool,
+    self_weak: OnceLock<Weak<Self>>,
     active: OnceLock<Arc<booked::ActiveBookings>>,
     /// By request key until lease end, keep the booked part and the amount charged.
     bookings: booked::LazyBookings,
@@ -3274,9 +3325,11 @@ impl Admitted {
             limited_of_binding: vec![None; bindings],
             trues: false,
             valid_through: AtomicU64::new(u64::MAX),
-            senders: Arc::default(),
+            senders: ArcSwap::default(),
             kept: Mutex::default(),
             generation: 0,
+            superseded: AtomicBool::new(false),
+            self_weak: OnceLock::new(),
             active: OnceLock::new(),
             bookings: booked::LazyBookings::default(),
             columns: Box::default(),
@@ -3656,7 +3709,7 @@ impl Admitted {
                 (
                     self.generation,
                     &self.active.get_or_init(Arc::default).slots,
-                    Arc::downgrade(&self.senders),
+                    self.self_weak.get().cloned().unwrap_or_default(),
                 ),
             )
         };
@@ -4480,12 +4533,15 @@ impl Admitted {
             .map_or(0, |active| active.slots.restate_epoch())
     }
 
+    pub(super) fn mark_superseded(&self) {
+        if !self.superseded.swap(true, SeqCst) {
+            self.owes.1.fetch_add(1, SeqCst);
+        }
+    }
+
     #[inline(always)]
     pub(super) fn is_superseded(&self) -> bool {
-        self.active.get().is_some_and(|active| {
-            let current = active.current_generation();
-            current != 0 && current != self.generation
-        })
+        self.superseded.load(Acquire)
     }
 
     /// Write dispatch credit first so a concurrent join cannot miss the send on both sides; keep
@@ -4533,9 +4589,11 @@ impl Admitted {
         let seen = self
             .active
             .get()
-            .and_then(|active| active.current_senders())
+            .and_then(|active| active.current_admitted())
             .filter(|(generation, _)| *generation != self.generation)
-            .and_then(|(_, current)| Self::sent_in(&current, rank, sent, None, None, window));
+            .and_then(|(_, current)| {
+                Self::sent_in(&current.senders, rank, sent, None, None, window)
+            });
         let _ = Self::sent_in(&self.senders, rank, sent, None, seen.as_deref(), window);
     }
 
@@ -4554,14 +4612,14 @@ impl Admitted {
             .active
             .get()
             .filter(|_| self.is_superseded())
-            .and_then(|active| active.current_senders())
+            .and_then(|active| active.current_admitted())
         {
             if generation != self.generation {
-                let seen = Self::sent_in(&current, rank, sent, Some(booked), None, window);
+                let seen = Self::sent_in(&current.senders, rank, sent, Some(booked), None, window);
                 if booked.load_limits.generation != generation {
-                    if let Some(owner_senders) = booked.load_limits.senders.upgrade() {
+                    if let Some(owner_doc) = booked.load_limits.admitted.upgrade() {
                         let _ = Self::sent_in(
-                            &owner_senders,
+                            &owner_doc.senders,
                             rank,
                             sent,
                             Some(booked),
@@ -4575,8 +4633,8 @@ impl Admitted {
         }
         if booked.load_limits.generation == self.generation {
             let _ = Self::sent_in(&self.senders, rank, sent, Some(booked), None, window);
-        } else if let Some(senders) = booked.load_limits.senders.upgrade() {
-            let _ = Self::sent_in(&senders, rank, sent, Some(booked), None, window);
+        } else if let Some(owner_doc) = booked.load_limits.admitted.upgrade() {
+            let _ = Self::sent_in(&owner_doc.senders, rank, sent, Some(booked), None, window);
         }
     }
 
@@ -4626,7 +4684,7 @@ impl Admitted {
             side,
             since_decision_micros,
             present,
-            &mut |_, _| {},
+            &mut |_, _, _| {},
         );
     }
 
@@ -4637,7 +4695,7 @@ impl Admitted {
         side: crate::tracking::Side,
         since_decision_micros: u32,
         present: &impl Fn() -> bool,
-        on_write: &mut dyn FnMut(u64, u64),
+        on_write: &mut impl FnMut(u64, u64, u64),
     ) {
         let pool = usize::from(side == crate::tracking::Side::Decode);
         let since = since_decision_micros;
@@ -4681,7 +4739,7 @@ impl Admitted {
 
     #[inline(always)]
     pub(crate) fn ended_on(&self, rank: (WorkerId, u16)) {
-        if self.owes.1.load(SeqCst) != 0 || self.is_superseded() {
+        if self.owes.1.load(SeqCst) != 0 {
             self.rejudge_ended(rank);
         }
     }
@@ -4690,14 +4748,14 @@ impl Admitted {
     #[inline(never)]
     fn rejudge_ended(&self, rank: (WorkerId, u16)) {
         let mut seen = None;
-        if let Some((generation, senders, owes)) = self
+        if let Some((generation, current)) = self
             .active
             .get()
             .filter(|_| self.is_superseded())
-            .and_then(|active| active.current_document())
+            .and_then(|active| active.current_admitted())
         {
-            if generation != self.generation && owes.1.load(SeqCst) != 0 {
-                seen = Self::rejudge_ended_in(&senders, rank, None);
+            if generation != self.generation && current.owes.1.load(SeqCst) != 0 {
+                seen = Self::rejudge_ended_in(&current.senders, rank, None);
             }
         }
         if self.owes.1.load(SeqCst) != 0 {
@@ -5045,8 +5103,12 @@ fn member_among<'s>(
     pool: usize,
     picked: (WorkerId, u16),
 ) -> Option<&'s Arc<Since>> {
-    senders
-        .get(&picked)?
+    let members = senders.get(&picked)?;
+    let first = members.first()?;
+    if first.stands_in(load_limits, pool) {
+        return Some(first);
+    }
+    members[1..]
         .iter()
         .find(|member| member.stands_in(load_limits, pool))
 }
@@ -5092,7 +5154,9 @@ impl Engine {
                 }
             }
         }
-        self.admitted = Some(Arc::new(admitted));
+        let admitted = Arc::new(admitted);
+        let _ = admitted.self_weak.set(Arc::downgrade(&admitted));
+        self.admitted = Some(admitted);
         self.count_sends();
     }
 
