@@ -335,7 +335,7 @@ fn the_old_leaders_snapshot_does_not_replace_the_document_a_take_applied() {
             .apply(document.as_bytes().to_vec(), Format::Yaml)
             .expect("a document that runs");
     }
-    let told = leader.standing_sent().expect("a held document");
+    let told = leader.standing_sent();
     let follower = Follower::new(Arc::clone(&store), log, objects).through(Arc::clone(&door));
     let late = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&late);
@@ -747,4 +747,147 @@ async fn stepping_down_after_lease_was_stolen_drops_held_tickets_immediately() {
 
     running.stop();
     running.ended().await;
+}
+
+#[test]
+fn a_restore_concurrent_with_a_take_lands_rows_and_generation_together_or_neither() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{service::replication::Event, store::Journal};
+
+    let leader = Generations::new(Arc::new(MemoryStore::new()), stock());
+    for document in [LEAST_LOAD, RANDOM] {
+        leader
+            .apply(document.as_bytes().to_vec(), Format::Yaml)
+            .expect("a document that runs");
+    }
+    let told = leader.sent(2);
+    let make_cut = || {
+        let src = Arc::new(MemoryStore::new());
+        let src_objects = WorkerObjects::new(Arc::clone(&src)).holder();
+        src.set_term(1);
+        slot_tests::ready(&src, &src_objects, "w1", "m", Role::Single, WireModes::HTTP);
+        StoreCheckpoint {
+            at: Position { seq: 3, term: 1 },
+            epoch: 1,
+            rows: src_objects.checkpoint(&src).rows,
+        }
+    };
+
+    {
+        type Hook = Box<dyn FnOnce() + Send>;
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let seen_at_take = Arc::new(Mutex::new(None));
+        let hook_slot: Arc<Mutex<Option<Hook>>> = Arc::new(Mutex::new(None));
+        let hook_call = Arc::clone(&hook_slot);
+        let log = Arc::new(Log::new(64).on_watched(move || {
+            let hook = hook_call.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }));
+        let journal: Arc<dyn Journal> = Arc::<Log>::clone(&log);
+        let store = Arc::new(MemoryStore::journaled(journal).with_decision_slots(1));
+        let at = Position { seq: 1, term: 1 };
+        {
+            let _place = log.adopt(at).expect("join term 1");
+            store.follow_term(at);
+        }
+        let (_lease, mut elector) = candidate_after_release(1, unhurried());
+        let objects = WorkerObjects::new(Arc::clone(&store)).holder();
+        let door = deferring(&store, &elector);
+        let follower =
+            Follower::new(Arc::clone(&store), Arc::clone(&log), objects).through(Arc::clone(&door));
+        let store_hook = Arc::clone(&store);
+        let log_hook = Arc::clone(&log);
+        let seen_hook = Arc::clone(&seen_at_take);
+        let fired_hook = Arc::clone(&fired);
+        *hook_slot.lock() = Some(Box::new(move || {
+            fired_hook.store(true, Ordering::SeqCst);
+            assert!(super::super::taken(&store_hook, 2, true));
+            let rows = store_hook.members().len();
+            let gen_now = store_hook.snapshot().spec().generation();
+            let mut entries = Vec::new();
+            log_hook
+                .read(Position { seq: 3, term: 1 }, 8, &mut entries)
+                .expect("read term 2 entries");
+            let events: Vec<_> = entries.into_iter().map(|entry| entry.event).collect();
+            *seen_hook.lock() = Some((rows, gen_now, events));
+        }));
+
+        let restored = follower.restore(make_cut(), Some(&told), Default::default());
+        assert_eq!(restored, Ok(true));
+        elector.tick(Instant::now()).expect("stamp fence");
+        door.at_take();
+        assert!(fired.load(Ordering::SeqCst), "take ran during restore");
+        let (rows, gen_at_take, events) = seen_at_take
+            .lock()
+            .take()
+            .expect("take observed post-turn store state");
+        assert_eq!(
+            (rows, gen_at_take),
+            (1, 2),
+            "rows and generation must land together before set_term can observe the store"
+        );
+        assert_eq!(
+            events,
+            vec![Event::Term, Event::Generation { generation: 2 }],
+            "set_term journals the snapshot's generation under term 2 immediately"
+        );
+        let standing = door.document(0).expect("held document");
+        assert_eq!(
+            (standing.generation, standing.document.as_slice()),
+            (2, RANDOM.as_bytes()),
+            "deferred document dropped because restored generation stood"
+        );
+    }
+
+    {
+        let (store, log, _lease, mut elector) = standby_following(1);
+        let objects = WorkerObjects::new(Arc::clone(&store)).holder();
+        let door = deferring(&store, &elector);
+        let follower = Follower::new(Arc::clone(&store), Arc::clone(&log), Arc::clone(&objects))
+            .through(Arc::clone(&door));
+        let cut = make_cut();
+        let restored = thread::scope(|scope| {
+            let mut take_handle = None;
+            let restore_handle = objects.turn(|| {
+                let handle = scope.spawn(|| follower.restore(cut, Some(&told), Default::default()));
+                until("restore holds applying lock", || {
+                    door.applying_lock().try_lock().is_none()
+                });
+                let tick = elector
+                    .tick_taking(Instant::now(), |term, synced| {
+                        super::super::taken(&store, term, synced)
+                    })
+                    .expect("take succeeds");
+                assert_eq!(tick, TickOutcome::Acquired { term: 2 });
+                let taking = Arc::clone(&door);
+                take_handle = Some(scope.spawn(move || taking.at_take()));
+                handle
+            });
+            let result = restore_handle.join().expect("restore finishes");
+            take_handle
+                .expect("at_take spawned")
+                .join()
+                .expect("at_take finishes");
+            result
+        });
+        assert_eq!(restored, Ok(false));
+        assert!(store.members().is_empty(), "old leader rows must not land");
+        let standing = door.document(0).expect("deferred document applied");
+        assert_eq!(
+            (standing.generation, standing.document.as_slice()),
+            (1, LEAST_LOAD.as_bytes())
+        );
+        let mut entries = Vec::new();
+        log.read(Position { seq: 1, term: 1 }, 8, &mut entries)
+            .expect("read term 2 entries");
+        let events: Vec<_> = entries.into_iter().map(|entry| entry.event).collect();
+        assert_eq!(
+            events,
+            vec![Event::Term, Event::Generation { generation: 1 }]
+        );
+    }
 }

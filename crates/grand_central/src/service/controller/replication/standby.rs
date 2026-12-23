@@ -25,7 +25,7 @@ use tracing::{info, warn};
 
 use super::{
     super::{
-        policy::generations::Generations,
+        policy::generations::{Following, Generations},
         principal::ENTRY,
         service::Shared,
         workers::worker_wire::{self, Refused},
@@ -178,8 +178,8 @@ impl Follower {
         incoming: Incoming,
     ) -> Result<bool, Refused> {
         let mut spending = self.spending.lock();
-        let following = match (told, &self.generations) {
-            (Some(told), Some(generations)) => Some(generations.following(told)?),
+        let mut following = match (told, &self.generations) {
+            (Some(told), Some(generations)) => Some(generations.following_snapshot(told)?),
             _ => None,
         };
         let at = cut.at;
@@ -187,27 +187,33 @@ impl Follower {
             path: "batch.snapshot.rate_limits",
             why: "a copy without the policy it counts",
         };
+        let has_document = told.is_some_and(|event| event.document.is_some());
         let prepared = {
             let world = self.store.snapshot();
             let standing = world.spec();
             let spec = following
                 .as_ref()
                 .map_or(standing, |next| next.spec(standing));
-            let owed = spending.is_some() && (told.is_some() || !incoming.is_empty());
+            let owed = spending.is_some() && (has_document || !incoming.is_empty());
             incoming.prepare(spec, &world, owed)?
         };
-        if prepared.is_some()
-            && told.is_some_and(|event| following.is_none() || event.document.is_none())
-        {
+        if prepared.is_some() && told.is_some() && following.is_none() {
             return Err(without_policy);
         }
-        if !self.objects.restore_from(&self.store, cut) {
+        let mut entered = Ok(());
+        let restored = self.objects.restore_from_with(&self.store, cut, || {
+            if let Some(following) = &mut following {
+                entered = following.commit_restored(at.term);
+            } else if let Some(generations) = &self.generations {
+                generations.restored_without_generation(at.term);
+            }
+        });
+        if !restored {
             return Ok(false);
         }
-        match (following, &self.generations) {
-            (Some(following), _) => following.land(None)?,
-            (None, Some(generations)) => generations.restored_without_generation(at.term),
-            (None, None) => {}
+        entered?;
+        if following.is_some_and(Following::finish_restored) {
+            self.objects.warm_rings();
         }
         let Some(progress) = spending.as_mut() else {
             return Ok(true);

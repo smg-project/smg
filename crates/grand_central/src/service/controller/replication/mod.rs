@@ -366,10 +366,7 @@ impl Replication {
                 // The number is read before the document, as an apply holds the door's lock
                 // across the store's entry and the swap.
                 let number = self.store.snapshot().spec().generation();
-                let document = self
-                    .documents
-                    .as_ref()
-                    .and_then(|door| door.standing_sent());
+                let document = self.documents.as_deref().map(Generations::standing_sent);
                 let Some(pages) = Pages::new(document, published.as_ref().cloned(), number) else {
                     return Err(failed.unwrap_or_else(|| {
                         Status::unavailable("no sample counts the policy the cut runs")
@@ -1150,7 +1147,7 @@ impl Feed {
             .as_mut()
             .filter(|part| part.part == 0 && !self.rate_limit_copies);
         if let (Some(part), Some(documents)) = (first, &self.source.documents) {
-            part.generation = documents.standing_sent().map(Box::new);
+            part.generation = Some(Box::new(documents.standing_sent()));
         }
         if let Some(part) = batch.snapshot.as_ref().filter(|part| part.part == 0) {
             self.restoring_spec = part

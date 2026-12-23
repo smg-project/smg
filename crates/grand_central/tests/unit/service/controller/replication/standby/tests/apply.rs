@@ -608,7 +608,7 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
     let told = leading.standing_sent();
     let mut parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 2, "two parts of rows");
-    parts[0].snapshot.as_mut().expect("a part").generation = told.clone().map(Box::new);
+    parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(told.clone()));
     let stage = || {
         let mut staging = Staged::default();
         let mut whole = None;
@@ -618,8 +618,8 @@ fn a_snapshot_restores_its_leaders_standing_generation_or_nothing() {
         whole.expect("the last part")
     };
     let (cut, stated, _) = stage();
-    assert_eq!(stated, told);
-    let mut unread = told.clone().expect("a held document");
+    assert_eq!(stated, Some(told.clone()));
+    let mut unread = told;
     unread.document.as_mut().expect("a document").format = "toml".to_owned();
     let before = follower.place();
     let refused = follower.restore(cut, Some(&unread), Default::default());
@@ -652,7 +652,7 @@ fn a_snapshot_of_one_part_hands_on_the_generation_its_part_states() {
     leading
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leading.standing_sent().expect("a held document");
+    let told = leading.standing_sent();
     let mut parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 1, "one part of rows");
     parts[0].snapshot.as_mut().expect("a part").generation = Some(Box::new(told.clone()));
@@ -718,7 +718,7 @@ fn a_generation_stated_again_past_the_first_part_is_refused_by_its_path() {
     leading
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leading.standing_sent().expect("a held document");
+    let told = leading.standing_sent();
     let mut later = told.clone();
     later.status.as_mut().expect("a status").generation += 1;
     later.document.as_mut().expect("a document").generation += 1;
@@ -743,7 +743,7 @@ fn a_generation_first_stated_past_the_first_part_is_refused_by_its_path() {
     leading
         .apply(LEAST_LOAD.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leading.standing_sent().expect("a held document");
+    let told = leading.standing_sent();
     let parts = snapshot(&leader, at);
     assert_eq!(parts.len(), 2, "two parts of rows");
     let second = stating(&parts[1], &told);
@@ -810,7 +810,7 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     let told = leading.standing_sent();
     let cut = staged(&snapshot(&leader, at), at);
     assert_eq!(
-        follower.restore(cut, told.as_ref(), Default::default()),
+        follower.restore(cut, Some(&told), Default::default()),
         Ok(true)
     );
     assert_eq!(object(a).metadata().overload, none);
@@ -818,4 +818,104 @@ fn a_restore_leaves_every_row_under_its_generations_overload_switch() {
     assert_eq!(objects.registry().get_id_by_url(a), id, "the same id");
     let running = (object(a).status(), object(a).load());
     assert_eq!(running, (ObjectStatus::Ready, 1), "its running state");
+}
+
+#[test]
+fn a_cold_start_standby_accepts_generation_zero_and_advances_on_a_later_push() {
+    use crate::service::controller::{
+        policy::generations::{tests::LEAST_LOAD, Format},
+        wire::spec_document,
+    };
+
+    let (leader, _, standby) = pair();
+    let (leading, following) = (door(&leader), door(&standby));
+    let follower = through(&standby, &following);
+    let at = Instant::now();
+    first(&leader.0);
+    let mut parts = snapshot(&leader, at);
+    parts[0].snapshot.as_mut().expect("a part").generation =
+        Some(Box::new(worker_wire::generation_told(0)));
+    let (cut, stated, spending) = Staged::default()
+        .take(&parts[0], at)
+        .expect("part zero")
+        .expect("last part");
+    assert_eq!(stated, Some(worker_wire::generation_told(0)));
+    assert_eq!(follower.restore(cut, stated.as_ref(), spending), Ok(true));
+    assert_eq!(follower.place(), leader.1.head());
+    assert_eq!(following.generation(), 0);
+    assert!(!following.file_differs(true));
+
+    let after = leader.1.head();
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    for entry in entries(&leader.1, after) {
+        let batch = sent(&leading, &entry);
+        assert_eq!(follower.apply(&batch, at), Ok(()));
+    }
+    assert_eq!(following.generation(), 1);
+    assert_eq!(
+        spec_document(following.document(0).expect("held")),
+        spec_document(leading.document(0).expect("held"))
+    );
+}
+
+#[test]
+fn a_standby_refuses_a_snapshot_without_a_document_when_generations_differ() {
+    use crate::service::controller::{
+        policy::generations::{
+            tests::{LEAST_LOAD, RANDOM},
+            Format,
+        },
+        wire::spec_document,
+    };
+
+    let (leader, _, standby) = pair();
+    let (leading, following) = (door(&leader), door(&standby));
+    let follower = through(&standby, &following);
+    let at = Instant::now();
+    following
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("standby holds generation 1");
+    first(&leader.0);
+    let before = (follower.place(), held_by(&follower));
+
+    for (stated, expected_path, expected_why) in [
+        (
+            worker_wire::generation_told(0),
+            "generation.status.generation",
+            "a generation that is not above the one this replica runs",
+        ),
+        (
+            worker_wire::generation_told(2),
+            "generation.document",
+            "a generation above the one this replica runs without a document",
+        ),
+    ] {
+        let cut = staged(&snapshot(&leader, at), at);
+        let refused = follower
+            .restore(cut, Some(&stated), Default::default())
+            .expect_err("generation mismatch without document");
+        assert_eq!((refused.path, refused.why), (expected_path, expected_why));
+        assert_eq!((follower.place(), held_by(&follower)), before);
+        assert_eq!(following.generation(), 1);
+    }
+
+    leading
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("leader gen 1");
+    leading
+        .apply(LEAST_LOAD.into(), Format::Yaml)
+        .expect("leader gen 2");
+    let cut = staged(&snapshot(&leader, at), at);
+    let told = leading.sent(2);
+    assert_eq!(
+        follower.restore(cut, Some(&told), Default::default()),
+        Ok(true)
+    );
+    assert_eq!(following.generation(), 2);
+    assert_eq!(
+        spec_document(following.document(0).expect("held")),
+        spec_document(leading.document(0).expect("held"))
+    );
 }

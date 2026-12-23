@@ -135,9 +135,24 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_from(&self, store: &MemoryStore, cut: StoreCheckpoint) -> bool {
+        self.restore_from_with(store, cut, || {})
+    }
+
+    pub(crate) fn restore_from_with(
+        &self,
+        store: &MemoryStore,
+        cut: StoreCheckpoint,
+        after: impl FnOnce(),
+    ) -> bool {
         let _turn = self.turn.lock();
-        self.laid_whole(store, cut, MemoryStore::restore_handed, OldLife::Ends)
+        self.laid_whole(
+            store,
+            cut,
+            |store, cut, dropped| store.restore_handed(cut, dropped, after),
+            OldLife::Ends,
+        )
     }
 
     #[cfg_attr(

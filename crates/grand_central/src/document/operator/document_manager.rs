@@ -669,6 +669,7 @@ impl DocumentManager {
         FollowerTurn {
             door: self,
             applying: self.applying.lock(),
+            restored: None,
         }
     }
 
@@ -1319,6 +1320,7 @@ impl DocumentManager {
 pub(crate) struct FollowerTurn<'a> {
     door: &'a DocumentManager,
     applying: MutexGuard<'a, Option<SpecStore>>,
+    restored: Option<bool>,
 }
 
 #[cfg(feature = "controller")]
@@ -1343,6 +1345,41 @@ impl FollowerTurn<'_> {
             .map(|()| true)
         };
         self.door.enter(next, kept, publish, on_standing).map(drop)
+    }
+
+    pub(crate) fn commit_restored(
+        &mut self,
+        next: AppliedSpec,
+        kept: Held,
+        on_standing: impl FnOnce(u64, Digest),
+    ) -> Result<(), StaleGeneration> {
+        let (generation, digest, format) = (kept.generation, kept.digest, kept.format);
+        let (bytes, previous, needs_ring) = (
+            kept.document.len(),
+            self.door.standing().1,
+            next.needs().ring,
+        );
+        let mut held = self.door.held.lock();
+        self.door.store.apply_restored(next)?;
+        *held = Some(kept);
+        on_standing(generation, digest);
+        drop(held);
+        if let Some(previous) = previous {
+            self.door.record_digest(previous);
+        }
+        self.door.record_digest(digest);
+        self.door.applied.fetch_add(1, Ordering::Relaxed);
+        info!(generation, %digest, format = format.as_str(), bytes, "policy spec applied");
+        self.restored = Some(needs_ring);
+        Ok(())
+    }
+
+    pub(crate) fn finish_restored(self) -> Option<bool> {
+        let needs_ring = self.restored?;
+        if let Some(entered) = &self.door.entered {
+            entered(&self.door.store);
+        }
+        Some(needs_ring)
     }
 
     pub(crate) fn place(self, at: Position, number: u64) {

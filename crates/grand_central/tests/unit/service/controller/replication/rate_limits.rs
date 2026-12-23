@@ -536,7 +536,7 @@ fn the_snapshot_and_the_next_policy_each_carry_their_own_spending() {
     assert!(latest.last && latest.rate_limits.is_none());
     assert_eq!(
         latest.generation.as_deref(),
-        documents.standing_sent().as_ref()
+        Some(&documents.standing_sent())
     );
     let first = batch(feed.part(parts, leader.at));
     assert!(staged.take(&first, leader.at).expect("part zero").is_none());
@@ -1060,7 +1060,11 @@ fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
         .expect("a cut with no copy pages");
     let first = batch(feed.part(parts, leader.at));
     let part = first.snapshot.as_ref().expect("part zero");
-    assert!(part.last && part.rate_limits.is_none() && part.generation.is_none());
+    assert!(part.last && part.rate_limits.is_none());
+    assert_eq!(
+        part.generation.as_deref(),
+        Some(&worker_wire::generation_told(1))
+    );
 
     let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
     let own = policies(&store);
@@ -1074,9 +1078,9 @@ fn a_standby_with_its_own_limits_restores_from_a_leader_that_runs_none() {
         .expect("one part")
         .expect("the whole snapshot");
     assert_eq!(stored.at, cut.at);
-    assert!(policy.is_none());
+    assert_eq!(policy, Some(worker_wire::generation_told(1)));
     assert!(follower
-        .restore(stored, None, spending)
+        .restore(stored, policy.as_ref(), spending)
         .expect("no copy is owed"));
     let (writer, lag) = Lag::new(3 * BEAT);
     writer.follow();
@@ -1125,7 +1129,7 @@ async fn copies_of_the_same_document_require_the_same_effective_budget() {
         let leader = Leader::leading();
         apply(&leader.store, leader_half);
         let documents = policies(&leader.store);
-        assert!(documents.standing_sent().is_none());
+        assert_eq!(documents.standing_sent(), worker_wire::generation_told(1));
         let source = leader.replication().telling(documents);
         let budget = if leader_half { 60 } else { 120 };
         for _ in 0..budget {
@@ -1172,7 +1176,11 @@ fn copies_sent_without_a_document_restore_only_a_standby_that_runs_their_policy(
     assert!(batch(feed.look(leader.at)).resync_required);
     let parts: Vec<_> = (0..3).map(|_| batch(feed.look(leader.at))).collect();
     let first = parts[0].snapshot.as_ref().expect("part zero");
-    assert!(first.generation.is_none() && !first.last);
+    assert!(!first.last);
+    assert_eq!(
+        first.generation.as_deref(),
+        Some(&worker_wire::generation_told(1))
+    );
     let other = POLICY.replace("tokens_per_minute: 10", "tokens_per_minute: 9");
     for (policy, runs) in [(POLICY.to_owned(), true), (other, false)] {
         let (store, log, _) = journaled_from(&LeasePlace::File("shared".into()), 0);
@@ -1188,8 +1196,8 @@ fn copies_sent_without_a_document_restore_only_a_standby_that_runs_their_policy(
             .take(&parts[2], leader.at)
             .expect("a copy")
             .expect("the whole snapshot");
-        assert!(told.is_none());
-        let restored = follower.restore(cut, None, spending);
+        assert_eq!(told, Some(worker_wire::generation_told(1)));
+        let restored = follower.restore(cut, told.as_ref(), spending);
         if runs {
             assert_eq!(restored, Ok(true));
             assert!(!passes(&store, 7, 0, leader.at), "the leader's spending");
@@ -1215,7 +1223,7 @@ fn an_empty_set_of_an_older_policy_waits_for_the_next_sample() {
         .apply(POLICY.into(), Format::Yaml)
         .expect("the first limits");
     let pages = Pages::new(
-        documents.standing_sent(),
+        Some(documents.standing_sent()),
         Some(empty),
         documents.generation(),
     );
@@ -1226,7 +1234,11 @@ fn an_empty_set_of_an_older_policy_waits_for_the_next_sample() {
     let set = source
         .sample(leader.term, leader.at, false, || leader.at)
         .expect("the new set");
-    let pages = Pages::new(documents.standing_sent(), Some(set), documents.generation());
+    let pages = Pages::new(
+        Some(documents.standing_sent()),
+        Some(set),
+        documents.generation(),
+    );
     assert!(pages.is_some(), "the next sample counts the document");
 }
 

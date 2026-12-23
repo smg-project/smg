@@ -763,9 +763,7 @@ fn spec_reloads_and_standby_follow_prefill_rotated_list_cells_with_parity() {
             WireModes::GRPC,
         );
     }
-    let event = door
-        .standing_sent()
-        .expect("leader has standing generation");
+    let event = door.standing_sent();
     standby
         .following(&event)
         .expect("standby accepts generation")

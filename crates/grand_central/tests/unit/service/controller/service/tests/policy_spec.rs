@@ -338,7 +338,6 @@ async fn an_audit_on_a_leader_built_with_no_source_answers_read_only() {
 
     let (_elector, _standing, leader) = sourced(true);
     let told = leader.shared.generations.standing_sent();
-    let told = told.expect("the file's document stands");
     let (_elector, _standing, control) = electing(true);
     let generations = &control.shared.generations;
     let followed = generations.following(&told);

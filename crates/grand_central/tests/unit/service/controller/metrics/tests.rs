@@ -762,7 +762,7 @@ fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
     leader
         .apply(RANDOM.into(), Format::Yaml)
         .expect("a valid document");
-    let told = leader.standing_sent().expect("a held document");
+    let told = leader.standing_sent();
     standby
         .following(&told)
         .expect("above its own")
@@ -800,7 +800,7 @@ fn a_standby_at_the_last_number_tells_a_file_that_differs() {
     leader
         .apply(with_line(RANDOM, u64::MAX), Format::Yaml)
         .expect("a valid document");
-    let told = leader.standing_sent().expect("a held document");
+    let told = leader.standing_sent();
     standby
         .following(&told)
         .expect("above its own")

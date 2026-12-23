@@ -231,7 +231,7 @@ fn roll_back(generations: &Generations, wanted: u64) -> Result<(u64, Digest), Sp
 }
 
 fn sent(leader: &Generations) -> proto::GenerationEvent {
-    leader.standing_sent().expect("a held document")
+    leader.standing_sent()
 }
 
 fn followed(standby: &Generations, told: &proto::GenerationEvent) -> Result<(), Unfollowed> {

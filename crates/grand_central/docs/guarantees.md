@@ -1178,9 +1178,11 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
 
-- A restore from a snapshot with no generation keeps the replica's own, which may not be its leader's.
-  It compares nothing until a leader's document lands, the leader confirms its bytes, or its own take starts a term above the snapshot's.
-  Following a newer leader's place ends nothing.
+- A leader's snapshot always states its standing generation number, even at generation 0 or with no document held.
+  A standby whose generation differs from a document-less snapshot refuses it, drops sync and asks again.
+
+- A snapshot from an older leader with no generation, or a document-less one at the standby's nonzero generation, keeps the replica's own.
+  It compares nothing until a document lands, its bytes are confirmed, or a take starts a higher term.
 
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.

@@ -9,7 +9,7 @@ fn follow_audit(bed: &Bed, file: &[u8], audited: &str) {
     applied.expect("a document that runs");
     let ran = leader.generations.audit_now(audited);
     ran.expect("the audit runs");
-    let told = leader.generations.standing_sent().expect("it stands");
+    let told = leader.generations.standing_sent();
     let following = bed.generations.following(&told);
     following
         .and_then(|following| following.land(None))

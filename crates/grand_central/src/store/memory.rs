@@ -178,15 +178,26 @@ impl MemoryStore {
     /// `false`, with nothing changed, where the journal refuses the position
     /// ([`Journal::restart`]).
     pub fn restore_from(&self, cut: StoreCheckpoint) -> bool {
-        self.restored(cut, Vec::new(), Door::Bare)
+        self.restored(cut, Vec::new(), Door::Bare, || {})
     }
 
     #[cfg(feature = "worker-host")]
-    pub(crate) fn restore_handed(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>) -> bool {
-        self.restored(cut, dropped, Door::Handed)
+    pub(crate) fn restore_handed(
+        &self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        after: impl FnOnce(),
+    ) -> bool {
+        self.restored(cut, dropped, Door::Handed, after)
     }
 
-    fn restored(&self, cut: StoreCheckpoint, dropped: Vec<WorkerRow>, door: Door) -> bool {
+    fn restored(
+        &self,
+        cut: StoreCheckpoint,
+        dropped: Vec<WorkerRow>,
+        door: Door,
+        after: impl FnOnce(),
+    ) -> bool {
         // Taken before the first lock, so dropped after the last: the journal
         // restarts inside the locks, and its listener is notified after them.
         let _released = self.releasing();
@@ -197,6 +208,7 @@ impl MemoryStore {
             return false;
         };
         self.rise(&mut turns, term);
+        after();
         self.empty(turns);
         self.forget_gone(&ended);
         #[cfg(feature = "controller")]
@@ -603,7 +615,7 @@ impl MemoryStore {
     /// A number not above the current one is refused with [`StaleGeneration`]; takes the workers
     /// lock, then the load lock.
     pub fn apply(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
-        self.apply_at(None, spec, || true).map(drop)
+        self.apply_at(None, spec, || true, true).map(drop)
     }
 
     /// `admit` is asked under both publication locks, after the last wait and before publication;
@@ -614,7 +626,12 @@ impl MemoryStore {
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
     ) -> Result<bool, StaleGeneration> {
-        self.apply_at(None, spec, admit)
+        self.apply_at(None, spec, admit, true)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn apply_restored(&self, spec: AppliedSpec) -> Result<(), StaleGeneration> {
+        self.apply_at(None, spec, || true, false).map(drop)
     }
 
     /// A leader's generation from the replication stream: [`MemoryStore::apply`] with `at`, the
@@ -624,7 +641,7 @@ impl MemoryStore {
         at: Position,
         spec: AppliedSpec,
     ) -> Result<(), StaleGeneration> {
-        self.apply_at(Some(at), spec, || true).map(drop)
+        self.apply_at(Some(at), spec, || true, true).map(drop)
     }
 
     /// Records a leader's generation event at `at` in the journal without applying it; the store's
@@ -647,12 +664,13 @@ impl MemoryStore {
         at: Option<Position>,
         spec: AppliedSpec,
         admit: impl FnOnce() -> bool,
+        notify: bool,
     ) -> Result<bool, StaleGeneration> {
         let generation = spec.generation();
         let before = {
             // Taken before the lock, so dropped after it: the journal
             // wakes its readers with the membership lock released.
-            let _released = self.releasing();
+            let _released = notify.then(|| self.releasing());
             let workers = self.workers.lock();
             let mut loads = self.loads.lock();
             // Asked after every lock this call waits for; the engine takes the generation only
