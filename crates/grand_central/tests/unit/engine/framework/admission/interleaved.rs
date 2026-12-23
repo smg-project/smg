@@ -617,7 +617,7 @@ fn a_members_counters_with_their_lock_take_192_bytes() {
 }
 
 #[test]
-fn a_load_panic_payload_drops_outside_the_judgment_lock_on_pick_and_release() {
+fn a_load_panic_payload_drops_outside_the_judgment_lock_on_pick_send_and_release() {
     struct RecoverOutsideLock {
         room: &'static Room,
         member: Arc<Since>,
@@ -637,12 +637,14 @@ fn a_load_panic_payload_drops_outside_the_judgment_lock_on_pick_and_release() {
     #[derive(Clone, Copy, Debug)]
     enum Case {
         Pick,
+        Send,
         ReleaseFirstLoad,
         ReleasePostClearProbe,
     }
 
     for case in [
         Case::Pick,
+        Case::Send,
         Case::ReleaseFirstLoad,
         Case::ReleasePostClearProbe,
     ] {
@@ -663,7 +665,7 @@ fn a_load_panic_payload_drops_outside_the_judgment_lock_on_pick_and_release() {
         }
         let panic_on_call = match case {
             Case::ReleasePostClearProbe => 2,
-            Case::Pick | Case::ReleaseFirstLoad => 1,
+            Case::Pick | Case::Send | Case::ReleaseFirstLoad => 1,
         };
         let armed = Arc::new(AtomicBool::new(true));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -691,6 +693,7 @@ fn a_load_panic_payload_drops_outside_the_judgment_lock_on_pick_and_release() {
         });
         match case {
             Case::Pick => assert!(room.pick(2, 0, Part::default())),
+            Case::Send => room.admitted.sent(room.ids[0], 0, Part::default()),
             Case::ReleaseFirstLoad | Case::ReleasePostClearProbe => {
                 room.admitted.unbook(Key::Seed(1), FIRST);
             }
@@ -717,6 +720,7 @@ fn a_load_panic_payload_drops_outside_the_judgment_lock_on_pick_and_release() {
                 room.admitted.unbook(Key::Seed(1), FIRST);
                 room.admitted.unbook(Key::Seed(2), FIRST);
             }
+            Case::Send => room.admitted.unbook(Key::Seed(1), FIRST),
             Case::ReleaseFirstLoad => {}
             Case::ReleasePostClearProbe => room.admitted.unbook(Key::Seed(2), FIRST),
         }
