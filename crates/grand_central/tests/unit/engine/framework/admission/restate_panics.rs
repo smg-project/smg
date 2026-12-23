@@ -3264,3 +3264,267 @@ async fn retain_retry_keeps_newer_same_stream_snapshot_on_reverse_order_joins() 
     });
     assert_eq!(uses, [(7.0, 2)]);
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn suspended_automatic_rebind_retains_newest_matching_snapshot_and_clears_on_replacement_or_retire(
+) {
+    let url_b = url_of(0);
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let wb = panicking_worker(0, None, Arc::clone(&mask_b));
+    let wa = ready_worker(&url_b, MODEL);
+    wa.set_status(WorkerStatus::NotReady);
+    let wc = ready_worker(&url_b, MODEL);
+
+    let clock = DecisionClock::new();
+    let t0 = Instant::now();
+    let snap_for = |queued: i32, at: Instant, src: &Arc<dyn Worker>| {
+        let mut load = one_rank_load_reqs_only(queued, 0.0, 0.0);
+        load.sampled_at = Some(at);
+        LoadSnapshot::from_loads_with_sources_for_test(vec![(url_b.clone(), load)], |u| {
+            (u == url_b).then(|| Arc::clone(src))
+        })
+    };
+    let s_busy = snap_for(10, t0, &wb);
+
+    let mut admitted = Admitted::new(2);
+    admitted.admit(
+        "a",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    admitted.admit(
+        "pair",
+        (i32::MIN, -1),
+        vec![queued_and_sent(5.0)],
+        COUNT_ONLY,
+        [0],
+    );
+    let limits_a = admitted.load_limits(0, MODEL).expect("a");
+    let limits_pair = admitted.load_limits(1, "model-b").expect("pair");
+
+    let id_b = worker_id(&*wb);
+    let list_b: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wb)]);
+    let token_b = Arc::new(());
+    let mut deferred = DeferredDrops::default();
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_b, Some(Arc::downgrade(&token_b)), &[id_b], None),
+        Some(&s_busy),
+        (&clock, t0),
+        &mut deferred,
+    );
+    assert_eq!(limits_a.pools[0].free[0].load(SeqCst), 0);
+
+    let list_a: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wa)]);
+    let token_a = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_a, Some(Arc::downgrade(&token_a)), &[id_b], None),
+        None,
+        (&clock, t0 + Duration::from_millis(10)),
+        &mut deferred,
+    );
+    drop((token_a, list_a));
+
+    let s_idle = snap_for(0, t0 + Duration::from_secs(1), &wb);
+    let s_idle_weak = Arc::downgrade(&s_idle);
+
+    let p1 = ready_worker("http://pair-rebind-p1:8000", "model-b");
+    let d1 = ready_worker("http://pair-rebind-d1:8000", "model-b");
+    let list_p1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p1)]);
+    let list_d1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d1)]);
+    let ids_p1 = [worker_id(&*p1)];
+    let ids_d1 = [worker_id(&*d1)];
+
+    mask_b.store(PANIC_URL, SeqCst);
+    let (_, faults) = admitted.staffed_into_pools(
+        &limits_pair,
+        &[
+            Some((0, (&list_p1, None, &ids_p1, None, 0))),
+            Some((1, (&list_d1, None, &ids_d1, None, 0))),
+        ],
+        Some(&s_idle),
+        (&clock, t0 + Duration::from_secs(1)),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(faults, 1);
+    drop(s_idle);
+
+    let p2 = ready_worker("http://pair-rebind-p2:8000", "model-b");
+    let d2 = ready_worker("http://pair-rebind-d2:8000", "model-b");
+    let list_p2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p2)]);
+    let list_d2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d2)]);
+    let ids_p2 = [worker_id(&*p2)];
+    let ids_d2 = [worker_id(&*d2)];
+    let (_, faults2) = admitted.staffed_into_pools(
+        &limits_pair,
+        &[
+            Some((0, (&list_p2, None, &ids_p2, None, 0))),
+            Some((1, (&list_d2, None, &ids_d2, None, 0))),
+        ],
+        Some(&s_busy),
+        (&clock, t0 + Duration::from_secs(1)),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(faults2, 1);
+    let retained_during_suspension = s_idle_weak.strong_count();
+
+    mask_b.store(0, SeqCst);
+    let (swept, sweep_faults) = admitted.swept(&clock, t0 + Duration::from_secs(2));
+    drop(swept);
+    assert_eq!(sweep_faults, 0);
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        1,
+        "recovery sweep must replay B's retained idle snapshot and count a free slot without another publication"
+    );
+    let mut uses = Vec::new();
+    admitted.uses(|u| {
+        if u.admission == "a" {
+            uses.push((u.used, u.workers));
+        }
+    });
+    assert_eq!(uses, [(0.0, 1)]);
+    assert_eq!(
+        retained_during_suspension, 1,
+        "newer idle snapshot for B must survive a second failing join carrying an older snapshot"
+    );
+    assert_eq!(
+        s_idle_weak.strong_count(),
+        0,
+        "recovery sweep must drop retained snapshot once consumed"
+    );
+
+    let list_c: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wc)]);
+    let token_c = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_c, Some(Arc::downgrade(&token_c)), &[id_b], None),
+        None,
+        (&clock, t0 + Duration::from_secs(3)),
+        &mut deferred,
+    );
+    let list_a2: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wa)]);
+    let token_a2 = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_a2, Some(Arc::downgrade(&token_a2)), &[id_b], None),
+        None,
+        (&clock, t0 + Duration::from_secs(3)),
+        &mut deferred,
+    );
+    drop((token_a2, list_a2));
+
+    let s_b2 = snap_for(0, t0 + Duration::from_secs(4), &wb);
+    let s_b2_weak = Arc::downgrade(&s_b2);
+    let p3 = ready_worker("http://pair-rebind-p3:8000", "model-b");
+    let list_p3: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p3)]);
+    let ids_p3 = [worker_id(&*p3)];
+    mask_b.store(PANIC_URL, SeqCst);
+    let (_, faults3) = admitted.staffed_into_pools(
+        &limits_pair,
+        &[Some((0, (&list_p3, None, &ids_p3, None, 0)))],
+        Some(&s_b2),
+        (&clock, t0 + Duration::from_secs(4)),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(faults3, 1);
+    drop(s_b2);
+    assert_eq!(s_b2_weak.strong_count(), 1);
+
+    drop((token_b, list_b));
+    mask_b.store(0, SeqCst);
+    let (swept_c, sweep_faults_c) = admitted.swept(&clock, t0 + Duration::from_secs(5));
+    drop(swept_c);
+    assert_eq!(sweep_faults_c, 0);
+    assert_eq!(
+        s_b2_weak.strong_count(),
+        0,
+        "replacing B with same-key C must drop B's retained snapshot"
+    );
+    assert_eq!(
+        limits_a.pools[0].free[0].load(SeqCst),
+        0,
+        "B's retained idle report must not count a free slot on replacement worker C"
+    );
+    let mut uses_c = Vec::new();
+    admitted.uses(|u| {
+        if u.admission == "a" {
+            uses_c.push((u.used, u.workers));
+        }
+    });
+    assert_eq!(
+        uses_c,
+        [(0.0, 0)],
+        "B's retained idle report must not leak onto replacement worker C"
+    );
+
+    let list_b_retire: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wb)]);
+    let token_b_retire = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (
+            &list_b_retire,
+            Some(Arc::downgrade(&token_b_retire)),
+            &[id_b],
+            None,
+        ),
+        None,
+        (&clock, t0 + Duration::from_secs(6)),
+        &mut deferred,
+    );
+    drop((token_c, list_c));
+    let list_a3: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&wa)]);
+    let token_a3 = Arc::new(());
+    admitted.staffed_into(
+        &limits_a,
+        0,
+        (&list_a3, Some(Arc::downgrade(&token_a3)), &[id_b], None),
+        None,
+        (&clock, t0 + Duration::from_secs(6)),
+        &mut deferred,
+    );
+    drop((token_a3, list_a3));
+
+    let s_b3 = snap_for(0, t0 + Duration::from_secs(7), &wb);
+    let s_b3_weak = Arc::downgrade(&s_b3);
+    let p4 = ready_worker("http://pair-rebind-p4:8000", "model-b");
+    let list_p4: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p4)]);
+    let ids_p4 = [worker_id(&*p4)];
+    mask_b.store(PANIC_URL, SeqCst);
+    let (_, faults4) = admitted.staffed_into_pools(
+        &limits_pair,
+        &[Some((0, (&list_p4, None, &ids_p4, None, 0)))],
+        Some(&s_b3),
+        (&clock, t0 + Duration::from_secs(7)),
+        &mut deferred,
+        (|_| true, |_| {}),
+    );
+    assert_eq!(faults4, 1);
+    drop(s_b3);
+    assert_eq!(s_b3_weak.strong_count(), 1);
+
+    drop((token_b_retire, list_b_retire));
+    mask_b.store(0, SeqCst);
+    let (swept_retire, sweep_faults_retire) = admitted.swept(&clock, t0 + Duration::from_secs(8));
+    drop(swept_retire);
+    assert_eq!(sweep_faults_retire, 0);
+    assert_eq!(
+        s_b3_weak.strong_count(),
+        0,
+        "retiring a suspended key must clear retry and drop its retained snapshot"
+    );
+    drop((
+        deferred, list_p1, list_d1, list_p2, list_d2, list_p3, list_p4,
+    ));
+}

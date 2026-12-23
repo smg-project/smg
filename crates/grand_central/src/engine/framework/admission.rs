@@ -2516,32 +2516,61 @@ fn listed_upgrade((workers, token, ..): &Listed) -> Option<Workers> {
 
 type RetryMap = FxHashMap<Key, Option<Arc<LoadSnapshot>>>;
 
-fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
-    let slot = retry.entry(key).or_insert(None);
+fn retain_snapshot(
+    slot: &mut Option<Arc<LoadSnapshot>>,
+    url: &str,
+    worker: &dyn Worker,
+    min_pub: u64,
+    given: Option<&Arc<LoadSnapshot>>,
+) {
     let Some(new) = given.filter(|loads| !loads.is_empty()) else {
         return;
     };
     if slot.as_ref().is_some_and(|old| Arc::ptr_eq(old, new)) {
         return;
     }
-    let Some(new_pub) = new.publication_at(&held.filed, held.worker.as_ref()) else {
+    let Some(new_pub) = new.publication_at(url, worker) else {
         return;
     };
-    if new_pub <= held.publication {
+    if new_pub <= min_pub {
         return;
     }
     let replace = match slot.as_ref() {
         None => true,
         Some(old) => {
-            let retained_pub = old
-                .publication_at(&held.filed, held.worker.as_ref())
-                .unwrap_or(0);
+            let retained_pub = old.publication_at(url, worker).unwrap_or(0);
             new_pub > retained_pub
                 || (new_pub == retained_pub && new.cursor().is_after(old.cursor()))
         }
     };
     if replace {
         *slot = Some(Arc::clone(new));
+    }
+}
+
+fn retain_retry(retry: &mut RetryMap, key: Key, held: &Held, given: Option<&Arc<LoadSnapshot>>) {
+    let slot = retry.entry(key).or_insert(None);
+    retain_snapshot(
+        slot,
+        &held.filed,
+        held.worker.as_ref(),
+        held.publication,
+        given,
+    );
+}
+
+fn prune_retry_for_worker(retry: &mut RetryMap, key: Key, held: &Held, drop_empty: bool) {
+    let Some(slot) = retry.get_mut(&key) else {
+        return;
+    };
+    if slot.as_ref().is_some_and(|snap| {
+        snap.publication_at(&held.filed, held.worker.as_ref())
+            .is_none()
+    }) {
+        *slot = None;
+    }
+    if drop_empty && slot.is_none() {
+        retry.remove(&key);
     }
 }
 
@@ -2608,9 +2637,10 @@ struct Kept {
     unobservable: Unobservable,
     expiries: BTreeSet<(u64, Key)>,
     parked: Parked,
-    /// Keys whose last report read or restate failed, with any unread request snapshot;
-    /// publications and sweeps force them, never `Update::Refresh`. A continuing key leaves only
-    /// when a pass that reread and restated it ends, so an unwind keeps it (rebind/retire remove it).
+    /// Keys whose last report read, restate, or automatic rebind failed, with any unread matching
+    /// snapshot; publications and sweeps force them, never `Update::Refresh`. A continuing key
+    /// leaves only when a pass that reread and restated it ends (retire and non-suspended rebind
+    /// remove it).
     retry: RetryMap,
     share_changed: bool,
 }
@@ -3352,8 +3382,12 @@ impl Admitted {
             workers,
             expiries,
             last_cursor,
+            retry,
             ..
         } = &mut *kept;
+        for slot in retry.values_mut() {
+            *slot = None;
+        }
         expiries.clear();
         for (&key, held) in workers.iter_mut() {
             if held.rebind_failed {
@@ -3561,10 +3595,15 @@ impl Admitted {
                         // The last list asked wins, even an older registration; unready, it does
                         // not count. After its list drops, a whole pass can restore the current
                         // object. A sweep reads no report: a later snapshot must supply it.
+                        let was_suspended = held.rebind_failed;
                         mark_dirty(dirty, key, held.ranks);
                         let (old, woke) =
                             rebind_held(held, worker, key, wake, by_url, expiries, parked);
-                        retry.remove(&key);
+                        if was_suspended {
+                            prune_retry_for_worker(retry, key, held, true);
+                        } else {
+                            retry.remove(&key);
+                        }
                         if woke {
                             *reopened = true;
                         }
@@ -3911,14 +3950,27 @@ impl Admitted {
                         list.get(*at as usize)
                     });
                     if let Some(stands) = stands {
-                        let (old_ranks, wake) = (held.ranks, self.in_flight_wake.get());
+                        let (was_suspended, old_ranks, wake) =
+                            (held.rebind_failed, held.ranks, self.in_flight_wake.get());
                         let run = AssertUnwindSafe(|| {
                             rebind_held(held, stands, *key, wake, by_url, expiries, parked)
                         });
                         let Ok((old, woke)) = catch_unwind(run).map_err(|p| {
                             payloads.faults += 1;
                             let first = held.suspend(*key, unobservable, expiries);
-                            retry.remove(key);
+                            if self.hears_no_report.load(Relaxed) {
+                                retry.remove(key);
+                            } else {
+                                let slot = retry.entry(*key).or_insert(None);
+                                if first
+                                    || slot.as_ref().is_some_and(|old| {
+                                        old.publication_at(&held.filed, stands.as_ref()).is_none()
+                                    })
+                                {
+                                    *slot = None;
+                                }
+                                retain_snapshot(slot, &held.filed, stands.as_ref(), 0, given);
+                            }
                             if first {
                                 mark_dirty(dirty, *key, held.ranks);
                             }
@@ -3927,7 +3979,11 @@ impl Admitted {
                             continue;
                         };
                         mark_dirty(dirty, *key, old_ranks);
-                        retry.remove(key);
+                        if was_suspended {
+                            prune_retry_for_worker(retry, *key, held, false);
+                        } else {
+                            retry.remove(key);
+                        }
                         if woke {
                             **deferred_reopened = true;
                         }

@@ -3617,3 +3617,192 @@ async fn successful_read_clears_retained_retry_snapshot_when_restate_panics() {
     }
     engine.give_up(ticket_a, ReleaseReason::ClientGone);
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn transient_automatic_rebind_url_panic_retains_idle_snapshot_for_sweep() {
+    let adm = || -> Admission {
+        serde_json::from_value(json!({
+            "load_limits": {
+                "prefill": [{
+                    "limit": 4,
+                    "metrics": [{ "name": "sent.requests" }, { "name": "load.queued" }],
+                }],
+                "decode": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }],
+                "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
+            },
+            "scheduler": {
+                "mode": "enforce",
+                "retry_after_s": { "min": 1, "max": 2 },
+                "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+            },
+        }))
+        .expect("admission")
+    };
+    let engine = hosted(&two_model_epd(adm(), adm()));
+    let classes = PartnerClasses::number(1, [&[0_u32][..]]);
+    let b_url = "http://rebind-retain-b:8000";
+    let ea_url = "http://rebind-retain-ea:8000";
+    let pb_url = "http://rebind-retain-pb:8000";
+    let eb_url = "http://rebind-retain-eb:8000";
+
+    let mask_b = Arc::new(AtomicU8::new(0));
+    let wb = panicking_reads(make_worker(b_url, WorkerType::Prefill), Arc::clone(&mask_b));
+    let da = make_worker("http://rebind-retain-da:8000", WorkerType::Decode);
+    let ea = make_worker(ea_url, WorkerType::Regular);
+    let pb = make_worker(pb_url, WorkerType::Prefill);
+    let db = make_worker("http://rebind-retain-db:8000", WorkerType::Decode);
+    let eb = make_worker(eb_url, WorkerType::Regular);
+
+    let snap = |b_queued: i32, src: &Arc<dyn Worker>| {
+        LoadSnapshot::from_loads_with_sources_for_test(
+            vec![
+                (
+                    b_url.to_owned(),
+                    one_rank_load_reqs_only(b_queued, 0.0, 0.0),
+                ),
+                (ea_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+                (pb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+                (eb_url.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+            ],
+            |url| (url == b_url).then(|| Arc::clone(src)),
+        )
+    };
+
+    let b_list = PublishedList::new(Arc::from([Arc::clone(&wb)]));
+    let da_list = PublishedList::new(Arc::from([Arc::clone(&da)]));
+    let ea_list = PublishedList::new(Arc::from([Arc::clone(&ea)]));
+    let mut placed = EncodePlaced::new();
+    let asks_busy = EncodeAsks {
+        model: MODEL,
+        priority: -100,
+        prompt_tokens: 0,
+        lists: epd_lists(&b_list, &da_list, &ea_list, &classes),
+        loads: Some(snap(9, &wb)),
+    };
+    let (dec_a, _) = engine
+        .decide_encode_at(
+            &asks_busy,
+            EncodeItems::default(),
+            &mut placed,
+            Instant::now,
+        )
+        .expect("model-a queues behind busy B");
+    let Decision::Queue(queue_a) = dec_a.decision else {
+        panic!("ticket must queue behind busy B: {:?}", dec_a.decision);
+    };
+    let ticket_a = Ticket {
+        id: queue_a.ticket,
+        max_wait_micros: queue_a.max_wait_micros,
+    };
+    let turn_a = engine.turn(ticket_a);
+    tokio::pin!(turn_a);
+    tokio::select! {
+        biased;
+        turn = &mut turn_a => panic!("ticket woke before idle snapshot arrived: {turn:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+
+    let wa = make_worker(b_url, WorkerType::Prefill);
+    wa.set_status(WorkerStatus::NotReady);
+    let a_list = PublishedList::new(Arc::from([Arc::clone(&wa)]));
+    let asks_rebind = EncodeAsks {
+        model: MODEL,
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&a_list, &da_list, &ea_list, &classes),
+        loads: None,
+    };
+    let _ = engine
+        .decide_encode_at(
+            &asks_rebind,
+            EncodeItems::default(),
+            &mut placed,
+            Instant::now,
+        )
+        .expect("NotReady A binds at same key");
+    drop(asks_rebind);
+    drop(a_list);
+
+    let idle = snap(0, &wb);
+    let idle_weak = Arc::downgrade(&idle);
+    let pb_list = PublishedList::new(Arc::from([Arc::clone(&pb)]));
+    let db_list = PublishedList::new(Arc::from([Arc::clone(&db)]));
+    let eb_list = PublishedList::new(Arc::from([Arc::clone(&eb)]));
+    let asks_b = EncodeAsks {
+        model: "model-b",
+        priority: 0,
+        prompt_tokens: 0,
+        lists: epd_lists(&pb_list, &db_list, &eb_list, &classes),
+        loads: Some(idle),
+    };
+    let now_b = Instant::now();
+    mask_b.store(PANIC_URL, SeqCst);
+    let (dec_b, later_b) = engine
+        .decide_encode_at(&asks_b, EncodeItems::default(), &mut placed, || now_b)
+        .expect("cold pair join isolates B url() panic during automatic rebind");
+    assert!(matches!(dec_b.decision, Decision::Pick(_)));
+    drop(asks_b);
+    drop(DecisionGuard::holding(
+        engine,
+        GatewayId::LOCAL,
+        dec_b,
+        later_b,
+        now_b,
+    ));
+    assert_eq!(engine.upkeep_faults(), 1);
+    assert_eq!(engine.faults(), 0);
+    let retained_while_suspended = idle_weak.strong_count();
+    tokio::select! {
+        biased;
+        turn = &mut turn_a => panic!("ticket must not wake while B is suspended: {turn:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+
+    mask_b.store(0, SeqCst);
+    engine.sweep(Instant::now());
+    assert_eq!(engine.upkeep_faults(), 1);
+    assert_eq!(engine.faults(), 0);
+    tokio::select! {
+        biased;
+        turn = &mut turn_a => assert_eq!(turn, Turn::Now),
+        () = tokio::task::yield_now() => {
+            panic!(
+                "recovery sweep lost B's idle snapshot after transient automatic-rebind url() panic"
+            );
+        }
+    }
+    assert_eq!(
+        retained_while_suspended, 1,
+        "idle snapshot matching surviving B must stay retained through suspension"
+    );
+    assert_eq!(
+        idle_weak.strong_count(),
+        0,
+        "recovery sweep must release retained idle snapshot once applied"
+    );
+
+    let mut prefill_use = None;
+    engine.admission_load_limits(|u| {
+        if u.admission == "batch_a" && u.role == "prefill" {
+            prefill_use = Some((u.used, u.workers));
+        }
+    });
+    assert_eq!(
+        prefill_use,
+        Some((0.0, 1)),
+        "recovered B must restore its idle report and count a free slot without another publication"
+    );
+
+    let admit = PlaceRequest {
+        priority: -100,
+        ticket: Some(ticket_a),
+        ..PlaceRequest::of(
+            MODEL,
+            WorkerLists::Encode(epd_lists(&b_list, &da_list, &ea_list, &classes)),
+        )
+    };
+    let placed_a = engine
+        .place(&admit)
+        .expect("turned ticket must admit cleanly onto recovered B without another publication");
+    drop(placed_a);
+}
