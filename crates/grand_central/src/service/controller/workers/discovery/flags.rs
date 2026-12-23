@@ -619,16 +619,16 @@ impl DiscoveryFlags {
                 ));
             }
             let roles = self.roles();
-            if (roles.is_some() || !self.encode_selector.is_empty()) && !self.selector.is_empty() {
-                return Err(refuse(
-                    "--selector",
-                    "applies only to regular discovery; put shared labels on each role selector",
-                ));
-            }
             if roles.is_none() && !self.encode_selector.is_empty() {
                 return Err(refuse(
                     "--encode-selector",
                     "selects no roles alone; give --epd-disaggregation with --prefill-selector and --decode-selector",
+                ));
+            }
+            if roles.is_some() && !self.selector.is_empty() {
+                return Err(refuse(
+                    "--selector",
+                    "applies only to regular discovery; put shared labels on each role selector",
                 ));
             }
         }

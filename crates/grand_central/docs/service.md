@@ -310,7 +310,8 @@ The stock image holds neither command, so the provider cannot start there: run i
   Refusals of `--encode-selector`, `--prefill-selector`, and `--decode-selector` outside Kubernetes point to `--pd-disaggregation` or `--epd-disaggregation`.
   The other Kubernetes flags are not, and do nothing under another provider.
 
-- Under Kubernetes, `--encode-selector` is refused beside `--pd-disaggregation` or alone (without `--epd-disaggregation`, `--prefill-selector`, or `--decode-selector`), and `--selector` is refused beside `--pd-disaggregation`, `--epd-disaggregation`, or any disaggregated role selector.
+- Under Kubernetes, `--selector` is refused beside `--pd-disaggregation`, `--epd-disaggregation`, `--prefill-selector`, or `--decode-selector`.
+  `--encode-selector` is refused beside `--pd-disaggregation`, or alone (without `--epd-disaggregation`, `--prefill-selector`, or `--decode-selector`), with or without `--selector`.
 
 - A selector that is not `key=value` is refused under Kubernetes, and a malformed `--model-id-from` is refused under any start.
 

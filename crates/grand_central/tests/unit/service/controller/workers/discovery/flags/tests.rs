@@ -1536,21 +1536,6 @@ fn kubernetes_regular_selector_is_refused_with_disaggregated_roles() -> Result<(
             "--decode-selector",
             "role=d",
         ],
-        &[
-            "--service-discovery",
-            "--selector",
-            "pool=blue",
-            "--encode-selector",
-            "role=e",
-        ],
-        &[
-            "--discovery-provider",
-            "kubernetes",
-            "--selector",
-            "app=llm",
-            "--encode-selector",
-            "role=e",
-        ],
     ] {
         let error = parse(args)?
             .configured(|_| None)
@@ -1595,6 +1580,21 @@ fn kubernetes_encode_selector_alone_is_refused() -> Result<(), Box<dyn Error>> {
         &[
             "--discovery-provider",
             "kubernetes",
+            "--encode-selector",
+            "role=e",
+        ],
+        &[
+            "--service-discovery",
+            "--selector",
+            "pool=blue",
+            "--encode-selector",
+            "role=e",
+        ],
+        &[
+            "--discovery-provider",
+            "kubernetes",
+            "--selector",
+            "app=llm",
             "--encode-selector",
             "role=e",
         ],
