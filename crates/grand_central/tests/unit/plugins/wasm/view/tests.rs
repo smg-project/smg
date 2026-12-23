@@ -519,6 +519,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         session_key_from_rid: false,
         held_tokens: 6,
         decode_kv: None,
+        media_blocks: None,
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

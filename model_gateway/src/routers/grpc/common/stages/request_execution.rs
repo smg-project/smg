@@ -7503,6 +7503,7 @@ pub(crate) mod tests {
             context_requirements: ContextRequirements::default(),
             routing_text: None,
             prefill_image_prefix: None,
+            media_spans: None,
             rid: None,
             cache_namespace: None,
             needs_vision: false,

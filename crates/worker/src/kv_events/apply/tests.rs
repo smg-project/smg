@@ -7,20 +7,20 @@ use kv_index::{
 use super::*;
 use crate::common_proto::KvCacheCleared;
 
-struct KvIndex {
+pub(super) struct KvIndex {
     chain: ChainIndex,
     groups: GroupViews,
 }
 
 impl KvIndex {
-    fn chain() -> Self {
+    pub(super) fn chain() -> Self {
         Self {
             chain: ChainIndex::with_max_workers(1024),
             groups: GroupViews::new(),
         }
     }
 
-    fn intern_worker(&self, url: &str) -> Result<u32, WorkerIdExhausted> {
+    pub(super) fn intern_worker(&self, url: &str) -> Result<u32, WorkerIdExhausted> {
         self.chain.intern_worker(url)
     }
 
@@ -28,7 +28,7 @@ impl KvIndex {
         self.chain.current_size()
     }
 
-    fn find_matches(&self, hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
+    pub(super) fn find_matches(&self, hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
         self.chain.find_matches(hashes, early_exit)
     }
 
@@ -285,9 +285,9 @@ fn an_event_without_data_is_ignored() {
     assert_eq!(indexer.current_size(), 0);
 }
 
-const TOKENS: [u32; 4] = [10, 20, 30, 40];
+pub(super) const TOKENS: [u32; 4] = [10, 20, 30, 40];
 
-fn block(hash: i64, tokens: &[u32]) -> KvBlock {
+pub(super) fn block(hash: i64, tokens: &[u32]) -> KvBlock {
     KvBlock {
         block_hash: hash,
         token_ids: tokens.to_vec(),

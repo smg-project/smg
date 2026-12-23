@@ -15,16 +15,22 @@ use arc_swap::ArcSwap;
 #[cfg(test)]
 use kv_index::PLACEMENT_HOLDER_CAP;
 use kv_index::{
-    compute_request_content_hashes, request_prefix_hashes, salt::request_content_hashes_with_seed,
-    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree,
+    compute_request_content_hashes, request_prefix_hashes,
+    salt::{
+        content_hash_with_seed, request_content_hashes_with_media, request_content_hashes_with_seed,
+    },
+    ContentHash, ModelPlacements, ModelTrees, OverlapScores, TenantId, TokenTree, Tree, XXH3_SEED,
 };
 use parking_lot::RwLock;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use smg_grand_central::engine::{CacheIndex, TEXT_BYTES_PER_TOKEN};
+use smg_grand_central::engine::{CacheIndex, TokenPadSpan, TEXT_BYTES_PER_TOKEN};
 use smg_worker::{
     health::liveness,
-    identity::{basic::Worker, endpoint::Endpoint},
+    identity::{
+        basic::{RuntimeType, Worker},
+        endpoint::Endpoint,
+    },
     load::state::{LoadReceiver, LoadSnapshot},
     worker::WorkerLoadResponse,
 };
@@ -560,12 +566,24 @@ impl CacheAwarePolicy {
         info: &SelectWorkerInfo,
         tokens: &[u32],
         block_size: usize,
+        dialect: KvMediaDialect,
     ) -> Vec<ContentHash> {
-        match info.cache_namespace {
-            Some(namespace) => {
-                request_content_hashes_with_seed(tokens, block_size, namespace.event_seed())
+        let seed = info
+            .cache_namespace
+            .map_or(XXH3_SEED, CacheNamespace::event_seed);
+        match dialect {
+            KvMediaDialect::VllmExtraKeys if !info.media_spans.is_empty() => {
+                request_content_hashes_with_media(tokens, block_size, seed, info.media_spans)
             }
-            None => compute_request_content_hashes(tokens, block_size),
+            KvMediaDialect::TokenSpeedPadded if !info.tokenspeed_pads.is_empty() => {
+                tokenspeed_padded_content_hashes(tokens, block_size, seed, info.tokenspeed_pads)
+            }
+            _ => match info.cache_namespace {
+                Some(namespace) => {
+                    request_content_hashes_with_seed(tokens, block_size, namespace.event_seed())
+                }
+                None => compute_request_content_hashes(tokens, block_size),
+            },
         }
     }
 
@@ -948,6 +966,112 @@ impl TreeHandle for CacheAwarePolicy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KvMediaDialect {
+    Plain,
+    VllmExtraKeys,
+    TokenSpeedPadded,
+}
+
+impl KvMediaDialect {
+    const PLAIN_BIT: u8 = 1 << 0;
+    const VLLM_BIT: u8 = 1 << 1;
+    const TOKENSPEED_BIT: u8 = 1 << 2;
+
+    const fn of(runtime: RuntimeType) -> Self {
+        match runtime {
+            RuntimeType::Vllm => Self::VllmExtraKeys,
+            RuntimeType::TokenSpeed => Self::TokenSpeedPadded,
+            RuntimeType::Sglang
+            | RuntimeType::Trtllm
+            | RuntimeType::Mlx
+            | RuntimeType::Generic
+            | RuntimeType::External
+            | RuntimeType::Unspecified => Self::Plain,
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Plain => Self::PLAIN_BIT,
+            Self::VllmExtraKeys => Self::VLLM_BIT,
+            Self::TokenSpeedPadded => Self::TOKENSPEED_BIT,
+        }
+    }
+
+    fn effective(runtime: RuntimeType, info: &SelectWorkerInfo) -> Self {
+        match Self::of(runtime) {
+            Self::VllmExtraKeys if !info.media_spans.is_empty() => Self::VllmExtraKeys,
+            Self::TokenSpeedPadded if !info.tokenspeed_pads.is_empty() => Self::TokenSpeedPadded,
+            _ => Self::Plain,
+        }
+    }
+
+    fn effective_mask(raw: u8, info: &SelectWorkerInfo) -> u8 {
+        let mut out = 0u8;
+        if raw & Self::PLAIN_BIT != 0 {
+            out |= Self::PLAIN_BIT;
+        }
+        if raw & Self::VLLM_BIT != 0 {
+            out |= if info.media_spans.is_empty() {
+                Self::PLAIN_BIT
+            } else {
+                Self::VLLM_BIT
+            };
+        }
+        if raw & Self::TOKENSPEED_BIT != 0 {
+            out |= if info.tokenspeed_pads.is_empty() {
+                Self::PLAIN_BIT
+            } else {
+                Self::TOKENSPEED_BIT
+            };
+        }
+        out
+    }
+}
+
+fn tokenspeed_padded_content_hashes(
+    tokens: &[u32],
+    block_size: usize,
+    seed: u64,
+    pads: &[TokenPadSpan],
+) -> Vec<ContentHash> {
+    if block_size == 0 || tokens.len() < block_size {
+        return Vec::new();
+    }
+    if pads.is_empty() {
+        return request_content_hashes_with_seed(tokens, block_size, seed);
+    }
+    let mut scratch = Vec::new();
+    tokens
+        .chunks_exact(block_size)
+        .enumerate()
+        .map(|(block_idx, block)| {
+            let block_start = block_idx * block_size;
+            let block_end = block_start + block_size;
+            let mut touched = false;
+            for pad in pads {
+                if pad.length == 0 {
+                    continue;
+                }
+                let pad_end = pad.offset.saturating_add(pad.length);
+                if pad.offset < block_end && pad_end > block_start {
+                    if !touched {
+                        scratch.clear();
+                        scratch.extend_from_slice(block);
+                        touched = true;
+                    }
+                    let lo = pad.offset.max(block_start) - block_start;
+                    let hi = pad_end.min(block_end) - block_start;
+                    scratch[lo..hi].fill(pad.pad_value);
+                }
+            }
+            let slice = if touched { &scratch[..] } else { block };
+            content_hash_with_seed(slice, seed)
+        })
+        .collect()
+}
+
 struct OverlapCandidate {
     idx: usize,
     raw_score: f64,
@@ -967,6 +1091,7 @@ struct Rows {
     fleet_level: usize,
     warming: Vec<u32>,
     thin: Vec<u32>,
+    dialects: u8,
 }
 
 impl Rows {
@@ -978,7 +1103,9 @@ impl Rows {
         let mut id_at = Vec::with_capacity(workers.len());
         let mut row_of = HashMap::with_capacity(workers.len());
         let mut sized: Vec<Option<(usize, usize)>> = Vec::with_capacity(workers.len());
+        let mut dialects = 0u8;
         for (row, worker) in workers.iter().enumerate() {
+            dialects |= KvMediaDialect::of(worker.metadata().spec.runtime_type).bit();
             let id = indexer.worker_id(worker.url());
             id_at.push(id);
             if let Some(id) = id {
@@ -1029,6 +1156,7 @@ impl Rows {
             fleet_level,
             warming,
             thin,
+            dialects,
         }
     }
 
@@ -2332,7 +2460,6 @@ impl CacheAwarePolicy {
             waiting_prefill_tokens,
         };
 
-        let content_hashes = Self::event_content_hashes(info, tokens, block_size);
         let table = self.pool_table(workers, info.named.as_ref(), indexer, liveness::now_ms());
         let cap = (workers.len() > 2 * FLEET_SAMPLE).then_some(FLEET_SAMPLE);
         let gather = if self.exact_maximum_decision(&tuning) {
@@ -2344,18 +2471,33 @@ impl CacheAwarePolicy {
             }
         };
         let every_holder_read = matches!(gather, Gather::All { cap: None });
-        let candidates = Self::overlap_candidates_for_hashes(
-            workers,
-            &content_hashes,
-            &table,
-            indexer,
-            block_size,
-            &tuning,
-            gather,
-            info,
-        );
-        let prefix_hashes: Vec<u64> =
-            if self.selection.needs().prefix_hashes || self.accounting.is_some() {
+        let raw_dialects = if table.rows().dialects.count_ones() > 1 && info.named.is_some() {
+            workers.iter().fold(0u8, |mask, worker| {
+                mask | KvMediaDialect::of(worker.metadata().spec.runtime_type).bit()
+            })
+        } else {
+            table.rows().dialects
+        };
+        let dialect_mask = KvMediaDialect::effective_mask(raw_dialects, info);
+        let needs_prefix_hashes = self.selection.needs().prefix_hashes || self.accounting.is_some();
+        let (candidates, block_count, prefix_hashes) = if dialect_mask.count_ones() <= 1 {
+            let dialect = match dialect_mask {
+                KvMediaDialect::VLLM_BIT => KvMediaDialect::VllmExtraKeys,
+                KvMediaDialect::TOKENSPEED_BIT => KvMediaDialect::TokenSpeedPadded,
+                _ => KvMediaDialect::Plain,
+            };
+            let content_hashes = Self::event_content_hashes(info, tokens, block_size, dialect);
+            let candidates = Self::overlap_candidates_for_hashes(
+                workers,
+                &content_hashes,
+                &table,
+                indexer,
+                block_size,
+                &tuning,
+                gather,
+                info,
+            );
+            let prefix_hashes = if needs_prefix_hashes {
                 request_prefix_hashes(&content_hashes)
                     .into_iter()
                     .map(|hash| hash.0)
@@ -2363,10 +2505,35 @@ impl CacheAwarePolicy {
             } else {
                 Vec::new()
             };
+            (candidates, content_hashes.len(), prefix_hashes)
+        } else {
+            let (candidates, block_count) = Self::overlap_candidates_mixed(
+                workers,
+                tokens,
+                dialect_mask,
+                &table,
+                indexer,
+                block_size,
+                &tuning,
+                gather,
+                info,
+            );
+            let prefix_hashes = if needs_prefix_hashes {
+                let plain =
+                    Self::event_content_hashes(info, tokens, block_size, KvMediaDialect::Plain);
+                request_prefix_hashes(&plain)
+                    .into_iter()
+                    .map(|hash| hash.0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (candidates, block_count, prefix_hashes)
+        };
         let request = RequestInputs {
             prompt_tokens: tokens.len(),
             block_size,
-            request_blocks: content_hashes.len().max(1),
+            request_blocks: block_count.max(1),
             avg_load: spill.summary_avg_load(),
             prefix_hashes: (!prefix_hashes.is_empty()).then_some(prefix_hashes.as_slice()),
         };
@@ -2400,7 +2567,7 @@ impl CacheAwarePolicy {
                 debug!(
                     worker = workers[idx].redacted_url(),
                     branch = "warmup_slice",
-                    request_blocks = content_hashes.len(),
+                    request_blocks = block_count,
                     "Cache miss routed to a warming worker"
                 );
                 return Some(idx);
@@ -2421,7 +2588,7 @@ impl CacheAwarePolicy {
                 worker = workers[idx].redacted_url(),
                 branch = "warmup_divert",
                 overlap_blocks = best_overlap as u64,
-                request_blocks = content_hashes.len(),
+                request_blocks = block_count,
                 "Cache hit diverted to a thin worker"
             );
             return Some(idx);
@@ -2452,7 +2619,7 @@ impl CacheAwarePolicy {
             worker = workers[idx].redacted_url(),
             branch,
             overlap_blocks,
-            request_blocks = content_hashes.len(),
+            request_blocks = block_count,
             policy = self.selection.name(),
             model_id,
             "Event-driven routing"
@@ -2460,7 +2627,7 @@ impl CacheAwarePolicy {
         if cache_trace::enabled() {
             let mut prediction = serde_json::json!({
                 "source": "event_index_overlap", "branch": branch,
-                "overlap_blocks": overlap_blocks, "request_blocks": content_hashes.len(), "block_size": block_size,
+                "overlap_blocks": overlap_blocks, "request_blocks": block_count, "block_size": block_size,
             });
             let group_cap = candidates
                 .iter()
@@ -2512,6 +2679,65 @@ impl CacheAwarePolicy {
         candidates
     }
 
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mixed-runtime multimodal lookup merges per-dialect index scans"
+    )]
+    fn overlap_candidates_mixed(
+        workers: &[Arc<dyn Worker>],
+        tokens: &[u32],
+        dialect_mask: u8,
+        table: &PoolTable<'_>,
+        indexer: &KvIndex,
+        block_size: usize,
+        tuning: &OverlapTuning<'_>,
+        gather: Gather,
+        info: &SelectWorkerInfo,
+    ) -> (Vec<OverlapCandidate>, usize) {
+        let block_count = tokens.len().checked_div(block_size).unwrap_or(0);
+        if block_count == 0 {
+            return (Vec::new(), 0);
+        }
+        let mut merged = Vec::new();
+        for dialect in [
+            KvMediaDialect::Plain,
+            KvMediaDialect::VllmExtraKeys,
+            KvMediaDialect::TokenSpeedPadded,
+        ] {
+            if dialect_mask & dialect.bit() == 0 {
+                continue;
+            }
+            let hashes = Self::event_content_hashes(info, tokens, block_size, dialect);
+            let mut part = Self::overlap_holders_for_dialect(
+                workers,
+                &hashes,
+                table,
+                indexer,
+                block_size,
+                gather,
+                info,
+                Some(dialect),
+            );
+            merged.append(&mut part);
+        }
+        if merged.is_empty() {
+            return (merged, block_count);
+        }
+        if let Gather::TopGroup { cap } = gather {
+            let best = merged
+                .iter()
+                .map(|candidate| candidate.raw_score)
+                .fold(0.0_f64, f64::max);
+            merged.retain(|candidate| candidate.raw_score == best);
+            Self::draw(&mut merged, cap);
+        }
+        merged.sort_unstable_by_key(|candidate| candidate.idx);
+        Self::apply_overlap_decay(workers, &mut merged, block_count, block_size, tuning);
+        (merged, block_count)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the holder gather threads the selection's inputs through"
@@ -2526,7 +2752,7 @@ impl CacheAwarePolicy {
         gather: Gather,
         info: &SelectWorkerInfo,
     ) -> Vec<OverlapCandidate> {
-        let mut candidates = Self::overlap_holders(
+        let mut candidates = Self::overlap_holders_for_dialect(
             workers,
             content_hashes,
             table,
@@ -2534,6 +2760,7 @@ impl CacheAwarePolicy {
             block_size,
             gather,
             info,
+            None,
         );
         if candidates.is_empty() {
             return candidates;
@@ -2550,6 +2777,7 @@ impl CacheAwarePolicy {
         candidates
     }
 
+    #[cfg(test)]
     fn overlap_holders(
         workers: &[Arc<dyn Worker>],
         content_hashes: &[ContentHash],
@@ -2558,6 +2786,32 @@ impl CacheAwarePolicy {
         block_size: usize,
         gather: Gather,
         info: &SelectWorkerInfo,
+    ) -> Vec<OverlapCandidate> {
+        Self::overlap_holders_for_dialect(
+            workers,
+            content_hashes,
+            table,
+            indexer,
+            block_size,
+            gather,
+            info,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the holder gather threads the selection's inputs through"
+    )]
+    fn overlap_holders_for_dialect(
+        workers: &[Arc<dyn Worker>],
+        content_hashes: &[ContentHash],
+        table: &PoolTable<'_>,
+        indexer: &KvIndex,
+        block_size: usize,
+        gather: Gather,
+        info: &SelectWorkerInfo,
+        dialect: Option<KvMediaDialect>,
     ) -> Vec<OverlapCandidate> {
         if content_hashes.is_empty() {
             return Vec::new();
@@ -2574,6 +2828,17 @@ impl CacheAwarePolicy {
         // rows were read holds its new worker's blocks.
         if overlap.scores.is_empty() || !table.rows().numbered(indexer) {
             return Vec::new();
+        }
+        if let Some(target) = dialect {
+            overlap.scores.retain(|&id, _| {
+                table.candidate(id, workers).is_some_and(|idx| {
+                    KvMediaDialect::effective(workers[idx].metadata().spec.runtime_type, info)
+                        == target
+                })
+            });
+            if overlap.scores.is_empty() {
+                return Vec::new();
+            }
         }
 
         let mut candidates = match gather {

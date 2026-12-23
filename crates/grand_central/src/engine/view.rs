@@ -1282,6 +1282,14 @@ impl DecodeKv<'_> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct MediaBlocks {
+    #[cfg(feature = "in-process")]
+    pub(crate) vllm: Vec<u64>,
+    #[cfg(feature = "in-process")]
+    pub(crate) tokenspeed: Vec<u64>,
+}
+
 /// One request as a decision sees it. Borrowed from the host for the
 /// duration of the decision.
 ///
@@ -1547,6 +1555,7 @@ pub struct RequestFacts<'a> {
     pub(crate) held_tokens: u32,
     /// Worker-owned measurements for the decode side of a PD placement.
     pub(crate) decode_kv: Option<&'a DecodeKv<'a>>,
+    pub(crate) media_blocks: Option<&'a MediaBlocks>,
 }
 
 /// The multiplier that spreads a session's model and phase over its key.

@@ -1392,6 +1392,7 @@ fn encoders_of(workers: &WorkerSelection) -> Vec<String> {
 fn routing_of(rid: &str) -> RoutingSnapshot {
     RoutingSnapshot {
         prefill_image_prefix: None,
+        media_spans: None,
         context_requirements: ContextRequirements::default(),
         routing_text: None,
         rid: Some(rid.to_owned()),

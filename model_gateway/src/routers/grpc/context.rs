@@ -283,6 +283,7 @@ pub(crate) struct RoutingSnapshot {
     /// reads request text next to them.
     pub routing_text: Option<String>,
     pub prefill_image_prefix: Option<crate::policies::PrefillImagePrefix>,
+    pub media_spans: Option<MediaSpans>,
     pub rid: Option<String>,
     pub cache_namespace: Option<CacheNamespace>,
     pub needs_vision: bool,
@@ -295,6 +296,7 @@ pub(crate) struct RoutingSnapshot {
     pub runtime_pin: Option<WireConstraint>,
 }
 
+use crate::routers::common::placement::MediaSpans;
 pub(crate) use crate::routers::common::placement::{PipelinePin, WireConstraint};
 
 impl WireConstraint {

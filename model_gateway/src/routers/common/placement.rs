@@ -19,6 +19,7 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use kv_index::salt::MediaSpan;
 use rand::RngExt;
 pub(crate) use smg_external_router::error::{
     HOLD_FULL_CODE, HOLD_TIMEOUT_CODE, POLICY_RATE_LIMIT_CODE,
@@ -135,10 +136,44 @@ pub(crate) type CandidateFilter<'a> = &'a (dyn Fn(&dyn Worker) -> bool + Sync);
 
 pub(crate) type PairsAgain<'a> = &'a dyn Fn() -> Arc<PdPairIndex>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedMediaSpan {
+    pub identifier: String,
+    pub offset: usize,
+    pub length: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnedMediaKv {
+    pub vllm: Vec<OwnedMediaSpan>,
+    pub tokenspeed: Vec<crate::policies::TokenPadSpan>,
+}
+
+pub(crate) type MediaSpans = Arc<OwnedMediaKv>;
+
+fn borrowed_media_kv(
+    media: Option<&OwnedMediaKv>,
+) -> (Vec<MediaSpan<'_>>, &[crate::policies::TokenPadSpan]) {
+    let Some(media) = media else {
+        return (Vec::new(), &[]);
+    };
+    let vllm = media
+        .vllm
+        .iter()
+        .map(|span| MediaSpan {
+            identifier: span.identifier.as_str(),
+            offset: span.offset,
+            length: span.length,
+        })
+        .collect();
+    (vllm, media.tokenspeed.as_slice())
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PlacementInputs<'a> {
     pub text: Option<&'a str>,
     pub tokens: Option<&'a [u32]>,
+    pub media_spans: Option<&'a OwnedMediaKv>,
     pub headers: Option<&'a HeaderMap>,
     /// Session key derived from the body's `rid`.
     pub rid_key: Option<&'a str>,
@@ -764,6 +799,7 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let (media_spans, tokenspeed_pads) = borrowed_media_kv(inputs.media_spans);
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -772,6 +808,8 @@ fn with_single_request<const REALTIME: bool, R>(
         wire,
         stated,
     );
+    request.prompt.media_spans = &media_spans;
+    request.prompt.tokenspeed_pads = tokenspeed_pads;
     if REALTIME {
         request.demands.realtime = true;
     }
@@ -1353,6 +1391,7 @@ fn select_pass(
     let accepted = accepted_by(candidates, inputs.candidate_filter);
     let candidates = accepted.as_deref().unwrap_or(candidates);
 
+    let (media_spans, tokenspeed_pads) = borrowed_media_kv(inputs.media_spans);
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -1366,6 +1405,8 @@ fn select_pass(
         role: WorkerRole::Single,
         overload_lifted: false,
         named: None,
+        media_spans: &media_spans,
+        tokenspeed_pads,
     };
     info.overload_lifted = !registry.overload_shed_enabled()
         && policy.routes_by_session_key(&info)
@@ -3467,6 +3508,7 @@ fn with_pair_request<'e, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let (media_spans, tokenspeed_pads) = borrowed_media_kv(inputs.media_spans);
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3500,6 +3542,8 @@ fn with_pair_request<'e, R>(
             request
         }
     };
+    request.prompt.media_spans = &media_spans;
+    request.prompt.tokenspeed_pads = tokenspeed_pads;
     request.ring = ring.lent();
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
@@ -4323,6 +4367,7 @@ fn pair_pass(
         || policy_reads_hash_ring(decode_policy.as_ref()))
     .then(|| policies.hash_ring(registry, model_id))
     .flatten();
+    let (media_spans, tokenspeed_pads) = borrowed_media_kv(inputs.media_spans);
     let mut info = SelectWorkerInfo {
         request_text: inputs.text,
         tokens: inputs.tokens,
@@ -4334,6 +4379,8 @@ fn pair_pass(
         role: WorkerRole::Prefill,
         overload_lifted: lift_prefill,
         named: Some(prefill.named()),
+        media_spans: &media_spans,
+        tokenspeed_pads,
     };
     let declined = |role: WorkerRole, policy: &'static str| {
         fail(role, PlacementFailure::PolicyDeclined(policy))

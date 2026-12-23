@@ -5,13 +5,18 @@ use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
     panic::{catch_unwind, AssertUnwindSafe},
+    sync::Arc,
     time::Instant,
 };
 
-use smg_worker::{identity::basic::Worker, runtime::RoutingState};
+use smg_worker::{
+    identity::basic::{RuntimeType, Worker},
+    runtime::RoutingState,
+};
 
 use super::{
     call::{Call, ASKED_AGAIN},
+    lists::runtime_from_wire,
     request::{
         matched_of, plain_of, shown, ByKeptName, PlaceRequest, Retried, ShownRead, Ticket,
         WorkerRule,
@@ -27,7 +32,7 @@ use crate::{
         decision_engine::{Plain, Request, RequestMaker},
         framework::{Canary, Plan, ShedOver},
         in_process::lists::LentList,
-        prompt_hashes::PromptHashes,
+        prompt_hashes::{KvMediaDialect, MediaHashing, PromptHashes},
         view::{Constraints, Header, Phase, RequestFacts, WorkerId},
     },
     policies::{
@@ -358,12 +363,65 @@ impl<'r, 'a> Made<'r, 'a> {
         self.of_call.is_some() && counted
     }
 
+    fn media_hashing(&self) -> MediaHashing<'a> {
+        let prompt = self.request.prompt;
+        let has_vllm = !prompt.media_spans.is_empty();
+        let has_ts = !prompt.tokenspeed_pads.is_empty();
+        if !has_vllm && !has_ts {
+            return MediaHashing::Plain;
+        }
+        let effective = |runtime: RuntimeType| match KvMediaDialect::of(runtime) {
+            KvMediaDialect::VllmExtraKeys if has_vllm => KvMediaDialect::VllmExtraKeys,
+            KvMediaDialect::TokenSpeedPadded if has_ts => KvMediaDialect::TokenSpeedPadded,
+            _ => KvMediaDialect::Plain,
+        };
+        let mut dialects = 0u8;
+        let wire = self.request.demands.runtime;
+        if wire != 0 && wire < (1 << 24) {
+            dialects |= effective(runtime_from_wire(wire)).bit();
+        } else {
+            let mut visit = |workers: &[Arc<dyn Worker>]| {
+                for worker in workers {
+                    dialects |= effective(worker.metadata().spec.runtime_type).bit();
+                }
+            };
+            match &self.request.lists {
+                WorkerLists::None => {}
+                WorkerLists::Single(list) => visit(list.workers),
+                WorkerLists::Pair(lists) => {
+                    visit(lists.prefill.workers);
+                    visit(lists.decode.workers);
+                }
+                WorkerLists::Encode(lists) => {
+                    visit(lists.pair.prefill.workers);
+                    visit(lists.pair.decode.workers);
+                }
+            }
+        }
+        match dialects {
+            0 | KvMediaDialect::PLAIN_BIT => MediaHashing::Plain,
+            KvMediaDialect::VLLM_BIT => MediaHashing::Vllm(prompt.media_spans),
+            KvMediaDialect::TOKENSPEED_BIT => MediaHashing::TokenSpeed(prompt.tokenspeed_pads),
+            mixed => MediaHashing::Mixed {
+                dialects: mixed,
+                vllm: prompt.media_spans,
+                tokenspeed: prompt.tokenspeed_pads,
+            },
+        }
+    }
+
     pub(super) fn hashed_whole(&self, spec: &AppliedSpec) -> Option<&PromptHashes> {
         let call = self.of_call.filter(|_| self.leaves_hashes(spec))?;
         let (prompt, made) = (self.request.prompt, call.hashes.get()?);
-        let whole = call
-            .whole
-            .get_or_init(|| made.whole(spec, prompt.tokens, prompt.text, prompt.seeds));
+        let whole = call.whole.get_or_init(|| {
+            made.whole_with_media(
+                spec,
+                prompt.tokens,
+                prompt.text,
+                self.media_hashing(),
+                prompt.seeds,
+            )
+        });
         whole.as_ref()
     }
 
@@ -459,7 +517,14 @@ impl<'r, 'a> Made<'r, 'a> {
             if self.leaves_hashes(spec) || self.keyed_by_no_block(placed) {
                 PromptHashes::unhashed(spec, size, prompt.tokens, prompt.text, prompt.seeds)
             } else {
-                PromptHashes::under_document(spec, size, prompt.tokens, prompt.text, prompt.seeds)
+                PromptHashes::under_document_with_media(
+                    spec,
+                    size,
+                    prompt.tokens,
+                    prompt.text,
+                    self.media_hashing(),
+                    prompt.seeds,
+                )
             }
         })
     }

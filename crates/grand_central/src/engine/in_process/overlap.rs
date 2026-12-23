@@ -35,14 +35,14 @@ use crate::{
         decision_engine::{DecideOutcome, RequestMaker, TextKey, TokenKey},
         framework::{undecided, NamedBy},
         lease_events,
-        prompt_hashes::{HashSeeds, PromptHashes},
+        prompt_hashes::{HashSeeds, KvMediaDialect, PromptHashes},
         records::PoolRecords,
         selection::{
             state_holders_slow, state_miss_or_slow, state_tree_slow, NamedDepth, TableMeta,
         },
         view::{
             blocks_within, units_within, AffinityFacts, AffinityHolder, AffinityRows, Cap,
-            HashKind, Phase, RequestFacts, Session, TreeMatch, WorkerId,
+            HashKind, MediaBlocks, Phase, RequestFacts, Session, TreeMatch, WorkerId,
         },
         warm_up::WarmUpState,
     },
@@ -1036,6 +1036,8 @@ struct Table {
     heard: Box<[u64]>,
     heard_any: bool,
     unheard_any: bool,
+    media_dialects: u8,
+    dialect_masks: Option<Box<[Box<[u64]>; 3]>>,
     record: Option<Arc<PrefixRecord>>,
     reader: Reader,
     side_reader: Reader,
@@ -1176,6 +1178,8 @@ impl Table {
             heard: Box::default(),
             heard_any: false,
             unheard_any: false,
+            media_dialects: 0,
+            dialect_masks: None,
             record: None,
             names: false,
             reader: Reader::EVENTS,
@@ -1268,6 +1272,7 @@ impl Table {
         let mut row_of = vec![NONE; numbered];
         let mut within = vec![0u64; numbered.div_ceil(64)];
         let mut heard = vec![0u64; rows.div_ceil(64)];
+        let mut media_dialects = 0u8;
         for (row, (&number, &size)) in numbers.iter().zip(&sizes).enumerate() {
             if number == NONE {
                 continue;
@@ -1277,8 +1282,26 @@ impl Table {
                 set(&mut within, number as usize);
                 set(&mut heard, row);
                 table.heard_any = true;
+                media_dialects |=
+                    KvMediaDialect::of(workers[row].metadata().spec.runtime_type).bit();
             }
         }
+        table.media_dialects = media_dialects;
+        table.dialect_masks = (media_dialects.count_ones() > 1).then(|| {
+            let mut masks = [
+                vec![0u64; within.len()].into_boxed_slice(),
+                vec![0u64; within.len()].into_boxed_slice(),
+                vec![0u64; within.len()].into_boxed_slice(),
+            ];
+            for (row, (&number, &size)) in numbers.iter().zip(&sizes).enumerate() {
+                if number == NONE || size == 0 {
+                    continue;
+                }
+                let slot = KvMediaDialect::of(workers[row].metadata().spec.runtime_type).slot();
+                set(&mut masks[slot], number as usize);
+            }
+            Box::new(masks)
+        });
         table.unheard_any = (0..rows).any(|row| !is_set(&heard, row));
         table.index = index;
         table.row_of = row_of.into();
@@ -1423,14 +1446,123 @@ impl Table {
                 .is_none_or(|indexes| indexes.tree_generation() == self.tree_generation)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards CacheIndex::deepest_into parameters with per-dialect dispatch"
+    )]
+    fn deepest_for_facts(
+        &self,
+        index: &dyn CacheIndex,
+        facts: &RequestFacts<'_>,
+        block_size: u32,
+        mask: &[u64],
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) {
+        let Some(media_blocks) = facts.media_blocks else {
+            index.deepest_into(facts.block_hashes, block_size, mask, cap, below, kept);
+            return;
+        };
+        let Some(dialect_masks) = self.dialect_masks.as_deref() else {
+            let dialect = match self.media_dialects {
+                KvMediaDialect::VLLM_BIT => KvMediaDialect::VllmExtraKeys,
+                KvMediaDialect::TOKENSPEED_BIT => KvMediaDialect::TokenSpeedPadded,
+                _ => KvMediaDialect::Plain,
+            };
+            let hashes = media_blocks.for_dialect(dialect, facts.block_hashes);
+            index.deepest_into(hashes, block_size, mask, cap, below, kept);
+            return;
+        };
+        self.deepest_into_mixed(
+            index,
+            dialect_masks,
+            mask,
+            media_blocks,
+            facts.block_hashes,
+            block_size,
+            cap,
+            below,
+            kept,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mixed-runtime multimodal lookup merges per-dialect index scans"
+    )]
+    fn deepest_into_mixed(
+        &self,
+        index: &dyn CacheIndex,
+        dialect_masks: &[Box<[u64]>; 3],
+        mask: &[u64],
+        media_blocks: &MediaBlocks,
+        plain_hashes: &[u64],
+        block_size: u32,
+        cap: usize,
+        below: &mut dyn FnMut(u32) -> u32,
+        kept: &mut Vec<(u32, u32)>,
+    ) {
+        kept.clear();
+        if cap == 0 {
+            return;
+        }
+        let mut combined = Vec::with_capacity(mask.len());
+        let mut part = Vec::new();
+        for dialect in [
+            KvMediaDialect::Plain,
+            KvMediaDialect::VllmExtraKeys,
+            KvMediaDialect::TokenSpeedPadded,
+        ] {
+            if self.media_dialects & dialect.bit() == 0 {
+                continue;
+            }
+            let dialect_mask = &dialect_masks[dialect.slot()];
+            combined.clear();
+            let mut any = false;
+            for (&m, &d) in mask.iter().zip(dialect_mask.iter()) {
+                let word = m & d;
+                any |= word != 0;
+                combined.push(word);
+            }
+            if !any {
+                continue;
+            }
+            let hashes = media_blocks.for_dialect(dialect, plain_hashes);
+            if hashes.is_empty() {
+                continue;
+            }
+            part.clear();
+            index.deepest_into(hashes, block_size, &combined, cap, below, &mut part);
+            kept.extend_from_slice(&part);
+        }
+        if kept.len() > cap {
+            kept.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let cut = kept[cap - 1].1;
+            let first_eq = kept.partition_point(|&(_, blocks)| blocks > cut);
+            let after_eq = kept.partition_point(|&(_, blocks)| blocks >= cut);
+            let need = cap - first_eq;
+            let tied = &mut kept[first_eq..after_eq];
+            for i in 0..need {
+                let rem = u32::try_from(tied.len() - i).unwrap_or(u32::MAX);
+                let pick = i + below(rem) as usize;
+                tied.swap(i, pick);
+            }
+            kept.truncate(cap);
+        }
+    }
+
     fn deepest_held(&self, facts: &RequestFacts<'_>, kept: &mut Vec<(u32, u32)>) -> u32 {
         let tokens = !facts.block_hashes.is_empty() && facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         let Some(index) = index.filter(|_| tokens && self.heard_any) else {
             return 0;
         };
-        index.deepest_into(
-            facts.block_hashes,
+        self.deepest_for_facts(
+            index,
+            facts,
             facts.block_size,
             &self.within,
             1,
@@ -1702,8 +1834,9 @@ impl Table {
         let index = self.index.as_deref();
         let mut index_complete = false;
         if let Some(index) = index.filter(|_| tokens && room > 0 && self.lookup) {
-            index.deepest_into(
-                facts.block_hashes,
+            self.deepest_for_facts(
+                index,
+                facts,
                 facts.block_size,
                 self.mask(places, within),
                 room,
@@ -1805,8 +1938,9 @@ impl Table {
         }
         let seed = facts.seed ^ SECOND_READ_STREAM;
         let mut draw = Draw::new(seed);
-        index.deepest_into(
-            facts.block_hashes,
+        self.deepest_for_facts(
+            index,
+            facts,
             facts.block_size,
             passing,
             self.cap.saturating_mul(MORE_CAPS),
@@ -2221,8 +2355,9 @@ impl Table {
         let tokens = facts.hash_kind == HashKind::Token;
         let index = self.index.as_deref();
         if let Some(index) = index.filter(|_| tokens && self.heard_any) {
-            index.deepest_into(
-                facts.block_hashes,
+            self.deepest_for_facts(
+                index,
+                facts,
                 facts.block_size_or(self.block),
                 &self.within,
                 self.column.len(),

@@ -530,13 +530,34 @@ pub fn apply_cleared<I: BlockIndex>(
     worker_blocks.index_emptied();
 }
 
-/// Turns a wire block into a stored block, hashing its tokens under `seed`.
+/// Turns a wire block into a stored block, hashing its tokens and any multimodal extra keys
+/// under `seed`.
 #[inline]
 pub fn convert_kv_block(block: &KvBlock, seed: u64) -> StoredBlock {
+    let block_seed = if block.extra_keys.is_empty() {
+        seed
+    } else {
+        fold_extra_keys(block, seed)
+    };
     StoredBlock {
         seq_hash: SequenceHash::from(block.block_hash),
-        content_hash: content_hash_with_seed(&block.token_ids, seed),
+        content_hash: content_hash_with_seed(&block.token_ids, block_seed),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn fold_extra_keys(block: &KvBlock, mut seed: u64) -> u64 {
+    use kv_index::salt::fold_multimodal_key;
+
+    use crate::common_proto::kv_block_extra_key::Key;
+
+    for extra in &block.extra_keys {
+        if let Some(Key::Multimodal(mm)) = &extra.key {
+            seed = fold_multimodal_key(seed, &mm.identifier, mm.offset);
+        }
+    }
+    seed
 }
 
 /// Disk and external copies are not indexed; a hit there costs an engine-side fetch the router
@@ -1173,5 +1194,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
     }
 }
 
+#[cfg(test)]
+mod multimodal_tests;
 #[cfg(test)]
 mod tests;

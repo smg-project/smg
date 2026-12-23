@@ -11,8 +11,9 @@ use crate::{
         sticky_sessions::{DecodeVerdict, SessionVerdict},
         view::{
             AffinityFacts, AffinityRows, Candidate, DecodeKv, Engines, HashKind, Header, Health,
-            Identity, LoadRow, MediaCounts, ModelFingerprint, OverloadRegime, Phase, PoolFacts,
-            RequestFacts, Role, Session, SignalSource, WireModes, WorkerId, ZoneCapacity,
+            Identity, LoadRow, MediaBlocks, MediaCounts, ModelFingerprint, OverloadRegime, Phase,
+            PoolFacts, RequestFacts, Role, Session, SignalSource, WireModes, WorkerId,
+            ZoneCapacity,
         },
     },
     policies::consistent_hashing::LentRing,
@@ -69,6 +70,7 @@ wit! {
     ModelFingerprint => "host-only",
     Option<std::num::NonZeroU32> => "host-only",
     Option<&DecodeKv<'_>> => "host-only",
+    Option<&MediaBlocks> => "host-only",
     &[AffinityFacts] => "host-only",
     Option<AffinityRows<'_>> => "host-only",
     Option<&crate::load::SignalCells> => "host-only",
@@ -179,12 +181,12 @@ pub(crate) fn all() -> Vec<Probe> {
             budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes, now_micros,
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv, media_blocks,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv, media_blocks
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),

@@ -61,6 +61,7 @@ fn wit_mirrors() -> Vec<WitMirror> {
                 "session_key_from_rid",
                 "held_tokens",
                 "decode_kv",
+                "media_blocks",
             ],
             before: &[],
             beside: &[],

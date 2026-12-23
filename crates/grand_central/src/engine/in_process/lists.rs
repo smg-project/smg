@@ -313,6 +313,19 @@ pub const fn wire_number(runtime: RuntimeType, connection: ConnectionMode) -> u3
     (runtime << 8) | connection
 }
 
+pub(super) const fn runtime_from_wire(wire: u32) -> RuntimeType {
+    match wire >> 8 {
+        1 => RuntimeType::Sglang,
+        2 => RuntimeType::Vllm,
+        3 => RuntimeType::Trtllm,
+        4 => RuntimeType::Mlx,
+        5 => RuntimeType::TokenSpeed,
+        6 => RuntimeType::Generic,
+        7 => RuntimeType::External,
+        _ => RuntimeType::Unspecified,
+    }
+}
+
 /// [`Self::new`] reads no worker and takes no lock, so it fits under a registry's guard; a list
 /// with facts reads its workers, so build it outside that guard.
 #[derive(Debug)]

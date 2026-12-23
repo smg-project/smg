@@ -1195,6 +1195,7 @@ impl Router {
                 let inputs = PlacementInputs {
                     text: view.text,
                     tokens: view.tokens,
+                    media_spans: None,
                     headers: attempt.headers,
                     rid_key: view.rid_key,
                     rid: view.request.rid(),
@@ -1878,6 +1879,7 @@ impl Router {
             place(PlacementInputs {
                 text: routing.text.as_deref(),
                 tokens: routing.tokens.as_deref(),
+                media_spans: None,
                 headers: attempt.headers,
                 rid_key: routing.rid_key.as_deref(),
                 rid: attempt.body.rid(),
