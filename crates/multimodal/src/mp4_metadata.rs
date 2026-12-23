@@ -717,4 +717,82 @@ mod tests {
         let stsd_full = full(0, &stsd);
         assert_eq!(sample_entry_info(&stsd_full), Some((320, 240, false)));
     }
+
+    #[test]
+    fn multiple_video_tracks_disable_the_h264_sizing_hint() {
+        let video_trak = |fourcc: [u8; 4], width: u16, height: u16| {
+            let mut mdhd = vec![0u8; 8];
+            mdhd.extend_from_slice(&12288u32.to_be_bytes());
+            mdhd.extend_from_slice(&(512u32 * 24).to_be_bytes());
+            mdhd.extend_from_slice(&[0u8; 4]);
+            let mut hdlr = vec![0u8; 4];
+            hdlr.extend_from_slice(b"vide");
+            hdlr.extend_from_slice(&[0u8; 13]);
+            let mut sample = vec![0u8; 24];
+            sample.extend_from_slice(&width.to_be_bytes());
+            sample.extend_from_slice(&height.to_be_bytes());
+            sample.extend_from_slice(&[0u8; 50]);
+            let mut stsd = 1u32.to_be_bytes().to_vec();
+            stsd.extend_from_slice(&boxed(fourcc, &sample));
+            let mut stts = 1u32.to_be_bytes().to_vec();
+            stts.extend_from_slice(&24u32.to_be_bytes());
+            stts.extend_from_slice(&512u32.to_be_bytes());
+            let mut stsz = 0u32.to_be_bytes().to_vec();
+            stsz.extend_from_slice(&24u32.to_be_bytes());
+            let stbl = [
+                boxed(*b"stsd", &full(0, &stsd)),
+                boxed(*b"stts", &full(0, &stts)),
+                boxed(*b"stsz", &full(0, &stsz)),
+            ]
+            .concat();
+            let mdia = [
+                boxed(*b"mdhd", &full(0, &mdhd)),
+                boxed(*b"hdlr", &full(0, &hdlr)),
+                boxed(*b"minf", &boxed(*b"stbl", &stbl)),
+            ]
+            .concat();
+            boxed(*b"trak", &boxed(*b"mdia", &mdia))
+        };
+        let audio_trak = || {
+            let mut hdlr = vec![0u8; 4];
+            hdlr.extend_from_slice(b"soun");
+            hdlr.extend_from_slice(&[0u8; 13]);
+            boxed(
+                *b"trak",
+                &boxed(*b"mdia", &boxed(*b"hdlr", &full(0, &hdlr))),
+            )
+        };
+        let wrap_moov = |traks: &[Vec<u8>]| {
+            let mut mvhd = vec![0u8; 8];
+            mvhd.extend_from_slice(&1000u32.to_be_bytes());
+            mvhd.extend_from_slice(&1000u32.to_be_bytes());
+            mvhd.extend_from_slice(&[0u8; 80]);
+            let mut moov = boxed(*b"mvhd", &full(0, &mvhd));
+            for trak in traks {
+                moov.extend_from_slice(trak);
+            }
+            let mut file = boxed(*b"ftyp", b"isom\0\0\0\0isom");
+            file.extend_from_slice(&boxed(*b"moov", &moov));
+            file
+        };
+
+        let with_audio = wrap_moov(&[video_trak(*b"avc1", 320, 240), audio_trak()]);
+        let audio_info = read(written(&with_audio).path())
+            .expect("readable")
+            .expect("accepted");
+        assert!(audio_info.single_h264_track);
+
+        for (label, first, second) in [
+            ("h264_then_hevc", *b"avc1", *b"hvc1"),
+            ("hevc_then_h264", *b"hvc1", *b"avc1"),
+            ("two_h264", *b"avc1", *b"avc1"),
+        ] {
+            let bytes = wrap_moov(&[video_trak(first, 320, 240), video_trak(second, 1920, 1080)]);
+            let info = read(written(&bytes).path())
+                .expect("readable")
+                .expect("accepted");
+            assert_eq!((info.width, info.height), (320, 240), "{label}");
+            assert!(!info.single_h264_track, "{label}: expected hint disabled");
+        }
+    }
 }

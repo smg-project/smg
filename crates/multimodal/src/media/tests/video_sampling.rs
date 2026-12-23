@@ -1581,6 +1581,41 @@ async fn a_container_size_mismatch_with_no_probe_ends_in_the_headed_png_runner()
     );
 }
 
+#[tokio::test]
+async fn a_container_size_mismatch_png_retry_drops_the_sizing_hint() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let Some(path) = small_clip(dir.path(), "narrow-no-probe-hint.mp4") else {
+        return;
+    };
+    narrow_first_sample_entry(&path, 32);
+    let mut metadata = probe_video_metadata(&path).await.expect("metadata");
+    assert!(metadata.from_container);
+    metadata.single_h264_track = true;
+    let config = up_to_cfg(4);
+    let selection =
+        FrameSelection::from_metadata(metadata, config).expect("frame rate and count are known");
+    let input_bytes = std::fs::metadata(&path).expect("clip size").len() as usize;
+
+    png_sizing_hint::LAST.with(|last| last.set(None));
+    probe_switch::UNAVAILABLE.with(|off| off.set(true));
+    let decoded = decode_video_with_ffmpeg_runners(
+        &path,
+        input_bytes,
+        config,
+        Some(metadata),
+        Some(&selection),
+        None,
+    )
+    .await;
+    probe_switch::UNAVAILABLE.with(|off| off.set(false));
+    assert!(matches!(decoded, Ok(DecodedVideoFrames::Images { .. })));
+    assert_eq!(
+        png_sizing_hint::LAST.with(std::cell::Cell::get),
+        Some(None),
+        "PNG retry after frame-size mismatch must not reuse disproved container dimensions"
+    );
+}
+
 #[test]
 fn the_described_selection_covers_the_same_frames() {
     let cases = [
