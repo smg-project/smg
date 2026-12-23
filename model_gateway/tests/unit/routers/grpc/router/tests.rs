@@ -51,6 +51,8 @@ use crate::{
     },
 };
 
+mod resolved_profile;
+
 /// A mode that does not serve an endpoint refuses it with the JSON error
 /// object under the endpoint's code, as the router trait's default does.
 #[tokio::test]
@@ -1399,7 +1401,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     register_aliased_pd_workers(&ctx.worker_registry);
 
     let mut request = responses_request("model-alias");
-    let model_id =
+    let (model_id, _) =
         canonicalize_responses_request(&ctx.worker_registry, &mut request, "model-alias");
     assert_eq!(
         request.model, "canonical-model",
@@ -1412,7 +1414,7 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
 
     // The canonical ID is left alone, and costs no copy.
     let mut already_canonical = responses_request("canonical-model");
-    let model_id = canonicalize_responses_request(
+    let (model_id, _) = canonicalize_responses_request(
         &ctx.worker_registry,
         &mut already_canonical,
         "canonical-model",
@@ -1453,7 +1455,7 @@ async fn canonicalisation_rewrites_the_owned_request_in_place() {
             .as_deref()
             .expect("instructions")
             .as_ptr();
-        canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
+        let _ = canonicalize_responses_request(&ctx.worker_registry, &mut request, model);
         let after = request
             .instructions
             .as_deref()
@@ -3143,10 +3145,15 @@ async fn m31_flash_batching_follows_the_requested_alias() {
             ModelCard::new(canonical).with_alias(alias),
         );
         let router = GrpcRouter::new(&app, Mode::Regular).expect("router");
-        let (body, id) = router
-            .chat_request_for_pipeline(Arc::new(chat_request(alias, true)), alias)
+        let (body, id, provider) = router
+            .chat_request_for_pipeline(
+                &TenantRequestMeta::new(TenantKey::new("test-tenant")),
+                Arc::new(chat_request(alias, true)),
+                alias,
+            )
             .expect("valid chat request");
-        let mut ctx = RequestContext::for_resolved_chat(body, None, id, router.shared_components);
+        let mut ctx =
+            RequestContext::for_resolved_chat(body, None, id, provider, router.shared_components);
         assert_eq!(ctx.chat_request_arc().model, canonical);
         ChatPreparationStage::new(&[])
             .prepare(&mut ctx)

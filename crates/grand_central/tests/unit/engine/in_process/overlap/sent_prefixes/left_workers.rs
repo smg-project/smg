@@ -592,10 +592,10 @@ fn membership_change_reclaims_obsolete_flush_epochs_and_does_not_revive_flushed_
         whole: false,
         fresh: false,
         epochs: record.epochs(),
-        waits: false,
+        committed: 0,
         reader: Reader::ALONE,
     };
-    waiting.keep(&record, &mut keys, 0, bed.ids[0], read, None);
+    waiting.keep(&record, &mut keys, 0, bed.ids[0], read, (None, Vec::new()));
 
     bed.affinity
         .forget_prefixes(&[bed.ids[0], WorkerId(99_999)]);
@@ -1004,4 +1004,71 @@ fn delayed_old_generation_lookup_preserves_newer_generation_holder() {
         [(0, 0, 3)],
         "delayed intermediate generation must not replace record kept by newer generation"
     );
+}
+
+#[test]
+fn snapshot_at_survives_other_model_flushes_past_record_epoch() {
+    const OTHER_MODEL: &str = "model-b";
+
+    let (affinity, _, _) = hosted(false);
+    let bed = Bed::new(affinity, recorded("cache_aware"), 4);
+    let other_workers = [
+        ready_worker(&address(0), OTHER_MODEL),
+        ready_worker(&address(1), OTHER_MODEL),
+    ];
+    let other_ids = [bed.ids[0], bed.ids[1]];
+    let other_pool = PoolAffinity::default();
+    let asked = prompt(1_000, 4);
+    assert!(bed.holders(&asked, NOW).is_empty());
+    let mut other_facts = request(&asked, 7, NOW);
+    other_facts.model = OTHER_MODEL;
+    decide(
+        &bed.affinity,
+        &other_pool,
+        &bed.spec,
+        &other_workers,
+        &other_ids,
+        &mut other_facts,
+        None,
+        |_| None,
+        || None,
+        |_| true,
+        |_| shed(),
+    );
+    let record_b = {
+        let records = bed.affinity.records.lock();
+        Arc::clone(records.get(OTHER_MODEL).expect("other model's record"))
+    };
+    let epochs = record_b.epochs();
+    let left = epochs.left;
+    let mut waiting = Waiting::new();
+    let read = RecordRead {
+        tick: 0,
+        blocks: 0,
+        depth: 0,
+        whole: false,
+        fresh: false,
+        epochs,
+        committed: 0,
+        reader: Reader::ALONE,
+    };
+    let mut k0 = vec![11, 22, 33, 44];
+    let mut k1 = vec![55, 66, 77, 88];
+    waiting.keep(&record_b, &mut k0, 0, bed.ids[0], read, (None, Vec::new()));
+    waiting.keep(&record_b, &mut k1, 0, bed.ids[1], read, (None, Vec::new()));
+
+    bed.affinity
+        .forget_prefixes_for_model(Some(OTHER_MODEL), &[bed.ids[1]]);
+    bed.affinity
+        .forget_prefixes_for_model(Some(MODEL), &[bed.ids[0]]);
+    bed.affinity
+        .forget_prefixes_for_model(Some(MODEL), &[bed.ids[1]]);
+
+    assert!(record_b.stands(bed.ids[0], epochs));
+    assert!(!record_b.stands(bed.ids[1], epochs));
+    let standing: Vec<WorkerId> = waiting
+        .standing(&record_b, left)
+        .map(|(_, w)| w.target)
+        .collect();
+    assert_eq!(standing, [bed.ids[0]]);
 }

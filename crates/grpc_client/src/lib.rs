@@ -180,7 +180,7 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, false)
+            self.subscribe_kv_events_asking(start_sequence_number, 0, false)
                 .await
         }
 
@@ -190,7 +190,18 @@ macro_rules! impl_subscribe_kv_events {
             &self,
             start_sequence_number: u64,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
-            self.subscribe_kv_events_asking(start_sequence_number, true)
+            self.subscribe_kv_events_with_load_records_at(start_sequence_number, 0)
+                .await
+        }
+
+        /// Like [`Self::subscribe_kv_events_with_load_records`], echoing the publisher incarnation
+        /// `start_sequence_number` belongs to so a restarted relay rejects the stale cursor.
+        pub async fn subscribe_kv_events_with_load_records_at(
+            &self,
+            start_sequence_number: u64,
+            publisher_incarnation: u64,
+        ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
+            self.subscribe_kv_events_asking(start_sequence_number, publisher_incarnation, true)
                 .await
         }
 
@@ -203,6 +214,7 @@ macro_rules! impl_subscribe_kv_events {
                 load_records_before_first_batch: true,
                 loads_only: true,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             })
             .await
         }
@@ -210,6 +222,7 @@ macro_rules! impl_subscribe_kv_events {
         async fn subscribe_kv_events_asking(
             &self,
             start_sequence_number: u64,
+            publisher_incarnation: u64,
             load_records_before_first_batch: bool,
         ) -> Result<tonic::Streaming<$crate::common_proto::KvEventBatch>, tonic::Status> {
             self.subscribe($crate::common_proto::SubscribeKvEventsRequest {
@@ -217,6 +230,7 @@ macro_rules! impl_subscribe_kv_events {
                 load_records_before_first_batch,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation,
             })
             .await
         }
