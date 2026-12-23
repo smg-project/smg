@@ -855,7 +855,7 @@ fn in_place_take_resync_records_member_joined_metric_and_runtime_total() {
             series.read("smg_kv_event_resyncs_total", &["reason=\"member_joined\""],),
             Some(1.0)
         );
-        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(0.0));
+        assert_eq!(series.read("smg_kv_index_blocks", &[]), Some(1.0));
         assert_eq!(
             rt.kv_event_totals().map(|t| t.member_joined_resyncs),
             Some(1)

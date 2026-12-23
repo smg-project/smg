@@ -361,7 +361,7 @@ async fn simultaneous_upper_rank_registration_triggers_no_spurious_resync() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn live_only_late_upper_rank_keeps_healthy_blocks_and_marks_late_rank_degraded() {
+async fn a_late_upper_rank_on_a_stream_that_served_no_snapshot_changes_nothing() {
     let (feed, mut bed) = LateRankBed::new();
     let rank0 = bed.upsert_rank(RANK0_URL, 0, 2).expect("rank 0 row");
     let (stop, stopped) = watch::channel(false);
@@ -382,14 +382,10 @@ async fn live_only_late_upper_rank_keeps_healthy_blocks_and_marks_late_rank_degr
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
             bed.subscribes.try_recv().is_err(),
-            "live-only relay must not reconnect destructively on late upper-rank join"
+            "a stream that served no snapshot is not reconnected for a late rank"
         );
         bed.assert_blocks(rank0, 0, &[3]);
-        assert_eq!(
-            bed.tables.lane_metrics().get(&rank1),
-            Some(&(0, true)),
-            "late upper rank on live-only relay must be marked degraded immediately"
-        );
+        assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(0, false)));
 
         tx1.send(Ok(ranked_delta(0, 2, 5)))
             .expect("send rank 0 follow-up delta on retained stream");
@@ -414,11 +410,12 @@ async fn live_only_late_upper_rank_keeps_healthy_blocks_and_marks_late_rank_degr
             Some(KvCursor {
                 applied: 2,
                 replay_pending: false,
-                degraded: true,
+                degraded: false,
                 publisher_incarnation: 0,
-            })
+            }),
+            "the late rank's lane is fed from its next delta, as before"
         );
-        assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(1, true)));
+        assert_eq!(bed.tables.lane_metrics().get(&rank1), Some(&(1, false)));
         let rank0_worker = bed
             .objects
             .registry()

@@ -416,7 +416,7 @@ impl KvAdapter {
                 feed.has_other_ranks.store(true, Ordering::Release);
             }
         }
-        self.tables.take_lane(row);
+        self.tables.removed(row);
         // Published after the clear while still holding `rows`: a lock-free fast-path admission
         // sees the entry only once the lane is cleared, and until then waits in `applied`.
         self.publish_written(&rows);
@@ -607,11 +607,9 @@ impl KvAdapter {
         {
             return;
         }
-        if let Some(row) = self
-            .routed(id, rank)
-            .filter(|&r| self.tables.has_lane(r, rank))
-        {
-            notify_resyncs(self.tables.plan_rank(&[id], row, rank));
+        let routed = self.routed(id, rank);
+        if routed.is_some_and(|row| self.tables.has_lane(row, rank)) {
+            notify_resyncs(self.tables.plan_rank(&[id], rank));
         }
     }
 
@@ -860,6 +858,8 @@ impl KvEventSink for KvAdapter {
     }
 
     fn reconnected(&self, id: WorkerId) {
+        // What the connection before served or skipped says nothing of this one.
+        self.resyncs.clear_seen(id, 0);
         for (row, applied) in self.written_by(id) {
             let locked = applied.state.lock();
             if locked.released {
@@ -907,9 +907,7 @@ impl KvEventSink for KvAdapter {
                     }
                     missed += self.tables.resync(row, None, reason);
                 }
-                if reason != ResyncReason::SnapshotAbandoned {
-                    self.resyncs.clear_seen_ranks(id);
-                }
+                self.resyncs.clear_seen(id, SNAPSHOT_BIT);
             }
         }
         if let Some(feed) = feed {
@@ -933,10 +931,11 @@ impl KvEventSink for KvAdapter {
         let (mut feed, mut missed) = (None, 0);
         let (watch, fresh) = self.resyncs.take(id, || {
             feed = self.feeds.lock().get(&id).cloned();
+            // Each row's state is held through its reset, as in `resync`.
             for (row, applied) in self.written_by(id) {
-                if !applied.state.lock().released {
+                let locked = applied.state.lock();
+                if !locked.released {
                     missed += self.tables.resync_in_place(row);
-                    applied.blocks.store(0, Ordering::Release);
                 }
             }
         })?;
@@ -950,7 +949,6 @@ impl KvEventSink for KvAdapter {
             }
             if fresh {
                 Metrics::record_kv_event_resync(&feed.url, "member_joined");
-                Metrics::set_kv_index_blocks(&feed.url, 0);
                 if let Some(rt) = rt {
                     rt.record_kv_event_member_joined_resync();
                 }

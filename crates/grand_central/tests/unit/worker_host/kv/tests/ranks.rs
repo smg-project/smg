@@ -1546,7 +1546,11 @@ fn late_upper_rank_after_skipped_batch_schedules_in_place_resync_once() {
     assert_eq!(applied.applied, 1);
     assert_eq!(*applied.changes.borrow(), 1);
     assert_eq!(f.sink.cursor(f.lower, 0).map(|c| c.applied), Some(0));
-    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 0);
+    assert_eq!(
+        f.tables.indexed_blocks(f.lower, 0),
+        1,
+        "the blocks stay until the fresh snapshot replaces them"
+    );
 
     let second = f.sink.take_resync(f.lower).expect("resync watch");
     assert!(!second.resynced, "second take_resync is a no-op");
@@ -1863,7 +1867,7 @@ fn on_time_upper_rank_registration_during_first_snapshot_triggers_no_resync() {
                     held_locked = true;
                     break;
                 }
-            } else if f_ref.host.objects.rank_row(f_ref.lower, 1).is_some() {
+            } else if reg_thread.is_finished() {
                 break;
             }
             std::thread::yield_now();
@@ -1971,69 +1975,126 @@ fn on_time_upper_rank_registration_during_first_snapshot_triggers_no_resync() {
 }
 
 #[test]
-fn departing_active_upper_rank_promotes_shadowed_duplicate_and_resyncs() {
+fn restating_the_active_row_beside_a_shadow_requests_no_resync() {
     let f = Ranked::new();
+    let upper = f.upper();
+    let _shadow = f.write(rank_facts("http://a:8000#1-shadow", URL, 1));
     let store = |hash| Data::Stored(wide_store(hash, 16));
-    let snapshot_facts = |sequence| BatchFacts {
+    let chunk = BatchFacts {
         snapshot: Some(SnapshotChunk::default()),
-        ..facts(sequence)
+        ..facts(10)
     };
-    let active = f.upper();
-    let shadow = f.write(rank_facts("http://a:8000#1-shadow", URL, 1));
-    assert_eq!(f.host.objects.rank_row(f.lower, 1), Some(active));
-
-    assert_eq!(
-        f.sink
-            .admit(f.lower, 0, snapshot_facts(10), &batch([store(1)])),
-        BatchOutcome::Applied
-    );
-    assert_eq!(
-        f.sink
-            .admit(f.lower, 1, snapshot_facts(10), &batch([store(2)])),
-        BatchOutcome::Applied
-    );
-    assert_eq!(f.tables.indexed_blocks(active, 1), 1);
-    assert_eq!(f.tables.indexed_blocks(shadow, 1), 0);
-
-    // Case 1: Objects::remove -> Objects::end -> Held::leave promotes shadow.
+    for rank in [0, 1] {
+        assert_eq!(
+            f.sink.admit(f.lower, rank, chunk, &batch([store(1)])),
+            BatchOutcome::Applied
+        );
+    }
     let watch = f.sink.take_resync(f.lower).expect("watch");
-    assert_eq!(*watch.changes.borrow(), 0);
-    let rev = f.host.objects.read_row(active).expect("active").revision;
-    assert!(f.host.objects.remove(&f.store, active, rev).is_some());
-    assert_eq!(f.host.objects.rank_row(f.lower, 1), Some(shadow));
+
+    let mut relabeled = rank_facts(UPPER, URL, 1);
+    relabeled.labels.insert("zone".into(), "a".into());
+    assert_eq!(f.write(relabeled), upper);
     assert_eq!(
         *watch.changes.borrow(),
-        1,
-        "promoting a shadowed duplicate on Objects::end must schedule resync"
+        0,
+        "a row restated in place joins nothing"
     );
-    assert!(f.sink.take_resync(f.lower).expect("watch").resynced);
-    assert_eq!(
-        f.sink
-            .admit(f.lower, 1, snapshot_facts(11), &batch([store(2)])),
-        BatchOutcome::Applied
-    );
-    assert_eq!(f.tables.indexed_blocks(shadow, 1), 1);
+}
 
-    // Case 2: handed replacement in Objects::put_beside -> Held::leave promotes shadow2.
-    let shadow2 = f.write(rank_facts("http://a:8000#1-shadow2", URL, 1));
-    let watch2 = f.sink.take_resync(f.lower).expect("watch2");
-    assert_eq!(*watch2.changes.borrow(), 1);
-    let mut next_life = rank_facts("http://a:8000#1-shadow", URL, 1);
-    next_life.incarnation = 2;
-    let _replaced = f.write(next_life);
-    assert_eq!(f.host.objects.rank_row(f.lower, 1), Some(shadow2));
+#[test]
+fn a_feed_at_another_address_requests_no_resync_on_the_snapshot_of_the_one_before() {
+    let f = Ranked::new();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let chunk = BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(10)
+    };
     assert_eq!(
-        *watch2.changes.borrow(),
-        2,
-        "promoting a shadowed duplicate via put_beside handed leave must schedule resync"
-    );
-    assert!(f.sink.take_resync(f.lower).expect("watch2").resynced);
-    assert_eq!(
-        f.sink
-            .admit(f.lower, 1, snapshot_facts(12), &batch([store(2)])),
+        f.sink.admit(f.lower, 0, chunk, &batch([store(1)])),
         BatchOutcome::Applied
     );
-    assert_eq!(f.tables.indexed_blocks(shadow2, 1), 1);
+    let watch = f.sink.take_resync(f.lower).expect("watch");
+
+    f.cut_to(OTHER);
+    f.open_at(OTHER);
+    f.sink.reconnected(f.lower);
+    assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
+    assert_eq!(f.admit(1, 1, store(3)), BatchOutcome::Skipped);
+    let _upper = f.write(rank_facts(FOURTH, OTHER, 1));
+    assert_eq!(
+        *watch.changes.borrow(),
+        0,
+        "a connection that served no snapshot is asked for none"
+    );
+    assert!(!f.sink.take_resync(f.lower).expect("watch").resynced);
+    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 1);
+}
+
+/// A rank 0 stream whose snapshot skipped rank 1's chunk, as an abandoned snapshot leaves it.
+fn skipped_in_a_snapshot() -> Ranked {
+    let f = Ranked::new();
+    let chunk = BatchFacts {
+        snapshot: Some(SnapshotChunk::default()),
+        ..facts(10)
+    };
+    let one = batch([Data::Stored(wide_store(1, 16))]);
+    assert_eq!(f.sink.admit(f.lower, 0, chunk, &one), BatchOutcome::Applied);
+    assert_eq!(f.sink.admit(f.lower, 1, chunk, &one), BatchOutcome::Skipped);
+    f
+}
+
+#[test]
+fn a_late_join_after_an_abandoned_snapshot_waits_for_its_retry() {
+    let f = skipped_in_a_snapshot();
+    f.sink
+        .resync(f.lower, None, ResyncReason::SnapshotAbandoned);
+    let watch = f.sink.take_resync(f.lower).expect("watch");
+    let _upper = f.upper();
+    assert_eq!(
+        *watch.changes.borrow(),
+        0,
+        "the retry from zero already brings the late rank"
+    );
+    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 1);
+}
+
+#[test]
+fn an_in_place_resync_keeps_the_blocks_an_abandoned_snapshot_retained() {
+    let f = skipped_in_a_snapshot();
+    let _upper = f.upper();
+    f.sink
+        .resync(f.lower, None, ResyncReason::SnapshotAbandoned);
+    assert!(f.sink.take_resync(f.lower).expect("watch").resynced);
+    assert_eq!(f.sink.cursor(f.lower, 0).map(|c| c.applied), Some(0));
+    assert_eq!(
+        f.tables.indexed_blocks(f.lower, 0),
+        1,
+        "the join's resync resets cursors, never blocks"
+    );
+    f.sink.resync(f.lower, None, ResyncReason::Snapshot);
+    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 0);
+}
+
+#[test]
+fn an_in_place_resync_holds_a_rows_state_through_its_reset() {
+    let f = skipped_in_a_snapshot();
+    let _upper = f.upper();
+    let state = f.sink.applied(f.lower, (f.lower, 0));
+    let (state, _) = state.expect("the row's state");
+    // Held again 20 ms later: the reset, which waits at the lane, runs inside the hold.
+    let held_at_its_reset = || {
+        state.try_lock().is_none().then(|| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            state.try_lock().is_none()
+        })
+    };
+    let resync = || assert!(f.sink.take_resync(f.lower).expect("watch").resynced);
+    let held = at_its_clear(&f.tables, f.lower, 0, 11, resync, held_at_its_reset);
+    assert!(
+        held,
+        "another stream could claim the row ahead of the reset"
+    );
 }
 
 #[test]
