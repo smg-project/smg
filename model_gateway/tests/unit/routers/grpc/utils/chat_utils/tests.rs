@@ -5775,6 +5775,67 @@ fn a_v4_checkpoint_with_a_parts_template_keeps_a_text_part_messages_text() {
     );
 }
 
+/// Through the V4.1 encoder, a request that opens with a user message gets its tools on an empty
+/// system message at the start, as DeepSeek's API writes them; `normalize` leaves the messages as
+/// sent, so validation names the client's positions and an HTTP engine receives them unchanged.
+#[test]
+fn a_deepseek_v41_prompt_writes_the_tools_on_a_system_message_at_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let body = json!({
+        "model": "deepseek-flash",
+        "thinking": {"type": "disabled"},
+        "tools": [{"type": "function", "function": {"name": "get_weather",
+            "description": "Get the weather.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                "required": ["city"]}}}],
+        "messages": [
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": "S"},
+            {"role": "user", "content": "b"}
+        ]
+    });
+    let mut request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    openai_protocol::validated::Normalizable::normalize(&mut request);
+    assert_eq!(
+        serde_json::to_value(&request.messages).unwrap(),
+        body["messages"],
+        "normalizing keeps the messages as sent"
+    );
+    let text = process_chat_messages(&request_as_rendered(&request), &tokenizer, None)
+        .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+        .text;
+    assert!(
+        text.starts_with(
+            "<\u{FF5C}begin\u{2581}of\u{2581}sentence\u{FF5C}><\u{FF5C}System\u{FF5C}>\n\n## Tools\n\n"
+        ),
+        "the tools open the prompt: {text:?}"
+    );
+    assert!(
+        text.ends_with(concat!(
+            "<\u{FF5C}User\u{FF5C}>a<\u{FF5C}System\u{FF5C}>S<\u{FF5C}User\u{FF5C}>b",
+            "<\u{FF5C}Assistant\u{FF5C}></think>"
+        )),
+        "the later system message carries no tools: {text:?}"
+    );
+}
+
 /// The chat template `HuggingFaceTB/nanowhale-100m-base` ships beside its
 /// DeepSeek V4 architecture: DeepSeek-V3's turns.
 const NANOWHALE_TEMPLATE: &str = r"{% if not add_generation_prompt is defined %}{% set add_generation_prompt = false %}{% endif %}{% set ns = namespace(is_first=false, is_tool=false, is_output_first=true, system_prompt='', is_first_sp=true) %}{%- for message in messages %}{%- if message['role'] == 'system' %}{%- if ns.is_first_sp %}{% set ns.system_prompt = ns.system_prompt + message['content'] %}{% set ns.is_first_sp = false %}{%- else %}{% set ns.system_prompt = ns.system_prompt + '

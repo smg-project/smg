@@ -1507,9 +1507,8 @@ fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
 
 /// The DeepSeek V4 and V4.1 renderers write the request's response format
 /// (the gateway's `response_format` kwarg) as the encoder's
-/// `## Response Format:` block after the tools on the system message that
-/// carries them, or, without tools, on a system message at the very start
-/// (V4 puts both there in any case). The prompts compared whole (thinking off) are DeepSeek's API's
+/// `## Response Format:` block after the tools, both on a system message at
+/// the very start. The prompts compared whole (thinking off) are DeepSeek's API's
 /// for these requests (deepseek-recipe 0.2.3, whose prompt token counts the
 /// live API matched); the other checks pin where the block goes.
 /// V4 writes nothing for a `json_object`, for which the API writes a sentence
@@ -1618,8 +1617,9 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
     let format_at = text.find("## Response Format:").expect("the format block");
     assert!(effort_at < format_at, "{text}");
 
-    // With tools, the block follows them on the same system message, also
-    // where V4.1's first system message stands past the conversation's start.
+    // With tools, the block follows them on the same system message, at the
+    // very start: V4.1 puts an empty one first even where the conversation
+    // holds a system message further on, which renders without either.
     let tool = [
         json!({"type": "function", "function": {"name": "get_weather",
         "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
@@ -1646,12 +1646,17 @@ fn the_deepseek_renderers_write_the_requests_response_format() {
         Some(json_schema.clone()),
         off,
     );
-    let system_at = text.find("<｜System｜>SYS2 json").expect("the system turn");
     let tools_at = text.find("get_weather").expect("the tools block");
     let format_at = text.find("## Response Format:").expect("the format block");
-    assert!(system_at < tools_at && tools_at < format_at, "{text}");
     assert!(
-        text.contains(&format!("{}<｜User｜>USR3 json", block(schema))),
+        text.starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools") && tools_at < format_at,
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "{}<｜User｜>USR1 json<｜System｜>SYS2 json<｜User｜>USR3 json",
+            block(schema)
+        )),
         "{text}"
     );
 

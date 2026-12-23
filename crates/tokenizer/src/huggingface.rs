@@ -5181,9 +5181,8 @@ fn continues_final_assistant_message(
 /// DeepSeek V4.1 chat-template shim. Order: resolve `reasoning_effort` ->
 /// resolve the thinking mode -> `drop_thinking` -> stamp `wo_eos` on a
 /// trailing assistant message when `continue_final_message` asks -> encode,
-/// the encoder rendering the request's tools on the first system message (the
-/// engine's rule) and the request's response format after them, or, without
-/// tools, on a system message at the very start (DeepSeek's API's rule).
+/// the encoder rendering the request's tools, then its response format, on a
+/// system message at the very start (DeepSeek's API's rule).
 ///
 /// `continue_final_message` with a trailing assistant message is the
 /// encoder's `wo_eos` route (no EOS, no generation header). The gateway sends
@@ -5233,12 +5232,10 @@ fn apply_deepseek_v41(
     // A developer message reaches the encoder as written, as the engine's
     // renderer hands it to its tokenizer wrapper (no developer-to-system
     // rewrite on this path, see `apply_deepseek_v4`); the request's tools
-    // go to the encoder as they stand, and it renders them on the first
-    // system message. The request's response format goes to the encoder
-    // too, which writes it as the `## Response Format:` block after the
-    // tools on that same message, or, without tools, on a system message at
-    // the very start, as DeepSeek's API renders it; the output constraint
-    // still enforces it.
+    // go to the encoder as they stand. The request's response format goes
+    // to the encoder too, which writes it as the `## Response Format:` block
+    // after the tools, both on a system message at the very start, as
+    // DeepSeek's API renders them; the output constraint still enforces it.
     let response_format = deepseek_response_format(params, true);
 
     let effort_kwarg = params

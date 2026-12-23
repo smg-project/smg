@@ -1395,6 +1395,26 @@ fn effort_table_of(tiers: &HashMap<String, u8>) -> deepseek_v41::EffortTable {
     }
 }
 
+/// The tools as the generator laid them, by the checkpoint's rule: on the first system message
+/// wherever it stands (`mid_system_with_tools`). Twin of the one in `deepseek_v41_renderer.rs`.
+fn as_the_generator_laid(
+    mut messages: Vec<Value>,
+    tools: Option<&[Value]>,
+) -> (Vec<Value>, Option<&[Value]>) {
+    let later_system = messages
+        .first()
+        .is_some_and(|first| first["role"] != "system")
+        .then(|| messages.iter().position(|m| m["role"] == "system"))
+        .flatten();
+    match (tools.filter(|tools| !tools.is_empty()), later_system) {
+        (Some(tools), Some(index)) => {
+            messages[index]["tools"] = Value::Array(tools.to_vec());
+            (messages, None)
+        }
+        _ => (messages, tools),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct IdCase {
     name: String,
@@ -1490,8 +1510,9 @@ fn the_recorded_prompts_of_the_real_vocabulary_encode_the_same_by_segments() {
         // replay of the same recordings does.
         let messages =
             developer_messages_as_system(&case.messages).unwrap_or_else(|| case.messages.clone());
+        let (messages, tools) = as_the_generator_laid(messages, case.tools.as_deref());
         let marked = tok
-            .render_marked(Cow::Owned(messages), params)
+            .render_marked(Cow::Owned(messages), ChatTemplateParams { tools, ..params })
             .map(|(marked, _)| marked)
             .unwrap_or_else(|e| panic!("case {}: {e}", case.name));
         let segments = marks::segments(&marked).expect("paired marks");
