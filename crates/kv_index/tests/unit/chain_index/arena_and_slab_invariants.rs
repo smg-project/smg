@@ -111,13 +111,13 @@ fn apply_stored_child_table_grow_waits_for_inflight_claims() {
     let old_table = parent.children.load(Ordering::Acquire);
     assert_eq!(v0 & 1, 0);
     assert_ne!(old_table, NONE);
-    assert_eq!(index.arena.table_slots(old_table), MIN_TABLE_SLOTS);
-    assert_eq!(index.arena.table_live(old_table), MIN_TABLE_SLOTS);
+    assert_eq!(index.arena.table_slots(old_table), 2);
+    assert_eq!(index.arena.table_live(old_table), 2);
     assert_eq!(parent_writer.inflight.load(Ordering::Acquire), 0);
 
     let branch2_key = index.child_key(1, branch2[1].0);
-    let old_words = index.arena.words(old_table + 2, 2 * MIN_TABLE_SLOTS);
-    let branch2_slot = (0..MIN_TABLE_SLOTS)
+    let old_words = index.arena.words(old_table + 2, 2 * 2);
+    let branch2_slot = (0..2)
         .find(|&slot| old_words[2 * slot].load(Ordering::Acquire) == branch2_key)
         .expect("branch2 slot");
     let branch2_entry = old_words[2 * branch2_slot + 1].load(Ordering::Acquire);
