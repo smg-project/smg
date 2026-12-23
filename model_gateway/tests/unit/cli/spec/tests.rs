@@ -18,10 +18,27 @@ fn parse(args: &[&str]) -> Result<Spec, clap::Error> {
 
 #[test]
 fn spec_command_passes_clap_debug_assert_and_lists_only_get_and_apply() {
+    let command = Spec::command();
+    let names: Vec<_> = command
+        .get_subcommands()
+        .map(|sub| sub.get_name())
+        .collect();
+    assert_eq!(names, ["get", "apply"]);
+    let apply = command.find_subcommand("apply").expect("apply subcommand");
+    let flags: Vec<_> = apply
+        .get_arguments()
+        .filter_map(|arg| arg.get_long())
+        .collect();
+    assert_eq!(flags, ["dry-run", "expected-digest"]);
+
     Spec::command().debug_assert();
-    let help = Spec::command().render_help().to_string();
-    assert!(help.contains("get"), "{help}");
-    assert!(help.contains("apply"), "{help}");
+
+    let short_help = Spec::command().render_help().to_string();
+    assert!(!short_help.contains("--spec-file"), "{short_help}");
+    assert!(!short_help.contains("roll back"), "{short_help}");
+
+    let help = Spec::command().render_long_help().to_string();
+    assert!(help.contains("--spec-file"), "{help}");
     assert!(!help.contains("rollback"), "{help}");
     assert!(!help.contains("roll back"), "{help}");
 
@@ -29,10 +46,9 @@ fn spec_command_passes_clap_debug_assert_and_lists_only_get_and_apply() {
     let apply_help = command
         .find_subcommand_mut("apply")
         .expect("apply subcommand")
-        .render_help()
+        .render_long_help()
         .to_string();
-    assert!(apply_help.contains("--dry-run"), "{apply_help}");
-    assert!(apply_help.contains("--expected-digest"), "{apply_help}");
+    assert!(apply_help.contains("--spec-file"), "{apply_help}");
     assert!(!apply_help.contains("--unguarded"), "{apply_help}");
 }
 

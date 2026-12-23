@@ -27,6 +27,8 @@ use tonic::metadata::AsciiMetadataValue;
 use url::Url;
 
 /// Read or preview a Grand Central controller's policy spec
+///
+/// To change the running spec, edit the controller's --spec-file.
 #[derive(Parser, Debug)]
 #[command(bin_name = "smg spec")]
 pub(super) struct Spec {
@@ -48,6 +50,8 @@ enum Operation {
     /// Write the current document to stdout and its metadata to stderr
     Get,
     /// Dry-run up to 128 KiB of YAML or JSON (.json) against the leader
+    ///
+    /// To change the running spec, edit the controller's --spec-file.
     Apply {
         file: PathBuf,
         /// Validate without changing the running spec (required)

@@ -446,13 +446,14 @@ async fn spec_rejects_writes_rollback_and_gateway_arguments_before_dialing() -> 
         "--ca-cert",
         "get",
         "apply",
+        "--spec-file",
     ] {
         assert!(help.contains(word), "{help}");
     }
     assert!(!help.contains("rollback"), "{help}");
     assert!(!help.contains("roll back"), "{help}");
     let (help, _) = command(url, "operator", &["apply", "--help"], 0).await?;
-    for flag in ["--dry-run", "--expected-digest"] {
+    for flag in ["--dry-run", "--expected-digest", "--spec-file"] {
         assert!(help.contains(flag), "{help}");
     }
     assert!(!help.contains("--unguarded"), "{help}");
@@ -464,7 +465,10 @@ async fn spec_rejects_writes_rollback_and_gateway_arguments_before_dialing() -> 
             &["apply", "policy.yaml", "--expected-digest", "sha256:abc"],
             "--dry-run",
         ),
-        (&["apply", "policy.yaml", "--unguarded"], "--unguarded"),
+        (
+            &["apply", "policy.yaml", "--unguarded"],
+            "unexpected argument '--unguarded'",
+        ),
         (
             &["apply", "--dry-run", "--unguarded", "policy.yaml"],
             "unexpected argument '--unguarded'",
