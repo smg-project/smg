@@ -914,7 +914,7 @@ impl Room for AgedRoom {
         self.0.arrives(part, pools, band)
     }
 
-    fn measure(&self, band: i32) -> Measure {
+    fn measure(&self, band: Option<i32>) -> Measure {
         self.0.measure(band)
     }
 

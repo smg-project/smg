@@ -270,9 +270,9 @@ impl Room for Pool {
 
     /// The room's one load limit: its ceiling for the band less what is
     /// booked, in requests or in tokens, as the load limit counts.
-    fn measure(&self, band: i32) -> Measure {
+    fn measure(&self, band: Option<i32>) -> Measure {
         self.measures.set(self.measures.get() + 1);
-        let level = self.entries.level_of(band);
+        let level = band.map_or(0, |band| self.entries.level_of(band));
         let ceiling = self.entries.ceiling_of(level, f64::from(self.free.get()));
         let by_tokens = self.by_tokens.get();
         Measure {

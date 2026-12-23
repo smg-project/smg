@@ -914,7 +914,7 @@ fn request_scales_order_and_switch_dynamically_and_update_across_spec_push() {
             }
             self.inner.candidate(part, pools, band)
         }
-        fn measure(&self, _: i32) -> Measure {
+        fn measure(&self, _: Option<i32>) -> Measure {
             Measure {
                 room: f64::INFINITY,
                 request_room: self.req_room.get(),
@@ -1133,7 +1133,7 @@ fn smallest_first_clears_too_large_on_scale_switch_and_re_measure() {
         fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
             self.fits_both(part) && self.inner.candidate(part, pools, band)
         }
-        fn measure(&self, _: i32) -> Measure {
+        fn measure(&self, _: Option<i32>) -> Measure {
             let (p, o) = (self.prompt_room.get(), self.output_room.get());
             let (request_room, request_terms) = if p <= o {
                 (p, Self::PROMPT)
@@ -1751,4 +1751,180 @@ fn drained_smallest_first_band_clears_interleave_credits_while_other_band_waits(
         "draining a band by turn cleared leftover credits"
     );
     assert_eq!(stands(&tickets, s1), None);
+}
+
+#[test]
+fn aged_only_interleave_measures_level_zero_when_lowered_band_is_closed() {
+    use serde_json::json;
+    use smg_worker::{
+        load::state::one_rank_load_reqs_only,
+        test_support::worker_with_model_aliases,
+        worker::{WorkerStatus, WorkerType},
+    };
+
+    use crate::{
+        engine::{
+            framework::admission::{RequestTerms, FIRST},
+            in_process::{lists::PublishedList, task::tests::publish_reports},
+            FixedFacts, Unplaced,
+        },
+        stages::StageRegistry,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "default": {
+                "filter": ["healthy", { "has-capacity": { "refuse_when_all_overloaded": true } }],
+                "pick": "round-robin"
+            }
+        },
+        "admissions": {
+            ADMISSION: {
+                "load_limits": {
+                    "single": [
+                        {
+                            "limit": 100,
+                            "metrics": [
+                                { "name": "load.running", "multiplier": 10 },
+                                { "name": "sent.requests" },
+                                { "name": "request.prompt_tokens" }
+                            ]
+                        },
+                        {
+                            "limit": 100,
+                            "metrics": [
+                                { "name": "load.running", "multiplier": 12 },
+                                { "name": "request.max_output_tokens" }
+                            ]
+                        }
+                    ]
+                },
+                "scheduler": {
+                    "mode": "enforce",
+                    "retry_after_s": { "min": 1, "max": 2 },
+                    "queues": [
+                        {
+                            "priority": 10,
+                            "size": 16,
+                            "timeout_ms": 5000,
+                            "limit_percent": 100,
+                            "order": "fifo"
+                        },
+                        {
+                            "priority": 0,
+                            "size": 16,
+                            "timeout_ms": 5000,
+                            "starvation_threshold_ms": 500,
+                            "limit_percent": 50,
+                            "order": "smallest-first"
+                        }
+                    ]
+                }
+            }
+        },
+        "bindings": [{ "match": { "model": "*" }, "profile": "default", "admission": ADMISSION }]
+    }))
+    .expect("valid two-band spec");
+
+    let catalog = StageRegistry::builtin().holding_requests();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("spec validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let worker = worker_with_model_aliases("http://w0:8000", MODEL, &[], WorkerType::Regular);
+    worker.set_status(WorkerStatus::Ready);
+    let members =
+        PublishedList::with_facts(Arc::from([Arc::clone(&worker)]), |_| FixedFacts::default());
+    let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
+    report.loads[0].num_running_reqs = 5;
+    publish_reports(engine, &HashMap::from([(worker.url().to_owned(), report)]));
+
+    let seed = PlaceRequest {
+        priority: 0,
+        ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+    };
+    assert!(
+        matches!(engine.place(&seed), Err(Unplaced::Held(_))),
+        "50% band is closed at load.running=5"
+    );
+
+    let in_force = engine.document.load_full();
+    let room = in_force
+        .room(ADMISSION, MODEL, FIRST)
+        .expect("staffed room");
+    let output_scale = RequestTerms {
+        prompt: 0.0,
+        output: 1.0,
+    };
+    assert_eq!(room.entries().level_of(0), 1);
+    assert_eq!(room.entries().level_of(10), 0);
+    assert_eq!(
+        LoadLimits::measure(&room, 1),
+        Measure::FULL,
+        "50% lowered band is closed"
+    );
+    assert_eq!(
+        LoadLimits::measure(&room, 0).request_terms,
+        output_scale,
+        "whole ceiling is open with output tightest (40% vs 50%)"
+    );
+
+    let tickets = Tickets::under(&*in_force);
+    let now = Instant::now();
+    let ask = |band, seed, tokens, output| Asked {
+        part: Part {
+            tokens,
+            uncached: 0,
+            output,
+        },
+        ..asked(band, seed)
+    };
+    assert!(
+        Room::book(&*room, PART, FIRST, None),
+        "hold the one level-0 slot"
+    );
+    let e0 = held(tickets.admit(&ask(0, 1, 20, 5), &*room, &*in_force, now));
+    let e_head = held(tickets.admit(&ask(0, 2, 20, 5), &*room, &*in_force, now));
+    let e_big_out = held(tickets.admit(&ask(0, 3, 1, 30), &*room, &*in_force, now));
+    let h_high = held(tickets.admit(
+        &ask(10, 4, 1, 1),
+        &*room,
+        &*in_force,
+        now + Duration::from_millis(400),
+    ));
+
+    let t1 = now + AGE;
+    let t2 = t1 + AGE;
+
+    Room::unbook(&*room, PART, FIRST);
+    wake(&tickets, ADMISSION, MODEL, &*room, t1);
+    assert_eq!(
+        stands(&tickets, e0),
+        Some(Wait::Now),
+        "first aged head credits interleave"
+    );
+    assert_eq!(stands(&tickets, e_head), None);
+    assert_eq!(stands(&tickets, e_big_out), None);
+    assert_eq!(stands(&tickets, h_high), None);
+
+    Room::unbook(&*room, PART, FIRST);
+    wake(&tickets, ADMISSION, MODEL, &*room, t1);
+    assert_eq!(
+        stands(&tickets, e_head),
+        Some(Wait::Now),
+        "aged (20, 5) head must not be overtaken by aged (1, 30) when output is tightest at level 0"
+    );
+    assert_eq!(stands(&tickets, e_big_out), None);
+    assert_eq!(stands(&tickets, h_high), None);
+
+    let e_small_out = held(tickets.admit(&ask(0, 5, 30, 2), &*room, &*in_force, t1));
+    Room::unbook(&*room, PART, FIRST);
+    wake(&tickets, ADMISSION, MODEL, &*room, t2);
+    assert_eq!(
+        stands(&tickets, e_small_out),
+        Some(Wait::Now),
+        "aged (30, 2) must interleave ahead of aged (1, 30) under level 0 output scale"
+    );
+    assert_eq!(stands(&tickets, e_big_out), None);
 }

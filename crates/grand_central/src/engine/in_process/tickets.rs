@@ -79,7 +79,8 @@ pub(crate) trait Room {
     fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
-    fn measure(&self, band: i32) -> Measure;
+    /// `None` measures level 0 (the whole ceiling) for starved turns, matching [`Self::book`].
+    fn measure(&self, band: Option<i32>) -> Measure;
     fn request_scales(&self) -> RequestScales {
         RequestScales::NONE
     }
@@ -144,7 +145,7 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).arrives(part, pools, band)
     }
 
-    fn measure(&self, band: i32) -> Measure {
+    fn measure(&self, band: Option<i32>) -> Measure {
         (**self).measure(band)
     }
 
@@ -247,7 +248,7 @@ impl Room for Handed<'_> {
         self.left.get() && Room::arrives(self.room, part, pools, band)
     }
 
-    fn measure(&self, band: i32) -> Measure {
+    fn measure(&self, band: Option<i32>) -> Measure {
         Room::measure(self.room, band)
     }
 
@@ -1442,8 +1443,9 @@ impl File {
         let Some(bs) = order.by_size().filter(|bs| bs.interleave_left(band.0) > 0) else {
             return false;
         };
+        let book_band = aged_only.is_none().then_some(band.0);
         let terms = if bs.has_terms() {
-            let m = room.measure(band.0);
+            let m = room.measure(book_band);
             if aged_only.is_none() && m.full() {
                 return false;
             }
@@ -1474,7 +1476,6 @@ impl File {
             } else if refused == Some(ticket.pools) {
                 continue;
             }
-            let book_band = aged_only.is_none().then_some(band.0);
             if !room.book(ticket.part, ticket.pools, book_band) {
                 if aged_only.is_some() {
                     refused = Some(ticket.pools);

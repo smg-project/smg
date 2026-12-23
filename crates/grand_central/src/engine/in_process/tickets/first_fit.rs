@@ -29,7 +29,7 @@ impl FirstFit {
     #[inline(never)]
     fn measured<'m>(kept: &'m mut Kept, room: &dyn Room, band: i32) -> (&'m Measure, bool) {
         let moved = matches!(kept, Kept::Moved);
-        *kept = Kept::Read(room.measure(band));
+        *kept = Kept::Read(room.measure(Some(band)));
         match kept {
             Kept::Read(measure) => (measure, moved),
             // Not reached: `kept` was written above. `Measure::NONE` turns no part away.

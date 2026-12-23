@@ -316,7 +316,7 @@ impl Chooses for SmallestFirst {
             return Look::End;
         }
         if self.terms.is_some() && !self.measured {
-            let m = room.measure(band);
+            let m = room.measure(Some(band));
             if m.full() {
                 return Look::End;
             }

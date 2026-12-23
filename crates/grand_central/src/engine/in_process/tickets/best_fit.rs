@@ -117,7 +117,7 @@ impl Chooses for BestFit {
         if self.gone == REACH || (self.whole && self.held == self.gone) {
             return Look::End;
         }
-        let measure = room.measure(band);
+        let measure = room.measure(Some(band));
         if measure.full() {
             return Look::End;
         }

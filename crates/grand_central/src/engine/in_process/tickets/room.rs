@@ -51,8 +51,9 @@ impl Room for LoadLimits {
         Self::candidate(self, under) && self.fits_request(under, pools) && self.pass_first()
     }
 
-    fn measure(&self, band: i32) -> Measure {
-        Self::measure(self, self.hold().entries.level_of(band))
+    fn measure(&self, band: Option<i32>) -> Measure {
+        let level = band.map_or(0, |band| self.hold().entries.level_of(band));
+        Self::measure(self, level)
     }
 
     fn request_scales(&self) -> RequestScales {

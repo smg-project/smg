@@ -341,7 +341,7 @@ fn a_deferred_seek_canceled_or_turned_by_an_earlier_eviction_in_seek_all_does_no
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
         }
-        fn measure(&self, band: i32) -> Measure {
+        fn measure(&self, band: Option<i32>) -> Measure {
             self.pool.measure(band)
         }
         fn unbook(&self, part: Part, pools: u8) {
@@ -652,7 +652,7 @@ fn a_deferred_seek_displaced_by_a_higher_band_ticket_stays_deferred_until_head_a
         fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
             self.pool.arrives(part, pools, band)
         }
-        fn measure(&self, band: i32) -> Measure {
+        fn measure(&self, band: Option<i32>) -> Measure {
             self.pool.measure(band)
         }
         fn unbook(&self, part: Part, pools: u8) {
