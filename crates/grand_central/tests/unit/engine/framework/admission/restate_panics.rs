@@ -227,7 +227,7 @@ async fn url_panic_in_read_still_restates_other_worker_and_publishes_latch() {
                 .staffed_into(
                     &limits1,
                     0,
-                    (&other_list, &other_ids, None),
+                    (&other_list, &other_ids, None, true),
                     Some(&join_snap),
                     (&clock, t3),
                     &mut join_deferred,
@@ -777,7 +777,7 @@ fn panic_payload_drops_after_kept_unlocks_and_allows_reentrant_sweep() {
     let (_, faults) = admitted.staffed_into(
         &limits1,
         0,
-        (&other_only, &[ids[1]], None),
+        (&other_only, &[ids[1]], None, true),
         None,
         (&clock, t0 + Duration::from_secs(2)),
         &mut deferred,
@@ -2342,7 +2342,7 @@ fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
                     .staffed_into(
                         &self.limits,
                         0,
-                        (&self.workers, &self.ids, None),
+                        (&self.workers, &self.ids, None, true),
                         None,
                         (&self.clock, self.at),
                         &mut drops,
@@ -2456,7 +2456,7 @@ fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
                     .staffed_into(
                         &limits,
                         0,
-                        (&workers, &ids, None),
+                        (&workers, &ids, None, true),
                         None,
                         (&clock, t0),
                         &mut drops,

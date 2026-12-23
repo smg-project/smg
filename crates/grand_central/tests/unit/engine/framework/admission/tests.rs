@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustc_hash::FxHashSet;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     load::{
@@ -54,6 +55,7 @@ mod ranks;
 mod restate_panics;
 mod shared;
 mod signals;
+pub(super) mod staff_panics;
 mod starting;
 mod window;
 pub(super) use index::run_the_rebind_step;
@@ -64,12 +66,105 @@ const QUEUED: CostTerm = CostTerm::Load(LoadField::Queued);
 const MAX_AGE: Duration = Duration::from_secs(15);
 const COUNT_ONLY: Hold = Hold::NONE;
 
+impl super::Held {
+    fn stand_as(
+        &mut self,
+        new: Self,
+        key: super::Key,
+        wake: Option<&super::InFlightWake>,
+    ) -> Arc<dyn Worker> {
+        self.stand_as_with(new, key, wake, None).0
+    }
+
+    fn join(
+        &mut self,
+        load_limits: &Arc<LoadLimits>,
+        pool: usize,
+        key: super::Key,
+        wake: Option<&super::InFlightWake>,
+    ) {
+        let _ = self.join_with(load_limits, pool, key, wake, (None, None));
+    }
+}
+
+fn dedup_cut(workers: &super::Workers, ids: &[WorkerId], cut: Option<&[u32]>) -> Option<Vec<u32>> {
+    let total = cut.map_or_else(|| ids.len().min(workers.len()), <[u32]>::len);
+    if total <= 1 {
+        return None;
+    }
+    let mut seen_ids = FxHashSet::with_capacity_and_hasher(total, Default::default());
+    let has_dup_id = match cut {
+        Some(c) => c.iter().any(|&p| {
+            let i = p as usize;
+            ids.get(i)
+                .is_some_and(|&id| workers.get(i).is_some() && !seen_ids.insert(id))
+        }),
+        None => ids
+            .iter()
+            .zip(workers.iter())
+            .any(|(&id, _)| !seen_ids.insert(id)),
+    };
+    if !has_dup_id {
+        return None;
+    }
+    let mut seen = FxHashSet::with_capacity_and_hasher(total, Default::default());
+    let mut kept = Vec::with_capacity(total);
+    let mut push = |pos: u32| {
+        let i = pos as usize;
+        if let (Some(&id), Some(w)) = (ids.get(i), workers.get(i)) {
+            if seen.insert((id, super::stated_rank(&w.metadata().spec))) {
+                kept.push(pos);
+            }
+        }
+    };
+    match cut {
+        Some(c) => c.iter().copied().rev().for_each(&mut push),
+        None => (0..ids.len().min(workers.len()) as u32)
+            .rev()
+            .for_each(&mut push),
+    }
+    if kept.len() == total {
+        return None;
+    }
+    kept.reverse();
+    Some(kept)
+}
+
 impl Admitted {
+    pub(crate) fn staffed_into_pools(
+        &self,
+        load_limits: &Arc<LoadLimits>,
+        pools: &[Option<super::PoolJoin<'_>>],
+        loads: Option<&Arc<LoadSnapshot>>,
+        (clock, now): (&DecisionClock, Instant),
+        deferred: &mut super::DeferredDrops,
+        hooks: (impl FnMut(usize) -> bool, impl FnMut(usize)),
+    ) -> (bool, u64) {
+        let cuts: Vec<Option<Vec<u32>>> = pools
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_ref()
+                    .and_then(|&(_, (workers, _, ids, cut, _))| dedup_cut(workers, ids, cut))
+            })
+            .collect();
+        let deduped: Vec<Option<super::PoolJoin<'_>>> = pools
+            .iter()
+            .zip(&cuts)
+            .map(|(entry, dedup)| {
+                entry.map(|(pool, (workers, live, ids, cut, labels))| {
+                    (pool, (workers, live, ids, dedup.as_deref().or(cut), labels))
+                })
+            })
+            .collect();
+        self.staffed_into_pools_with(load_limits, &deduped, loads, (clock, now), deferred, hooks)
+    }
+
     pub(crate) fn staffed_into(
         &self,
         load_limits: &Arc<LoadLimits>,
         pool: usize,
-        listed: (&super::Workers, &[WorkerId], Option<&[u32]>),
+        listed: (&super::Workers, &[WorkerId], Option<&[u32]>, bool),
         loads: Option<&LoadSnapshot>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut super::DeferredDrops,
@@ -84,9 +179,13 @@ impl Admitted {
                 h
             }
         });
-        let list = (listed.0, None, listed.1, listed.2, cut_id);
+        let dedup = (!listed.3)
+            .then(|| dedup_cut(listed.0, listed.1, listed.2))
+            .flatten();
+        let cut = dedup.as_deref().or(listed.2);
+        let list = (listed.0, None, listed.1, cut, cut_id);
         let loads = loads.map(|l| Arc::new(l.clone()));
-        self.staffed_into_pools(
+        self.staffed_into_pools_with(
             load_limits,
             &[Some((pool, list))],
             loads.as_ref(),
@@ -109,12 +208,19 @@ impl Admitted {
         self.staffed_into(
             load_limits,
             pool,
-            listed,
+            (listed.0, listed.1, listed.2, false),
             loads,
             (clock, now),
             &mut deferred,
         )
         .0
+    }
+
+    pub(crate) fn swept(&self, clock: &DecisionClock, now: Instant) -> (super::DeferredDrops, u64) {
+        let mut deferred = super::DeferredDrops::default();
+        self.swept_into(clock, now, &mut deferred);
+        let faults = deferred.faults();
+        (deferred, faults)
     }
 
     pub(crate) fn staffed_published(
@@ -3776,9 +3882,16 @@ fn unwind_during_staffed_does_not_publish_uncounted_rebound_membership() {
         admitted
             .verdicts(&lim, Some(-100))
             .overloaded(Role::Single, (id_a, 0)),
-        None,
-        "unwind during staffed must not publish A's uncounted rebound membership as overloaded"
+        Some(false),
+        "atomic staffed unwind must keep A's active membership published and unretired"
     );
+    assert!(admitted
+        .kept
+        .lock()
+        .workers
+        .get(&(id_a, 0))
+        .expect("A stays bound")
+        .holds(&a1));
 
     admitted.swept(&clock, now + Duration::from_secs(1));
     assert_eq!(
@@ -3786,7 +3899,7 @@ fn unwind_during_staffed_does_not_publish_uncounted_rebound_membership() {
             .verdicts(&lim, Some(-100))
             .overloaded(Role::Single, (id_a, 0)),
         Some(false),
-        "next sweep must reconcile A back to its standing list, publish senders, and restate it"
+        "next sweep must keep A on its standing list and restated"
     );
     assert!(admitted.member_of(&lim, 0, (id_b, 0)).is_none());
     assert!(admitted
@@ -3794,7 +3907,7 @@ fn unwind_during_staffed_does_not_publish_uncounted_rebound_membership() {
         .lock()
         .workers
         .get(&(id_a, 0))
-        .expect("A restored")
+        .expect("A stays bound")
         .holds(&a1));
 
     drop(l_a1);
@@ -3803,7 +3916,7 @@ fn unwind_during_staffed_does_not_publish_uncounted_rebound_membership() {
 }
 
 #[test]
-fn unwind_during_staffed_retains_dirty_key_when_replaced_object_stays_named() {
+fn unpublished_rebind_retains_dirty_key_when_replaced_object_stays_named() {
     let mut admitted = Admitted::new(1);
     admitted.admit(
         "live",
@@ -3831,27 +3944,37 @@ fn unwind_during_staffed_retains_dirty_key_when_replaced_object_stays_named() {
         Some(false)
     );
 
-    let b = ready_worker("http://unwind-b:8000", MODEL);
-    let id_b = worker_id(&*b);
-    let l_ab: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&a2), Arc::clone(&b)]);
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _hook = on_join_runtime_state(|worker| {
-            assert_ne!(
-                worker.url(),
-                "http://unwind-b:8000",
-                "simulated runtime_state panic on B"
-            );
-        });
-        admitted.staffed(&lim, 0, (&l_ab, &[id_a, id_b], None), None, &clock, now);
-    }));
-    assert!(result.is_err(), "worker B runtime_state panic must unwind");
+    // Simulate a committed-but-unpublished rebind to already-named A2 with (id_a, 0) left dirty.
+    let (old, _) = {
+        let mut kept = admitted.kept.lock();
+        let super::Kept {
+            workers,
+            dirty,
+            by_url,
+            expiries,
+            ..
+        } = &mut *kept;
+        let held = workers.get_mut(&(id_a, 0)).expect("A is bound");
+        let (incoming, runtime) = super::prepare_rebind(&a2, held.reads_in_flight());
+        super::mark_dirty(dirty, (id_a, 0), held.ranks);
+        super::commit_rebind(
+            held,
+            incoming,
+            runtime.as_ref(),
+            (id_a, 0),
+            None,
+            by_url,
+            expiries,
+        )
+    };
+    drop(old);
 
     assert_eq!(
         admitted
             .verdicts(&lim, Some(-100))
             .overloaded(Role::Single, (id_a, 0)),
         None,
-        "unwind must not publish A2's uncounted membership before restate"
+        "unpublished rebind must not publish A2's uncounted membership before restate"
     );
 
     admitted.swept(&clock, now + Duration::from_secs(1));
@@ -3872,7 +3995,6 @@ fn unwind_during_staffed_retains_dirty_key_when_replaced_object_stays_named() {
         Some(false),
         "sweep must publish A2 via the retained dirty key without rebinding A"
     );
-    assert!(admitted.member_of(&lim, 0, (id_b, 0)).is_none());
 
     drop(l_a1);
     drop(l_a2);

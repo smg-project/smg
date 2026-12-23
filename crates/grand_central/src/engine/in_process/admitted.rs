@@ -43,6 +43,23 @@ use crate::{
     tracking::lease::Said,
 };
 
+/// Reports accumulated upkeep faults before releasing deferred drops unlocked, even on unwind.
+pub(super) struct FaultGuard<'a>(Option<&'a InProcess>, admission::DeferredDrops);
+
+impl FaultGuard<'_> {
+    fn record(&mut self) {
+        if let Some(engine) = self.0.take() {
+            engine.note_upkeep(self.1.faults());
+        }
+    }
+}
+
+impl Drop for FaultGuard<'_> {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
 /// `None` where no binding of the model names an admission that is on.
 pub(super) type LoadLimitsWord = Option<(Arc<LoadLimits>, bool)>;
 
@@ -335,7 +352,11 @@ impl<'d> Loaded<'_, 'd> {
                 continue;
             }
             let r = m.records(spec, &self.clock);
-            let cut = (labels != 0).then_some(r.carrying(labels));
+            let cut = r.staff_positions(labels);
+            debug_assert!(
+                engine.staffs_mask(labels),
+                "PoolRecords keeps winners only for masks staffs_mask accepts"
+            );
             joins[pool] = Some((pool, (&m.workers, Some(m.live()), r.ids(), cut, labels)));
         }
         if joins.iter().any(Option::is_some) {
@@ -349,7 +370,7 @@ impl<'d> Loaded<'_, 'd> {
                 }
                 let _ = batch[p].load_limits[p].set((place.0.into(), word));
             };
-            admitted.staffed_into_pools(
+            admitted.staffed_into_pools_with(
                 &load_limits,
                 &joins,
                 loads,
@@ -1031,15 +1052,15 @@ impl InProcess {
         }
     }
 
-    pub(super) fn admitted_swept(&self, now: Instant) -> admission::DeferredDrops {
+    pub(super) fn admitted_swept(&self, now: Instant) -> FaultGuard<'_> {
+        let mut guard = FaultGuard(Some(self), Default::default());
         let document = self.in_force();
         self.follow_hosts(&document, now);
         if let Some(admitted) = document.spec.engine().admitted() {
-            let (deferred, faults) = admitted.swept(&self.clock, now);
-            self.note_upkeep(faults);
-            return deferred;
+            admitted.swept_into(&self.clock, now, &mut guard.1);
+            guard.record();
         }
-        admission::DeferredDrops::default()
+        guard
     }
 
     /// Call once ahead of the first request and at each change of the count. The engine states the

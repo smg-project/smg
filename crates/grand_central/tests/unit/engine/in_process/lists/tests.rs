@@ -4,21 +4,23 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Barrier,
+        Barrier, Weak,
     },
     thread,
     time::Instant,
 };
 
+use parking_lot::Mutex;
 use smg_worker::{
     load::state::one_rank_load,
-    registry::{Generation, WorkerRegistry},
+    registry::{event::WorkerEvent, Generation, WorkerId as ObjectId, WorkerRegistry},
     runtime::published_word,
     test_support::{
         count_worker_reads, ready_worker, without_runtime_state, worker_with_model_aliases,
     },
     worker::{WorkerLoadResponse, WorkerType},
 };
+use tokio::sync::broadcast;
 
 use super::*;
 #[cfg(all(debug_assertions, not(feature = "follower")))]
@@ -28,7 +30,10 @@ use crate::{
     engine::{
         decision_engine::Decided,
         framework::{admission::edges::tests::logged, DRAW_FROM},
-        in_process::task::tests::{asks, publish_reports, stock},
+        in_process::{
+            membership::Members,
+            task::tests::{asks, publish_reports, stock},
+        },
         records::{decide, Live},
         view::{Constraints, Phase, RequestFacts},
     },
@@ -38,6 +43,52 @@ use crate::{
 impl PublishedList {
     pub(crate) fn filled(&self) -> bool {
         self.cell.0.get().is_some()
+    }
+}
+
+/// A registry and its lists over one published list of `MODEL`.
+#[derive(Debug)]
+pub(in crate::engine::in_process) struct PublishedHost {
+    list: Mutex<Weak<PublishedList>>,
+    events: broadcast::Sender<WorkerEvent>,
+}
+
+impl PublishedHost {
+    pub(in crate::engine::in_process) fn new(list: &Arc<PublishedList>) -> Arc<Self> {
+        let (events, _) = broadcast::channel(4);
+        Arc::new(Self {
+            list: Mutex::new(Arc::downgrade(list)),
+            events,
+        })
+    }
+
+    pub(in crate::engine::in_process) fn publish(&self, list: &Arc<PublishedList>) {
+        *self.list.lock() = Arc::downgrade(list);
+    }
+}
+
+impl Members for PublishedHost {
+    fn events(&self) -> broadcast::Receiver<WorkerEvent> {
+        self.events.subscribe()
+    }
+
+    fn standing(&self) -> Vec<(ObjectId, Arc<dyn Worker>)> {
+        let Some(list) = self.list.lock().upgrade() else {
+            return Vec::new();
+        };
+        let named = |(at, worker): (usize, &Arc<dyn Worker>)| {
+            (ObjectId::from_string(format!("w-{at}")), Arc::clone(worker))
+        };
+        list.workers().iter().enumerate().map(named).collect()
+    }
+}
+
+impl ModelLists for PublishedHost {
+    fn lists_of(&self, model: &str, hand: &mut dyn FnMut(LentList<'_>)) {
+        let list = self.list.lock().upgrade();
+        if let Some(list) = list.filter(|_| model == MODEL) {
+            hand(list.lent());
+        }
     }
 }
 

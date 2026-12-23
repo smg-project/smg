@@ -1896,6 +1896,261 @@ async fn a_deferred_drop_panic_in_join_or_sweep_still_delivers_ticket_wakes() {
     }
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_panicking_restore_counts_upkeep_fault_on_join_and_sweep_and_still_places_and_wakes() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use crate::engine::framework::admission::on_worker_runtime_state;
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
+    let spec = holding(stock("round_robin"), 1, load_limits, 8);
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let stand = ready_worker("http://restore-eng-a:8000", MODEL);
+    let temp = ready_worker("http://restore-eng-a:8000", MODEL);
+    let list_stand = PublishedList::new(Arc::from([Arc::clone(&stand)]));
+    let seed = request(-100, 0, None, WorkerLists::Single(list_stand.lent()));
+    drop(engine.place(&seed).expect("seed standing worker"));
+
+    let list_temp = PublishedList::new(Arc::from([Arc::clone(&temp)]));
+    let replace = request(-100, 0, None, WorkerLists::Single(list_temp.lent()));
+    drop(engine.place(&replace).expect("replace standing worker"));
+    drop(list_temp);
+    drop(temp);
+
+    let target = Arc::as_ptr(&stand).cast::<()>() as usize;
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_hook = Arc::clone(&armed);
+    let _hook = on_worker_runtime_state(move |w| {
+        if armed_hook.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == target {
+            std::panic::panic_any("injected restore runtime_state panic");
+        }
+    });
+
+    let busy = ready_worker("http://restore-eng-busy:8000", "model-b");
+    let spare = ready_worker("http://restore-eng-spare:8000", "model-b");
+    spare.set_status(WorkerStatus::NotReady);
+    let list_other = PublishedList::new(Arc::from([Arc::clone(&busy), Arc::clone(&spare)]));
+    let req_other = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-b", WorkerLists::Single(list_other.lent()))
+    };
+    let _held_busy = engine
+        .place(&req_other)
+        .expect("unrelated model join must place despite restore panic");
+    assert_eq!(
+        engine.faults(),
+        0,
+        "contained restore panic is no decision fault"
+    );
+    assert_eq!(
+        engine.upkeep_faults(),
+        1,
+        "join restore panic counts one upkeep fault"
+    );
+
+    let Err(Unplaced::Held(ticket)) = engine.place(&req_other) else {
+        panic!("second request must wait while busy is full and spare is not ready");
+    };
+    spare.set_status(WorkerStatus::Ready);
+    engine.upkeep(Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(engine.faults(), 0);
+    assert_eq!(
+        engine.upkeep_faults(),
+        2,
+        "sweep restore panic counts one upkeep fault"
+    );
+    tokio::select! {
+        biased;
+        turn = engine.turn(ticket) => assert_eq!(turn, Turn::Now),
+        () = tokio::task::yield_now() => panic!("restore panic skipped tickets.sweep wake"),
+    }
+
+    armed.store(false, SeqCst);
+    drop(_hook);
+    drop(_held_busy);
+    drop(list_other);
+    drop(list_stand);
+
+    let a_old = ready_worker("http://unwind-eng-a:8000", "model-c");
+    let list_a_old = PublishedList::new(Arc::from([Arc::clone(&a_old)]));
+    let req_c_old = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-c", WorkerLists::Single(list_a_old.lent()))
+    };
+    drop(engine.place(&req_c_old).expect("seed model-c"));
+
+    let a_new = ready_worker("http://unwind-eng-a:8000", "model-c");
+    let b_new = ready_worker("http://unwind-eng-b:8000", "model-c");
+    let b_target = Arc::as_ptr(&b_new).cast::<()>() as usize;
+    let _b_hook = on_worker_runtime_state(move |w| {
+        if (w as *const dyn Worker).cast::<()>() as usize == b_target {
+            std::panic::panic_any("injected worker B runtime_state panic");
+        }
+    });
+    let list_ab_new = PublishedList::new(Arc::from([a_new, b_new]));
+    let req_c_new = PlaceRequest {
+        priority: -100,
+        ..PlaceRequest::of("model-c", WorkerLists::Single(list_ab_new.lent()))
+    };
+    assert_eq!(
+        engine.place(&req_c_new).unwrap_err(),
+        Unplaced::Refused(DecisionRefused::Faulted)
+    );
+    assert_eq!(engine.faults(), 1);
+
+    a_old.increment_load();
+    let held_after = engine.place(&req_c_old);
+    a_old.decrement_load();
+    assert!(
+        matches!(held_after, Err(Unplaced::Held(_))),
+        "worker A's published membership must still enforce candidate.in_flight after worker B panics"
+    );
+}
+
+/// `warmed` fills each list's cell through the host's lists before its first decision; a cold
+/// list is filled by that decision.
+fn a_duplicate_url_list_restores_its_last_worker_on_sweep(warmed: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use crate::engine::{
+        framework::admission::on_worker_runtime_state,
+        in_process::{
+            lists::{tests::PublishedHost, ModelLists},
+            membership::Members,
+        },
+        records::take_winning_position_runs,
+    };
+
+    let load_limits =
+        json!({ "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }] });
+    let spec = holding(stock("round_robin"), 1, load_limits.clone(), 8);
+    let catalog = StageRegistry::builtin()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&spec, &catalog, &[]).expect("document validates");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+
+    let first = ready_worker("http://dup-eng:8000", MODEL);
+    let second = ready_worker("http://dup-eng:8000", MODEL);
+    let temp = ready_worker("http://dup-eng:8000", MODEL);
+    let first_target = Arc::as_ptr(&first).cast::<()>() as usize;
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_hook = Arc::clone(&armed);
+    let _hook = on_worker_runtime_state(move |w| {
+        if armed_hook.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == first_target
+        {
+            std::panic::panic_any("skipped duplicate runtime_state must not be read");
+        }
+    });
+
+    let dup_list = Arc::new(PublishedList::new(Arc::from([
+        Arc::clone(&first),
+        Arc::clone(&second),
+    ])));
+    let host = warmed.then(|| PublishedHost::new(&dup_list));
+    let mut follow = None;
+    let _ = take_winning_position_runs();
+    if let Some(host) = &host {
+        engine.set_registry(Arc::clone(host) as Arc<dyn Members>);
+        engine.set_lists(Arc::clone(host) as Arc<dyn ModelLists>);
+        engine.follow_registry(&mut follow);
+        assert_eq!(
+            take_winning_position_runs(),
+            1,
+            "the fill ahead of the first decision computes winning positions once"
+        );
+    }
+
+    let req_dup = request(-100, 0, None, WorkerLists::Single(dup_list.lent()));
+    drop(
+        engine
+            .place(&req_dup)
+            .expect("duplicate-url list joins using last worker"),
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        usize::from(!warmed),
+        "the first decision computes winning positions once on a cold list, never on a filled one"
+    );
+    assert_eq!(engine.upkeep_faults(), 0);
+
+    let temp_list = PublishedList::new(Arc::from([Arc::clone(&temp)]));
+    let req_temp = request(-100, 0, None, WorkerLists::Single(temp_list.lent()));
+    drop(
+        engine
+            .place(&req_temp)
+            .expect("temporary list replaces binding"),
+    );
+    drop(temp_list);
+
+    engine.upkeep(Instant::now() + std::time::Duration::from_secs(1));
+    assert_eq!(
+        engine.upkeep_faults(),
+        0,
+        "sweep must restore last duplicate without touching skipped first duplicate"
+    );
+
+    second.increment_load();
+    let held_after = engine.place(&req_dup);
+    second.decrement_load();
+    assert!(
+        matches!(held_after, Err(Unplaced::Held(_))),
+        "restored second worker must enforce candidate.in_flight"
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "a list's later decisions compute no winning positions"
+    );
+
+    let spec_v2 = holding(stock("round_robin"), 2, load_limits, 8);
+    let applied_v2 = AppliedSpec::validate_in(&spec_v2, &catalog, &[]).expect("gen 2 validates");
+    engine.apply(applied_v2).expect("apply gen 2");
+    let dup_list_v2 = Arc::new(PublishedList::new(Arc::from([
+        Arc::clone(&first),
+        Arc::clone(&second),
+    ])));
+    if let Some(host) = &host {
+        host.publish(&dup_list_v2);
+        engine.follow_registry(&mut follow);
+        assert_eq!(
+            take_winning_position_runs(),
+            1,
+            "the fill after a policy reload computes winning positions once"
+        );
+    }
+    let req_dup_v2 = request(-100, 0, None, WorkerLists::Single(dup_list_v2.lent()));
+    drop(
+        engine
+            .place(&req_dup_v2)
+            .expect("reloaded duplicate-url list places using last worker"),
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        usize::from(!warmed),
+        "the first decision after a reload computes winning positions once on a cold list only"
+    );
+    assert_eq!(engine.upkeep_faults(), 0);
+    armed.store(false, SeqCst);
+}
+
+#[test]
+fn a_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skipped_duplicates() {
+    a_duplicate_url_list_restores_its_last_worker_on_sweep(true);
+}
+
+#[test]
+fn a_cold_duplicate_url_list_restores_its_last_worker_on_sweep_without_reading_skipped_duplicates()
+{
+    a_duplicate_url_list_restores_its_last_worker_on_sweep(false);
+}
+
 #[tokio::test]
 async fn a_worker_read_panic_in_restate_counts_upkeep_fault_publishes_latch_and_runs_tickets_sweep()
 {

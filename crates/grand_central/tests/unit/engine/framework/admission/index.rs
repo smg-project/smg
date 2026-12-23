@@ -1022,10 +1022,11 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
     REBIND_STEP.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(|_| panic_any("simulated rebind metadata panic")));
     });
-    let unwound = catch_unwind(AssertUnwindSafe(|| {
-        admitted.swept(&clock, now + Duration::from_secs(1));
-    }));
-    assert!(unwound.is_err(), "sweep must unwind on panicking rebind");
+    let (_deferred, faults) = admitted.swept(&clock, now + Duration::from_secs(1));
+    assert_eq!(
+        faults, 1,
+        "sweep must isolate and count a panicking restoration rebind"
+    );
 
     // A subsequent sweep after `other` also clears cannot see the already-drained `plain` member.
     drop(list_b_new);
@@ -1040,7 +1041,7 @@ fn failed_rebind_during_sweep_unindexes_departed_unobservable_worker() {
     assert_eq!(
         reads.load(SeqCst),
         0,
-        "departed unobservable worker must be unindexed even when rebind_held panics"
+        "departed unobservable worker must be unindexed even when prepare_rebind panics"
     );
     assert!(
         !admitted
@@ -1374,25 +1375,22 @@ fn cost_of_moving_keys_in_one_join() {
                     .collect()
             };
             let loads = LoadSnapshot::from_loads_for_test(Default::default());
+            let staff = |list: &Arc<[Arc<dyn Worker>]>| {
+                let mut deferred = DeferredDrops::default();
+                f.admitted.staffed_into(
+                    &f.plain,
+                    0,
+                    (list, &ids, None, true),
+                    Some(&loads),
+                    (&f.clock, f.now),
+                    &mut deferred,
+                );
+            };
             let first = list_of("first");
-            f.admitted.staffed(
-                &f.plain,
-                0,
-                (&first, &ids, None),
-                Some(&loads),
-                &f.clock,
-                f.now,
-            );
+            staff(&first);
             let second = list_of(if moves { "second" } else { "first" });
             let start = Instant::now();
-            f.admitted.staffed(
-                &f.plain,
-                0,
-                (&second, &ids, None),
-                Some(&loads),
-                &f.clock,
-                f.now,
-            );
+            staff(&second);
             took.push(start.elapsed());
             drop((first, second));
         }

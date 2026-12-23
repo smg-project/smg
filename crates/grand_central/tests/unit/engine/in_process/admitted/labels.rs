@@ -408,3 +408,214 @@ fn a_pair_of_a_binding_that_names_no_admission_goes_by_its_own_labels() {
     assert_eq!(load_limits_of(engine), [(2.0, 4.0, 1), (2.0, 4.0, 1)]);
     drop((short, long));
 }
+
+fn enforcing_gold_in_flight_engine() -> &'static InProcess {
+    let written = json!({
+        "load_limits": {
+            "single": [{ "limit": 1, "metrics": [{ "name": "candidate.in_flight" }] }]
+        },
+        "scheduler": {
+            "mode": "enforce",
+            "retry_after_s": { "min": 1, "max": 2 },
+            "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
+        },
+    });
+    let admission: Admission =
+        serde_json::from_value(written).expect("a well-formed enforcing admission");
+    let mut doc = gold(stock("round_robin"));
+    doc.generation = 1;
+    doc.admissions.insert("batch".to_owned(), admission);
+    doc.bindings[0].admission = Some("batch".to_owned());
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .holding_requests()
+        .counting_worker_load();
+    let applied = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("document validates");
+    Box::leak(Box::new(InProcess::new(applied)))
+}
+
+fn warm_published_list(engine: &InProcess, list: &Arc<PublishedList>) {
+    use crate::engine::in_process::{
+        lists::{tests::PublishedHost, ModelLists},
+        membership::Members,
+    };
+
+    let host = PublishedHost::new(list);
+    engine.set_registry(Arc::clone(&host) as Arc<dyn Members>);
+    engine.set_lists(host as Arc<dyn ModelLists>);
+    engine.follow_registry(&mut None);
+}
+
+#[test]
+fn duplicate_worker_id_outside_label_cut_joins_without_locked_dedup() {
+    use crate::engine::records::take_winning_position_runs;
+
+    let engine = enforcing_gold_in_flight_engine();
+    let silver_dup_1 = tiered(90, false);
+    let silver_dup_2 = tiered(90, false);
+    let gold_a = tiered(91, true);
+    let gold_b = tiered(92, true);
+    let outside_list = Arc::new(PublishedList::new(Arc::from([
+        silver_dup_1,
+        silver_dup_2,
+        Arc::clone(&gold_a),
+        Arc::clone(&gold_b),
+    ])));
+    let req_outside = request(-100, 0, WorkerLists::Single(outside_list.lent()));
+    let _ = take_winning_position_runs();
+    warm_published_list(engine, &outside_list);
+    assert_eq!(
+        take_winning_position_runs(),
+        1,
+        "ModelLists publication warming computes winning positions once for the admitted label cut"
+    );
+    drop(
+        engine
+            .place(&req_outside)
+            .expect("duplicate outside label cut places"),
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "first engine.place on a publication-warmed list must run winning_positions zero times"
+    );
+    assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
+    drop(outside_list);
+}
+
+#[test]
+fn duplicate_worker_id_inside_label_cut_joins_winning_last_worker_without_locked_dedup() {
+    use std::{
+        panic::panic_any,
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        time::Duration,
+    };
+
+    use crate::engine::{
+        framework::admission::{on_worker_metadata, on_worker_runtime_state},
+        records::take_winning_position_runs,
+    };
+
+    let engine = enforcing_gold_in_flight_engine();
+    let gold_first = tiered(95, true);
+    let gold_second = tiered(95, true);
+    let gold_other = tiered(96, true);
+    let silver_shadow = tiered(96, false);
+    let first_ptr = Arc::as_ptr(&gold_first).cast::<()>() as usize;
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_meta = Arc::clone(&armed);
+    let _meta_hook = on_worker_metadata(move |w| {
+        if armed_meta.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == first_ptr {
+            panic_any("skipped duplicate inside label cut must not have metadata read in join");
+        }
+    });
+    let armed_rt = Arc::clone(&armed);
+    let _rt_hook = on_worker_runtime_state(move |w| {
+        if armed_rt.load(SeqCst) && (w as *const dyn Worker).cast::<()>() as usize == first_ptr {
+            panic_any("skipped duplicate inside label cut must not have runtime_state read");
+        }
+    });
+
+    let inside_list = Arc::new(PublishedList::new(Arc::from([
+        Arc::clone(&gold_first),
+        Arc::clone(&gold_second),
+        Arc::clone(&gold_other),
+        silver_shadow,
+    ])));
+    let req_inside = request(-100, 0, WorkerLists::Single(inside_list.lent()));
+    let _ = take_winning_position_runs();
+    warm_published_list(engine, &inside_list);
+    assert_eq!(
+        take_winning_position_runs(),
+        1,
+        "ModelLists publication warming computes winning positions once for the admitted label cut"
+    );
+    drop(
+        engine
+            .place(&req_inside)
+            .expect("duplicate inside label cut places via winning last worker"),
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "first engine.place on a publication-warmed list must run winning_positions zero times"
+    );
+    assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
+
+    let temp_list = PublishedList::new(Arc::from([tiered(95, true)]));
+    let req_temp = request(-100, 0, WorkerLists::Single(temp_list.lent()));
+    drop(
+        engine
+            .place(&req_temp)
+            .expect("temporary replacement places"),
+    );
+    drop(temp_list);
+    engine.upkeep(Instant::now() + Duration::from_secs(1));
+    assert_eq!(
+        engine.upkeep_faults(),
+        0,
+        "sweep must restore last duplicate inside cut without reading skipped first duplicate"
+    );
+
+    gold_second.increment_load();
+    gold_other.increment_load();
+    let held = engine.place(&req_inside);
+    gold_second.decrement_load();
+    gold_other.decrement_load();
+    assert!(
+        matches!(held, Err(Unplaced::Held(_))),
+        "restored last duplicate and gold worker shadowed outside cut must enforce candidate.in_flight"
+    );
+    armed.store(false, SeqCst);
+    drop(inside_list);
+}
+
+#[test]
+fn duplicate_worker_id_without_load_limited_admission_skips_winning_positions() {
+    use crate::engine::records::take_winning_position_runs;
+
+    let workers = Arc::from([
+        tiered(97, true),
+        tiered(97, true),
+        tiered(98, false),
+        tiered(98, false),
+    ]);
+
+    // 1. Policy with no admissions at all: cold place skips winning_positions.
+    let plain = holding(&gold(stock("round_robin")));
+    let plain_list = PublishedList::new(Arc::clone(&workers));
+    let req_plain = request(-100, 0, WorkerLists::Single(plain_list.lent()));
+    let _ = take_winning_position_runs();
+    drop(plain.place(&req_plain).expect("plain policy places"));
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "policy without admission must not run winning_positions on cold placement"
+    );
+    drop(plain_list);
+
+    // 2. Policy with only a rate-limit admission (no load limits): cold place skips winning_positions.
+    let mut rate_doc = gold(stock("round_robin"));
+    rate_doc.generation = 1;
+    let rate_only: Admission = serde_json::from_value(json!({
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }]
+    }))
+    .expect("well-formed rate-limit admission");
+    rate_doc.admissions.insert("batch".to_owned(), rate_only);
+    rate_doc.bindings[0].admission = Some("batch".to_owned());
+    let rate_engine = holding(&rate_doc);
+    let rate_list = PublishedList::new(workers);
+    let req_rate = request(-100, 0, WorkerLists::Single(rate_list.lent()));
+    let _ = take_winning_position_runs();
+    drop(
+        rate_engine
+            .place(&req_rate)
+            .expect("rate-limit-only policy places"),
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "policy with only rate limits and no load limits must not run winning_positions"
+    );
+    drop(rate_list);
+}

@@ -179,17 +179,17 @@ impl InProcess {
     }
 
     /// Counts caught panics in [`Self::run`], a host's own upkeep or load reads, and worker
-    /// reads isolated during admission restates (decisions, request ends, and send events).
+    /// reads isolated during admission restates or membership restorations.
     ///
     /// - An incomplete sweep can leave expired session keys while requests still get answers.
-    /// - If host code panics on a registry event or read, the next upkeep retries a full read.
-    ///   A missed join is lost until one succeeds. A worker that always triggers a host panic
-    ///   defeats every full read. Removal needs no host lookup and is still reported.
-    /// - A stage that panics on a load report keeps what it wrote before the panic.
-    ///   If conversion panics, no stage hears that report. The report counts as told to
-    ///   the affected stage or, for conversion, to all stages.
+    /// - On a registry event or read panic, upkeep retries a full read (missed joins wait; a
+    ///   worker that always panics defeats full reads; removals need no lookup and still report).
+    /// - A load-report panic keeps prior writes in that stage (conversion panics skip every
+    ///   stage); the report still counts as told to the affected stage or to all stages.
     /// - After a fill panic the task continues with the next list. An unfilled list falls
     ///   back to first use, including lists a panic prevented the program from supplying.
+    /// - A restoration panic keeps the binding on its old registration and memberships; each
+    ///   whole pass (a list's first join or the sweep) retries it and counts again.
     #[must_use]
     pub fn upkeep_faults(&self) -> u64 {
         self.held.upkeep.load(Ordering::Relaxed)

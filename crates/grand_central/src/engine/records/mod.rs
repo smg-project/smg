@@ -23,7 +23,7 @@ use std::{
 
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
@@ -694,14 +694,64 @@ impl Reported {
 struct Cut {
     mask: u64,
     places: Box<[u32]>,
+    staff_places: Option<Box<[u32]>>,
     #[cfg(feature = "in-process")]
     bits: Box<[u64]>,
     key: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static WINNING_POSITION_RUNS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_winning_position_runs() -> usize {
+    WINNING_POSITION_RUNS.with(|runs| runs.replace(0))
+}
+
 #[cold]
 #[inline(never)]
-fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
+fn winning_positions(
+    fixed: &[Candidate],
+    places: Option<&[u32]>,
+    seen: &mut FxHashSet<(WorkerId, u16)>,
+) -> Option<Box<[u32]>> {
+    let total = places.map_or(fixed.len(), <[u32]>::len);
+    if total <= 1 {
+        return None;
+    }
+    #[cfg(test)]
+    WINNING_POSITION_RUNS.with(|runs| runs.set(runs.get() + 1));
+    seen.clear();
+    seen.reserve(total);
+    let mut kept = Vec::with_capacity(total);
+    let mut push = |pos: u32| {
+        if let Some(row) = fixed.get(pos as usize) {
+            if seen.insert((row.id, row.dp_rank)) {
+                kept.push(pos);
+            }
+        }
+    };
+    match places {
+        Some(places) => places.iter().copied().rev().for_each(&mut push),
+        None => (0..fixed.len() as u32).rev().for_each(&mut push),
+    }
+    if kept.len() == total {
+        return None;
+    }
+    kept.reverse();
+    Some(kept.into_boxed_slice())
+}
+
+#[cold]
+#[inline(never)]
+fn cuts_of(
+    fixed: &[Candidate],
+    masks: Vec<u64>,
+    engine: &Engine,
+    mut dedup: Option<&mut FxHashSet<(WorkerId, u16)>>,
+) -> Box<[Cut]> {
     masks
         .into_iter()
         .map(|mask| {
@@ -711,6 +761,10 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
                 .filter(carries)
                 .map(|row| row.position)
                 .collect();
+            let staff_places = dedup
+                .as_deref_mut()
+                .filter(|_| places.len() > 1 && engine.staffs_mask(mask))
+                .and_then(|seen| winning_positions(fixed, Some(&places), seen));
             #[cfg(feature = "in-process")]
             let bits = {
                 let mut words = vec![0u64; fixed.len().div_ceil(64)];
@@ -725,6 +779,7 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
             Cut {
                 mask,
                 places,
+                staff_places,
                 #[cfg(feature = "in-process")]
                 bits,
                 key,
@@ -746,6 +801,7 @@ pub struct PoolRecords {
     least: LeastStated,
     kinds: Option<Kinds>,
     places: Places,
+    staff_whole: Option<Box<[u32]>>,
     carrying: Box<[Cut]>,
     engine_rows: Box<[u32]>,
     engine_ends: Box<[u32]>,
@@ -843,11 +899,19 @@ impl PoolRecords {
         let ids: Box<[WorkerId]> = fixed.iter().map(|row| row.id).collect();
         let places = Places::of(&ids);
         let (engine_rows, engine_ends) = engines_of(workers, &mut fixed);
-        let masks = spec.engine().label_masks();
+        let engine = spec.engine();
+        let masks = engine.label_masks();
+        let needs_staff = places.by_id().is_none() && engine.staffs_any();
+        let mut seen = needs_staff.then(FxHashSet::default);
+        let staff_whole = seen
+            .as_mut()
+            .filter(|_| engine.staffs_mask(0))
+            .and_then(|seen| winning_positions(&fixed, None, seen));
         let carrying = if masks.is_empty() {
             Box::default()
         } else {
-            cuts_of(&fixed, masks)
+            let dedup = seen.as_mut().filter(|_| engine.staffs_any_label());
+            cuts_of(&fixed, masks, engine, dedup)
         };
         let number = clock.next_pool();
         let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
@@ -881,6 +945,7 @@ impl PoolRecords {
             least,
             kinds,
             places,
+            staff_whole,
             carrying,
             engine_rows,
             engine_ends,
@@ -1191,6 +1256,18 @@ impl PoolRecords {
     pub(crate) fn carrying(&self, mask: u64) -> &[u32] {
         let cut = self.carrying.iter().find(|cut| cut.mask == mask);
         cut.map_or(&[], |cut| &cut.places)
+    }
+
+    /// Winning positions (last per `(id, dp_rank)`, ascending) for staffing under `mask` (`0` for
+    /// the whole list), or `None` when every row is kept. Precomputed only for load-limited masks.
+    pub(crate) fn staff_positions(&self, mask: u64) -> Option<&[u32]> {
+        if mask == 0 {
+            return self.staff_whole.as_deref();
+        }
+        let cut = self.carrying.iter().find(|cut| cut.mask == mask);
+        Some(cut.map_or(&[], |cut| {
+            cut.staff_places.as_deref().unwrap_or(&cut.places)
+        }))
     }
 
     #[cfg(feature = "in-process")]
