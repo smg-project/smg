@@ -9264,6 +9264,27 @@ mod pool_tests {
             br#"{"model":"m","text":"neg zero","sampling_params":{"temperature":-0.0}}"#,
             br#"{"model":"m","input_ids":[1,2,3],"sampling_params":{"max_new_tokens":8}}"#,
             br#"{"model":"m","input_ids":[[1,2],[3,4]]}"#,
+            br#"{"model":"m","input_ids":[0,1,-1]}"#,
+            br#"{"model":"m","input_ids":[0,-1,2]}"#,
+            br#"{"model":"m","input_ids":[[1,-1]]}"#,
+            br#"{"model":"m","input_ids":[0,1,"bad"]}"#,
+            br#"{"model":"m","input_ids":[0,1,1.5]}"#,
+            br#"{"model":"m","input_ids":[0,1,null]}"#,
+            br#"{"model":"m","input_ids":[0,1,[2]]}"#,
+            br#"{"model":"m","input_ids":[[1],2]}"#,
+            br#"{"model":"m","input_ids":[]}"#,
+            br#"{"model":"m","input_ids":[[]]}"#,
+            br#"{"model":"m","input_ids":[[],[1,2],[]]}"#,
+            br#"{"model":"m","input_ids":[2147483647]}"#,
+            br#"{"model":"m","input_ids":[2147483648]}"#,
+            br#"{"model":"m","input_ids":[-2147483648]}"#,
+            br#"{"model":"m","input_ids":[-2147483649]}"#,
+            br#"{"model":"m","input_ids":[-0]}"#,
+            br#"{"model":"m","input_ids":[-]}"#,
+            br#"{"model":"m","input_ids":[- 1]}"#,
+            br#"{"model":"m","input_ids":[01]}"#,
+            br#"{"model":"m","input_ids":[1.0]}"#,
+            br#"{"model":"m","input_ids":[1e2]}"#,
             br#"{"model":"m","text":null,"input_ids":[1,2,3],"stream":true,"return_logprob":true,"lora_path":"adapter-a","return_prompt_token_ids":null}"#,
             br#"{"model":"m","text":"","image_data":"img.png"}"#,
             br#"{"model":"m","text":"hi","session_params":{"s":"v","b":true,"n":null,"k":4}}"#,
@@ -9373,8 +9394,11 @@ mod pool_tests {
             b"\x0c{\"model\":\"m\",\"text\":\"hi\"}",
         ];
 
+        use crate::generate::fast_json::take_scan_hot_calls;
+
         for &raw in cases {
             STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
+            let _ = take_scan_hot_calls();
             let req = Request::builder()
                 .method("POST")
                 .header(CONTENT_TYPE, "application/json")
@@ -9382,16 +9406,38 @@ mod pool_tests {
                 .unwrap_or_default();
             let fast = ValidatedJson::<GenerateRequest>::from_request(req, &()).await;
             let fast_fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
+            let fast_scans = take_scan_hot_calls();
             STOCK_FALLBACK_CALLS.with(|calls| calls.set(0));
             let via_typed = typed::<GenerateRequest>(Bytes::copy_from_slice(raw));
             let typed_fallbacks = STOCK_FALLBACK_CALLS.with(std::cell::Cell::get);
-            for (label, got, fallbacks) in [
-                ("from_request", fast, fast_fallbacks),
-                ("typed", via_typed, typed_fallbacks),
+            let typed_scans = take_scan_hot_calls();
+            for (label, got, fallbacks, scans) in [
+                ("from_request", fast, fast_fallbacks, fast_scans),
+                ("typed", via_typed, typed_fallbacks, typed_scans),
             ] {
+                if matches!(
+                    raw,
+                    b"{\"input_ids\":[0,0]\n"
+                        | b"{\"input_ids\":[0,0] "
+                        | b"{\"model\":\"m\",\"text\":\"hi\"\n"
+                        | b"{\"model\":\"m\",\"text\":\"hi\" "
+                ) {
+                    assert_eq!(
+                        scans,
+                        0,
+                        "{label} entered scan_hot on truncated body {:?}",
+                        String::from_utf8_lossy(raw)
+                    );
+                }
                 let base = stock::<GenerateRequest>(Bytes::copy_from_slice(raw));
                 match (got, base) {
                     (Ok(ValidatedJson(a)), Ok(ValidatedJson(b))) => {
+                        assert_eq!(
+                            scans,
+                            1,
+                            "{label} expected one scan_hot call for {:?}",
+                            String::from_utf8_lossy(raw)
+                        );
                         let expected_fb =
                             usize::from(raw.windows(22).any(|w| w == b"$serde_json::private::"));
                         assert_eq!(
@@ -9425,6 +9471,13 @@ mod pool_tests {
                                 | br#"{"model":"m","text":"hi","sampling_params":{"temperature":-1}}"#
                                 | br#"{"model":"m","text":"hi","sampling_params":{"temperature":-0.5}}"#
                                 | br#"{"model":"m","input_ids":[-1]}"#
+                                | br#"{"model":"m","input_ids":[0,1,-1]}"#
+                                | br#"{"model":"m","input_ids":[0,-1,2]}"#
+                                | br#"{"model":"m","input_ids":[[1,-1]]}"#
+                                | br#"{"model":"m","input_ids":[]}"#
+                                | br#"{"model":"m","input_ids":[[]]}"#
+                                | br#"{"model":"m","input_ids":[[],[1,2],[]]}"#
+                                | br#"{"model":"m","input_ids":[-2147483648]}"#
                         );
                         assert_eq!(
                             fallbacks,
