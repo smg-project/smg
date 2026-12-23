@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustc_hash::FxHashSet;
 use smg_worker::{
     identity::{basic::Worker, builder::BasicWorkerBuilder},
     load::{
@@ -86,6 +87,49 @@ impl super::Held {
     }
 }
 
+fn dedup_cut(workers: &super::Workers, ids: &[WorkerId], cut: Option<&[u32]>) -> Option<Vec<u32>> {
+    let total = cut.map_or_else(|| ids.len().min(workers.len()), <[u32]>::len);
+    if total <= 1 {
+        return None;
+    }
+    let mut seen_ids = FxHashSet::with_capacity_and_hasher(total, Default::default());
+    let has_dup_id = match cut {
+        Some(c) => c.iter().any(|&p| {
+            let i = p as usize;
+            ids.get(i)
+                .is_some_and(|&id| workers.get(i).is_some() && !seen_ids.insert(id))
+        }),
+        None => ids
+            .iter()
+            .zip(workers.iter())
+            .any(|(&id, _)| !seen_ids.insert(id)),
+    };
+    if !has_dup_id {
+        return None;
+    }
+    let mut seen = FxHashSet::with_capacity_and_hasher(total, Default::default());
+    let mut kept = Vec::with_capacity(total);
+    let mut push = |pos: u32| {
+        let i = pos as usize;
+        if let (Some(&id), Some(w)) = (ids.get(i), workers.get(i)) {
+            if seen.insert((id, super::stated_rank(&w.metadata().spec))) {
+                kept.push(pos);
+            }
+        }
+    };
+    match cut {
+        Some(c) => c.iter().copied().rev().for_each(&mut push),
+        None => (0..ids.len().min(workers.len()) as u32)
+            .rev()
+            .for_each(&mut push),
+    }
+    if kept.len() == total {
+        return None;
+    }
+    kept.reverse();
+    Some(kept)
+}
+
 impl Admitted {
     pub(crate) fn staffed_into_pools(
         &self,
@@ -96,14 +140,24 @@ impl Admitted {
         deferred: &mut super::DeferredDrops,
         hooks: (impl FnMut(usize) -> bool, impl FnMut(usize)),
     ) -> (bool, u64) {
-        self.staffed_into_pools_with(
-            load_limits,
-            (pools, 0),
-            loads,
-            (clock, now),
-            deferred,
-            hooks,
-        )
+        let cuts: Vec<Option<Vec<u32>>> = pools
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_ref()
+                    .and_then(|&(_, (workers, _, ids, cut, _))| dedup_cut(workers, ids, cut))
+            })
+            .collect();
+        let deduped: Vec<Option<super::PoolJoin<'_>>> = pools
+            .iter()
+            .zip(&cuts)
+            .map(|(entry, dedup)| {
+                entry.map(|(pool, (workers, live, ids, cut, labels))| {
+                    (pool, (workers, live, ids, dedup.as_deref().or(cut), labels))
+                })
+            })
+            .collect();
+        self.staffed_into_pools_with(load_limits, &deduped, loads, (clock, now), deferred, hooks)
     }
 
     pub(crate) fn staffed_into(
@@ -125,12 +179,15 @@ impl Admitted {
                 h
             }
         });
-        let list = (listed.0, None, listed.1, listed.2, cut_id);
-        let unique = u8::from(listed.3) << pool;
+        let dedup = (!listed.3)
+            .then(|| dedup_cut(listed.0, listed.1, listed.2))
+            .flatten();
+        let cut = dedup.as_deref().or(listed.2);
+        let list = (listed.0, None, listed.1, cut, cut_id);
         let loads = loads.map(|l| Arc::new(l.clone()));
         self.staffed_into_pools_with(
             load_limits,
-            (&[Some((pool, list))], unique),
+            &[Some((pool, list))],
             loads.as_ref(),
             (clock, now),
             deferred,

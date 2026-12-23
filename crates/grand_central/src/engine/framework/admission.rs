@@ -2872,10 +2872,8 @@ fn join_members<'a>(
     workers: &'a Workers,
     ids: &[WorkerId],
     cut: Option<&[u32]>,
-    dedup: bool,
-    #[cfg(test)] kept_locked: bool,
 ) -> JoinMembers<'a> {
-    let mut members: JoinMembers<'a> = match cut {
+    match cut {
         Some(c) => c
             .iter()
             .filter_map(|&place| {
@@ -2890,16 +2888,7 @@ fn join_members<'a>(
             .zip(workers.iter())
             .map(|(id, w)| ((id, stated_rank(&metadata_of(&**w).spec)), w))
             .collect(),
-    };
-    if dedup && members.len() > 1 {
-        #[cfg(test)]
-        tests::staff_panics::note_join_dedup(kept_locked);
-        let mut seen = FxHashSet::with_capacity_and_hasher(members.len(), Default::default());
-        members.reverse();
-        members.retain(|(key, _)| seen.insert(*key));
-        members.reverse();
     }
-    members
 }
 
 enum Update<'a> {
@@ -3474,12 +3463,12 @@ impl Admitted {
     }
 
     /// Lists join their pools' live lists in one `kept` turn so no concurrent pass observes a
-    /// mid-batch pair as unstaffed. Only label matches contribute reports and sends (`cut` in
-    /// ascending order, or `None` for all); `unique_pools` bits mark already-deduplicated cuts.
+    /// mid-batch pair as unstaffed. Only label matches contribute reports and sends (`cut` holds
+    /// winning positions in ascending order, or `None` for all).
     pub(crate) fn staffed_into_pools_with(
         &self,
         load_limits: &Arc<LoadLimits>,
-        (pools, unique_pools): (&[Option<PoolJoin<'_>>], u8),
+        pools: &[Option<PoolJoin<'_>>],
         loads: Option<&Arc<LoadSnapshot>>,
         (clock, now): (&DecisionClock, Instant),
         deferred: &mut DeferredDrops,
@@ -3492,23 +3481,6 @@ impl Admitted {
         } = deferred;
         let mut defer = LoadDefer::enter(payloads);
         let before = defer.sink().faults;
-        let mut prepared: [Option<JoinMembers<'_>>; POOLS] = Default::default();
-        if unique_pools != u8::MAX {
-            for &(pool, (list_workers, _, ids, cut, _)) in pools.iter().flatten() {
-                if unique_pools & (1 << pool) == 0 {
-                    if let Some(slot) = prepared.get_mut(pool) {
-                        *slot = Some(join_members(
-                            list_workers,
-                            ids,
-                            cut,
-                            true,
-                            #[cfg(test)]
-                            self.kept.is_locked(),
-                        ));
-                    }
-                }
-            }
-        }
         let mut kept = self.kept.lock();
         let Some(&known_idx) = kept.known_by_number.get(&load_limits.number()) else {
             return (false, 0);
@@ -3519,13 +3491,12 @@ impl Admitted {
             if !should_join(pool) {
                 continue;
             }
-            let prebuilt = prepared.get_mut(pool).and_then(Option::take);
             let step = || {
                 self.join_pool(
                     &mut kept,
                     (known_idx, pool),
                     load_limits,
-                    (list, prebuilt),
+                    list,
                     (workers, reopened),
                 );
             };
@@ -3579,12 +3550,12 @@ impl Admitted {
         (woke, faults)
     }
 
-    fn join_pool<'a>(
+    fn join_pool(
         &self,
         kept: &mut Kept,
         (known_idx, pool): (usize, usize),
         load_limits: &Arc<LoadLimits>,
-        ((workers, live, ids, cut, labels), prebuilt): (JoinList<'a>, Option<JoinMembers<'a>>),
+        (workers, live, ids, cut, labels): JoinList<'_>,
         (out_workers, reopened): (&mut Vec<Arc<dyn Worker>>, &mut bool),
     ) {
         let Kept {
@@ -3598,16 +3569,7 @@ impl Admitted {
             retry,
             ..
         } = kept;
-        let members = prebuilt.unwrap_or_else(|| {
-            join_members(
-                workers,
-                ids,
-                cut,
-                false,
-                #[cfg(test)]
-                self.kept.is_locked(),
-            )
-        });
+        let members = join_members(workers, ids, cut);
         let keys: Box<[(Weak<dyn Worker>, Key)]> = members
             .iter()
             .map(|(key, worker)| (Arc::downgrade(worker), *key))
@@ -4969,6 +4931,18 @@ impl Engine {
         let (admission, labels) = admission?;
         Some((admission, every, !any || catches, labels))
     }
+
+    /// Whether staffing may run on `mask` (`0` for the whole list): true only when at least one
+    /// binding with a load-limited admission carries `mask`.
+    pub(crate) fn staffs_mask(&self, mask: u64) -> bool {
+        let Some(admitted) = self.admitted.as_ref().filter(|on| on.has_load_limits()) else {
+            return false;
+        };
+        self.bindings.iter().enumerate().any(|(at, entry)| {
+            entry.labels == mask
+                && u32::try_from(at).is_ok_and(|at| admitted.of_binding(at).is_some())
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5030,7 +5004,7 @@ pub(crate) use tests::{
     index::{on_between_pools, on_rebind},
     load_panics::on_worker_load,
     on_set_step,
-    staff_panics::{on_worker_metadata, on_worker_runtime_state, take_join_dedups},
+    staff_panics::{on_worker_metadata, on_worker_runtime_state},
 };
 
 #[cfg(test)]

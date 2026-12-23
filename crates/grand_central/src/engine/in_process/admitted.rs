@@ -367,7 +367,7 @@ impl<'d> Loaded<'_, 'd> {
             };
             admitted.staffed_into_pools_with(
                 &load_limits,
-                (&joins, u8::MAX),
+                &joins,
                 loads,
                 (&self.clock, now),
                 &mut wake.2,

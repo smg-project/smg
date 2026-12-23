@@ -38,8 +38,6 @@ thread_local! {
     static RESTORE_UPGRADE_STEP: RefCell<Option<RestoreListStep>> = const { RefCell::new(None) };
     static RESTORE_FALLBACK_READS: Cell<usize> = const { Cell::new(0) };
     static RESTORE_MEMBERSHIP_PROBES: Cell<usize> = const { Cell::new(0) };
-    static JOIN_DEDUPS: Cell<usize> = const { Cell::new(0) };
-    static JOIN_DEDUPS_UNDER_KEPT: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) struct WorkerReadHookGuard {
@@ -108,20 +106,6 @@ pub(in crate::engine::framework::admission) fn note_restore_membership_probe() {
 
 fn take_restore_membership_probes() -> usize {
     RESTORE_MEMBERSHIP_PROBES.with(|count| count.replace(0))
-}
-
-pub(in crate::engine::framework::admission) fn note_join_dedup(kept_locked: bool) {
-    JOIN_DEDUPS.with(|count| count.set(count.get() + 1));
-    if kept_locked {
-        JOIN_DEDUPS_UNDER_KEPT.with(|count| count.set(count.get() + 1));
-    }
-}
-
-pub(crate) fn take_join_dedups() -> (usize, usize) {
-    (
-        JOIN_DEDUPS.with(|count| count.replace(0)),
-        JOIN_DEDUPS_UNDER_KEPT.with(|count| count.replace(0)),
-    )
 }
 
 pub(crate) fn on_worker_runtime_state(step: impl Fn(&dyn Worker) + 'static) -> WorkerReadHookGuard {
@@ -797,7 +781,6 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
     assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_old));
     assert!(index_matches_bindings(&f.admitted));
 
-    let _ = take_join_dedups();
     f.admitted.staffed(
         &f.sized_a,
         0,
@@ -805,11 +788,6 @@ fn staffed_duplicate_keys_in_single_list_commits_last_worker_atomically() {
         None,
         &f.clock,
         f.now,
-    );
-    assert_eq!(
-        take_join_dedups().1,
-        0,
-        "duplicate-key deduplication must not run while kept is locked"
     );
     assert!(f.admitted.kept.lock().workers[&key_a].holds(&a_second));
     assert!(index_matches_bindings(&f.admitted));
@@ -1798,4 +1776,52 @@ fn join_and_sweep_do_not_pin_unbound_workers_from_live_lists() {
         0,
         "steady sweep must not pin unbound workers from live lists"
     );
+}
+
+#[test]
+fn staffed_into_pools_pool_one_first_metadata_panic_commits_pool_zero() {
+    let f = PanicFixture::new();
+    let p0_first = ready_worker("http://two-pool-p0-first:8000", MODEL);
+    let p0_second = ready_worker("http://two-pool-p0-second:8000", MODEL);
+    let p1 = ready_worker("http://two-pool-p1:8000", MODEL);
+    let id_0 = worker_id(&*p0_first);
+    let id_1 = worker_id(&*p1);
+    let l0: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0_first), Arc::clone(&p0_second)]);
+    let l1: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p1)]);
+
+    let armed = Arc::new(AtomicBool::new(true));
+    let _hook = arm_read_panic(&p1, ReadKind::Metadata { on_call: 1 }, &armed);
+    let mut deferred = DeferredDrops::default();
+    let mut committed = [false; 2];
+    let pools = [
+        Some((0, (&l0, None, &[id_0, id_0][..], None, 0))),
+        Some((1, (&l1, None, &[id_1][..], None, 0))),
+    ];
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        f.admitted.staffed_into_pools(
+            &f.plain,
+            &pools,
+            None,
+            (&f.clock, f.now),
+            &mut deferred,
+            (|_| true, |p| committed[p] = true),
+        );
+    }));
+    armed.store(false, SeqCst);
+
+    assert!(res.is_err(), "pool 1 first metadata panic must unwind");
+    assert_eq!(
+        committed,
+        [true, false],
+        "pool 1 first metadata read must run inside join_pool catch_unwind so pool 0 commits"
+    );
+    let kept = f.admitted.kept.lock();
+    let held_0 = kept.workers.get(&(id_0, 0)).expect("pool 0 worker bound");
+    assert!(
+        held_0.holds(&p0_second) && held_0.stands_in(&f.plain, 0),
+        "pool 0 must commit the winning last duplicate"
+    );
+    assert!(!kept.workers.contains_key(&(id_1, 0)));
+    drop(kept);
+    assert!(index_matches_bindings(&f.admitted));
 }

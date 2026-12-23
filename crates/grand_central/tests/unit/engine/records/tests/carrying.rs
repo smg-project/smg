@@ -84,19 +84,48 @@ fn a_list_cuts_the_places_of_the_rows_that_carry_each_bindings_labels() {
 
 #[test]
 fn staff_positions_precomputes_winning_positions_per_cut_and_reuses_unique_cuts() {
-    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+    let clock = DecisionClock::new();
+    let catalog = StageRegistry::builtin().holding_labels();
+    let gold = 0b01;
+
+    // 0. Policy without load-limited admissions skips winning_positions even on duplicate IDs.
+    let plain_text = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "view":{"labels":["tier=gold"]},
         "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[
           {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns"},
           {"match":{"model":"*"},"profile":"turns"}]}"#;
-    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
-    let catalog = StageRegistry::builtin().holding_labels();
-    let spec = AppliedSpec::validate_in(&document, &catalog, &[]).expect("the document validates");
-    let clock = DecisionClock::new();
-    let gold = 0b1;
+    let plain_doc: PolicySpec = serde_json::from_str(plain_text).expect("a well-formed document");
+    let plain_spec = AppliedSpec::validate_in(&plain_doc, &catalog, &[]).expect("validates");
+    let _ = take_winning_position_runs();
+    let _ = PoolRecords::new(
+        &[
+            carrying(1, &[("tier", "gold")]),
+            carrying(1, &[("tier", "gold")]),
+        ],
+        &plain_spec,
+        &clock,
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "policy without load-limited admissions must not run winning_positions"
+    );
 
-    // 1. Unique IDs: zero extra allocation for whole list or cut.
+    // Policy with load-limited admission on both gold and whole-list bindings, plus unadmitted fast.
+    let both_text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold","pool=fast"]},
+        "admissions":{"batch":{"load_limits":{"single":[{"limit":2,"metrics":[{"name":"sent.requests"}]}]}}},
+        "profiles":{"turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"turns","admission":"batch"},
+          {"match":{"model":"fast-*"},"labels":["pool=fast"],"profile":"turns"},
+          {"match":{"model":"*"},"profile":"turns","admission":"batch"}]}"#;
+    let both_doc: PolicySpec = serde_json::from_str(both_text).expect("a well-formed document");
+    let spec = AppliedSpec::validate_in(&both_doc, &catalog, &[]).expect("validates");
+
+    // 1. Unique IDs: zero winning_positions runs and zero extra allocation.
+    let _ = take_winning_position_runs();
     let unique = PoolRecords::new(
         &[
             carrying(0, &[("tier", "gold")]),
@@ -106,6 +135,7 @@ fn staff_positions_precomputes_winning_positions_per_cut_and_reuses_unique_cuts(
         &spec,
         &clock,
     );
+    assert_eq!(take_winning_position_runs(), 0);
     assert!(unique.places_by_id().is_some());
     assert_eq!(unique.staff_positions(0), None);
     let unique_gold = unique.staff_positions(gold).expect("gold cut");
@@ -115,17 +145,20 @@ fn staff_positions_precomputes_winning_positions_per_cut_and_reuses_unique_cuts(
         unique.carrying(gold).as_ptr()
     ));
 
-    // 2. Duplicate ID outside the label cut: whole list drops earlier duplicate while cut reuses `places`.
+    // 2. Duplicate ID outside the label cut: whole list drops earlier duplicate, admitted gold cut
+    // reuses `places`, and unadmitted fast cut does not run winning_positions (2 runs total).
+    let _ = take_winning_position_runs();
     let outside = PoolRecords::new(
         &[
-            carrying(10, &[]),
-            carrying(10, &[]),
+            carrying(10, &[("pool", "fast")]),
+            carrying(10, &[("pool", "fast")]),
             carrying(11, &[("tier", "gold")]),
             carrying(12, &[("tier", "gold")]),
         ],
         &spec,
         &clock,
     );
+    assert_eq!(take_winning_position_runs(), 2);
     assert!(outside.places_by_id().is_none());
     assert_eq!(outside.staff_positions(0), Some(&[1, 2, 3][..]));
     let outside_gold = outside.staff_positions(gold).expect("gold cut");
@@ -154,6 +187,7 @@ fn staff_positions_precomputes_winning_positions_per_cut_and_reuses_unique_cuts(
         carrying(23, &[]),
     ];
     let mut index = 0usize;
+    let _ = take_winning_position_runs();
     let inside = PoolRecords::with_fixed_facts(&workers, &spec, &clock, |_| {
         let mut facts = FixedFacts::default();
         if index < 3 {
@@ -162,6 +196,7 @@ fn staff_positions_precomputes_winning_positions_per_cut_and_reuses_unique_cuts(
         index += 1;
         facts
     });
+    assert_eq!(take_winning_position_runs(), 2);
     assert!(inside.places_by_id().is_none());
     assert_eq!(inside.staff_positions(0), Some(&[1, 2, 4][..]));
     assert_eq!(inside.staff_positions(gold), Some(&[1, 2, 3][..]));

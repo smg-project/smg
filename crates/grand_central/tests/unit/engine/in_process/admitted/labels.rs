@@ -436,7 +436,7 @@ fn enforcing_gold_in_flight_engine() -> &'static InProcess {
 
 #[test]
 fn duplicate_worker_id_outside_label_cut_joins_without_locked_dedup() {
-    use crate::engine::framework::admission::take_join_dedups;
+    use crate::engine::records::take_winning_position_runs;
 
     let engine = enforcing_gold_in_flight_engine();
     let silver_dup_1 = tiered(90, false);
@@ -450,16 +450,22 @@ fn duplicate_worker_id_outside_label_cut_joins_without_locked_dedup() {
         Arc::clone(&gold_b),
     ]));
     let req_outside = request(-100, 0, WorkerLists::Single(outside_list.lent()));
-    let _ = take_join_dedups();
+    let _ = take_winning_position_runs();
+    let _ = engine.members_of(outside_list.lent());
+    assert_eq!(
+        take_winning_position_runs(),
+        1,
+        "list preparation computes winning positions once for the admitted label cut"
+    );
     drop(
         engine
             .place(&req_outside)
             .expect("duplicate outside label cut places"),
     );
     assert_eq!(
-        take_join_dedups(),
-        (0, 0),
-        "duplicate outside label cut must not run seen-dedup during staffing or under kept"
+        take_winning_position_runs(),
+        0,
+        "first engine.place on a prepared list must run winning_positions zero times"
     );
     assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
     drop(outside_list);
@@ -473,8 +479,9 @@ fn duplicate_worker_id_inside_label_cut_joins_winning_last_worker_without_locked
         time::Duration,
     };
 
-    use crate::engine::framework::admission::{
-        on_worker_metadata, on_worker_runtime_state, take_join_dedups,
+    use crate::engine::{
+        framework::admission::{on_worker_metadata, on_worker_runtime_state},
+        records::take_winning_position_runs,
     };
 
     let engine = enforcing_gold_in_flight_engine();
@@ -504,16 +511,22 @@ fn duplicate_worker_id_inside_label_cut_joins_winning_last_worker_without_locked
         silver_shadow,
     ]));
     let req_inside = request(-100, 0, WorkerLists::Single(inside_list.lent()));
-    let _ = take_join_dedups();
+    let _ = take_winning_position_runs();
+    let _ = engine.members_of(inside_list.lent());
+    assert_eq!(
+        take_winning_position_runs(),
+        1,
+        "list preparation computes winning positions once for the admitted label cut"
+    );
     drop(
         engine
             .place(&req_inside)
             .expect("duplicate inside label cut places via winning last worker"),
     );
     assert_eq!(
-        take_join_dedups(),
-        (0, 0),
-        "duplicate inside label cut must be precomputed before staffing and never dedup under kept"
+        take_winning_position_runs(),
+        0,
+        "first engine.place on a prepared list must run winning_positions zero times"
     );
     assert_eq!(load_limits_of(engine), [(0.0, 2.0, 2)]);
 
@@ -543,4 +556,54 @@ fn duplicate_worker_id_inside_label_cut_joins_winning_last_worker_without_locked
     );
     armed.store(false, SeqCst);
     drop(inside_list);
+}
+
+#[test]
+fn duplicate_worker_id_without_load_limited_admission_skips_winning_positions() {
+    use crate::engine::records::take_winning_position_runs;
+
+    let workers = Arc::from([
+        tiered(97, true),
+        tiered(97, true),
+        tiered(98, false),
+        tiered(98, false),
+    ]);
+
+    // 1. Policy with no admissions at all: cold place skips winning_positions.
+    let plain = holding(&gold(stock("round_robin")));
+    let plain_list = PublishedList::new(Arc::clone(&workers));
+    let req_plain = request(-100, 0, WorkerLists::Single(plain_list.lent()));
+    let _ = take_winning_position_runs();
+    drop(plain.place(&req_plain).expect("plain policy places"));
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "policy without admission must not run winning_positions on cold placement"
+    );
+    drop(plain_list);
+
+    // 2. Policy with only a rate-limit admission (no load limits): cold place skips winning_positions.
+    let mut rate_doc = gold(stock("round_robin"));
+    rate_doc.generation = 1;
+    let rate_only: Admission = serde_json::from_value(json!({
+        "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }]
+    }))
+    .expect("well-formed rate-limit admission");
+    rate_doc.admissions.insert("batch".to_owned(), rate_only);
+    rate_doc.bindings[0].admission = Some("batch".to_owned());
+    let rate_engine = holding(&rate_doc);
+    let rate_list = PublishedList::new(workers);
+    let req_rate = request(-100, 0, WorkerLists::Single(rate_list.lent()));
+    let _ = take_winning_position_runs();
+    drop(
+        rate_engine
+            .place(&req_rate)
+            .expect("rate-limit-only policy places"),
+    );
+    assert_eq!(
+        take_winning_position_runs(),
+        0,
+        "policy with only rate limits and no load limits must not run winning_positions"
+    );
+    drop(rate_list);
 }
