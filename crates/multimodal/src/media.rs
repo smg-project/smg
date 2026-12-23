@@ -5953,11 +5953,14 @@ impl std::error::Error for SharedGifError {
     }
 }
 
+/// Fewest frame pixels that take `PackedRgbPalette`: a smaller frame does not repay
+/// filling its 1 KiB table, so it expands through the scalar `::<3>` walkers.
 const RGB_PACK_MIN_PIXELS: usize = 512;
 
 #[cfg(test)]
 thread_local! {
     static RGB_4PX_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RGB_PACK_TABLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn palette_colors<const N: usize>(table: &[u8]) -> &[[u8; N]; 257] {
@@ -5968,21 +5971,22 @@ fn palette_colors<const N: usize>(table: &[u8]) -> &[[u8; N]; 257] {
     table.as_chunks::<N>().0.first_chunk().expect("257 colours")
 }
 
-struct PackedRgbPalette<'a> {
-    colors: &'a [[u8; 3]; 257],
+struct PackedRgbPalette {
     packed: [u32; 256],
 }
 
-impl<'a> PackedRgbPalette<'a> {
-    fn new(colors: &'a [[u8; 3]; 257]) -> Self {
+impl PackedRgbPalette {
+    fn new(colors: &[[u8; 3]; 257]) -> Self {
+        #[cfg(test)]
+        RGB_PACK_TABLES.with(|c| c.set(c.get() + 1));
         let packed = std::array::from_fn(|i| {
             let [r, g, b] = colors[i];
             u32::from_le_bytes([r, g, b, 0])
         });
-        Self { colors, packed }
+        Self { packed }
     }
 
-    /// Expand `indices` into `dst` (caller must pass `dst.len() == 3 * indices.len()`).
+    /// Expand `indices` into `dst`. Panics unless `dst.len() == 3 * indices.len()`.
     fn write_run(&self, dst: &mut [u8], indices: &[u8]) {
         assert_eq!(
             indices.len().checked_mul(3),
@@ -6006,7 +6010,8 @@ impl<'a> PackedRgbPalette<'a> {
             *out = bytemuck::cast([w0.to_le(), w1.to_le(), w2.to_le()]);
         }
         for (pixel, &index) in dst_tail.as_chunks_mut::<3>().0.iter_mut().zip(idx_tail) {
-            *pixel = self.colors[usize::from(index)];
+            let [r, g, b, _] = self.packed[usize::from(index)].to_le_bytes();
+            *pixel = [r, g, b];
         }
     }
 }
@@ -6126,7 +6131,9 @@ fn compose_indices_rgb(
     screen_width: usize,
     place: FramePlace,
 ) {
-    if place.width.saturating_mul(place.rows) < RGB_PACK_MIN_PIXELS {
+    if place.width.saturating_mul(place.rows) < RGB_PACK_MIN_PIXELS
+        || place.width.min(screen_width.saturating_sub(place.left)) < 4
+    {
         compose_indices::<3>(table, indices, pixels, screen_width, place);
         return;
     }
@@ -6139,7 +6146,7 @@ fn compose_indices_rgb(
         screen_width,
         place,
         |inside, idxs| {
-            palette.write_run(bytemuck::cast_slice_mut(inside), idxs);
+            palette.write_run(inside.as_flattened_mut(), idxs);
         },
     );
 }
