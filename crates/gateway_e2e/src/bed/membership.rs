@@ -5,8 +5,8 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use tokio::time::{sleep, timeout_at};
 
-use super::{rows, try_again, worker::mock_worker, Bed, POLL, START_TIMEOUT};
-use crate::http;
+use super::{rows, try_again, worker::mock_worker, Bed, Worker, POLL, START_TIMEOUT};
+use crate::{cell::Role, http};
 
 const MEMBERSHIP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -55,16 +55,15 @@ impl Bed {
         let role = worker.role();
         let bootstrap_port = worker.place.bootstrap_port;
         if self.controller.is_some() {
-            let urls: Vec<String> = self
+            let workers: Vec<&Worker> = self
                 .workers
                 .iter()
                 .filter(|worker| worker.listed || worker.name == name)
-                .map(|worker| worker.url.clone())
                 .collect();
-            self.publish_controller_workers(&urls)?;
+            self.publish_controller_workers(&workers)?;
         } else {
             let mut body = json!({ "url": url });
-            if role != crate::cell::Role::Single {
+            if role != Role::Single {
                 body["worker_type"] = json!(role.as_str());
             }
             if let Some(port) = bootstrap_port {
@@ -99,13 +98,12 @@ impl Bed {
             ids.push((gateway.clone(), id));
         }
         if self.controller.is_some() {
-            let urls: Vec<String> = self
+            let workers: Vec<&Worker> = self
                 .workers
                 .iter()
                 .filter(|worker| worker.listed && worker.name != name)
-                .map(|worker| worker.url.clone())
                 .collect();
-            self.publish_controller_workers(&urls)?;
+            self.publish_controller_workers(&workers)?;
         } else {
             for (gateway, id) in &ids {
                 http::delete(&client, &format!("{gateway}/workers/{id}"))
@@ -135,19 +133,40 @@ impl Bed {
         }
         let client = self.client.clone();
         let prior_receipts = self.receipts(&client, &worker).await?;
-        let total = self.received(&client, &worker).await?;
+        let (total, aborts, prior_calls) = self.counters(&client, &worker).await?;
+        let epd_prefill = worker.role() == Role::Prefill
+            && (self.workers.iter().any(|w| w.role() == Role::Encode)
+                || self.later.iter().any(|p| p.spec.role() == Role::Encode));
+        let cur = &prior_receipts[worker.prior_receipts.len()..];
+        let (expected, available) = if epd_prefill {
+            ensure!(
+                (1..).zip(cur).all(|(seq, r)| r.seq == seq),
+                "worker `{name}` has a gap in its receipt sequence before stopping"
+            );
+            (total.saturating_sub(worker.prior_received), cur.len())
+        } else {
+            (total, prior_receipts.len())
+        };
         ensure!(
-            u64::try_from(prior_receipts.len()).ok() == Some(total),
-            "worker `{name}` reported {total} received requests before stopping, \
-             but {} receipt(s) were available",
-            prior_receipts.len()
+            worker.role() == Role::Encode
+                || u64::try_from(available).is_ok_and(|n| {
+                    if epd_prefill {
+                        n >= expected
+                    } else {
+                        n == expected
+                    }
+                }),
+            "worker `{name}` reported {expected} received requests before stopping, \
+             but {available} receipt(s) were available"
         );
         let program = worker.place.program();
         let (at, running) = self.signal_program(&program)?;
         // Commit before awaiting reap so cancelling beside an open request keeps the snapshot.
         let entry = self.worker_mut(name)?;
         entry.prior_received = total;
+        entry.prior_aborts = aborts;
         entry.prior_receipts = prior_receipts;
+        entry.prior_calls = prior_calls;
         entry.alive = false;
         self.reap_program(at, running).await
     }
@@ -161,6 +180,7 @@ impl Bed {
             let dir = self.dir.clone();
             let command = mock_worker(
                 &self.paths.mock_worker,
+                &dir,
                 &worker.place.spec,
                 worker.place.ports,
                 worker.place.bootstrap_port,
