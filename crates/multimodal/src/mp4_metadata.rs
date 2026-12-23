@@ -668,4 +668,42 @@ mod tests {
         );
         assert_eq!(read(written(&[]).path()).expect("read"), None);
     }
+
+    #[test]
+    fn sample_entry_fourcc_identifies_h264_only() {
+        for (fourcc, want) in [
+            (*b"avc1", true),
+            (*b"avc3", true),
+            (*b"hvc1", false),
+            (*b"vp09", false),
+            (*b"av01", false),
+        ] {
+            let mut bytes = movie(12288, 512, 24, 320, 240, None, vec![(24, 512)]);
+            let at = bytes
+                .windows(4)
+                .position(|kind| kind == b"avc1")
+                .expect("avc1 sample entry");
+            bytes[at..at + 4].copy_from_slice(&fourcc);
+            let info = read(written(&bytes).path())
+                .expect("readable")
+                .expect("accepted");
+            assert_eq!(
+                info.is_h264,
+                want,
+                "fourcc={}",
+                String::from_utf8_lossy(&fourcc)
+            );
+        }
+
+        // Multiple sample entries leave the stream codec ambiguous.
+        let mut entry = vec![0u8; 24];
+        entry.extend_from_slice(&320u16.to_be_bytes());
+        entry.extend_from_slice(&240u16.to_be_bytes());
+        entry.extend_from_slice(&[0u8; 50]);
+        let mut stsd = 2u32.to_be_bytes().to_vec();
+        stsd.extend_from_slice(&boxed(*b"avc1", &entry));
+        stsd.extend_from_slice(&boxed(*b"hvc1", &entry));
+        let stsd_full = full(0, &stsd);
+        assert_eq!(sample_entry_info(&stsd_full), Some((320, 240, false)));
+    }
 }
